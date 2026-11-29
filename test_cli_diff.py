@@ -506,6 +506,42 @@ class TestCLIDiffCommand(unittest.TestCase):
         self.assertEqual(entry["diagnostics"]["tier"], 1)
         self.assertIn("pending_changes", entry)
         self.assertEqual(entry["pending_changes"]["backing_table"]["action"], "CREATE")
+        # An exact Tier 1 plan has no fallback or relaxation to announce.
+        self.assertEqual(entry["strategy_diagnostics"], [])
+
+    def test_cli_diff_reports_fallback_diagnostics_in_text_and_json(self) -> None:
+        v_sql = (
+            "CREATE VIEW v_cli_fallback AS "
+            "SELECT customer_id, GROUP_CONCAT(amount) AS amounts "
+            "FROM orders GROUP BY customer_id;"
+        )
+
+        text_buf = io.StringIO()
+        with redirect_stdout(text_buf):
+            rc = cli_main(["diff", "--db", self.tmp.name, "--view", v_sql])
+        self.assertEqual(rc, 0)
+        text_out = text_buf.getvalue()
+        self.assertIn("Strategy Diagnostics (1):", text_out)
+        self.assertIn("[ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH]", text_out)
+        self.assertIn(
+            "exact result required: falling back to strategy full refresh of the original query",
+            text_out,
+        )
+
+        json_buf = io.StringIO()
+        with redirect_stdout(json_buf):
+            rc = cli_main(["diff", "--db", self.tmp.name, "--view", v_sql, "--json"])
+        self.assertEqual(rc, 0)
+        entry = json.loads(json_buf.getvalue())["views"]["v_cli_fallback"]
+        diagnostics = entry["strategy_diagnostics"]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertEqual(diagnostics[0]["code"], "ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH")
+        self.assertEqual(diagnostics[0]["strategy"], "full refresh of the original query")
+        self.assertTrue(
+            diagnostics[0]["message"].startswith(
+                "exact result required: falling back to strategy full refresh of the original query"
+            )
+        )
 
     def test_cli_diff_exit_code_flag(self) -> None:
         v_sql = "CREATE VIEW v_cli AS SELECT customer_id, COUNT(*) AS c FROM orders GROUP BY customer_id;"
