@@ -447,7 +447,30 @@ class MysqlTests(unittest.TestCase):
             c = conn.cursor()
             c.execute("INSERT INTO t VALUES (100, 1, 5), (101, 2, NULL)")
             conn.commit()
-            for name, sql in (("r_mixed", "SELECT id, CRC32(v) AS a, iadd(v, 1) AS b FROM t"),):
+            cases = [("r_mixed", "SELECT id, CRC32(v) AS a, iadd(v, 1) AS b FROM t")]
+            if self.mariadb:
+                # The restricted MariaDB account cannot read mysql.proc, so
+                # IADD forces the exact full-refresh path. The CTE widens a
+                # DECIMAL UNION column; MIN/SUM are modelled functions, but
+                # their result types must follow the server's resolved CTE
+                # type rather than the planner's first-arm inference.
+                numeric_sql = (
+                    "WITH u AS ("
+                    "SELECT id, CAST(1 AS DECIMAL(5,0)) AS x FROM t "
+                    "UNION ALL SELECT id, CAST(2 AS DECIMAL(12,0)) AS x FROM t"
+                    ") SELECT id, iadd(MAX(x), 1) AS udf, MIN(x) AS mn, SUM(x) AS total "
+                    "FROM u GROUP BY id"
+                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    numeric_plan = mgr.register_view(f"CREATE VIEW r_numeric AS {numeric_sql}")
+                self.assertEqual(numeric_plan.strategy, T3)
+                self.assertTrue(
+                    any(d.code == "UNCLASSIFIED_FUNCTION_FULL_REFRESH" for d in numeric_plan.strategy_diagnostics),
+                    numeric_plan.strategy_diagnostics,
+                )
+                cases.append(("r_numeric", numeric_sql))
+            for name, sql in cases:
                 mv, mv_t = _snap(c, f"SELECT * FROM {name}")
                 live, live_t = _snap(c, sql)
                 self.assertEqual((mv, mv_t), (live, live_t), name)
