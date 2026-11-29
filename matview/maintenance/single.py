@@ -1297,9 +1297,19 @@ class Tier1SingleMixin(MixinHost):
                 for g in grp_exprs
             )
         )
+        # A nullable single-column GROUP BY already has the stable __mv_pk
+        # primary key used by every maintenance conflict target. PostgreSQL 15+
+        # does not need a second UNIQUE NULLS NOT DISTINCT index on the exposed
+        # group column; omit it rather than paying an index write on every change.
+        # Keep the existing group indexes for multi-column keys and other shapes.
+        redundant_single_nullable_pg_key = (
+            self.dialect == Dialect.POSTGRES
+            and len(grp_exprs) == 1
+            and can_pg15_unique_nnd
+        )
         index_ddls, index_names = self._build_all_index_ddls(
             mv_table=mv_table,
-            auto_group_cols=group_mv_cols,
+            auto_group_cols=() if redundant_single_nullable_pg_key else group_mv_cols,
             has_pk_on_group_cols=(bool(grp_exprs) and not has_nullable_grp),
             backing_col_map=backing_col_map,
             unique_group_nulls_not_distinct=can_pg15_unique_nnd,
