@@ -144,9 +144,12 @@ from .sql_frontend import (
 #     keyless FK tables, partitioned tables, and TIMESTAMP(n) identity checks.
 # 22: PostgreSQL representation-tie refresh for set operations, DISTINCT, and
 #     GROUP BY on ctid-moving UPDATEs and different-representation INSERTs.
-# 24: PostgreSQL nullable single-column GROUP BY stores keep __mv_pk as
-#     their sole maintenance key; omit the redundant UNIQUE NULLS NOT DISTINCT
-#     group-column index (in addition to the prior generator-version-23 changes).
+# 23: PostgreSQL json_agg/array_agg materialization: default function output
+#     column names, positional Tier 2/3 derived-table column bindings, exact
+#     array/json expression/window/CTE/collation typing, and ROW(...)::text
+#     ordering for non-btree offset-batch backfill columns.
+# 24: PostgreSQL nullable single-column GROUP BY stores keep __mv_pk as their
+#     sole maintenance key; omit the redundant UNIQUE NULLS NOT DISTINCT index.
 MATVIEW_GENERATOR_VERSION = "24"
 
 
