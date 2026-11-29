@@ -929,8 +929,25 @@ class ExactAggregateRoutingMixin(MixinHost):
         # (format_type, typmod included); the static inference can differ (a CTE set-operation
         # column the server widens, SUM over it). MySQL/MariaDB result metadata is not exact
         # enough (lengths, collations) to replace the static types of modelled items.
+        # PostgreSQL's format_type() is complete enough to replace every
+        # inferred type. MySQL/MariaDB protocol metadata is not: character
+        # lengths are byte counts and collations are not exposed portably.
+        # It is, however, authoritative for the numeric/temporal/JSON types
+        # decoded by _mysql_type_from_metadata. Use it for those modelled
+        # columns too when an unclassifiable function forces a full refresh;
+        # otherwise a CTE/set-operation can make the live server widen a
+        # modelled expression (notably MIN/SUM) beyond the static inference.
         all_server = self.dialect == Dialect.POSTGRES and bool(self.view.unclassified_functions)
-        if not all_server and (
+        mysql_server_type_is_complete = (
+            self.dialect == Dialect.MYSQL
+            and bool(self.view.unclassified_functions)
+            and re.match(
+                r"^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|FLOAT|DOUBLE|DECIMAL|"
+                r"DATE|TIME|DATETIME|TIMESTAMP|YEAR|JSON)(?:\s|\(|$)",
+                native_t.upper(),
+            ) is not None
+        )
+        if not all_server and not mysql_server_type_is_complete and (
             node is None or (node.find(sqlglot_exp.Anonymous) is None and not self._has_unclassified_call(item))
         ):
             return None
