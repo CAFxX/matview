@@ -924,11 +924,10 @@ class ExactAggregateRoutingMixin(MixinHost):
         if native_t is None:
             return None
         node = self._item_ast(item.raw_expr)
-        # PostgreSQL: an unclassified call forces the full refresh of the original query, which
-        # stores what the server computes, so every column takes the server-reported type
-        # (format_type, typmod included); the static inference can differ (a CTE set-operation
-        # column the server widens, SUM over it). MySQL/MariaDB result metadata is not exact
-        # enough (lengths, collations) to replace the static types of modelled items.
+        # An unclassified call forces a full refresh of the original query,
+        # which stores what the server computes. PostgreSQL format_type()
+        # describes every output exactly; MySQL/MariaDB metadata is exact only
+        # for the protocol types decoded below (not character lengths/collations).
         # PostgreSQL's format_type() is complete enough to replace every
         # inferred type. MySQL/MariaDB protocol metadata is not: character
         # lengths are byte counts and collations are not exposed portably.
