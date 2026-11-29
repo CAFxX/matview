@@ -244,7 +244,7 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
         view_sql = (
             "CREATE VIEW mv_stats AS "
             "SELECT dept, VAR_POP(amount) AS variance, "
-            "STDDEV_POP(amount) AS deviation, COUNT(*) AS n "
+            "STDDEV_POP(amount) AS deviation "
             "FROM sales GROUP BY dept;"
         )
         for ver_str in ("mysql:8.4.0", "mariadb:11.8.0"):
@@ -272,8 +272,9 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
                 generated_sql,
                 r"(?i)(?:\x60deviation\x60|deviation)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60deviation\x60|deviation)",
             )
-            # COUNT remains in the upsert, so the clause is never empty.
-            self.assertRegex(generated_sql, r"(?i)(?:\x60n\x60|n)\s*=")
+            # The hidden row counter remains, so the upsert clause is never empty
+            # even when every visible aggregate is deferred to native recompute.
+            self.assertRegex(generated_sql, r"(?i)__mv_row_count\s*=")
 
     def test_mysql_57_retains_legacy_values_syntax(self):
         """MySQL 5.7 (which lacks row alias upsert) must retain VALUES() for compatibility."""
