@@ -360,7 +360,7 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
 
     def test_postgres_single_nullable_group_key_omits_redundant_unique_index(self) -> None:
         schema_sql = """
-        CREATE TABLE events (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER NOT NULL);
+        CREATE TABLE events (id INTEGER PRIMARY KEY, region TEXT, kind TEXT, amount INTEGER NOT NULL);
         """
         view_sql = """
         CREATE VIEW mv_region_total AS
