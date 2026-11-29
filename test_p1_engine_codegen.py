@@ -258,20 +258,22 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
                 accept_limitations=FLOAT_OPT_IN,
             )
             trigger_sql = "\n".join(plan.trigger_ddls)
+            chunk_sql = "\n".join(plan.incremental_backfill_spec.chunk_sql_templates)
+            generated_sql = trigger_sql + "\n" + chunk_sql
             # The follow-up native recompute must remain, but deferred columns
-            # must not be assigned to themselves in the row-trigger writes.
-            self.assertIn("VAR_POP", trigger_sql, ver_str)
-            self.assertIn("STDDEV_POP", trigger_sql, ver_str)
+            # must not be assigned to themselves in row-trigger or chunk writes.
+            self.assertIn("VAR_POP", generated_sql, ver_str)
+            self.assertIn("STDDEV_POP", generated_sql, ver_str)
             self.assertNotRegex(
-                trigger_sql,
+                generated_sql,
                 r"(?i)(?:\x60variance\x60|variance)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60variance\x60|variance)",
             )
             self.assertNotRegex(
-                trigger_sql,
+                generated_sql,
                 r"(?i)(?:\x60deviation\x60|deviation)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60deviation\x60|deviation)",
             )
             # COUNT remains in the upsert, so the clause is never empty.
-            self.assertRegex(trigger_sql, r"(?i)(?:\x60n\x60|n)\s*=")
+            self.assertRegex(generated_sql, r"(?i)(?:\x60n\x60|n)\s*=")
 
     def test_mysql_57_retains_legacy_values_syntax(self):
         """MySQL 5.7 (which lacks row alias upsert) must retain VALUES() for compatibility."""
