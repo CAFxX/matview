@@ -2405,8 +2405,11 @@ class Tier1SingleMixin(MixinHost):
             ekey = expr_key_fn(item)
             inc_c = _incoming(c)
             if self._pgmy_native_recompute_item(item):
-                # Recomputed by the chunk's follow-up statement.
-                assignments.append(f"{c} = {mv_table}.{c}")
+                # MySQL/MariaDB recompute this column in the follow-up locking
+                # statement. Omit the self-assignment: InnoDB still treats it
+                # as a column update.
+                if self.dialect != Dialect.MYSQL:
+                    assignments.append(f"{c} = {mv_table}.{c}")
             elif item.agg_func == AggFunc.TOTAL and (
                 ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item)
             ):
@@ -2950,9 +2953,10 @@ class Tier1SingleMixin(MixinHost):
                 insert_vals.append(f"({val_e})")
 
             if self._pgmy_native_recompute_item(item):
-                # Recomputed natively by a separate statement once this
-                # statement holds the group-row lock (never folded).
-                update_assignments.append(f"{col_alias} = {mv_table}.{col_alias}")
+                # MySQL/MariaDB recompute after acquiring the group-row lock.
+                # Omitting this self-assignment avoids a redundant InnoDB write.
+                if self.dialect != Dialect.MYSQL:
+                    update_assignments.append(f"{col_alias} = {mv_table}.{col_alias}")
             elif item.agg_func == AggFunc.COUNT_STAR and not item.filter_where:
                 update_assignments.append(f"{col_alias} = {mv_table}.{col_alias} + 1")
             elif item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL):
@@ -3320,7 +3324,10 @@ class Tier1SingleMixin(MixinHost):
             val_e = self._effective_agg_value_expr(item, record_prefix=record_prefix)
 
             if self._pgmy_native_recompute_item(item):
-                update_assignments.append(f"{col_alias} = {mv_table}.{col_alias}")
+                # MySQL/MariaDB recompute after acquiring the group-row lock;
+                # the self-assignment would cause an unnecessary InnoDB write.
+                if self.dialect != Dialect.MYSQL:
+                    update_assignments.append(f"{col_alias} = {mv_table}.{col_alias}")
             elif item.agg_func == AggFunc.COUNT_STAR and not item.filter_where:
                 update_assignments.append(f"{col_alias} = {mv_table}.{col_alias} - 1")
             elif item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL):
