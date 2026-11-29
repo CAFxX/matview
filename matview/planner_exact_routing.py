@@ -928,14 +928,6 @@ class ExactAggregateRoutingMixin(MixinHost):
         # which stores what the server computes. PostgreSQL format_type()
         # describes every output exactly; MySQL/MariaDB metadata is exact only
         # for the protocol types decoded below (not character lengths/collations).
-        # PostgreSQL's format_type() is complete enough to replace every
-        # inferred type. MySQL/MariaDB protocol metadata is not: character
-        # lengths are byte counts and collations are not exposed portably.
-        # It is, however, authoritative for the numeric/temporal/JSON types
-        # decoded by _mysql_type_from_metadata. Use it for those modelled
-        # columns too when an unclassifiable function forces a full refresh;
-        # otherwise a CTE/set-operation can make the live server widen a
-        # modelled expression (notably MIN/SUM) beyond the static inference.
         all_server = self.dialect == Dialect.POSTGRES and bool(self.view.unclassified_functions)
         mysql_server_type_is_complete = (
             self.dialect == Dialect.MYSQL

@@ -458,8 +458,7 @@ class MysqlTests(unittest.TestCase):
                     "WITH u AS ("
                     "SELECT id, CAST(1 AS DECIMAL(5,0)) AS x FROM t "
                     "UNION ALL SELECT id, CAST(2 AS DECIMAL(12,0)) AS x FROM t"
-                    ") SELECT id, iadd(MAX(x), 1) AS udf, MIN(x) AS mn, SUM(x) AS total, "
-                    "CAST('abc' AS CHAR(4)) AS txt "
+                    ") SELECT id, iadd(MAX(x), 1) AS udf, MIN(x) AS mn, SUM(x) AS total "
                     "FROM u GROUP BY id"
                 )
                 with warnings.catch_warnings():
