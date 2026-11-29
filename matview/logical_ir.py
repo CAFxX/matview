@@ -8,6 +8,7 @@ import re
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .diagnostics import Diagnostic, DiagnosticSeverity
 from .engines import (
     AggFunc,
     DEFAULT_OBJECT_PREFIX,
@@ -390,7 +391,7 @@ class MaterializedViewPlan:
     base_index_recommendations: List[Dict[str, Any]] = field(default_factory=list)
     # matview.diagnostics.Diagnostic objects: the maintenance strategy chosen
     # where the fast exact algebraic maintenance does not apply.
-    strategy_diagnostics: List[Any] = field(default_factory=list)
+    strategy_diagnostics: List[Diagnostic] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.diagnostics is None:
@@ -654,6 +655,17 @@ class ViewDiff:
         if not self.action:
             self.action = self.status
 
+    def _strategy_diagnostics(self) -> List[Diagnostic]:
+        """Fallback/relaxation diagnostics for the selected plan.
+
+        NOTE recommendations are already represented by PlanDiagnostics.details
+        and rendered in the dedicated Recommendations section; keep them out of
+        this list to avoid duplicate output.
+        """
+        if self.plan is None:
+            return []
+        return [d for d in self.plan.strategy_diagnostics if d.severity != DiagnosticSeverity.NOTE]
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "view_name": self.view_name,
@@ -665,6 +677,7 @@ class ViewDiff:
             "signature_hash": self.signature_hash,
             "current_signature_hash": self.current_signature_hash,
             "diagnostics": self.diagnostics.to_dict() if self.diagnostics else None,
+            "strategy_diagnostics": [d.to_dict() for d in self._strategy_diagnostics()],
             "pending_changes": self.pending_changes,
             "pending_ddls": list(self.pending_ddls),
             "summary": self.summary,
@@ -715,6 +728,12 @@ class ViewDiff:
                 lines.append(f"  Performance Notes ({len(perf_notes)}):")
                 for note in perf_notes:
                     lines.append(f"    * {note}")
+
+        strategy_diagnostics = self._strategy_diagnostics()
+        if strategy_diagnostics:
+            lines.append(f"  Strategy Diagnostics ({len(strategy_diagnostics)}):")
+            for diagnostic in strategy_diagnostics:
+                lines.append(f"    * {diagnostic}")
 
         if self.status == "NOOP":
             lines.append("  Status: Up to date; no pending changes.")

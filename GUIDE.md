@@ -383,7 +383,7 @@ print(d["views"]["customer_sales"]["diagnostics"]["strategy"])
 ```text output
 ['summary', 'views']
 ['counts', 'has_changes', 'total_views']
-['action', 'current_signature_hash', 'current_strategy', 'diagnostics', 'has_changes', 'pending_changes', 'pending_ddls', 'signature_hash', 'status', 'strategy', 'summary', 'view_name']
+['action', 'current_signature_hash', 'current_strategy', 'diagnostics', 'has_changes', 'pending_changes', 'pending_ddls', 'signature_hash', 'status', 'strategy', 'strategy_diagnostics', 'summary', 'view_name']
 algebraic_delta
 ```
 
