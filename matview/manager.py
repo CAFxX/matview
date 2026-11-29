@@ -148,9 +148,10 @@ from .sql_frontend import (
 #     column names, positional Tier 2/3 derived-table column bindings, exact
 #     array/json expression/window/CTE/collation typing, and ROW(...)::text
 #     ordering for non-btree offset-batch backfill columns.
-# 24: PostgreSQL nullable single-column GROUP BY stores keep __mv_pk as their
-#     sole maintenance key; omit the redundant UNIQUE NULLS NOT DISTINCT index.
-MATVIEW_GENERATOR_VERSION = "24"
+# 24.1: PostgreSQL nullable single-column GROUP BY stores keep __mv_pk as their
+#       sole maintenance key; omit the redundant UNIQUE NULLS NOT DISTINCT index.
+#       The patch suffix avoids colliding with concurrent generator-version 24 work.
+MATVIEW_GENERATOR_VERSION = "24.1"
 
 
 def _definition_digest(select_sql: str) -> str:
