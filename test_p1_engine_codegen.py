@@ -239,6 +239,40 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
             self.assertNotIn("__mv_new.", pop_int, f"Dangling __mv_new in chunk SELECT in {ver_str}")
             self.assertNotIn("VALUES(", pop_int, f"Deprecated VALUES() found in {ver_str}")
 
+    def test_mysql_and_mariadb_omit_native_statistic_self_assignments(self):
+        """Native-stat columns are recomputed after the locking write, not self-assigned."""
+        view_sql = (
+            "CREATE VIEW mv_stats AS "
+            "SELECT dept, VAR_POP(amount) AS variance, "
+            "STDDEV_POP(amount) AS deviation, COUNT(*) AS n "
+            "FROM sales GROUP BY dept;"
+        )
+        for ver_str in ("mysql:8.4.0", "mariadb:11.8.0"):
+            plan = generate_materialized_view(
+                self.schemas,
+                view_sql,
+                dialect=Dialect.MYSQL,
+                engine_version=ver_str,
+                incremental_backfill=True,
+                ignore_limitations=True,
+                accept_limitations=FLOAT_OPT_IN,
+            )
+            trigger_sql = "\n".join(plan.trigger_ddls)
+            # The follow-up native recompute must remain, but deferred columns
+            # must not be assigned to themselves in the row-trigger writes.
+            self.assertIn("VAR_POP", trigger_sql, ver_str)
+            self.assertIn("STDDEV_POP", trigger_sql, ver_str)
+            self.assertNotRegex(
+                trigger_sql,
+                r"(?i)(?:\x60variance\x60|variance)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60variance\x60|variance)",
+            )
+            self.assertNotRegex(
+                trigger_sql,
+                r"(?i)(?:\x60deviation\x60|deviation)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60deviation\x60|deviation)",
+            )
+            # COUNT remains in the upsert, so the clause is never empty.
+            self.assertRegex(trigger_sql, r"(?i)(?:\x60n\x60|n)\s*=")
+
     def test_mysql_57_retains_legacy_values_syntax(self):
         """MySQL 5.7 (which lacks row alias upsert) must retain VALUES() for compatibility."""
         view_sql = "CREATE VIEW mv_proj AS SELECT id, dept, region, amount FROM sales;"
