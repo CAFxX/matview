@@ -381,6 +381,21 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
                 for ddl in plan.index_ddls),
             plan.index_ddls,
         )
+        # Multi-column nullable keys are deliberately unchanged: retain the
+        # composite NULLS NOT DISTINCT index where it may still be useful.
+        composite_view = """
+        CREATE VIEW mv_region_kind_total AS
+        SELECT region, kind, SUM(amount) AS total
+        FROM events
+        GROUP BY region, kind;
+        """
+        composite_plan = ms.generate_materialized_view(
+            schema_sql, composite_view, dialect=ms.Dialect.POSTGRES
+        )
+        self.assertTrue(
+            any("__grp" in ddl for ddl in composite_plan.index_ddls),
+            composite_plan.index_ddls,
+        )
 
 
 if __name__ == "__main__":
