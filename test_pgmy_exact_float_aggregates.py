@@ -54,6 +54,8 @@ import warnings
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import sqlglot
+
 from matview_sync import (
     PER_CODE_OPT_IN_LIMITATIONS,
     Dialect,
@@ -1199,6 +1201,14 @@ class OfflineShapeGuards(unittest.TestCase):
                 plan = _plan(dialect, version, _VIEW, _SCHEMA.format(ty=ty), tt=tt)
                 stmts = list(plan.trigger_ddls) + list(plan.incremental_backfill_spec.chunk_sql_templates)
                 body = "\n".join(stmts)
+                # Native SUM/AVG/VAR recomputes read the original rows after
+                # locking the group; their non-NULL counts are not part of the
+                # stored state. Exact fixed-point/integer SUMs still need theirs.
+                script = plan.render_sql_script()
+                for alias in ("sx", "ax", "vx"):
+                    self.assertNotIn(f"__mv_cnt_{alias}_", script)
+                for alias in ("sk", "sd"):
+                    self.assertIn(f"__mv_cnt_{alias}_", script)
                 for col in ("sx", "ax", "vx"):
                     # No arithmetic fold of the stored value.
                     self.assertNotRegex(body, rf"\b{col}\s*=\s*\S+\.{col}\s*[-+]", col)
@@ -1214,6 +1224,25 @@ class OfflineShapeGuards(unittest.TestCase):
                     # Accumulation pinned to sequential-scan (ctid) order.
                     for agg in ("SUM", "AVG", "VAR_SAMP"):
                         self.assertRegex(body, rf"\(SELECT {agg}\(x ORDER BY t\.ctid\) FROM t WHERE ")
+
+    def test_counter_shared_with_a_folded_aggregate_is_kept(self) -> None:
+        # VAR_POP(k) is natively recomputed (MySQL/MariaDB accumulate it in
+        # DOUBLE; PostgreSQL recomputes it anyway) while SUM(k) is folded and
+        # needs the non-NULL count of k: dropping the natively recomputed
+        # aggregate's counter must not drop the one they share.
+        view = "CREATE VIEW v AS SELECT g, VAR_POP(k) AS vk, SUM(k) AS sk, COUNT(*) AS c FROM t GROUP BY g;"
+        for dialect, version, ty, tt in self.CASES:
+            with self.subTest(dialect=dialect.value, version=version, tt=tt):
+                plan = _plan(dialect, version, view, _SCHEMA.format(ty=ty), tt=tt)
+                backing = sqlglot.parse_one(
+                    plan.backing_table_ddl, read="postgres" if dialect == Dialect.POSTGRES else "mysql"
+                )
+                counters = {
+                    c.name for c in backing.find_all(sqlglot.exp.ColumnDef) if c.name.startswith("__mv_cnt_")
+                }
+                self.assertEqual(len(counters), 1, counters)
+                body = "\n".join(plan.trigger_ddls)
+                self.assertIn(counters.pop(), body)
 
     def test_recompute_is_a_separate_statement_after_the_fold(self) -> None:
         for dialect, version, ty, tt in self.CASES:

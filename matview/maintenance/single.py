@@ -1469,25 +1469,32 @@ class Tier1SingleMixin(MixinHost):
         if count_star_alias is None:
             col_defs_sql.append(f"{row_count_col} {self._int_type()} NOT NULL DEFAULT 0")
 
+        counted_funcs = (
+            AggFunc.SUM,
+            AggFunc.AVG,
+            AggFunc.VAR_POP,
+            AggFunc.VAR_SAMP,
+            AggFunc.STDDEV_POP,
+            AggFunc.STDDEV_SAMP,
+            AggFunc.BIT_XOR,
+            AggFunc.BOOL_AND,
+            AggFunc.BOOL_OR,
+        )
         aux_idx = 0
         for item in work_items:
             if not item.is_aggregate or item.agg_func is None:
                 continue
             ekey = _expr_key(item)
             safe_id = _sanitize_ident(item.alias)
-            if item.agg_func in (
-                AggFunc.SUM,
-                AggFunc.AVG,
-                AggFunc.VAR_POP,
-                AggFunc.VAR_SAMP,
-                AggFunc.STDDEV_POP,
-                AggFunc.STDDEV_SAMP,
-                AggFunc.BIT_XOR,
-                AggFunc.BOOL_AND,
-                AggFunc.BOOL_OR,
-            ) or (item.agg_func == AggFunc.COUNT_STAR and item.filter_where):
+            if item.agg_func in counted_funcs or (item.agg_func == AggFunc.COUNT_STAR and item.filter_where):
                 if item.agg_func == AggFunc.COUNT_STAR and item.filter_where:
                     col_nonnull_count_map[ekey] = self._q(item.alias)
+                elif not item.is_distinct and self._pgmy_native_recompute_item(item):
+                    # Natively recomputed from the group's rows after the lock
+                    # (PostgreSQL/MySQL/MariaDB): no running non-NULL count is
+                    # read. A folded aggregate over the same expression still
+                    # allocates the shared counter when the loop reaches it.
+                    pass
                 elif ekey not in col_nonnull_count_map:
                     # For an unfiltered, non-distinct NOT NULL base column on a
                     # single-table view, COUNT(col) == COUNT(*): reuse the
@@ -3630,6 +3637,22 @@ class Tier1SingleMixin(MixinHost):
             values=values,
             extras=extras,
         )
+        # The PostgreSQL statement emitter treats sum_map entries as
+        # algebraic state and requires a matching non-NULL counter. A native
+        # recompute SUM is instead populated by the post-lock recompute
+        # statement, so its visible output column must not be registered as
+        # hidden sum state here.
+        native_recompute_sum_keys = {
+            expr_key_fn(item)
+            for item in work_items
+            if item.agg_func == AggFunc.SUM
+            and not item.is_distinct
+            and self._pgmy_native_recompute_item(item)
+        }
+        pg_sum_map = {
+            ekey: sum_col for ekey, sum_col in col_sum_map.items()
+            if ekey not in native_recompute_sum_keys
+        }
         spec = PgAggregateSpec(
             mv_table=mv_table,
             row_count_col=row_count_col,
@@ -3638,7 +3661,7 @@ class Tier1SingleMixin(MixinHost):
             has_nullable_grp=self._has_nullable_group_col(),
             pk_cols=self._tier1_pk_cols(),
             nonnull_map=col_nonnull_count_map,
-            sum_map=col_sum_map,
+            sum_map=pg_sum_map,
             sum2_map=col_sum2_map,
             tcnt_map=col_true_cnt_map,
             distinct_aux=distinct_aux_tables,
