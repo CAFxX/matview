@@ -1304,6 +1304,7 @@ class Tier1SingleMixin(MixinHost):
         # Keep the existing group indexes for multi-column keys and other shapes.
         redundant_single_nullable_pg_key = (
             self.dialect == Dialect.POSTGRES
+            and self.engine_version.supports_pg_nulls_not_distinct
             and len(grp_exprs) == 1
             and can_pg15_unique_nnd
         )
