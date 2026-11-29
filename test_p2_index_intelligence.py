@@ -358,5 +358,30 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         self._run_live_engine_index_roundtrip(dsn, ms.Dialect.MYSQL)
 
 
+    def test_postgres_single_nullable_group_key_omits_redundant_unique_index(self) -> None:
+        schema_sql = """
+        CREATE TABLE events (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER NOT NULL);
+        """
+        view_sql = """
+        CREATE VIEW mv_region_total AS
+        SELECT region, SUM(amount) AS total
+        FROM events
+        GROUP BY region;
+        """
+        plan = ms.generate_materialized_view(
+            schema_sql, view_sql, dialect=ms.Dialect.POSTGRES
+        )
+
+        # The backing-table primary key remains the maintenance conflict target.
+        self.assertIn("__mv_pk", plan.render_sql_script())
+        # No secondary index is required for maintenance: generated writes use
+        # __mv_pk, not the nullable exposed group column.
+        self.assertFalse(
+            any("__grp" in ddl or "NULLS NOT DISTINCT" in ddl.upper()
+                for ddl in plan.index_ddls),
+            plan.index_ddls,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
