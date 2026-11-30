@@ -231,6 +231,63 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         )
         self.assertEqual(plan_my.recommended_base_indexes, [])
 
+    def test_mysql_tier2_single_table_store_uses_natural_group_primary_key(self) -> None:
+        view_sql = """
+        CREATE VIEW mv_order_ids AS
+        SELECT tenant_id, region_id, GROUP_CONCAT(id ORDER BY id) AS order_ids
+        FROM orders
+        GROUP BY tenant_id, region_id;
+        """
+        nonnull_schema = """
+        CREATE TABLE orders (
+            id BIGINT PRIMARY KEY,
+            tenant_id BIGINT NOT NULL,
+            region_id INTEGER NOT NULL
+        );
+        """
+        plan = ms.generate_materialized_view(
+            nonnull_schema, view_sql, dialect=ms.Dialect.MYSQL
+        )
+        self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        self.assertIn(
+            "PRIMARY KEY (`tenant_id`, `region_id`)",
+            plan.backing_table_ddl or "",
+        )
+        self.assertFalse(
+            any("__grp" in ddl for ddl in plan.index_ddls),
+            f"The natural PK makes the duplicate composite group index redundant: {plan.index_ddls}",
+        )
+
+        # A nullable group key is not a valid MySQL primary key. Keep the
+        # existing unique-group index strategy instead of silently changing
+        # GROUP BY's NULL semantics.
+        nullable_schema = """
+        CREATE TABLE orders (
+            id BIGINT PRIMARY KEY,
+            tenant_id BIGINT NOT NULL,
+            region_id INTEGER
+        );
+        """
+        nullable_plan = ms.generate_materialized_view(
+            nullable_schema, view_sql, dialect=ms.Dialect.MYSQL
+        )
+        self.assertNotIn("PRIMARY KEY (`tenant_id`, `region_id`)", nullable_plan.backing_table_ddl or "")
+        self.assertTrue(any("__grp" in ddl for ddl in nullable_plan.index_ddls))
+
+        # Variable-width keys are kept on the established path until their
+        # encoded maximum byte length can be proven within InnoDB's limit.
+        varchar_schema = """
+        CREATE TABLE orders (
+            id BIGINT PRIMARY KEY,
+            tenant_id BIGINT NOT NULL,
+            region_id VARCHAR(32) NOT NULL
+        );
+        """
+        varchar_plan = ms.generate_materialized_view(
+            varchar_schema, view_sql, dialect=ms.Dialect.MYSQL
+        )
+        self.assertNotIn("PRIMARY KEY (`tenant_id`, `region_id`)", varchar_plan.backing_table_ddl or "")
+
     def test_auto_indexes_on_distinct_aux_table_and_backing_tables(self) -> None:
         schema_sql = """
         CREATE TABLE orders (
