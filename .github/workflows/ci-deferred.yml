@@ -35,10 +35,11 @@ name: CI — Deferred Compatibility Sweep
 # - SQLite3MC and sqlean are periodic SQLite-build smoke checks. The current
 #   suite does not verify cipher correctness or sqlean-specific extension APIs.
 #   Both rows must pass: no row is allowed to fail. sqlean's bundled stats
-#   extension defines its own VAR_*/STDDEV_* (a single-row sample statistic is
-#   0.0, not NULL; streaming accumulation), which differ from the engine-neutral
-#   exact definition matview maintains on SQLite. A view using them on a
-#   connection that really exposes them (detected by probing the functions on known values)
+#   extension defines its own VAR_*/STDDEV_* (streaming Welford accumulation;
+#   before sqlean.py 3.54 also 0.0, not NULL, for a single-row sample statistic),
+#   which differ from the engine-neutral exact definition matview maintains on
+#   SQLite. A view using them on a connection that really exposes them (detected
+#   by probing the functions on known values, including a rounding-sensitive input)
 #   is REFUSED at registration, not bypassable by ignore_limitations. The lane
 #   verifies the refusal natively (the harness skips such views after asserting
 #   the refusal and that the override does not bypass it) and

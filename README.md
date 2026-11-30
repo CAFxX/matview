@@ -577,12 +577,14 @@ Support levels used here:
 - Best-effort: SQLite3 Multiple Ciphers and sqlean run the main suite nightly as
   SQLite builds; cipher and extension functionality is not tested. The sqlean
   lane must pass. sqlean's own `VAR_*`/`STDDEV_*` functions differ from the
-  engine-neutral exact definition (a single-value sample statistic is `0.0` in
-  sqlean and NULL in matview; rounding also differs), so a view using them on a
-  connection that really exposes them (detected by probing the functions on known values, whatever the driver)
+  engine-neutral exact definition (their running accumulation rounds differently;
+  before sqlean.py 3.54 a single-value sample statistic was also `0.0` in sqlean
+  and NULL in matview), so a view using them on a connection that really exposes
+  them (detected by probing the functions on known values, including a
+  rounding-sensitive input, whatever the driver)
   is refused at registration, and `ignore_limitations` does not bypass it (so is a
   connection that cannot be probed, for a view that uses them). "Accepted" means
-  "conforms on the probe inputs" (exactly representable values), not "bit-exact":
+  "conforms on the probe inputs" (1..5, one value, no value, and 0.1, 0.2, 0.3), not "bit-exact":
   SQLite VAR/STDDEV maintenance is not yet bit-exact on arbitrary data. See
   [sqlean Native Statistical Aggregates (MVs Diverge From sqlean's Own VAR/STDDEV)](TODO.md). Products not
   listed in the matrix (for example other PostgreSQL or MySQL forks) are

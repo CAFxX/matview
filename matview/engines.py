@@ -476,16 +476,24 @@ def parse_engine_version(
 
 SQLITE_STATISTICAL_FUNCTIONS: Tuple[str, ...] = ("var_pop", "var_samp", "stddev_pop", "stddev_samp")
 
-# name -> (aggregate over 1..5, over one row, over no row): the exact definition
-# (population variance of 1..5 is 2, sample variance 2.5, both exactly
+# name -> (aggregate over 1..5, over one row, over 0.1, 0.2, 0.3 in that order):
+# the exact definition, i.e. the correctly rounded statistic of the exact
+# values (population variance of 1..5 is 2, sample variance 2.5, both exactly
 # representable; a sample statistic of one value is NULL, a population one is 0;
-# nothing aggregated is NULL). sqlean's stats, for one, return 0.0 for the
-# statistic of one value (sample) and of no value.
+# nothing aggregated is NULL). The third input separates the exact definition
+# from a running (Welford) accumulation that agrees on the first two: sqlean's
+# stats (since sqlean.py 3.54 also NULL for one sample value and for no value)
+# round 0.1, 0.2, 0.3 to the values below minus a few ulps, while the textbook
+# two-pass evaluation rounds to the exact ones. The values are spelled as
+# quotients of integers in the probe SQL (correctly rounded IEEE division) so
+# the probe does not depend on the engine's decimal-literal parsing;
+# test_p1_engine_codegen verifies them against a rational reference.
+_SQLITE_STATISTICS_ROUNDING_PROBE = "SELECT 1 / 10.0 AS x UNION ALL SELECT 2 / 10.0 UNION ALL SELECT 3 / 10.0"
 _SQLITE_STATISTICS_EXPECTED = {
-    "var_pop": (2.0, 0.0),
-    "var_samp": (2.5, None),
-    "stddev_pop": (math.sqrt(2.0), 0.0),
-    "stddev_samp": (math.sqrt(2.5), None),
+    "var_pop": (2.0, 0.0, 0.006666666666666665),
+    "var_samp": (2.5, None, 0.009999999999999998),
+    "stddev_pop": (math.sqrt(2.0), 0.0, 0.0816496580927726),
+    "stddev_samp": (math.sqrt(2.5), None, 0.09999999999999999),
 }
 
 
@@ -517,7 +525,7 @@ def probe_sqlite_statistics(conn: Any) -> Tuple[frozenset[str], bool]:
         return frozenset(), False
     found = set()
     try:
-        for name, (expected_many, expected_one) in _SQLITE_STATISTICS_EXPECTED.items():
+        for name, (expected_many, expected_one, expected_rounding) in _SQLITE_STATISTICS_EXPECTED.items():
             try:
                 cur.execute(f"SELECT {name}(x) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 "
                             "UNION ALL SELECT 4 UNION ALL SELECT 5)")
@@ -526,18 +534,25 @@ def probe_sqlite_statistics(conn: Any) -> Tuple[frozenset[str], bool]:
                 one = cur.fetchone()
                 cur.execute(f"SELECT {name}(x) FROM (SELECT 1 AS x) WHERE 0")
                 none = cur.fetchone()
+                cur.execute(f"SELECT {name}(x) FROM ({_SQLITE_STATISTICS_ROUNDING_PROBE})")
+                rounding = cur.fetchone()
             except Exception as exc:
                 if "no such function" in str(exc).lower():
                     continue
                 found.add(name)
                 continue
-            if not all(isinstance(r, (tuple, list)) and len(r) == 1 for r in (many, one)):
+            if not all(isinstance(r, (tuple, list)) and len(r) == 1 for r in (many, one, rounding)):
                 # Not a SQL result (a stub/mock connection): cannot be probed.
                 return frozenset(found), False
             # An aggregate over no row still yields one row; no row at all means
             # a scalar function of that name.
-            got = (many[0], one[0], none[0] if isinstance(none, (tuple, list)) and len(none) == 1 else "<no row>")
-            if got != (expected_many, expected_one, None) or not all(
+            got = (
+                many[0],
+                one[0],
+                none[0] if isinstance(none, (tuple, list)) and len(none) == 1 else "<no row>",
+                rounding[0],
+            )
+            if got != (expected_many, expected_one, None, expected_rounding) or not all(
                 isinstance(v, float) or v is None for v in got
             ):
                 found.add(name)

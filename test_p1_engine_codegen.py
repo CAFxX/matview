@@ -2545,6 +2545,95 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         conn.create_function("stddev_pop", 1, lambda x: 1 / 0)
         self.assertEqual(probe(conn), frozenset({"stddev_pop"}))
 
+    @staticmethod
+    def _welford(kind: str) -> type:
+        """sqlean.py >= 3.54's stats algorithm (it reproduces sqlean's results
+        bit for bit): NULL for a sample statistic of one value and for no value,
+        so it agrees with the exact definition on 1..5 and on one value, but its
+        running accumulation rounds differently on other inputs."""
+        sample = kind.endswith("samp")
+        root = kind.startswith("stddev")
+
+        class Welford:
+            def __init__(self) -> None:
+                self.n, self.mean, self.m2 = 0, 0.0, 0.0
+
+            def step(self, x) -> None:
+                if x is not None:
+                    self.n += 1
+                    delta = float(x) - self.mean
+                    self.mean += delta / self.n
+                    self.m2 += delta * (float(x) - self.mean)
+
+            def finalize(self):
+                if self.n < (2 if sample else 1):
+                    return None
+                var = self.m2 / (self.n - 1 if sample else self.n)
+                return math.sqrt(var) if root else var
+
+        return Welford
+
+    def test_probe_flags_a_running_accumulation_that_agrees_on_exact_inputs(self) -> None:
+        """Regression (deferred sqlean lane, sqlean.py 3.54.1.0): sqlean's stats
+        started returning NULL for one sample value and for no value, so the probe
+        on 1..5 / one value no longer told them apart while the MV still diverged
+        from the view (VAR_POP of 0.1, 0.2, 0.5: live 0.02888888888888889). The
+        rounding-sensitive probe input flags every function."""
+        from matview.engines import probe_sqlite_nonstandard_statistics as probe
+
+        conn = self._connect(None)
+        for name in self.STAT_NAMES:
+            conn.create_aggregate(name, 1, self._welford(name))  # pyright: ignore[reportArgumentType]  # sqlite3 aggregate protocol
+        for name, many, one in (
+            ("var_pop", 2.0, 0.0), ("var_samp", 2.5, None),
+            ("stddev_pop", math.sqrt(2.0), 0.0), ("stddev_samp", math.sqrt(2.5), None),
+        ):
+            # It does agree on the earlier probe points ...
+            self.assertEqual(
+                conn.execute(f"SELECT {name}(column1) FROM (VALUES (1), (2), (3), (4), (5))").fetchone(), (many,)
+            )
+            self.assertEqual(conn.execute(f"SELECT {name}(column1) FROM (VALUES (1))").fetchone(), (one,))
+            self.assertEqual(conn.execute(f"SELECT {name}(column1) FROM (VALUES (1)) WHERE 0").fetchone(), (None,))
+        # ... and is still flagged.
+        self.assertEqual(probe(conn), frozenset(self.STAT_NAMES))
+
+    def test_rounding_probe_expectations_are_the_correctly_rounded_statistics(self) -> None:
+        """The probe's expected values are the exact definition (computed here
+        from a rational reference, independent of the probe), and the probe
+        input evaluates to exactly 0.1, 0.2, 0.3 on SQLite."""
+        from fractions import Fraction
+
+        from matview.engines import _SQLITE_STATISTICS_EXPECTED, _SQLITE_STATISTICS_ROUNDING_PROBE
+
+        conn = self._connect(None)
+        self.assertEqual(conn.execute(_SQLITE_STATISTICS_ROUNDING_PROBE).fetchall(), [(0.1,), (0.2,), (0.3,)])
+
+        def correctly_rounded_sqrt(q: Fraction) -> float:
+            r = math.sqrt(float(q))
+            for cand in (math.nextafter(r, 0), r, math.nextafter(r, math.inf)):
+                lo = (Fraction(math.nextafter(cand, 0)) + Fraction(cand)) / 2
+                hi = (Fraction(cand) + Fraction(math.nextafter(cand, math.inf))) / 2
+                if lo * lo < q < hi * hi:
+                    return cand
+            raise AssertionError(q)
+
+        xs = [Fraction(0.1), Fraction(0.2), Fraction(0.3)]
+        mean = sum(xs) / 3
+        ss = sum((x - mean) ** 2 for x in xs)
+        exact = {
+            "var_pop": float(ss / 3),
+            "var_samp": float(ss / 2),
+            "stddev_pop": correctly_rounded_sqrt(ss / 3),
+            "stddev_samp": correctly_rounded_sqrt(ss / 2),
+        }
+        self.assertEqual({k: v[2] for k, v in _SQLITE_STATISTICS_EXPECTED.items()}, exact)
+        # The input separates the definitions: a running accumulation misses every one.
+        for name in self.STAT_NAMES:
+            agg = self._welford(name)()
+            for x in (0.1, 0.2, 0.3):
+                agg.step(x)
+            self.assertNotEqual(agg.finalize(), exact[name], name)
+
     def test_every_detection_path_flags_the_connection(self) -> None:
         """Pinned versions, wrappers and subclasses of a driver connection, and
         extensions loaded into a stock connection (simulated by registering the
@@ -2639,14 +2728,16 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
 
     def test_probe_checks_every_result_aspect(self) -> None:
         """Conforming everywhere except one aspect: the empty-set result (an
-        aggregate that yields 0.0 for no row, as sqlean's do; a Python UDF
-        cannot, so a scripted connection supplies it) and the result type (an
-        integer where the exact definition is a float)."""
+        aggregate that yields 0.0 for no row, as sqlean's did before 3.54; a
+        Python UDF cannot, so a scripted connection supplies it), the result
+        type (an integer where the exact definition is a float) and the
+        rounding of the rounding-sensitive input."""
+        from matview.engines import _SQLITE_STATISTICS_EXPECTED, _SQLITE_STATISTICS_ROUNDING_PROBE
         from matview.engines import probe_sqlite_nonstandard_statistics as probe
 
         class Scripted:
-            def __init__(self, many, one, none) -> None:
-                self.answers = {"many": many, "one": one, "none": none}
+            def __init__(self, many, one, none, rounding) -> None:
+                self.answers = {"many": many, "one": one, "none": none, "rounding": rounding}
 
             def cursor(self):
                 answers = self.answers
@@ -2657,6 +2748,8 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
                     def execute(self, sql):
                         if sql.endswith("WHERE 0"):
                             key = "none"
+                        elif _SQLITE_STATISTICS_ROUNDING_PROBE in sql:
+                            key = "rounding"
                         elif "UNION ALL" in sql:
                             key = "many"
                         else:
@@ -2671,8 +2764,10 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         exact = {"var_pop": (2.0, 0.0), "var_samp": (2.5, None), "stddev_pop": (math.sqrt(2.0), 0.0),
                  "stddev_samp": (math.sqrt(2.5), None)}
 
-        def run(name, many, one, none):
-            conn = Scripted(many, one, none)
+        def run(name, many, one, none, rounding=None):
+            if rounding is None:
+                rounding = _SQLITE_STATISTICS_EXPECTED[name][2]
+            conn = Scripted(many, one, none, rounding)
             # Only `name` is defined: the others report no such function.
             cur_factory = conn.cursor
 
@@ -2696,6 +2791,10 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         self.assertEqual(run("var_samp", many, one, None), frozenset())
         self.assertEqual(run("var_samp", many, one, 0.0), frozenset({"var_samp"}))  # empty set
         self.assertEqual(run("var_samp", 2, one, None), frozenset({"var_samp"}))  # int, not float
+        rounded = _SQLITE_STATISTICS_EXPECTED["var_samp"][2]
+        self.assertEqual(  # one ulp off on the rounding-sensitive input
+            run("var_samp", many, one, None, math.nextafter(rounded, 0)), frozenset({"var_samp"})
+        )
         self.assertEqual(run("var_pop", 2.0, 0, None), frozenset({"var_pop"}))
 
     def test_unprobeable_connection_is_not_assumed_exact(self) -> None:
