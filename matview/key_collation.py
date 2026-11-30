@@ -269,11 +269,12 @@ def _mysql_derive(node: E.Expr, resolve: ColumnResolver) -> KeyClass:
 
 _MARIADB_AI_CS_RE = re.compile(r"uca1400_(?:[a-z0-9]+_)*ai_cs$")
 _MARIADB_PAD_MULTILEVEL_RE = re.compile(r"uca1400_(?:[a-z0-9]+_)*(?:as_ci|as_cs)$")
+_MARIADB_CZECH_CS_RE = re.compile(r"(?:cp[0-9]+|latin[0-9]+)_czech_cs$")
 
 
 def mysql_collation_has_unsound_weights(name: str) -> bool:
     """True for MariaDB collations whose equality is not the equality of the
-    (pad-normalised) weight string: ``uca1400_*_ai_cs`` (``'a' = 'á'`` while the
+    (pad-normalised) weight string: ``*_czech_cs`` (Czech contractions / expansions are not represented faithfully), ``uca1400_*_ai_cs`` (``'a' = 'á'`` while the
     weight strings differ), the PAD SPACE multi-level ``uca1400_*_as_ci/_as_cs``
     (pad weights are spread over the levels) and ``*_thai_520_w2``. Measured natively
     on MariaDB 11.8 over every collation of the utf8mb4, utf8mb3, latin1, ucs2, utf16
@@ -282,6 +283,7 @@ def mysql_collation_has_unsound_weights(name: str) -> bool:
     n = (name or "").lower()
     return (
         "thai_520_w2" in n
+        or bool(_MARIADB_CZECH_CS_RE.search(n))
         or bool(_MARIADB_AI_CS_RE.search(n))
         or ("nopad" not in n and bool(_MARIADB_PAD_MULTILEVEL_RE.search(n)))
     )
