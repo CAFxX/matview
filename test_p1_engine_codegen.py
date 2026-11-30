@@ -14,6 +14,9 @@ from dataclasses import replace
 from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+import sqlglot
+from sqlglot import exp
+
 from test_matview_sync import FLOAT_OPT_IN, pin_native_plan
 from matview_sync import (
     Dialect,
@@ -28,6 +31,25 @@ from matview_sync import (
     parse_table_schema,
 )
 from matview.diagnostics import Strategy
+
+
+def _pg_distinct_aux_ddls(ddls: list[str]) -> list[str]:
+    """The DISTINCT auxiliary CREATE TABLE statements (by table name, from the sqlglot AST)."""
+    out = []
+    for ddl in ddls:
+        table = sqlglot.parse_one(ddl, read="postgres").find(exp.Table)
+        if table is not None and table.name.startswith("__matview_dist_"):
+            out.append(ddl)
+    return out
+
+
+def _pg_fillfactor(ddl: str) -> Optional[int]:
+    """The fillfactor storage parameter of a PostgreSQL CREATE TABLE, from the sqlglot AST."""
+    props = sqlglot.parse_one(ddl, read="postgres").args.get("properties")
+    for prop in props.expressions if props is not None else ():
+        if isinstance(prop, exp.Property) and prop.name.lower() == "fillfactor":
+            return int(prop.args["value"].name)
+    return None
 
 
 class TestPostgresVarianceNullifGuards(unittest.TestCase):
@@ -402,11 +424,11 @@ class TestPostgresMergeAndFillfactor(unittest.TestCase):
         self.assertIn("WHEN MATCHED THEN", pop_sql)
         self.assertIn("WHEN NOT MATCHED THEN", pop_sql)
 
-    def test_postgres_fillfactor_on_backing_tables_only(self):
-        """WITH (fillfactor = 80) is applied to backing store tables, NOT aux tables or readonly views."""
+    def test_postgres_fillfactor_on_backing_and_distinct_aux_tables(self):
+        """Mutable backing and DISTINCT auxiliary tables share the configured fillfactor."""
         schema_sql = "CREATE TABLE items (id INT PRIMARY KEY, grp INT, tag VARCHAR(32));"
         schemas = parse_table_schema(schema_sql)
-        # View with distinct aggregate produces both backing table and distinct auxiliary table
+        # View with DISTINCT aggregate produces both backing and auxiliary tables.
         view_sql = "CREATE VIEW mv_items AS SELECT grp, COUNT(DISTINCT tag) AS d_cnt FROM items GROUP BY grp;"
 
         plan = generate_materialized_view(
@@ -417,12 +439,11 @@ class TestPostgresMergeAndFillfactor(unittest.TestCase):
             pg_fillfactor=80,
         )
 
-        # Backing table must have fillfactor = 80
-        self.assertIn("WITH (fillfactor = 80)", plan.backing_table_ddl)
-        # Auxiliary tables must NOT have fillfactor
-        for aux_ddl in plan.auxiliary_table_ddls:
-            self.assertNotIn("fillfactor", aux_ddl, f"Aux table should not have fillfactor: {aux_ddl}")
-        # Reader view must NOT have fillfactor
+        self.assertEqual(_pg_fillfactor(plan.backing_table_ddl), 80)
+        self.assertTrue(_pg_distinct_aux_ddls(plan.auxiliary_table_ddls))
+        for aux_ddl in _pg_distinct_aux_ddls(plan.auxiliary_table_ddls):
+            self.assertEqual(_pg_fillfactor(aux_ddl), 80, f"Aux table should have fillfactor: {aux_ddl}")
+        # Reader view is a view, not a mutable heap table.
         self.assertNotIn("fillfactor", plan.reader_view_ddl or "")
 
     def test_postgres_configurable_fillfactor(self):
@@ -436,7 +457,7 @@ class TestPostgresMergeAndFillfactor(unittest.TestCase):
             dialect=Dialect.POSTGRES,
             pg_fillfactor=90, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
-        self.assertIn("WITH (fillfactor = 90)", plan90.backing_table_ddl)
+        self.assertEqual(_pg_fillfactor(plan90.backing_table_ddl), 90)
 
         # Disabled via None
         plan_none = generate_materialized_view(
@@ -445,7 +466,38 @@ class TestPostgresMergeAndFillfactor(unittest.TestCase):
             dialect=Dialect.POSTGRES,
             pg_fillfactor=None, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
-        self.assertNotIn("fillfactor", plan_none.backing_table_ddl)
+        self.assertIsNone(_pg_fillfactor(plan_none.backing_table_ddl))
+
+        # DISTINCT auxiliary tables are updated in place too: leave page space
+        # for __ref_cnt updates, using the same setting as the main backing store.
+        distinct_sql = (
+            "CREATE VIEW mv_distinct AS "
+            "SELECT category, COUNT(DISTINCT metric) AS distinct_metrics "
+            "FROM events GROUP BY category;"
+        )
+        plan_distinct = generate_materialized_view(
+            self.schemas,
+            distinct_sql,
+            dialect=Dialect.POSTGRES,
+            pg_fillfactor=90,
+            ignore_limitations=True,
+            accept_limitations=FLOAT_OPT_IN,
+        )
+        self.assertTrue(_pg_distinct_aux_ddls(plan_distinct.auxiliary_table_ddls))
+        for ddl in _pg_distinct_aux_ddls(plan_distinct.auxiliary_table_ddls):
+            self.assertEqual(_pg_fillfactor(ddl), 90)
+
+        plan_distinct_none = generate_materialized_view(
+            self.schemas,
+            distinct_sql,
+            dialect=Dialect.POSTGRES,
+            pg_fillfactor=None,
+            ignore_limitations=True,
+            accept_limitations=FLOAT_OPT_IN,
+        )
+        self.assertTrue(_pg_distinct_aux_ddls(plan_distinct_none.auxiliary_table_ddls))
+        for ddl in _pg_distinct_aux_ddls(plan_distinct_none.auxiliary_table_ddls):
+            self.assertIsNone(_pg_fillfactor(ddl))
 
 
 class TestSQLiteWithoutRowidAndReturning(unittest.TestCase):
