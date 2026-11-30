@@ -289,6 +289,86 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_auxiliary_state_is_minimal_and_never_exposed_by_reader_view(self) -> None:
+        schema_sql = """
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            tenant_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL
+        );
+        """
+        ordinary_view = """
+        CREATE VIEW mv_order_totals AS
+        SELECT tenant_id, COUNT(*) AS order_count, SUM(amount) AS total_amount
+        FROM orders
+        GROUP BY tenant_id;
+        """
+        distinct_view = """
+        CREATE VIEW mv_distinct_customers AS
+        SELECT tenant_id, COUNT(DISTINCT customer_id) AS customer_count
+        FROM orders
+        GROUP BY tenant_id;
+        """
+
+        ordinary = ms.generate_materialized_view(
+            schema_sql, ordinary_view, dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual(ordinary.auxiliary_table_ddls, [])
+        self.assertEqual(ordinary.auxiliary_table_names, [])
+        self.assertIsNotNone(ordinary.reader_view_ddl)
+
+        distinct = ms.generate_materialized_view(
+            schema_sql, distinct_view, dialect=ms.Dialect.SQLITE
+        )
+        self.assertTrue(distinct.auxiliary_table_ddls)
+        self.assertTrue(distinct.auxiliary_table_names)
+        self.assertIsNotNone(distinct.reader_view_ddl)
+        reader_sql = distinct.reader_view_ddl or ""
+        for aux_name in distinct.auxiliary_table_names:
+            self.assertNotIn(aux_name.lower(), reader_sql.lower())
+        self.assertNotIn("__matview_dist_", reader_sql.lower())
+
+        # Check the actual public schema and values, not just generated SQL:
+        # auxiliary reference-count rows must remain an implementation detail.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(schema_sql)
+            conn.executemany(
+                "INSERT INTO orders VALUES (?, ?, ?, ?)",
+                [(1, 7, 101, 10), (2, 7, 101, 20), (3, 7, 102, 30)],
+            )
+            conn.commit()
+            mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.SQLITE)
+            mgr.register_view(ordinary_view)
+            mgr.register_view(distinct_view)
+
+            public_columns = [
+                row[1] for row in conn.execute("PRAGMA table_info(mv_distinct_customers)")
+            ]
+            self.assertEqual(public_columns, ["tenant_id", "customer_count"])
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_distinct_customers").fetchall(),
+                [(7, 2)],
+            )
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_order_totals").fetchall(),
+                [(7, 3, 60)],
+            )
+            exposed_objects = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'view'"
+                )
+            }
+            self.assertIn("mv_distinct_customers", exposed_objects)
+            self.assertNotIn(
+                next(iter(distinct.auxiliary_table_names)),
+                exposed_objects,
+            )
+        finally:
+            conn.close()
+
     def _run_live_engine_index_roundtrip(self, dsn: str, dialect: ms.Dialect) -> None:
         # Use the project's DSN normalization so the declared drivers
         # (psycopg2 / PyMySQL) are selected; a bare postgresql:// or mysql://
