@@ -1293,6 +1293,7 @@ class Tier2Mixin(MixinHost):
                 if (
                     c_def is None
                     or not c_def.not_null
+                    or c_def.generated
                     or not re.match(
                         r"^(?:TINYINT|SMALLINT|MEDIUMINT|INT(?:EGER)?|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|BOOL|BOOLEAN)\b",
                         storage_type.strip(),
