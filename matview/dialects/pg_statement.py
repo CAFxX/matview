@@ -191,6 +191,7 @@ _FOLDED_AGGS = (
     AggFunc.MAX,
     AggFunc.BIT_AND,
     AggFunc.BIT_OR,
+    AggFunc.BIT_XOR,
     AggFunc.BOOL_AND,
     AggFunc.BOOL_OR,
 )
@@ -1143,6 +1144,26 @@ class PgStatementMaintenanceMixin(MixinHost):
                     f"ELSE ({mv}.{col} {op} EXCLUDED.{col}) END",
                 )
                 bitwise_recompute.append(it)
+            elif fn == AggFunc.BIT_XOR:
+                nn = spec.nonnull_map.get(vk)
+                if nn is None:
+                    always_recompute.append(it)
+                    add(it.alias, "NULL", f"{mv}.{col}")
+                else:
+                    # XOR is its own inverse, so retractions and insertions
+                    # use the same delta fold. The non-NULL count is still
+                    # needed to distinguish an empty aggregate (NULL) from
+                    # the valid XOR result 0.
+                    qn = q(nn)
+                    new_cnt = f"({mv}.{qn} + EXCLUDED.{qn})"
+                    add(
+                        it.alias,
+                        f"BIT_XOR({val})",
+                        f"CASE WHEN {new_cnt} <= 0 THEN NULL "
+                        f"WHEN EXCLUDED.{col} IS NULL THEN {mv}.{col} "
+                        f"WHEN {mv}.{col} IS NULL THEN EXCLUDED.{col} "
+                        f"ELSE ({mv}.{col} # EXCLUDED.{col}) END",
+                    )
             else:  # BOOL_AND / BOOL_OR
                 nn = spec.nonnull_map.get(vk)
                 tc = spec.tcnt_map.get(vk)

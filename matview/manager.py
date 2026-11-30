@@ -154,7 +154,9 @@ from .sql_frontend import (
 #     raising (certain value, or an exact scan-order replay); a raising group
 #     stores TOTAL plus a raise flag (single table; join/UNION ALL: a RAISE
 #     marker) and the reader view raises "integer overflow".
-MATVIEW_GENERATOR_VERSION = "26"
+# 27: PostgreSQL statement triggers fold BIT_XOR from the transition deltas
+#     instead of recomputing the group after a retraction.
+MATVIEW_GENERATOR_VERSION = "27"
 
 
 def _definition_digest(select_sql: str) -> str:
