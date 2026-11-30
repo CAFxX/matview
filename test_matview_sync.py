@@ -5149,17 +5149,27 @@ class SqleanStatisticsRefusalNativeTests(unittest.TestCase):
             (g, (vp, ss))
             for g, vp, ss in conn.execute("SELECT g, VAR_POP(v), STDDEV_SAMP(v) FROM t GROUP BY g")
         )
-        # (a) a sample statistic of one value is NULL in the SQL standard.
-        self.assertEqual(live["b"], (0.0, 0.0))
-        # (a') ... and so is a statistic of no value.
+        # (a) sqlean.py >= 3.54 aligned with the SQL standard here: a sample
+        # statistic of one value is NULL (earlier releases returned 0.0) ...
+        self.assertEqual(live["b"], (0.0, None))
+        # (a') ... and so is a statistic of no value (earlier releases: 0.0).
         self.assertEqual(
-            conn.execute("SELECT VAR_POP(v), STDDEV_SAMP(v) FROM t WHERE 0").fetchone(), (0.0, 0.0)
+            conn.execute("SELECT VAR_POP(v), STDDEV_SAMP(v) FROM t WHERE 0").fetchone(), (None, None)
         )
         # (b) the streaming accumulation is not the correctly rounded variance.
         values = [Fraction(0.1), Fraction(0.2), Fraction(0.5)]
         mean = sum(values) / 3
         exact = float(sum((x - mean) ** 2 for x in values) / 3)
         self.assertNotEqual(live["a"][0], exact)
+        # (b') ... and every function misses the exact definition on the probe's
+        # rounding-sensitive input, which is what still flags them since (a)
+        # stopped doing so.
+        from matview.engines import _SQLITE_STATISTICS_EXPECTED, _SQLITE_STATISTICS_ROUNDING_PROBE
+
+        for name, (_, _, expected) in _SQLITE_STATISTICS_EXPECTED.items():
+            got = conn.execute(f"SELECT {name}(x) FROM ({_SQLITE_STATISTICS_ROUNDING_PROBE})").fetchone()[0]
+            self.assertIsInstance(got, float, name)
+            self.assertNotEqual(got, expected, name)
 
 
 class TestGeneratorAndManagerCodePaths(unittest.TestCase):
