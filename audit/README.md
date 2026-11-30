@@ -39,6 +39,10 @@ must expand schema-aware generation and measure structural coverage.
 Never collapse these into "tested". A SQL parser accepting a query is not
 evidence of planner support or correct native maintenance.
 
+## Corpus sanity tests
+
+`tests/audit/test_corpus.py` validates manifest integrity, executes every workload declared for SQLite against the shared fixture using native SQLite, and specifically asserts that the `NOT IN` seed contains a NULL-producing subquery. These checks validate seed executability only; they do not claim matview compilation, incremental maintenance, or exact-oracle coverage.
+
 ## Entry points
 
 Read `AGENTS.md` and the skill first. Existing focused entry points include:
