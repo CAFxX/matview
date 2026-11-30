@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-import re
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
+from sqlglot.tokenizer_core import TokenizerCore
 
 from .engines import (
     AggFunc,
@@ -19,8 +19,6 @@ from .engines import (
     EngineSubdialect,
     EngineVersion,
     UnsupportedMaterializedViewError,
-    _IDENT_TOKEN_PATTERN,
-    _SIMPLE_IDENT_RE,
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
     parse_engine_version,
@@ -36,8 +34,21 @@ from .logical_ir import (
     ViewSpec,
 )
 
-_DOLLAR_QUOTE_RE = re.compile(r"^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+_ASCII_IDENT_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_ASCII_IDENT_CHARS = _ASCII_IDENT_START | frozenset("0123456789")
+_ASCII_IDENT_CHARS_DOLLAR = _ASCII_IDENT_CHARS | frozenset("$")
 
+
+def _is_plain_ascii_identifier(name: str, *, allow_dollar: bool = False) -> bool:
+    """True when `name` is a bare ASCII identifier lexeme that never needs quoting.
+
+    The lexeme class is an ASCII letter or `_`, then ASCII letters, digits and
+    `_` (and `$` when `allow_dollar`). Keyword checks are the caller's concern.
+    """
+    if not name or name[0] not in _ASCII_IDENT_START:
+        return False
+    allowed = _ASCII_IDENT_CHARS_DOLLAR if allow_dollar else _ASCII_IDENT_CHARS
+    return all(ch in allowed for ch in name)
 
 
 def _is_word_or_ident_token(tk: Any) -> bool:
@@ -74,137 +85,123 @@ except Exception:
     pass
 
 
+class _TokenSpan:
+    """A token re-based onto source offsets (``end`` inclusive, like sqlglot tokens)."""
+
+    __slots__ = ("token_type", "text", "start", "end")
+
+    def __init__(self, token_type: Any, text: str, start: int, end: int) -> None:
+        self.token_type = token_type
+        self.text = text
+        self.start = start
+        self.end = end
+
+
+_HEREDOC_TOKENIZER_CLASSES: Dict[str, Any] = {}
+
+
+class _DollarTagCore(TokenizerCore):
+    """sqlglot tokenizer core accepting only PostgreSQL dollar-quote tags.
+
+    A tag is empty or an identifier (`[A-Za-z_][A-Za-z0-9_]*`). sqlglot reads any
+    text up to the next `$` as a tag, so `$1,$q$x$q$` would start a literal at
+    `$1,$` and fail unterminated; here such a `$` is a plain token instead.
+    """
+
+    __slots__ = ()
+
+    def _scan_string(self, start: str) -> bool:
+        if start == "$":
+            text = self.sql
+            pos = self._current  # first character after `$`
+            end = pos
+            while end < len(text) and text[end] in _ASCII_IDENT_CHARS:
+                end += 1
+            is_tag = end < len(text) and text[end] == "$" and (end == pos or text[pos] in _ASCII_IDENT_START)
+            if not is_tag:
+                self._add(self.heredoc_string_alternative)
+                return True
+        return super()._scan_string(start)
+
+
+def _heredoc_tokenizer(sg_read: str) -> Any:
+    """A new instance of the dialect's sqlglot tokenizer extended with PostgreSQL
+    ``$tag$`` heredoc strings.
+
+    Only the class is cached: a sqlglot tokenizer keeps its scan state on the
+    instance, so a shared instance is not thread-safe.
+    """
+    tokenizer_cls = _HEREDOC_TOKENIZER_CLASSES.get(sg_read)
+    if tokenizer_cls is None:
+        base = sqlglot.Dialect.get_or_raise(sg_read).tokenizer_class
+
+        class _HeredocTokenizer(base):
+            SINGLE_TOKENS = {**base.SINGLE_TOKENS, "$": SQLGlotTokenType.HEREDOC_STRING}
+            VAR_SINGLE_TOKENS = {*base.VAR_SINGLE_TOKENS, "$"}
+            HEREDOC_STRINGS = ["$"]
+            HEREDOC_TAG_IS_IDENTIFIER = True
+            HEREDOC_STRING_ALTERNATIVE = SQLGlotTokenType.VAR
+            # Command keywords (`DO`, ...) would swallow the rest of the text as one string.
+            COMMANDS: Set[Any] = set()
+
+            def _init_core(self) -> Any:
+                core = super()._init_core()
+                core.__class__ = _DollarTagCore
+                return core
+
+        tokenizer_cls = _HeredocTokenizer
+        _HEREDOC_TOKENIZER_CLASSES[sg_read] = tokenizer_cls
+    return tokenizer_cls(dialect=sg_read)
+
+
+def _dollar_quote_spans(sql: str, sg_read: str) -> List[Tuple[int, int]]:
+    """Half-open source spans of the ``$tag$...$tag$`` literals in `sql`, located by sqlglot."""
+    try:
+        tokens = _heredoc_tokenizer(sg_read).tokenize(sql)
+    except sqlglot.errors.TokenError:
+        # An unterminated dollar quote: there is no complete literal to protect.
+        return []
+    return [
+        (token.start, token.end + 1)
+        for token in tokens
+        if token.token_type == SQLGlotTokenType.HEREDOC_STRING
+    ]
+
+
 def _tokenize_sql(
     sql: str,
     read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite",
 ) -> List[Any]:
     """Tokenize SQL while preserving dollar-quoted strings and dialect quoting rules.
 
-    SQLGlot's PostgreSQL lexer understands dollar-quoted strings but treats
-    backtick-quoted identifiers differently from SQLite/MySQL. Tokenize ordinary
-    SQL segments with the requested dialect and represent each dollar-quoted
-    literal as one synthetic token, preserving source offsets for the scanner.
+    Dollar-quoted literals (``$tag$...$tag$``, PostgreSQL function bodies and DO
+    blocks) can reach any dialect's tokenizer, so they are located with a
+    heredoc-enabled, command-free subclass of the dialect's own sqlglot
+    tokenizer (`_dollar_quote_spans`); the SQL between them is tokenized by the
+    dialect's tokenizer, and each literal becomes one HEREDOC_STRING token whose
+    text is its full source slice (delimiters included), with source offsets.
     """
     sg_read = _sqlglot_dialect(read)
-
-    class _TokenSpan:
-        __slots__ = ("token_type", "text", "start", "end")
-
-        def __init__(self, token_type: Any, text: str, start: int, end: int) -> None:
-            self.token_type = token_type
-            self.text = text
-            self.start = start
-            self.end = end
-
-    def _dollar_spans() -> List[Tuple[int, int]]:
-        spans: List[Tuple[int, int]] = []
-        i = 0
-        n = len(sql)
-        state = ""
-        block_depth = 0
-        while i < n:
-            ch = sql[i]
-            if state == "single":
-                if sg_read == "postgres" and ch == "\\":
-                    i += 2
-                    continue
-                if ch == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        i += 2
-                        continue
-                    state = ""
-                i += 1
-                continue
-            if state == "double":
-                if ch == '"':
-                    if i + 1 < n and sql[i + 1] == '"':
-                        i += 2
-                        continue
-                    state = ""
-                i += 1
-                continue
-            if state == "backtick":
-                if ch == chr(96):
-                    if i + 1 < n and sql[i + 1] == chr(96):
-                        i += 2
-                        continue
-                    state = ""
-                i += 1
-                continue
-            if state == "bracket":
-                if ch == "]":
-                    state = ""
-                i += 1
-                continue
-            if state == "line_comment":
-                if ch == "\n":
-                    state = ""
-                i += 1
-                continue
-            if state == "block_comment":
-                if sql.startswith("/*", i):
-                    block_depth += 1
-                    i += 2
-                    continue
-                if sql.startswith("*/", i):
-                    block_depth -= 1
-                    i += 2
-                    if block_depth == 0:
-                        state = ""
-                    continue
-                i += 1
-                continue
-
-            if sql.startswith("--", i):
-                state = "line_comment"
-                i += 2
-                continue
-            if sql.startswith("/*", i):
-                state = "block_comment"
-                block_depth = 1
-                i += 2
-                continue
-            if ch == "'":
-                state = "single"
-                i += 1
-                continue
-            if ch == '"':
-                state = "double"
-                i += 1
-                continue
-            if ch == chr(96):
-                state = "backtick"
-                i += 1
-                continue
-            if ch == "[":
-                state = "bracket"
-                i += 1
-                continue
-            if ch == "$":
-                delimiter_match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
-                if delimiter_match:
-                    delimiter = delimiter_match.group(0)
-                    content_start = i + len(delimiter)
-                    close_at = sql.find(delimiter, content_start)
-                    if close_at >= 0:
-                        end_at = close_at + len(delimiter)
-                        spans.append((i, end_at))
-                        i = end_at
-                        continue
-            i += 1
-        return spans
-
-    spans = _dollar_spans()
+    try:
+        tokens: Optional[List[Any]] = sqlglot.tokenize(sql, read=sg_read)
+    except sqlglot.errors.TokenError:
+        tokens = None
+    if tokens is not None and not any(
+        token.token_type == SQLGlotTokenType.HEREDOC_STRING or token.text[:1] == "$" for token in tokens
+    ):
+        # No token is or starts with a dollar quote, so the SQL has no dollar-quoted literal.
+        return tokens
+    spans = _dollar_quote_spans(sql, sg_read)
     if not spans:
-        return sqlglot.tokenize(sql, read=sg_read)
+        return tokens if tokens is not None else sqlglot.tokenize(sql, read=sg_read)
 
-    tokens: List[Any] = []
+    out: List[Any] = []
 
     def _append_segment(start: int, end: int) -> None:
         if start >= end:
             return
         for token in sqlglot.tokenize(sql[start:end], read=sg_read):
-            tokens.append(
+            out.append(
                 _TokenSpan(
                     token.token_type,
                     token.text,
@@ -216,17 +213,11 @@ def _tokenize_sql(
     cursor = 0
     for start, end in spans:
         _append_segment(cursor, start)
-        tokens.append(
-            _TokenSpan(
-                SQLGlotTokenType.HEREDOC_STRING,
-                sql[start:end],
-                start,
-                end - 1,
-            )
-        )
+        out.append(_TokenSpan(SQLGlotTokenType.HEREDOC_STRING, sql[start:end], start, end - 1))
         cursor = end
     _append_segment(cursor, len(sql))
-    return tokens
+    return out
+
 
 class SQLTokenType(str, Enum):
     WHITESPACE = "WHITESPACE"
@@ -308,7 +299,7 @@ def tokenize_sql(
             SQLGlotTokenType.UNICODE_STRING,
         ):
             tokens.append(SQLToken(SQLTokenType.STRING, raw_slice, t_start, t_end))
-        elif tt == SQLGlotTokenType.HEREDOC_STRING or raw_slice.startswith("$"):
+        elif tt == SQLGlotTokenType.HEREDOC_STRING or raw_slice[:1] == "$":
             tokens.append(SQLToken(SQLTokenType.DOLLAR_STRING, raw_slice, t_start, t_end))
         elif tt == SQLGlotTokenType.IDENTIFIER or raw_slice[:1] in ('"', "`", "["):
             tokens.append(SQLToken(SQLTokenType.QUOTED_IDENT, raw_slice, t_start, t_end))
@@ -319,14 +310,21 @@ def tokenize_sql(
         elif raw_slice[:1].isalpha() or raw_slice[:1] == "_":
             # Split multi-word sqlglot keywords (e.g. "GROUP BY", "ORDER BY", "PRIMARY KEY")
             if any(ch.isspace() for ch in raw_slice):
-                for m_part in re.finditer(r"\S+|\s+", raw_slice):
-                    p_str = m_part.group(0)
-                    p_s = t_start + m_part.start()
-                    p_e = t_start + m_part.end()
-                    if p_str.isspace():
-                        tokens.append(SQLToken(SQLTokenType.WHITESPACE, p_str, p_s, p_e))
-                    else:
-                        tokens.append(SQLToken(SQLTokenType.IDENT, p_str, p_s, p_e))
+                # sqlglot keeps the keyword's source slice; emit its words and the
+                # whitespace runs between them at their source offsets.
+                run_start = 0
+                for pos in range(1, len(raw_slice) + 1):
+                    if pos < len(raw_slice) and raw_slice[pos].isspace() == raw_slice[run_start].isspace():
+                        continue
+                    kind = (
+                        SQLTokenType.WHITESPACE
+                        if raw_slice[run_start].isspace()
+                        else SQLTokenType.IDENT
+                    )
+                    tokens.append(
+                        SQLToken(kind, raw_slice[run_start:pos], t_start + run_start, t_start + pos)
+                    )
+                    run_start = pos
             else:
                 tokens.append(SQLToken(SQLTokenType.IDENT, raw_slice, t_start, t_end))
         else:
@@ -368,7 +366,7 @@ def quote_sql_identifier(
     needs_q = (
         force
         or raw.upper() in _SQL_RESERVED_KEYWORDS
-        or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", raw)
+        or not _is_plain_ascii_identifier(raw)
     )
     if not needs_q:
         return raw
@@ -389,11 +387,18 @@ def format_sql(
         transpiled = sqlglot.transpile(sql, read=sg_dialect, write=sg_dialect, pretty=pretty)
         if transpiled:
             sep = ";\n" if pretty else "; "
-            return sep.join(t.rstrip(";") for t in transpiled) + (";" if sql.strip().endswith(";") else "")
+            toks = _tokenize_sql(sql, read=sg_dialect)
+            ends_with_semicolon = bool(
+                toks
+                and toks[-1].token_type == SQLGlotTokenType.SEMICOLON
+                and not sql[toks[-1].end + 1 :].strip()
+            )
+            return sep.join(t.rstrip(";") for t in transpiled) + (";" if ends_with_semicolon else "")
     except sqlglot.errors.SqlglotError:
         pass
-    lines = [re.sub(r"[ \t]+", " ", ln).rstrip() for ln in sql.strip().splitlines()]
-    return "\n".join(ln for ln in lines if ln or lines)
+    # Unformattable input is returned as written (only outer whitespace
+    # trimmed): rewriting its whitespace could alter string literals.
+    return sql.strip()
 
 
 def _ast_needs_quotes(raw_ident: str, original_ident: str) -> bool:
@@ -401,9 +406,7 @@ def _ast_needs_quotes(raw_ident: str, original_ident: str) -> bool:
     orig = original_ident.strip()
     if (orig.startswith('"') and orig.endswith('"')) or (orig.startswith("`") and orig.endswith("`")):
         return True
-    return raw_ident.upper() in _SQL_RESERVED_KEYWORDS or not re.match(
-        r"^[A-Za-z_][A-Za-z0-9_]*$", raw_ident
-    )
+    return raw_ident.upper() in _SQL_RESERVED_KEYWORDS or not _is_plain_ascii_identifier(raw_ident)
 
 
 def _ast_ident_expr(
@@ -534,6 +537,46 @@ def build_insert_select_sql(
     return node.sql(dialect=_sqlglot_dialect(dialect)) + ";"
 
 
+_MATVIEW_GENERATORS: Dict[str, Any] = {}
+
+
+def _matview_generator_class(sg_dialect: str) -> Any:
+    """The dialect's sqlglot generator with matview's DDL spelling conventions.
+
+    `CREATE ALGORITHM = X VIEW` (sqlglot spells `ALGORITHM=X`) and
+    `CREATE INDEX i ON t (cols)` (sqlglot spells `ON t(cols)`).
+    """
+    gen_cls = _MATVIEW_GENERATORS.get(sg_dialect)
+    if gen_cls is None:
+        base = sqlglot.Dialect.get_or_raise(sg_dialect).generator_class
+
+        class _MatviewGenerator(base):
+            def algorithmproperty_sql(self, expression: sqlglot_exp.AlgorithmProperty) -> str:
+                return f"ALGORITHM = {self.sql(expression, 'this')}"
+
+            def indexparameters_sql(self, expression: sqlglot_exp.IndexParameters) -> str:
+                params_sql = super().indexparameters_sql(expression)
+                parent = expression.parent
+                if (
+                    isinstance(parent, sqlglot_exp.Index)
+                    and parent.args.get("table") is not None
+                    and expression.args.get("columns")
+                    and not self.sql(expression, "using")
+                ):
+                    return f" {params_sql}"
+                return params_sql
+
+        gen_cls = _MatviewGenerator
+        _MATVIEW_GENERATORS[sg_dialect] = gen_cls
+    return gen_cls
+
+
+def _matview_generate(node: sqlglot_exp.Expr, sg_dialect: str) -> str:
+    """`node.sql(sg_dialect)` with `_matview_generator_class` spelling conventions."""
+    dialect_obj = sqlglot.Dialect.get_or_raise(sg_dialect)
+    return _matview_generator_class(sg_dialect)(dialect=dialect_obj).generate(node, copy=True)
+
+
 def build_create_view_sql(
     view_name: str,
     from_table: str,
@@ -562,28 +605,72 @@ def build_create_view_sql(
         expression=query,
         properties=props,
     )
-    sql = node.sql(dialect=sg_dialect)
-    if algorithm:
-        sql = re.sub(r"\bALGORITHM\s*=\s*", "ALGORITHM = ", sql, count=1, flags=re.IGNORECASE)
-    return sql + ";"
+    return _matview_generate(node, sg_dialect) + ";"
+
+
+def _is_single_identifier_lexeme(text: str) -> bool:
+    """True when `text` is exactly one identifier: a non-empty `"..."`, `` `...` ``
+    or `[...]` quoted identifier, or a bare ASCII identifier.
+
+    Every quoting style is recognised whatever the target dialect (SQLite's
+    tokenizer accepts all three), matching the historic contract of the index
+    key-spec helpers.
+    """
+    try:
+        toks = _tokenize_sql(text, read="sqlite")
+    except sqlglot.errors.SqlglotError:
+        return False
+    if len(toks) != 1 or toks[0].start != 0 or toks[0].end != len(text) - 1:
+        return False
+    tok = toks[0]
+    if tok.token_type == SQLGlotTokenType.IDENTIFIER:
+        return bool(tok.text)
+    # A bare word: not a literal, and its text is the whole source lexeme.
+    return _is_word_or_ident_token(tok) and len(tok.text) == len(text) and _is_plain_ascii_identifier(tok.text)
+
+
+def _strip_mysql_functional_key_parens(spec: str) -> str:
+    """Drop the outer parentheses of a MySQL functional key part ``((expr)) [ASC|DESC]``.
+
+    Returns `spec` unchanged unless it starts with two adjacent `(` and its last
+    `)` is directly preceded by another `)` and followed only by an optional
+    ASC/DESC keyword.
+    """
+    try:
+        toks = _tokenize_sql(spec, read="mysql")
+    except sqlglot.errors.SqlglotError:
+        return spec
+    if (
+        len(toks) < 4
+        or toks[0].start != 0
+        or toks[0].token_type != SQLGlotTokenType.L_PAREN
+        or toks[1].token_type != SQLGlotTokenType.L_PAREN
+        or toks[1].start != toks[0].end + 1
+    ):
+        return spec
+    last = len(toks) - 1
+    if toks[last].token_type in (SQLGlotTokenType.ASC, SQLGlotTokenType.DESC):
+        last -= 1
+    close_tok = toks[last]
+    if (
+        close_tok.token_type != SQLGlotTokenType.R_PAREN
+        or toks[last - 1].token_type != SQLGlotTokenType.R_PAREN
+        or toks[last - 1].end + 1 != close_tok.start
+    ):
+        return spec
+    return spec[1 : close_tok.start] + spec[close_tok.end + 1 :]
 
 
 def _parse_index_col_ast(col_spec: str, dialect: Dialect) -> sqlglot_exp.Expr:
     """Parses an index key specification into a sqlglot AST expression."""
     cleaned = col_spec.strip()
-    if re.match(r'^(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)$', cleaned):
+    if _is_single_identifier_lexeme(cleaned):
         return sqlglot_exp.Column(this=_ast_ident_expr(cleaned, dialect, allow_qualified=False))
     # MySQL functional index keys wrap expressions in outer `((expr))`; strip one layer
     # before feeding sqlglot so serialization does not emit redundant triple parens.
     probe_spec = cleaned
-    if dialect == Dialect.MYSQL and cleaned.startswith("(("):
-        m_tail = re.search(r"\)\s*(?:ASC|DESC)?\s*$", cleaned, flags=re.IGNORECASE)
-        if m_tail and ")" in cleaned:
-            close_paren = cleaned.rfind(")")
-            tail = cleaned[close_paren + 1 :]
-            inner = cleaned[1:close_paren]
-            if inner.startswith("(") and inner.endswith(")"):
-                probe_spec = f"{inner}{tail}"
+    if dialect == Dialect.MYSQL:
+        probe_spec = _strip_mysql_functional_key_parens(cleaned)
     sg_dialect = _sqlglot_dialect(dialect)
     probe_ast = sqlglot.parse_one(f"CREATE INDEX __mv_probe_idx ON __mv_probe_tbl ({probe_spec})", read=sg_dialect)
     if isinstance(probe_ast, sqlglot_exp.Create) and isinstance(probe_ast.this, sqlglot_exp.Index):
@@ -616,7 +703,6 @@ def build_create_index_sql(
         where=where_node,
     )
     tbl_expr = _ast_table_expr(table_name, dialect, allow_qualified=allow_qualified)
-    tbl_sql = tbl_expr.sql(dialect=sg_dialect)
     node = sqlglot_exp.Create(
         this=sqlglot_exp.Index(
             this=_ast_ident_expr(index_name, dialect, allow_qualified=False),
@@ -626,9 +712,7 @@ def build_create_index_sql(
         kind="INDEX",
         unique=unique,
     )
-    sql = node.sql(dialect=sg_dialect)
-    # Standardize `ON <table>(` emitted by sqlglot to `ON <table> (` for readability and planner regexes.
-    sql = sql.replace(f"ON {tbl_sql}(", f"ON {tbl_sql} (", 1)
+    sql = _matview_generate(node, sg_dialect)
     if nulls_not_distinct:
         sql = f"{sql} NULLS NOT DISTINCT"
     return sql + ";"
@@ -937,7 +1021,7 @@ def _extract_declared_types_and_sanitized_ddl(
         })
         table_constraint_starts.update({"KEY", "INDEX", "FULLTEXT", "SPATIAL"})
     raw_types: Dict[str, str] = {}
-    type_spans: List[Tuple[int, int]] = []
+    type_spans: List[Tuple[int, int, List[Any]]] = []
     items: List[List[Any]] = []
     cur: List[Any] = []
     inner_depth = 0
@@ -1009,8 +1093,10 @@ def _extract_declared_types_and_sanitized_ddl(
         if t_toks:
             span_start = t_toks[0].start
             span_end = t_toks[-1].end + 1
-            raw_types[col_low] = re.sub(r"\s+", " ", stmt_sql[span_start:span_end].strip())
-            type_spans.append((span_start, span_end))
+            raw_types[col_low] = _collapse_declared_type_whitespace(
+                stmt_sql[span_start:span_end], dialect
+            )
+            type_spans.append((span_start, span_end, t_toks))
         else:
             raw_types[col_low] = ""
 
@@ -1018,20 +1104,20 @@ def _extract_declared_types_and_sanitized_ddl(
         return raw_types, stmt_sql
     out_parts: List[str] = []
     cursor = 0
-    for s_start, s_end in sorted(type_spans):
+    for s_start, s_end, span_toks in sorted(type_spans, key=lambda span: (span[0], span[1])):
         if s_start >= cursor:
             out_parts.append(stmt_sql[cursor:s_start])
-            raw_span = stmt_sql[s_start:s_end]
+            unsigned_cut = (
+                _float_unsigned_modifier_cut(span_toks, ("FLOAT", "REAL"))
+                if dialect == Dialect.MYSQL
+                else None
+            )
             if sanitize_all:
                 replacement = "BLOB"
-            elif dialect == Dialect.MYSQL and re.match(
-                r"^\s*(?:FLOAT|REAL)(?:\s*\([^)]*\))?\s+UNSIGNED\b",
-                raw_span,
-                re.IGNORECASE,
-            ):
-                replacement = re.sub(r"\s+UNSIGNED\b", "", raw_span, count=1, flags=re.IGNORECASE)
+            elif unsigned_cut is not None:
+                replacement = stmt_sql[s_start : unsigned_cut[0]] + stmt_sql[unsigned_cut[1] : s_end]
             else:
-                replacement = raw_span
+                replacement = stmt_sql[s_start:s_end]
             out_parts.append(replacement)
             cursor = s_end
     out_parts.append(stmt_sql[cursor:])
@@ -1045,14 +1131,83 @@ def _mysql_default_mode_declared_type(raw_decl: str) -> str:
     therefore outside this parser's model and callers using that non-default
     mode must declare FLOAT explicitly or use live schema introspection.
     """
-    normalized = re.sub(r"\s+", " ", raw_decl.strip())
-    return re.sub(
-        r"^REAL(?=\s|\(|$)",
-        "DOUBLE",
-        normalized,
-        count=1,
-        flags=re.IGNORECASE,
-    )
+    normalized = _collapse_declared_type_whitespace(raw_decl, Dialect.MYSQL)
+    head = _declared_type_head_token(normalized, "REAL", Dialect.MYSQL)
+    if head is None:
+        return normalized
+    return "DOUBLE" + normalized[head.end + 1 :]
+
+
+def _collapse_declared_type_whitespace(type_text: str, dialect: Dialect) -> str:
+    """Trim a declared type and collapse each whitespace run between its tokens to one space.
+
+    String literals and quoted identifiers inside the type (`ENUM('a  b')`)
+    keep their text; a comment between tokens counts as whitespace.
+    """
+    try:
+        toks = tokenize_sql(type_text, dialect)
+    except sqlglot.errors.SqlglotError:
+        return type_text.strip()
+    parts: List[str] = []
+    for tok in toks:
+        if tok.kind == SQLTokenType.WHITESPACE:
+            if parts and parts[-1] != " ":
+                parts.append(" ")
+        else:
+            parts.append(tok.text)
+    if parts and parts[-1] == " ":
+        parts.pop()
+    return "".join(parts)
+
+
+def _declared_type_head_token(type_text: str, keyword: str, dialect: Dialect) -> Optional[Any]:
+    """The first token of `type_text` when it is the bare type keyword `keyword`
+    followed by whitespace, `(` or nothing; None otherwise."""
+    try:
+        toks = _tokenize_sql(type_text, read=_sqlglot_dialect(dialect))
+    except sqlglot.errors.SqlglotError:
+        return None
+    if (
+        not toks
+        or toks[0].start != 0
+        or toks[0].token_type == SQLGlotTokenType.IDENTIFIER
+        or toks[0].end != len(keyword) - 1
+        or toks[0].text.upper() != keyword
+    ):
+        return None
+    if (
+        len(toks) > 1
+        and toks[1].start == toks[0].end + 1
+        and toks[1].token_type != SQLGlotTokenType.L_PAREN
+    ):
+        return None
+    return toks[0]
+
+
+def _float_unsigned_modifier_cut(toks: Sequence[Any], heads: Tuple[str, ...]) -> Optional[Tuple[int, int]]:
+    """For MySQL type tokens `<head> [(...)] UNSIGNED ...` (head in `heads`), the
+    half-open source range of the whitespace and `UNSIGNED` modifier; None otherwise."""
+    if not toks or toks[0].token_type == SQLGlotTokenType.IDENTIFIER or toks[0].text.upper() not in heads:
+        return None
+    prev = toks[0]
+    idx = 1
+    if idx < len(toks) and toks[idx].token_type == SQLGlotTokenType.L_PAREN:
+        while idx < len(toks) and toks[idx].token_type != SQLGlotTokenType.R_PAREN:
+            idx += 1
+        if idx >= len(toks):
+            return None
+        prev = toks[idx]
+        idx += 1
+    if idx >= len(toks):
+        return None
+    modifier = toks[idx]
+    if (
+        modifier.token_type == SQLGlotTokenType.IDENTIFIER
+        or modifier.text.upper() != "UNSIGNED"
+        or modifier.start <= prev.end + 1
+    ):
+        return None
+    return prev.end + 1, modifier.end + 1
 
 
 def _extract_sqlite_raw_declared_types(stmt_sql: str) -> Dict[str, str]:
@@ -1120,112 +1275,121 @@ def parse_table_index_def(
     )
 
 
-def _find_pg_balanced_paren_span(sql: str, start_idx: int) -> Tuple[int, int]:
-    """Return ``(open_idx, close_idx)`` of the first balanced ``(...)`` block
-    starting at or after ``start_idx``, skipping single/double-quoted strings
-    (including ``E'...'`` escapes) and ``$tag$...$tag$`` dollar-quoted strings."""
-    n = len(sql)
-    i = start_idx
-    open_idx = -1
-    depth = 0
-    in_sq = False
-    sq_escape = False
-    in_dq = False
-    dollar_tag: Optional[str] = None
-    while i < n:
-        ch = sql[i]
-        if dollar_tag is not None:
-            if sql.startswith(dollar_tag, i):
-                i += len(dollar_tag)
-                dollar_tag = None
-                continue
-            i += 1
-            continue
-        if in_sq:
-            if sq_escape and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "'":
-                if i + 1 < n and sql[i + 1] == "'":
-                    i += 2
-                    continue
-                in_sq = False
-                sq_escape = False
-            i += 1
-            continue
-        if in_dq:
-            if ch == '"':
-                if i + 1 < n and sql[i + 1] == '"':
-                    i += 2
-                    continue
-                in_dq = False
-            i += 1
-            continue
-        if ch == "$":
-            m_tag = re.match(r"\$[A-Za-z_0-9]*\$", sql[i:])
-            if m_tag:
-                dollar_tag = m_tag.group(0)
-                i += len(dollar_tag)
-                continue
-        if ch == "'":
-            in_sq = True
-            sq_escape = i > 0 and sql[i - 1] in ("e", "E") and (i < 2 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
-            i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            i += 1
-            continue
-        if ch == "(":
-            if depth == 0:
-                open_idx = i
-            depth += 1
-        elif ch == ")" and depth > 0:
-            depth -= 1
-            if depth == 0:
-                return open_idx, i
-        i += 1
-    return -1, -1
+def _is_keyword_token(tok: Any, word: str) -> bool:
+    """True when `tok` is the bare (unquoted, non-literal) word `word`, case-insensitively."""
+    return (
+        tok.token_type != SQLGlotTokenType.IDENTIFIER
+        and _is_word_or_ident_token(tok)
+        and tok.text.upper() == word
+    )
+
+
+def _pg_bit_varying_as_varbit(stmt_sql: str) -> Optional[str]:
+    """`stmt_sql` with each `BIT VARYING` type spelled `VARBIT` (which sqlglot
+    parses), or None when it has no `BIT VARYING`."""
+    try:
+        toks = _tokenize_sql(stmt_sql, read="postgres")
+    except sqlglot.errors.SqlglotError:
+        return None
+    out: List[str] = []
+    cursor = 0
+    for k in range(len(toks) - 1):
+        if _is_keyword_token(toks[k], "BIT") and _is_keyword_token(toks[k + 1], "VARYING"):
+            out.append(stmt_sql[cursor : toks[k].start])
+            out.append("VARBIT")
+            cursor = toks[k + 1].end + 1
+    if not out:
+        return None
+    out.append(stmt_sql[cursor:])
+    return "".join(out)
 
 
 def _normalize_pg_virtual_generated_ddl(raw_stmt: str) -> Tuple[str, Set[str]]:
     """Rewrite PostgreSQL 18 ``GENERATED ALWAYS AS (<expr>) [VIRTUAL]`` column
     clauses to ``STORED`` for sqlglot parsing while returning the lowercased
-    names of columns that are ``VIRTUAL`` (explicitly or by PG 18 default)."""
-    lp, rp = _find_pg_balanced_paren_span(raw_stmt, 0)
-    if lp < 0 or rp <= lp:
+    names of columns that are ``VIRTUAL`` (explicitly or by PG 18 default).
+
+    Works on sqlglot PostgreSQL tokens of the statement's first top-level
+    parenthesised list: each column definition is the tokens between top-level
+    commas, and edits are spliced at token offsets (the rest of the statement is
+    returned verbatim).
+    """
+    try:
+        toks = _tokenize_sql(raw_stmt, read="postgres")
+    except sqlglot.errors.SqlglotError:
         return raw_stmt, set()
-    body = raw_stmt[lp + 1 : rp]
-    parts = _split_top_level(body, ",", dialect=Dialect.POSTGRES)
+    lp = next((i for i, tk in enumerate(toks) if tk.token_type == SQLGlotTokenType.L_PAREN), None)
+    if lp is None:
+        return raw_stmt, set()
+    items: List[List[int]] = [[]]
+    depth = 0
+    rp: Optional[int] = None
+    for i in range(lp + 1, len(toks)):
+        tt = toks[i].token_type
+        if tt in (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET):
+            depth += 1
+        elif tt in (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET):
+            if depth == 0 and tt == SQLGlotTokenType.R_PAREN:
+                rp = i
+                break
+            depth = max(depth - 1, 0)
+        elif depth == 0 and tt == SQLGlotTokenType.COMMA:
+            items.append([])
+            continue
+        items[-1].append(i)
+    if rp is None:
+        return raw_stmt, set()
     virtual_cols: Set[str] = set()
-    new_parts: List[str] = []
-    gen_re = re.compile(r"\bGENERATED\s+ALWAYS\s+AS\s*\(", re.IGNORECASE)
-    for part in parts:
-        m = gen_re.search(part)
-        if not m:
-            new_parts.append(part)
+    # (start, end, replacement) half-open source edits, in source order.
+    edits: List[Tuple[int, int, str]] = []
+    for item in items:
+        gen_at = next(
+            (
+                k
+                for k in range(len(item) - 3)
+                if _is_keyword_token(toks[item[k]], "GENERATED")
+                and _is_keyword_token(toks[item[k + 1]], "ALWAYS")
+                and _is_keyword_token(toks[item[k + 2]], "AS")
+                and toks[item[k + 3]].token_type == SQLGlotTokenType.L_PAREN
+            ),
+            None,
+        )
+        if gen_at is None:
             continue
-        _, close_idx = _find_pg_balanced_paren_span(part, m.end() - 1)
-        if close_idx < 0:
-            new_parts.append(part)
+        close_at: Optional[int] = None
+        expr_depth = 0
+        for k in range(gen_at + 3, len(item)):
+            tt = toks[item[k]].token_type
+            if tt == SQLGlotTokenType.L_PAREN:
+                expr_depth += 1
+            elif tt == SQLGlotTokenType.R_PAREN:
+                expr_depth -= 1
+                if expr_depth == 0:
+                    close_at = k
+                    break
+        if close_at is None:
             continue
-        tail = part[close_idx + 1 :]
-        if re.match(r"^\s*STORED\b", tail, re.IGNORECASE):
-            new_parts.append(part)
+        after = toks[item[close_at + 1]] if close_at + 1 < len(item) else None
+        if after is not None and _is_keyword_token(after, "STORED"):
             continue
-        # Extract leading column name (quoted or bare) to mark as virtual.
-        p_strip = part.lstrip()
-        m_col = re.match(r'^"((?:[^"]|"")+)"|^([A-Za-z_][A-Za-z0-9_$]*)', p_strip)
-        if m_col:
-            c_name = m_col.group(1).replace('""', '"') if m_col.group(1) is not None else m_col.group(2)
-            virtual_cols.add(c_name.lower())
-        m_virt = re.match(r"^(\s*)VIRTUAL\b", tail, re.IGNORECASE)
-        if m_virt:
-            new_tail = m_virt.group(1) + "STORED" + tail[m_virt.end() :]
+        name_tok = toks[item[0]]
+        if _is_word_or_ident_token(name_tok):
+            virtual_cols.add(name_tok.text.lower())
+        if after is not None and _is_keyword_token(after, "VIRTUAL"):
+            edits.append((after.start, after.end + 1, "STORED"))
         else:
-            new_tail = " STORED" + tail
-        new_parts.append(part[: close_idx + 1] + new_tail)
-    return raw_stmt[: lp + 1] + ",".join(new_parts) + raw_stmt[rp:], virtual_cols
+            close_end = toks[item[close_at]].end + 1
+            edits.append((close_end, close_end, " STORED"))
+    if not edits:
+        return raw_stmt, virtual_cols
+    out: List[str] = []
+    cursor = 0
+    for e_start, e_end, text in edits:
+        out.append(raw_stmt[cursor:e_start])
+        out.append(text)
+        cursor = e_end
+    out.append(raw_stmt[cursor:])
+    return "".join(out), virtual_cols
 
 
 _SQLITE_CONFLICT_RESOLUTIONS = frozenset({"ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"})
@@ -1308,18 +1472,23 @@ def parse_table_schema(
         used_sqlite_type_fallback = False
         pg_virtual_cols_lower: Set[str] = set()
         parse_input_s = raw_stmt_s
-        if eff_dialect == Dialect.POSTGRES and re.search(
-            r"\bGENERATED\s+ALWAYS\s+AS\s*\(", raw_stmt_s, re.IGNORECASE
-        ):
+        try:
+            stmt_toks = _tokenize_sql(raw_stmt_s, read=sg_d)
+        except sqlglot.errors.SqlglotError:
+            continue
+        if eff_dialect == Dialect.POSTGRES:
             parse_input_s, pg_virtual_cols_lower = _normalize_pg_virtual_generated_ddl(raw_stmt_s)
-        is_create_table = bool(
-            re.match(r"^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\b", raw_stmt_s, re.IGNORECASE)
+        head_at = 2 if len(stmt_toks) > 1 and stmt_toks[1].token_type == SQLGlotTokenType.TEMPORARY else 1
+        is_create_table = (
+            len(stmt_toks) > head_at
+            and _is_keyword_token(stmt_toks[0], "CREATE")
+            and _is_keyword_token(stmt_toks[head_at], "TABLE")
         )
         mysql_compatible_sql: Optional[str] = None
         if (
             eff_dialect == Dialect.MYSQL
             and is_create_table
-            and re.search(r"\b(?:REAL|FLOAT)\b", raw_stmt_s, re.IGNORECASE)
+            and any(_is_keyword_token(tk, "REAL") or _is_keyword_token(tk, "FLOAT") for tk in stmt_toks)
         ):
             raw_col_types, mysql_compatible_sql = _extract_declared_types_and_sanitized_ddl(
                 raw_stmt_s,
@@ -1329,8 +1498,10 @@ def parse_table_schema(
         try:
             stmt_ast = parse_sql_ast(parse_input_s, dialect=eff_dialect)
         except sqlglot.errors.SqlglotError:
-            if eff_dialect == Dialect.POSTGRES and re.search(r"\bBIT\s+VARYING\b", parse_input_s, re.IGNORECASE):
-                pg_norm_sql = re.sub(r"\bBIT\s+VARYING\b", "VARBIT", parse_input_s, flags=re.IGNORECASE)
+            pg_norm_sql = (
+                _pg_bit_varying_as_varbit(parse_input_s) if eff_dialect == Dialect.POSTGRES else None
+            )
+            if pg_norm_sql is not None:
                 try:
                     stmt_ast = parse_sql_ast(pg_norm_sql, dialect=eff_dialect)
                 except sqlglot.errors.SqlglotError:
@@ -1513,13 +1684,29 @@ def parse_table_schema(
 
         without_rowid = False
         strict = False
-        is_partitioned = bool(re.search(r"\bPARTITION\s+BY\b", _strip_sql_comments(raw_stmt_s), re.IGNORECASE))
+        is_partitioned = any(
+            tk.token_type == SQLGlotTokenType.PARTITION_BY
+            or (
+                _is_keyword_token(tk, "PARTITION")
+                and k + 1 < len(stmt_toks)
+                and _is_keyword_token(stmt_toks[k + 1], "BY")
+            )
+            for k, tk in enumerate(stmt_toks)
+        )
         if eff_dialect == Dialect.SQLITE:
-            stripped_stmt = _strip_sql_comments(raw_stmt_s)
-            rparen_idx = stripped_stmt.rfind(")")
-            tail_opts = stripped_stmt[rparen_idx + 1 :] if rparen_idx >= 0 else ""
-            without_rowid = bool(re.search(r"\bWITHOUT\s+ROWID\b", tail_opts, re.IGNORECASE))
-            strict = bool(re.search(r"\bSTRICT\b", tail_opts, re.IGNORECASE))
+            # Table options follow the column list's closing parenthesis.
+            last_rparen = max(
+                (k for k, tk in enumerate(stmt_toks) if tk.token_type == SQLGlotTokenType.R_PAREN),
+                default=len(stmt_toks),
+            )
+            tail_toks = stmt_toks[last_rparen + 1 :]
+            without_rowid = any(
+                _is_keyword_token(tk, "WITHOUT")
+                and k + 1 < len(tail_toks)
+                and _is_keyword_token(tail_toks[k + 1], "ROWID")
+                for k, tk in enumerate(tail_toks)
+            )
+            strict = any(_is_keyword_token(tk, "STRICT") for tk in tail_toks)
         col_items: List[Tuple[str, str, bool, bool, bool]] = []
         generated_cols_lower: Set[str] = set()
         generation_exprs_lower: Dict[str, str] = {}
@@ -1559,13 +1746,11 @@ def parse_table_schema(
                         data_type = "BLOB"
                 elif eff_dialect == Dialect.MYSQL and raw_col_types.get(col_name.lower(), "").strip():
                     raw_decl = raw_col_types[col_name.lower()].strip()
-                    if re.match(r"^REAL(?=\s|\(|$)", raw_decl, re.IGNORECASE):
+                    if _declared_type_head_token(raw_decl, "REAL", eff_dialect) is not None:
                         data_type = _mysql_default_mode_declared_type(raw_decl)
-                    elif re.match(
-                        r"^FLOAT(?:\s*\([^)]*\))?\s+UNSIGNED\b",
-                        raw_decl,
-                        re.IGNORECASE,
-                    ):
+                    elif _float_unsigned_modifier_cut(
+                        _tokenize_sql(raw_decl, read=sg_d), ("FLOAT",)
+                    ) is not None:
                         data_type = raw_decl
                     elif expr_item.kind is not None:
                         data_type = expr_item.kind.sql(sg_d)
@@ -1575,14 +1760,18 @@ def parse_table_schema(
                     data_type = expr_item.kind.sql(sg_d)
                     if (
                         eff_dialect == Dialect.MYSQL
-                        and "UNSIGNED" not in data_type.upper()
+                        and not any(
+                            _is_keyword_token(tk, "UNSIGNED") for tk in _tokenize_sql(data_type, read=sg_d)
+                        )
                         and any(
-                            c.kind is not None and "ZEROFILL" in c.kind.sql(sg_d).upper()
+                            isinstance(c.kind, sqlglot_exp.ZeroFillColumnConstraint)
                             for c in expr_item.constraints
                         )
                     ):
                         data_type = f"{data_type} UNSIGNED"
-                    elif eff_dialect == Dialect.POSTGRES and not re.search(r"\bCOLLATE\b", data_type, re.IGNORECASE):
+                    elif eff_dialect == Dialect.POSTGRES and not any(
+                        tk.token_type == SQLGlotTokenType.COLLATE for tk in _tokenize_sql(data_type, read=sg_d)
+                    ):
                         for c in expr_item.constraints:
                             if isinstance(c.kind, sqlglot_exp.CollateColumnConstraint):
                                 coll_sql = c.kind.sql(sg_d).strip()
@@ -1639,11 +1828,9 @@ def parse_table_schema(
                 # On SQLite, only explicit NOT NULL, WITHOUT ROWID PKs, or a
                 # single-column INTEGER PRIMARY KEY (not DESC, not WITHOUT ROWID)
                 # disallow NULL and enforce 64-bit signed integer storage.
-                raw_declared = re.sub(
-                    r"\s+",
-                    " ",
-                    raw_col_types.get(col_name.lower(), data_type).strip().upper(),
-                )
+                raw_declared = _collapse_declared_type_whitespace(
+                    raw_col_types.get(col_name.lower(), data_type), eff_dialect
+                ).upper()
                 is_rowid_alias = (
                     eff_pk
                     and single_pk
@@ -1798,24 +1985,21 @@ def _aggregate_function_for_dialect(fn_name: str, dialect: Dialect) -> Optional[
     return _FN_TO_AGG_ENUM.get(fn_up)
 
 
-def _is_pg_catalog_ident_token(tok_text: str, dialect: Dialect) -> bool:
-    """True when `tok_text` names PostgreSQL's built-in `pg_catalog` schema.
+def _is_pg_catalog_ident_token(tok: Any) -> bool:
+    """True when sqlglot token `tok` names PostgreSQL's built-in `pg_catalog` schema.
 
     Unquoted identifiers fold to lowercase (`PG_CATALOG`, `pg_catalog`);
     double-quoted identifiers must already be lowercase (`"pg_catalog"`).
     """
-    raw = (tok_text or "").strip()
-    if raw.startswith('"') and raw.endswith('"'):
-        return _unquote_ident(raw, dialect=dialect) == "pg_catalog"
-    return raw.lower() == "pg_catalog"
+    if tok.token_type == SQLGlotTokenType.IDENTIFIER:
+        return tok.text == "pg_catalog"
+    return tok.text.lower() == "pg_catalog"
 
 
-def _is_pg_builtin_fn_token(tok_text: str, dialect: Dialect) -> bool:
-    """True when `tok_text` can match a lowercase PostgreSQL `pg_catalog` function name."""
-    raw = (tok_text or "").strip()
-    if raw.startswith('"') and raw.endswith('"'):
-        unq = _unquote_ident(raw, dialect=dialect)
-        return bool(unq) and unq == unq.lower()
+def _is_pg_builtin_fn_token(tok: Any) -> bool:
+    """True when sqlglot token `tok` can match a lowercase PostgreSQL `pg_catalog` function name."""
+    if tok.token_type == SQLGlotTokenType.IDENTIFIER:
+        return bool(tok.text) and tok.text == tok.text.lower()
     return True
 
 
@@ -1825,8 +2009,8 @@ def _is_pg_catalog_qualified(toks: Sequence[Any], fn_idx: int, dialect: Dialect)
         Dialect(dialect) == Dialect.POSTGRES
         and fn_idx >= 2
         and toks[fn_idx - 1].token_type == SQLGlotTokenType.DOT
-        and _is_pg_catalog_ident_token(toks[fn_idx - 2].text, dialect)
-        and _is_pg_builtin_fn_token(toks[fn_idx].text, dialect)
+        and _is_pg_catalog_ident_token(toks[fn_idx - 2])
+        and _is_pg_builtin_fn_token(toks[fn_idx])
         and (fn_idx < 3 or toks[fn_idx - 3].token_type != SQLGlotTokenType.DOT)
     )
 
@@ -1838,6 +2022,19 @@ def _is_pg_catalog_ast_ident(ident: Any) -> bool:
     if ident.quoted:
         return name == "pg_catalog"
     return name.lower() == "pg_catalog"
+
+
+def _is_quoted_non_lowercase_call(fn: sqlglot_exp.Expr) -> bool:
+    """True for an anonymous call whose name is a double-quoted identifier that is
+    not all lowercase (`"MyAgg"(x)`), which no `pg_catalog` builtin can match."""
+    if not isinstance(fn, sqlglot_exp.Anonymous):
+        return False
+    name_node = fn.this
+    return (
+        isinstance(name_node, sqlglot_exp.Identifier)
+        and bool(name_node.quoted)
+        and fn.name != fn.name.lower()
+    )
 
 
 def _unwrap_pg_catalog_agg_node(
@@ -1864,11 +2061,6 @@ def _unwrap_pg_catalog_agg_node(
         while isinstance(fn, _wrappers) and isinstance(fn.this, sqlglot_exp.Expr):
             fn = fn.this
         if isinstance(fn, (sqlglot_exp.AggFunc, sqlglot_exp.Func)):
-            if isinstance(fn, sqlglot_exp.Anonymous) and isinstance(fn.this, str):
-                # Quoted uppercase names are tokenized separately; raw Anonymous.this
-                # preserves exact case for quoted names in sqlglot.
-                if fn.sql("postgres").startswith('"') and fn.name != fn.name.lower():
-                    return None
             return fn
         return None
     if (
@@ -1882,7 +2074,7 @@ def _unwrap_pg_catalog_agg_node(
         while isinstance(fn, _wrappers) and isinstance(fn.this, sqlglot_exp.Expr):
             fn = fn.this
         if isinstance(fn, (sqlglot_exp.AggFunc, sqlglot_exp.Func)):
-            if isinstance(fn, sqlglot_exp.Anonymous) and fn.sql("postgres").startswith('"') and fn.name != fn.name.lower():
+            if _is_quoted_non_lowercase_call(fn):
                 return None
             return fn
     return None
@@ -1932,6 +2124,15 @@ def _leading_function_name(expr: str, dialect: Dialect) -> Optional[str]:
     return None
 
 
+def _mentions_pg_catalog(expr_sql: str) -> bool:
+    """True when a PostgreSQL expression has a `pg_catalog` identifier token (any quoting or case)."""
+    try:
+        toks = _tokenize_sql(expr_sql, read="postgres")
+    except sqlglot.errors.SqlglotError:
+        return False
+    return any(_is_word_or_ident_token(tk) and tk.text.lower() == "pg_catalog" for tk in toks)
+
+
 def resolve_statistical_aggregate_aliases(view_spec: ViewSpec, dialect: Dialect) -> ViewSpec:
     """Bind statistical alias spellings to the target engine's semantics.
 
@@ -1957,7 +2158,7 @@ def resolve_statistical_aggregate_aliases(view_spec: ViewSpec, dialect: Dialect)
         is_pg_cat_call = (
             dialect == Dialect.POSTGRES
             and it.agg_func is None
-            and "pg_catalog" in it.raw_expr.lower()
+            and _mentions_pg_catalog(it.raw_expr)
         )
         if fn in _STATISTICAL_ALIAS_NAMES or is_pg_cat_call:
             reparsed = _parse_single_agg_expr(it.raw_expr, it.alias, dialect=dialect)
@@ -2209,16 +2410,12 @@ def _contains_aggregate_call(
             if isinstance(gp, sqlglot_exp.Column) and gp.this is parent and gp.args.get("table") is not None:
                 if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(gp.args.get("table")):
                     return True
-                if isinstance(node, sqlglot_exp.Anonymous) and node.sql("postgres").startswith('"') and node.name != node.name.lower():
-                    return True
-                return False
+                return _is_quoted_non_lowercase_call(node)
             parent = gp
         if isinstance(parent, sqlglot_exp.Dot) and parent.expression is node:
             if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(parent.this):
                 return True
-            if isinstance(node, sqlglot_exp.Anonymous) and node.sql("postgres").startswith('"') and node.name != node.name.lower():
-                return True
-            return False
+            return _is_quoted_non_lowercase_call(node)
         return False
 
     for agg_n in ast_node.find_all(sqlglot_exp.AggFunc):
@@ -2330,14 +2527,13 @@ def _pg_default_function_col_name(node: sqlglot_exp.Expr, raw_expr: str) -> Opti
     elif i + 1 < len(toks) and toks[i + 1].token_type == SQLGlotTokenType.L_PAREN:
         fn_tok = toks[i]
     if fn_tok is not None:
-        raw_tok = unwrapped_raw[fn_tok.start : fn_tok.end + 1] if 0 <= fn_tok.start <= fn_tok.end < len(unwrapped_raw) else ""
-        if len(raw_tok) >= 2 and raw_tok[0] == '"' and raw_tok[-1] == '"':
-            unq = raw_tok[1:-1].replace('""', '"')
-            return unq if unq else None
+        if fn_tok.token_type == SQLGlotTokenType.IDENTIFIER:
+            # Quoted names keep their case (sqlglot unescapes `""` in the token text).
+            return fn_tok.text or None
         fn_low = fn_tok.text.lower()
         if fn_low in _PG_NON_FN_HEADS:
             return None
-        if re.fullmatch(r"[a-z_][a-z0-9_$]*", fn_low):
+        if _is_plain_ascii_identifier(fn_low, allow_dollar=True):
             return fn_low
     if isinstance(cur, sqlglot_exp.Anonymous) and cur.name:
         return cur.name.lower()
@@ -2951,7 +3147,9 @@ def inline_plain_views(
     cur_schema_low = current_schema.lower() if current_schema else None
 
     def _needs_ident_quote(name: str) -> bool:
-        return (not bool(_SIMPLE_IDENT_RE.match(name))) or (name.upper() in _SQL_RESERVED_KEYWORDS)
+        # `name` is a raw (unquoted) identifier: anything but a bare ASCII word,
+        # including dots and quote characters, is part of the name.
+        return (not _is_plain_ascii_identifier(name)) or (name.upper() in _SQL_RESERVED_KEYWORDS)
 
     def _strip_current_schema_qualifiers(expr: sqlglot_exp.Expr) -> None:
         if not cur_schema_low:
@@ -3587,10 +3785,7 @@ def parse_view_definitions(
                                     cols_low.add(col_n.name.lower())
                     except sqlglot.errors.SqlglotError:
                         cols_low.add(
-                            _unquote_ident(
-                                re.sub(r"\b(?:ASC|DESC|NULLS\s+FIRST|NULLS\s+LAST)\b", "", c_s, flags=re.IGNORECASE).strip(),
-                                dialect=dialect,
-                            ).lower()
+                            _unquote_ident(_strip_key_ordering_keywords(c_s, dialect), dialect=dialect).lower()
                         )
                 if cols_low and cols_low.issubset(exposed_low):
                     by_view_idx[i].append(idx_spec)
@@ -3623,6 +3818,32 @@ def parse_view_definitions(
             )
         )
     return out_specs
+
+
+def _strip_key_ordering_keywords(key_spec: str, dialect: Dialect) -> str:
+    """`key_spec` without its ASC/DESC and NULLS FIRST/LAST keyword tokens
+    (quoted identifiers and literals are kept), trimmed."""
+    try:
+        toks = _tokenize_sql(key_spec, read=_sqlglot_dialect(dialect))
+    except sqlglot.errors.SqlglotError:
+        return key_spec.strip()
+    drop: Set[int] = set()
+    for k, tk in enumerate(toks):
+        if tk.token_type in (SQLGlotTokenType.ASC, SQLGlotTokenType.DESC):
+            drop.add(k)
+        elif (
+            _is_keyword_token(tk, "NULLS")
+            and k + 1 < len(toks)
+            and (_is_keyword_token(toks[k + 1], "FIRST") or _is_keyword_token(toks[k + 1], "LAST"))
+        ):
+            drop.update((k, k + 1))
+    out: List[str] = []
+    cursor = 0
+    for k in sorted(drop):
+        out.append(key_spec[cursor : toks[k].start])
+        cursor = toks[k].end + 1
+    out.append(key_spec[cursor:])
+    return "".join(out).strip()
 
 
 def parse_view_definition(
@@ -3676,47 +3897,67 @@ def parse_view_definition(
 
 
 def _extract_created_object(stmt: str) -> Optional[Tuple[str, str]]:
-    """Extracts object type ('trigger', 'view', 'table') and name created by a DDL statement."""
-    cleaned = _strip_sql_comments(stmt).strip()
-    ident_pat = r'(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)'
-    qual_pat = rf"({ident_pat}(?:\.{ident_pat})?)"
+    """Extracts object type ('trigger', 'view', 'table') and name created by a DDL statement.
 
-    def _extract_leaf(raw_qual: str) -> str:
-        # Take the unqualified object name when schema-qualified, preserving dots
-        # inside a quoted identifier such as `"my.view"`.
-        parts = re.findall(ident_pat, raw_qual)
-        leaf = parts[-1] if parts else raw_qual
-        if leaf.startswith('"') and leaf.endswith('"') and len(leaf) >= 2:
-            return leaf[1:-1].replace('""', '"')
-        if leaf.startswith("`") and leaf.endswith("`") and len(leaf) >= 2:
-            return leaf[1:-1].replace("``", "`")
-        if leaf.startswith("[") and leaf.endswith("]") and len(leaf) >= 2:
-            return leaf[1:-1]
-        return leaf
+    Recognises (on sqlglot tokens, comments ignored, any of `"..."`, `` `...` ``
+    and `[...]` quoting) ``CREATE [OR REPLACE] [DEFINER = ...] TRIGGER``,
+    ``CREATE [OR REPLACE] [ALGORITHM = ...] [DEFINER = ...] VIEW`` and
+    ``CREATE [TEMPORARY] TABLE``, each with optional ``IF NOT EXISTS``; the name
+    returned is the unqualified (last) part of the object name.
+    """
+    toks = _tokenize_sql(stmt, read="sqlite")
+    n = len(toks)
+    if not n or not _is_keyword_token(toks[0], "CREATE"):
+        return None
+    i = 1
+    if i + 1 < n and _is_keyword_token(toks[i], "OR") and _is_keyword_token(toks[i + 1], "REPLACE"):
+        i += 2
+        or_replace = True
+    else:
+        or_replace = False
 
-    m_trig = re.match(
-        rf"^CREATE(?:\s+OR\s+REPLACE)?(?:\s+DEFINER\s*=\s*\S+)?\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?{qual_pat}",
-        cleaned,
-        re.IGNORECASE,
-    )
-    if m_trig:
-        return ("trigger", _extract_leaf(m_trig.group(1)))
+    def _skip_assignment(at: int, word: str) -> int:
+        # `<word> = <value>`, the value being one run of adjacent tokens
+        # (`` `root`@`localhost` ``, `CURRENT_USER`, `MERGE`).
+        if not (
+            at + 2 < n
+            and _is_keyword_token(toks[at], word)
+            and toks[at + 1].token_type == SQLGlotTokenType.EQ
+        ):
+            return at
+        at += 2
+        while at + 1 < n and toks[at + 1].start == toks[at].end + 1:
+            at += 1
+        return at + 1
 
-    m_view = re.match(
-        rf"^CREATE(?:\s+OR\s+REPLACE)?(?:\s+ALGORITHM\s*=\s*\w+)?(?:\s+DEFINER\s*=\s*\S+)?\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?{qual_pat}",
-        cleaned,
-        re.IGNORECASE,
-    )
-    if m_view:
-        return ("view", _extract_leaf(m_view.group(1)))
-
-    m_tbl = re.match(
-        rf"^CREATE(?:\s+TEMPORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{qual_pat}",
-        cleaned,
-        re.IGNORECASE,
-    )
-    if m_tbl:
-        return ("table", _extract_leaf(m_tbl.group(1)))
-
-    return None
+    kind: Optional[str] = None
+    if i < n and _is_keyword_token(toks[i], "TEMPORARY"):
+        if not or_replace and i + 1 < n and _is_keyword_token(toks[i + 1], "TABLE"):
+            kind, i = "table", i + 2
+    elif i < n and _is_keyword_token(toks[i], "TABLE") and not or_replace:
+        kind, i = "table", i + 1
+    else:
+        j = _skip_assignment(_skip_assignment(i, "ALGORITHM"), "DEFINER")
+        if j < n and _is_keyword_token(toks[j], "VIEW"):
+            kind, i = "view", j + 1
+        else:
+            j = _skip_assignment(i, "DEFINER")
+            if j < n and _is_keyword_token(toks[j], "TRIGGER"):
+                kind, i = "trigger", j + 1
+    if kind is None:
+        return None
+    if (
+        i + 2 < n
+        and _is_keyword_token(toks[i], "IF")
+        and _is_keyword_token(toks[i + 1], "NOT")
+        and _is_keyword_token(toks[i + 2], "EXISTS")
+    ):
+        i += 3
+    if i >= n or not _is_word_or_ident_token(toks[i]):
+        return None
+    name_tok = toks[i]
+    while i + 2 < n and toks[i + 1].token_type == SQLGlotTokenType.DOT and _is_word_or_ident_token(toks[i + 2]):
+        i += 2
+        name_tok = toks[i]
+    return (kind, name_tok.text)
 
