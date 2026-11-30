@@ -673,7 +673,7 @@
     },
     {
       "id": "not_in_null_semantics",
-      "view_sql": "SELECT c.customer_id FROM customers c WHERE c.customer_id NOT IN (SELECT o.customer_id FROM orders o WHERE o.status='cancelled')",
+      "view_sql": "SELECT c.customer_id FROM customers c WHERE c.segment NOT IN (SELECT o.coupon_code FROM orders o)",
       "features": [
         "not_in",
         "three_valued_logic",
@@ -694,7 +694,8 @@
         "delete",
         "rollback"
       ],
-      "status": "planned"
+      "status": "planned",
+      "notes": "The inner coupon_code column is nullable in the shared fixture, so NULL in the subquery must make NOT IN evaluate UNKNOWN; this is a deliberate three-valued-logic adversarial case."
     }
   ]
 }
