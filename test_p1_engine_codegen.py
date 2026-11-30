@@ -240,41 +240,73 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
             self.assertNotIn("VALUES(", pop_int, f"Deprecated VALUES() found in {ver_str}")
 
     def test_mysql_and_mariadb_omit_native_statistic_self_assignments(self):
-        """Native-stat columns are recomputed after the locking write, not self-assigned."""
+        """Native-stat columns are recomputed after the locking write, not self-assigned.
+
+        Inspects the parsed (sqlglot) statements before they are wrapped in trigger
+        bodies, and the incremental-backfill chunk templates."""
+        import sqlglot
+        from unittest import mock
+        from sqlglot import exp as sqlglot_exp
+        from matview.dialects.emitters import DialectEmitMixin
+
         view_sql = (
             "CREATE VIEW mv_stats AS "
             "SELECT dept, VAR_POP(amount) AS variance, "
             "STDDEV_POP(amount) AS deviation "
             "FROM sales GROUP BY dept;"
         )
+        deferred = {"variance", "deviation"}
+        store = "__matview_store_mv_stats"
+
+        def assignments(stmt: str):
+            """(target column, value) of every SET / ON DUPLICATE KEY UPDATE assignment."""
+            tree = sqlglot.parse_one(stmt, read="mysql")
+            for eq in tree.find_all(sqlglot_exp.EQ):
+                parent = eq.parent
+                if isinstance(parent, (sqlglot_exp.Update, sqlglot_exp.OnConflict)) and isinstance(eq.this, sqlglot_exp.Column):
+                    yield eq.this.name, eq.expression
+
         for ver_str in ("mysql:8.4.0", "mariadb:11.8.0"):
-            plan = generate_materialized_view(
-                self.schemas,
-                view_sql,
-                dialect=Dialect.MYSQL,
-                engine_version=ver_str,
-                incremental_backfill=True,
-                ignore_limitations=True,
-                accept_limitations=FLOAT_OPT_IN,
-            )
-            trigger_sql = "\n".join(plan.trigger_ddls)
-            chunk_sql = "\n".join(plan.incremental_backfill_spec.chunk_sql_templates)
-            generated_sql = trigger_sql + "\n" + chunk_sql
-            # The follow-up native recompute must remain, but deferred columns
-            # must not be assigned to themselves in row-trigger or chunk writes.
-            self.assertIn("VAR_POP", generated_sql, ver_str)
-            self.assertIn("STDDEV_POP", generated_sql, ver_str)
-            self.assertNotRegex(
-                generated_sql,
-                r"(?i)(?:\x60variance\x60|variance)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60variance\x60|variance)",
-            )
-            self.assertNotRegex(
-                generated_sql,
-                r"(?i)(?:\x60deviation\x60|deviation)\s*=\s*\x60?__matview_store_mv_stats\x60?\.(?:\x60deviation\x60|deviation)",
-            )
-            # The hidden row counter remains, so the upsert clause is never empty
-            # even when every visible aggregate is deferred to native recompute.
-            self.assertRegex(generated_sql, r"(?i)__mv_row_count\s*=")
+            captured = []
+            emit = DialectEmitMixin._emit_dialect_triggers_for_table
+
+            def spy(self, *args, **kwargs):
+                captured.append(kwargs)
+                return emit(self, *args, **kwargs)
+
+            with mock.patch.object(DialectEmitMixin, "_emit_dialect_triggers_for_table", spy):
+                plan = generate_materialized_view(
+                    self.schemas,
+                    view_sql,
+                    dialect=Dialect.MYSQL,
+                    engine_version=ver_str,
+                    incremental_backfill=True,
+                    ignore_limitations=True,
+                    accept_limitations=FLOAT_OPT_IN,
+                )
+            self.assertEqual(len(captured), 1, ver_str)
+            stmts = [
+                stmt
+                for key in ("ins_stmts", "del_stmts", "upd_old_stmts", "upd_new_stmts")
+                for stmt in captured[0][key] or []
+            ]
+            # Chunk templates are bound with (cursor_pk, upper_pk), like the backfill does.
+            stmts += [tmpl % ("0", "1000") for tmpl in plan.incremental_backfill_spec.chunk_sql_templates]
+            self.assertGreater(len(stmts), 4, ver_str)
+            assigned = [(stmt, col, val) for stmt in stmts for col, val in assignments(stmt)]
+            self_assigned = [
+                (col, stmt) for stmt, col, val in assigned
+                if col in deferred
+                and isinstance(val, sqlglot_exp.Column)
+                and val.name == col
+                and val.table in ("", store)
+            ]
+            self.assertEqual(self_assigned, [], ver_str)
+            # The follow-up native recompute still writes every deferred column,
+            # and the hidden row counter keeps every upsert clause non-empty.
+            recomputed = {col for _, col, val in assigned if col in deferred}
+            self.assertEqual(recomputed, deferred, ver_str)
+            self.assertIn("__mv_row_count", {col for _, col, _ in assigned}, ver_str)
 
     def test_mysql_57_retains_legacy_values_syntax(self):
         """MySQL 5.7 (which lacks row alias upsert) must retain VALUES() for compatibility."""

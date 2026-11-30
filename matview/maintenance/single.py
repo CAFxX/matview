@@ -2405,9 +2405,9 @@ class Tier1SingleMixin(MixinHost):
             ekey = expr_key_fn(item)
             inc_c = _incoming(c)
             if self._pgmy_native_recompute_item(item):
-                # MySQL/MariaDB recompute this column in the follow-up locking
-                # statement. Omit the self-assignment: InnoDB still treats it
-                # as a column update.
+                # Recomputed by the chunk's follow-up locking statement. MySQL
+                # and MariaDB keep an unassigned column, so the self-assignment
+                # would only add an expression to every chunk statement.
                 if self.dialect != Dialect.MYSQL:
                     assignments.append(f"{c} = {mv_table}.{c}")
             elif item.agg_func == AggFunc.TOTAL and (
@@ -2953,8 +2953,10 @@ class Tier1SingleMixin(MixinHost):
                 insert_vals.append(f"({val_e})")
 
             if self._pgmy_native_recompute_item(item):
-                # MySQL/MariaDB recompute after acquiring the group-row lock.
-                # Omitting this self-assignment avoids a redundant InnoDB write.
+                # Recomputed natively by a separate statement once this
+                # statement holds the group-row lock (never folded). MySQL and
+                # MariaDB keep an unassigned column, so a self-assignment would
+                # only grow every row trigger's body.
                 if self.dialect != Dialect.MYSQL:
                     update_assignments.append(f"{col_alias} = {mv_table}.{col_alias}")
             elif item.agg_func == AggFunc.COUNT_STAR and not item.filter_where:
@@ -3324,8 +3326,7 @@ class Tier1SingleMixin(MixinHost):
             val_e = self._effective_agg_value_expr(item, record_prefix=record_prefix)
 
             if self._pgmy_native_recompute_item(item):
-                # MySQL/MariaDB recompute after acquiring the group-row lock;
-                # the self-assignment would cause an unnecessary InnoDB write.
+                # Recomputed after the group-row lock (see the plus delta).
                 if self.dialect != Dialect.MYSQL:
                     update_assignments.append(f"{col_alias} = {mv_table}.{col_alias}")
             elif item.agg_func == AggFunc.COUNT_STAR and not item.filter_where:
