@@ -1306,6 +1306,7 @@ class Tier2Mixin(MixinHost):
                 mysql_group_pk_cols
                 and len(mysql_group_pk_cols) == len(group_mv_cols)
                 and len({c.lower() for c in mysql_group_pk_cols}) == len(mysql_group_pk_cols)
+                and len(mysql_group_pk_cols) <= 16
                 and len(mysql_group_pk_cols) * 32 <= 3072
             ):
                 col_defs_sql.append(
