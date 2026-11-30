@@ -59,6 +59,17 @@ This document tracks all feature goals, architectural improvements, and verified
 - [x] **Schema Drift Detection (`check_schema_drift`), Drift Repair (`repair_view`), and Multi-Dialect CLI DSNs**:
   Add `manager.check_schema_drift()` (`--check-drift`), `manager.repair_view()` (`--repair`), and `postgresql://` / `mysql://` / `mariadb://` / `sqlite:///` DSN connection support in `MaterializedViewManager` and the CLI.
 
+## SQL quality audit — systematic coverage and DBA-grade efficiency
+
+- [ ] **Comprehensive SQL Workload Corpus & Periodic Adversarial DBA Audit** (initial skill and seed catalog added in `.agents/skills/matview-sql-quality-auditor/SKILL.md` and `audit/`):
+  - Expand the 27 named marketplace workloads into executable schema-aware AST/grammar-generated cases. Cover every supported SQL production and meaningful pairwise/higher-order combinations; track actual production/interaction coverage rather than counting templates.
+  - Integrate the workload catalog with the existing Suite 12/13 differential harness, `test_query_ast_fuzzer.py`, and Hypothesis state machine. Do not fork the oracle or claim native support from parser/codegen success.
+  - For every workload and supported engine/version, capture actual generated initialization and maintenance SQL, trigger/function DDL, plan diagnostics, and auxiliary structures; differentially compare with the original SELECT after every DML transition.
+  - Add a separate adversarial DBA review for scans, joins, correlated subqueries, repeated aggregation/sorting, intermediate materialization, indexes, write amplification, locks, and engine-native alternatives. Benchmark equivalent DBA-written alternatives over base-table and delta-size curves.
+  - Persist per-case evidence in `audit/coverage.json`, immutable dated reports under `audit/reports/`, and stable findings under `audit/findings/`. Classify BUG, INEFFICIENCY, DESIGN LIMITATION, and COVERAGE GAP separately; minimize bugs into permanent tests and deduplicate against existing TODOs/issues/PRs.
+  - Run the skill weekly and do a broader seeded/property-based plus benchmark reassessment monthly. Do not modify production generator code during audit-only runs; file prioritized, reproducible TODOs for separate implementation PRs.
+  - Initial catalog is a plan, not completed coverage. Every case starts as `planned`; update only after actual execution and record engine product/version and evidence level.
+  
 ## P0 — Test Correctness & Coverage Gaps
 
 - [x] **CI: parallelize the mysql/mysql-compat jobs once server memory is bounded** (2026-11-25). Root cause of the spikes and of the intermittent "Lost connection" OOM kills: per-statement trigger memory quadratic in the views on one base table (see "Share Float-Recompute Triggers Per Table on MySQL/MariaDB"), plus glibc malloc keeping each peak. Fix: the native suites install at most 16 views per base table, and the MariaDB server runs with jemalloc (`LD_PRELOAD`, asserted through `@@version_malloc_library` at container start). Both jobs now use `scripts/ci_parallel.py --jobs 3` like the postgres job. Measured locally under a 7 GiB cap, 3 workers, the full task list: MariaDB 11.8 peak 3.2 GiB with jemalloc (5.3+ GiB with glibc malloc), MySQL 8.4 peak 2.5 GiB (glibc); before the fix the serial MariaDB 11.8 job was OOM-killed (`OOMKilled=true`, exit 137) in `test_matview_sync.py`.
