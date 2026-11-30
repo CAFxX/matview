@@ -231,6 +231,45 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         )
         self.assertEqual(plan_my.recommended_base_indexes, [])
 
+    def test_postgres_nullable_single_group_key_omits_redundant_unique_index(self) -> None:
+        schema_sql = """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            region TEXT,
+            amount INTEGER NOT NULL
+        );
+        """
+        view_sql = """
+        CREATE VIEW mv_region_totals AS
+        SELECT region, COUNT(*) AS n, SUM(amount) AS total
+        FROM events
+        GROUP BY region;
+        """
+        plan = ms.generate_materialized_view(
+            schema_sql, view_sql, dialect=ms.Dialect.POSTGRES, engine_version="postgres:17"
+        )
+        group_indexes = [
+            ddl for ddl in plan.index_ddls
+            if "mv_region_totals" in ddl.lower() and "region" in ddl.lower()
+        ]
+        self.assertFalse(
+            group_indexes,
+            "The nullable group column is not a maintenance conflict target; "
+            f"the __mv_pk key is used instead, got {group_indexes}",
+        )
+
+        # PostgreSQL 14 cannot emit NULLS NOT DISTINCT. It retains the
+        # ordinary non-unique read index, so the optimization is version-gated.
+        pg14_plan = ms.generate_materialized_view(
+            schema_sql, view_sql, dialect=ms.Dialect.POSTGRES, engine_version="postgres:14"
+        )
+        pg14_group_indexes = [
+            ddl for ddl in pg14_plan.index_ddls
+            if "mv_region_totals" in ddl.lower() and "region" in ddl.lower()
+        ]
+        self.assertEqual(len(pg14_group_indexes), 1, pg14_plan.index_ddls)
+        self.assertNotIn("UNIQUE", pg14_group_indexes[0].upper())
+
     def test_auto_indexes_on_distinct_aux_table_and_backing_tables(self) -> None:
         schema_sql = """
         CREATE TABLE orders (

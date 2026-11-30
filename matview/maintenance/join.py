@@ -493,7 +493,7 @@ class Tier1JoinMixin(MixinHost):
             for u_col, expr_s in self._compound_reader_exprs.items()
             if expr_s != u_col and ("__mv_elem_" in expr_s or u_col.lower() not in stored_work_aliases_lower)
         }
-        can_pg15_unique_nnd = (
+        omit_nullable_group_index = (
             bool(grp_exprs)
             and has_nullable_grp
             and len(set(c.lower() for c in group_mv_cols)) == len(grp_exprs)
@@ -503,7 +503,7 @@ class Tier1JoinMixin(MixinHost):
             auto_group_cols=group_mv_cols,
             has_pk_on_group_cols=(bool(grp_exprs) and not has_nullable_grp),
             backing_col_map=backing_col_map,
-            unique_group_nulls_not_distinct=can_pg15_unique_nnd,
+            omit_nullable_group_index=omit_nullable_group_index,
             extra_auto_index_cols=extra_join_cols,
         )
 

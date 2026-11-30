@@ -1981,7 +1981,7 @@ class PlannerMixin(MixinHost):
         auto_group_cols: Sequence[str] = (),
         has_pk_on_group_cols: bool = False,
         backing_col_map: Optional[Dict[str, str]] = None,
-        unique_group_nulls_not_distinct: bool = False,
+        omit_nullable_group_index: bool = False,
         extra_auto_index_cols: Sequence[str] = (),
     ) -> Tuple[List[str], List[str]]:
         ddls: List[str] = []
@@ -2000,17 +2000,22 @@ class PlannerMixin(MixinHost):
                 )
 
         q_auto_group_cols = [self._q(c) for c in auto_group_cols]
-        if q_auto_group_cols and not has_pk_on_group_cols:
+        # A nullable PostgreSQL group key already has a collision-safe
+        # internal __mv_pk conflict key. A second UNIQUE NULLS NOT DISTINCT
+        # index on the exposed group key is not used by maintenance; its
+        # uniqueness constraint adds no correctness guarantee. Omit it rather
+        # than paying for a redundant unique index.
+        omit_redundant_nullable_group_index = bool(
+            omit_nullable_group_index and self.engine_version.supports_pg_nulls_not_distinct
+        )
+        if q_auto_group_cols and not has_pk_on_group_cols and not omit_redundant_nullable_group_index:
             idx_name = self._bounded_ident(f"{p}idx_", log_vname, "__grp")
-            use_nnd = bool(unique_group_nulls_not_distinct and self.engine_version.supports_pg_nulls_not_distinct)
             ddls.append(
                 build_create_index_sql(
                     idx_name,
                     mv_table,
                     q_auto_group_cols,
                     dialect=self.dialect,
-                    unique=use_nnd,
-                    nulls_not_distinct=use_nnd,
                     allow_qualified=False,
                 )
             )

@@ -1286,7 +1286,7 @@ class Tier1SingleMixin(MixinHost):
             )
             aux_index_specs.append((aux_tbl, rep_item.alias, list(aux_pk), bool(grp_exprs and not has_nullable_grp)))
 
-        can_pg15_unique_nnd = (
+        omit_nullable_group_index = (
             bool(grp_exprs)
             and has_nullable_grp
             and self._alg_mode in ("single", "distinct")
@@ -1302,7 +1302,7 @@ class Tier1SingleMixin(MixinHost):
             auto_group_cols=group_mv_cols,
             has_pk_on_group_cols=(bool(grp_exprs) and not has_nullable_grp),
             backing_col_map=backing_col_map,
-            unique_group_nulls_not_distinct=can_pg15_unique_nnd,
+            omit_nullable_group_index=omit_nullable_group_index,
         )
         for aux_tbl, rep_alias, aux_pk_cols, has_nonnull_grp in aux_index_specs:
             a_ddls, a_names = self._build_aux_dist_index_ddls(
