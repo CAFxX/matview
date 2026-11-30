@@ -2060,8 +2060,11 @@ class PlannerMixin(MixinHost):
                     )
                     names.append(g_idx_name)
 
-        # Index __val so global value lookups/pruning avoid scanning every group partition.
-        if val_col.lower() not in {c.lower() for c in clean_pk[:1]}:
+        # PostgreSQL maintenance probes DISTINCT auxiliary rows by the group
+        # columns and __val, already the composite primary-key prefix. A
+        # standalone __val index adds write amplification without serving any
+        # generated lookup. Other engines retain it for global value lookups.
+        if self.dialect != Dialect.POSTGRES and val_col.lower() not in {c.lower() for c in clean_pk[:1]}:
             v_idx_name = self._bounded_ident(
                 f"{p}idx_",
                 f"{log_vname}__dist_{alias_tag}",
