@@ -148,20 +148,60 @@ def _rows(conn: Any, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ..
             pass
 
 
+def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, ...]]:
+    """Read ``pg_catalog.pg_proc`` for ``names``; refuse the view if that read fails.
+
+    Without the catalog matview can tell neither whether a call is an
+    aggregate nor whether it is STABLE/VOLATILE, and maintenance (full refresh
+    included) equals the live view only for IMMUTABLE calls, so the view is
+    refused explicitly (fail closed) rather than guessed. A failed SELECT
+    aborts the caller's PostgreSQL transaction, so the read runs in a
+    savepoint that is rolled back before the refusal is raised; autocommit
+    connections roll the failed statement back themselves.
+    """
+    savepoint = f"__mv_pg_proc_{uuid.uuid4().hex[:12]}"
+    use_savepoint = not bool(getattr(conn, "autocommit", False))
+    cur = conn.cursor()
+    try:
+        if use_savepoint:
+            cur.execute(f"SAVEPOINT {savepoint}")
+        try:
+            cur.execute(sql, (list(names),))
+            rows = [tuple(r) for r in cur.fetchall()]
+        except Exception as exc:
+            if use_savepoint:
+                cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise UnsupportedMaterializedViewError(
+                f"cannot read pg_catalog.pg_proc for {', '.join(names)} ({str(exc).strip()}): without it "
+                f"matview cannot tell whether these calls are aggregates or scalar functions, nor whether "
+                f"they are IMMUTABLE, so it cannot guarantee that the materialized view equals the view. "
+                f"Grant SELECT on pg_catalog.pg_proc to this role and register again."
+            ) from exc
+        if use_savepoint:
+            cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return rows
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+
+
 def _classify_postgres(conn: Any, calls: Sequence[FunctionCall]) -> Dict[FunctionCall, FunctionClass]:
     names = sorted({c.name for c in calls})
     # Candidates as PostgreSQL resolves them: a qualified call looks only in
     # its schema, an unqualified one only at visible functions; a call
     # matches when its argument count is between the required and the
     # declared parameters (DEFAULT values) or reaches a VARIADIC parameter.
-    rows = _rows(
+    rows = _pg_proc_rows(
         conn,
         "SELECT upper(p.proname), p.prokind, p.pronargs, p.provariadic <> 0, "
         "pg_catalog.format_type(p.prorettype, NULL), p.proretset, p.pronargdefaults, n.nspname, "
         "pg_catalog.pg_function_is_visible(p.oid) "
         "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
         "WHERE upper(p.proname) = ANY(%s)",
-        (names,),
+        names,
     )
 
     def _matches(r: Tuple[Any, ...], call: FunctionCall) -> bool:
@@ -676,40 +716,15 @@ def enforce_pg_function_volatility(conn: Any, spec: ViewSpec) -> None:
         return
 
     all_names = sorted({c.name for c in calls} | modelled_names)
-    savepoint = not getattr(conn, "autocommit", False)
-    sp_name = f"__mv_vol_{uuid.uuid4().hex[:10]}"
-    cur = conn.cursor()
-    try:
-        if savepoint:
-            cur.execute(f"SAVEPOINT {sp_name}")
-        try:
-            cur.execute(
-                "SELECT upper(p.proname), p.prokind, p.pronargs, p.provariadic <> 0, "
-                "p.pronargdefaults, n.nspname, pg_catalog.pg_function_is_visible(p.oid), "
-                "p.provolatile "
-                "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
-                "WHERE upper(p.proname) = ANY(%s)",
-                (all_names,),
-            )
-            rows = [tuple(r) for r in cur.fetchall()]
-        except Exception:
-            if savepoint:
-                try:
-                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-                except Exception:
-                    pass
-            return
-        finally:
-            if savepoint:
-                try:
-                    cur.execute(f"RELEASE SAVEPOINT {sp_name}")
-                except Exception:
-                    pass
-    finally:
-        try:
-            cur.close()
-        except Exception:
-            pass
+    rows = _pg_proc_rows(
+        conn,
+        "SELECT upper(p.proname), p.prokind, p.pronargs, p.provariadic <> 0, "
+        "p.pronargdefaults, n.nspname, pg_catalog.pg_function_is_visible(p.oid), "
+        "p.provolatile "
+        "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE upper(p.proname) = ANY(%s)",
+        all_names,
+    )
 
     def _matches_call(r: Tuple[Any, ...], call: FunctionCall) -> bool:
         if r[0] != call.name or r[1] != "f":
@@ -788,21 +803,22 @@ def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -
     names = _modelled_function_names(spec, dialect)
     if not names or dialect == Dialect.MYSQL:
         return []
-    try:
-        if dialect == Dialect.POSTGRES:
-            rows = _rows(
-                conn,
-                "SELECT DISTINCT upper(p.proname) FROM pg_catalog.pg_proc p "
-                "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
-                "WHERE upper(p.proname) = ANY(%s) AND n.nspname <> 'pg_catalog' "
-                "AND pg_catalog.pg_function_is_visible(p.oid)",
-                (sorted(names),),
-            )
-            overridden = {str(r[0]) for r in rows}
-        else:
+    if dialect == Dialect.POSTGRES:
+        # Fails closed: without pg_proc a shadowing user function is invisible.
+        rows = _pg_proc_rows(
+            conn,
+            "SELECT DISTINCT upper(p.proname) FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE upper(p.proname) = ANY(%s) AND n.nspname <> 'pg_catalog' "
+            "AND pg_catalog.pg_function_is_visible(p.oid)",
+            sorted(names),
+        )
+        overridden = {str(r[0]) for r in rows}
+    else:
+        try:
             rows = _rows(conn, "PRAGMA function_list")
-            builtin = {str(r[0]).upper() for r in rows if int(r[1]) == 1}
-            overridden = {str(r[0]).upper() for r in rows if int(r[1]) == 0} & builtin & names
-    except Exception:
-        return []  # no readable catalog: unmodelled calls are unclassifiable anyway
+        except Exception:
+            return []  # no readable catalog: unmodelled calls are unclassifiable anyway
+        builtin = {str(r[0]).upper() for r in rows if int(r[1]) == 1}
+        overridden = {str(r[0]).upper() for r in rows if int(r[1]) == 0} & builtin & names
     return [(n, "a user-defined function of that name can shadow the built-in") for n in sorted(overridden)]

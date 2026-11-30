@@ -350,6 +350,89 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in drift.items() if v != "ok"}, {})
 
 
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+class PostgresUnreadableCatalogTests(unittest.TestCase):
+    """A role that cannot read pg_catalog.pg_proc (REVOKE SELECT ... FROM PUBLIC).
+
+    Without the catalog matview can tell neither aggregate from scalar nor
+    IMMUTABLE from VOLATILE, and a full refresh of a view calling a VOLATILE
+    function differs from the live view (the call is evaluated at refresh time
+    instead of at read time). Such views must be refused explicitly, the
+    caller's transaction must stay usable, and views without function calls
+    stay supported and exact. The revocation lives in a throwaway database so
+    no other test (or parallel CI task) sees it.
+    """
+
+    def setUp(self) -> None:
+        import psycopg2
+        from psycopg2.extensions import make_dsn, parse_dsn
+
+        tag = uuid.uuid4().hex[:10]
+        self.role, self.db, password = f"mv_noproc_{tag}", f"mv_noproc_{tag}", f"pw_{tag}"
+        self.admin = psycopg2.connect(os.environ["POSTGRES_DSN"])
+        self.admin.autocommit = True
+        cur = self.admin.cursor()
+        cur.execute(f"CREATE ROLE {self.role} LOGIN PASSWORD '{password}'")
+        cur.execute(f"CREATE DATABASE {self.db} OWNER {self.role}")
+        dsn = parse_dsn(os.environ["POSTGRES_DSN"])
+        dsn.pop("dbname", None)
+        su = psycopg2.connect(make_dsn(**dsn, dbname=self.db))
+        su.autocommit = True
+        su.cursor().execute("REVOKE SELECT ON pg_catalog.pg_proc FROM PUBLIC")
+        su.close()
+        dsn.pop("user", None)
+        dsn.pop("password", None)
+        self.conn = psycopg2.connect(make_dsn(**dsn, dbname=self.db, user=self.role, password=password))
+        cur = self.conn.cursor()
+        cur.execute("CREATE SEQUENCE s")
+        cur.execute("CREATE FUNCTION myvol(x integer) RETURNS bigint LANGUAGE sql VOLATILE AS 'SELECT x + nextval(''s'')'")
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, name TEXT)")
+        self.conn.commit()
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        cur = self.admin.cursor()
+        cur.execute(f"DROP DATABASE IF EXISTS {self.db} WITH (FORCE)")
+        cur.execute(f"DROP ROLE IF EXISTS {self.role}")
+        self.admin.close()
+
+    def test_function_calls_are_refused_and_the_connection_stays_usable(self) -> None:
+        refused = {
+            # Unmodelled call: aggregate/scalar classification needs pg_proc.
+            "v_vol": "SELECT id, myvol(v) AS y FROM t",
+            # Modelled built-in: the volatility/shadowing checks need pg_proc.
+            "v_lower": "SELECT id, lower(name) AS n FROM t",
+        }
+        for autocommit in (False, True):
+            self.conn.autocommit = autocommit
+            manager = MaterializedViewManager(self.conn, dialect="postgres")
+            for name, sql in refused.items():
+                with self.subTest(autocommit=autocommit, view=name):
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "pg_catalog.pg_proc"):
+                        manager.register_view(f"CREATE VIEW {name} AS {sql}")
+                    # Not left in an aborted transaction, and nothing installed.
+                    cur = self.conn.cursor()
+                    cur.execute(
+                        "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                        "ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname LIKE %s",
+                        (f"%{name}%",),
+                    )
+                    self.assertEqual(cur.fetchone()[0], 0, "a refused view must leave no objects behind")
+                    if not autocommit:
+                        self.conn.commit()
+            self.conn.autocommit = False
+
+        # A view without any function call (aggregates included: a user
+        # function can shadow those too) needs no pg_proc read and stays exact.
+        _drive(
+            self,
+            "postgres",
+            self.conn,
+            lambda sql: MaterializedViewManager(self.conn, dialect="postgres").register_view(sql),
+            [("v_plain", "SELECT id, g, v FROM t WHERE v > 1", T1)],
+        )
+
+
 @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
 class MysqlTests(unittest.TestCase):
     def setUp(self) -> None:
