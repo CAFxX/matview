@@ -1294,3 +1294,17 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMariaDBUnsoundWeightCollations(unittest.TestCase):
+    def test_czech_collations_use_exact_fallback(self) -> None:
+        # MariaDB 12.3: cp1250_czech_cs equates trailing-space variants whose
+        # weight strings differ; latin2_czech_cs has non-integral space weights.
+        for name in ("cp1250_czech_cs", "latin2_czech_cs", "CP1250_CZECH_CS"):
+            with self.subTest(collation=name):
+                self.assertTrue(key_collation.mysql_collation_has_unsound_weights(name))
+
+    def test_unrelated_collations_are_not_classified_as_czech(self) -> None:
+        for name in ("cp1250_general_ci", "latin2_croatian_ci", "utf8mb4_czech_ci"):
+            with self.subTest(collation=name):
+                self.assertFalse(key_collation.mysql_collation_has_unsound_weights(name))
