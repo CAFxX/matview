@@ -509,37 +509,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._routed_expr_storage_type', 're'): (1, SQL, ''),
     ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._routed_expr_storage_type._norm_pg_t', 're'): (1, SQL, ''),
     ('matview/planner_exact_routing.py', '_pg_drop_typmod', 're'): (5, SQL, ''),
-    # matview/sql_frontend.py
-    ('matview/sql_frontend.py', '<module>', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_ast_needs_quotes', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_contains_aggregate_call._is_non_pg_catalog_qualified_fn', 'str'): (2, SQL, ''),
-    ('matview/sql_frontend.py', '_extract_created_object', 're'): (3, SQL, ''),
-    ('matview/sql_frontend.py', '_extract_created_object._extract_leaf', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_extract_declared_types_and_sanitized_ddl', 're'): (3, SQL, ''),
-    ('matview/sql_frontend.py', '_find_pg_balanced_paren_span', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_find_pg_balanced_paren_span', 'str'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_is_pg_builtin_fn_token', 'str'): (2, SQL, ''),
-    ('matview/sql_frontend.py', '_is_pg_catalog_ident_token', 'str'): (2, SQL, ''),
-    ('matview/sql_frontend.py', '_mysql_default_mode_declared_type', 're'): (2, SQL, ''),
-    ('matview/sql_frontend.py', '_normalize_pg_virtual_generated_ddl', 're'): (5, SQL, ''),
-    ('matview/sql_frontend.py', '_parse_index_col_ast', 're'): (2, SQL, ''),
-    ('matview/sql_frontend.py', '_pg_default_function_col_name', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_pg_default_function_col_name', 'str'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_tokenize_sql._dollar_spans', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', '_tokenize_sql._dollar_spans', 'str'): (5, SQL, ''),
-    ('matview/sql_frontend.py', '_unwrap_pg_catalog_agg_node', 'str'): (2, SQL, ''),
-    ('matview/sql_frontend.py', 'build_create_index_sql', 'str'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'build_create_view_sql', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'format_sql', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'format_sql', 'str'): (2, SQL, ''),
-    ('matview/sql_frontend.py', 'inline_plain_views._needs_ident_quote', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'parse_table_schema', 're'): (12, SQL, ''),
-    ('matview/sql_frontend.py', 'parse_table_schema', 'str'): (3, SQL, ''),
-    ('matview/sql_frontend.py', 'parse_view_definitions', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'quote_sql_identifier', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'resolve_statistical_aggregate_aliases', 'str'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'tokenize_sql', 're'): (1, SQL, ''),
-    ('matview/sql_frontend.py', 'tokenize_sql', 'str'): (1, SQL, ''),
 }
 
 
@@ -641,7 +610,7 @@ class NoRegexSqlParsingTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 507
+SQL_CEILING = 445
 NON_SQL_CEILING = 20
 
 

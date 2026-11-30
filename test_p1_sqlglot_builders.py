@@ -631,5 +631,214 @@ class TestSqlglotExpBuilders(unittest.TestCase):
             conn.close()
 
 
+class TestSqlFrontendTokenRegressions(unittest.TestCase):
+    """Minimized regressions from replacing regex/string SQL inspection in
+    `matview.sql_frontend` with sqlglot tokens and ASTs. Each case failed on the
+    regex implementation."""
+
+    def test_quoted_identifier_with_trailing_newline_stays_quoted(self) -> None:
+        from matview.sql_frontend import _ast_needs_quotes, quote_sql_identifier
+
+        # `^...$` also matched before a final newline, so the name was emitted bare.
+        self.assertEqual(quote_sql_identifier('"abc\n"'), '"abc\n"')
+        self.assertTrue(_ast_needs_quotes("abc\n", "abc\n"))
+        self.assertEqual(quote_sql_identifier("abc"), "abc")
+
+    def test_format_sql_keeps_unparseable_input_literals(self) -> None:
+        from matview.sql_frontend import format_sql
+
+        # The fallback collapsed whitespace inside string literals.
+        self.assertEqual(format_sql("SELECT 'a  b'   FROM", Dialect.SQLITE), "SELECT 'a  b'   FROM")
+        self.assertEqual(format_sql("SELECT 1 /* ; */", Dialect.SQLITE), "SELECT 1 /* ; */")
+
+    def test_create_view_where_column_named_algorithm_is_not_rewritten(self) -> None:
+        # SQLite drops the ALGORITHM property; the old regex then rewrote the column.
+        self.assertEqual(
+            build_create_view_sql("v", "t", ["a"], "algorithm = 1", Dialect.SQLITE, algorithm="MERGE"),
+            "CREATE VIEW v AS SELECT a FROM t WHERE algorithm = 1;",
+        )
+
+    def test_mysql_zerofill_detected_from_constraint_not_comment_text(self) -> None:
+        cols = parse_table_schema(
+            "CREATE TABLE t (id INT PRIMARY KEY, b INT COMMENT 'zerofill', c INT ZEROFILL)",
+            dialect=Dialect.MYSQL,
+        )["t"].columns
+        self.assertEqual(cols["b"].data_type, "INT")
+        self.assertEqual(cols["c"].data_type, "INT UNSIGNED")
+
+    def test_declared_type_whitespace_collapse_keeps_literals(self) -> None:
+        from matview.sql_frontend import (
+            _extract_declared_types_and_sanitized_ddl,
+            _mysql_default_mode_declared_type,
+        )
+
+        raw_types, sanitized = _extract_declared_types_and_sanitized_ddl(
+            "CREATE TABLE t (a ENUM('a  b'), f FLOAT(5)  UNSIGNED, d DOUBLE   PRECISION)",
+            dialect=Dialect.MYSQL,
+            sanitize_all=False,
+        )
+        self.assertEqual(
+            raw_types, {"a": "ENUM('a  b')", "f": "FLOAT(5) UNSIGNED", "d": "DOUBLE PRECISION"}
+        )
+        self.assertEqual(sanitized, "CREATE TABLE t (a ENUM('a  b'), f FLOAT(5), d DOUBLE   PRECISION)")
+        self.assertEqual(_mysql_default_mode_declared_type("REAL  COMMENT 'x  y'"), "DOUBLE COMMENT 'x  y'")
+        self.assertEqual(_mysql_default_mode_declared_type("real (5)"), "DOUBLE (5)")
+        self.assertEqual(_mysql_default_mode_declared_type("REALX"), "REALX")
+
+    def test_pg_bit_varying_rewrite_leaves_string_literals(self) -> None:
+        cols = parse_table_schema(
+            "CREATE TABLE t (id int PRIMARY KEY, "
+            "g text GENERATED ALWAYS AS ('bit varying' || id) STORED, b BIT VARYING(3))",
+            dialect=Dialect.POSTGRES,
+        )["t"].columns
+        self.assertEqual(cols["g"].generation_expr, "'bit varying' || id")
+        self.assertEqual(cols["b"].data_type, "VARBIT(3)")
+
+    def test_pg18_virtual_generated_non_ascii_column(self) -> None:
+        cols = parse_table_schema(
+            "CREATE TABLE t (id int PRIMARY KEY, été int GENERATED ALWAYS AS (id * 2), "
+            "s int GENERATED ALWAYS AS (id + 1) STORED, \"V\"\"q\" int GENERATED ALWAYS AS (id) VIRTUAL, "
+            "z text DEFAULT 'GENERATED ALWAYS AS (')",
+            dialect=Dialect.POSTGRES,
+        )["t"].columns
+        self.assertTrue(cols["été"].generated_virtual)
+        self.assertTrue(cols['V"q'].generated_virtual)
+        self.assertFalse(cols["s"].generated_virtual)
+        self.assertFalse(cols["z"].generated)
+
+    def test_extract_created_object_names(self) -> None:
+        from matview.sql_frontend import _extract_created_object
+
+        self.assertEqual(_extract_created_object("CREATE TABLE db.s.t (id INT)"), ("table", "t"))
+        self.assertEqual(_extract_created_object("CREATE /* c */ VIEW été AS SELECT 1"), ("view", "été"))
+        self.assertEqual(_extract_created_object("CREATE OR REPLACE TABLE t (id INT)"), None)
+        self.assertEqual(_extract_created_object("CREATE TEMP TABLE t (id INT)"), None)
+
+    def test_pg_catalog_qualification_respects_quoting(self) -> None:
+        from matview.sql_frontend import _is_pg_catalog_qualified, _tokenize_sql
+
+        def qualified(sql: str) -> bool:
+            return _is_pg_catalog_qualified(_tokenize_sql(sql, read="postgres"), 2, Dialect.POSTGRES)
+
+        for sql in ("pg_catalog.sum(x)", "PG_CATALOG.sum(x)", '"pg_catalog".sum(x)', 'pg_catalog."sum"(x)'):
+            self.assertTrue(qualified(sql), sql)
+        # Quoted identifiers do not case-fold: these name another schema / function.
+        for sql in ('"PG_CATALOG".sum(x)', 'pg_catalog."SUM"(x)', '"""pg_catalog""".sum(x)'):
+            self.assertFalse(qualified(sql), sql)
+
+    def test_pg_default_column_name_of_unicode_quoted_function(self) -> None:
+        from matview.sql_frontend import _pg_default_function_col_name
+
+        for sql, expected in (('U&"MyAgg"(x)', "MyAgg"), ('"a""b"(x)', 'a"b'), ("MyAgg(x)", "myagg")):
+            node = sqlglot.parse_one(sql, read="postgres")
+            self.assertEqual(_pg_default_function_col_name(node, sql), expected, sql)
+
+    def test_unparseable_index_key_is_matched_to_its_view_by_quoted_name(self) -> None:
+        from matview.sql_frontend import parse_view_definitions
+
+        # `ASC ASC` does not parse, so the key is matched by name after dropping
+        # ordering keywords; the regex also stripped `DESC` inside the quotes.
+        specs = parse_view_definitions(
+            "CREATE VIEW v1 AS SELECT id, SUM(x) AS s FROM t GROUP BY id; "
+            'CREATE VIEW v2 AS SELECT id, SUM(x) AS "a DESC" FROM t GROUP BY id;',
+            indexes=['"a DESC" ASC ASC'],
+        )
+        self.assertEqual([len(s.user_indexes) for s in specs], [0, 1])
+
+    def test_partition_by_inside_string_literal_is_not_partitioning(self) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.MYSQL, Dialect.POSTGRES):
+            schema = parse_table_schema("CREATE TABLE t (a INT, b TEXT DEFAULT 'partition by x')", dialect=dialect)
+            self.assertFalse(schema["t"].is_partitioned, dialect)
+
+    def test_format_sql_semicolon_inside_trailing_comment_is_not_appended(self) -> None:
+        from matview.sql_frontend import format_sql
+
+        self.assertFalse(format_sql("select 1 -- ;").endswith(";"))
+        self.assertTrue(format_sql("select 1;").endswith(";"))
+
+    def test_plain_view_column_names_with_dots_are_quoted(self) -> None:
+        from matview.sql_frontend import inline_plain_views
+
+        view = 'CREATE VIEW pv("a.b", "q""x") AS SELECT id, v FROM t'
+        inlined, _ = inline_plain_views("SELECT * FROM pv", {"pv": view}, known_tables={"t"})
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t (id INT, v INT)")
+            conn.execute(view)
+            cur = conn.execute(inlined)
+            live = conn.execute("SELECT * FROM pv")
+            self.assertEqual([d[0] for d in cur.description], [d[0] for d in live.description])
+        finally:
+            conn.close()
+
+    def test_dollar_quoted_tokenization(self) -> None:
+        from matview.sql_frontend import _tokenize_sql
+
+        def toks(sql: str, read: str) -> list:
+            return [(t.token_type.name, t.text) for t in _tokenize_sql(sql, read=read)]
+
+        # A DO block keeps DO as a command token and the body as one dollar-quoted literal.
+        self.assertEqual(
+            toks("DO $$ BEGIN RAISE 'x''y'; END $$", "postgres"),
+            [("COMMAND", "DO"), ("HEREDOC_STRING", "$$ BEGIN RAISE 'x''y'; END $$")],
+        )
+        # PostgreSQL text reaching another dialect's tokenizer.
+        self.assertEqual(
+            toks("SELECT $t$ it's -- $t$, 1", "sqlite"),
+            [("SELECT", "SELECT"), ("HEREDOC_STRING", "$t$ it's -- $t$"), ("COMMA", ","), ("NUMBER", "1")],
+        )
+        # MySQL backslash escapes are honoured before a dollar quote (the hand lexer raised).
+        self.assertEqual(
+            toks("SELECT 'a\\'$$', $$q$$", "mysql"),
+            [("SELECT", "SELECT"), ("STRING", "a'$$"), ("COMMA", ","), ("HEREDOC_STRING", "$$q$$")],
+        )
+        # A `$` whose would-be tag is not an identifier is not a dollar quote
+        # (sqlglot alone reads `$1,$` as a tag and raises an unterminated-string error).
+        self.assertEqual(
+            toks("SELECT $1,$q$ab$q$", "postgres"),
+            [("SELECT", "SELECT"), ("PARAMETER", "$"), ("NUMBER", "1"), ("COMMA", ","), ("HEREDOC_STRING", "$q$ab$q$")],
+        )
+        self.assertEqual(
+            toks("SELECT $1)$q$$q$", "postgres"),
+            [("SELECT", "SELECT"), ("PARAMETER", "$"), ("NUMBER", "1"), ("R_PAREN", ")"), ("HEREDOC_STRING", "$q$$q$")],
+        )
+        # `$name` parameters are not dollar quotes.
+        self.assertEqual(toks("SELECT $x, $1", "sqlite"), [("SELECT", "SELECT"), ("VAR", "$x"), ("COMMA", ","), ("VAR", "$1")])
+
+
+    def test_dollar_quote_tokenization_is_thread_safe(self) -> None:
+        import sys
+        import threading
+
+        from matview.sql_frontend import _tokenize_sql
+
+        # Each thread tokenizes different dollar-quoted text through the same
+        # dialect; a shared tokenizer instance interleaves their scan state.
+        sqls = [f"SELECT {i}, $t{i}$ body {i} ' -- $t{i}$, $x" + " , a" * 40 for i in range(6)]
+        expected = [[(t.token_type, t.text, t.start, t.end) for t in _tokenize_sql(s, read="sqlite")] for s in sqls]
+        failures: list = []
+
+        def work(i: int) -> None:
+            try:
+                for _ in range(15):
+                    got = [(t.token_type, t.text, t.start, t.end) for t in _tokenize_sql(sqls[i], read="sqlite")]
+                    if got != expected[i]:
+                        failures.append(i)
+                        return
+            except Exception as exc:  # a corrupted scan may also raise
+                failures.append((i, type(exc).__name__))
+
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=work, args=(i,)) for i in range(len(sqls))]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            sys.setswitchinterval(old_interval)
+        self.assertEqual(failures, [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

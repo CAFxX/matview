@@ -57,7 +57,6 @@ from matview.manager import (
     install_materialized_view_sqlite,
 )
 from matview.sql_frontend import (
-    _DOLLAR_QUOTE_RE,
     _FN_TO_AGG_ENUM,
     _SQL_EXPR_FUNCTIONS,
     _ast_ident_expr,
