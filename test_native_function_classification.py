@@ -54,6 +54,12 @@ def _snap(cur: Any, sql: str) -> Tuple[List[Any], List[Any]]:
     return sorted(tuple(_canon(x) for x in r) for r in cur.fetchall()), types
 
 
+def _decimal_meta(description: Any) -> List[Any]:
+    """Result scale of every column and precision of every DECIMAL column (the
+    protocol type code alone does not distinguish DECIMAL(5,0) from DECIMAL(35,0))."""
+    return [(d[0], d[4] if d[1] in (0, 246) else None, d[5]) for d in description]
+
+
 def _drive(
     test: unittest.TestCase,
     engine: str,
@@ -470,10 +476,24 @@ class MysqlTests(unittest.TestCase):
                     numeric_plan.strategy_diagnostics,
                 )
                 cases.append(("r_numeric", numeric_sql))
+                # Modelled scalar expressions next to the unclassified call: the
+                # static inference typed a DATE + INTERVAL as DOUBLE (20240103.0)
+                # and COALESCE(INT, INT) as DECIMAL before the server types applied.
+                typed_sql = (
+                    "SELECT id, iadd(v, 1) AS udf, CAST('2024-01-02' AS DATE) + INTERVAL id DAY AS dd, "
+                    "COALESCE(v, id) AS cv, v / 3 AS v3, CAST(id AS DECIMAL(9,3)) * 2 AS dx FROM t"
+                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    typed_plan = mgr.register_view(f"CREATE VIEW r_typed AS {typed_sql}")
+                self.assertEqual(typed_plan.strategy, T3)
+                cases.append(("r_typed", typed_sql))
             for name, sql in cases:
                 mv, mv_t = _snap(c, f"SELECT * FROM {name}")
+                mv_meta = _decimal_meta(c.description)
                 live, live_t = _snap(c, sql)
-                self.assertEqual((mv, mv_t), (live, live_t), name)
+                live_meta = _decimal_meta(c.description)
+                self.assertEqual((mv, mv_t, mv_meta), (live, live_t, live_meta), name)
             conn.commit()
         finally:
             conn.close()
