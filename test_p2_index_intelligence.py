@@ -8,6 +8,8 @@ import sqlite3
 import unittest
 
 import sqlalchemy as sa
+import sqlglot
+from sqlglot import exp
 
 import matview_sync as ms
 
@@ -324,6 +326,47 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         # Should automatically index trailing group col on __matview_dist_* and __val
         self.assertTrue(any("__matview_dist_" in ddl and "region" in ddl for ddl in plan.index_ddls))
         self.assertTrue(any("__matview_dist_" in ddl and "__val" in ddl for ddl in plan.index_ddls))
+
+        def index_keys(ddls: list[str], read: str) -> list[tuple[str, tuple[str, ...]]]:
+            """(table, key columns) of every CREATE INDEX statement, read from the sqlglot AST."""
+            keys: list[tuple[str, tuple[str, ...]]] = []
+            for ddl in ddls:
+                node = sqlglot.parse_one(ddl, read=read)
+                if not (isinstance(node, exp.Create) and isinstance(node.this, exp.Index)):
+                    continue
+                params = node.this.args["params"]
+                columns = tuple(ordered.this.name.lower() for ordered in params.args["columns"])
+                keys.append((node.this.args["table"].name.lower(), columns))
+            return keys
+
+        def aux_primary_key(ddls: list[str], read: str) -> tuple[str, tuple[str, ...]]:
+            """(table, PRIMARY KEY columns) of the DISTINCT auxiliary table, from the sqlglot AST."""
+            for ddl in ddls:
+                node = sqlglot.parse_one(ddl, read=read)
+                table = node.find(exp.Table)
+                pk = node.find(exp.PrimaryKey)
+                if table is not None and table.name.startswith("__matview_dist_") and pk is not None:
+                    return table.name.lower(), tuple(col.name.lower() for col in pk.expressions)
+            raise AssertionError(f"no DISTINCT auxiliary primary key in {ddls}")
+
+        # PostgreSQL maintenance probes by (group key, __val), already the
+        # auxiliary composite-PK prefix; the standalone value index is redundant.
+        plan_pg = ms.generate_materialized_view(schema_sql, view_distinct, dialect=ms.Dialect.POSTGRES)
+        aux_table, pk_columns = aux_primary_key(plan_pg.auxiliary_table_ddls, "postgres")
+        self.assertEqual(pk_columns, ("tenant_id", "region", "__val"))
+        pg_indexes = index_keys(plan_pg.index_ddls, "postgres")
+        self.assertIn((aux_table, ("region",)), pg_indexes, "the trailing group-column index must remain")
+        self.assertNotIn(
+            (aux_table, ("__val",)), pg_indexes,
+            f"PostgreSQL must not create a redundant __val-only index: {plan_pg.index_ddls}",
+        )
+
+        # MySQL (and SQLite, asserted above) retain the global-value index behavior.
+        plan_mysql = ms.generate_materialized_view(
+            schema_sql, view_distinct, dialect=ms.Dialect.MYSQL, ignore_limitations=True
+        )
+        my_aux_table, _ = aux_primary_key(plan_mysql.auxiliary_table_ddls, "mysql")
+        self.assertIn((my_aux_table, ("__val",)), index_keys(plan_mysql.index_ddls, "mysql"))
 
         # Execute end-to-end with MaterializedViewManager, bulk_changes shadow swap, drift, and repair
         conn = sqlite3.connect(":memory:")
