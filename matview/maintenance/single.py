@@ -1622,7 +1622,9 @@ class Tier1SingleMixin(MixinHost):
             aux_col_defs.append(f"{self._q('__ref_cnt')} {self._int_type()} NOT NULL DEFAULT 0")
             aux_col_defs.append(f"PRIMARY KEY ({', '.join(aux_pk)})")
             aux_ddls.append(
-                self._create_table_ddl(aux_tbl, aux_col_defs, is_backing_store=False, pk_cols=aux_pk)
+                self._create_table_ddl(
+                    aux_tbl, aux_col_defs, is_backing_store=False, pk_cols=aux_pk, is_auxiliary_store=True
+                )
             )
             aux_index_specs.append((aux_tbl, rep_item.alias, list(aux_pk), bool(grp_exprs and not has_nullable_grp)))
 

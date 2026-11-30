@@ -325,9 +325,10 @@ class DialectBaseMixin(MixinHost):
         col_defs_sql: List[str],
         is_backing_store: bool = False,
         pk_cols: Optional[Sequence[str]] = None,
+        is_auxiliary_store: bool = False,
     ) -> str:
         fillfactor_tail = ""
-        if is_backing_store and self.dialect == Dialect.POSTGRES and self.pg_fillfactor is not None:
+        if (is_backing_store or is_auxiliary_store) and self.dialect == Dialect.POSTGRES and self.pg_fillfactor is not None:
             fillfactor_tail = f" WITH (fillfactor = {self.pg_fillfactor})"
 
         table_options: List[str] = []
