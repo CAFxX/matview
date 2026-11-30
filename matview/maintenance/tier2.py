@@ -1178,6 +1178,33 @@ class Tier2Mixin(MixinHost):
         except sqlglot.errors.SqlglotError:
             return expr.strip().lower()
 
+    # Exact, fixed-width MySQL/MariaDB storage types whose primary-key equality
+    # is GROUP BY's equality. FLOAT/DOUBLE (``-0.0`` vs ``0.0``), TIMESTAMP
+    # (session time-zone conversion) and character types (collations, key length)
+    # keep the hidden row id and the composite group index.
+    _MYSQL_NATURAL_GROUP_KEY_TYPES = frozenset(
+        {
+            sqlglot_exp.DataType.Type.TINYINT, sqlglot_exp.DataType.Type.UTINYINT,
+            sqlglot_exp.DataType.Type.SMALLINT, sqlglot_exp.DataType.Type.USMALLINT,
+            sqlglot_exp.DataType.Type.MEDIUMINT, sqlglot_exp.DataType.Type.UMEDIUMINT,
+            sqlglot_exp.DataType.Type.INT, sqlglot_exp.DataType.Type.UINT,
+            sqlglot_exp.DataType.Type.BIGINT, sqlglot_exp.DataType.Type.UBIGINT,
+            sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.BOOLEAN,
+            sqlglot_exp.DataType.Type.BIT, sqlglot_exp.DataType.Type.YEAR,
+            sqlglot_exp.DataType.Type.DATE, sqlglot_exp.DataType.Type.TIME,
+            sqlglot_exp.DataType.Type.DATETIME,
+        }
+    )
+
+    def _mysql_natural_group_key_type(self, storage_type: str) -> bool:
+        """True when a backing column of ``storage_type`` can be part of a natural
+        group primary key (see ``_MYSQL_NATURAL_GROUP_KEY_TYPES``)."""
+        try:
+            parsed = sqlglot_exp.DataType.build(storage_type, dialect=_sqlglot_dialect(self.dialect))
+        except sqlglot.errors.SqlglotError:
+            return False
+        return parsed.this in self._MYSQL_NATURAL_GROUP_KEY_TYPES
+
     def _compile_tier2_group_scoped(self) -> MaterializedViewPlan:
         if self.dialect == Dialect.MYSQL and any(
             "FULL" in j.join_type.upper() for j in self.view.joins
@@ -1269,52 +1296,36 @@ class Tier2Mixin(MixinHost):
             col_types_by_pos.append(dt)
             col_defs_sql.append(f"{self._q(mv_c)} {dt}")
 
-        # InnoDB otherwise creates a hidden 6-byte row id for this
-        # group-scoped store. A single-table GROUP BY over provably NOT NULL,
-        # bounded scalar columns has a natural key: use it as the clustered
-        # primary key instead of maintaining a duplicate __grp index.
+        # InnoDB otherwise clusters this group-scoped store on a hidden 6-byte
+        # row id and maintains the composite __grp index as a second index. A
+        # single-table GROUP BY over provably NOT NULL, exact fixed-width
+        # columns has a natural key: GROUP BY merges exactly the values the
+        # primary key equates, so it can be the clustered key and every store
+        # write touches one index instead of two.
         mysql_group_pk_cols: List[str] = []
         if (
             self.dialect == Dialect.MYSQL
-            and not self.view.joins
+            and len(self.view.joins) <= 1
             and not self.view.has_cte
             and not self.view.has_subquery_in_from
             and not self.view.has_compound_set_op
+            and 0 < len(group_mv_cols) <= 16
         ):
             for g_expr, mv_c in group_mv_cols:
-                if not self._is_simple_col_ref(g_expr):
-                    mysql_group_pk_cols = []
-                    break
-                c_def = self._lookup_col_def(g_expr)
-                storage_type = col_types_by_lower.get(mv_c.lower(), "")
-                # Keep the first implementation deliberately conservative:
-                # variable-width keys need a charset-aware InnoDB key-length
-                # calculation, while these scalar types have a small bound.
+                c_def = self._lookup_col_def(g_expr) if self._is_simple_col_ref(g_expr) else None
                 if (
                     c_def is None
                     or not c_def.not_null
                     or c_def.generated
-                    or not re.match(
-                        r"^(?:TINYINT|SMALLINT|MEDIUMINT|INT(?:EGER)?|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|BOOL|BOOLEAN)\b",
-                        storage_type.strip(),
-                        re.IGNORECASE,
-                    )
+                    or not self._mysql_natural_group_key_type(col_types_by_lower.get(mv_c.lower(), ""))
                 ):
                     mysql_group_pk_cols = []
                     break
                 mysql_group_pk_cols.append(mv_c)
-            if (
-                mysql_group_pk_cols
-                and len(mysql_group_pk_cols) == len(group_mv_cols)
-                and len({c.lower() for c in mysql_group_pk_cols}) == len(mysql_group_pk_cols)
-                and len(mysql_group_pk_cols) <= 16
-                and len(mysql_group_pk_cols) * 32 <= 3072
-            ):
-                col_defs_sql.append(
-                    f"PRIMARY KEY ({', '.join(self._q(c) for c in mysql_group_pk_cols)})"
-                )
-            else:
+            if len({c.lower() for c in mysql_group_pk_cols}) != len(group_mv_cols):
                 mysql_group_pk_cols = []
+            if mysql_group_pk_cols:
+                col_defs_sql.append(f"PRIMARY KEY ({', '.join(self._q(c) for c in mysql_group_pk_cols)})")
 
         backing_table_ddl = self._create_table_ddl(
             mv_table,
