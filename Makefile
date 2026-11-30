@@ -16,6 +16,7 @@ all: test
 # test_readme_examples.py::MakefileCoverage).
 # These use SQLite by default; native-engine portions skip unless their DSNs are set.
 REGRESSION_TESTS = \
+	test_no_regex_sql_parsing.py \
 	test_sqlite_runtime_boundaries.py \
 	test_native_result_types.py \
 	test_native_statistical_aggregates.py \
