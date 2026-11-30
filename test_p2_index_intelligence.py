@@ -402,6 +402,75 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
                 conn.exec_driver_sql("DROP TABLE IF EXISTS p2_idx_depts")
             eng.dispose()
 
+    def test_native_mysql_tier2_group_store_primary_key(self) -> None:
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN is not set; native MySQL/MariaDB test only")
+        sa_url, _, connect_args = ms.normalize_sqlalchemy_url(dsn)
+        eng = sa.create_engine(sa_url, **connect_args)
+        base_table = "p2_t2_pk_orders"
+        view_name = "mv_p2_t2_pk"
+        backing_table = "__matview_store_mv_p2_t2_pk"
+        view_sql = f"""
+        CREATE VIEW {view_name} AS
+        SELECT tenant_id, region_id, GROUP_CONCAT(id ORDER BY id) AS order_ids
+        FROM {base_table}
+        GROUP BY tenant_id, region_id;
+        """
+        try:
+            with eng.begin() as conn:
+                conn.exec_driver_sql(f"DROP VIEW IF EXISTS {view_name}")
+                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {backing_table}")
+                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {base_table}")
+                conn.exec_driver_sql(
+                    f"CREATE TABLE {base_table} (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, region_id INTEGER NOT NULL)"
+                )
+                conn.exec_driver_sql(
+                    f"INSERT INTO {base_table} VALUES (1, 7, 10), (2, 7, 10), (3, 7, 20)"
+                )
+
+            schemas = ms.introspect_database_schemas(eng, dialect=ms.Dialect.MYSQL)
+            plan = ms.generate_materialized_view(
+                schemas, view_sql, dialect=ms.Dialect.MYSQL
+            )
+            self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+            self.assertIn(
+                "PRIMARY KEY (`tenant_id`, `region_id`)",
+                plan.backing_table_ddl or "",
+            )
+
+            with eng.begin() as conn:
+                conn.exec_driver_sql(plan.backing_table_ddl or "")
+                for ddl in plan.index_ddls:
+                    conn.exec_driver_sql(ddl)
+                for statement in plan.initial_populate_sqls:
+                    conn.exec_driver_sql(statement)
+                conn.exec_driver_sql(plan.reader_view_ddl or "")
+
+                pk_cols = [
+                    row[0]
+                    for row in conn.exec_driver_sql(
+                        "SELECT COLUMN_NAME FROM information_schema.statistics "
+                        "WHERE table_schema = DATABASE() AND table_name = %s "
+                        "AND index_name = 'PRIMARY' ORDER BY seq_in_index",
+                        (plan.backing_table_name,),
+                    ).fetchall()
+                ]
+                self.assertEqual(pk_cols, ["tenant_id", "region_id"])
+                self.assertEqual(
+                    conn.exec_driver_sql(
+                        f"SELECT tenant_id, region_id, order_ids FROM {view_name} "
+                        "ORDER BY tenant_id, region_id"
+                    ).fetchall(),
+                    [(7, 10, "1,2"), (7, 20, "3")],
+                )
+        finally:
+            with eng.begin() as conn:
+                conn.exec_driver_sql(f"DROP VIEW IF EXISTS {view_name}")
+                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {backing_table}")
+                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {base_table}")
+            eng.dispose()
+
     def test_native_postgres_index_introspection(self) -> None:
         dsn = os.environ.get("POSTGRES_DSN")
         if not dsn:
