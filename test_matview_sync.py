@@ -3066,6 +3066,14 @@ class TranspiledConnectionAdapter:
                 )
                 return [], 0
 
+        if self.dialect == Dialect.POSTGRES and "UPPER(P.PRONAME) = ANY(%S)" in s_up:
+            # The function-classification reads of matview.native_functions:
+            # the transpiled emulation has no PostgreSQL function catalog, so
+            # answer as a database without user-defined functions would (no
+            # shadowing, no STABLE/VOLATILE user calls). The native postgres
+            # job covers the real catalog reads, including an unreadable one.
+            return [], 0
+
         if self.dialect == Dialect.MYSQL and re.match(
             r"^CREATE\s+ALGORITHM\s*=\s*TEMPTABLE\s+VIEW\s+([A-Za-z0-9_]+)", s, flags=re.I
         ):
