@@ -193,7 +193,9 @@ class Tier1UnionAllAggMixin(MixinHost):
                     and w.agg_func in (AggFunc.VAR_POP, AggFunc.VAR_SAMP, AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP)
                     for w in work_items
                 )
-                if not has_var_for_ekey:
+                # SQLite: a stored SUM may hold the RAISE marker
+                # (_sqlite_nonraising_sum_sql); AVG keeps its own TOTAL-based sum.
+                if not has_var_for_ekey and not self._is_sqlite_resolved_sum(item):
                     col_sum_map[ekey] = self._q(item.alias)
 
         group_mv_cols: List[str] = []
@@ -328,13 +330,30 @@ class Tier1UnionAllAggMixin(MixinHost):
         reader_select_override = [
             self._compound_reader_exprs.get(u_col, u_col) for u_col in user_columns
         ]
+        reader_having = self._rewritten_having_clause
+        # SQLite SUM columns hold the RAISE marker where the original view
+        # raises "integer overflow" (see _sqlite_nonraising_sum_sql).
+        sum_reader_map = self._sqlite_sum_reader_map(mv_table)
+        if sum_reader_map:
+            reader_select_override = [
+                self._replace_reader_col_refs(expr_s, sum_reader_map, preserve_alias=True, strict=True)
+                if expr_s.strip().lower() != u_col.strip().lower()
+                else (
+                    f"{sum_reader_map[u_col.lower()]} AS {self._q(u_col)}"
+                    if u_col.lower() in sum_reader_map
+                    else expr_s
+                )
+                for u_col, expr_s in zip(user_columns, reader_select_override)
+            ]
+            if reader_having:
+                reader_having = self._replace_reader_col_refs(reader_having, sum_reader_map, strict=True)
         reader_view_ddl, ro_trigs, ro_trig_names, ro_fn_names = (
             self._build_readonly_view_and_triggers(
                 view_name,
                 mv_table,
                 user_columns,
                 select_exprs_override=reader_select_override,
-                extra_where_filter=self._rewritten_having_clause,
+                extra_where_filter=reader_having,
             )
         )
 
@@ -360,7 +379,7 @@ class Tier1UnionAllAggMixin(MixinHost):
             if not item.is_aggregate:
                 select_exprs.append(item.raw_expr)
             else:
-                select_exprs.append(self._sql_backfill_agg_expr(item))
+                select_exprs.append(self._populate_agg_expr(item))
 
         if count_star_alias is None:
             target_cols.append(row_count_col)

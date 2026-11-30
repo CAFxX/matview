@@ -368,7 +368,9 @@ class Tier1JoinMixin(MixinHost):
                     and w.agg_func in (AggFunc.VAR_POP, AggFunc.VAR_SAMP, AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP)
                     for w in work_items
                 )
-                if not has_var_for_ekey:
+                # SQLite: a stored SUM may hold the RAISE marker
+                # (_sqlite_nonraising_sum_sql); AVG keeps its own TOTAL-based sum.
+                if not has_var_for_ekey and not self._is_sqlite_resolved_sum(item):
                     col_sum_map[ekey] = self._q(item.alias)
 
         group_mv_cols: List[str] = []
@@ -507,19 +509,6 @@ class Tier1JoinMixin(MixinHost):
             extra_auto_index_cols=extra_join_cols,
         )
 
-        reader_select_override = [
-            self._compound_reader_exprs.get(u_col, u_col) for u_col in user_columns
-        ]
-        reader_view_ddl, ro_trigs, ro_trig_names, ro_fn_names = (
-            self._build_readonly_view_and_triggers(
-                view_name,
-                mv_table,
-                user_columns,
-                select_exprs_override=reader_select_override,
-                extra_where_filter=self._rewritten_having_clause,
-            )
-        )
-
         qual_grp_exprs = [self._qualify_join_expr(g) for g in grp_exprs]
         target_cols: List[str] = []
         select_exprs: List[str] = []
@@ -543,7 +532,7 @@ class Tier1JoinMixin(MixinHost):
             if not item.is_aggregate:
                 select_exprs.append(self._qualify_join_expr(item.raw_expr))
             else:
-                select_exprs.append(self._qualify_join_expr(self._sql_backfill_agg_expr(item)))
+                select_exprs.append(self._populate_agg_expr(item, self._qualify_join_expr))
 
         if count_star_alias is None:
             target_cols.append(row_count_col)
@@ -674,13 +663,51 @@ class Tier1JoinMixin(MixinHost):
             return f"SELECT {sel_e} FROM {' '.join(j_parts)}{w_sub}{lim}"
 
         def _build_join_recompute_subquery(item: SelectItem) -> str:
-            return f"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)))})"
+            if not self._is_sqlite_resolved_sum(item):
+                return f"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)))})"
+            # Remap only the argument: the generated SQL around it must not go
+            # through the identifier remapping.
+            eff = self._effective_agg_value_expr(item, record_prefix=None)
+            resolver = self._sqlite_sum_resolver_sql(
+                f"({_build_join_subquery(lambda r: self._sqlite_sum_resolver_input(r(eff)))})"
+            )
+            return f"({_build_join_subquery(lambda r: self._sqlite_resolved_sum_sql(self._sqlite_nonraising_sum_sql(r(eff)), resolver))})"
 
         def _build_join_group_keys_recompute(exprs: Sequence[str]) -> str:
             return _build_join_subquery(
                 lambda r: ", ".join(f"{r(e)} AS __mv_l{idx}" for idx, e in enumerate(exprs)),
                 limit_one=True,
             )
+
+        # SQLite SUM columns hold the RAISE marker where the original view
+        # raises "integer overflow" (see _sqlite_nonraising_sum_sql).
+        sum_reader_map = self._sqlite_sum_reader_map(mv_table)
+        reader_select_override = [
+            self._compound_reader_exprs.get(u_col, u_col) for u_col in user_columns
+        ]
+        reader_having = self._rewritten_having_clause
+        if sum_reader_map:
+            reader_select_override = [
+                self._replace_reader_col_refs(expr_s, sum_reader_map, preserve_alias=True, strict=True)
+                if expr_s.strip().lower() != u_col.strip().lower()
+                else (
+                    f"{sum_reader_map[u_col.lower()]} AS {self._q(u_col)}"
+                    if u_col.lower() in sum_reader_map
+                    else expr_s
+                )
+                for u_col, expr_s in zip(user_columns, reader_select_override)
+            ]
+            if reader_having:
+                reader_having = self._replace_reader_col_refs(reader_having, sum_reader_map, strict=True)
+        reader_view_ddl, ro_trigs, ro_trig_names, ro_fn_names = (
+            self._build_readonly_view_and_triggers(
+                view_name,
+                mv_table,
+                user_columns,
+                select_exprs_override=reader_select_override,
+                extra_where_filter=reader_having,
+            )
+        )
 
         plus_merge_assignments = self._build_tier1_chunk_merge_assignments(
             mv_table=mv_table,

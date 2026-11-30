@@ -412,6 +412,44 @@ def _ins(i: int, g: Any, x: Any, b: Any, flag: Any, active: int) -> Tuple[str, T
     return ("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", (i, g, x, b, flag, active))
 
 
+class TestSumOverflowOnTheDriverUnderTest(unittest.TestCase):
+    """SUM overflow on the driver under test (sqlite3, or SQLCipher in the
+    sqlite-compat job): writes never fail, reading raises "integer overflow"
+    exactly when the original view does (see test_sqlite_exact_float_aggregates.py
+    TestIntegerOverflow for the full matrix)."""
+
+    def test_overflowing_write_succeeds_and_reads_raise_like_the_view(self) -> None:
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT);"
+        view = "SELECT g, SUM(x) AS s, AVG(x) AS a FROM t GROUP BY g"
+        conn = _connect()
+
+        def outcome(sql: str) -> Any:
+            try:
+                return ("rows", sorted(tuple(r) for r in conn.execute(sql).fetchall()))
+            except Exception as exc:  # driver-specific exception class
+                self.assertIn("integer overflow", str(exc))
+                return ("error",)
+
+        conn.execute(schema)
+        conn.commit()
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};")
+        m64 = 2**63 - 1
+        for sql, expected in (
+            (f"INSERT INTO t VALUES (1, 1, {m64}), (2, 2, 7)", "rows"),
+            ("INSERT INTO t VALUES (3, 1, 1)", "error"),
+            ("INSERT INTO t VALUES (4, 1, -1)", "error"),
+            ("UPDATE t SET x = 0.5 WHERE id = 4", "rows"),
+            ("DELETE FROM t WHERE id = 4", "error"),
+            ("DELETE FROM t WHERE id = 3", "rows"),
+        ):
+            conn.execute(sql)
+            conn.commit()
+            mv, live = outcome("SELECT * FROM v"), outcome(view)
+            self.assertEqual(mv, live, sql)
+            self.assertEqual(live[0], expected, sql)
+        conn.close()
+
+
 class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
     env: _Env
 
