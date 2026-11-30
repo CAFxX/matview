@@ -321,11 +321,38 @@ class PlannerMixin(MixinHost):
                 out.append(w.sql(dialect=sg))
         return out
 
+    def _sqlite_aggregate_local_order_calls(self) -> List[str]:
+        """SQLite aggregate calls (SELECT list and HAVING) with an aggregate-level
+        ``ORDER BY``. The Tier 1 join fold and its native recompute drop that
+        clause, so such views are kept off the algebraic join strategy; the
+        group-scoped recompute re-runs the original aggregate call, ORDER BY
+        included."""
+        if self.dialect != Dialect.SQLITE:
+            return []
+        exprs = [it.raw_expr for it in self.view.select_items]
+        if self.view.having_clause:
+            exprs.append(self.view.having_clause)
+        out: List[str] = []
+        sg = _sqlglot_dialect(self.dialect)
+        for raw in exprs:
+            try:
+                node = parse_sql_ast(raw, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                continue
+            for order in node.find_all(sqlglot_exp.Order):
+                # An ORDER BY whose parent is a function call is aggregate-level
+                # (a window's ORDER BY hangs off the Window, a subquery's off its Select).
+                if isinstance(order.parent, sqlglot_exp.Func):
+                    out.append(order.parent.sql(dialect=sg))
+        return out
+
     def _order_sensitive_shape_limitations(
         self, strategy: MaintenanceStrategy, alg_mode: str
     ) -> List[TransparencyLimitation]:
         """PostgreSQL/MySQL/MariaDB refuse floating-point order-sensitive
-        aggregates by default, whatever the shape.
+        aggregates by default, whatever the shape (SQLite grouped joins are
+        routed to the exact full refresh instead: see
+        ``_sqlite_join_order_sensitive_sums``).
 
         SUM/AVG over approximate (or not provably exact) arguments accumulate
         in binary floating point in the order the engine reads the rows, and
@@ -1309,6 +1336,8 @@ class PlannerMixin(MixinHost):
             return False
         if v.where_clause and _has_subquery_ast(v.where_clause, dialect=self.dialect):
             return False
+        if self._sqlite_aggregate_local_order_calls():
+            return False  # the join fold cannot feed rows in the aggregate's ORDER BY
 
         # Only INNER JOIN and CROSS JOIN are algebraically linear
         seen_tables: Set[str] = set()

@@ -1508,8 +1508,16 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         #    and 2-table unique-PK-lookup drops GROUP BY / __mv_delta.
         for engine in ("sqlite", "mysql:8.4", "mariadb:10.11"):
             with self.subTest(engine=engine, shape="join_pk"):
+                # SQLite: STRICT INTEGER keeps the joined SUM incremental (a
+                # non-STRICT column may hold REALs, whose sum depends on the
+                # join's read order: exact full refresh instead).
+                join_schema = (
+                    "CREATE TABLE d (g INT PRIMARY KEY, name TEXT NOT NULL) STRICT;"
+                    "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, w INT, code TEXT) STRICT;"
+                    if engine == "sqlite" else schema
+                )
                 plan = generate_materialized_view(
-                    schema,
+                    join_schema,
                     "CREATE VIEW v_j AS SELECT d.name, SUM(t.v) AS s, COUNT(*) AS c "
                     "FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
                     dialect=engine,
@@ -1622,8 +1630,11 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         try:
             MaterializedViewManager.configure_sqlite_connection(con)
             con.executescript(
-                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, x INTEGER);"
-                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL);"
+                # STRICT INTEGER: the joined SUM/TOTAL below stay on the Tier 1
+                # join path (non-STRICT columns may hold REALs, whose joined sum
+                # depends on the read order: exact full refresh instead).
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, x INTEGER) STRICT;"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;"
                 "INSERT INTO d VALUES (1, 'A', 10);"
             )
             mgr = MaterializedViewManager(con, dialect="sqlite")
@@ -3256,29 +3267,29 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
 
     def test_sqlite_fk_cascade_targets_and_routing_contracts(self) -> None:
         ddl = (
-            'CREATE TABLE "my parent" (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\n'
-            'CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT);\n'
-            'CREATE TABLE x (xid INTEGER PRIMARY KEY, tag TEXT NOT NULL);\n'
-            'CREATE TABLE mid (mid INTEGER PRIMARY KEY, did INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE CASCADE);\n'
-            'CREATE TABLE leaf (lid INTEGER PRIMARY KEY, mid INTEGER REFERENCES mid(mid) ON DELETE CASCADE, v INTEGER);\n'
+            'CREATE TABLE "my parent" (id INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT;\n'
+            'CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT) STRICT;\n'
+            'CREATE TABLE x (xid INTEGER PRIMARY KEY, tag TEXT NOT NULL) STRICT;\n'
+            'CREATE TABLE mid (mid INTEGER PRIMARY KEY, did INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE CASCADE) STRICT;\n'
+            'CREATE TABLE leaf (lid INTEGER PRIMARY KEY, mid INTEGER REFERENCES mid(mid) ON DELETE CASCADE, v INTEGER) STRICT;\n'
             'CREATE TABLE t (\n'
             '    id INTEGER PRIMARY KEY,\n'
             '    g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,\n'
             '    xid INTEGER REFERENCES x(xid) ON DELETE NO ACTION,\n'
             '    mp INTEGER REFERENCES "my parent" ON DELETE SET DEFAULT,\n'
             '    v INTEGER\n'
-            ');\n'
+            ') STRICT;\n'
             'CREATE TABLE nodes (\n'
             '    id INTEGER PRIMARY KEY,\n'
             '    pid INTEGER REFERENCES nodes(id) ON UPDATE CASCADE ON DELETE CASCADE,\n'
             '    name TEXT NOT NULL,\n'
             '    v INTEGER\n'
-            ');\n'
+            ') STRICT;\n'
             'CREATE TABLE nd (\n'
             '    id INTEGER PRIMARY KEY ON CONFLICT REPLACE,\n'
             '    g INTEGER REFERENCES d(g) ON UPDATE CASCADE NOT DEFERRABLE INITIALLY IMMEDIATE,\n'
             '    v INTEGER\n'
-            ');\n'
+            ') STRICT;\n'
         )
         schemas = parse_table_schema(ddl, dialect=Dialect.SQLITE)
         self.assertEqual(schemas["t"].fk_cascade_targets, ("d", "my parent"))
@@ -3442,8 +3453,8 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         self.assertEqual(p_manual.strategy_diagnostics[0].details["rebuild_events"], {"d": ["DELETE"]})
         self.assertEqual(
             _sqlite_rebuilding_triggers(
-                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);\n"
-                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;\n"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT;",
                 p_manual,
             ),
             {("d", "DELETE")},
@@ -3466,19 +3477,19 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         try:
             conn.executescript(
                 """
-                CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);
-                CREATE TABLE x (xid INTEGER PRIMARY KEY);
-                CREATE TABLE "my parent" (id INTEGER PRIMARY KEY);
+                CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;
+                CREATE TABLE x (xid INTEGER PRIMARY KEY) STRICT;
+                CREATE TABLE "my parent" (id INTEGER PRIMARY KEY) STRICT;
                 CREATE TABLE child_mixed (
                     id INTEGER PRIMARY KEY,
                     g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,
                     xid INTEGER REFERENCES x(xid) ON DELETE NO ACTION,
                     mp INTEGER REFERENCES "my parent"(id) ON DELETE CASCADE
-                );
+                ) STRICT;
                 CREATE TABLE child_noact (
                     id INTEGER PRIMARY KEY,
                     xid INTEGER REFERENCES x(xid) ON DELETE NO ACTION
-                );
+                ) STRICT;
                 """
             )
             conn.commit()
@@ -3504,14 +3515,14 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         eng = sa.create_engine("sqlite:///:memory:")
         try:
             with eng.begin() as sa_conn:
-                sa_conn.execute(sa.text("CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL)"))
-                sa_conn.execute(sa.text('CREATE TABLE "my parent" (id INTEGER PRIMARY KEY)'))
+                sa_conn.execute(sa.text("CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT"))
+                sa_conn.execute(sa.text('CREATE TABLE "my parent" (id INTEGER PRIMARY KEY) STRICT'))
                 sa_conn.execute(
                     sa.text(
                         'CREATE TABLE child_sa ('
                         'id INTEGER PRIMARY KEY, '
                         'g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL, '
-                        'mp INTEGER REFERENCES "my parent"(id) ON DELETE CASCADE)'
+                        'mp INTEGER REFERENCES "my parent"(id) ON DELETE CASCADE) STRICT'
                     )
                 )
                 sa_schemas = introspect_schemas_with_sqlalchemy(sa_conn, Dialect.SQLITE)
@@ -3535,26 +3546,26 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                     conn.execute(f"PRAGMA recursive_triggers = {rec_triggers};")
                     conn.executescript(
                         """
-                        CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                        CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;
                         CREATE TABLE t (
                             id INTEGER PRIMARY KEY,
                             g INTEGER DEFAULT 99 REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,
                             v INTEGER NOT NULL
-                        );
+                        ) STRICT;
                         CREATE TABLE t_def (
                             id INTEGER PRIMARY KEY,
                             g INTEGER DEFAULT 99 REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET DEFAULT,
                             v INTEGER NOT NULL
-                        );
-                        CREATE TABLE a (aid INTEGER PRIMARY KEY, label TEXT NOT NULL);
-                        CREATE TABLE b (bid INTEGER PRIMARY KEY, aid INTEGER UNIQUE REFERENCES a(aid) ON DELETE CASCADE ON UPDATE CASCADE);
-                        CREATE TABLE c (cid INTEGER PRIMARY KEY, aid_b INTEGER REFERENCES b(aid) ON DELETE CASCADE ON UPDATE CASCADE, v INTEGER NOT NULL);
+                        ) STRICT;
+                        CREATE TABLE a (aid INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT;
+                        CREATE TABLE b (bid INTEGER PRIMARY KEY, aid INTEGER UNIQUE REFERENCES a(aid) ON DELETE CASCADE ON UPDATE CASCADE) STRICT;
+                        CREATE TABLE c (cid INTEGER PRIMARY KEY, aid_b INTEGER REFERENCES b(aid) ON DELETE CASCADE ON UPDATE CASCADE, v INTEGER NOT NULL) STRICT;
                         CREATE TABLE nodes (
                             id INTEGER PRIMARY KEY,
                             pid INTEGER REFERENCES nodes(id) ON UPDATE CASCADE ON DELETE CASCADE,
                             name TEXT NOT NULL,
                             v INTEGER NOT NULL
-                        );
+                        ) STRICT;
                         INSERT INTO d VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma'), (99, 'fallback');
                         INSERT INTO t VALUES (10, 1, 5), (11, 1, 7), (12, 2, 11), (13, 3, 13);
                         INSERT INTO t_def VALUES (20, 3, 17), (21, 1, 19);
@@ -3637,18 +3648,18 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.executescript(
                 """
-                CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
+                CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER) STRICT;
                 CREATE TABLE t (
                     id INTEGER PRIMARY KEY,
                     g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,
                     v INTEGER,
                     u INTEGER
-                );
+                ) STRICT;
                 CREATE TABLE e (
                     id INTEGER PRIMARY KEY,
                     g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE CASCADE,
                     x INTEGER
-                );
+                ) STRICT;
                 """
             )
             conn.commit()
@@ -3771,16 +3782,16 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         import random
 
         ddl = """
-            CREATE TABLE pd (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
-            CREATE TABLE pu (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
-            CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
-            CREATE TABLE c_del (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE CASCADE, v INTEGER);
-            CREATE TABLE c_sn (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE SET NULL, v INTEGER);
-            CREATE TABLE m2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE CASCADE);
-            CREATE TABLE leaf2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES m2(id) ON UPDATE CASCADE, v INTEGER);
-            CREATE TABLE c_upd (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pu(id) ON UPDATE CASCADE, v INTEGER);
-            CREATE TABLE m (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE REFERENCES p(id) ON DELETE SET NULL ON UPDATE CASCADE);
-            CREATE TABLE leaf (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES m(pid) ON UPDATE CASCADE, v INTEGER);
+            CREATE TABLE pd (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER) STRICT;
+            CREATE TABLE pu (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER) STRICT;
+            CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER) STRICT;
+            CREATE TABLE c_del (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE CASCADE, v INTEGER) STRICT;
+            CREATE TABLE c_sn (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE SET NULL, v INTEGER) STRICT;
+            CREATE TABLE m2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE CASCADE) STRICT;
+            CREATE TABLE leaf2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES m2(id) ON UPDATE CASCADE, v INTEGER) STRICT;
+            CREATE TABLE c_upd (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pu(id) ON UPDATE CASCADE, v INTEGER) STRICT;
+            CREATE TABLE m (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE REFERENCES p(id) ON DELETE SET NULL ON UPDATE CASCADE) STRICT;
+            CREATE TABLE leaf (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES m(pid) ON UPDATE CASCADE, v INTEGER) STRICT;
         """
         views = {
             "ev_del": ("SELECT pd.name, COUNT(*) AS c, SUM(c_del.v) AS s FROM c_del JOIN pd ON c_del.pid = pd.id GROUP BY pd.name", {"pd": ["DELETE"]}),
@@ -3897,10 +3908,10 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.executescript(
                 """
-                CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT);
-                CREATE TABLE x (pid INTEGER UNIQUE);
-                CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES x(pid) ON UPDATE CASCADE ON DELETE CASCADE, v INTEGER);
-                CREATE TABLE q (id INTEGER PRIMARY KEY);
+                CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT) STRICT;
+                CREATE TABLE x (pid INTEGER UNIQUE) STRICT;
+                CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES x(pid) ON UPDATE CASCADE ON DELETE CASCADE, v INTEGER) STRICT;
+                CREATE TABLE q (id INTEGER PRIMARY KEY) STRICT;
                 INSERT INTO p VALUES (1, 'a'), (2, 'b');
                 INSERT INTO x VALUES (1), (2);
                 INSERT INTO c VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7);
@@ -3916,14 +3927,14 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                 self.assertEqual(sorted(conn.execute("SELECT * FROM v3")), sorted(conn.execute(q)), where)
 
             # Unrelated cascading FK (not reachable from p or c): no drift.
-            conn.execute("CREATE TABLE z (id INTEGER PRIMARY KEY, qid INTEGER REFERENCES q(id) ON DELETE CASCADE)")
+            conn.execute("CREATE TABLE z (id INTEGER PRIMARY KEY, qid INTEGER REFERENCES q(id) ON DELETE CASCADE) STRICT")
             conn.commit()
             self.assertEqual(mgr.check_schema_drift(), {"v3": "ok"})
             # 12-step rebuild of x with a cascading FK to p: p -> x -> c.
             conn.execute("PRAGMA foreign_keys = OFF;")
             conn.executescript(
                 """
-                CREATE TABLE x_new (pid INTEGER UNIQUE REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE);
+                CREATE TABLE x_new (pid INTEGER UNIQUE REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE) STRICT;
                 INSERT INTO x_new SELECT pid FROM x;
                 DROP TABLE x;
                 ALTER TABLE x_new RENAME TO x;
@@ -3948,11 +3959,11 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         name or string literal spelling those words is kept, and ON CONFLICT
         REPLACE is detected only as a clause."""
         ddl = (
-            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT);\n"
+            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT) STRICT;\n"
             'CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, "not deferrable x" INTEGER, "deferrable" INTEGER, '
-            "g INTEGER REFERENCES d(g) ON DELETE CASCADE NOT DEFERRABLE);\n"
+            "g INTEGER REFERENCES d(g) ON DELETE CASCADE NOT DEFERRABLE) STRICT;\n"
             "CREATE TABLE lit (id INTEGER PRIMARY KEY, note TEXT CHECK (note <> 'on conflict replace'), "
-            "\"on conflict replace\" INTEGER, \"deferrable\" INTEGER, g INTEGER REFERENCES d(g) DEFERRABLE INITIALLY DEFERRED);\n"
+            "\"on conflict replace\" INTEGER, \"deferrable\" INTEGER, g INTEGER REFERENCES d(g) DEFERRABLE INITIALLY DEFERRED) STRICT;\n"
         )
         schemas = parse_table_schema(ddl, dialect=Dialect.SQLITE)
         self.assertEqual(list(schemas["t"].columns), ["id", "not deferrable x", "deferrable", "g"])
@@ -3988,9 +3999,9 @@ class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
     CASES = {
         # MV ('x', 'y', None) vs live ('x', 'y', 8): _group_col_alias ignores the qualifier.
         "same_name_keys": (
-            "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT);"
-            "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT);"
-            "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER, gid INTEGER, v INTEGER);"
+            "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT) STRICT;"
+            "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT) STRICT;"
+            "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER, gid INTEGER, v INTEGER) STRICT;"
             "INSERT INTO gp VALUES (1, 'x'); INSERT INTO pm VALUES (1, 'y'); INSERT INTO ch VALUES (1, 1, 1, 4);",
             "SELECT gp.name, pm.name AS pn, SUM(ch.v) AS s FROM ch JOIN pm ON ch.pid = pm.id "
             "JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
@@ -3998,8 +4009,8 @@ class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
         ),
         # MV ('N0', 2) vs live ('n0', 2): NOCASE join key spelling not refreshed.
         "nocase_spelling": (
-            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE);"
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE) STRICT;"
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT;"
             "INSERT INTO d VALUES (1, 'N0'), (4, 'N0'); INSERT INTO t VALUES (7, 1, 3), (9, 4, 0);",
             "SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name",
             "UPDATE d SET name = 'n0' WHERE g = 1",

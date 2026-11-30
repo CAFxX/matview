@@ -33,6 +33,7 @@ from .aggregate_semantics import (
     aggregate_calls,
     KNOWN_AGGREGATE_NAMES,
     aggregate_order_keys,
+    has_total_input_order,
     is_order_sensitive,
     call_name,
     has_grouping_sets,
@@ -40,7 +41,7 @@ from .aggregate_semantics import (
 )
 from .diagnostics import Diagnostic, DiagnosticSeverity, Strategy, exact_fallback_message, relaxed_message
 from .engines import AggFunc, Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, _sqlglot_dialect
-from .logical_ir import SelectItem
+from .logical_ir import ColumnDef, SelectItem, TableSchema
 from .native_functions import unclassified_calls
 from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast
 
@@ -52,6 +53,12 @@ ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH = "ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH
 OPAQUE_AGGREGATE_FULL_REFRESH = "OPAQUE_AGGREGATE_FULL_REFRESH"
 GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
+SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH = "SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH"
+SQLITE_JOIN_ORDER_SENSITIVE_SUM_RELAXED = "SQLITE_JOIN_ORDER_SENSITIVE_SUM_RELAXED"
+SQLITE_ORDERED_AGGREGATE_GROUP_RECOMPUTE = "SQLITE_ORDERED_AGGREGATE_GROUP_RECOMPUTE"
+# The floating-point policy's per-code opt-in (a weaker, best-effort result).
+# On SQLite it selects the cheaper group recompute for joined SUM/TOTAL/AVG.
+FLOAT_ORDER_OPT_IN = "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"
 
 
 @dataclass(frozen=True)
@@ -478,6 +485,202 @@ class ExactAggregateRoutingMixin(MixinHost):
                 out.append(win.sql(dialect=sg_d))
         return out
 
+    def _sqlite_join_order_sensitive_sums(self, *, include_relaxed: bool = False) -> List[str]:
+        """SQL of SQLite SUM/TOTAL/AVG calls of a grouped join whose value can
+        depend on the order the join reads the group's rows.
+
+        SQLite accumulates SUM/TOTAL/AVG in int64 while every input is an
+        INTEGER and in Kahan-Babuska-Neumaier binary64 otherwise, in the
+        order the plan delivers the rows; SUM raises on int64 overflow in that
+        order. Both the Tier 1 join and the group-scoped recompute re-evaluate
+        the aggregate for one group, whose plan (join loop order) differs from
+        the original query's, e.g. ``1e308, -1e308, 1e308`` (original view
+        ``1e308``) read as ``1e308, 1e308, -1e308`` (``inf``). Excluded:
+        arguments that are provably INTEGER (order then matters only when the
+        running sum leaves int64, see the SQLite SUM overflow item in TODO.md),
+        calls with an aggregate-level ORDER BY that totally orders the joined
+        rows (the group-scoped recompute re-runs it), calls inside scalar
+        subqueries or windows. ``ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE``
+        accepted relaxes this (``include_relaxed`` lists them anyway)."""
+        v = self.view
+        if self.dialect != Dialect.SQLITE or len(v.joins) < 2 or not v.group_by_cols:
+            return []
+        if not include_relaxed and FLOAT_ORDER_OPT_IN in set(self.accepted_limitations):
+            return []
+        root = self._exact_routing_select_ast()
+        if not isinstance(root, sqlglot_exp.Select):
+            return []
+        roots: List[sqlglot_exp.Expr] = list(root.expressions)
+        having = root.args.get("having")
+        if isinstance(having, sqlglot_exp.Expr):
+            roots.append(having)
+        sg_d = _sqlglot_dialect(self.dialect)
+        out: List[str] = []
+        for top in roots:
+            for call in top.walk():
+                if not _is_sqlite_sum_family_call(call):
+                    continue
+                if _enclosing_select_or_window(call, root) is not root:
+                    continue  # scalar subquery or window aggregate
+                if self._sqlite_sum_arg_provably_integer(call):
+                    continue
+                if self._sqlite_aggregate_order_is_total(call):
+                    continue
+                out.append(call.sql(dialect=sg_d))
+        return list(dict.fromkeys(out))
+
+    def _sqlite_aggregate_order_is_total(self, call: sqlglot_exp.Expr) -> bool:
+        """Whether ``call``'s aggregate-level ORDER BY totally orders the joined
+        rows: every source must be keyed by its INTEGER PRIMARY KEY rowid alias
+        (no legacy nullable or collated keys) and the keys, directly or through
+        join equalities, must cover each of them."""
+        if aggregate_order_keys(call) is None:
+            return False
+        for join in self.view.joins:
+            schema = self._schemas_lower.get(join.table_name.lower())
+            if schema is None:
+                return False
+            pk_columns = schema.effective_pk_columns()
+            if len(pk_columns) != 1:
+                return False
+            pk_column = next(
+                (c for name, c in schema.columns.items() if name.lower() == pk_columns[0].lower()),
+                None,
+            )
+            if pk_column is None or not pk_column.is_rowid_alias:
+                return False
+        return has_total_input_order(call, self._order_keys_cover_every_primary_key)
+
+    def _sqlite_sum_arg_provably_integer(self, call: sqlglot_exp.Expr) -> bool:
+        """Whether every value the SUM/TOTAL/AVG call reads is an INTEGER (or NULL)."""
+        args = list(call.expressions) if isinstance(call, sqlglot_exp.Anonymous) else [call.this]
+        if len(args) != 1 or args[0] is None:
+            return False
+        arg: Optional[sqlglot_exp.Expr] = args[0]
+        while isinstance(arg, (sqlglot_exp.Distinct, sqlglot_exp.Order)):
+            if isinstance(arg, sqlglot_exp.Order):
+                arg = arg.this
+            elif len(arg.expressions) == 1:
+                arg = arg.expressions[0]
+            else:
+                return False
+        return self._sqlite_expr_provably_integer(arg)
+
+    def _sqlite_expr_provably_integer(self, node: Optional[sqlglot_exp.Expr]) -> bool:
+        """INTEGER-or-NULL by construction: integer literals in int64 range,
+        INTEGER PRIMARY KEY rowid aliases, INT/INTEGER columns of STRICT tables,
+        and CASE/COALESCE/IFNULL whose every result is one of those. Arithmetic
+        is excluded: SQLite turns an overflowing integer + - * into a REAL."""
+        if node is None:
+            return False
+        if isinstance(node, sqlglot_exp.Paren):
+            return self._sqlite_expr_provably_integer(node.this)
+        if isinstance(node, sqlglot_exp.Null):
+            return True
+        if isinstance(node, sqlglot_exp.Neg) and isinstance(node.this, sqlglot_exp.Literal):
+            return self._sqlite_expr_provably_integer(node.this)
+        if isinstance(node, sqlglot_exp.Literal):
+            if node.is_string:
+                return False
+            text = str(node.this)
+            return text.isdigit() and int(text) <= 2**63 - 1
+        if isinstance(node, sqlglot_exp.Column):
+            found = self._sqlite_source_column(node)
+            if found is None:
+                return False
+            schema, col = found
+            if col.is_rowid_alias:
+                return True
+            return schema.strict and col.data_type.strip().upper() in ("INT", "INTEGER")
+        if isinstance(node, sqlglot_exp.Case):
+            if node.this is not None and not isinstance(node.this, sqlglot_exp.Expr):
+                return False
+            results: List[Optional[sqlglot_exp.Expr]] = [
+                i.args.get("true") for i in node.args.get("ifs") or []
+            ]
+            default = node.args.get("default")
+            if default is not None:
+                results.append(default)
+            return bool(results) and all(self._sqlite_expr_provably_integer(r) for r in results)
+        if isinstance(node, sqlglot_exp.Coalesce):
+            parts = [node.this, *node.expressions]
+            return all(self._sqlite_expr_provably_integer(p) for p in parts)
+        return False
+
+    def _sqlite_source_column(self, col: sqlglot_exp.Column) -> Optional[Tuple[TableSchema, ColumnDef]]:
+        """The (schema, column) a column reference of the view resolves to, or
+        None when it is ambiguous or not a base-table column."""
+        name = col.name.lower()
+        qual = col.table.lower() if col.table else ""
+        matches: List[Tuple[TableSchema, ColumnDef]] = []
+        for j in self.view.joins:
+            if qual and qual not in (j.alias.lower(), j.table_name.lower()):
+                continue
+            schema = self._schemas_lower.get(j.table_name.lower())
+            if schema is None:
+                if qual:
+                    return None
+                continue
+            for c_def in schema.columns.values():
+                if c_def.name.lower() == name:
+                    matches.append((schema, c_def))
+        return matches[0] if len(matches) == 1 else None
+
+    def _sqlite_ordered_aggregate_group_fallback(self) -> Optional[ExactRoutingFallback]:
+        """A SQLite join whose aggregate has an aggregate-level ORDER BY leaves
+        the algebraic join strategy (its fold cannot feed the rows in that
+        order) for the group-scoped recompute, which re-runs the call."""
+        if self.dialect != Dialect.SQLITE or len(self.view.joins) < 2:
+            return None
+        calls = self._sqlite_aggregate_local_order_calls()
+        if not calls:
+            return None
+        return ExactRoutingFallback(
+            SQLITE_ORDERED_AGGREGATE_GROUP_RECOMPUTE,
+            Strategy.GROUP_SCOPED_RECOMPUTE,
+            "aggregate(s) " + ", ".join(calls) + " read their rows in an aggregate-level ORDER BY, "
+            "which the algebraic join fold cannot reproduce; each affected group is recomputed "
+            "with the view's original aggregate call, ORDER BY included.",
+            GROUP_RECOMPUTE_COST,
+            "create the indexes listed in recommended_base_indexes to keep the recompute "
+            "O(rows in the group).",
+            tuple(calls),
+        )
+
+    def _sqlite_join_relaxed_fallback(self, strategy: MaintenanceStrategy) -> Optional[ExactRoutingFallback]:
+        """With ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE accepted, the SQLite
+        joined SUM/TOTAL/AVG kept on the cheaper per-group recompute."""
+        if strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC:
+            return None
+        if FLOAT_ORDER_OPT_IN not in set(self.accepted_limitations):
+            return None
+        calls = self._sqlite_join_order_sensitive_sums(include_relaxed=True)
+        if not calls:
+            return None
+        used = (
+            Strategy.ALGEBRAIC_DELTA if strategy == MaintenanceStrategy.ALGEBRAIC_DELTA
+            else Strategy.GROUP_SCOPED_RECOMPUTE
+        )
+        return ExactRoutingFallback(
+            SQLITE_JOIN_ORDER_SENSITIVE_SUM_RELAXED,
+            used,
+            "",
+            "",
+            "",
+            tuple(calls),
+            relaxed_text=relaxed_message(
+                used,
+                "each affected group's " + ", ".join(calls) + " is re-evaluated natively for that "
+                "group alone, reading the joined rows in the order of the group-restricted plan, "
+                "which can differ from the original query's (floating-point results can round "
+                "differently and SUM can raise integer overflow in one order only). Cost: "
+                + GROUP_RECOMPUTE_COST,
+                "remove " + FLOAT_ORDER_OPT_IN + " from accept_limitations (exact full refresh), "
+                "aggregate a STRICT INTEGER column, or add an ORDER BY inside the aggregate call "
+                "covering every source's INTEGER PRIMARY KEY.",
+            ),
+        )
+
     @staticmethod
     def _is_float_policy_aggregate(call: sqlglot_exp.Expr) -> bool:
         """SUM/AVG/VAR/STDDEV are governed by the floating-point policy
@@ -607,6 +810,23 @@ class ExactAggregateRoutingMixin(MixinHost):
                 FULL_REFRESH_COST,
                 remedy,
                 tuple(unordered),
+            )
+        join_sums = self._sqlite_join_order_sensitive_sums()
+        if join_sums:
+            return ExactRoutingFallback(
+                SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                "the result of " + ", ".join(join_sums) + " depends on the order in which SQLite "
+                "reads the joined rows of a group (floating-point accumulation; int64 overflow of "
+                "SUM), and a recompute restricted to one group reads them through a different plan "
+                "(join loop order) than the original query; only a full evaluation of the original "
+                "query reads them as the live view does.",
+                FULL_REFRESH_COST,
+                "aggregate a STRICT INTEGER column (or an INTEGER PRIMARY KEY), add an ORDER BY inside "
+                "the aggregate call covering every source's INTEGER PRIMARY KEY (SQLite 3.44+, e.g. "
+                "SUM(b.x ORDER BY a.id, b.id)) to enable the group-scoped recompute, or accept a "
+                "best-effort result with accept_limitations=['" + FLOAT_ORDER_OPT_IN + "'] (relaxed).",
+                tuple(join_sums),
             )
         if self.view.has_window_func:
             return None  # partition-scoped window maintenance handles the rest
@@ -853,16 +1073,18 @@ class ExactAggregateRoutingMixin(MixinHost):
             return (
                 self._unrecognized_aggregate_group_fallback()
                 or self._distinct_aggregate_group_fallback()
+                or self._sqlite_ordered_aggregate_group_fallback()
             )
         return None
 
     def _exact_routing_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """matview.diagnostics records for the routing fallback (emitted at
         registration and listed in plan.strategy_diagnostics)."""
-        fb = self._exact_routing_fallback_for(strategy)
-        if fb is None:
-            return ()
-        return (
+        fbs = [
+            fb for fb in (self._exact_routing_fallback_for(strategy), self._sqlite_join_relaxed_fallback(strategy))
+            if fb is not None
+        ]
+        return tuple(
             Diagnostic(
                 code=fb.code,
                 severity=DiagnosticSeverity.WARNING if fb.relaxed_text else DiagnosticSeverity.INFO,
@@ -872,7 +1094,8 @@ class ExactAggregateRoutingMixin(MixinHost):
                 expressions=fb.expressions,
                 message=fb.message(),
                 details={"maintenance_strategy": strategy.value},
-            ),
+            )
+            for fb in fbs
         )
 
     # ---------------------------------------------------------------- types
@@ -1207,3 +1430,21 @@ def _pg_drop_typmod(type_sql: str) -> str:
     if up in ("CHAR", "CHARACTER", "BPCHAR"):
         base = "BPCHAR"
     return f"{base}{tz_tail}{dims}"
+
+
+def _is_sqlite_sum_family_call(node: sqlglot_exp.Expr) -> bool:
+    """SUM/AVG (sqlglot AggFunc) or SQLite TOTAL (parsed as Anonymous)."""
+    if isinstance(node, (sqlglot_exp.Sum, sqlglot_exp.Avg)):
+        return True
+    return isinstance(node, sqlglot_exp.Anonymous) and str(node.name).upper() == "TOTAL"
+
+
+def _enclosing_select_or_window(node: sqlglot_exp.Expr, root: sqlglot_exp.Expr) -> Optional[sqlglot_exp.Expr]:
+    """The nearest enclosing Select or Window of ``node`` (``root`` for the
+    outer query)."""
+    anc = node.parent
+    while anc is not None and anc is not root:
+        if isinstance(anc, (sqlglot_exp.Select, sqlglot_exp.Window)):
+            return anc
+        anc = anc.parent
+    return anc

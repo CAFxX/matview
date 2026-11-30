@@ -761,8 +761,11 @@ MUTANTS = (
     Mutant(
         name="distinct-group-recompute-fallback-omitted",
         source_path="matview/planner_exact_routing.py",
-        original="            return (\n                self._unrecognized_aggregate_group_fallback()\n                or self._distinct_aggregate_group_fallback()\n            )",
-        replacement="            return self._unrecognized_aggregate_group_fallback()",
+        original=(
+            "                self._unrecognized_aggregate_group_fallback()\n"
+            "                or self._distinct_aggregate_group_fallback()\n"
+        ),
+        replacement="                self._unrecognized_aggregate_group_fallback()\n",
         target_test=(
             "test_sqlite_distinct_filtered_aggregates.TestDistinctAndFilteredStatBitBool."
             "test_distinct_group_recompute_diagnostics_consistent_across_aggregates_and_dialects"

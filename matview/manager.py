@@ -154,7 +154,11 @@ from .sql_frontend import (
 #     raising (certain value, or an exact scan-order replay); a raising group
 #     stores TOTAL plus a raise flag (single table; join/UNION ALL: a RAISE
 #     marker) and the reader view raises "integer overflow".
-MATVIEW_GENERATOR_VERSION = "26"
+# 27: SQLite grouped join SUM/TOTAL/AVG over arguments not provably INTEGER
+#     fall back to the exact full refresh (a per-group recompute can read the
+#     joined rows in another order than the original query); joins with an
+#     aggregate-level ORDER BY leave the Tier 1 join fold for the group recompute.
+MATVIEW_GENERATOR_VERSION = "27"
 
 
 def _definition_digest(select_sql: str) -> str:

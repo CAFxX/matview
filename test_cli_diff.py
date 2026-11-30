@@ -62,12 +62,12 @@ class TestPlanDiagnostics(unittest.TestCase):
                 status TEXT,
                 amount INT,
                 created_at TEXT
-            );
+            ) STRICT;
             CREATE TABLE customers (
                 id INT PRIMARY KEY,
                 region TEXT,
                 name TEXT
-            );
+            ) STRICT;
             """
         )
 

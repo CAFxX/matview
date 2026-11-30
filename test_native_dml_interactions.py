@@ -145,10 +145,13 @@ BASE_SCHEMA: Dict[str, List[str]] = {
         "CREATE TABLE t0 (" + _BASE_COLS.format(i="INT", b="BIGINT", n="t0") + ") ENGINE=InnoDB",
         "CREATE INDEX t_g_v ON t (g, v)",
     ],
+    # STRICT keeps the joined SUM(t.v) of v_j on the Tier 1 join path (a
+    # non-STRICT INTEGER column may hold REALs, whose joined sum depends on the
+    # read order: exact full refresh instead), which is what the cells probe.
     "sqlite": [
-        "CREATE TABLE d (g INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL)",
-        "CREATE TABLE t (" + _BASE_COLS.format(i="INTEGER", b="INTEGER", n="t") + ")",
-        "CREATE TABLE t0 (" + _BASE_COLS.format(i="INTEGER", b="INTEGER", n="t0") + ")",
+        "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT",
+        "CREATE TABLE t (" + _BASE_COLS.format(i="INTEGER", b="INTEGER", n="t") + ") STRICT",
+        "CREATE TABLE t0 (" + _BASE_COLS.format(i="INTEGER", b="INTEGER", n="t0") + ") STRICT",
         "CREATE INDEX t_g_v ON t (g, v)",
     ],
 }
@@ -1655,9 +1658,9 @@ _FK_JOIN_SCHEMA = {
     "postgres": ["CREATE TABLE d (g INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
                  "CREATE TABLE t (id INT PRIMARY KEY, g INT REFERENCES d (g) ON UPDATE CASCADE ON DELETE SET NULL, "
                  "v BIGINT, w INT, u INT)"],
-    "sqlite": ["CREATE TABLE d (g INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+    "sqlite": ["CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT",
                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER REFERENCES d (g) ON UPDATE CASCADE ON DELETE SET NULL, "
-               "v INTEGER, w INTEGER, u INTEGER)"],
+               "v INTEGER, w INTEGER, u INTEGER) STRICT"],
 }
 
 
