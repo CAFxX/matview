@@ -1350,10 +1350,20 @@ views, each key value is mapped to a canonical text by a per-view function
   source table with the view's own aggregate. A group holding any non-INTEGER
   value therefore costs O(rows in the group) per write with an index on the
   group key, and O(rows in the table) without one; join, `UNION ALL` and
-  `DISTINCT` forms always recompute. A write that would make a native `SUM`
-  overflow 64-bit integers is rejected with `integer overflow`. SQLite's own
-  floating-point sums depend on the order its plan visits rows, which leaves
-  edge cases open: [Resolve SQLite SUM Overflow Edge Cases](TODO.md) and
+  `DISTINCT` forms always recompute. Native `SUM` raises `integer overflow`
+  when its integer running sum leaves the 64-bit range in scan order; like the
+  original view, the materialized view raises it when it is read, never when
+  the source tables are written (including multi-row statements whose
+  intermediate states would overflow). Where the stored value is not certain
+  (TEXT/BLOB values, or integers whose magnitudes add up to 2^62 or more) the
+  maintenance replays `SUM` over the group in its scan order, one more pass
+  over that group. Exclusions, rejected with `integer overflow` instead:
+  `SUM(DISTINCT ...)` keeps the native aggregate (a write after which it
+  overflows is rejected), and registering a join or `UNION ALL` view while its
+  `SUM` overflows fails. An integer fold that never overflowed in trigger order
+  is not re-checked in the view's scan order:
+  [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
+  their own plan-order limitation:
   [Make SQLite Join SUM/TOTAL/AVG Recompute Visit Rows in the Original View's Order (or Reject)](TODO.md).
 - Group keys follow the grouped expression's collation: values the engine groups
   together (SQLite `COLLATE NOCASE`/`RTRIM`, MySQL/MariaDB case-/accent-insensitive

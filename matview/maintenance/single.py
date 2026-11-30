@@ -88,9 +88,18 @@ class Tier1SingleMixin(MixinHost):
         return rewritten_arg
 
 
-    def _sql_backfill_agg_expr(self, item: SelectItem) -> str:
+    def _sql_backfill_agg_expr(self, item: SelectItem, *, native_sum: bool = False) -> str:
+        """The aggregate expression used to (re)compute a stored value.
+
+        On SQLite a stored (non-DISTINCT) SUM uses `_sqlite_nonraising_sum_sql`,
+        which may return the UNRESOLVED marker (see `_sqlite_resolved_sum_sql`);
+        ``native_sum`` returns the plain native SUM instead (it raises where the
+        original view would).
+        """
         eff = self._effective_agg_value_expr(item, record_prefix=None)
         dist = "DISTINCT " if item.is_distinct else ""
+        if self._is_sqlite_resolved_sum(item) and not native_sum:
+            return self._sqlite_nonraising_sum_sql(eff)
         if item.agg_func == AggFunc.COUNT_STAR:
             if item.filter_where:
                 return f"COUNT({eff})"
@@ -240,6 +249,254 @@ class Tier1SingleMixin(MixinHost):
     def _sqlite_is_approx_value_sql(val_e: str) -> str:
         return f"(CASE WHEN ({val_e}) IS NOT NULL AND typeof({val_e}) <> 'integer' THEN 1 ELSE 0 END)"
 
+    # ------------------------------------------------------------------
+    # SQLite SUM overflow: read-time error, never a write-time error
+    # ------------------------------------------------------------------
+    # Native SUM raises "integer overflow" when its integer running sum leaves
+    # int64 in scan order: on SQLite >= 3.43 only if no non-INTEGER value is
+    # seen at all (a REAL before the overflow keeps it in floating point, one
+    # after it clears the error); on older versions whenever the overflow
+    # happens before the first non-INTEGER value. The original view raises when
+    # it is READ; writes to its base tables never fail. A stored SUM is
+    # therefore computed without ever raising, and a group whose native SUM
+    # raises stores the RAISE marker, which the reader view turns into the same
+    # "integer overflow" error (the reader reads only the backing table).
+    #
+    # Two steps keep the common case one cheap pass over the group:
+    # 1. `_sqlite_nonraising_sum_sql` (an aggregate) returns the native value
+    #    when it is certain: (a) SQLite >= 3.43 with a REAL value present: native
+    #    SUM is in floating-point mode and equals TOTAL bit for bit (same step
+    #    function, same rows in the same order, same finalization); (b) no
+    #    TEXT/BLOB values (their numeric type depends on their content) and
+    #    absolute values adding up to less than 2**62, so no integer prefix can
+    #    overflow in any order: TOTAL if a REAL is present, else the exact int64
+    #    sum assembled from 32-bit halves. Otherwise it returns the UNRESOLVED
+    #    marker.
+    # 2. `_sqlite_sum_resolver_sql` (a correlated subquery over the same rows in
+    #    the same scan order) replays the native step function exactly: TEXT and
+    #    BLOB values are converted the way SUM converts them (a one-value native
+    #    SUM), running sums of the 32-bit halves detect the first int64 overflow
+    #    while the sum is still integer, and the result is the RAISE marker, TOTAL
+    #    (floating-point mode) or the exact int64 sum.
+    # The halves' sums cannot overflow below 2**31 non-NULL rows in one group.
+    _SQLITE_SUM_RAISE = "X'00'"
+    _SQLITE_SUM_UNRESOLVED = "X'01'"
+    _SQLITE_SUM_CERTAIN_ABS_LIMIT = "4611686018427387904.0"  # 2**62
+
+    def _sqlite_sum_real_never_raises(self) -> bool:
+        """SQLite >= 3.43: a SUM that sees any REAL value never raises."""
+        ev = self.engine_version
+        return ev is not None and ev.at_least((3, 43))
+
+    def _is_sqlite_resolved_sum(self, item: SelectItem) -> bool:
+        """Stored SQLite SUM computed by `_sqlite_nonraising_sum_sql` (DISTINCT
+        SUM keeps the native aggregate: see README)."""
+        return self.dialect == Dialect.SQLITE and item.agg_func == AggFunc.SUM and not item.is_distinct
+
+    def _sqlite_nonraising_sum_sql(self, eff: str, *, uncertain: Optional[str] = None) -> str:
+        """SQLite aggregate equal to ``SUM(eff)`` whenever that value is certain,
+        else ``uncertain`` (default: the UNRESOLVED marker); it never raises
+        unless ``uncertain`` does."""
+        e = f"({eff})"
+        unresolved = uncertain if uncertain is not None else self._SQLITE_SUM_UNRESOLVED
+        abs_sum = f"TOTAL(ABS(1.0 * {e}))"
+        # kind: NULL = no non-NULL value, 0 = INTEGER only, else the
+        # highest-ranked storage class present (REAL ranks first when it
+        # alone decides the mode).
+        real_first = self._sqlite_sum_real_never_raises()
+        r_code, t_code = ("2", "1") if real_first else ("1", "2")
+        kind = (
+            f"MAX(CASE typeof({e}) WHEN 'integer' THEN 0 WHEN 'null' THEN NULL "
+            f"WHEN 'real' THEN {r_code} ELSE {t_code} END)"
+        )
+        hi = f"SUM({e} >> 32)"
+        lo = f"SUM({e} & 4294967295)"
+        exact_int = f"(({hi} + ({lo} >> 32)) * 4294967296 + ({lo} & 4294967295))"
+        if real_first:
+            return (
+                f"(CASE {kind} WHEN 2 THEN TOTAL({e}) WHEN 1 THEN {unresolved} "
+                f"WHEN 0 THEN (CASE WHEN {abs_sum} >= {self._SQLITE_SUM_CERTAIN_ABS_LIMIT} "
+                f"THEN {unresolved} ELSE {exact_int} END) END)"
+            )
+        return (
+            f"(CASE {kind} WHEN 2 THEN {unresolved} "
+            f"ELSE (CASE WHEN {abs_sum} >= {self._SQLITE_SUM_CERTAIN_ABS_LIMIT} THEN {unresolved} "
+            f"WHEN {kind} = 1 THEN TOTAL({e}) ELSE {exact_int} END) END)"
+        )
+
+    def _sqlite_resolved_insert_select(
+        self, q_target_cols: Sequence[str], select_exprs: Sequence[str], from_sql: str
+    ) -> Optional[str]:
+        """``SELECT`` of a grouped single-table population whose UNRESOLVED
+        SQLite SUMs are resolved per group in the same statement (the resolver
+        reads the group's rows, correlated to the grouped row), or None when the
+        view stores no such SUM."""
+        resolved = {
+            self._q(it.alias): it
+            for it in self._working_select_items
+            if it.is_aggregate and self._is_sqlite_resolved_sum(it) and not self._is_reader_derived_avg_item(it)
+        }
+        if not resolved:
+            return None
+        init = "__mv_init"
+        res = "__mv_res"
+        flag_of = {self._q(f): q_c for q_c, f in getattr(self, "_sqlite_sum_raise_cols", {}).items()}
+        # Level 1 (``init``): the grouped values. Level 2 (``res``): each
+        # resolved SUM once, as __mv_r<i>. Level 3: the stored row; a raising
+        # SUM stores TOTAL and sets its raise flag.
+        r_alias = {q_c: f"__mv_r{i}" for i, q_c in enumerate(resolved)}
+        mid = [f"{init}.*"]
+        for q_c, it in resolved.items():
+            eff = self._effective_agg_value_expr(it, record_prefix=None)
+            resolver = self._sqlite_sum_resolver_sql(
+                self._build_native_group_recompute(
+                    self._sqlite_sum_resolver_input(eff), init, processed_only=False, stored_keys=True
+                )
+            )
+            mid.append(f"{self._sqlite_resolved_sum_sql(f'{init}.{q_c}', resolver)} AS {r_alias[q_c]}")
+        outer: List[str] = []
+        for q_c in q_target_cols:
+            if q_c in resolved:
+                r = f"{res}.{r_alias[q_c]}"
+                if self._sqlite_sum_raise_col(resolved[q_c].alias):
+                    eff = self._effective_agg_value_expr(resolved[q_c], record_prefix=None)
+                    total = self._build_native_group_recompute(
+                        f"TOTAL({eff})", res, processed_only=False, stored_keys=True
+                    )
+                    outer.append(f"(CASE WHEN {r} IS {self._SQLITE_SUM_RAISE} THEN {total} ELSE {r} END)")
+                else:
+                    outer.append(r)
+            elif q_c in flag_of and flag_of[q_c] in resolved:
+                outer.append(f"({res}.{r_alias[flag_of[q_c]]} IS {self._SQLITE_SUM_RAISE})")
+            elif q_c == self._q(self._SQLITE_DIRTY_COL):
+                outer.append("0")
+            else:
+                outer.append(f"{res}.{q_c}")
+        inner = ", ".join(f"{e} AS {c}" for e, c in zip(select_exprs, q_target_cols))
+        # WHERE true: an upsert's SELECT must not end in a bare FROM clause.
+        return (
+            f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(mid)} FROM (\nSELECT {inner}\n{from_sql}\n) AS {init}) "
+            f"AS {res} WHERE true"
+        )
+
+    def _populate_agg_expr(self, item: SelectItem, qualify: Optional[Callable[[str], str]] = None) -> str:
+        """Join/UNION ALL initial population: a SQLite SUM that is not certain
+        falls back to the native SUM over the whole group (registration fails
+        only where the original view raises; see README). ``qualify`` maps a
+        bare expression to the population query's references."""
+        q = qualify if qualify is not None else (lambda e: e)
+        if self._is_sqlite_resolved_sum(item):
+            eff = q(self._effective_agg_value_expr(item, record_prefix=None))
+            return self._sqlite_nonraising_sum_sql(eff, uncertain=f"SUM({eff})")
+        return q(self._sql_backfill_agg_expr(item))
+
+    def _sqlite_real_group_sum_sql(self, eff: str) -> Optional[str]:
+        """Cheaper `_sqlite_nonraising_sum_sql` for a group known to hold a
+        non-INTEGER value (positive approximate counter), or None when not
+        applicable: SQLite >= 3.43 with a REAL present is TOTAL."""
+        if not self._sqlite_sum_real_never_raises():
+            return None
+        e = f"({eff})"
+        return f"(CASE WHEN MAX(typeof({e}) = 'real') THEN TOTAL({e}) ELSE {self._SQLITE_SUM_UNRESOLVED} END)"
+
+    def _sqlite_sum_resolver_input(self, eff: str) -> str:
+        """Select list of the resolver's row source: the SUM argument converted
+        the way SUM converts it. A TEXT/BLOB value counts by its numeric type; a
+        one-value native SUM performs exactly that conversion (INTEGER, or REAL
+        as in the floating-point step) and cannot overflow."""
+        e = f"({eff})"
+        return (
+            f"(CASE WHEN typeof({e}) IN ('text', 'blob') THEN (SELECT SUM(__mv_v) FROM (SELECT {e} AS __mv_v)) "
+            f"ELSE {e} END) AS __mv_n"
+        )
+
+    def _sqlite_sum_resolver_sql(self, group_rows: str) -> str:
+        """Exact native SUM of one group, or the RAISE marker; never raises.
+
+        ``group_rows`` is the parenthesized subquery
+        ``(SELECT <_sqlite_sum_resolver_input(eff)> FROM <the group's rows>)``
+        built exactly like the recompute it resolves, so the rows arrive in the
+        same scan order (a window without ORDER BY consumes them in arrival
+        order)."""
+        rows = group_rows
+        w = "OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+        is_int = "typeof(__mv_n) = 'integer'"
+        prefixes = (
+            f"SELECT __mv_n, "
+            f"SUM(CASE WHEN typeof(__mv_n) IN ('integer', 'null') THEN 0 ELSE 1 END) {w} AS __mv_nc, "
+            f"SUM(CASE WHEN {is_int} THEN __mv_n >> 32 END) {w} AS __mv_ph, "
+            f"SUM(CASE WHEN {is_int} THEN __mv_n & 4294967295 END) {w} AS __mv_pl "
+            f"FROM {rows}"
+        )
+        # The first int64 overflow while the sum is still integer: the prefix
+        # sum (ph * 2**32 + pl) leaves int64 iff its normalized high half does.
+        high = "(__mv_ph + (__mv_pl >> 32))"
+        overflowed = f"MAX(__mv_nc = 0 AND {is_int} AND ({high} > 2147483647 OR {high} < -2147483648))"
+        raises = (
+            f"({overflowed} AND MAX(__mv_nc) = 0)" if self._sqlite_sum_real_never_raises() else overflowed
+        )
+        hi = "SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END)"
+        lo = "SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END)"
+        exact_int = f"(({hi} + ({lo} >> 32)) * 4294967296 + ({lo} & 4294967295))"
+        return (
+            f"(SELECT CASE WHEN COUNT(__mv_n) = 0 THEN NULL "
+            f"WHEN {raises} THEN {self._SQLITE_SUM_RAISE} "
+            f"WHEN MAX(__mv_nc) > 0 OR {overflowed} THEN TOTAL(__mv_n) "
+            f"ELSE {exact_int} END FROM ({prefixes}))"
+        )
+
+    def _sqlite_resolved_sum_sql(self, nonraising_sql: str, resolver_sql: str) -> str:
+        """``nonraising_sql`` with an UNRESOLVED marker replaced by the resolver
+        (evaluated only then; a NULL sum re-checks a group without values)."""
+        return f"COALESCE(NULLIF({nonraising_sql}, {self._SQLITE_SUM_UNRESOLVED}), {resolver_sql})"
+
+    def _sqlite_sum_raise_col(self, col: str) -> Optional[str]:
+        """Raise-flag column of a stored SQLite SUM column (Tier 1 single-table
+        views), or None (join/UNION ALL views store the RAISE marker instead)."""
+        return getattr(self, "_sqlite_sum_raise_cols", {}).get(self._q(col))
+
+    def _sqlite_sum_raise_guard(self, mv_table: str, col: str) -> str:
+        """Fold guard term: a group whose native SUM raises is never folded (its
+        stored value is TOTAL; only a recompute can clear the flag)."""
+        flag = self._sqlite_sum_raise_col(col)
+        return f" AND {mv_table}.{self._q(flag)} = 0" if flag else ""
+
+    def _sqlite_sum_reader_map(self, mv_table: str) -> Dict[str, str]:
+        """``{alias_lower: reader expression}`` for every stored SQLite SUM
+        column. It raises "integer overflow" (abs() of the most negative int64;
+        it depends on a column, so it is never constant-folded) where the
+        raise flag is set (single-table views, which store TOTAL in the SUM
+        column so an AVG can share it) or the RAISE marker is stored."""
+        if self.dialect != Dialect.SQLITE:
+            return {}
+        out: Dict[str, str] = {}
+        for item in self._working_select_items:
+            if not (item.is_aggregate and self._is_sqlite_resolved_sum(item)) or item.alias.lower() in out:
+                continue
+            col = f"{mv_table}.{self._q(item.alias)}"
+            flag = self._sqlite_sum_raise_col(item.alias)
+            if flag:
+                q_flag = f"{mv_table}.{self._q(flag)}"
+                out[item.alias.lower()] = (
+                    f"(CASE WHEN {q_flag} <> 0 THEN abs(-9223372036854775807 - 1 + 0 * {q_flag}) ELSE {col} END)"
+                )
+            else:
+                out[item.alias.lower()] = (
+                    f"(CASE WHEN typeof({col}) = 'blob' "
+                    f"THEN abs(-9223372036854775807 - 1 + 0 * length({col})) ELSE {col} END)"
+                )
+        return out
+
+    def _sqlite_sum_with_flag_sql(self, resolved_sql: str, total_sql: str) -> str:
+        """Row value ``(stored SUM, raise flag)`` from a resolved SUM: the RAISE
+        marker becomes TOTAL (the floating-point state of the raising native
+        SUM, which an AVG sharing the column needs) and flag 1. The resolved
+        expression is evaluated once; TOTAL only for a raising group."""
+        return (
+            f"(SELECT CASE WHEN __mv_r IS {self._SQLITE_SUM_RAISE} THEN {total_sql} ELSE __mv_r END, "
+            f"__mv_r IS {self._SQLITE_SUM_RAISE} FROM (SELECT {resolved_sql} AS __mv_r))"
+        )
+
     _HOLISTIC_AGG_FUNCS: frozenset[AggFunc] = frozenset(
         {
             AggFunc.GROUP_CONCAT,
@@ -293,16 +550,19 @@ class Tier1SingleMixin(MixinHost):
         limit_one: bool = False,
         locking_read: bool = False,
         order_by: Optional[str] = None,
+        stored_keys: bool = False,
     ) -> str:
         """Native aggregate over the record's group, optionally restricted to the
         rows the triggers have already folded (rows inside an active backfill
-        watermark range are excluded, exactly like the trigger WHERE guards)."""
+        watermark range are excluded, exactly like the trigger WHERE guards).
+        ``record_prefix`` names the backing table, or (``stored_keys``) any
+        relation exposing the backing table's group-key columns."""
         from_sql, q_ref = self._single_base_table_ref()
         conds: List[str] = []
         if self.view.where_clause:
             conds.append(f"({self._rewrite_expr_for_record(self.view.where_clause, q_ref)})")
         for g_expr in self._effective_group_by_exprs:
-            if record_prefix == self._backing_table_name():
+            if stored_keys or record_prefix == self._backing_table_name():
                 rhs_g = f"{record_prefix}.{self._q(self._group_col_alias(g_expr))}"
             else:
                 rhs_g = self._rewrite_expr_for_record(g_expr, record_prefix)
@@ -601,7 +861,7 @@ class Tier1SingleMixin(MixinHost):
 
         return fixed(root)
 
-    def _pgmy_scan_ordered_agg_sql(self, item: SelectItem) -> str:
+    def _pgmy_scan_ordered_agg_sql(self, item: SelectItem, *, native_sum: bool = False) -> str:
         """The view's aggregate, accumulated in the order the original view
         reads the group's rows.
 
@@ -617,7 +877,7 @@ class Tier1SingleMixin(MixinHost):
         primary-key order through the table scan and through any secondary
         index on the group key (whose entries are ordered by (key, pk)).
         """
-        agg_sql = self._sql_backfill_agg_expr(item)
+        agg_sql = self._sql_backfill_agg_expr(item, native_sum=native_sum)
         if self.dialect != Dialect.POSTGRES or item.is_distinct or not self._is_order_sensitive_aggregate(item):
             # Exact NUMERIC accumulation does not depend on the order.
             return agg_sql
@@ -829,7 +1089,7 @@ class Tier1SingleMixin(MixinHost):
             # arithmetic in binary64 is exact only below 2**52.
             f"(typeof({mv_table}.{q_acc}) = 'real' AND "
             f"ABS({mv_table}.{q_acc}) + ABS(1.0 * COALESCE({own_val}, 0)) "
-            f"< {self._SQLITE_EXACT_FLOAT_LIMIT})))"
+            f"< {self._SQLITE_EXACT_FLOAT_LIMIT})){self._sqlite_sum_raise_guard(mv_table, acc_col)})"
         )
         exact_conds.append(cond)
         return f"(CASE WHEN {cond} THEN {fold_expr} ELSE {mv_table}.{q_acc} END)"
@@ -851,13 +1111,15 @@ class Tier1SingleMixin(MixinHost):
         )
 
     def _replace_reader_col_refs(
-        self, expr: str, replacements: Dict[str, str], *, preserve_alias: bool = False
+        self, expr: str, replacements: Dict[str, str], *, preserve_alias: bool = False, strict: bool = False
     ) -> str:
         """Replace unqualified column references in a reader-view AST expression.
 
         Operates on the parsed SQLGlot AST (`exp.Column` with no table qualifier)
         so SQL type keywords (e.g. `CAST(... AS REAL)`), `NULL` literals, and
-        escaped double-quoted aliases are never corrupted.
+        escaped double-quoted aliases are never corrupted. ``strict``: a parse
+        failure raises instead of leaving the expression unchanged (required
+        when an unreplaced reference would read a sentinel value).
         """
         if not expr or not replacements:
             return expr
@@ -868,6 +1130,8 @@ class Tier1SingleMixin(MixinHost):
                 parsed_reps[k] = parse_sql_ast(v, dialect=self.dialect)
             root = parse_sql_ast(expr, dialect=self.dialect)
         except Exception:
+            if strict:
+                raise
             return expr
 
         def _xform(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
@@ -918,14 +1182,36 @@ class Tier1SingleMixin(MixinHost):
             if q_col in seen:
                 continue
             seen.add(q_col)
-            assignments.append(
-                f"{q_col} = "
-                + self._build_native_group_recompute(
-                    self._sql_backfill_agg_expr(item), mv_table,
-                    processed_only=processed_only, rows_filter=rows_filter,
+
+            def _group(agg_sql: str) -> str:
+                return self._build_native_group_recompute(
+                    agg_sql, mv_table, processed_only=processed_only, rows_filter=rows_filter
                 )
+
+            if not self._is_sqlite_resolved_sum(item):
+                assignments.append(f"{q_col} = {_group(self._sql_backfill_agg_expr(item))}")
+                continue
+            eff = self._effective_agg_value_expr(item, record_prefix=None)
+            value = _group(self._sqlite_nonraising_sum_sql(eff))
+            real_sql = self._sqlite_real_group_sum_sql(eff)
+            if real_sql is not None and ekey in acnt_map:
+                # A group holding a non-INTEGER value (the common recompute)
+                # needs only the floating-point branch: two aggregates, one pass.
+                # (STRICT INTEGER arguments have no counter and no such value.)
+                q_acnt = self._q(acnt_map[ekey])
+                value = f"(CASE WHEN {mv_table}.{q_acnt} > 0 THEN {_group(real_sql)} ELSE {value} END)"
+            resolved = self._sqlite_resolved_sum_sql(
+                value, self._sqlite_sum_resolver_sql(_group(self._sqlite_sum_resolver_input(eff)))
             )
-        ekey_to_item = {expr_key_fn(it): it for it in self._working_select_items if it.is_aggregate}
+            flag = self._sqlite_sum_raise_col(item.alias)
+            if flag:
+                assignments.append(
+                    f"({q_col}, {self._q(flag)}) = "
+                    + self._sqlite_sum_with_flag_sql(resolved, _group(f"TOTAL({eff})"))
+                )
+            else:
+                assignments.append(f"{q_col} = {resolved}")
+        ekey_to_item ={expr_key_fn(it): it for it in self._working_select_items if it.is_aggregate}
         for ekey, sum_col in col_sum_map.items():
             q_col = self._q(sum_col)
             if ekey not in dirty_keys or q_col in seen:
@@ -1044,6 +1330,8 @@ class Tier1SingleMixin(MixinHost):
                     and w.agg_func in (AggFunc.VAR_POP, AggFunc.VAR_SAMP, AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP)
                     for w in work_items
                 )
+                # A stored SQLite SUM holds TOTAL where the native SUM raises (its
+                # raise flag is set), so an AVG of the same argument can share it.
                 if not has_var_for_ekey:
                     col_sum_map[ekey] = self._q(item.alias)
             if item.is_distinct and ekey not in distinct_aux_tables:
@@ -1258,6 +1546,7 @@ class Tier1SingleMixin(MixinHost):
 
         self._sqlite_acnt_cols = {}
         self._sqlite_strict_int_aggregate_keys: Set[str] = set()
+        self._sqlite_sum_raise_cols: Dict[str, str] = {}
         if self._sqlite_exact_sum_enabled():
             for item in work_items:
                 if (
@@ -1278,6 +1567,14 @@ class Tier1SingleMixin(MixinHost):
                 # STRICT integer arguments need no approximate-value counter,
                 # but still need the exact-fold guard for overflow / REAL precision.
                 col_defs_sql.append(f"{self._SQLITE_DIRTY_COL} {self._int_type()} NOT NULL DEFAULT 0")
+            for item in work_items:
+                if item.is_aggregate and self._is_sqlite_resolved_sum(item) and self._sqlite_sum_raise_col(item.alias) is None:
+                    aux_idx += 1
+                    raise_col = f"__mv_sumraise_{_sanitize_ident(item.alias)}_{aux_idx}"
+                    self._sqlite_sum_raise_cols[self._q(item.alias)] = raise_col
+                    # Only ever 0 or 1: provably INTEGER for STRICT backing tables.
+                    self._sqlite_provable_int_cols = frozenset(self._sqlite_provable_int_cols | {raise_col})
+                    col_defs_sql.append(f"{raise_col} {self._int_type()} NOT NULL DEFAULT 0")
 
         pk_cols = self._tier1_pk_cols()
         if grp_exprs and not has_nullable_grp:
@@ -1390,13 +1687,18 @@ class Tier1SingleMixin(MixinHost):
                     f"(CASE WHEN {q_cnt} = 0 THEN NULL ELSE {derived} END)"
                 )
 
+        # SQLite SUM columns hold the RAISE marker where the original view
+        # raises "integer overflow" (see _sqlite_nonraising_sum_sql).
+        sum_reader_map = self._sqlite_sum_reader_map(mv_table)
+        strict_reader_refs = bool(sum_reader_map)
+        derived_avg_reader_map.update(sum_reader_map)
         reader_select_override: List[str] = []
         for u_col in user_columns:
             comp_expr = self._compound_reader_exprs.get(u_col)
             if comp_expr is not None and comp_expr.strip().lower() != u_col.strip().lower():
                 expr_s = (
                     self._replace_reader_col_refs(
-                        comp_expr, derived_avg_reader_map, preserve_alias=True
+                        comp_expr, derived_avg_reader_map, preserve_alias=True, strict=strict_reader_refs
                     )
                     if derived_avg_reader_map
                     else comp_expr
@@ -1409,7 +1711,9 @@ class Tier1SingleMixin(MixinHost):
             else:
                 reader_select_override.append(u_col)
         reader_having_filter = (
-            self._replace_reader_col_refs(self._rewritten_having_clause, derived_avg_reader_map)
+            self._replace_reader_col_refs(
+                self._rewritten_having_clause, derived_avg_reader_map, strict=strict_reader_refs
+            )
             if self._rewritten_having_clause and derived_avg_reader_map
             else self._rewritten_having_clause
         )
@@ -1608,6 +1912,26 @@ class Tier1SingleMixin(MixinHost):
                 )
                 already_in_target_q.add(q_acnt)
 
+        if self._sqlite_dirty_needed() and self._q(self._SQLITE_DIRTY_COL) not in already_in_target_q:
+            # A SQLite SUM that is not certain is stored as the UNRESOLVED
+            # marker; mark the row dirty so the dirty recompute resolves it.
+            unresolved = [
+                f"({self._sql_backfill_agg_expr(it)}) IS {self._SQLITE_SUM_UNRESOLVED}"
+                for it in self._working_select_items
+                if it.is_aggregate and self._is_sqlite_resolved_sum(it)
+            ]
+            if unresolved:
+                target_cols.append(self._SQLITE_DIRTY_COL)
+                select_exprs.append(f"(CASE WHEN {' OR '.join(unresolved)} THEN 1 ELSE 0 END)")
+                already_in_target_q.add(self._q(self._SQLITE_DIRTY_COL))
+            # An inserted group starts without the raise flag; the dirty
+            # recompute (or the population's inline resolution) sets it.
+            for flag in getattr(self, "_sqlite_sum_raise_cols", {}).values():
+                if self._q(flag) not in already_in_target_q:
+                    target_cols.append(flag)
+                    select_exprs.append("0")
+                    already_in_target_q.add(self._q(flag))
+
         return [self._q(c) for c in target_cols]
 
     def _build_initial_populate_and_inc_spec_tier1(
@@ -1742,6 +2066,11 @@ class Tier1SingleMixin(MixinHost):
             f"{sel_kw} {', '.join(select_exprs)}\n"
             f"FROM {q_base_t}{where_sql}{group_sql}{having_sql};"
         )
+        resolved_select = self._sqlite_resolved_insert_select(
+            q_target_cols, select_exprs, f"FROM {q_base_t}{where_sql}{group_sql}{having_sql}"
+        )
+        if resolved_select is not None:
+            main_backfill_sql = f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n{resolved_select};"
         stmts.append(main_backfill_sql)
 
         has_holistic_or_distinct = bool(distinct_aux_tables) or self._has_holistic_or_distinct_aggs()
@@ -1963,11 +2292,13 @@ class Tier1SingleMixin(MixinHost):
                 )
             else:
                 main_conflict = f"\nON CONFLICT ({', '.join(q_pk_cols)}) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in non_pk_target)}"
+                gk_from = f"FROM {q_base_t}\nWHERE {' AND '.join(w_main)}{group_sql}{having_sql}"
+                gk_select = self._sqlite_resolved_insert_select(q_target_cols, select_exprs, gk_from)
+                if gk_select is None:
+                    gk_select = f"SELECT {', '.join(select_exprs)}\n{gk_from}"
                 chunk_templates.append(
                     f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                    f"SELECT {', '.join(select_exprs)}\n"
-                    f"FROM {q_base_t}\n"
-                    f"WHERE {' AND '.join(w_main)}{group_sql}{having_sql}{main_conflict};"
+                    f"{gk_select}{main_conflict};"
                 )
             inc_spec = IncrementalBackfillSpec(
                 mode="group_key_batch",
@@ -2040,7 +2371,8 @@ class Tier1SingleMixin(MixinHost):
                 f"((typeof({mv_table}.{qc}) IN ('integer', 'null') AND typeof({inc}) IN ('integer', 'null') "
                 f"AND typeof({folded}) IN ('integer', 'null')) OR "
                 f"(typeof({mv_table}.{qc}) = 'real' AND "
-                f"ABS(1.0 * COALESCE({mv_table}.{qc}, 0)) + ABS(1.0 * COALESCE({inc}, 0)) < {self._SQLITE_EXACT_FLOAT_LIMIT})))"
+                f"ABS(1.0 * COALESCE({mv_table}.{qc}, 0)) + ABS(1.0 * COALESCE({inc}, 0)) < {self._SQLITE_EXACT_FLOAT_LIMIT}))"
+                f"{self._sqlite_sum_raise_guard(mv_table, col)})"
             )
             # Fold only when provably exact; otherwise keep the row and mark it
             # dirty. The chunk's follow-up statement recomputes dirty groups
@@ -2233,7 +2565,7 @@ class Tier1SingleMixin(MixinHost):
         ]
 
     def _build_recompute_subquery_raw(
-        self, item: SelectItem, record_prefix: str, processed_only: bool = False
+        self, item: SelectItem, record_prefix: str, processed_only: bool = False, *, native_sum: bool = False
     ) -> str:
         """Native per-group recomputation of ``item``.
 
@@ -2270,12 +2602,22 @@ class Tier1SingleMixin(MixinHost):
                     u_nullable.append((f"({orig_g})", f"({rhs_g})"))
                 else:
                     u_conds.append(self._null_safe_eq(f"({orig_g})", f"({rhs_g})", is_nullable=True))
-            u_agg_sql = self._sql_backfill_agg_expr(orig_item)
+            def _u_rows(sel: str, key_conds: Sequence[str] = ()) -> str:
+                all_c = u_conds + list(key_conds)
+                w_u = f" WHERE {' AND '.join(all_c)}" if all_c else ""
+                return f"(SELECT {sel} FROM ({inner_u}) AS {u_alias}{w_u})"
+
+            u_agg_sql = self._sql_backfill_agg_expr(orig_item, native_sum=native_sum)
+            if self._is_sqlite_resolved_sum(orig_item) and not native_sum:
+                u_agg_sql = self._sqlite_resolved_sum_sql(
+                    u_agg_sql,
+                    self._sqlite_sum_resolver_sql(
+                        _u_rows(self._sqlite_sum_resolver_input(self._effective_agg_value_expr(orig_item, record_prefix=None)))
+                    ),
+                )
 
             def _u_sub(key_conds: List[str]) -> str:
-                all_c = u_conds + key_conds
-                w_u = f" WHERE {' AND '.join(all_c)}" if all_c else ""
-                return f"(SELECT {u_agg_sql} FROM ({inner_u}) AS {u_alias}{w_u})"
+                return _u_rows(u_agg_sql, key_conds)
 
             return self._pg_null_split_subquery(_u_sub, u_nullable) if u_nullable else _u_sub([])
         from_sql, q_ref = self._single_base_table_ref()
@@ -2312,17 +2654,27 @@ class Tier1SingleMixin(MixinHost):
             )
         # PostgreSQL order-sensitive aggregates (opt-in only) accumulate in
         # sequential-scan (ctid) order whatever access path the group filter uses.
-        agg_sql = self._pgmy_scan_ordered_agg_sql(item)
-
-        def _sub(key_conds: List[str]) -> str:
-            all_c = conds + key_conds
+        def _rows(sel: str, key_conds: Sequence[str] = ()) -> str:
+            all_c = conds + list(key_conds)
             where_part = f" WHERE {' AND '.join(all_c)}" if all_c else ""
             # Under MySQL/MariaDB READ COMMITTED with binlog_format=ROW, a scalar
             # recompute subquery inside UPDATE executes as a non-locking consistent
             # read against the statement's pre-lock read view unless LOCK IN SHARE
             # MODE forces a locking current read of committed base rows.
             lock_part = " LOCK IN SHARE MODE" if self.dialect == Dialect.MYSQL else ""
-            return f"(SELECT {agg_sql} FROM {from_sql}{where_part}{lock_part})"
+            return f"(SELECT {sel} FROM {from_sql}{where_part}{lock_part})"
+
+        agg_sql = self._pgmy_scan_ordered_agg_sql(item, native_sum=native_sum)
+        if self._is_sqlite_resolved_sum(item) and not native_sum:
+            agg_sql = self._sqlite_resolved_sum_sql(
+                agg_sql,
+                self._sqlite_sum_resolver_sql(
+                    _rows(self._sqlite_sum_resolver_input(self._effective_agg_value_expr(item, record_prefix=None)))
+                ),
+            )
+
+        def _sub(key_conds: List[str]) -> str:
+            return _rows(agg_sql, key_conds)
 
         return self._pg_null_split_subquery(_sub, nullable_keys) if nullable_keys else _sub([])
 
@@ -3452,7 +3804,8 @@ class Tier1SingleMixin(MixinHost):
                     f"AND typeof({mv_table}.{q_col}) IN ('real', 'null') "
                     f"AND ABS(1.0 * COALESCE({mv_table}.{q_col}, 0)) "
                     f"+ ABS(1.0 * COALESCE({old_v}, 0)) "
-                    f"+ ABS(1.0 * COALESCE({new_v}, 0)) < {self._SQLITE_EXACT_FLOAT_LIMIT})"
+                    f"+ ABS(1.0 * COALESCE({new_v}, 0)) < {self._SQLITE_EXACT_FLOAT_LIMIT}"
+                    f"{self._sqlite_sum_raise_guard(mv_table, col_alias)})"
                 )
             else:
                 exact_c = (
@@ -3461,7 +3814,8 @@ class Tier1SingleMixin(MixinHost):
                     f"AND typeof({new_v}) IN ('integer', 'null') "
                     f"AND typeof({mv_table}.{q_col}) IN ('integer', 'null') "
                     f"AND typeof({step1}) IN ('integer', 'null') "
-                    f"AND typeof({raw_fold}) IN ('integer', 'null'))"
+                    f"AND typeof({raw_fold}) IN ('integer', 'null')"
+                    f"{self._sqlite_sum_raise_guard(mv_table, col_alias)})"
                 )
             same_fold_conds.append(exact_c)
             return f"(CASE WHEN {exact_c} THEN {raw_fold} ELSE {mv_table}.{q_col} END)"

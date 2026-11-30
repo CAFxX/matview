@@ -83,29 +83,36 @@ class SqliteStrictIntegerAggregateTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-    def test_strict_integer_sum_overflow_still_fails_closed(self) -> None:
+    def test_strict_integer_sum_overflow_raises_on_read_like_the_live_view(self) -> None:
+        # Without the approximate-value counter, an overflowing fold is the
+        # only route to the native recompute: it must not reject the write but
+        # make reading the view raise exactly when the original query does.
         conn = sqlite3.connect(":memory:")
         try:
             conn.execute(
                 "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER) STRICT"
             )
             conn.execute("INSERT INTO t VALUES (1, 'a', 9223372036854775807)")
+            conn.execute("INSERT INTO t VALUES (2, 'b', 5)")
             conn.commit()
-            select = "SELECT g, SUM(v) AS s FROM t GROUP BY g"
+            select = "SELECT g, SUM(v) AS s, AVG(v) AS a FROM t GROUP BY g"
             plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
                 f"CREATE VIEW strict_integer_overflow AS {select}"
             )
             self.assertNotIn("__mv_acnt_", plan.backing_table_ddl)
             self.assertIn("__mv_fold_dirty", plan.backing_table_ddl)
+            mv = f"SELECT * FROM {plan.db_view_name}"
 
-            with self.assertRaisesRegex(sqlite3.OperationalError, "integer overflow"):
-                conn.execute("INSERT INTO t VALUES (2, 'a', 1)")
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone(), (1,))
+            conn.execute("INSERT INTO t VALUES (3, 'a', 1)")
+            for sql in (select, mv):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "integer overflow"):
+                    conn.execute(sql).fetchall()
+            # Groups that do not overflow stay readable on both sides.
             self.assertEqual(
-                _rows(conn, f"SELECT * FROM {plan.db_view_name}"),
-                _rows(conn, select),
-                "failed overflow maintenance must roll back source and materialized state",
+                _rows(conn, mv + " WHERE g = 'b'"), _rows(conn, f"SELECT * FROM ({select}) WHERE g = 'b'")
             )
+            conn.execute("UPDATE t SET v = -1 WHERE id = 3")
+            self.assertEqual(_rows(conn, mv), _rows(conn, select))
         finally:
             conn.close()
 

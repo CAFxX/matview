@@ -52,6 +52,26 @@ def _install(conn: sqlite3.Connection, name: str, select_sql: str, schema: str, 
     install_materialized_view_sqlite(conn, f"CREATE VIEW {name} AS {select_sql};", schema_sql=schema, **kw)
 
 
+M64 = 2**63 - 1
+I64_MIN = -(2**63)
+
+
+def _outcome(conn: Any, sql: str) -> Tuple[str, Any]:
+    """("rows", rows) or ("error", "integer overflow"); any other error raises."""
+    try:
+        return ("rows", [tuple(r) for r in conn.execute(sql).fetchall()])
+    except Exception as exc:  # driver-specific exception classes (sqlite3, APSW, SQLCipher)
+        if "integer overflow" in str(exc):
+            return ("error", "integer overflow")
+        raise
+
+
+def _same_outcome(mv: Tuple[str, Any], live: Tuple[str, Any]) -> bool:
+    if mv[0] == "rows" and live[0] == "rows":
+        return _same_rows(mv[1], live[1])
+    return mv == live
+
+
 class ExactAssertions(unittest.TestCase):
     def assertViewExact(self, conn: sqlite3.Connection, name: str, select_sql: str, context: str = "") -> None:
         mv = conn.execute(f"SELECT * FROM {name}").fetchall()
@@ -225,8 +245,12 @@ class TestOtherViewShapes(ExactAssertions):
                     self.assertViewExact(conn, "v", view, f"{name} step {i}: {sql}")
 
 
-def _random_value(rng: random.Random) -> Any:
+def _random_value(rng: random.Random, int64_extremes: bool = False) -> Any:
     k = rng.random()
+    if int64_extremes and k < 0.5:
+        # Mostly-integer column with int64 extremes: groups whose native SUM
+        # overflows (the original view then raises when read) are frequent.
+        return rng.choice([2**62, -(2**62), 2**63 - 1, -(2**63), 2**62 + 1]) if k < 0.2 else rng.randint(-50, 50)
     if k < 0.12:
         return None
     if k < 0.40:
@@ -242,9 +266,9 @@ def _random_value(rng: random.Random) -> Any:
 
 RANDOM_VIEWS = (
     "SELECT g, COUNT(*) AS n, SUM(x) AS s, TOTAL(x) AS t, AVG(x) AS a FROM t GROUP BY g",
-    "SELECT COUNT(*) AS n, SUM(x) AS s, TOTAL(y) AS t, AVG(x) AS a FROM t",
+    "SELECT COUNT(*) AS n, SUM(x) AS s, SUM(y) AS sy, AVG(x) AS a FROM t",
     "SELECT g, SUM(x + y) AS s, AVG(y) AS a FROM t WHERE y IS NOT NULL GROUP BY g",
-    "SELECT g, h, SUM(x) AS s, COUNT(x) AS c, AVG(x) AS a FROM t GROUP BY g, h",
+    "SELECT g, h, SUM(x) AS s, COUNT(x) AS c, AVG(x) AS a, SUM(y) AS sy FROM t GROUP BY g, h",
     "SELECT g, SUM(DISTINCT x) AS s, AVG(DISTINCT x) AS a, TOTAL(DISTINCT x) AS t FROM t GROUP BY g",
 )
 
@@ -256,10 +280,11 @@ class TestRandomizedDifferential(ExactAssertions):
     Limits: one base table, five fixed view shapes (grouped, ungrouped,
     expression argument with WHERE, multi-column group, DISTINCT), values drawn
     from integers, short decimals, large magnitudes, -0.0 and subnormals. Seeds:
-    MATVIEW_EXACT_FLOAT_SEEDS (default 40). A rejected write must make at least one original view raise "integer
-    overflow" on a mirror database without materialized views (see
-    TestIntegerOverflow); a view that raises on read while its materialized
-    reader returns a value fails the test."""
+    MATVIEW_EXACT_FLOAT_SEEDS (default 40). No write may be rejected (the
+    base table accepts every statement); a materialized view must raise
+    "integer overflow" on read exactly when its original view does, and
+    otherwise return the same rows (see TestIntegerOverflow). Only y takes
+    int64 extremes: SUM(DISTINCT x) still rejects an overflowing write."""
 
     SEEDS = range(int(os.environ.get("MATVIEW_EXACT_FLOAT_SEEDS", "40")))
 
@@ -273,23 +298,17 @@ class TestRandomizedDifferential(ExactAssertions):
         groups = ["a", "b", "c", None]
         nid = 1
         for _ in range(rng.randint(0, 8)):
-            conn.execute("INSERT INTO t VALUES (?,?,?,?,?)", (nid, rng.choice(groups), rng.randint(0, 2), _random_value(rng), _random_value(rng)))
+            conn.execute("INSERT INTO t VALUES (?,?,?,?,?)", (nid, rng.choice(groups), rng.randint(0, 2), _random_value(rng), _random_value(rng, True)))
             nid += 1
         views = []
         for i, v in enumerate(RANDOM_VIEWS):
             _install(conn, f"v{i}", v, schema)
             views.append((f"v{i}", v))
-        # Mirror database without materialized views: every statement is
-        # applied to both. A statement the MV database rejects must be one
-        # that makes the original view unevaluable ("integer overflow").
-        shadow = sqlite3.connect(":memory:")
-        shadow.executescript(schema)
-        shadow.executemany("INSERT INTO t VALUES (?,?,?,?,?)", conn.execute("SELECT * FROM t ORDER BY id").fetchall())
         for step in range(50):
             k = rng.random()
             ids = [r[0] for r in conn.execute("SELECT id FROM t")]
             if k < 0.35 or not ids:
-                stmt = ("INSERT INTO t VALUES (?,?,?,?,?)", (nid, rng.choice(groups), rng.randint(0, 2), _random_value(rng), _random_value(rng)))
+                stmt = ("INSERT INTO t VALUES (?,?,?,?,?)", (nid, rng.choice(groups), rng.randint(0, 2), _random_value(rng), _random_value(rng, True)))
                 nid += 1
             elif k < 0.55:
                 stmt = ("DELETE FROM t WHERE id = ?", (rng.choice(ids),))
@@ -299,48 +318,32 @@ class TestRandomizedDifferential(ExactAssertions):
                 stmt = ("UPDATE t SET x = x * 0.5 + 0.1 WHERE h = ?", (rng.randint(0, 2),))
             else:
                 stmt = ("DELETE FROM t WHERE h = ? AND id % 2 = 0", (rng.randint(0, 2),))
-            before = conn.execute("SELECT * FROM t ORDER BY id").fetchall()
-            try:
-                conn.execute(*stmt)
-            except sqlite3.OperationalError as exc:
-                if "integer overflow" not in str(exc):
-                    raise
-                if conn.execute("SELECT * FROM t ORDER BY id").fetchall() != before:
-                    return f"seed={seed} rejected write was not rolled back"
-                shadow.execute("SAVEPOINT probe")
-                shadow.execute(*stmt)
-                raised = False
-                for _, v in views:
-                    try:
-                        shadow.execute(v).fetchall()
-                    except sqlite3.OperationalError as live_exc:
-                        raised = raised or "integer overflow" in str(live_exc)
-                shadow.execute("ROLLBACK TO probe")
-                shadow.execute("RELEASE probe")
-                if not raised:
-                    return f"seed={seed} step={step} write {stmt} rejected although every original view still evaluates"
-                continue
-            shadow.execute(*stmt)
+            conn.execute(*stmt)  # a write is never rejected
             for name, v in views:
-                live = conn.execute(v).fetchall()
-                mv = conn.execute(f"SELECT * FROM {name}").fetchall()
-                if not _same_rows(mv, live):
-                    return f"seed={seed} ({xt},{yt}) step={step} {v}\n  MV   {sorted(mv, key=repr)}\n  LIVE {sorted(live, key=repr)}"
+                live = _outcome(conn, v)
+                mv = _outcome(conn, f"SELECT * FROM {name}")
+                if not _same_outcome(mv, live):
+                    return f"seed={seed} ({xt},{yt}) step={step} {v}\n  MV   {mv}\n  LIVE {live}"
+                self.outcome_kinds.add(live[0])
         # Metamorphic: a freshly populated view over the final state must equal
         # the incrementally maintained one (and both equal the live view).
         for name, v in views:
             _install(conn, f"{name}_rebuilt", v, schema)
-            inc = conn.execute(f"SELECT * FROM {name}").fetchall()
-            reb = conn.execute(f"SELECT * FROM {name}_rebuilt").fetchall()
-            if not _same_rows(inc, reb):
+            inc = _outcome(conn, f"SELECT * FROM {name}")
+            reb = _outcome(conn, f"SELECT * FROM {name}_rebuilt")
+            if not _same_outcome(inc, reb):
                 return f"seed={seed} rebuild != incremental for {v}\n  INC {inc}\n  REB {reb}"
         return None
 
     def test_random_seeds(self) -> None:
+        self.outcome_kinds: set[str] = set()
         for seed in self.SEEDS:
             with self.subTest(seed=seed):
                 failure = self._run_seed(seed)
                 self.assertIsNone(failure, failure)
+        # The default seeds reach both evaluable and overflowing view states.
+        if len(self.SEEDS) >= 40:
+            self.assertEqual(self.outcome_kinds, {"rows", "error"})
 
 
 class TestIntegerFastPathAndBackfill(ExactAssertions):
@@ -405,53 +408,350 @@ class TestIntegerFastPathAndBackfill(ExactAssertions):
                     for _ in range(rng.randint(1, 3)):
                         ids = [r[0] for r in c2.execute("SELECT id FROM t")]
                         k = rng.random()
-                        try:
-                            if k < 0.35 or not ids:
-                                c2.execute("INSERT INTO t VALUES (?,?,?)", (next_id[0], rng.choice("ab"), _random_value(rng)))
-                                next_id[0] += 1
-                            elif k < 0.6:
-                                c2.execute("DELETE FROM t WHERE id = ?", (rng.choice(ids),))
-                            else:
-                                c2.execute("UPDATE t SET x = ?, g = ? WHERE id = ?", (_random_value(rng), rng.choice("ab"), rng.choice(ids)))
-                        except sqlite3.OperationalError as exc:
-                            if "integer overflow" not in str(exc):
-                                raise
+                        # A write is never rejected (SUM overflow raises on read).
+                        if k < 0.35 or not ids:
+                            c2.execute("INSERT INTO t VALUES (?,?,?)", (next_id[0], rng.choice("ab"), _random_value(rng)))
+                            next_id[0] += 1
+                        elif k < 0.6:
+                            c2.execute("DELETE FROM t WHERE id = ?", (rng.choice(ids),))
+                        else:
+                            c2.execute("UPDATE t SET x = ?, g = ? WHERE id = ?", (_random_value(rng), rng.choice("ab"), rng.choice(ids)))
 
                 _install(c1, "v", view, schema, incremental_backfill=True, batch_size=3, on_progress=writer)
                 for _ in range(5):
                     writer(0, 0)
                 with self.subTest(seed=seed, typ=xt, view=view):
-                    try:
-                        live = c1.execute(view).fetchall()
-                    except sqlite3.OperationalError as exc:
-                        if "integer overflow" in str(exc):
-                            continue
-                        raise
-                    mv = c1.execute("SELECT * FROM v").fetchall()
-                    self.assertTrue(_same_rows(mv, live), f"MV {mv}\nLIVE {live}")
+                    live = _outcome(c1, view)
+                    mv = _outcome(c1, "SELECT * FROM v")
+                    self.assertTrue(_same_outcome(mv, live), f"MV {mv}\nLIVE {live}")
                 c1.close()
                 c2.close()
 
 
-class TestIntegerOverflow(unittest.TestCase):
-    def test_write_that_overflows_native_sum_is_rejected(self) -> None:
-        """SQLite's native SUM raises "integer overflow" past int64, so the
-        original view cannot be evaluated over such a state; the materialized
-        SUM cannot represent that error. The maintained integer fold would
-        silently turn into REAL (SQLite arithmetic); instead the group is
-        recomputed with the native SUM, which raises, and the write is
-        rejected and rolled back. (Policy: explicit rejection rather than a
-        divergent value. On origin/master the write succeeded and the reader
-        returned 9.223372036854776e+18.)"""
+class TestIntegerOverflow(ExactAssertions):
+    """Native SUM raises "integer overflow" when the ORIGINAL VIEW IS READ
+    over a state whose integer running sum overflows int64; writes to the base
+    table never fail. The materialized view must behave identically: no write
+    is rejected, and reading it raises exactly when reading the original view
+    raises (otherwise it returns the same values). Every check compares the
+    materialized reader with the original view on the same database state."""
+
+    def assertSameOutcome(self, conn: Any, name: str, view: str, context: str = "") -> Tuple[str, Any]:
+        mv = _outcome(conn, f"SELECT * FROM {name}")
+        live = _outcome(conn, view)
+        self.assertTrue(_same_outcome(mv, live), f"{context}\n  MV   {mv}\n  LIVE {live}")
+        return live
+
+    def test_write_that_overflows_native_sum_succeeds_and_the_read_raises(self) -> None:
+        # Formerly the write was rejected; the base table accepts it, so the
+        # materialized view must too, and raise only when read. (SQLCipher runs
+        # the same scenario in test_sqlite_distinct_filtered_aggregates.py.)
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT);"
+        view = "SELECT g, SUM(x) AS s, AVG(x) AS a, COUNT(*) AS n FROM t GROUP BY g"
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.execute(schema)
+        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        conn.execute("INSERT INTO t VALUES (1, 1, ?), (2, 2, 7)", (2**62,))
+        self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "rows")
+        conn.execute("INSERT INTO t VALUES (3, 1, ?)", (2**62,))  # must not raise
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone()[0], 3)
+        self.assertEqual(self.assertSameOutcome(conn, "v", view), ("error", "integer overflow"))
+        # Group 2 never overflowed: a read that does not touch group 1's SUM works.
+        self.assertEqual(conn.execute("SELECT g, n FROM v WHERE g = 2").fetchall(), [(2, 1)])
+        conn.execute("UPDATE t SET x = -5 WHERE id = 3")  # repair by UPDATE
+        self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "rows")
+        conn.execute("UPDATE t SET x = ? WHERE id = 3", (M64,))  # break by UPDATE
+        self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "error")
+        conn.execute("DELETE FROM t WHERE id = 1")  # repair by DELETE
+        self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "rows")
+        conn.execute("INSERT INTO t VALUES (4, 1, 0.5), (5, 1, 1)")  # REAL present: no error
+        self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "rows")
+        conn.close()
+
+    def test_multirow_insert_whose_intermediate_state_overflows_succeeds(self) -> None:
+        """SQLite row triggers observe each inserted row, not the statement's
+        final set. INSERT ... SELECT ... ORDER BY feeds MAX_INT64, then 1, then
+        REAL: after the second row the original view would raise, after the
+        third it evaluates (the REAL switches SUM to floating point). The
+        statement must succeed and the view must equal the original one."""
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
+        view = "SELECT SUM(x) AS s FROM t"
+        insert_sql = (
+            "WITH incoming(id, x) AS (VALUES (?, ?), (?, ?), (?, ?)) "
+            "INSERT INTO t(id, x) SELECT id, x FROM incoming ORDER BY id DESC"
+        )
+        rows = (3, M64, 2, 1, 1, 0.5)
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        _install(conn, "v", view, schema)
+        conn.execute(insert_sql, rows)
+        live = self.assertSameOutcome(conn, "v", view)
+        self.assertEqual(live[0], "rows")
+        self.assertIs(type(live[1][0][0]), float)
+        # The same intermediate state as a final state raises on both sides.
+        conn.execute("DELETE FROM t WHERE id = 1")
+        self.assertEqual(self.assertSameOutcome(conn, "v", view), ("error", "integer overflow"))
+
+    def test_savepoint_rollback_restores_the_evaluable_view(self) -> None:
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
+        view = "SELECT SUM(x) AS s, TOTAL(x) AS tt FROM t"
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.execute(schema)
+        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        conn.execute("INSERT INTO t VALUES (1, ?)", (M64 - 3,))
+        before = self.assertSameOutcome(conn, "v", view)
+        conn.execute("BEGIN")
+        conn.execute("SAVEPOINT sp")
+        conn.execute("INSERT INTO t VALUES (2, 10)")
+        self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "error")
+        conn.execute("ROLLBACK TO sp")
+        self.assertEqual(self.assertSameOutcome(conn, "v", view), before)
+        conn.execute("COMMIT")
+        self.assertEqual(self.assertSameOutcome(conn, "v", view), before)
+
+    def test_other_connections_write_and_snapshot_readers(self) -> None:
+        # Independent connections on one WAL database: a reader whose snapshot
+        # predates the overflowing commit keeps evaluating; after the commit
+        # every new snapshot raises on both sides; a later repairing write from
+        # a third connection makes both evaluate again.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT);"
+        view = "SELECT g, SUM(x) AS s FROM t GROUP BY g"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ovf.db")
+            setup = sqlite3.connect(path, isolation_level=None)
+            setup.execute("PRAGMA journal_mode=WAL")
+            setup.execute(schema)
+            setup.execute("INSERT INTO t VALUES (1, 1, ?)", (M64,))
+            install_materialized_view_sqlite(setup, f"CREATE VIEW v AS {view};", schema_sql=schema)
+            reader = sqlite3.connect(path, isolation_level=None)
+            writer = sqlite3.connect(path, isolation_level=None, timeout=10)
+            repairer = sqlite3.connect(path, isolation_level=None, timeout=10)
+            reader.execute("BEGIN")
+            snap = self.assertSameOutcome(reader, "v", view)
+            self.assertEqual(snap[0], "rows")
+            writer.execute("INSERT INTO t VALUES (2, 1, 1)")  # commits; must not raise
+            self.assertEqual(self.assertSameOutcome(reader, "v", view), snap)
+            reader.execute("COMMIT")
+            self.assertEqual(self.assertSameOutcome(reader, "v", view), ("error", "integer overflow"))
+            repairer.execute("INSERT INTO t VALUES (3, 1, -1)")  # rowid order M, 1, -1 still overflows
+            self.assertEqual(self.assertSameOutcome(reader, "v", view)[0], "error")
+            repairer.execute("DELETE FROM t WHERE id = 2")
+            self.assertEqual(self.assertSameOutcome(reader, "v", view)[0], "rows")
+            for c in (reader, writer, repairer, setup):
+                c.close()
+
+    def test_scan_order_decides_like_the_original_view(self) -> None:
+        # Integers only: native SUM raises iff a running prefix in scan order
+        # overflows, so a final sum inside int64 can still raise (M, 1, -1) or
+        # not (M, -1, 1). Once a group's value is deferred it is evaluated
+        # natively at read time and follows the original view's order. (A
+        # group whose integer fold never overflowed in trigger order is not
+        # deferred: see "Resolve SQLite SUM Overflow Edge Cases" in TODO.md.)
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
+        view = "SELECT SUM(x) AS s FROM t"
+        cases = (
+            ([(1, M64), (2, 1), (3, -1)], "error"),
+            ([(1, M64), (2, -1), (3, 1)], "rows"),
+            ([(1, I64_MIN), (2, -1), (3, 1)], "error"),
+            ([(1, I64_MIN), (2, 1), (3, -1)], "rows"),
+            ([(1, I64_MIN)], "rows"),
+            ([(1, I64_MIN), (2, 0.0)], "rows"),
+        )
+        for rows, expected in cases:
+            with self.subTest(rows=rows):
+                conn = sqlite3.connect(":memory:")
+                conn.execute(schema)
+                _install(conn, "v", view, schema)
+                for r in rows:
+                    conn.execute("INSERT INTO t VALUES (?, ?)", r)
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, repr(rows))[0], expected)
+                # Re-touching the first row keeps the outcome (deferred or not).
+                conn.execute("UPDATE t SET x = x WHERE id = 1")
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, repr(rows))[0], expected)
+
+    def test_text_values_in_an_untyped_column(self) -> None:
+        # A TEXT value's numeric type depends on its content: '9223372036854775807'
+        # and '1' are INTEGERs to SUM (overflow), '0.5' is REAL (no error), 'abc'
+        # is neither (floating-point mode, no error).
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x);"
+        view = "SELECT g, SUM(x) AS s, COUNT(*) AS n FROM t GROUP BY g"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        _install(conn, "v", view, schema)
+        steps = [
+            ("INSERT INTO t VALUES (1, 1, '9223372036854775807')", "rows"),
+            ("INSERT INTO t VALUES (2, 1, '1')", "error"),
+            ("INSERT INTO t VALUES (3, 1, '0.5')", "rows"),
+            ("DELETE FROM t WHERE id = 3", "error"),
+            ("INSERT INTO t VALUES (4, 1, 'abc')", "rows"),
+            ("UPDATE t SET x = X'35' WHERE id = 4", "rows"),
+            ("DELETE FROM t WHERE id = 4", "error"),
+            ("UPDATE t SET x = '-1' WHERE id = 2", "rows"),
+        ]
+        for sql, expected in steps:
+            conn.execute(sql)
+            self.assertEqual(self.assertSameOutcome(conn, "v", view, sql)[0], expected, sql)
+
+    def test_distinct_sum_keeps_the_first_seen_of_equal_values(self) -> None:
+        # SUM(DISTINCT) keeps whichever of 3 / 3.0 the scan sees first, which
+        # decides between an INTEGER and a REAL result; 0.5 has no INTEGER twin.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x);"
+        view = "SELECT g, SUM(DISTINCT x) AS s, COUNT(*) AS n FROM t GROUP BY g"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        _install(conn, "v", view, schema)
+        for sql in (
+            "INSERT INTO t VALUES (1, 1, 3), (2, 1, 3.0), (3, 2, 3.0), (4, 2, 3)",
+            "INSERT INTO t VALUES (5, 1, 4)",
+            "INSERT INTO t VALUES (6, 2, 0.5)",
+            "DELETE FROM t WHERE id IN (1, 6)",
+            "UPDATE t SET x = 3 WHERE id = 3",
+        ):
+            conn.execute(sql)
+            self.assertSameOutcome(conn, "v", view, sql)
+
+    def test_registration_over_already_overflowing_data(self) -> None:
+        # The original view is creatable over a state it cannot evaluate; so is
+        # the materialized one (initial population must not raise).
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT);"
+        views = (
+            "SELECT g, SUM(x) AS s FROM t GROUP BY g",
+            "SELECT SUM(x) AS s, AVG(x) AS a FROM t",
+            "SELECT g, SUM(x) * 2 AS s2 FROM t GROUP BY g HAVING SUM(x) > 0",
+            # A DISTINCT aggregate makes the backfill run in group-key batches.
+            "SELECT g, SUM(x) AS s, COUNT(DISTINCT x) AS d FROM t GROUP BY g",
+        )
+        for incremental in (False, True):
+            for view in views:
+                with self.subTest(view=view, incremental=incremental):
+                    conn = sqlite3.connect(":memory:")
+                    conn.execute(schema)
+                    # group 1 overflows; group 2's magnitudes need the exact replay
+                    # (-2**62 - 3, no overflow) and no later write touches it.
+                    conn.executemany(
+                        "INSERT INTO t VALUES (?, ?, ?)", [(1, 1, 2**62), (2, 1, 2**62 + 1), (3, 2, -(2**62)), (4, 2, -3)]
+                    )
+                    _install(conn, "v", view, schema, **({"incremental_backfill": True, "batch_size": 1} if incremental else {}))
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, view)[0], "error")
+                    conn.execute("DELETE FROM t WHERE id = 2")
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, view)[0], "rows")
+
+    def test_view_shapes_join_union_distinct_having_compound(self) -> None:
+        # Every compile path that stores a SQLite SUM: single table (HAVING,
+        # compound expression, AVG of the same argument), next to DISTINCT
+        # aggregates, inner join and UNION ALL.
+        schema = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT);"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT);"
+        )
+        views = (
+            "SELECT g, SUM(x) + 1 AS s1, AVG(x) AS a FROM t GROUP BY g HAVING SUM(x) <> 3",
+            "SELECT g, TOTAL(DISTINCT x) AS td, AVG(DISTINCT x) AS ad, SUM(x) AS s FROM t GROUP BY g",
+            "SELECT t.g, SUM(t.x) AS s, COUNT(*) AS n FROM t JOIN u ON u.id = t.id GROUP BY t.g",
+            "SELECT g, SUM(x) AS s FROM (SELECT g, x FROM t UNION ALL SELECT g, x FROM u) GROUP BY g",
+        )
+        script = [
+            "INSERT INTO u VALUES (1, 1, 1), (2, 1, 1), (3, 1, 1), (4, 2, 1)",
+            "INSERT INTO t VALUES (1, 1, 9223372036854775807)",
+            "INSERT INTO t VALUES (2, 1, 1)",
+            "INSERT INTO t VALUES (3, 1, -1)",
+            "UPDATE t SET x = 0.5 WHERE id = 3",
+            "UPDATE t SET x = -2 WHERE id = 3",
+            "DELETE FROM t WHERE id = 1",
+            "INSERT INTO u VALUES (5, 2, 9223372036854775807), (6, 2, 9223372036854775807)",
+            "DELETE FROM u WHERE id = 6",
+            "UPDATE t SET g = 2 WHERE id = 2",
+        ]
+        for i, view in enumerate(views):
+            with self.subTest(view=view):
+                conn = sqlite3.connect(":memory:")
+                conn.executescript(schema)
+                _install(conn, f"v{i}", view, schema)
+                for sql in script:
+                    conn.execute(sql)
+                    self.assertSameOutcome(conn, f"v{i}", view, f"{view}\n  after {sql}")
+                conn.close()
+
+    def test_join_with_reserved_keyword_columns(self) -> None:
+        # The join recompute remaps table aliases in the SUM argument; the
+        # generated replay around it (SELECT ... FROM ...) must not be remapped.
+        schema = (
+            'CREATE TABLE "order" ("key" INTEGER PRIMARY KEY, "user" INTEGER NOT NULL, "select" BIGINT NOT NULL);'
+            'CREATE TABLE "group" ("where" INTEGER PRIMARY KEY, "from" TEXT NOT NULL);'
+        )
+        view = (
+            'SELECT g."from" AS "group", SUM(o."select") AS "total", COUNT(*) AS "offset" '
+            'FROM "order" AS o JOIN "group" AS g ON o."user" = g."where" GROUP BY g."from"'
+        )
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema)
-        _install(conn, "v", "SELECT SUM(x) AS s, AVG(x) AS a FROM t", schema)
-        conn.execute("INSERT INTO t VALUES (1, ?)", (2**62,))
+        conn.execute("""INSERT INTO "group" VALUES (1, 'a')""")
+        _install(conn, "v", view, schema)
+        for sql, expected in (
+            (f'INSERT INTO "order" VALUES (1, 1, {M64})', "rows"),
+            ('INSERT INTO "order" VALUES (2, 1, 1)', "error"),
+            ('INSERT INTO "order" VALUES (3, 1, -1)', "error"),
+            ('DELETE FROM "order" WHERE "key" = 2', "rows"),
+        ):
+            conn.execute(sql)
+            self.assertEqual(self.assertSameOutcome(conn, "v", view, sql)[0], expected, sql)
+
+    def test_raising_group_is_recomputed_not_folded(self) -> None:
+        # While the native SUM raises, the SUM column holds TOTAL (shared with
+        # AVG) and a raise flag. Rows M, 1, -M raise (M + 1 overflows) with a
+        # TOTAL of 1.0, small enough for a REAL fold; folding would keep the
+        # flag after the overflow disappears. Every step must recompute.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
+        view = "SELECT SUM(x) AS s, AVG(x) AS a, COUNT(*) AS n FROM t"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        _install(conn, "v", view, schema)
+        for sql, expected in (
+            (f"INSERT INTO t VALUES (1, {M64}), (2, 1), (3, {-M64})", "error"),
+            ("INSERT INTO t VALUES (4, 5)", "error"),
+            ("DELETE FROM t WHERE id = 2", "rows"),
+            ("UPDATE t SET x = 1 WHERE id = 4", "rows"),
+            ("INSERT INTO t VALUES (5, 0.5)", "rows"),
+        ):
+            conn.execute(sql)
+            self.assertEqual(self.assertSameOutcome(conn, "v", view, sql)[0], expected, sql)
+
+    def test_distinct_sum_overflow_still_rejects_the_write(self) -> None:
+        # Known exclusion (README, TODO.md): SUM(DISTINCT) keeps the native
+        # aggregate, so a write after which it overflows is rejected and rolled
+        # back instead of the view raising on read.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
+        view = "SELECT SUM(DISTINCT x) AS s FROM t"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        _install(conn, "v", view, schema)
+        conn.execute("INSERT INTO t VALUES (1, ?)", (M64,))
         with self.assertRaisesRegex(sqlite3.OperationalError, "integer overflow"):
-            conn.execute("INSERT INTO t VALUES (2, ?)", (2**62,))
+            conn.execute("INSERT INTO t VALUES (2, 1)")
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone()[0], 1)
-        self.assertEqual(conn.execute("SELECT * FROM v").fetchall(), conn.execute("SELECT SUM(x), AVG(x) FROM t").fetchall())
+        self.assertEqual(self.assertSameOutcome(conn, "v", view), ("rows", [(M64,)]))
+
+    def test_join_and_union_registration_over_overflowing_data_fails(self) -> None:
+        # Known exclusion (README, TODO.md): a join or UNION ALL view is
+        # populated with the native SUM where the value is not certain, so
+        # registering it while its SUM overflows fails (nothing is left behind).
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x BIGINT); CREATE TABLE u (id INTEGER PRIMARY KEY);"
+        for view in (
+            "SELECT t.g, SUM(t.x) AS s FROM t JOIN u ON u.id = t.id GROUP BY t.g",
+            "SELECT g, SUM(x) AS s FROM (SELECT g, x FROM t UNION ALL SELECT g, 0 FROM t) GROUP BY g",
+        ):
+            with self.subTest(view=view):
+                conn = sqlite3.connect(":memory:")
+                conn.executescript(schema)
+                conn.executemany("INSERT INTO t VALUES (?, 1, ?)", [(1, M64), (2, 1)])
+                conn.executemany("INSERT INTO u VALUES (?)", [(1,), (2,), (3,)])
+                with self.assertRaisesRegex(sqlite3.OperationalError, "integer overflow"):
+                    _install(conn, "v", view, schema)
+                self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name = 'v'").fetchone())
+                conn.execute("DELETE FROM t WHERE id = 2")
+                _install(conn, "v", view, schema)
+                conn.execute("INSERT INTO t VALUES (3, 1, 1)")  # overflows now: the write succeeds
+                self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "error")
 
     def test_avg_alone_never_rejects_writes(self) -> None:
         # Native AVG does not raise on int64 overflow (it continues in floating
@@ -1195,17 +1495,26 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
         self.assertViewExact(conn, "v", view_p, "computed projection exact storage classes")
         conn.close()
 
-    def test_failed_initial_population_overflow_rolls_back_cleanly(self) -> None:
+    def test_failed_initial_population_rolls_back_cleanly(self) -> None:
+        # SUM overflow no longer fails initial population (the reader raises on
+        # read, see TestIntegerOverflow); an application function that raises
+        # during population still must leave nothing behind.
         from matview import MaterializedViewManager
+
+        def boom(v: Any) -> Any:
+            if v == 2:
+                raise ValueError("boom")
+            return v
 
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema)
-        conn.execute("INSERT INTO t VALUES (1, ?), (2, ?)", (2**62, 2**62))
+        conn.create_function("boom", 1, boom)
+        conn.execute("INSERT INTO t VALUES (1, 1), (2, 2)")
         conn.commit()
         mgr = MaterializedViewManager(conn)
-        with self.assertRaisesRegex(sqlite3.OperationalError, "integer overflow"):
-            mgr.register_view("CREATE VIEW v_ovf AS SELECT SUM(x) AS s FROM t;")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "user-defined function raised exception"):
+            mgr.register_view("CREATE VIEW v_ovf AS SELECT g, SUM(x) AS s FROM (SELECT boom(x) AS g, x FROM t) GROUP BY g;")
         objs = conn.execute(
             "SELECT type, name FROM sqlite_master "
             "WHERE name LIKE '%v_ovf%' OR name LIKE '__matview_trg_%' OR name LIKE '__matview_store_%'"

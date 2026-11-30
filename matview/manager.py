@@ -150,7 +150,11 @@ from .sql_frontend import (
 #     ordering for non-btree offset-batch backfill columns.
 # 25: SQLite STRICT INT/INTEGER SUM/TOTAL/AVG omit redundant approximate-value
 #     counters while retaining exact-fold dirty recomputation for overflow/precision.
-MATVIEW_GENERATOR_VERSION = "25"
+# 26: SQLite SUM never raises at write time: stored SUMs are computed without
+#     raising (certain value, or an exact scan-order replay); a raising group
+#     stores TOTAL plus a raise flag (single table; join/UNION ALL: a RAISE
+#     marker) and the reader view raises "integer overflow".
+MATVIEW_GENERATOR_VERSION = "26"
 
 
 def _definition_digest(select_sql: str) -> str:
