@@ -54,7 +54,38 @@ GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
 
 
+# MySQL/MariaDB result-metadata types that matview.native_functions decodes with
+# their family and modifiers intact (sign, DECIMAL precision/scale, fractional
+# seconds). Character and binary types are not: the protocol length is in bytes
+# and the collation is not carried, so the static inference keeps those.
+_MYSQL_COMPLETE_METADATA_TYPES = frozenset(
+    {
+        sqlglot_exp.DataType.Type.TINYINT, sqlglot_exp.DataType.Type.UTINYINT,
+        sqlglot_exp.DataType.Type.SMALLINT, sqlglot_exp.DataType.Type.USMALLINT,
+        sqlglot_exp.DataType.Type.MEDIUMINT, sqlglot_exp.DataType.Type.UMEDIUMINT,
+        sqlglot_exp.DataType.Type.INT, sqlglot_exp.DataType.Type.UINT,
+        sqlglot_exp.DataType.Type.BIGINT, sqlglot_exp.DataType.Type.UBIGINT,
+        sqlglot_exp.DataType.Type.FLOAT, sqlglot_exp.DataType.Type.DOUBLE,
+        sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.DATE,
+        sqlglot_exp.DataType.Type.TIME, sqlglot_exp.DataType.Type.DATETIME,
+        sqlglot_exp.DataType.Type.TIMESTAMP, sqlglot_exp.DataType.Type.TIMESTAMPTZ,
+        sqlglot_exp.DataType.Type.YEAR, sqlglot_exp.DataType.Type.JSON,
+    }
+)
+
+
+def _mysql_metadata_type_is_complete(native_t: str) -> bool:
+    """True when a server-reported MySQL/MariaDB type (see
+    ``_MYSQL_COMPLETE_METADATA_TYPES``) describes the column completely."""
+    try:
+        parsed = sqlglot_exp.DataType.build(native_t, dialect=_sqlglot_dialect(Dialect.MYSQL))
+    except sqlglot.errors.SqlglotError:
+        return False
+    return parsed.this in _MYSQL_COMPLETE_METADATA_TYPES
+
+
 @dataclass(frozen=True)
+
 class ExactRoutingFallback:
     """One routing fallback, worded through matview.diagnostics."""
 
@@ -932,11 +963,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         mysql_server_type_is_complete = (
             self.dialect == Dialect.MYSQL
             and bool(self.view.unclassified_functions)
-            and re.match(
-                r"^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|FLOAT|DOUBLE|DECIMAL|"
-                r"DATE|TIME|DATETIME|TIMESTAMP|YEAR|JSON)(?:\s|\(|$)",
-                native_t.upper(),
-            ) is not None
+            and _mysql_metadata_type_is_complete(native_t)
         )
         if not all_server and not mysql_server_type_is_complete and (
             node is None or (node.find(sqlglot_exp.Anonymous) is None and not self._has_unclassified_call(item))
