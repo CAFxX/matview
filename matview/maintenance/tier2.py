@@ -1309,6 +1309,11 @@ class Tier2Mixin(MixinHost):
             and not self.view.has_cte
             and not self.view.has_subquery_in_from
             and not self.view.has_compound_set_op
+            # One store row per GROUP BY key: not a window-partition store, whose
+            # scope columns repeat once per base row.
+            and bool(self.view.group_by_cols)
+            and not self.view.has_window_func
+            and len(group_mv_cols) == len(self.view.group_by_cols)
             and 0 < len(group_mv_cols) <= 16
         ):
             for g_expr, mv_c in group_mv_cols:
