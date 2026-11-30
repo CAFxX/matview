@@ -269,21 +269,31 @@ def _mysql_derive(node: E.Expr, resolve: ColumnResolver) -> KeyClass:
 
 _MARIADB_AI_CS_RE = re.compile(r"uca1400_(?:[a-z0-9]+_)*ai_cs$")
 _MARIADB_PAD_MULTILEVEL_RE = re.compile(r"uca1400_(?:[a-z0-9]+_)*(?:as_ci|as_cs)$")
-_MARIADB_CZECH_CS_RE = re.compile(r"(?:cp[0-9]+|latin[0-9]+)_czech_cs$")
+# MariaDB's two legacy Czech collations (MySQL refuses them as unmeasured
+# PAD SPACE collations, see ``mysql_collation_is_plan_dependent``). Measured
+# natively on MariaDB 10.11, 11.8 and 12.3: under ``cp1250_czech_cs`` ``'a' = 'a '``
+# while the trailing-space weight strings differ, so the key splits a group;
+# under ``latin2_czech_cs`` the weight key agrees with ``=`` but GROUP BY is
+# plan-dependent (``'a'`` and ``'a' || TAB`` are ``=``-equal and one group through
+# an index on the key, two groups through a temporary table), so no key text can
+# reproduce the original view.
+_MARIADB_CZECH_CS = frozenset({"cp1250_czech_cs", "latin2_czech_cs"})
 
 
 def mysql_collation_has_unsound_weights(name: str) -> bool:
-    """True for MariaDB collations whose equality is not the equality of the
-    (pad-normalised) weight string: ``*_czech_cs`` (Czech contractions / expansions are not represented faithfully), ``uca1400_*_ai_cs`` (``'a' = 'á'`` while the
-    weight strings differ), the PAD SPACE multi-level ``uca1400_*_as_ci/_as_cs``
-    (pad weights are spread over the levels) and ``*_thai_520_w2``. Measured natively
-    on MariaDB 11.8 over every collation of the utf8mb4, utf8mb3, latin1, ucs2, utf16
-    and utf32 character sets: all other collations' equality is exactly the equality
-    of their pad-normalised weight strings (see test_group_key_collation.py)."""
+    """True for MariaDB collations under which GROUP BY does not merge exactly
+    the values with equal (pad-normalised) weight strings: ``uca1400_*_ai_cs``
+    (``'a' = 'á'`` while the weight strings differ), the PAD SPACE multi-level
+    ``uca1400_*_as_ci/_as_cs`` (pad weights are spread over the levels),
+    ``*_thai_520_w2`` and the legacy Czech ``cp1250_czech_cs`` / ``latin2_czech_cs``
+    (see above). Measured natively on MariaDB 11.8 over every collation of the
+    utf8mb4, utf8mb3, latin1, ucs2, utf16 and utf32 character sets: all other
+    collations' equality is exactly the equality of their pad-normalised weight
+    strings (see test_group_key_collation.py)."""
     n = (name or "").lower()
     return (
         "thai_520_w2" in n
-        or bool(_MARIADB_CZECH_CS_RE.search(n))
+        or n in _MARIADB_CZECH_CS
         or bool(_MARIADB_AI_CS_RE.search(n))
         or ("nopad" not in n and bool(_MARIADB_PAD_MULTILEVEL_RE.search(n)))
     )

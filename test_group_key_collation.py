@@ -1187,6 +1187,47 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
             conn.commit()
             conn.close()
 
+    def test_czech_collations_fall_back_and_stay_exact(self) -> None:
+        """The legacy Czech collations cannot be keyed (MariaDB: ``cp1250_czech_cs``
+        equates ``'a'`` and ``'a '`` with different weight strings, ``latin2_czech_cs``
+        groups ``'a'`` and ``'a' || TAB`` apart through a temporary table although they
+        are ``=``-equal; MySQL refuses both as unmeasured PAD SPACE collations): the
+        grouped view falls back to a full refresh (announced) and equals the live view."""
+        conn = self._connect()
+        cur = conn.cursor()
+        views = {"cz": "SELECT g, COUNT(*) AS c, SUM(x) AS s FROM t GROUP BY g"}
+        try:
+            for charset, coll in (("cp1250", "cp1250_czech_cs"), ("latin2", "latin2_czech_cs")):
+                with self.subTest(collation=coll):
+                    cur.execute("DROP TABLE IF EXISTS t")
+                    cur.execute(
+                        f"CREATE TABLE t (id INT PRIMARY KEY, g VARCHAR(8) CHARACTER SET {charset} COLLATE {coll}, x INT)"
+                    )
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        mgr.register_view(f"CREATE VIEW gk_v_cz AS {views['cz']};")
+                    try:
+                        announced = [str(w.message) for w in caught if "COLLATION_KEY_FALLBACK" in str(w.message)]
+                        self.assertEqual(len(announced), 1, announced)
+                        self.assertIn("exact result required: falling back to strategy full refresh", announced[0])
+                        for i, (g, x) in enumerate([("a", 1), ("a ", 2), ("a\t", 4), ("ch", 8), ("ch  ", 16)], start=1):
+                            cur.execute("INSERT INTO t VALUES (%s, %s, %s)", (i, g, x))
+                            conn.commit()
+                            self._same_as_live(cur, views)
+                        cur.execute("UPDATE t SET g = 'a\t\t' WHERE id = 4")
+                        cur.execute("DELETE FROM t WHERE id = 1")
+                        conn.commit()
+                        self._same_as_live(cur, views)
+                    finally:
+                        mgr.drop_view("gk_v_cz")
+        finally:
+            conn.rollback()
+            cur.execute("DROP TABLE IF EXISTS t")
+            conn.commit()
+            conn.close()
+
     def _same_as_live(self, cur: Any, views: Dict[str, str]) -> None:
         """Each materialized view holds exactly the rows (and multiplicities) of its original query."""
         for name, sel in views.items():
@@ -1292,19 +1333,20 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
                 self._run_collation(coll, shapes, fallbacks)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestMariaDBUnsoundWeightCollations(unittest.TestCase):
+    """The name rule behind ``_key_collation_refusal``; the native evidence is
+    ``TestMysqlGroupKeyCollation.test_czech_collations_fall_back_and_stay_exact``."""
+
     def test_czech_collations_use_exact_fallback(self) -> None:
-        # MariaDB 12.3: cp1250_czech_cs equates trailing-space variants whose
-        # weight strings differ; latin2_czech_cs has non-integral space weights.
         for name in ("cp1250_czech_cs", "latin2_czech_cs", "CP1250_CZECH_CS"):
             with self.subTest(collation=name):
                 self.assertTrue(key_collation.mysql_collation_has_unsound_weights(name))
 
     def test_unrelated_collations_are_not_classified_as_czech(self) -> None:
-        for name in ("cp1250_general_ci", "latin2_croatian_ci", "utf8mb4_czech_ci"):
+        for name in ("cp1250_general_ci", "latin2_croatian_ci", "utf8mb4_czech_ci", "utf8mb4_uca1400_czech_ai_ci"):
             with self.subTest(collation=name):
                 self.assertFalse(key_collation.mysql_collation_has_unsound_weights(name))
+
+
+if __name__ == "__main__":
+    unittest.main()
