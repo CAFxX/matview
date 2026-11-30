@@ -575,25 +575,50 @@ def test_group_scoped_same_group_writers_wait_and_stay_exact(make_env) -> None:
 
 # BIGINT argument: BIT_AND/BIT_OR(INT) results are stored as BIGINT (TODO.md,
 # pre-existing result-type divergence), which this test does not cover.
-V_BITS = ViewDef("v_bits", "SELECT g, BIT_AND(v) AS ba, BIT_OR(v) AS bo, COUNT(*) AS c FROM t GROUP BY g")
+V_BITS = ViewDef(
+    "v_bits",
+    "SELECT g, BIT_AND(v) AS ba, BIT_OR(v) AS bo, BIT_XOR(v) AS bx, COUNT(*) AS c FROM t GROUP BY g",
+)
+# BIT_XOR alone: no BIT_AND/BIT_OR retraction recompute can repair a wrong fold.
+V_XOR = ViewDef(
+    "v_xor",
+    "SELECT g, BIT_XOR(v) AS bx, BIT_XOR(v) FILTER (WHERE v > 2) AS bxf, COUNT(*) AS c FROM t GROUP BY g",
+)
 
 
-def test_bit_and_bit_or_after_retracting_a_contributor(make_env) -> None:
-    """BIT_OR/BIT_AND are recomputed after a retraction of a non-NULL value:
-    deleting (or updating away) the only row that sets or clears a bit must
-    change the result."""
-    env = make_env(views=[V_BITS], seed=False)
+def test_bitwise_aggregates_after_retracting_a_contributor(make_env) -> None:
+    """BIT_AND/BIT_OR recompute after retractions; BIT_XOR folds them algebraically.
+
+    Removing the only row that sets or clears a bit must change AND/OR, while
+    XOR is its own inverse and can update the group without a source scan."""
+    env = make_env(views=[V_BITS, V_XOR], seed=False)
     env.execute("INSERT INTO t (id, g, v) VALUES (1, 1, 1), (2, 1, 3), (3, 1, 4), (4, 2, 7), (5, 2, 5), (6, 3, 6)")
     env.commit()
+    env.check("initial BIT_XOR population")
     for label, sql in [
         ("delete the only row with bit 4", "DELETE FROM t WHERE id = 3"),
         ("update away the only row without bit 2", "UPDATE t SET v = 7 WHERE id = 5"),
+        ("move a contributor to another group", "UPDATE t SET g = 1 WHERE id = 4"),
         ("update one value to NULL", "UPDATE t SET v = NULL WHERE id = 4"),
+        ("make a nonempty group all-NULL", "UPDATE t SET v = NULL WHERE id = 5"),
+        ("insert a new contributor", "INSERT INTO t (id, g, v) VALUES (7, 1, 12)"),
         ("delete the last non-NULL value", "DELETE FROM t WHERE id = 6"),
+        ("XOR to zero with non-NULL contributors", "INSERT INTO t (id, g, v) VALUES (8, 3, 5), (9, 3, 5)"),
+        ("multi-row move across groups", "UPDATE t SET g = CASE WHEN g = 1 THEN 3 ELSE 1 END WHERE g IN (1, 3)"),
+        (
+            "MERGE inserting, updating and deleting in one statement",
+            "MERGE INTO t USING (VALUES (1, 9), (8, NULL), (9, -1), (10, 6)) AS s (id, nv) ON t.id = s.id "
+            "WHEN MATCHED AND s.nv IS NULL THEN DELETE "
+            "WHEN MATCHED THEN UPDATE SET v = s.nv "
+            "WHEN NOT MATCHED THEN INSERT (id, g, v) VALUES (s.id, 2, s.nv)",
+        ),
     ]:
         env.execute(sql)
         env.commit()
         env.check(label)
+    env.execute("DELETE FROM t WHERE g = 1")
+    env.rollback()
+    env.check("rolled-back delete of a whole group")
 
 
 COUNTED_VIEWS = [
