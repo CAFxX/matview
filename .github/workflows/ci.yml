@@ -268,6 +268,10 @@ jobs:
       - name: Verify SQLite runtime feature boundaries
         run: python3 test_sqlite_runtime_boundaries.py
 
+      # Owner standing order: no regex / ad-hoc string parsing of SQL in matview/.
+      - name: Guard against regex SQL parsing (ratchet allowlist)
+        run: python3 test_no_regex_sql_parsing.py
+
       - name: Run full test suite (SQLite + cross-dialect transpiled suites) in parallel shards
         env:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
