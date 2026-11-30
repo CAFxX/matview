@@ -294,6 +294,10 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
              "FROM orders o JOIN regions r ON r.region_id = o.region_id GROUP BY o.tenant_id, r.region_id;", ms.Dialect.MYSQL),
             ("CREATE VIEW mv_order_ids AS SELECT tenant_id + 1 AS t1, GROUP_CONCAT(id ORDER BY id) AS ids "
              "FROM orders GROUP BY tenant_id + 1;", ms.Dialect.MYSQL),
+            ("CREATE VIEW mv_order_ids AS SELECT id, tenant_id, MIN(region_id) OVER (PARTITION BY tenant_id) AS m "
+             "FROM orders;", ms.Dialect.MYSQL),
+            ("CREATE VIEW mv_order_ids AS SELECT id, tenant_id, region_id, "
+             "COALESCE(MIN(id) OVER (PARTITION BY tenant_id, region_id), 0) AS m FROM orders;", ms.Dialect.MYSQL),
             (view_sql, ms.Dialect.SQLITE),
         ):
             with self.subTest(view=other_sql, dialect=dialect):
