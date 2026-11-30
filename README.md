@@ -314,7 +314,10 @@ The CLI has no drop command; use `MaterializedViewManager.drop_view()`.
 Input is one or more `CREATE VIEW name AS SELECT ...` (or `WITH ...`)
 statements in the target dialect, parsed with `sqlglot`. The strategy table in
 [How it works](#how-it-works) summarizes which shapes are maintained how; it is
-a summary, not a promise that every syntactic variant compiles. A view that
+a summary, not a promise that every syntactic variant compiles. For worked
+examples connecting projections, aggregates, joins, set operations, windows and
+fallbacks to their maintenance strategies, see the [SQL construct compilation
+showcase](docs/sql-construct-showcase.md). A view that
 does not compile is rejected with an error; it is never installed in a
 degraded form.
 
