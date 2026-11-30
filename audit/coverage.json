@@ -1,0 +1,260 @@
+{
+  "version": 1,
+  "updated_at": null,
+  "source_commit": "72ef6af6f6fe52e6a1da24e47c45a67e467678f2",
+  "principle": "Only record observed execution; planned is not coverage.",
+  "cases": {
+    "projection_filter": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "distinct_projection": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "inner_join_projection": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "left_join_projection": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "multiway_join_aggregate": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "self_join": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "grouped_aggregates": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "filtered_aggregates": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "distinct_aggregates": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "having_transition": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "correlated_exists": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "correlated_not_exists": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "in_subquery": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "scalar_subquery": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "union_all": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "union_distinct": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "intersect": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "except": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "cte_derived": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "recursive_cte": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "window_partition": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "window_running_frame": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "case_coalesce": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "nullable_composite_group": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "filtered_join_aggregate": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "tag_fanout_distinct": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "order_payment_refund_cte": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "not_in_null_semantics": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    }
+  }
+}
