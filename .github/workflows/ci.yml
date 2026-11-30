@@ -546,7 +546,7 @@ jobs:
             -e POSTGRES_DB=matview_test \
             -p 5432:5432 \
             "$POSTGRES_IMAGE" \
-            -c max_prepared_transactions=10
+            -c max_prepared_transactions=10 -c max_locks_per_transaction=256
           for i in $(seq 1 120); do
             if docker exec postgres-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
               echo "PostgreSQL ${{ matrix.pg-version }} is ready!"

@@ -10,6 +10,8 @@ services:
     command:
       - -c
       - max_prepared_transactions=10
+      - -c
+      - max_locks_per_transaction=256
     ports:
       - "${POSTGRES15_PORT:-5432}:5432"
     healthcheck:
@@ -29,6 +31,8 @@ services:
     command:
       - -c
       - max_prepared_transactions=10
+      - -c
+      - max_locks_per_transaction=256
     ports:
       - "${POSTGRES18_PORT:-5433}:5432"
     healthcheck:

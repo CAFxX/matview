@@ -528,6 +528,14 @@ class ReadmeMatrix(unittest.TestCase):
                 self.assertEqual(tuple(str(c) for c in by_image[image].get("command") or ()), flags)
 
 
+    def test_postgres_lock_table_headroom_is_configured(self) -> None:
+        gate = gate_server_flags(load_workflow(WORKFLOWS / "ci.yml"))
+        for image in ("postgres:15", "postgres:18"):
+            with self.subTest(image=image):
+                self.assertIn(image, gate)
+                self.assertIn("max_locks_per_transaction=256", gate[image])
+
+
 class ConventionParserSelfTest(unittest.TestCase):
     """The parser and link checks must detect the faults they exist for."""
 
