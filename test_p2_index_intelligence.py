@@ -311,23 +311,31 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         GROUP BY tenant_id;
         """
 
-        ordinary = ms.generate_materialized_view(
-            schema_sql, ordinary_view, dialect=ms.Dialect.SQLITE
-        )
-        self.assertEqual(ordinary.auxiliary_table_ddls, [])
-        self.assertEqual(ordinary.auxiliary_table_names, [])
-        self.assertIsNotNone(ordinary.reader_view_ddl)
+        # The planner contract is dialect-independent even though the live
+        # schema/value check below uses SQLite.
+        distinct = None
+        for dialect in (ms.Dialect.SQLITE, ms.Dialect.POSTGRES, ms.Dialect.MYSQL):
+            with self.subTest(dialect=dialect.value):
+                ordinary = ms.generate_materialized_view(
+                    schema_sql, ordinary_view, dialect=dialect
+                )
+                self.assertEqual(ordinary.auxiliary_table_ddls, [])
+                self.assertEqual(ordinary.auxiliary_table_names, [])
+                self.assertIsNotNone(ordinary.reader_view_ddl)
 
-        distinct = ms.generate_materialized_view(
-            schema_sql, distinct_view, dialect=ms.Dialect.SQLITE
-        )
-        self.assertTrue(distinct.auxiliary_table_ddls)
-        self.assertTrue(distinct.auxiliary_table_names)
-        self.assertIsNotNone(distinct.reader_view_ddl)
-        reader_sql = distinct.reader_view_ddl or ""
-        for aux_name in distinct.auxiliary_table_names:
-            self.assertNotIn(aux_name.lower(), reader_sql.lower())
-        self.assertNotIn("__matview_dist_", reader_sql.lower())
+                planned_distinct = ms.generate_materialized_view(
+                    schema_sql, distinct_view, dialect=dialect
+                )
+                self.assertTrue(planned_distinct.auxiliary_table_ddls)
+                self.assertTrue(planned_distinct.auxiliary_table_names)
+                self.assertIsNotNone(planned_distinct.reader_view_ddl)
+                reader_sql = planned_distinct.reader_view_ddl or ""
+                for aux_name in planned_distinct.auxiliary_table_names:
+                    self.assertNotIn(aux_name.lower(), reader_sql.lower())
+                self.assertNotIn("__matview_dist_", reader_sql.lower())
+                if dialect == ms.Dialect.SQLITE:
+                    distinct = planned_distinct
+        assert distinct is not None
 
         # Check the actual public schema and values, not just generated SQL:
         # auxiliary reference-count rows must remain an implementation detail.
@@ -355,16 +363,30 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
                 conn.execute("SELECT * FROM mv_order_totals").fetchall(),
                 [(7, 3, 60)],
             )
-            exposed_objects = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'view'"
-                )
-            }
-            self.assertIn("mv_distinct_customers", exposed_objects)
-            self.assertNotIn(
-                next(iter(distinct.auxiliary_table_names)),
-                exposed_objects,
+            # Exercise maintenance after registration, including the 1 -> 0
+            # reference-count transition for a distinct value.
+            conn.execute("INSERT INTO orders VALUES (4, 7, 101, 40)")
+            conn.execute("UPDATE orders SET customer_id = 101 WHERE id = 3")
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_distinct_customers").fetchall(),
+                conn.execute(
+                    "SELECT tenant_id, COUNT(DISTINCT customer_id) FROM orders GROUP BY tenant_id"
+                ).fetchall(),
+            )
+            conn.execute("DELETE FROM orders WHERE id IN (1, 2, 4)")
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_distinct_customers").fetchall(),
+                conn.execute(
+                    "SELECT tenant_id, COUNT(DISTINCT customer_id) FROM orders GROUP BY tenant_id"
+                ).fetchall(),
+            )
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_order_totals").fetchall(),
+                conn.execute(
+                    "SELECT tenant_id, COUNT(*), SUM(amount) FROM orders GROUP BY tenant_id"
+                ).fetchall(),
             )
         finally:
             conn.close()
