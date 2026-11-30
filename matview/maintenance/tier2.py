@@ -1269,15 +1269,61 @@ class Tier2Mixin(MixinHost):
             col_types_by_pos.append(dt)
             col_defs_sql.append(f"{self._q(mv_c)} {dt}")
 
+        # InnoDB otherwise creates a hidden 6-byte row id for this
+        # group-scoped store. A single-table GROUP BY over provably NOT NULL,
+        # bounded scalar columns has a natural key: use it as the clustered
+        # primary key instead of maintaining a duplicate __grp index.
+        mysql_group_pk_cols: List[str] = []
+        if (
+            self.dialect == Dialect.MYSQL
+            and not self.view.joins
+            and not self.view.has_cte
+            and not self.view.has_subquery_in_from
+            and not self.view.has_compound_set_op
+        ):
+            for g_expr, mv_c in group_mv_cols:
+                if not self._is_simple_col_ref(g_expr):
+                    mysql_group_pk_cols = []
+                    break
+                c_def = self._lookup_col_def(g_expr)
+                storage_type = col_types_by_lower.get(mv_c.lower(), "")
+                # Keep the first implementation deliberately conservative:
+                # variable-width keys need a charset-aware InnoDB key-length
+                # calculation, while these scalar types have a small bound.
+                if (
+                    c_def is None
+                    or not c_def.not_null
+                    or not re.match(
+                        r"^(?:TINYINT|SMALLINT|MEDIUMINT|INT(?:EGER)?|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|BOOL|BOOLEAN)\\b",
+                        storage_type.strip(),
+                        re.IGNORECASE,
+                    )
+                ):
+                    mysql_group_pk_cols = []
+                    break
+                mysql_group_pk_cols.append(mv_c)
+            if (
+                mysql_group_pk_cols
+                and len(mysql_group_pk_cols) == len(group_mv_cols)
+                and len({c.lower() for c in mysql_group_pk_cols}) == len(mysql_group_pk_cols)
+                and len(mysql_group_pk_cols) * 32 <= 3072
+            ):
+                col_defs_sql.append(
+                    f"PRIMARY KEY ({', '.join(self._q(c) for c in mysql_group_pk_cols)})"
+                )
+            else:
+                mysql_group_pk_cols = []
+
         backing_table_ddl = self._create_table_ddl(
             mv_table,
             col_defs_sql,
             is_backing_store=True,
+            pk_cols=mysql_group_pk_cols or None,
         )
         index_ddls, index_names = self._build_all_index_ddls(
             mv_table=mv_table,
             auto_group_cols=auto_grp_col_names,
-            has_pk_on_group_cols=False,
+            has_pk_on_group_cols=bool(mysql_group_pk_cols),
         )
         reader_view_ddl, ro_trigs, ro_trig_names, ro_fn_names = (
             self._build_readonly_view_and_triggers(view_name, mv_table, user_columns)
