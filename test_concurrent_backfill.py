@@ -6713,6 +6713,9 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
         v_kl = f"v_kl_{tag}"
         v_nl = f"v_nl_{tag}"
         v_u2 = f"v_u2_{tag}"
+        sg_tbl = f"sg_{tag}"
+        v_sg = f"v_sg_{tag}"
+        v_sd = f"v_sd_{tag}"
         admin = self._connect(dsn)
         monitor = self._connect(dsn)
         mgr: Optional[MaterializedViewManager] = None
@@ -6744,6 +6747,9 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 f"CREATE TABLE {u2_ord} (id INT PRIMARY KEY, cust_id INT NOT NULL, amt INT NOT NULL, INDEX(cust_id)) ENGINE=InnoDB"
             )
             cur.execute(f"CREATE TABLE {wt_tbl} (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB")
+            cur.execute(
+                f"CREATE TABLE {sg_tbl} (id INT PRIMARY KEY, g INT NOT NULL, amt INT NOT NULL, INDEX(g)) ENGINE=InnoDB"
+            )
             admin.commit()
 
             mgr = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
@@ -6779,6 +6785,17 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                     f"FROM {u2_ord} o JOIN {u2_cust} c ON o.cust_id = c.id GROUP BY c.grp;",
                     accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
                 )
+                # Non-join guards: single-table triggers touch the backing table only
+                # through single-table UPDATE/DELETE and INSERT ... ON DUPLICATE KEY
+                # UPDATE, which do not hit the cached-trigger const-table corruption.
+                p_sg = mgr.register_view(
+                    f"CREATE VIEW {v_sg} AS SELECT g, COUNT(*) AS cnt, SUM(amt) AS s FROM {sg_tbl} GROUP BY g;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+                p_sd = mgr.register_view(
+                    f"CREATE VIEW {v_sd} AS SELECT DISTINCT g FROM {sg_tbl};",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
             admin.commit()
 
             def _seed_all() -> None:
@@ -6790,6 +6807,7 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 cur.execute(f"DELETE FROM {u2_ord}")
                 cur.execute(f"DELETE FROM {u2_cust}")
                 cur.execute(f"DELETE FROM {wt_tbl}")
+                cur.execute(f"DELETE FROM {sg_tbl}")
                 cur.execute(f"INSERT INTO {t1} VALUES (1, 1, 10), (2, 2, 20)")
                 cur.execute(f"INSERT INTO {t2} VALUES (1, 1, 1, 2), (2, 2, 2, 3)")
                 cur.execute(f"INSERT INTO {t3} VALUES (1, 1, 1, 10), (2, 2, 2, 20)")
@@ -6798,39 +6816,80 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 cur.execute(f"INSERT INTO {u2_cust} VALUES (1, 1), (2, 2)")
                 cur.execute(f"INSERT INTO {u2_ord} VALUES (1, 1, 100), (2, 2, 200)")
                 cur.executemany(f"INSERT INTO {wt_tbl} VALUES (%s, 0)", [(i,) for i in range(1, 21)])
+                cur.execute(f"INSERT INTO {sg_tbl} VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)")
                 admin.commit()
 
-            def _run_1205_retry_case(
+            def _run_abort_retry_case(
                 label: str,
                 lock_sql: str,
                 retry_sql: str,
                 mv_sql: str,
                 live_sql: str,
+                abort: str = "kill",
             ) -> None:
+                with self.subTest(case=label, abort=abort):
+                    _run_abort_retry_case_body(label, lock_sql, retry_sql, mv_sql, live_sql, abort)
+
+            def _run_abort_retry_case_body(
+                label: str,
+                lock_sql: str,
+                retry_sql: str,
+                mv_sql: str,
+                live_sql: str,
+                abort: str,
+            ) -> None:
+                """c1 locks backing-table row(s); c2's DML blocks inside its trigger
+                and is aborted, then retried on the SAME connection. `abort="timeout"`
+                is the real InnoDB 1205 lock-wait timeout (1 s); `abort="kill"` aborts
+                the same lock wait with KILL QUERY (1317) as soon as the engine reports
+                c2 waiting on c1, which hits the same corruption on MySQL 8.4/9.7
+                without spending a lock-wait timeout per case."""
                 _seed_all()
                 c1 = self._connect(dsn)
                 c2 = self._connect(dsn)
                 try:
+                    c1_sid = _session_id(Dialect.MYSQL, c1)
+                    c2_sid = _session_id(Dialect.MYSQL, c2)
                     cur1 = c1.cursor()
                     cur2 = c2.cursor()
                     cur1.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                     cur2.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                    cur2.execute("SET SESSION innodb_lock_wait_timeout = 1")
+                    if abort == "timeout":
+                        cur2.execute("SET SESSION innodb_lock_wait_timeout = 1")
                     c1.commit()
                     c2.commit()
                     cur1.execute(lock_sql)
-                    got_lock_err = False
+                    expected_errno = 1205 if abort == "timeout" else 1317
+                    abort_res: Dict[str, Any] = {}
+                    c2_done = threading.Event()
+
+                    def _run_c2() -> None:
+                        try:
+                            cur2.execute(retry_sql)
+                        except Exception as exc:
+                            abort_res["err"] = exc
+                        finally:
+                            c2_done.set()
+
+                    th2 = threading.Thread(target=_run_c2)
+                    th2.start()
                     try:
-                        cur2.execute(retry_sql)
-                    except Exception as exc:
-                        self.assertEqual(
-                            getattr(exc, "args", (None,))[0],
-                            1205,
-                            f"{label}: expected InnoDB 1205 lock wait timeout, got {exc!r}",
-                        )
-                        got_lock_err = True
-                        c2.rollback()
-                    self.assertTrue(got_lock_err, f"{label}: writer did not hit lock wait")
+                        if abort == "kill":
+                            _wait_until_lock_waiting(
+                                Dialect.MYSQL, monitor, c2_sid, c2_done, blocker_sid=c1_sid
+                            )
+                            monitor.cursor().execute(f"KILL QUERY {int(c2_sid)}")
+                    finally:
+                        th2.join(timeout=30.0)
+                    self.assertFalse(th2.is_alive(), f"{label}: aborted writer did not return")
+                    c2_err = abort_res.get("err")
+                    self.assertIsInstance(c2_err, Exception, f"{label}: writer did not hit lock wait")
+                    self.assertEqual(
+                        getattr(c2_err, "args", (None,))[0],
+                        expected_errno,
+                        f"{label}: expected errno {expected_errno} ({abort}), got {c2_err!r}",
+                    )
+                    c2.rollback()
                     c1.rollback()
                     # Standard application retry on the SAME connection (same cached trigger plan).
                     cur2.execute(retry_sql)
@@ -6857,42 +6916,50 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 f"SELECT c.grp, COUNT(*), SUM(a.amt * b.w) "
                 f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2 GROUP BY c.grp ORDER BY c.grp"
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
                 "3tbl_UPDATE_const_grp",
                 f"UPDATE {p_j3.backing_table_name} SET cnt = cnt WHERE grp = 1",
                 f"UPDATE {t3} SET k2 = 2 WHERE id = 1",
                 j3_mv,
                 j3_live,
+                abort="timeout",
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
+                "3tbl_UPDATE_const_grp_killed",
+                f"UPDATE {p_j3.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"UPDATE {t3} SET k2 = 2 WHERE id = 1",
+                j3_mv,
+                j3_live,
+            )
+            _run_abort_retry_case(
                 "3tbl_DELETE_const_grp",
                 f"UPDATE {p_j3.backing_table_name} SET cnt = cnt WHERE grp = 1",
                 f"DELETE FROM {t3} WHERE id = 1",
                 j3_mv,
                 j3_live,
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
                 "3tbl_global_agg_UPDATE",
                 f"UPDATE {p_jg.backing_table_name} SET cnt = cnt",
                 f"UPDATE {t1} SET amt = 50 WHERE id = 1",
                 f"SELECT cnt, s FROM {v_jg}",
                 f"SELECT COUNT(*), SUM(a.amt * b.w) FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2",
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
                 "2tbl_keyless_UPDATE",
                 f"UPDATE {p_kl.backing_table_name} SET cnt = cnt WHERE grp = 1",
                 f"UPDATE {kl2} SET grp = 2 WHERE k1 = 1",
                 f"SELECT grp, cnt, s FROM {v_kl} ORDER BY grp",
                 f"SELECT b.grp, COUNT(*), SUM(a.amt) FROM {t1} a JOIN {kl2} b ON a.k1 = b.k1 GROUP BY b.grp ORDER BY b.grp",
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
                 "2tbl_nullable_grp_UPDATE",
                 f"UPDATE {p_nl.backing_table_name} SET cnt = cnt",
                 f"UPDATE {nl2} SET grp = 2 WHERE id = 1",
                 f"SELECT grp, cnt, s FROM {v_nl} ORDER BY grp IS NULL, grp",
                 f"SELECT b.grp, COUNT(*), SUM(a.amt) FROM {t1} a JOIN {nl2} b ON a.k1 = b.k1 GROUP BY b.grp ORDER BY b.grp IS NULL, b.grp",
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
                 "3tbl_composite_pk_UPDATE",
                 f"UPDATE {p_j3c.backing_table_name} SET cnt = cnt WHERE grp = 1 AND grp2 = 10",
                 f"UPDATE {t3} SET k2 = 2 WHERE id = 1",
@@ -6900,12 +6967,56 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 f"SELECT c.grp, c.grp2, COUNT(*), SUM(a.amt * b.w) "
                 f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2 GROUP BY c.grp, c.grp2 ORDER BY c.grp, c.grp2",
             )
-            _run_1205_retry_case(
+            _run_abort_retry_case(
                 "2tbl_unique_pk_lookup_UPDATE",
                 f"UPDATE {p_u2.backing_table_name} SET cnt = cnt WHERE grp = 1",
                 f"UPDATE {u2_ord} SET amt = 500 WHERE id = 1",
                 f"SELECT grp, cnt, s FROM {v_u2} ORDER BY grp",
                 f"SELECT c.grp, COUNT(*), SUM(o.amt) FROM {u2_ord} o JOIN {u2_cust} c ON o.cust_id = c.id GROUP BY c.grp ORDER BY c.grp",
+            )
+            # Parent side of the unique-PK lookup: the direct `UPDATE mv INNER JOIN
+            # child ON mv.grp <=> (c.grp)` / `DELETE mv FROM mv INNER JOIN ...` path.
+            u2_mv = f"SELECT grp, cnt, s FROM {v_u2} ORDER BY grp"
+            u2_live = (
+                f"SELECT c.grp, COUNT(*), SUM(o.amt) FROM {u2_ord} o JOIN {u2_cust} c "
+                f"ON o.cust_id = c.id GROUP BY c.grp ORDER BY c.grp"
+            )
+            _run_abort_retry_case(
+                "2tbl_unique_pk_parent_UPDATE_grp",
+                f"UPDATE {p_u2.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"UPDATE {u2_cust} SET grp = 2 WHERE id = 1",
+                u2_mv,
+                u2_live,
+            )
+            _run_abort_retry_case(
+                "2tbl_unique_pk_parent_DELETE",
+                f"UPDATE {p_u2.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"DELETE FROM {u2_cust} WHERE id = 1",
+                u2_mv,
+                u2_live,
+            )
+            sg_mv = f"SELECT g, cnt, s FROM {v_sg} ORDER BY g"
+            sg_live = f"SELECT g, COUNT(*), SUM(amt) FROM {sg_tbl} GROUP BY g ORDER BY g"
+            _run_abort_retry_case(
+                "single_tbl_grp_UPDATE_grp",
+                f"UPDATE {p_sg.backing_table_name} SET cnt = cnt WHERE g = 1",
+                f"UPDATE {sg_tbl} SET g = 2 WHERE id = 1",
+                sg_mv,
+                sg_live,
+            )
+            _run_abort_retry_case(
+                "single_tbl_grp_DELETE",
+                f"UPDATE {p_sg.backing_table_name} SET cnt = cnt WHERE g = 1",
+                f"DELETE FROM {sg_tbl} WHERE id = 1",
+                sg_mv,
+                sg_live,
+            )
+            _run_abort_retry_case(
+                "single_tbl_distinct_DELETE",
+                f"SELECT * FROM {p_sd.backing_table_name} FOR UPDATE",
+                f"DELETE FROM {sg_tbl} WHERE id = 3",
+                f"SELECT g FROM {v_sd} ORDER BY g",
+                f"SELECT DISTINCT g FROM {sg_tbl} ORDER BY g",
             )
 
             # Deterministic 1213 deadlock retry on the SAME connection:
@@ -7077,13 +7188,13 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
             try:
                 admin.rollback()
                 if mgr is not None:
-                    for vn in (v_j3, v_j3c, v_jg, v_kl, v_nl, v_u2):
+                    for vn in (v_j3, v_j3c, v_jg, v_kl, v_nl, v_u2, v_sg, v_sd):
                         try:
                             mgr.drop_view(vn)
                         except Exception:
                             admin.rollback()
                 c = admin.cursor()
-                for tn in (t1, t2, t3, kl2, nl2, u2_ord, u2_cust, wt_tbl):
+                for tn in (t1, t2, t3, kl2, nl2, u2_ord, u2_cust, wt_tbl, sg_tbl):
                     c.execute(f"DROP TABLE IF EXISTS {tn}")
                 admin.commit()
                 c.close()
