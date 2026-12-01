@@ -25,7 +25,7 @@ from .engines import (
     _sqlglot_dialect,
     parse_engine_version,
 )
-from .aggregate_semantics import KNOWN_AGGREGATE_NAMES
+from .aggregate_semantics import known_aggregate_names
 from .logical_ir import (
     ColumnDef,
     JoinSpec,
@@ -2234,7 +2234,7 @@ def _contains_aggregate_call(
             name_up in _FN_TO_AGG_ENUM
             or name_up in _STATISTICAL_ALIAS_NAMES
             or name_up == "COUNT"
-            or name_up in KNOWN_AGGREGATE_NAMES
+            or name_up in known_aggregate_names(_sqlglot_dialect(dialect))
             or name_up in extra_names
         ):
             return True

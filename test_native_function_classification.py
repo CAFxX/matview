@@ -142,6 +142,29 @@ class SqliteTests(unittest.TestCase):
         conn.commit()
         return conn
 
+    def test_postgres_only_aggregate_name_can_be_a_sqlite_scalar(self) -> None:
+        # RANGE_AGG is a PostgreSQL built-in aggregate, not a SQLite one.
+        # A SQLite application may register that spelling as an ordinary
+        # scalar; the SQL-text classifier must defer to the SQLite catalog.
+        with tempfile.TemporaryDirectory() as d:
+            conn = self._conn(d)
+            conn.create_function("range_agg", 1, lambda value: value)
+            try:
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(1, 1, 7), (2, 1, 9)])
+                conn.commit()
+                mgr = MaterializedViewManager(conn)
+                sql = "SELECT id, range_agg(v) AS a FROM t"
+                plan = mgr.register_view(f"CREATE VIEW v_range_scalar AS {sql}")
+                self.assertEqual(plan.strategy, T1)
+                self.assertEqual(conn.execute("SELECT * FROM v_range_scalar ORDER BY id").fetchall(),
+                                 conn.execute(sql + " ORDER BY id").fetchall())
+                conn.execute("UPDATE t SET v = 11 WHERE id = 2")
+                conn.commit()
+                self.assertEqual(conn.execute("SELECT * FROM v_range_scalar ORDER BY id").fetchall(),
+                                 conn.execute(sql + " ORDER BY id").fetchall())
+            finally:
+                conn.close()
+
     def test_catalog_classified_aggregates_and_scalars(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             conn = self._conn(d)
@@ -586,6 +609,22 @@ class OfflineTests(unittest.TestCase):
     """Offline generation has no catalog: a call of a function that is
     neither modelled nor a known built-in gets the exact full refresh; its
     type needs a CAST where the engine has typed columns."""
+
+    def test_builtin_aggregate_names_are_scoped_by_engine(self) -> None:
+        from matview.aggregate_semantics import known_aggregate_names
+
+        pg, my, maria, lite = (known_aggregate_names(d) for d in ("postgres", "mysql", "mariadb", "sqlite"))
+        self.assertIn("RANGE_AGG", pg)
+        self.assertIn("JSON_ARRAYAGG", pg & my & maria)
+        self.assertIn("ST_COLLECT", my)
+        self.assertIn("JSONB_GROUP_ARRAY", lite)
+        # A name built in on one engine is an ordinary identifier elsewhere.
+        self.assertFalse({"RANGE_AGG", "ARRAY_AGG", "ST_COLLECT", "JSON_ARRAYAGG"} & lite)
+        self.assertFalse({"JSONB_GROUP_ARRAY", "RANGE_AGG"} & (my | maria))
+        self.assertNotIn("JSONB_GROUP_ARRAY", pg)
+        # No silent fallback to another engine's list.
+        with self.assertRaises(ValueError):
+            known_aggregate_names("tsql")
 
     def test_offline_unclassified_functions(self) -> None:
         from matview_sync import generate_materialized_view, parse_table_schema

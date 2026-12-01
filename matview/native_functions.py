@@ -34,7 +34,7 @@ import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 
-from .aggregate_semantics import KNOWN_AGGREGATE_NAMES
+from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
 from .logical_ir import SelectItem, ViewSpec
@@ -105,7 +105,7 @@ def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
             )
             if (
                 not name
-                or name in KNOWN_AGGREGATE_NAMES
+                or name in known_aggregate_names(_sqlglot_dialect(dialect))
                 or name in _FN_TO_AGG_ENUM
                 or name in _STATISTICAL_ALIAS_NAMES
                 or name == "COUNT"
@@ -326,7 +326,7 @@ def _classify_mysql(conn: Any, calls: Sequence[FunctionCall], is_mariadb: bool) 
             )
         else:
             # Not a user-defined function: a built-in, and every built-in
-            # aggregate of MySQL/MariaDB is modelled (KNOWN_AGGREGATE_NAMES).
+            # aggregate of MySQL/MariaDB is modelled (known_aggregate_names).
             out[call] = FunctionClass(SCALAR)
     return out
 
@@ -647,7 +647,7 @@ def _all_pg_function_calls(spec: ViewSpec) -> List[FunctionCall]:
             not name
             or name in _ROW_VALUE_CONSTRUCTORS
             or name in _PG_PLANNER_NONDETERMINISTIC_NAMES
-            or name in KNOWN_AGGREGATE_NAMES
+            or name in known_aggregate_names("postgres")
             or name in _FN_TO_AGG_ENUM
             or name in _STATISTICAL_ALIAS_NAMES
             or name == "COUNT"
@@ -707,7 +707,7 @@ def enforce_pg_function_volatility(conn: Any, spec: ViewSpec) -> None:
     modelled_names = {
         n for n in _all_pg_modelled_function_names(spec)
         if n not in _PG_PLANNER_NONDETERMINISTIC_NAMES
-        and n not in KNOWN_AGGREGATE_NAMES
+        and n not in known_aggregate_names("postgres")
         and n not in _FN_TO_AGG_ENUM
         and n not in _STATISTICAL_ALIAS_NAMES
         and n != "COUNT"
