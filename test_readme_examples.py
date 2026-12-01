@@ -228,18 +228,47 @@ def _subst(value: Any, row: Dict[str, Any]) -> str:
     return _EXPR_RE.sub(repl, str(value))
 
 
+# Matrix axes that only split one job's work into parallel shards (for
+# example the scale-3 fuzz `--seed-shard` index). The README lists such a job
+# once, with the axis rendered as its value range ("0-10"), not once per shard.
+_WORK_SPLIT_AXES = frozenset({"shard"})
+
+
+def _split_axis_label(values: List[Any]) -> str:
+    ints = [v for v in values if isinstance(v, int) and not isinstance(v, bool)]
+    if values and len(ints) == len(values) and ints == list(range(ints[0], ints[0] + len(ints))):
+        return f"{ints[0]}-{ints[-1]}" if len(ints) > 1 else str(ints[0])
+    return ",".join(str(v) for v in values)
+
+
 def _matrix_rows(job: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Matrix combinations with GitHub's `include` semantics: an include entry
+    extends every combination whose axis values it does not overwrite, and is
+    a combination of its own when it extends none."""
     matrix = (job.get("strategy") or {}).get("matrix") or {}
     if not matrix:
         return [{}]
-    if "include" in matrix and len(matrix) == 1:
-        return [dict(r) for r in matrix["include"]]
-    if "include" in matrix or "exclude" in matrix:
-        raise ValueError("matrix with both axes and include/exclude is not supported by the README renderer")
+    if "exclude" in matrix:
+        raise ValueError("matrix exclude is not supported by the README renderer")
+    axes = {k: v for k, v in matrix.items() if k != "include"}
     rows: List[Dict[str, Any]] = [{}]
-    for key, values in matrix.items():
-        rows = [dict(r, **{key: v}) for r in rows for v in values]
-    return rows
+    for key, values in axes.items():
+        if key in _WORK_SPLIT_AXES:
+            rows = [dict(r, **{key: _split_axis_label(list(values))}) for r in rows]
+        else:
+            rows = [dict(r, **{key: v}) for r in rows for v in values]
+    if not axes:
+        rows = []
+    added: List[Dict[str, Any]] = []
+    for entry in matrix.get("include") or []:
+        extended = False
+        for row in rows:
+            if all(row.get(k) == v for k, v in entry.items() if k in axes):
+                row.update(entry)
+                extended = True
+        if not extended:
+            added.append(dict(entry))
+    return rows + added
 
 
 def _job_runs_tests(job: Dict[str, Any]) -> bool:

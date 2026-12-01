@@ -646,12 +646,12 @@ Deferred compatibility sweep ([`ci-deferred.yml`](.github/workflows/ci-deferred.
 | Percona Server for MySQL 9.7 | 3.12 | `percona/percona-server:9.7` |
 | Minimum declared dependencies / PostgreSQL 18 | 3.11 | `postgres:18` |
 | Minimum declared dependencies / MySQL 9.7 | 3.11 | `mysql:9.7` |
-| Scale-3 differential fuzz / SQLite 3 + transpiled PostgreSQL/MySQL | 3.12 | SQLite bundled with CPython (`sqlite3`) |
-| Scale-3 differential fuzz / APSW SQLite | 3.12 | SQLite via `apsw` |
-| Scale-3 differential fuzz / PostgreSQL 17 | 3.12 | `postgres:17` |
-| Scale-3 differential fuzz / PostgreSQL 18 | 3.12 | `postgres:18` |
-| Scale-3 differential fuzz / MySQL 8.4 | 3.12 | `mysql:8.4` |
-| Scale-3 differential fuzz / MariaDB 11.4 | 3.12 | `mariadb:11.4` |
+| Scale-3 differential fuzz / SQLite 3 + transpiled PostgreSQL/MySQL / seed shard 0-10 | 3.12 | SQLite bundled with CPython (`sqlite3`) |
+| Scale-3 differential fuzz / APSW SQLite / seed shard 0-10 | 3.12 | SQLite via `apsw` |
+| Scale-3 differential fuzz / PostgreSQL 17 / seed shard 0-10 | 3.12 | `postgres:17` |
+| Scale-3 differential fuzz / PostgreSQL 18 / seed shard 0-10 | 3.12 | `postgres:18` |
+| Scale-3 differential fuzz / MySQL 8.4 / seed shard 0-10 | 3.12 | `mysql:8.4` |
+| Scale-3 differential fuzz / MariaDB 11.4 / seed shard 0-10 | 3.12 | `mariadb:11.4` |
 <!-- END GENERATED: ci-matrix -->
 
 The SQLite library version in the CPython jobs is whatever the `setup-python`

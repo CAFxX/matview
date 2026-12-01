@@ -7,12 +7,15 @@ name: CI — Deferred Compatibility Sweep
 # - Nightly (Mon-Sat 03:17 UTC): python-deferred [9-20 min], compatibility-sweep
 #   [11-30 min] and dependency-minimum (14 jobs, ~290 runner-minutes on the
 #   2026-11-18 dispatch, a little more than one PR-gate run before stage 1).
-# - Weekly (Sunday 03:17 UTC) and on demand: everything above plus the six
-#   scale-3 fuzz-stress jobs [22-53 min, ~245 runner-minutes]; they stay weekly
-#   because they cost as much as the rest of the sweep together.
+# - Weekly (Sunday 03:17 UTC) and on demand: everything above plus the
+#   scale-3 fuzz-stress campaign, split into one job per (target, seed shard):
+#   6 targets x 11 shards. Unsharded, one job per target took 50-63 min on
+#   SQLite/MySQL/MariaDB and over 90 min on PostgreSQL (2026-11-29/30: ~9 min
+#   per seed, 11 seeds), so the PostgreSQL jobs timed out. Each shard job runs
+#   one seed (owner budget: every job within 15 minutes).
 # - Timeouts: 60 min for sweep jobs (slowest measured 30 min, MariaDB 13.0 on
-#   2026-11-18), 90 min for scale-3 fuzz (slowest measured 53 min), 10 min for
-#   the bookkeeping jobs.
+#   2026-11-18), 20 min for a scale-3 fuzz shard, 10 min for the bookkeeping
+#   jobs.
 #
 # Ownership: a failing scheduled run opens, or comments on, ONE GitHub issue
 # (label ci-deferred, scripts/ci_failure_issue.js, shared with ci-extended.yml).
@@ -351,46 +354,58 @@ jobs:
         run: python3 test_matview_sync.py
 
   fuzz-stress:
-    name: Scale-3 differential fuzz / ${{ matrix.label }}
+    name: Scale-3 differential fuzz / ${{ matrix.label }} / seed shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Owner budget: every job within 15 minutes. One seed per job measured
+    # 5-10 min of fuzzing (PostgreSQL slowest) plus ~1-2 min of setup.
+    timeout-minutes: 20
     # Weekly schedule and manual runs only; the nightly schedule skips it.
     if: ${{ github.event_name != 'schedule' || github.event.schedule == '17 3 * * 0' }}
+    env:
+      # The campaign is split by --seed-shard i/SEED_SHARDS (seeds[i::n]), so
+      # the shards of one target together run every seed of the scale-3
+      # campaign exactly once. Scale 3 has 11 seeds (5 fixed + 6 random), so
+      # each shard runs one seed; each shard draws its own random seeds and
+      # keeps only its slot, so the campaign still has 6 random seeds. Keep
+      # SEED_SHARDS equal to the length of the shard list below.
+      SEED_SHARDS: "11"
     strategy:
       fail-fast: false
       matrix:
+        target: [sqlite, apsw, pg17, pg18, mysql84, mariadb114]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         include:
-          - label: "SQLite 3 + transpiled PostgreSQL/MySQL"
+          - target: sqlite
+            label: "SQLite 3 + transpiled PostgreSQL/MySQL"
             backend: sqlite
-            scale: "3"
             replay-env: ""
-          - label: "APSW SQLite"
+          - target: apsw
+            label: "APSW SQLite"
             backend: apsw
-            scale: "3"
             replay-env: "SQLITE_COMPAT_ENGINE=apsw"
-          - label: "PostgreSQL 17"
+          - target: pg17
+            label: "PostgreSQL 17"
             backend: postgres
             pg-image: postgres:17
-            scale: "3"
             expected-pg-major: "17"
             replay-env: "POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/matview_test"
-          - label: "PostgreSQL 18"
+          - target: pg18
+            label: "PostgreSQL 18"
             backend: postgres
             pg-image: postgres:18
-            scale: "3"
             expected-pg-major: "18"
             replay-env: "POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/matview_test"
-          - label: "MySQL 8.4"
+          - target: mysql84
+            label: "MySQL 8.4"
             backend: mysql
             mysql-image: mysql:8.4
-            scale: "3"
             expected-product: "mysql"
             expected-version: "8.4"
             replay-env: "MYSQL_DSN=mysql://root:password@127.0.0.1:3306/matview_test"
-          - label: "MariaDB 11.4"
+          - target: mariadb114
+            label: "MariaDB 11.4"
             backend: mysql
             mysql-image: mariadb:11.4
-            scale: "3"
             expected-product: "mariadb"
             expected-version: "11.4"
             replay-env: "MYSQL_DSN=mysql://root:password@127.0.0.1:3306/matview_test"
@@ -472,24 +487,29 @@ jobs:
           MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.pg-image || matrix.mysql-image }}
         run: python3 verify_engine_matrix.py
 
-      - name: Run scale-3 differential fuzzer
+      - name: Run scale-3 differential fuzzer (one seed shard)
         env:
           BACKEND: ${{ matrix.backend }}
-          FUZZ_SCALE: ${{ matrix.scale }}
-          MATVIEW_FUZZ_TARGET: "Scale-3 / ${{ matrix.label }}"
+          SHARD: ${{ matrix.shard }}
+          MATVIEW_FUZZ_TARGET: "Scale-3 / ${{ matrix.label }} / seed shard ${{ matrix.shard }}"
           POSTGRES_DSN: ${{ matrix.backend == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
           MYSQL_DSN: ${{ matrix.backend == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
         run: |
-          if [ "$BACKEND" = "apsw" ]; then
-            SQLITE_COMPAT_ENGINE=apsw python3 test_matview_sync.py --fuzz --fuzz-scale "$FUZZ_SCALE"
-          else
-            python3 test_matview_sync.py --fuzz --fuzz-scale "$FUZZ_SCALE"
+          # Suite 12 for this shard's seeds; the shard-independent Suite 13
+          # regression corpus runs once per target, in shard 0.
+          suites=12
+          if [ "$SHARD" = "0" ]; then
+            suites=12,13
           fi
+          if [ "$BACKEND" = "apsw" ]; then
+            export SQLITE_COMPAT_ENGINE=apsw
+          fi
+          python3 test_matview_sync.py --suites "$suites" --fuzz-scale 3 --seed-shard "$SHARD/$SEED_SHARDS"
 
       - name: Report failing seeds with replay commands
         if: always()
         env:
-          TARGET: "Scale-3 / ${{ matrix.label }} (${{ matrix.pg-image || matrix.mysql-image || matrix.backend }})"
+          TARGET: "Scale-3 / ${{ matrix.label }} (${{ matrix.pg-image || matrix.mysql-image || matrix.backend }}) / seed shard ${{ matrix.shard }}"
           REPLAY_ENV: ${{ matrix.replay-env }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |

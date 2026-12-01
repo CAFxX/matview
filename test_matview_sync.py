@@ -21,9 +21,11 @@ or `SQLITE_COMPAT_ENGINE` is set:
 from __future__ import annotations
 
 from decimal import Decimal, localcontext
+import functools
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -32,7 +34,7 @@ import sqlglot
 from sqlglot import exp as sqlglot_exp
 import struct
 import tempfile
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 import warnings
 
 from matview_sync import (
@@ -436,6 +438,62 @@ def _order_sensitive_projection_indices(
     as order-sensitive. A projection derived from an exact aggregate (e.g.
     ``SUM(k) * 1.5e0``) is NOT excluded. None when the projection list is not
     statically known (SELECT *). Independent of the library's planner."""
+    frozen_types = tuple(sorted((name, tuple(types)) for name, types in (column_types or {}).items()))
+    found = _order_sensitive_projection_indices_memo(select_sql, frozen_types, flavor)
+    return None if found is None else set(found)
+
+
+@functools.lru_cache(maxsize=8192)
+def _statement_keeps_table_definitions(sql: str, dialect: Dialect) -> bool:
+    """True when ``sql`` provably cannot change a table definition: it parses
+    (sqlglot, in ``dialect``) into data-modification and transaction-control
+    statements only. Anything else, including SQL that does not parse, is
+    treated as possible DDL."""
+    # sqlglot logs a warning for each statement it keeps as an opaque Command.
+    sqlglot_logger = logging.getLogger("sqlglot")
+    previous_level = sqlglot_logger.level
+    sqlglot_logger.setLevel(logging.ERROR)
+    try:
+        statements = sqlglot.parse(sql, read=dialect.value, error_level=sqlglot.ErrorLevel.IGNORE)
+    except Exception:
+        return False
+    finally:
+        sqlglot_logger.setLevel(previous_level)
+    for statement in statements:
+        if statement is None:
+            continue
+        if isinstance(statement, _DATA_OR_TRANSACTION_STATEMENTS):
+            continue
+        if isinstance(statement, sqlglot_exp.Command) and str(statement.this).upper() in _DATA_OR_TRANSACTION_COMMANDS:
+            continue
+        return False
+    return True
+
+
+_DATA_OR_TRANSACTION_STATEMENTS = (
+    sqlglot_exp.Insert, sqlglot_exp.Update, sqlglot_exp.Delete, sqlglot_exp.Merge,
+    sqlglot_exp.Transaction, sqlglot_exp.Commit, sqlglot_exp.Rollback,
+)
+# Statements sqlglot keeps as an opaque Command (keyword only).
+_DATA_OR_TRANSACTION_COMMANDS = frozenset({"SAVEPOINT", "RELEASE", "REPLACE"})
+
+
+@functools.lru_cache(maxsize=8192)
+def _referenced_table_names(select_sql: str) -> Tuple[str, ...]:
+    """Names of the tables ``select_sql`` reads (empty when it does not parse)."""
+    try:
+        return tuple(t.name for t in sqlglot.parse_one(select_sql).find_all(sqlglot_exp.Table) if t.name)
+    except sqlglot.errors.ParseError:
+        return ()
+
+
+@functools.lru_cache(maxsize=8192)
+def _order_sensitive_projection_indices_memo(
+    select_sql: str, frozen_types: Tuple[Tuple[str, Tuple[str, ...]], ...], flavor: str
+) -> Optional[FrozenSet[int]]:
+    """``_order_sensitive_projection_indices`` on hashable arguments. It is a pure
+    function of them, so it is memoized: the oracle asks it the same question
+    for every state of a batch."""
     try:
         tree = sqlglot.parse_one(select_sql)
     except sqlglot.errors.ParseError:
@@ -443,7 +501,7 @@ def _order_sensitive_projection_indices(
     select = tree if isinstance(tree, sqlglot_exp.Select) else tree.find(sqlglot_exp.Select)
     if select is None or not select.expressions:
         return None
-    types = column_types or {}
+    types: Dict[str, List[str]] = {name: list(declared) for name, declared in frozen_types}
 
     def exact(node: Any) -> bool:
         if node is None:
@@ -483,7 +541,9 @@ def _order_sensitive_projection_indices(
             if not exact(node.this):
                 out.add(index)
                 break
-    return out
+    return frozenset(out)
+
+
 _AGGREGATE_NUMERIC_TOLERANCES = {
     name: _SQLITE_STATISTICAL_TOLERANCE
     for name in ("VAR_POP", "VAR_SAMP", "VARIANCE", "STDDEV", "STDDEV_POP", "STDDEV_SAMP")
@@ -497,6 +557,7 @@ def _cursor_is_native_server(cur: Any) -> bool:
     return module in ("psycopg2", "psycopg", "pymysql", "MySQLdb", "mysql", "mariadb")
 
 
+@functools.lru_cache(maxsize=8192)
 def _query_column_tolerances(select_sql: str, *, native_statistics: bool = False) -> Optional[Tuple[NumericTolerance, ...]]:
     """Infer conservative per-output comparison budgets from top-level SELECT expressions.
 
@@ -1137,7 +1198,20 @@ def _result_representation_mismatches(
     return out
 
 
-def _verify_external_db_mv(cur, mv_name: str, select_sql: Any, context: str = "") -> None:
+def _verify_external_db_mv(
+    cur,
+    mv_name: str,
+    select_sql: Any,
+    context: str = "",
+    column_types_cache: Optional[Dict[Tuple[str, ...], Dict[str, List[str]]]] = None,
+) -> None:
+    """Assert that ``mv_name`` returns exactly what ``select_sql`` (the live
+    view) returns on the cursor's current database state.
+
+    ``column_types_cache`` (optional) memoizes the declared column types of the
+    base tables. Pass it only while the base-table DDL cannot change (run_batch
+    does so per schema chunk whose mutations are DML and transaction control).
+    """
     if isinstance(select_sql, NoLiveView):
         if select_sql.view_name not in NO_LIVE_VIEW_EXCLUSIONS:
             NO_LIVE_VIEW_EXCLUSIONS[select_sql.view_name] = select_sql.reason
@@ -1156,13 +1230,14 @@ def _verify_external_db_mv(cur, mv_name: str, select_sql: Any, context: str = ""
         select_sql, native_statistics=_cursor_is_native_server(cur)
     )
     if mv_name.lower() in _ORDER_SENSITIVE_OPT_IN_VIEWS:
-        try:
-            tables = [t.name for t in sqlglot.parse_one(select_sql).find_all(sqlglot_exp.Table) if t.name]
-        except sqlglot.errors.ParseError:
-            tables = []
-        excluded = _order_sensitive_projection_indices(
-            select_sql, _column_types(cur, tables), _cursor_flavor(cur)
-        )
+        tables = _referenced_table_names(select_sql)
+        if column_types_cache is None:
+            declared_types = _column_types(cur, tables)
+        else:
+            if tables not in column_types_cache:
+                column_types_cache[tables] = _column_types(cur, tables)
+            declared_types = column_types_cache[tables]
+        excluded = _order_sensitive_projection_indices(select_sql, declared_types, _cursor_flavor(cur))
         if excluded is None or column_policies is None:
             raise AssertionError(
                 f"[{context}] opted-in order-sensitive view {mv_name} needs a statically known "
@@ -3750,6 +3825,11 @@ class MVTestRunner:
                         cur, plan.view_name, live_sel, f"{suite_name}:{engine_label}:{v_name}:init"
                     )
                     self.total_assertions += 1
+                # The oracle reads the base tables' declared column types; they
+                # stay fixed while every mutation is DML/transaction control.
+                column_types_cache: Optional[Dict[Tuple[str, ...], Dict[str, List[str]]]] = (
+                    {} if all(_statement_keeps_table_definitions(m, eff_dialect) for _, m in eff_muts) else None
+                )
                 for step_lbl, m_sql in eff_muts:
                     cur.execute(m_sql)
                     for plan, live_sel in plans_and_selects:
@@ -3758,6 +3838,7 @@ class MVTestRunner:
                             plan.view_name,
                             live_sel,
                             f"{suite_name}:{engine_label}:{plan.logical_view_name}:{step_lbl}",
+                            column_types_cache=column_types_cache,
                         )
                         self.total_assertions += 1
                 suite_supported += batch_supported
