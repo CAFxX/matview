@@ -608,13 +608,26 @@ class Tier1SingleMixin(MixinHost):
         alg_mode = getattr(self, "_alg_mode", "single")
         if alg_mode not in ("single", "distinct", "union_all_agg"):
             return []
+        spelled_grp_aliases: Set[str] = set()
+        for g_raw in self._effective_group_by_exprs:
+            if self._key_spelling_sensitive(self._key_class_for_key(g_raw)):
+                spelled_grp_aliases.add(self._group_col_alias(g_raw).lower())
+                g_no_coll = re.sub(
+                    r'\s+COLLATE\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\S+)\s*$',
+                    "",
+                    g_raw.strip(),
+                    flags=re.IGNORECASE,
+                ).strip()
+                if g_no_coll and g_no_coll != g_raw.strip():
+                    spelled_grp_aliases.add(self._group_col_alias(g_no_coll).lower())
+                    spelled_grp_aliases.add(_unquote_ident(g_no_coll, dialect=self.dialect).lower())
         sensitive: List[SelectItem] = []
         seen_cols: Set[str] = set()
         for item in self._working_select_items:
             if item.is_aggregate or self._q(item.alias) in seen_cols:
                 continue
             seen_cols.add(self._q(item.alias))
-            if self._key_item_spelling_sensitive(item):
+            if self._key_item_spelling_sensitive(item) or item.alias.lower() in spelled_grp_aliases:
                 sensitive.append(item)
         if not sensitive:
             return []
@@ -634,10 +647,14 @@ class Tier1SingleMixin(MixinHost):
         if sqlite:
             # Every spelling-sensitive column shows the leaving row's value (a NULL
             # shows NULL, which has no other spelling); at least one is text.
+            # Wrap BOTH operands in COLLATE BINARY so an explicit COLLATE NOCASE/RTRIM
+            # inside the left-hand expression cannot win over the right-hand BINARY.
             same_old = " AND ".join(
-                f"{mv_table}.{qc} IS ({o}) COLLATE BINARY" for qc, o in zip(q_cols, old_es)
+                f"(({mv_table}.{qc}) COLLATE BINARY) IS (({o}) COLLATE BINARY)" for qc, o in zip(q_cols, old_es)
             ) + " AND (" + " OR ".join(f"typeof({o}) = 'text'" for o in old_es) + ")"
-            is_member = " AND ".join(f"({e}) IS {mv_table}.{qc} COLLATE BINARY" for qc, e in zip(q_cols, sel_es))
+            is_member = " AND ".join(
+                f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)" for qc, e in zip(q_cols, sel_es)
+            )
             order = ", ".join(f"({e}) COLLATE BINARY" for e in sel_es) if len(sel_es) > 1 else None
         else:
             same_old = " AND ".join(

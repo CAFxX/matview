@@ -1493,6 +1493,33 @@ MUTANTS = (
         target_test=(
             "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
             "test_chunked_backfill_concurrent_delete_does_not_corrupt_sqlite_statistics"
+        name="join-group-col-alias-ignores-qualifier",
+        source_path="matview/dialects/base.py",
+        original="        if len(self.view.joins) <= 1 and self._is_simple_col_ref(g_expr):",
+        replacement="        if self._is_simple_col_ref(g_expr):",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeyKnownDefects."
+            "test_join_group_keys_with_same_column_name_on_two_tables"
+        ),
+    ),
+    Mutant(
+        name="sqlite-join-spelling-refresh-left-collate-precedence",
+        source_path="matview/maintenance/join.py",
+        original='f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)"',
+        replacement='f"({e}) IS {mv_table}.{qc} COLLATE BINARY"',
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeyKnownDefects."
+            "test_join_nocase_group_key_spelling_follows_parent_update"
+        ),
+    ),
+    Mutant(
+        name="sqlite-single-spelling-refresh-left-collate-precedence",
+        source_path="matview/maintenance/single.py",
+        original='                f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)" for qc, e in zip(q_cols, sel_es)',
+        replacement='                f"({e}) IS {mv_table}.{qc} COLLATE BINARY" for qc, e in zip(q_cols, sel_es)',
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeyKnownDefects."
+            "test_join_nocase_group_key_spelling_follows_parent_update"
         ),
     ),
 )
