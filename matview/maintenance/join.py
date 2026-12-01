@@ -1387,9 +1387,9 @@ class Tier1JoinMixin(MixinHost):
             # On MySQL proper (8.4/9.7), a multi-table UPDATE/DELETE joining
             # `mv_table` to a single-row/const derived table `__mv_delta` via
             # `=` enters `Item_equal` constant propagation (`Rows fetched
-            # before execution`); if locking `mv_table`'s const PK row fails
-            # with a retryable lock error (1213 deadlock / 1205 lock wait
-            # timeout), the cached trigger statement retains stale const-table
+            # before execution`); if the statement is aborted while locking
+            # `mv_table`'s const PK row (1213 deadlock, 1205 lock wait timeout,
+            # or KILL QUERY), the cached trigger statement retains stale const-table
             # state on that connection and its next retry silently becomes a
             # no-op (`ROW_COUNT() = 0`), corrupting the view. Using `<=>` keeps
             # the join out of `Item_equal` while still using `PRIMARY`
