@@ -1384,8 +1384,27 @@ class Tier1JoinMixin(MixinHost):
             base_t = j.table_name
             j_alias = j.alias
 
+            # On MySQL proper (8.4/9.7), a multi-table UPDATE/DELETE joining
+            # `mv_table` to a single-row/const derived table `__mv_delta` via
+            # `=` enters `Item_equal` constant propagation (`Rows fetched
+            # before execution`); if locking `mv_table`'s const PK row fails
+            # with a retryable lock error (1213 deadlock / 1205 lock wait
+            # timeout), the cached trigger statement retains stale const-table
+            # state on that connection and its next retry silently becomes a
+            # no-op (`ROW_COUNT() = 0`), corrupting the view. Using `<=>` keeps
+            # the join out of `Item_equal` while still using `PRIMARY`
+            # (`const`/`eq_ref`, single-row `X,REC_NOT_GAP` lock) and is
+            # semantically identical because every PK column of `mv_table` is
+            # `NOT NULL`. MariaDB does not have this bug and turns `<=>` on a
+            # derived-table join ON clause into a full `ALL` scan of `mv_table`,
+            # so MariaDB (and SQLite/PostgreSQL) keep `=`.
+            delta_eq = (
+                "<=>"
+                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)
+                else "="
+            )
             delta_pk_match = " AND ".join(
-                f"{mv_table}.{self._q(c)} = __mv_delta.{self._q(c)}" for c in pk_cols
+                f"{mv_table}.{self._q(c)} {delta_eq} __mv_delta.{self._q(c)}" for c in pk_cols
             )
             q_pk_cols_csv = ", ".join(self._q(c) for c in pk_cols)
 
@@ -1537,7 +1556,7 @@ class Tier1JoinMixin(MixinHost):
                 one_row_map_old = dict(zip(q_target_cols, one_row_old))
                 direct_minus = _substitute_delta_refs(ordered_minus, one_row_map_old)
                 direct_pk_match_old = " AND ".join(
-                    f"{mv_table}.{self._q(c)} = ({one_row_map_old[self._q(c)]})"
+                    f"{mv_table}.{self._q(c)} {delta_eq} ({one_row_map_old[self._q(c)]})"
                     for c in pk_cols
                 )
                 where_old_and = (
@@ -1648,7 +1667,7 @@ class Tier1JoinMixin(MixinHost):
                     if one_row_old is not None:
                         one_row_map_old = dict(zip(q_target_cols, one_row_old))
                         direct_pk_match_old = " AND ".join(
-                            f"{mv_table}.{self._q(c)} = ({one_row_map_old[self._q(c)]})"
+                            f"{mv_table}.{self._q(c)} {delta_eq} ({one_row_map_old[self._q(c)]})"
                             for c in pk_cols
                         )
                         where_old_and = (
@@ -1719,7 +1738,7 @@ class Tier1JoinMixin(MixinHost):
                         one_row_map_old = dict(zip(q_target_cols, one_row_old))
                         old_val_expr = one_row_map_old[q_col]
                         direct_pk_match_old = " AND ".join(
-                            f"{mv_table}.{self._q(c)} = ({one_row_map_old[self._q(c)]})"
+                            f"{mv_table}.{self._q(c)} {delta_eq} ({one_row_map_old[self._q(c)]})"
                             for c in pk_cols
                         )
                         if is_int_num_aff:
@@ -1814,7 +1833,7 @@ class Tier1JoinMixin(MixinHost):
                 if one_row_old is not None:
                     one_row_map_old = dict(zip(q_target_cols, one_row_old))
                     direct_pk_match_old = " AND ".join(
-                        f"{mv_table}.{self._q(c)} = ({one_row_map_old[self._q(c)]})" for c in pk_cols
+                        f"{mv_table}.{self._q(c)} {delta_eq} ({one_row_map_old[self._q(c)]})" for c in pk_cols
                     )
                     # Only a group whose stored spelling is the leaving row's can have gone stale.
                     was_old = " AND ".join(

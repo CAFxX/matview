@@ -2598,6 +2598,85 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         )
         self.assertEqual(tuple(p_uagg_ci.auxiliary_table_names), tuple(["__matview_stg_v_uagg_ci__t"]))
 
+    def test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper(self) -> None:
+        """MySQL proper must join `__mv_delta` using `<=>` (avoiding MySQL 8.4
+        cached-trigger `Item_equal` corruption on 1213/1205 retry), while
+        MariaDB and SQLite must keep `=` (MariaDB falls back to `ALL` table
+        scans on `<=>`)."""
+        schema = """
+        CREATE TABLE t1 (id INT PRIMARY KEY, k1 INT NOT NULL, amt INT NOT NULL, INDEX(k1));
+        CREATE TABLE t2 (k1 INT NOT NULL, k2 INT NOT NULL, w INT NOT NULL);
+        CREATE TABLE t3 (id INT PRIMARY KEY, k2 INT NOT NULL, grp INT NOT NULL, grp2 INT NOT NULL, ngrp INT NULL, INDEX(k2));
+        """
+        views = [
+            (
+                "3tbl_keyless_single_pk",
+                "CREATE VIEW v_j3 AS SELECT c.grp, COUNT(*) AS cnt, SUM(a.amt * b.w) AS s "
+                "FROM t1 a JOIN t2 b ON a.k1 = b.k1 JOIN t3 c ON b.k2 = c.k2 GROUP BY c.grp;",
+            ),
+            (
+                "3tbl_composite_pk",
+                "CREATE VIEW v_jc AS SELECT c.grp, c.grp2, COUNT(*) AS cnt "
+                "FROM t1 a JOIN t2 b ON a.k1 = b.k1 JOIN t3 c ON b.k2 = c.k2 GROUP BY c.grp, c.grp2;",
+            ),
+            (
+                "3tbl_global_agg",
+                "CREATE VIEW v_jg AS SELECT COUNT(*) AS cnt, SUM(a.amt * b.w) AS s "
+                "FROM t1 a JOIN t2 b ON a.k1 = b.k1 JOIN t3 c ON b.k2 = c.k2;",
+            ),
+            (
+                "3tbl_nullable_grp",
+                "CREATE VIEW v_jn AS SELECT c.ngrp, COUNT(*) AS cnt "
+                "FROM t1 a JOIN t2 b ON a.k1 = b.k1 JOIN t3 c ON b.k2 = c.k2 GROUP BY c.ngrp;",
+            ),
+            (
+                "2tbl_keyless",
+                "CREATE VIEW v_j2 AS SELECT b.k2, COUNT(*) AS cnt, SUM(a.amt) AS s "
+                "FROM t1 a JOIN t2 b ON a.k1 = b.k1 GROUP BY b.k2;",
+            ),
+        ]
+        for engine, expect_ns in (
+            ("mysql", True),
+            ("mysql:8.4", True),
+            ("mysql:9.7", True),
+            ("mariadb:10.11", False),
+            ("mariadb:11.8", False),
+            ("mariadb:12.3", False),
+            ("sqlite", False),
+        ):
+            for label, vsql in views:
+                with self.subTest(engine=engine, shape=label):
+                    plan = generate_materialized_view(
+                        schema, vsql, dialect=engine, ignore_limitations=True
+                    )
+                    all_trigs = "\n".join(plan.trigger_ddls)
+                    self.assertIn("__mv_delta", all_trigs)
+                    if expect_ns:
+                        self.assertIn("<=> __mv_delta.", all_trigs, all_trigs)
+                        self.assertNotIn(" = __mv_delta.", all_trigs, all_trigs)
+                    else:
+                        self.assertIn(" = __mv_delta.", all_trigs, all_trigs)
+                        self.assertNotIn("<=> __mv_delta.", all_trigs, all_trigs)
+
+            # 2-table unique-PK-lookup fast path (`direct_pk_match_old`, no `__mv_delta`):
+            # also uses `<=>` on MySQL proper and `=` on MariaDB/SQLite.
+            with self.subTest(engine=engine, shape="2tbl_unique_pk_lookup"):
+                plan_u2 = generate_materialized_view(
+                    schema,
+                    "CREATE VIEW v_u2 AS SELECT c.grp, COUNT(*) AS cnt, SUM(a.amt) AS s "
+                    "FROM t1 a JOIN t3 c ON a.k1 = c.id GROUP BY c.grp;",
+                    dialect=engine,
+                    ignore_limitations=True,
+                )
+                a_au = next(d for d in plan_u2.trigger_ddls if "__t1_au" in d)
+                self.assertNotIn("__mv_delta", a_au)
+                if expect_ns:
+                    self.assertIn("<=> (c.grp)", a_au, a_au)
+                    self.assertNotIn(" = (c.grp)", a_au, a_au)
+                else:
+                    self.assertIn(" = (c.grp)", a_au, a_au)
+                    self.assertNotIn("<=> (c.grp)", a_au, a_au)
+
 
 def detect_version_for(conn):
     from matview.connectivity import detect_engine_version

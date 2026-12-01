@@ -1368,6 +1368,36 @@ MUTANTS = (
             "test_mysql_generated_index_key_diagnostic_offline"
         ),
     ),
+    Mutant(
+        name="mysql-join-delta-match-uses-eq-instead-of-nullsafe-eq",
+        source_path="matview/maintenance/join.py",
+        original='                "<=>"\n                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)',
+        replacement='                "="\n                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
+        ),
+    ),
+    Mutant(
+        name="mariadb-join-delta-match-uses-nullsafe-eq-causing-table-scan",
+        source_path="matview/maintenance/join.py",
+        original='                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)',
+        replacement='                if (self.dialect == Dialect.MYSQL)',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
+        ),
+    ),
+    Mutant(
+        name="mysql-join-direct-pk-match-uses-eq-instead-of-nullsafe-eq",
+        source_path="matview/maintenance/join.py",
+        original='                direct_pk_match_old = " AND ".join(\n                    f"{mv_table}.{self._q(c)} {delta_eq} ({one_row_map_old[self._q(c)]})"\n                    for c in pk_cols\n                )',
+        replacement='                direct_pk_match_old = " AND ".join(\n                    f"{mv_table}.{self._q(c)} = ({one_row_map_old[self._q(c)]})"\n                    for c in pk_cols\n                )',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
+        ),
+    ),
 )
 
 
