@@ -2044,6 +2044,8 @@ _NN_VIEWS = (
     ViewDef("v_xn_sn", "SELECT g, SUM(v) AS s FROM xn GROUP BY g"),
     ViewDef("v_xn_un", "SELECT g, SUM(v) AS s FROM "
             "(SELECT g, v FROM xn UNION ALL SELECT g, v FROM xnb) AS u GROUP BY g"),
+    ViewDef("v_xn_j", "SELECT xnb.id, SUM(xn.v) AS s, AVG(xn.v) AS a, COUNT(*) AS c "
+            "FROM xn JOIN xnb ON xn.g = xnb.g GROUP BY xnb.id", join=True),
 )
 
 

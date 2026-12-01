@@ -2827,3 +2827,55 @@ def test_union_all_aggregate_with_join_or_column_list_matches_native_view(make_e
     env.check("insert and join-filter update")
     env.execute("DELETE FROM ja WHERE id = 1")
     env.check("delete")
+
+
+@pytest.mark.parametrize("target", _params())
+def test_join_nonnull_aggregate_count_reuse_matches_native_view(make_env, target: Target) -> None:
+    """Join SUM/AVG reuse the joined-row count only for a plain NOT NULL column
+    of an inner/cross join graph; nullable columns keep a counter, and an outer
+    join (whose null-extended side is NULL despite NOT NULL) stays exact."""
+    env = make_env(target, views=[], schema_sql=[
+        "CREATE TABLE jf (id INT NOT NULL PRIMARY KEY, g INT NOT NULL, x INT NOT NULL, n INT)",
+        "CREATE TABLE jd (g INT NOT NULL PRIMARY KEY, name VARCHAR(20) NOT NULL, w INT NOT NULL)",
+    ], seed=False)
+    env.execute("INSERT INTO jf (id, g, x, n) VALUES (1, 1, 10, NULL), (2, 1, 5, 3), (3, 2, 7, NULL), (4, 9, 1, 1)")
+    env.execute("INSERT INTO jd (g, name, w) VALUES (1, 'a', 2), (2, 'b', 4), (3, 'a', 6)")
+    env.commit()
+    reused = ViewDef(
+        "v_jn_nn",
+        "SELECT jd.name, SUM(jf.x) AS s, AVG(x) AS a, SUM(jd.w) AS sw, COUNT(*) AS c "
+        "FROM jf JOIN jd ON jf.g = jd.g GROUP BY jd.name",
+        join=True,
+    )
+    nullable = ViewDef(
+        "v_jn_null",
+        "SELECT jd.name, SUM(jf.n) AS s, AVG(jf.n) AS a, COUNT(*) AS c "
+        "FROM jf JOIN jd ON jf.g = jd.g GROUP BY jd.name",
+        join=True,
+    )
+    outer = ViewDef(
+        "v_jn_outer",
+        "SELECT jf.g, SUM(jd.w) AS s, AVG(jd.w) AS a, COUNT(*) AS c "
+        "FROM jf LEFT JOIN jd ON jf.g = jd.g GROUP BY jf.g",
+        join=True,
+    )
+    _register_after_seed(env, [reused, nullable, outer])
+    assert not _counter_columns(env, reused.name)
+    if target.family != "mysql":
+        # MySQL/MariaDB maintain a join SUM/AVG by native post-lock recomputation
+        # and keep no non-NULL counters at all (measured natively on MySQL 8.4).
+        assert _counter_columns(env, nullable.name)
+    env.check("initial join non-NULL counter reuse")
+    env.execute("INSERT INTO jf (id, g, x, n) VALUES (5, 3, 20, NULL), (6, 8, 2, NULL)")
+    env.check("insert into reused-count join and an unmatched row")
+    env.execute("INSERT INTO jd (g, name, w) VALUES (8, 'b', 1)")
+    env.rollback()
+    env.check("rolled-back dimension insert")
+    env.execute("UPDATE jf SET g = 2, n = NULL WHERE id = 2")
+    env.check("move joined row and retract a nullable value")
+    env.execute("UPDATE jd SET name = 'b', w = 9 WHERE g = 1")
+    env.check("move a dimension row between groups")
+    env.execute("DELETE FROM jd WHERE g = 2")
+    env.check("delete a dimension row (outer join null-extends)")
+    env.execute("DELETE FROM jf WHERE g IN (1, 3)")
+    env.check("delete fact rows emptying groups")
