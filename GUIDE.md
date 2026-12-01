@@ -788,8 +788,10 @@ Support levels used here:
   register matview views from a connection with such an extension loaded (no
   CLI yet; Python API only, see [docs/internal-api.md](docs/internal-api.md)).
   "Accepted" means "conforms on the probe inputs" (1..5, one value, no value,
-  and 0.1, 0.2, 0.3), not "bit-exact": SQLite VAR/STDDEV maintenance is not yet
-  bit-exact on arbitrary data. See
+  0.1, 0.2, 0.3, and 0.1, 0.2, 0.4, which also flags the textbook two-pass
+  floating-point evaluation) to matview's correctly rounded rational definition
+  of SQLite `VAR_*`/`STDDEV_*` (see the SQLite bullet under Known limitations),
+  not "bit-exact": no finite probe proves correct rounding. See
   [sqlean Native Statistical Aggregates (MVs Diverge From sqlean's Own VAR/STDDEV)](TODO.md).
   Products not listed in the matrix (for example other PostgreSQL or MySQL
   forks) are untested.
@@ -1460,19 +1462,20 @@ views, each key value is mapped to a canonical text by a per-view function
   every write (`full refresh of the original query`). Both use the code
   `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`; `NO ACTION`/`RESTRICT` FKs keep plain
   incremental maintenance.
-- SQLite: `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP` (also with `DISTINCT`
-  or `FILTER`) are **usually not correctly rounded**: over ordinary two-decimal
-  data the stored double differs from the exact variance rounded once in the
-  last bits (measured: 3000 rows in 499 groups, `VAR_POP`/`VAR_SAMP`/
-  `STDDEV_SAMP(DISTINCT x)` differ in 363/368/286 groups, about 73%;
-  non-`DISTINCT` in 285/292/206). SQLite has no native variance aggregate, so
-  there is no engine "live view" for them: the result is matview's own
-  definition (shifted binary64 sums; `STDDEV` takes the square root of the
-  already rounded variance). This is the common case, not an edge case: it is
-  verified bit-for-bit only where no intermediate rounding occurs (dyadic
-  inputs with 0, 1, 2 or 4 distinct values), see
-  [Make SQLite VAR/STDDEV Correctly Rounded (exact against a rational reference)](TODO.md).
-  `BIT_*`/`BOOL_*` and the `NULL`/empty-group behaviour are exact.
+- SQLite: `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP` (including `DISTINCT`
+  and `FILTER`) are **correctly rounded** against the exact rational variance of
+  the exact SQLite row values (exact 64-bit `INTEGER` and exact binary64 `REAL`,
+  using multi-limb base-2^26 accumulation, exact binary division, and exact
+  54-bit integer square root for `STDDEV` with a single IEEE-754
+  round-to-nearest-even conversion, so there is no intermediate rounding and no
+  `STDDEV` double rounding, and no `SQRT()` math extension is required). SQLite
+  has no built-in variance aggregate, so this exact rational definition is
+  matview's own contract (and connections that define a non-standard `VAR_*`/
+  `STDDEV_*` function, such as sqlean's `stats`, are refused at registration).
+  Every change recomputes the affected group's statistic from its base rows (a
+  cost proportional to the group size; see
+  [SQLite VAR/STDDEV: O(1) Exact Incremental Maintenance (replace per-group recompute)](TODO.md)).
+  `BIT_*`/`BOOL_*` and the `NULL`/empty-group/`+-Inf` behaviour are exact.
 - PostgreSQL and MySQL/MariaDB: integer and `DECIMAL`/`NUMERIC` `SUM`/`AVG`
   (and PostgreSQL `VAR`/`STDDEV` of them, computed in `NUMERIC`) are
   maintained exactly (PostgreSQL sums of variable-scale `NUMERIC` are
@@ -1538,12 +1541,11 @@ views, each key value is mapped to a canonical text by a per-view function
     405.0 MiB (exact: 9.3); every pooled connection keeps its own copy. Keep
     such views per source table to a handful
     ([Share Float-Recompute Triggers Per Table on MySQL/MariaDB](TODO.md)).
-- The differential tests compare every column exactly, except `VAR_*`/
-  `STDDEV_*` on SQLite (a small error budget: SQLite has no native variance
-  aggregate, and the reference is a Python function; on libSQL, which cannot
-  register that function, VAR/STDDEV views have no live view and are excluded
-  from the differential by name; the maintained value is not yet correctly
-  rounded, see [Make SQLite VAR/STDDEV Correctly Rounded (exact against a rational reference)](TODO.md)), and except the
+- The differential tests compare every column exactly (including `VAR_*`/
+  `STDDEV_*` on SQLite, which are compared bit-for-bit against the exact
+  rational reference with zero tolerance; on libSQL, which cannot register a
+  live statistical UDF, `VAR_*`/`STDDEV_*` views have no live view and are
+  excluded from the differential by name), except the
   floating-point aggregate columns of opted-in views, whose values are not
   compared at all (only NULL-ness and type); exactness of the opt-in is only
   asserted under the pinned plans above.
