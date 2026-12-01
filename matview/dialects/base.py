@@ -5230,13 +5230,55 @@ class DialectBaseMixin(MixinHost):
         if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL) or not self._effective_group_by_exprs:
             return False
         try:
-            return any(
-                self._key_spelling_sensitive(self._key_class_for_key(it.raw_expr))
-                for it in self._working_select_items
-                if not it.is_aggregate
-            )
+            return any(self._key_item_spelling_sensitive(it) for it in self._working_select_items if not it.is_aggregate)
         except UnsupportedMaterializedViewError:
             return False
+
+    def _mysql_signed_zero_type(self, key_type: Optional[str]) -> bool:
+        """MySQL (not MariaDB, which stores and returns -0e0 as +0): ``key_type`` is
+        approximate numeric, so +0 and -0 are one group key the server returns in
+        two representations."""
+        if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB or not key_type:
+            return False
+        try:
+            dt = sqlglot_exp.DataType.build(key_type, dialect=_sqlglot_dialect(self.dialect))
+        except (sqlglot.errors.SqlglotError, ValueError):
+            return False
+        return dt.this in self._MYSQL_KEY_APPROX_TYPES
+
+    def _key_expr_signed_zero(self, expr: str, resolve: key_collation.ColumnResolver) -> bool:
+        """``_mysql_signed_zero_type`` of a key expression of one branch: a column's
+        declared type, or the inferred type of any other expression."""
+        if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB:
+            return False
+        try:
+            node = parse_sql_ast(expr, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            node = None
+        col = resolve(node) if isinstance(node, sqlglot_exp.Column) else None
+        key_type = col.data_type if col is not None else self._infer_ast_expr_storage_type(expr)
+        return self._mysql_signed_zero_type(key_type)
+
+    def _key_item_spelling_sensitive(self, item: SelectItem) -> bool:
+        """True when the displayed value of a (non-aggregate) key column can differ
+        between rows its GROUP BY / DISTINCT merges, so it must stay one some member
+        row currently has (refreshed from the survivors when the supplying row
+        leaves): a collation with spelling variants, or a MySQL FLOAT/DOUBLE key
+        (+0 and -0). The key's type is its view-output type (see
+        ``_group_key_output_types``)."""
+        if self._key_spelling_sensitive(self._key_class_for_key(item.raw_expr)):
+            return True
+        if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB:
+            return False
+        key_types = self._group_key_output_types() or ()
+        alias = item.alias.lower()
+        for g, t in zip(self._effective_group_by_exprs, key_types):
+            if self._group_col_alias(g).lower() == alias:
+                return self._mysql_signed_zero_type(t)
+        c_def = self._lookup_col_def(item.raw_expr)
+        return self._mysql_signed_zero_type(
+            self._normalize_dialect_type(c_def.data_type) if c_def is not None else self._infer_expr_storage_type_or_none(item)
+        )
 
     def _key_collation_fallback_reason(self, strategy: MaintenanceStrategy, mode: str) -> Optional[str]:
         """Why the view cannot keep its collation-sensitive keys exact under the
@@ -5332,13 +5374,19 @@ class DialectBaseMixin(MixinHost):
                         )
                 if (cp.kind, cp.collation) != (cn.kind, cn.collation):
                     return f"{label}: a column name is declared differently by several tables of the view"
-                if label not in argument_labels and self._key_spelling_sensitive(cp) and not (
-                    strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA
-                    or (strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and mode in ("single", "join", "union_all_agg", "distinct"))
-                ):
+                keeps_member_value = strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA or (
+                    strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and mode in ("single", "join", "union_all_agg", "distinct")
+                )
+                if label not in argument_labels and self._key_spelling_sensitive(cp) and not keeps_member_value:
                     return (
                         f"{label}: values equal under its collation can be spelled differently, and the "
                         f"displayed spelling must stay one some member row has, which this maintenance mode "
+                        f"({mode}) does not keep up when the row supplying it leaves"
+                    )
+                if label not in argument_labels and not keeps_member_value and self._key_expr_signed_zero(expr, res_proper):
+                    return (
+                        f"{label}: MySQL returns the FLOAT/DOUBLE value zero as +0 or -0, which compare equal, "
+                        f"and the displayed one must stay one some member row has, which this maintenance mode "
                         f"({mode}) does not keep up when the row supplying it leaves"
                     )
                 classes.append(cp)
@@ -5884,7 +5932,100 @@ class DialectBaseMixin(MixinHost):
             return "VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
         return "TEXT"
 
-    def _canonical_group_pk_expr(self, group_exprs: Sequence[str], *, collation_aware: bool = True) -> str:
+    _MYSQL_KEY_DECIMAL_TYPES = frozenset({sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL})
+    _MYSQL_KEY_APPROX_TYPES = frozenset(
+        {sqlglot_exp.DataType.Type.FLOAT, sqlglot_exp.DataType.Type.DOUBLE, sqlglot_exp.DataType.Type.UDOUBLE}
+    )
+    # sqlglot's MySQL dialect reads TIMESTAMP as TIMESTAMPTZ (an absolute instant).
+    _MYSQL_KEY_INSTANT_TYPES = frozenset(
+        {
+            sqlglot_exp.DataType.Type.TIMESTAMP,
+            sqlglot_exp.DataType.Type.TIMESTAMPTZ,
+            sqlglot_exp.DataType.Type.TIMESTAMPLTZ,
+        }
+    )
+
+    def _group_key_output_types(self) -> Optional[Tuple[Optional[str], ...]]:
+        """MySQL/MariaDB: the view-output type of each group key, aligned with
+        ``_effective_group_by_exprs``: the type its backing column is declared with
+        (``None`` where it is not modelled). A UNION ALL aggregate supplies the
+        types widened across its branches (``LogicalIR.group_key_types``), because
+        each branch's own column type is not the type the view groups in. None on
+        the other engines (their key texts do not take types)."""
+        if self.dialect != Dialect.MYSQL:
+            return None
+        override = self._group_key_types_override
+        if override is not None:
+            return override
+        out: List[Optional[str]] = []
+        for g in self._effective_group_by_exprs:
+            c_def = self._lookup_col_def(g)
+            if c_def is not None:
+                out.append(self._normalize_dialect_type(c_def.data_type))
+            else:
+                out.append(
+                    self._infer_expr_storage_type_or_none(
+                        SelectItem(raw_expr=g, alias=self._group_col_alias(g), is_aggregate=False)
+                    )
+                )
+        return tuple(out)
+
+    def _mysql_typed_key_value(self, expr: str, key_type: Optional[str]) -> Optional[str]:
+        """MySQL/MariaDB: ``expr`` rewritten so that its character cast is the same
+        text exactly when ``GROUP BY`` / ``DISTINCT`` over the key's output type
+        ``key_type`` considers two values equal; None when the plain character cast
+        already is (integers, dates, bit strings, ...) or the type is unknown.
+
+        ``CAST(... AS CHAR)`` renders a value in the type of the expression it is
+        applied to, which differs between the branches feeding one key (each UNION
+        ALL branch's trigger sees its own column) and does not fold IEEE signed
+        zero. So the value is first brought into one representation of the output
+        type: exact numerics to ``DECIMAL(65, <output scale>)`` (the output scale
+        is the widest branch scale, so the cast never rounds; precision 65 never
+        clips), approximate numerics to ``DOUBLE`` plus ``0e0`` (exact widening of
+        FLOAT, and ``-0 + 0 = +0`` folds the two zeros), DATETIME/TIME to fractional
+        precision 6, and TIMESTAMP to its UNIX epoch at precision 6 (the instant,
+        independent of the session time zone the trigger runs in)."""
+        if not key_type:
+            return None
+        try:
+            dt = sqlglot_exp.DataType.build(key_type, dialect=_sqlglot_dialect(self.dialect))
+        except (sqlglot.errors.SqlglotError, ValueError):
+            return None
+        t = dt.this
+        if t in self._MYSQL_KEY_DECIMAL_TYPES:
+            params = dt.expressions
+            scale = 0
+            if len(params) >= 2 and isinstance(params[1], sqlglot_exp.DataTypeParam):
+                try:
+                    scale = int(params[1].this.name)
+                except ValueError:
+                    return None
+            return f"CAST({expr} AS DECIMAL(65, {scale}))"
+        if t in self._MYSQL_KEY_APPROX_TYPES:
+            return f"(({expr}) + 0e0)"
+        if t == sqlglot_exp.DataType.Type.DATETIME:
+            return f"CAST({expr} AS DATETIME(6))"
+        if t == sqlglot_exp.DataType.Type.TIME:
+            return f"CAST({expr} AS TIME(6))"
+        if t in self._MYSQL_KEY_INSTANT_TYPES:
+            return f"CAST(UNIX_TIMESTAMP({expr}) AS DECIMAL(65, 6))"
+        return None
+
+    def _canonical_group_pk_expr(
+        self,
+        group_exprs: Sequence[str],
+        *,
+        collation_aware: bool = True,
+        key_types: Optional[Sequence[Optional[str]]] = None,
+    ) -> str:
+        """Canonical text of a (nullable) group key, used as the backing table's
+        ``__mv_pk``. ``collation_aware`` keys compare like the engine's GROUP BY /
+        DISTINCT; without it every distinct representation stays distinct (bag
+        projections). ``key_types`` (MySQL/MariaDB, aligned with ``group_exprs``) are
+        the view-output types of the keys, used to give equal non-character values
+        one text across all the expressions that feed a key (see
+        ``_mysql_typed_key_value``)."""
         def _clean_pk_arg(e: str) -> str:
             s = e.strip()
             if not s:
@@ -5920,13 +6061,26 @@ class DialectBaseMixin(MixinHost):
                     pg_parts.append(f"{fn}({e})")
             return f"ROW({', '.join(pg_parts)})::TEXT"
         elif self.dialect == Dialect.MYSQL:
+            if key_types is not None and len(key_types) != len(cleaned_exprs):
+                raise ValueError(
+                    f"internal error: {len(key_types)} key types for {len(cleaned_exprs)} group key expressions"
+                )
             parts = []
-            for e in cleaned_exprs:
+            for i, e in enumerate(cleaned_exprs):
                 # Character key: values that compare equal under the expression's
                 # collation must share one key text (see _mysql_text_key_part).
                 text_part = self._mysql_text_key_part(e) if collation_aware else None
+                typed = (
+                    self._mysql_typed_key_value(e, key_types[i])
+                    if collation_aware and text_part is None and key_types is not None
+                    else None
+                )
                 if text_part is not None:
                     parts.append(text_part)
+                elif typed is not None:
+                    # A numeric/temporal rendering never contains the '|' separator,
+                    # so it needs no length prefix.
+                    parts.append(f"IF({e} IS NULL, 'N', CONCAT('V', CAST({typed} AS CHAR CHARACTER SET utf8mb4)))")
                 else:
                     parts.append(
                         f"IF({e} IS NULL, 'N', CONCAT('V', OCTET_LENGTH(CAST({e} AS CHAR CHARACTER SET utf8mb4)), ':', CAST({e} AS CHAR CHARACTER SET utf8mb4)))"
@@ -5935,7 +6089,11 @@ class DialectBaseMixin(MixinHost):
         return " || '|' || ".join(self._sqlite_canonical_pk_term(e) for e in cleaned_exprs)
 
     def _group_by_exprs_for_query(
-        self, group_exprs: Sequence[str], include_canonical_pk: bool = True
+        self,
+        group_exprs: Sequence[str],
+        include_canonical_pk: bool = True,
+        *,
+        key_types: Optional[Sequence[Optional[str]]] = None,
     ) -> List[str]:
         def _clean_grp(g: str) -> str:
             s = g.strip()
@@ -5956,7 +6114,7 @@ class DialectBaseMixin(MixinHost):
                 for g in cleaned
             )
         ):
-            return [self._canonical_group_pk_expr(cleaned), *cleaned]
+            return [self._canonical_group_pk_expr(cleaned, key_types=key_types), *cleaned]
         return list(cleaned)
 
     def _group_col_alias(self, g_expr: str) -> str:

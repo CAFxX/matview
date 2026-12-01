@@ -152,6 +152,20 @@ class Tier1UnionAllAggMixin(MixinHost):
         # column types across all UNION ALL branches (aligned positionally).
         first_b = branch_specs[0]
         merged_ctx = self._union_all_common_ctx(branch_specs)
+        # The type each group key is grouped in: widened across the branches (the
+        # backing column's type), not the type of any one branch's column. Every
+        # branch encodes its key text in it, so equal keys from different branches
+        # share one text (MySQL/MariaDB; see _mysql_typed_key_value).
+        uall_key_types: Optional[Tuple[Optional[str], ...]] = (
+            tuple(
+                merged_ctx._infer_expr_storage_type_or_none(
+                    SelectItem(raw_expr=g, alias=self._group_col_alias(g), is_aggregate=False)
+                )
+                for g in grp_exprs
+            )
+            if self.dialect == Dialect.MYSQL
+            else None
+        )
 
         non_agg_aliases_lower = {
             item.alias.lower() for item in work_items if not item.is_aggregate
@@ -416,7 +430,7 @@ class Tier1UnionAllAggMixin(MixinHost):
             select_exprs.append("1")
         elif has_nullable_grp:
             target_cols.append("__mv_pk")
-            select_exprs.append(self._canonical_group_pk_expr(grp_exprs))
+            select_exprs.append(self._canonical_group_pk_expr(grp_exprs, key_types=uall_key_types))
 
         seen_hidden: Set[str] = set()
         for g_expr in grp_exprs:
@@ -453,7 +467,9 @@ class Tier1UnionAllAggMixin(MixinHost):
         )
 
         w_sql = f"\nWHERE {self.view.where_clause}" if self.view.where_clause else ""
-        grp_for_q = self._group_by_exprs_for_query(grp_exprs, include_canonical_pk=has_nullable_grp)
+        grp_for_q = self._group_by_exprs_for_query(
+            grp_exprs, include_canonical_pk=has_nullable_grp, key_types=uall_key_types
+        )
         g_sql = f"\nGROUP BY {', '.join(grp_for_q)}" if grp_for_q else ""
 
         sel_kw = merged_ctx._mysql_groupby_select_keyword()
@@ -686,6 +702,7 @@ class Tier1UnionAllAggMixin(MixinHost):
                     ),
                     uall_orig_item_map=MappingProxyType(orig_item_map),
                     view=branch_view,
+                    group_key_types=uall_key_types,
                 )
 
                 plus_b = branch_ctx._build_plus_delta_statements(

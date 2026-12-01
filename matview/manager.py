@@ -160,7 +160,11 @@ from .sql_frontend import (
 #     instead of recomputing the group after a retraction.
 # 28: MySQL multi-source (join) triggers reject READ COMMITTED writes.
 # 29: MySQL join triggers match backing rows with `<=>` (cached-trigger retry corruption).
-MATVIEW_GENERATOR_VERSION = "29"
+# 30: MySQL/MariaDB nullable group-key text encodes non-character keys in the
+#     view-output type (UNION ALL / set-operation widened types, IEEE signed
+#     zero folded, DATETIME/TIME at precision 6, TIMESTAMP as its epoch); MySQL
+#     FLOAT/DOUBLE keys refresh their shown +0/-0 from surviving members.
+MATVIEW_GENERATOR_VERSION = "30"
 
 
 def _definition_digest(select_sql: str) -> str:

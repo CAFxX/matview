@@ -421,6 +421,10 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         return self._context.ir.uall_grp_alias_map
 
     @property
+    def _group_key_types_override(self) -> Optional[Tuple[Optional[str], ...]]:
+        return self._context.ir.group_key_types
+
+    @property
     def _uall_orig_item_map(self) -> Mapping[int, SelectItem]:
         if self._context.ir.uall_orig_item_map is not None:
             return self._context.ir.uall_orig_item_map

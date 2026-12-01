@@ -453,7 +453,7 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
 
         original = DialectBaseMixin._canonical_group_pk_expr
         DialectBaseMixin._canonical_group_pk_expr = (  # type: ignore[method-assign]
-            lambda self, group_exprs, *, collation_aware=True: original(self, group_exprs, collation_aware=False)
+            lambda self, group_exprs, *, collation_aware=True, key_types=None: original(self, group_exprs, collation_aware=False)
         )
         try:
             failures = self._distinct_failures(seeds=3, steps=30)
@@ -1312,7 +1312,7 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
         self.assertIn("shows a spelling no member row has", str(stale.exception))
         canon = DialectBaseMixin._canonical_group_pk_expr
         DialectBaseMixin._canonical_group_pk_expr = (  # type: ignore[method-assign]
-            lambda self, group_exprs, *, collation_aware=True: canon(self, group_exprs, collation_aware=False)
+            lambda self, group_exprs, *, collation_aware=True, key_types=None: canon(self, group_exprs, collation_aware=False)
         )
         try:
             with self.assertRaises(AssertionError) as split:
@@ -1347,6 +1347,433 @@ class TestMariaDBUnsoundWeightCollations(unittest.TestCase):
             with self.subTest(collation=name):
                 self.assertFalse(key_collation.mysql_collation_has_unsound_weights(name))
 
+
+def _mysql_key_parts(sql: str) -> List[Any]:
+    """The per-key parts of every ``CONCAT_WS('|', ...)`` group-key text in ``sql``
+    (a trigger, populate or backfill statement), each parsed with sqlglot. The key
+    texts are located with sqlglot's MySQL tokenizer (balanced parentheses)."""
+    import sqlglot
+    from sqlglot.tokens import TokenType
+
+    toks = sqlglot.Dialect.get_or_raise("mysql").tokenize(sql)
+    parts: List[Any] = []
+    for i, tok in enumerate(toks):
+        if tok.text.upper() != "CONCAT_WS" or i + 1 >= len(toks) or toks[i + 1].token_type != TokenType.L_PAREN:
+            continue
+        depth = 0
+        end = i + 1
+        for end in range(i + 1, len(toks)):
+            if toks[end].token_type == TokenType.L_PAREN:
+                depth += 1
+            elif toks[end].token_type == TokenType.R_PAREN:
+                depth -= 1
+                if depth == 0:
+                    break
+        node = sqlglot.parse_one(sql[tok.start : toks[end].end + 1], read="mysql")
+        parts.extend(node.expressions[1:])  # after the '|' separator
+    return parts
+
+
+def _typed_key_value(part: Any) -> Any:
+    """``v`` of a typed key part ``IF(k IS NULL, 'N', CONCAT('V', CAST(v AS CHAR ...)))``."""
+    from sqlglot import exp
+
+    assert isinstance(part, exp.If), part.sql("mysql")
+    assert part.args["true"].name == "N", part.sql("mysql")
+    concat = part.args["false"]
+    assert isinstance(concat, exp.Concat) and len(concat.expressions) == 2, part.sql("mysql")
+    assert concat.expressions[0].name == "V", part.sql("mysql")
+    rendered = concat.expressions[1]
+    assert isinstance(rendered, exp.Cast), part.sql("mysql")
+    return rendered.this.unnest()
+
+
+class TestNumericKeyEncodingOffline(unittest.TestCase):
+    """MySQL/MariaDB nullable group keys are encoded in the view-output type of the
+    key in every statement that writes or matches a key (each UNION ALL branch's
+    triggers, the initial population, the backfill), so equal keys get one text.
+    The native proof is TestMysqlNumericGroupKeys."""
+
+    UNION_DEC = (
+        "CREATE TABLE a (id INT PRIMARY KEY, k DECIMAL(10,2));"
+        "CREATE TABLE b (id INT PRIMARY KEY, k DECIMAL(10,4));"
+    )
+
+    @staticmethod
+    def _all_key_parts(plan: Any) -> List[Any]:
+        from matview.logical_ir import GROUP_KEY_PLACEHOLDERS
+
+        sqls = [*plan.trigger_ddls, *plan.initial_populate_sqls]
+        spec = plan.incremental_backfill_spec
+        if spec is not None:
+            sqls.extend(t.replace(GROUP_KEY_PLACEHOLDERS, "?") for t in spec.chunk_sql_templates)
+        return [p for s in sqls for p in _mysql_key_parts(s)]
+
+    def _assert_every_key(self, plan: Any, check: Any, min_parts: int) -> None:
+        from sqlglot import exp
+
+        parts = self._all_key_parts(plan)
+        self.assertGreaterEqual(len(parts), min_parts)
+        records = set()
+        for part in parts:
+            value = _typed_key_value(part)
+            check(value)
+            records.add(next(value.find_all(exp.Column)).table.upper())
+        # Keys are written from NEW rows, matched from OLD rows and populated from
+        # the base rows: each of them in the output type.
+        self.assertTrue({"NEW", "OLD", ""} <= records, records)
+
+    def test_union_all_branches_encode_decimal_keys_at_the_widened_scale(self) -> None:
+        from sqlglot import exp
+
+        def check(value: Any) -> None:
+            self.assertIsInstance(value, exp.Cast)
+            self.assertEqual(value.to.this, exp.DataType.Type.DECIMAL)
+            self.assertEqual([p.this.name for p in value.to.expressions], ["65", "4"])  # DECIMAL(12,4) output
+
+        view = "SELECT k, COUNT(*) AS n FROM (SELECT k FROM a UNION ALL SELECT k FROM b) AS u GROUP BY k"
+        for engine in ("mysql:8.4", "mariadb:11.8"):
+            with self.subTest(engine=engine):
+                plan = TestPlanOffline._plan(engine, self.UNION_DEC, view)
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                self._assert_every_key(plan, check, min_parts=6)
+
+    def test_union_all_branches_encode_datetime_keys_at_full_precision(self) -> None:
+        from sqlglot import exp
+
+        def check(value: Any) -> None:
+            self.assertIsInstance(value, exp.Cast)
+            self.assertEqual(value.to.this, exp.DataType.Type.DATETIME)
+            self.assertEqual([p.this.name for p in value.to.expressions], ["6"])
+
+        schema = (
+            "CREATE TABLE a (id INT PRIMARY KEY, d DATETIME(3));"
+            "CREATE TABLE b (id INT PRIMARY KEY, d DATETIME(6));"
+        )
+        view = "SELECT d, COUNT(*) AS n FROM (SELECT d FROM a UNION ALL SELECT d FROM b) AS u GROUP BY d"
+        self._assert_every_key(TestPlanOffline._plan("mysql:8.4", schema, view), check, min_parts=6)
+
+    def test_approximate_keys_fold_signed_zero(self) -> None:
+        from sqlglot import exp
+
+        def check(value: Any) -> None:
+            self.assertIsInstance(value, exp.Add)
+            zero = value.expression
+            self.assertIsInstance(zero, exp.Literal)
+            self.assertEqual(float(zero.name), 0.0)
+            self.assertIsInstance(value.this.unnest(), exp.Column)
+
+        schema = "CREATE TABLE a (id INT PRIMARY KEY, k DOUBLE, f FLOAT, x INT);"
+        for view in (
+            "SELECT k, COUNT(*) AS n FROM a GROUP BY k",
+            "SELECT k, f, COUNT(DISTINCT x) AS n FROM a GROUP BY k, f",
+        ):
+            for engine in ("mysql:8.4", "mariadb:11.8"):
+                with self.subTest(engine=engine, view=view):
+                    self._assert_every_key(TestPlanOffline._plan(engine, schema, view), check, min_parts=4)
+
+    def test_set_operation_rows_are_keyed_in_the_widened_type(self) -> None:
+        from sqlglot import exp
+
+        def check(value: Any) -> None:
+            self.assertIsInstance(value, exp.Cast)
+            self.assertEqual([p.this.name for p in value.to.expressions], ["65", "4"])
+
+        for op in ("UNION", "INTERSECT"):
+            with self.subTest(op=op):
+                plan = TestPlanOffline._plan("mysql:8.4", self.UNION_DEC, f"SELECT k FROM a {op} SELECT k FROM b")
+                self._assert_every_key(plan, check, min_parts=4)
+
+
+def _exact_cell(v: Any) -> Tuple[str, Any]:
+    """A value compared exactly: floats bit for bit, decimals by sign/digits/exponent."""
+    import struct
+    from decimal import Decimal
+
+    if isinstance(v, float):
+        return ("float", struct.pack(">d", v).hex())
+    if isinstance(v, Decimal):
+        return ("decimal", v.as_tuple())
+    return (type(v).__name__, v)
+
+
+@unittest.skipUnless(_mysql_dsn(), "MYSQL_DSN not set (native MySQL/MariaDB only)")
+class TestMysqlNumericGroupKeys(unittest.TestCase):
+    """Native MySQL/MariaDB: numeric and temporal group keys that GROUP BY considers
+    equal (IEEE -0 and +0; DECIMAL, DATETIME, TIME and INT/DECIMAL values from UNION
+    ALL branches of different scale / precision; one TIMESTAMP instant written from
+    sessions in different time zones) form one materialized group, and values it
+    keeps apart (FLOAT 0.1 widened to DOUBLE next to DOUBLE 0.1) stay apart.
+
+    Oracle: the original SELECT on the same database, compared as a multiset with
+    floats bit for bit and decimals by digits and exponent, plus the column types
+    the server reports for both, after the initial population and every INSERT,
+    UPDATE, DELETE and ROLLBACK. A group whose members all have one representation
+    must show it exactly. A group holding both +0 and -0 shows the value of the row
+    the live query scans first; these tests keep that row the one the group was
+    created with or refreshed from (otherwise the result is scan-order dependent:
+    test_mixed_signed_zero_group_shows_the_first_scanned_row)."""
+
+    _conn_args: Dict[str, Any]
+    is_mariadb: bool
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import pymysql
+
+        parsed = urlparse(_mysql_dsn() or "")
+        cls._conn_args = dict(
+            host=parsed.hostname or "127.0.0.1",
+            port=parsed.port or 3306,
+            user=parsed.username or "root",
+            password=parsed.password or "",
+            database=parsed.path.lstrip("/") or None,
+            charset="utf8mb4",
+            autocommit=False,
+        )
+        cls._pymysql = pymysql
+        probe = pymysql.connect(**cls._conn_args)
+        try:
+            cur = probe.cursor()
+            cur.execute("SELECT VERSION()")
+            cls.is_mariadb = "mariadb" in str(cur.fetchone()[0]).lower()
+        finally:
+            probe.close()
+
+    def setUp(self) -> None:
+        self.conn = self._pymysql.connect(**self._conn_args)
+        self.cur = self.conn.cursor()
+        # ignore_limitations only overrides the TRUNCATE notice (MySQL has no TRUNCATE
+        # trigger); the result guarantee stays exact.
+        self.mgr = MaterializedViewManager(self.conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+        self.views: Dict[str, str] = {}
+        self.plans: Dict[str, Any] = {}
+
+    def tearDown(self) -> None:
+        self.conn.rollback()
+        for name in self.views:
+            try:
+                self.mgr.drop_view(name)
+            except Exception:
+                pass
+        for tbl in ("nk_a", "nk_b"):
+            self.cur.execute(f"DROP TABLE IF EXISTS {tbl}")
+        self.conn.commit()
+        self.conn.close()
+
+    def _setup(self, ddls: Sequence[str], rows: Sequence[str], views: Dict[str, str]) -> None:
+        for tbl in ("nk_a", "nk_b"):
+            self.cur.execute(f"DROP TABLE IF EXISTS {tbl}")
+        for ddl in ddls:
+            self.cur.execute(ddl)
+        for stmt in rows:
+            self.cur.execute(stmt)
+        self.conn.commit()
+        for name, sel in views.items():
+            self.views[name] = sel
+            self.plans[name] = self.mgr.register_view(f"CREATE VIEW {name} AS {sel};")
+        self._check("initial population")
+
+    def _rows(self, sql: str) -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
+        self.cur.execute(sql)
+        types = [(d[0], d[1], d[5]) for d in self.cur.description]
+        return sorted((tuple(_exact_cell(v) for v in r) for r in self.cur.fetchall()), key=repr), types
+
+    def _check(self, tag: str) -> None:
+        for name, sel in self.views.items():
+            mv, mv_types = self._rows(f"SELECT * FROM {name}")
+            live, live_types = self._rows(sel)
+            self.assertEqual(mv_types, live_types, f"{tag}: {name} column types")
+            self.assertEqual(mv, live, f"{tag}: {name} differs from the live view")
+
+    def _steps(self, steps: Sequence[Tuple[str, Sequence[str]]], rollback: Sequence[str]) -> None:
+        for tag, stmts in steps:
+            for stmt in stmts:
+                self.cur.execute(stmt)
+            self.conn.commit()
+            self._check(tag)
+        if rollback:
+            for stmt in rollback:
+                self.cur.execute(stmt)
+            self.conn.rollback()
+            self._check("rolled back")
+
+    def test_signed_zero_double_keys_form_one_group(self) -> None:
+        """MySQL stores -0e0 in DOUBLE and FLOAT columns (MariaDB stores +0): GROUP BY
+        and DISTINCT merge it with +0, so must the materialized view."""
+        self._setup(
+            ["CREATE TABLE nk_a (id INT PRIMARY KEY, k DOUBLE NULL, f FLOAT NULL, x INT)"],
+            ["INSERT INTO nk_a VALUES (1, 0e0, 0e0, 1), (2, -0e0, -0e0, 2)"],
+            {
+                "nk_v_grp": "SELECT k, f, COUNT(*) AS n, SUM(x) AS s FROM nk_a GROUP BY k, f",
+                "nk_v_dist": "SELECT DISTINCT k FROM nk_a",
+            },
+        )
+        self._steps(
+            [
+                ("insert", ["INSERT INTO nk_a VALUES (3, -0e0, -0e0, 3), (4, NULL, NULL, 4), (5, 1e0, 1e0, 5)"]),
+                ("update into the zero group", ["UPDATE nk_a SET k = -0e0, f = -0e0 WHERE id = 5"]),
+                ("update out of the zero group", ["UPDATE nk_a SET k = 2e0, f = 2e0 WHERE id = 3"]),
+                ("delete", ["DELETE FROM nk_a WHERE id IN (2, 4)"]),
+            ],
+            ["UPDATE nk_a SET k = -0e0, f = -0e0 WHERE id = 3", "DELETE FROM nk_a WHERE id = 5"],
+        )
+
+    def test_union_all_keys_group_in_the_widened_type(self) -> None:
+        """Each UNION ALL branch's trigger sees its own column type, but the view groups
+        in the widened type: DECIMAL(10,2) 1.50 and DECIMAL(10,4) 1.5000 (DECIMAL(12,4)),
+        DATETIME(3)/DATETIME(6), TIME(1)/TIME(4) and INT 1 / DECIMAL(10,2) 1.00 values
+        are one group each; FLOAT 0.1 (widened to DOUBLE) and DOUBLE 0.1 are different
+        DOUBLE values and stay two groups."""
+        v = "'2020-01-01 00:00:00.123', '10:00:00.5', 1, 0.5"
+        self._setup(
+            [
+                "CREATE TABLE nk_a (id INT PRIMARY KEY, k DECIMAL(10,2) NULL, d DATETIME(3) NULL, t TIME(1) NULL, "
+                "i INT NULL, f FLOAT NULL)",
+                "CREATE TABLE nk_b (id INT PRIMARY KEY, k DECIMAL(10,4) NULL, d DATETIME(6) NULL, t TIME(4) NULL, "
+                "i DECIMAL(10,2) NULL, f DOUBLE NULL)",
+            ],
+            [f"INSERT INTO nk_a VALUES (1, 1.5, {v})", "INSERT INTO nk_b VALUES (1, 2.25, NULL, NULL, NULL, 0.1)"],
+            {
+                "nk_v_uall": (
+                    "SELECT k, d, t, i, f, COUNT(*) AS n FROM (SELECT k, d, t, i, f FROM nk_a UNION ALL "
+                    "SELECT k, d, t, i, f FROM nk_b) AS u GROUP BY k, d, t, i, f"
+                )
+            },
+        )
+        self._steps(
+            [
+                ("insert", [
+                    f"INSERT INTO nk_b VALUES (2, 1.5, {v}), (3, NULL, NULL, NULL, NULL, NULL)",
+                    "INSERT INTO nk_a VALUES (2, 2.25, NULL, NULL, NULL, 0.1), (3, NULL, NULL, NULL, NULL, NULL)",
+                ]),
+                ("update", [
+                    "UPDATE nk_b SET k = 1.5, d = '2020-01-01 00:00:00.123', t = '10:00:00.5', i = 1, f = 0.5 WHERE id = 1",
+                    "UPDATE nk_a SET k = 7 WHERE id = 3",
+                ]),
+                ("delete", ["DELETE FROM nk_a WHERE id = 1"]),
+            ],
+            ["UPDATE nk_b SET k = 7 WHERE id = 2", f"INSERT INTO nk_a VALUES (9, 1.5, {v})", "DELETE FROM nk_b WHERE id = 1"],
+        )
+
+    def test_timestamp_key_is_the_instant_whatever_the_session_time_zone(self) -> None:
+        """One TIMESTAMP instant written from sessions in different time zones is one
+        group (a character cast renders it in the writing session's zone)."""
+        self.cur.execute("SET time_zone = '+00:00'")
+        self._setup(
+            ["CREATE TABLE nk_a (id INT PRIMARY KEY, k TIMESTAMP(3) NULL)"],
+            ["INSERT INTO nk_a VALUES (1, '2020-01-01 00:00:00.5'), (2, NULL)"],
+            {"nk_v_ts": "SELECT k, COUNT(*) AS n FROM nk_a GROUP BY k"},
+        )
+        self.cur.execute("SET time_zone = '+05:00'")
+        self._steps(
+            [
+                ("insert in another zone", ["INSERT INTO nk_a VALUES (3, '2020-01-01 05:00:00.5')"]),
+                ("update in another zone", ["UPDATE nk_a SET k = '2020-01-01 05:00:00.5' WHERE id = 2"]),
+                ("delete", ["DELETE FROM nk_a WHERE id = 1"]),
+            ],
+            ["DELETE FROM nk_a WHERE id = 3"],
+        )
+        self.cur.execute("SET time_zone = '+00:00'")
+        self._check("read back in the first zone")
+
+    def test_set_operation_matches_decimal_keys_of_different_scales(self) -> None:
+        """INTERSECT matches DECIMAL(10,2) 1.50 with DECIMAL(10,4) 1.5000 (the UNION /
+        EXCEPT rows use the same key: TestNumericKeyEncodingOffline)."""
+        self._setup(
+            [
+                "CREATE TABLE nk_a (id INT PRIMARY KEY, k DECIMAL(10,2) NULL)",
+                "CREATE TABLE nk_b (id INT PRIMARY KEY, k DECIMAL(10,4) NULL)",
+            ],
+            ["INSERT INTO nk_a VALUES (1, 1.5), (2, NULL)", "INSERT INTO nk_b VALUES (1, 1.5)"],
+            {"nk_v_inter": "SELECT k FROM nk_a INTERSECT SELECT k FROM nk_b"},
+        )
+        self._steps(
+            [
+                ("insert", ["INSERT INTO nk_b VALUES (2, NULL), (3, 2.5)", "INSERT INTO nk_a VALUES (3, 2.50)"]),
+                ("update", ["UPDATE nk_b SET k = 2.5 WHERE id = 1"]),
+                ("delete", ["DELETE FROM nk_a WHERE id = 3"]),
+            ],
+            ["DELETE FROM nk_b", "INSERT INTO nk_a VALUES (9, 9)"],
+        )
+
+    def _require_signed_zero(self) -> None:
+        if self.is_mariadb:
+            self.skipTest("MariaDB stores -0e0 as +0: every group has one representation")
+
+    def test_signed_zero_representative_follows_the_surviving_rows(self) -> None:
+        """When the row that supplied the stored +0/-0 leaves its group (DELETE, or an
+        UPDATE of its value), the stored key is refreshed from a surviving member: a
+        group whose members all have one representation shows exactly that one
+        (nullable and NOT NULL keys, DISTINCT)."""
+        self._require_signed_zero()
+        self._setup(
+            ["CREATE TABLE nk_a (id INT PRIMARY KEY, k DOUBLE NULL, j DOUBLE NOT NULL, x INT)"],
+            ["INSERT INTO nk_a VALUES (1, 0e0, 0e0, 1), (2, -0e0, -0e0, 2)"],
+            {
+                "nk_v_rep": "SELECT k, COUNT(*) AS n, SUM(x) AS s FROM nk_a GROUP BY k",
+                "nk_v_repnn": "SELECT j, COUNT(*) AS n FROM nk_a GROUP BY j",
+                "nk_v_repd": "SELECT DISTINCT k FROM nk_a",
+            },
+        )
+        self._steps(
+            [
+                ("delete the other-signed creating row", ["DELETE FROM nk_a WHERE id = 1"]),
+                ("update the only row to +0", ["UPDATE nk_a SET k = 0e0, j = 0e0 WHERE id = 2"]),
+                ("update the only row back to -0", ["UPDATE nk_a SET k = -0e0, j = -0e0 WHERE id = 2"]),
+                ("insert a later +0 row", ["INSERT INTO nk_a VALUES (3, 0e0, 0e0, 3)"]),
+                ("move the supplying row out of the group", ["UPDATE nk_a SET k = 5e0, j = 5e0 WHERE id = 2"]),
+            ],
+            ["DELETE FROM nk_a WHERE id = 3", "INSERT INTO nk_a VALUES (4, -0e0, -0e0, 4)"],
+        )
+
+    def test_signed_zero_representative_in_union_all_join_and_set_operation(self) -> None:
+        """The same refresh for UNION ALL aggregates (members from every branch) and
+        joins. A de-duplicating set operation over FLOAT/DOUBLE has no such refresh
+        and falls back to the full refresh of the original query, announced."""
+        self._require_signed_zero()
+        self._setup(
+            [
+                "CREATE TABLE nk_a (id INT PRIMARY KEY, k DOUBLE NULL)",
+                "CREATE TABLE nk_b (id INT PRIMARY KEY, k DOUBLE NULL)",
+            ],
+            ["INSERT INTO nk_a VALUES (1, 0e0), (2, -0e0)", "INSERT INTO nk_b VALUES (1, -0e0), (2, 5e0)"],
+            {
+                "nk_v_ruall": "SELECT k, COUNT(*) AS n FROM (SELECT k FROM nk_a UNION ALL SELECT k FROM nk_b) AS u GROUP BY k",
+                "nk_v_rjoin": "SELECT nk_a.k AS k, COUNT(*) AS n FROM nk_a JOIN nk_b ON nk_a.id = nk_b.id GROUP BY nk_a.k",
+                "nk_v_rset": "SELECT k FROM nk_a UNION SELECT k FROM nk_b",
+            },
+        )
+        self.assertEqual(self.plans["nk_v_rset"].strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+        self.assertEqual([d.code for d in self.plans["nk_v_rset"].strategy_diagnostics], ["COLLATION_KEY_FALLBACK"])
+        self.assertIn("+0 or -0", self.plans["nk_v_rset"].strategy_diagnostics[0].message)
+        for name in ("nk_v_ruall", "nk_v_rjoin"):
+            self.assertEqual(self.plans[name].strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, name)
+        self._steps(
+            [
+                ("delete the other-signed creating row", ["DELETE FROM nk_a WHERE id = 1"]),
+                ("update every member to +0", ["UPDATE nk_a SET k = 0e0 WHERE id = 2", "UPDATE nk_b SET k = 0e0 WHERE id = 1"]),
+            ],
+            ["UPDATE nk_b SET k = -0e0 WHERE id = 1", "UPDATE nk_a SET k = -0e0 WHERE id = 2"],
+        )
+
+    @unittest.expectedFailure
+    def test_mixed_signed_zero_group_shows_the_first_scanned_row(self) -> None:
+        """Known gap (TODO.md "Group Representative After Merging Equal Keys on
+        MySQL"): a group holding both +0 and -0 keeps the value it was created with
+        (or refreshed from) while that value has a member, but the live view shows the
+        value of the row its plan scans first. Here -0 (id 2) creates the group and
+        +0 (id 1) joins it: a full scan reads id 1 first, so the live view shows +0
+        and the materialized view -0. Which row is scanned first is plan dependent
+        (clustered order, another index under a WHERE range), so no maintained value
+        matches it in general."""
+        self._require_signed_zero()
+        self._setup(
+            ["CREATE TABLE nk_a (id INT PRIMARY KEY, k DOUBLE NULL)"],
+            ["INSERT INTO nk_a VALUES (2, -0e0)"],
+            {"nk_v_mixed": "SELECT k, COUNT(*) AS n FROM nk_a GROUP BY k"},
+        )
+        self._steps([("insert a +0 row scanned first", ["INSERT INTO nk_a VALUES (1, 0e0)"])], [])
 
 if __name__ == "__main__":
     unittest.main()

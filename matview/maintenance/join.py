@@ -561,7 +561,7 @@ class Tier1JoinMixin(MixinHost):
             select_exprs.append("1")
         elif has_nullable_grp:
             target_cols.append("__mv_pk")
-            select_exprs.append(self._canonical_group_pk_expr(qual_grp_exprs))
+            select_exprs.append(self._canonical_group_pk_expr(qual_grp_exprs, key_types=self._group_key_output_types()))
 
         seen_hidden: Set[str] = set()
         for g_raw, g_qual in zip(grp_exprs, qual_grp_exprs):
@@ -620,7 +620,9 @@ class Tier1JoinMixin(MixinHost):
         full_from_sql = _build_join_from_clause()
         qual_where = self._qualify_join_expr(self.view.where_clause) if self.view.where_clause else None
         where_sql = f"\nWHERE {qual_where}" if qual_where else ""
-        qual_grp_for_q = self._group_by_exprs_for_query(qual_grp_exprs, include_canonical_pk=has_nullable_grp)
+        qual_grp_for_q = self._group_by_exprs_for_query(
+            qual_grp_exprs, include_canonical_pk=has_nullable_grp, key_types=self._group_key_output_types()
+        )
         group_sql = f"\nGROUP BY {', '.join(qual_grp_for_q)}" if qual_grp_for_q else ""
 
         q_target_cols = [self._q(c) for c in target_cols]
@@ -1257,7 +1259,7 @@ class Tier1JoinMixin(MixinHost):
             if not grp_exprs:
                 out_exprs.append("1")
             elif has_nullable_grp:
-                s_pk = _sub(self._canonical_group_pk_expr(qual_grp_exprs))
+                s_pk = _sub(self._canonical_group_pk_expr(qual_grp_exprs, key_types=self._group_key_output_types()))
                 if s_pk is None:
                     return None
                 out_exprs.append(s_pk)
@@ -1648,7 +1650,8 @@ class Tier1JoinMixin(MixinHost):
                 if direct_old_grp is not None:
                     if has_nullable_grp:
                         direct_pk_pred = (
-                            f"{mv_table}.__mv_pk = ({self._canonical_group_pk_expr(direct_old_grp)})"
+                            f"{mv_table}.__mv_pk = "
+                            f"({self._canonical_group_pk_expr(direct_old_grp, key_types=self._group_key_output_types())})"
                         )
                     else:
                         seen_pk_preds: Set[str] = set()
@@ -1791,7 +1794,7 @@ class Tier1JoinMixin(MixinHost):
                 if grp_exprs
                 and not it.is_aggregate
                 and self.dialect in (Dialect.SQLITE, Dialect.MYSQL)
-                and self._key_spelling_sensitive(self._key_class_for_key(it.raw_expr))
+                and self._key_item_spelling_sensitive(it)
             ]
             if spelled_items:
                 lite = self.dialect == Dialect.SQLITE
