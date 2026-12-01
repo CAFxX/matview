@@ -606,8 +606,10 @@ class PostgresUnrecognizedAggregateTests(unittest.TestCase):
         cur.execute("UPDATE pf SET s = s WHERE id = 1")  # the trigger's first refresh (HashAggregate)
         self.assertEqual(plan_root(), "HashAggregate")
         self.assertEqual(_snapshot(cur, "SELECT * FROM pf_v"), _snapshot(cur, live))
+        hashed = _snapshot(cur, live)
         cur.execute("SET enable_hashagg = off")
         self.assertEqual(plan_root(), "GroupAggregate")
+        self.assertNotEqual(_snapshot(cur, live), hashed, "the two plans must order the elements differently")
         for step in ("UPDATE pf SET s = s WHERE id = 2", "INSERT INTO pf VALUES (41, 1, 'x41')", "DELETE FROM pf WHERE id = 4"):
             cur.execute(step)
             self.assertEqual(_snapshot(cur, "SELECT * FROM pf_v"), _snapshot(cur, live), step)
