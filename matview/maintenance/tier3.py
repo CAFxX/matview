@@ -52,6 +52,15 @@ from ..sql_frontend import (
 
 
 class Tier3Mixin(MixinHost):
+    @staticmethod
+    def _pg_execute_fresh_plan_stmt(sql: str) -> str:
+        """PL/pgSQL ``EXECUTE`` of ``sql`` (planned at every execution, never
+        cached), dollar-quoted with a tag that does not occur in ``sql``."""
+        tag = "__mv_q"
+        while f"${tag}$" in sql:
+            tag += "_"
+        return f"EXECUTE ${tag}${sql}${tag}$;"
+
     def _compile_tier3_atomic_sync(self) -> MaterializedViewPlan:
         view_name = self.view.view_name
         mv_table = self._backing_table_name()
@@ -282,6 +291,19 @@ class Tier3Mixin(MixinHost):
         trig_names: List[str] = []
         fn_names: List[str] = []
         is_pg = self.dialect == Dialect.POSTGRES
+        if is_pg:
+            # PostgreSQL: the original query runs through EXECUTE, so every
+            # refresh plans it afresh under the current statistics and planner
+            # settings, as a read of the live view does. A static statement
+            # in the PL/pgSQL trigger would keep the plan cached by the
+            # session's first refresh: after a planner-setting change
+            # (enable_hashagg, work_mem, ...) the refresh fed an order-sensitive
+            # aggregate (STRING_AGG / ARRAY_AGG without ORDER BY, a float
+            # SUM/AVG) its rows in another order than the live view.
+            refresh_stmts = [
+                f"DELETE FROM {mv_table};",
+                self._pg_execute_fresh_plan_stmt(f"INSERT INTO {mv_table} ({cols_csv})\n    {raw_query}"),
+            ]
         # PostgreSQL: one per-view lock row serializes the full recompute;
         # the DELETE/INSERT run after it (fresh READ COMMITTED snapshot).
         pg_refresh = "\n".join([self._pg_view_lock_stmt(), *refresh_stmts]) if is_pg else None

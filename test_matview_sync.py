@@ -2217,6 +2217,28 @@ class TranspiledCursorAdapter:
         return self._last_rows[0] if self._last_rows else None
 
 
+def _inline_pg_execute_literals(body: str) -> str:
+    """Replace each PL/pgSQL ``EXECUTE $tag$<sql>$tag$;`` of a function body by
+    ``<sql>;``: the emulator runs the statement directly (the dynamic EXECUTE
+    only changes when PostgreSQL plans it)."""
+    out: List[str] = []
+    pos = 0
+    upper = body.upper()
+    while True:
+        start = upper.find("EXECUTE $", pos)
+        if start < 0:
+            out.append(body[pos:])
+            return "".join(out)
+        tag_end = body.find("$", start + len("EXECUTE $"))
+        tag = body[start + len("EXECUTE "):tag_end + 1]
+        close = body.find(tag, tag_end + 1)
+        if tag_end < 0 or close < 0 or not body.startswith(";", close + len(tag)):
+            raise AssertionError(f"unterminated EXECUTE literal in emulated PL/pgSQL body: {body[start:start + 80]!r}")
+        out.append(body[pos:start])
+        out.append(body[tag_end + 1:close] + ";")
+        pos = close + len(tag) + 1
+
+
 class TranspiledConnectionAdapter:
     """
     A full PEP-249 DB-API 2.0 connection adapter backed by in-memory SQLite that
@@ -2732,7 +2754,7 @@ class TranspiledConnectionAdapter:
         if m_pg_fn:
             fn_ident = m_pg_fn.group(1)
             assert len(fn_ident) <= 63, f"PostgreSQL function identifier exceeds 63-char NAMEDATALEN limit ({len(fn_ident)} chars): {fn_ident}"
-            self._pg_functions[fn_ident[:63]] = m_pg_fn.group(2).strip()
+            self._pg_functions[fn_ident[:63]] = _inline_pg_execute_literals(m_pg_fn.group(2).strip())
             return [], 0
 
         m_drop_fn = re.match(
