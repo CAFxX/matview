@@ -1562,7 +1562,9 @@ class MaterializedViewManager:
             elif self.dialect == Dialect.MYSQL:
                 dependents = view_drop.dependents_mysql(cur, schema, plan, catalog, rules)
             else:
-                dependents = view_drop.dependents_postgres(cur, self._execute_param, schema, plan, catalog, rules)
+                dependents = view_drop.dependents_postgres(
+                    cur, self._execute_param, schema, plan, catalog, self.catalog_table, rules
+                )
             if dependents:
                 raise UnsafeDropError(
                     f"Refusing to drop materialized view '{resolved_name}': "
