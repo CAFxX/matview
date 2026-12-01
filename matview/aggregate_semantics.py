@@ -9,7 +9,7 @@ refresh). This module answers the two questions the planner needs for that
 routing, from the SQL text alone:
 
 * which calls in an expression are aggregate calls (built-in names that
-  sqlglot does not model are listed explicitly; see ``KNOWN_AGGREGATE_NAMES``);
+  sqlglot does not model are listed explicitly; see ``known_aggregate_names``);
 * whether a call's result depends on the order in which the group's rows are
   fed to it. A group-scoped recompute reads the group's rows through a
   different plan than the live view (an extra ``WHERE`` on the group key), so
@@ -28,37 +28,39 @@ from sqlglot import exp
 
 # Built-in aggregates (PostgreSQL 15-18, MySQL 8.4/9.x, MariaDB 10.11+,
 # SQLite 3.x) that sqlglot parses as ``Anonymous`` instead of an ``AggFunc``.
-KNOWN_AGGREGATE_NAMES = frozenset(
-    {
-        # PostgreSQL (pg_aggregate in pg_catalog, PG 18)
-        "ANY_VALUE",
-        "ARRAY_AGG",
-        "STRING_AGG",
-        "JSON_AGG",
-        "JSON_AGG_STRICT",
-        "JSONB_AGG",
-        "JSONB_AGG_STRICT",
-        "JSON_OBJECT_AGG",
-        "JSON_OBJECT_AGG_STRICT",
-        "JSON_OBJECT_AGG_UNIQUE",
-        "JSON_OBJECT_AGG_UNIQUE_STRICT",
-        "JSONB_OBJECT_AGG",
-        "JSONB_OBJECT_AGG_STRICT",
-        "JSONB_OBJECT_AGG_UNIQUE",
-        "JSONB_OBJECT_AGG_UNIQUE_STRICT",
-        "XMLAGG",
-        "RANGE_AGG",
-        "RANGE_INTERSECT_AGG",
-        # SQL/JSON standard spelling (PostgreSQL 16+, MySQL, MariaDB)
-        "JSON_ARRAYAGG",
-        "JSON_OBJECTAGG",
-        # MySQL 8.0.24+ spatial aggregate
-        "ST_COLLECT",
-        # SQLite JSONB variants
-        "JSONB_GROUP_ARRAY",
-        "JSONB_GROUP_OBJECT",
-    }
-)
+_SQL_JSON_AGGREGATE_NAMES = frozenset({"JSON_ARRAYAGG", "JSON_OBJECTAGG"})
+_POSTGRES_ONLY_AGGREGATE_NAMES = frozenset({
+    "ANY_VALUE", "ARRAY_AGG", "STRING_AGG",
+    "JSON_AGG", "JSON_AGG_STRICT", "JSONB_AGG", "JSONB_AGG_STRICT",
+    "JSON_OBJECT_AGG", "JSON_OBJECT_AGG_STRICT", "JSON_OBJECT_AGG_UNIQUE",
+    "JSON_OBJECT_AGG_UNIQUE_STRICT", "JSONB_OBJECT_AGG", "JSONB_OBJECT_AGG_STRICT",
+    "JSONB_OBJECT_AGG_UNIQUE", "JSONB_OBJECT_AGG_UNIQUE_STRICT", "XMLAGG",
+    "RANGE_AGG", "RANGE_INTERSECT_AGG",
+})
+# Keyed by the sqlglot dialect name (``engines._sqlglot_dialect``).
+_KNOWN_AGGREGATE_NAMES_BY_DIALECT: dict[str, frozenset[str]] = {
+    # pg_aggregate in pg_catalog (PG 18); SQL/JSON spellings since PG 16.
+    "postgres": _SQL_JSON_AGGREGATE_NAMES | _POSTGRES_ONLY_AGGREGATE_NAMES,
+    # MySQL 8.0.24+ adds the spatial aggregate ST_COLLECT.
+    "mysql": _SQL_JSON_AGGREGATE_NAMES | frozenset({"ST_COLLECT"}),
+    "mariadb": _SQL_JSON_AGGREGATE_NAMES,
+    "sqlite": frozenset({"JSONB_GROUP_ARRAY", "JSONB_GROUP_OBJECT"}),
+}
+
+
+def known_aggregate_names(dialect: str) -> frozenset[str]:
+    """Anonymous built-in aggregate names of one engine.
+
+    ``dialect`` is a sqlglot dialect name (``engines._sqlglot_dialect``). It is
+    required: a name that is an aggregate on one engine (PostgreSQL
+    ``RANGE_AGG``) can be an application-defined scalar on another (SQLite).
+    An unknown dialect raises instead of silently borrowing another engine's
+    list.
+    """
+    try:
+        return _KNOWN_AGGREGATE_NAMES_BY_DIALECT[dialect.lower()]
+    except KeyError:
+        raise ValueError(f"no built-in aggregate name list for dialect {dialect!r}") from None
 
 # Aggregate results that are a function of the group's multiset of rows
 # (deterministic regardless of the input order). Anything not listed here,
@@ -103,7 +105,7 @@ def call_name(node: exp.Expr, dialect: str = "postgres") -> str:
     return head.upper() if head else type(node).__name__.upper()
 
 
-def is_aggregate_call(node: exp.Expr, extra_names: frozenset[str] = frozenset()) -> bool:
+def is_aggregate_call(node: exp.Expr, extra_names: frozenset[str], dialect: str) -> bool:
     """Whether ``node`` is an aggregate call (not a window function)."""
     if isinstance(node.parent, exp.Window):
         return False
@@ -113,11 +115,11 @@ def is_aggregate_call(node: exp.Expr, extra_names: frozenset[str] = frozenset())
         return not isinstance(node.parent, exp.WithinGroup)
     if isinstance(node, exp.Anonymous):
         name = str(node.name).upper()
-        return name in KNOWN_AGGREGATE_NAMES or name in extra_names
+        return name in known_aggregate_names(dialect) or name in extra_names
     return False
 
 
-def aggregate_calls(root: exp.Expr, extra_names: frozenset[str] = frozenset()) -> List[exp.Expr]:
+def aggregate_calls(root: exp.Expr, extra_names: frozenset[str], dialect: str) -> List[exp.Expr]:
     """Outermost aggregate calls in ``root``, excluding subqueries and windows."""
     found: List[exp.Expr] = []
 
@@ -126,7 +128,7 @@ def aggregate_calls(root: exp.Expr, extra_names: frozenset[str] = frozenset()) -
             return
         if isinstance(node, exp.Window):
             return
-        if is_aggregate_call(node, extra_names):
+        if is_aggregate_call(node, extra_names, dialect):
             found.append(node)
             return
         for child in node.iter_expressions():
@@ -157,7 +159,7 @@ def _is_distinct_call(call: exp.Expr) -> bool:
     return call.find(exp.Distinct) is not None
 
 
-def aggregate_order_keys(call: exp.Expr) -> Optional[List[exp.Expr]]:
+def aggregate_order_keys(call: exp.Expr, dialect: str) -> Optional[List[exp.Expr]]:
     """The aggregate-level ``ORDER BY`` keys of ``call``, or None without one."""
 
     def _find(node: exp.Expr) -> Optional[exp.Order]:
@@ -166,7 +168,7 @@ def aggregate_order_keys(call: exp.Expr) -> Optional[List[exp.Expr]]:
                 continue
             if isinstance(child, exp.Order):
                 return child
-            if is_aggregate_call(child):
+            if is_aggregate_call(child, frozenset(), dialect):
                 continue
             nested = _find(child)
             if nested is not None:
@@ -182,6 +184,7 @@ def aggregate_order_keys(call: exp.Expr) -> Optional[List[exp.Expr]]:
 def has_total_input_order(
     call: exp.Expr,
     covers_every_primary_key: Callable[[Sequence[exp.Expr], exp.Expr], bool],
+    dialect: str,
 ) -> bool:
     """Whether an order-sensitive call is fed its rows in one total order.
 
@@ -192,7 +195,7 @@ def has_total_input_order(
     """
     if _is_distinct_call(call):
         return False
-    keys = aggregate_order_keys(call)
+    keys = aggregate_order_keys(call, dialect)
     if not keys:
         return False
     return covers_every_primary_key(keys, call)
@@ -201,11 +204,12 @@ def has_total_input_order(
 def iter_unordered_order_sensitive_calls(
     root: exp.Expr,
     covers_every_primary_key: Callable[[Sequence[exp.Expr], exp.Expr], bool],
-    extra_names: frozenset[str] = frozenset(),
+    extra_names: frozenset[str],
+    dialect: str,
 ) -> Iterator[exp.Expr]:
     """Order-sensitive aggregate calls in ``root`` without a total input order."""
-    for call in aggregate_calls(root, extra_names):
-        if is_order_sensitive(call) and not has_total_input_order(call, covers_every_primary_key):
+    for call in aggregate_calls(root, extra_names, dialect):
+        if is_order_sensitive(call) and not has_total_input_order(call, covers_every_primary_key, dialect):
             yield call
 
 

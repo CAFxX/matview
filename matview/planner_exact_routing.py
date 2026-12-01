@@ -31,7 +31,7 @@ from ._host import MixinHost
 from .aggregate_semantics import (
     _is_distinct_call,
     aggregate_calls,
-    KNOWN_AGGREGATE_NAMES,
+    known_aggregate_names,
     aggregate_order_keys,
     is_order_sensitive,
     call_name,
@@ -396,7 +396,7 @@ class ExactAggregateRoutingMixin(MixinHost):
             if node is None:
                 continue
             for call in iter_unordered_order_sensitive_calls(
-                node, self._order_keys_cover_every_primary_key, self._native_aggregate_names()
+                node, self._order_keys_cover_every_primary_key, self._native_aggregate_names(), sg_d
             ):
                 if self._is_float_policy_aggregate(call):
                     continue
@@ -474,7 +474,7 @@ class ExactAggregateRoutingMixin(MixinHost):
                     and (
                         not isinstance(func, sqlglot_exp.Anonymous)
                         or str(func.name).upper()
-                        in (KNOWN_AGGREGATE_NAMES | self._native_aggregate_names())
+                        in (known_aggregate_names(sg_d) | self._native_aggregate_names())
                     )
                     and is_order_sensitive(func)
                     and not self._is_float_policy_aggregate(func)
@@ -492,7 +492,7 @@ class ExactAggregateRoutingMixin(MixinHost):
                     else []
                 )
                 if not order_keys and is_order_sensitive_win_agg and isinstance(func, sqlglot_exp.Expr):
-                    order_keys = aggregate_order_keys(func) or []
+                    order_keys = aggregate_order_keys(func, sg_d) or []
                 total_keys = [*part_keys, *order_keys]
                 if (
                     total_keys
@@ -567,7 +567,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         return any(
             isinstance(call, sqlglot_exp.WithinGroup)
             or call_name(call, sg_d) not in _ALGEBRAIC_AGGREGATE_NAMES | _RECOGNIZED_HOLISTIC_NAMES
-            for call in aggregate_calls(node, self._native_aggregate_names())
+            for call in aggregate_calls(node, self._native_aggregate_names(), sg_d)
         )
 
     # -------------------------------------------------------------- routing
@@ -697,7 +697,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         names = {
             name
             for raw in exprs
-            for call in aggregate_calls(self._item_ast(raw) or sqlglot_exp.Null(), self._native_aggregate_names())
+            for call in aggregate_calls(self._item_ast(raw) or sqlglot_exp.Null(), self._native_aggregate_names(), sg_d)
             for name in [call_name(call, sg_d)]
             if isinstance(call, sqlglot_exp.WithinGroup) or name not in _ALGEBRAIC_AGGREGATE_NAMES
         }
@@ -776,7 +776,7 @@ class ExactAggregateRoutingMixin(MixinHost):
             ast = self._item_ast(raw)
             if ast is None:
                 continue
-            for call in aggregate_calls(ast, extra_names):
+            for call in aggregate_calls(ast, extra_names, sg_d):
                 dist_node: Optional[sqlglot_exp.Distinct] = None
                 if isinstance(call.this, sqlglot_exp.Distinct):
                     dist_node = call.this
@@ -1088,7 +1088,7 @@ class ExactAggregateRoutingMixin(MixinHost):
             }
             return types.pop() if len(types) == 1 and None not in types else None
         if allow_aggregate:
-            calls = aggregate_calls(node, self._native_aggregate_names())
+            calls = aggregate_calls(node, self._native_aggregate_names(), _sqlglot_dialect(self.dialect))
             if len(calls) == 1 and calls[0] is node:
                 return self._aggregate_call_storage_type(node)
         return None
