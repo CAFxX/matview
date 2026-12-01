@@ -251,6 +251,25 @@ def _tokenize_sql(
     return out
 
 
+
+def _fresh_internal_prefix(
+    sql_texts: Sequence[str],
+    names: Sequence[str] = (),
+    read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite",
+) -> str:
+    """``"__mv" + "x" * k + "_"`` for the smallest ``k`` such that no token of
+    ``sql_texts`` (any kind, compared case-insensitively) and no name in
+    ``names`` starts with it, so generated identifiers using the prefix can
+    neither collide with nor be shadowed by a user identifier."""
+    words = {n.lower() for n in names}
+    for sql in sql_texts:
+        words.update(tok.text.lower() for tok in _tokenize_sql(sql, read=read))
+    tag = ""
+    while any(w.startswith(f"__mv{tag}_") for w in words):
+        tag += "x"
+    return f"__mv{tag}_"
+
+
 class SQLTokenType(str, Enum):
     WHITESPACE = "WHITESPACE"
     STRING = "STRING"

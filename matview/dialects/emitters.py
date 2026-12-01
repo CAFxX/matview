@@ -329,6 +329,32 @@ class DialectEmitMixin(MixinHost):
                     count=1,
                     flags=re.IGNORECASE,
                 )
+                # Standalone backfill_pk_sqlite folds the entire [min_id, max_id]
+                # range in one statement; replace any chunk-bound `?2` placeholder
+                # token inside ON CONFLICT recompute filters with the CTE's max_id
+                # without touching quoted string literals or identifiers.
+                try:
+                    _toks = _tokenize_sql(joined_tmpl, read="sqlite")
+                except sqlglot.errors.SqlglotError:
+                    _toks = []
+                _spans: List[Tuple[int, int]] = []
+                for _i in range(1, len(_toks) - 1):
+                    _prev, _t1, _t2 = _toks[_i - 1], _toks[_i], _toks[_i + 1]
+                    if (
+                        _prev.token_type == SQLGlotTokenType.LTE
+                        and _t1.token_type == SQLGlotTokenType.PLACEHOLDER
+                        and _t1.text == "?"
+                        and _t2.token_type == SQLGlotTokenType.NUMBER
+                        and _t2.text == "2"
+                        and _t2.start == _t1.end + 1
+                    ):
+                        _spans.append((_t1.start, _t2.end + 1))
+                for _s0, _s1 in reversed(_spans):
+                    joined_tmpl = (
+                        joined_tmpl[:_s0]
+                        + "(SELECT MAX(max_id) FROM __mv_bounds)"
+                        + joined_tmpl[_s1:]
+                    )
                 return [
                     render_procedural_sql(
                         "backfill_pk_sqlite",
@@ -434,10 +460,59 @@ class DialectEmitMixin(MixinHost):
                 main_pk_cols = self._projection_pk_cols()
 
         sg_dial = _sqlglot_dialect(self.dialect)
+        setop_tok_types = {
+            SQLGlotTokenType.UNION,
+            SQLGlotTokenType.INTERSECT,
+            SQLGlotTokenType.EXCEPT,
+        }
+        with_tok_type = getattr(SQLGlotTokenType, "WITH", SQLGlotTokenType.SELECT)
         for idx_s, pop_sql in enumerate(raw_plan.initial_populate_sqls):
             clean_pop = pop_sql.strip().rstrip(";")
+            pop_toks = _tokenize_sql(clean_pop, read=sg_dial)
+            if not pop_toks or pop_toks[0].token_type != SQLGlotTokenType.INSERT:
+                inc_stmts.append(pop_sql)
+                continue
+
+            sel_tok_idx: Optional[int] = None
+            sel_end_idx: int = len(pop_toks)
+            sel_end_pos: int = len(clean_pop)
+            from_tok_idx: Optional[int] = None
+            proj_comma_idxs: List[int] = []
+            has_top_setop = False
+            p_depth = 0
+            for idx_tk, ptk in enumerate(pop_toks):
+                tt = ptk.token_type
+                if tt == SQLGlotTokenType.L_PAREN:
+                    p_depth += 1
+                elif tt == SQLGlotTokenType.R_PAREN and p_depth > 0:
+                    p_depth -= 1
+                elif p_depth == 0:
+                    if sel_tok_idx is None and tt in (SQLGlotTokenType.SELECT, with_tok_type):
+                        sel_tok_idx = idx_tk
+                    elif sel_tok_idx is not None:
+                        if tt == SQLGlotTokenType.ON and idx_tk + 1 < len(pop_toks):
+                            nxt_up = pop_toks[idx_tk + 1].text.upper()
+                            if nxt_up in ("CONFLICT", "DUPLICATE"):
+                                sel_end_idx = idx_tk
+                                sel_end_pos = ptk.start
+                                break
+                        elif tt in setop_tok_types:
+                            has_top_setop = True
+                        elif from_tok_idx is None:
+                            if tt == SQLGlotTokenType.FROM:
+                                from_tok_idx = idx_tk
+                            elif tt == SQLGlotTokenType.COMMA:
+                                proj_comma_idxs.append(idx_tk)
+
+            if sel_tok_idx is None or has_top_setop:
+                inc_stmts.append(pop_sql)
+                continue
+
+            # Parse only the short INSERT header (`INSERT INTO tbl (cols) SELECT 1`)
+            # instead of parsing a potentially large lowered SELECT body with sqlglot.
+            header_sql = clean_pop[: pop_toks[sel_tok_idx].start] + " SELECT 1"
             try:
-                pop_ast = parse_sql_ast(clean_pop, dialect=self.dialect)
+                pop_ast = parse_sql_ast(header_sql, dialect=self.dialect)
             except sqlglot.errors.SqlglotError:
                 pop_ast = None
 
@@ -451,57 +526,39 @@ class DialectEmitMixin(MixinHost):
                 else (pop_ast.this.name or str(pop_ast.this))
             )
             cols = [c.name for c in pop_ast.this.expressions] if isinstance(pop_ast.this, sqlglot_exp.Schema) else []
-            sel_node = pop_ast.expression
-            if not isinstance(sel_node, sqlglot_exp.Select):
-                inc_stmts.append(pop_sql)
-                continue
-
-            pop_toks = _tokenize_sql(clean_pop, read=sg_dial)
-            sel_tok_pos: Optional[int] = None
-            sel_end_pos: int = len(clean_pop)
-            p_depth = 0
-            for idx_tk, ptk in enumerate(pop_toks):
-                if ptk.token_type == SQLGlotTokenType.L_PAREN:
-                    p_depth += 1
-                elif ptk.token_type == SQLGlotTokenType.R_PAREN and p_depth > 0:
-                    p_depth -= 1
-                elif p_depth == 0:
-                    if sel_tok_pos is None and ptk.token_type in (SQLGlotTokenType.SELECT, getattr(SQLGlotTokenType, "WITH", SQLGlotTokenType.SELECT)):
-                        sel_tok_pos = ptk.start
-                    elif sel_tok_pos is not None and ptk.token_type == SQLGlotTokenType.ON and idx_tk + 1 < len(pop_toks):
-                        nxt_up = pop_toks[idx_tk + 1].text.upper()
-                        if nxt_up in ("CONFLICT", "DUPLICATE"):
-                            sel_end_pos = ptk.start
-                            break
-            select_body = clean_pop[sel_tok_pos:sel_end_pos].strip() if sel_tok_pos is not None else sel_node.sql(sg_dial).strip()
+            select_body = clean_pop[pop_toks[sel_tok_idx].start : sel_end_pos].strip()
 
             aliased_inner = select_body
-            sb_toks = _tokenize_sql(select_body, read=sg_dial)
+            is_distinct_sel = (
+                sel_tok_idx + 1 < sel_end_idx
+                and pop_toks[sel_tok_idx + 1].token_type == SQLGlotTokenType.DISTINCT
+            )
             if (
-                sb_toks
-                and sb_toks[0].token_type == SQLGlotTokenType.SELECT
-                and not sel_node.args.get("distinct")
-                and not (sel_node.args.get("with_") or sel_node.args.get("with"))
-                and (sel_node.args.get("from_") or sel_node.args.get("from")) is not None
+                pop_toks[sel_tok_idx].token_type == SQLGlotTokenType.SELECT
+                and not is_distinct_sel
+                and from_tok_idx is not None
             ):
-                from_tok_sb = _find_top_level_token(select_body, (SQLGlotTokenType.FROM,), dialect=self.dialect)
-                if from_tok_sb is not None:
-                    proj_slice = select_body[sb_toks[0].end + 1 : from_tok_sb.start].strip()
-                    from_and_rest = select_body[from_tok_sb.start :].strip()
-                    raw_projs = [p.strip() for p in _split_top_level(proj_slice, ",", dialect=self.dialect) if p.strip()]
-                    if len(raw_projs) == len(cols):
-                        aliased_list = []
-                        for c_name, r_proj in zip(cols, raw_projs):
-                            rp_toks = _tokenize_sql(r_proj, read=sg_dial)
-                            if (
-                                len(rp_toks) >= 2
-                                and rp_toks[-2].token_type == SQLGlotTokenType.ALIAS
-                                and _unquote_ident(rp_toks[-1].text, dialect=self.dialect).lower() == _unquote_ident(c_name, dialect=self.dialect).lower()
-                            ):
-                                aliased_list.append(r_proj)
-                            else:
-                                aliased_list.append(f"{r_proj} AS {self._q(c_name)}")
-                        aliased_inner = f"SELECT {', '.join(aliased_list)}\n{from_and_rest}"
+                boundaries = [sel_tok_idx, *proj_comma_idxs, from_tok_idx]
+                proj_spans: List[Tuple[int, int]] = [
+                    (boundaries[i] + 1, boundaries[i + 1])
+                    for i in range(len(boundaries) - 1)
+                    if boundaries[i] + 1 < boundaries[i + 1]
+                ]
+                if len(proj_spans) == len(cols):
+                    from_and_rest = clean_pop[pop_toks[from_tok_idx].start : sel_end_pos].strip()
+                    aliased_list: List[str] = []
+                    for c_name, (sp_lo, sp_hi) in zip(cols, proj_spans):
+                        r_proj = clean_pop[pop_toks[sp_lo].start : pop_toks[sp_hi - 1].end + 1].strip()
+                        if (
+                            sp_hi - sp_lo >= 2
+                            and pop_toks[sp_hi - 2].token_type == SQLGlotTokenType.ALIAS
+                            and _unquote_ident(pop_toks[sp_hi - 1].text, dialect=self.dialect).lower()
+                            == _unquote_ident(c_name, dialect=self.dialect).lower()
+                        ):
+                            aliased_list.append(r_proj)
+                        else:
+                            aliased_list.append(f"{r_proj} AS {self._q(c_name)}")
+                    aliased_inner = f"SELECT {', '.join(aliased_list)}\n{from_and_rest}"
 
             is_aux_dist = "__val" in cols and "__ref_cnt" in cols
             tbl_pks = (

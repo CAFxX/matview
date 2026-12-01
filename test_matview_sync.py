@@ -33,6 +33,7 @@ import sqlite3
 import sqlglot
 from sqlglot import exp as sqlglot_exp
 import struct
+from fractions import Fraction
 import tempfile
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 import warnings
@@ -353,12 +354,11 @@ def _values_equal(a: Any, b: Any, tol: float | NumericTolerance) -> bool:
 # opt-in have exactly those columns excluded from value comparison
 # (ValueNotCompared: NULL-ness and type only), never compared under a budget.
 #
-# The only remaining budget: VAR/STDDEV evaluated on SQLite, which has no
-# native variance aggregate -- both the materialized value and the "live"
-# reference come from different formulas (the generated SQL vs. the test's
-# Python UDF), ~1 ULP apart. On PostgreSQL/MySQL/MariaDB VAR/STDDEV are the
-# engine's own aggregate on both sides and are compared exactly.
-_SQLITE_STATISTICAL_TOLERANCE = NumericTolerance(absolute=1e-12, relative=1e-13, max_ulps=64)
+# Every engine and aggregate (including SQLite VAR_*/STDDEV_*, which now compute
+# exact multi-limb rational variance and single-rounded binary64 / integer-isqrt
+# results matching the exact rational reference UDF bit-for-bit) is compared
+# with zero numerical tolerance.
+_SQLITE_STATISTICAL_TOLERANCE = NumericTolerance()
 # Views installed only under the per-code opt-in for
 # ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE: their order-sensitive aggregate
 # columns are excluded from value comparison by name (VALUE_NOT_COMPARED).
@@ -765,6 +765,32 @@ def _rewrite_pg_any_array_subqueries(sql: str) -> str:
         i = m + 1  # skip the closing parenthesis of ANY (...)
 
 
+def _midpoint_rounded_sqrt(q: Fraction) -> float:
+    """sqrt(q) of a non-negative Fraction rounded once to binary64 (nearest,
+    ties to even), found by exact comparison of q with the squared rounding
+    midpoints around a floating-point estimate: independent of the integer
+    square-root construction matview generates."""
+    if q == 0:
+        return 0.0
+    dmax = 1.7976931348623157e308
+    ovf_mid = Fraction(dmax) + Fraction(math.ulp(dmax)) / 2
+    if q >= ovf_mid * ovf_mid:
+        return math.inf
+    k = (q.numerator.bit_length() - q.denominator.bit_length()) // 2
+    try:
+        c = math.ldexp(math.sqrt(float(q / Fraction(4) ** k)), k)
+    except OverflowError:
+        c = dmax
+    for _ in range(4):
+        lo = (Fraction(math.nextafter(c, 0.0)) + Fraction(c)) / 2 if c > 0 else Fraction(0)
+        hi = ovf_mid if c == dmax else (Fraction(c) + Fraction(math.nextafter(c, math.inf))) / 2
+        even = (struct.unpack(">Q", struct.pack(">d", c))[0] & 1) == 0
+        if lo * lo < q < hi * hi or (even and q in (lo * lo, hi * hi)):
+            return c
+        c = math.nextafter(c, math.inf) if q >= hi * hi else math.nextafter(c, 0.0)
+    raise AssertionError(f"no correctly rounded square root found for {q}")
+
+
 def _register_sqlite_compat_udfs(conn: sqlite3.Connection, dialect: Dialect = Dialect.SQLITE) -> None:
     """Registers PostgreSQL/MySQL compatibility functions & aggregates on a SQLite connection for cross-dialect testing."""
     import math
@@ -840,41 +866,55 @@ def _register_sqlite_compat_udfs(conn: sqlite3.Connection, dialect: Dialect = Di
     )
     _create_scalar("PG_ROW_KEY", -1, lambda *args: "(" + ",".join("" if a is None else str(a) for a in args) + ")")
 
+    def _exact_stat(vals: Sequence[Any], *, sample: bool, std: bool) -> Optional[float]:
+        from fractions import Fraction
+
+        fr: List[Fraction] = []
+        for x in vals:
+            if isinstance(x, int) and not isinstance(x, bool):
+                fr.append(Fraction(x))
+            else:
+                fx = float(x)
+                if not math.isfinite(fx):
+                    return None
+                fr.append(Fraction(fx))
+        n = len(fr)
+        if n < (2 if sample else 1):
+            return None
+        mean = sum(fr, Fraction(0)) / n
+        var = sum(((v - mean) ** 2 for v in fr), Fraction(0)) / (n - 1 if sample else n)
+        if not std:
+            try:
+                return float(var)
+            except OverflowError:
+                return float("inf")
+        return _midpoint_rounded_sqrt(var)
+
     class _VarPopAgg:
         def __init__(self) -> None:
-            self.vals: List[float] = []
+            self.vals: List[Any] = []
         def step(self, x: Any) -> None:
             if x is not None:
-                self.vals.append(float(x))
+                self.vals.append(x)
         def finalize(self) -> Optional[float]:
-            n = len(self.vals)
-            if n < 1:
-                return None
-            mean = sum(self.vals) / n
-            return sum((v - mean) ** 2 for v in self.vals) / n
+            return _exact_stat(self.vals, sample=False, std=False)
 
     class _VarSampAgg:
         def __init__(self) -> None:
-            self.vals: List[float] = []
+            self.vals: List[Any] = []
         def step(self, x: Any) -> None:
             if x is not None:
-                self.vals.append(float(x))
+                self.vals.append(x)
         def finalize(self) -> Optional[float]:
-            n = len(self.vals)
-            if n < 2:
-                return None
-            mean = sum(self.vals) / n
-            return sum((v - mean) ** 2 for v in self.vals) / (n - 1)
+            return _exact_stat(self.vals, sample=True, std=False)
 
     class _StdPopAgg(_VarPopAgg):
         def finalize(self) -> Optional[float]:
-            v = super().finalize()
-            return math.sqrt(v) if v is not None else None
+            return _exact_stat(self.vals, sample=False, std=True)
 
     class _StdSampAgg(_VarSampAgg):
         def finalize(self) -> Optional[float]:
-            v = super().finalize()
-            return math.sqrt(v) if v is not None else None
+            return _exact_stat(self.vals, sample=True, std=True)
 
     class _BitAndAgg:
         def __init__(self) -> None:
@@ -5345,7 +5385,7 @@ class SqleanStatisticsRefusalNativeTests(unittest.TestCase):
         # stopped doing so.
         from matview.engines import _SQLITE_STATISTICS_EXPECTED, _SQLITE_STATISTICS_ROUNDING_PROBE
 
-        for name, (_, _, expected) in _SQLITE_STATISTICS_EXPECTED.items():
+        for name, (_, _, expected, _) in _SQLITE_STATISTICS_EXPECTED.items():
             got = conn.execute(f"SELECT {name}(x) FROM ({_SQLITE_STATISTICS_ROUNDING_PROBE})").fetchone()[0]
             self.assertIsInstance(got, float, name)
             self.assertNotEqual(got, expected, name)
@@ -6441,7 +6481,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         )
         conn_w.commit()
         mgr_w = MaterializedViewManager(conn_w)
-        # Test chunked incremental backfill (Chan parallel M2 merge across chunks of size 2)
+        # Test chunked incremental backfill across chunks of size 2 on high-offset values
         plan_w = mgr_w.register_view(
             """
             CREATE VIEW sensor_stats AS
@@ -6460,8 +6500,8 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertIn("__mv_m2_", plan_w.backing_table_ddl)
         r_g1_init = conn_w.execute("SELECT n, vp, vs, sp, ss FROM sensor_stats WHERE grp = 'g1'").fetchone()
         self.assertEqual(r_g1_init[0], 4)
-        self.assertAlmostEqual(r_g1_init[1], 1.25, places=5)
-        self.assertAlmostEqual(r_g1_init[2], 5.0 / 3.0, places=5)
+        self.assertEqual(r_g1_init[1], 1.25)
+        self.assertEqual(r_g1_init[2], 5.0 / 3.0)
 
         # Single-row DELETE, INSERT, UPDATE transitions on high-offset values
         conn_w.execute("DELETE FROM sensors WHERE id = 4;")
@@ -6473,11 +6513,11 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         r_g1 = conn_w.execute("SELECT n, vp, vs, sp, ss FROM sensor_stats WHERE grp = 'g1'").fetchone()
         r_g2 = conn_w.execute("SELECT n, vp, vs, sp, ss FROM sensor_stats WHERE grp = 'g2'").fetchone()
         self.assertEqual(r_g1[0], 3)
-        self.assertAlmostEqual(r_g1[1], 2.0 / 3.0, places=5)
-        self.assertAlmostEqual(r_g1[2], 1.0, places=5)
+        self.assertEqual(r_g1[1], 2.0 / 3.0)
+        self.assertEqual(r_g1[2], 1.0)
         self.assertEqual(r_g2[0], 3)
-        self.assertAlmostEqual(r_g2[1], 200.0 / 3.0, places=4)
-        self.assertAlmostEqual(r_g2[2], 100.0, places=4)
+        self.assertEqual(r_g2[1], 200.0 / 3.0)
+        self.assertEqual(r_g2[2], 100.0)
         conn_w.close()
 
         # --- 3. Watermark-Gated & Snapshot-Isolated Chunked Incremental Backfills ---
@@ -6870,13 +6910,14 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertEqual(policies[1], NumericTolerance())  # COUNT stays exact.
         self.assertEqual(policies[2], NumericTolerance())  # SUM: exact on every engine.
         self.assertEqual(policies[3], NumericTolerance())  # AVG: exact on every engine.
-        self.assertEqual(policies[4], _AGGREGATE_NUMERIC_TOLERANCES["VAR_POP"])  # SQLite UDF reference only.
+        self.assertEqual(policies[4], NumericTolerance())  # SQLite VAR/STDDEV is exact too.
         self.assertEqual(policies[5], NumericTolerance())  # MIN is a selection, not arithmetic.
 
-        self.assertTrue(
+        # Even a 1-ULP difference on VAR_POP is now a mismatch.
+        self.assertFalse(
             _rows_equal(
                 [("A", 10, 12.5, 1.25, 0.125, 2.0)],
-                [("A", 10, 12.5, 1.25, 0.125000000000001, 2.0)],
+                [("A", 10, 12.5, 1.25, math.nextafter(0.125, math.inf), 2.0)],
                 column_tolerances=policies,
             )
         )

@@ -2697,14 +2697,34 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
     STAT_NAMES = ("var_pop", "var_samp", "stddev_pop", "stddev_samp")
 
     @staticmethod
-    def _aggregate(kind: str, conforming: bool):
-        """A statistical aggregate. Non-conforming ones differ from the exact
-        definition: 0.0 (not NULL) for a sample statistic of one value, and the
-        sample divisor for the population statistics. (Python aggregates are not
-        finalized for an empty input, so sqlean's 0.0-for-no-rows is not
-        reproducible here.)"""
+    def _correctly_rounded_sqrt(q):
+        """The binary64 value nearest to sqrt(q) for a non-negative Fraction q
+        (ties to even), by exact comparison with the rounding midpoints."""
+        from fractions import Fraction
+
+        if q == 0:
+            return 0.0
+        r = math.sqrt(float(q))
+        for cand in (math.nextafter(r, 0), r, math.nextafter(r, math.inf)):
+            lo = (Fraction(math.nextafter(cand, 0)) + Fraction(cand)) / 2
+            hi = (Fraction(cand) + Fraction(math.nextafter(cand, math.inf))) / 2
+            if lo * lo < q < hi * hi:
+                return cand
+        raise AssertionError(q)
+
+    @classmethod
+    def _aggregate(cls, kind: str, conforming: bool):
+        """A statistical aggregate. Conforming ones are the exact definition
+        (the correctly rounded statistic of the exact values, in rational
+        arithmetic). Non-conforming ones differ from it: 0.0 (not NULL) for a
+        sample statistic of one value, and the sample divisor for the
+        population statistics. (Python aggregates are not finalized for an
+        empty input, so sqlean's 0.0-for-no-rows is not reproducible here.)"""
+        from fractions import Fraction
+
         sample = kind.endswith("samp")
         root = kind.startswith("stddev")
+        crsqrt = cls._correctly_rounded_sqrt
 
         class Agg:
             def __init__(self) -> None:
@@ -2718,12 +2738,44 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
                 n = len(self.vals)
                 if n < (2 if sample else 1):
                     return None if conforming else 0.0
+                if conforming:
+                    exact = [Fraction(v) for v in self.vals]
+                    mean_q = sum(exact, Fraction(0)) / n
+                    var_q = sum(((v - mean_q) ** 2 for v in exact), Fraction(0)) / (n - 1 if sample else n)
+                    return crsqrt(var_q) if root else float(var_q)
                 mean = sum(self.vals) / n
-                divisor = n - 1 if (sample or (not conforming and n > 1)) else n
+                divisor = n - 1 if (sample or n > 1) else n
                 var = sum((v - mean) ** 2 for v in self.vals) / divisor
                 return math.sqrt(var) if root else var
 
         return Agg
+
+    @staticmethod
+    def _two_pass(kind: str) -> type:
+        """The textbook two-pass floating-point evaluation (mean first, then the
+        sum of squared deviations; STDDEV as sqrt of the rounded variance). It
+        agrees with the exact definition on 1..5, one value, no value and on
+        0.1, 0.2, 0.3, but not in general (e.g. 0.1, 0.2, 0.4)."""
+        sample = kind.endswith("samp")
+        root = kind.startswith("stddev")
+
+        class TwoPass:
+            def __init__(self) -> None:
+                self.vals = []
+
+            def step(self, x) -> None:
+                if x is not None:
+                    self.vals.append(float(x))
+
+            def finalize(self):
+                n = len(self.vals)
+                if n < (2 if sample else 1):
+                    return None
+                mean = sum(self.vals) / n
+                var = sum((v - mean) ** 2 for v in self.vals) / (n - 1 if sample else n)
+                return math.sqrt(var) if root else var
+
+        return TwoPass
 
     def _connect(self, conforming: Optional[bool], names=STAT_NAMES, cls=sqlite3.Connection):
         conn = sqlite3.connect(":memory:", isolation_level=None, factory=cls)
@@ -2801,13 +2853,29 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         # ... and is still flagged.
         self.assertEqual(probe(conn), frozenset(self.STAT_NAMES))
 
+    def test_probe_flags_the_textbook_two_pass_evaluation(self) -> None:
+        """The two-pass floating-point evaluation agrees with the exact
+        definition on 1..5, one value, no value and 0.1, 0.2, 0.3, but it is not
+        correctly rounded (0.1, 0.2, 0.4 separates every function), so the MV
+        (the correctly rounded statistic) could not equal a view calling it."""
+        from matview.engines import probe_sqlite_nonstandard_statistics as probe
+
+        conn = self._connect(None)
+        for name in self.STAT_NAMES:
+            conn.create_aggregate(name, 1, self._two_pass(name))  # pyright: ignore[reportArgumentType]  # sqlite3 aggregate protocol
+        self.assertEqual(probe(conn), frozenset(self.STAT_NAMES))
+
     def test_rounding_probe_expectations_are_the_correctly_rounded_statistics(self) -> None:
         """The probe's expected values are the exact definition (computed here
         from a rational reference, independent of the probe), and the probe
         input evaluates to exactly 0.1, 0.2, 0.3 on SQLite."""
         from fractions import Fraction
 
-        from matview.engines import _SQLITE_STATISTICS_EXPECTED, _SQLITE_STATISTICS_ROUNDING_PROBE
+        from matview.engines import (
+            _SQLITE_STATISTICS_EXPECTED,
+            _SQLITE_STATISTICS_ROUNDING_PROBE,
+            _SQLITE_STATISTICS_TWO_PASS_PROBE,
+        )
 
         conn = self._connect(None)
         self.assertEqual(conn.execute(_SQLITE_STATISTICS_ROUNDING_PROBE).fetchall(), [(0.1,), (0.2,), (0.3,)])
@@ -2835,6 +2903,24 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         for name in self.STAT_NAMES:
             agg = self._welford(name)()
             for x in (0.1, 0.2, 0.3):
+                agg.step(x)
+            self.assertNotEqual(agg.finalize(), exact[name], name)
+        # The two-pass input: 0.1, 0.2, 0.4 exactly, its expected values the exact
+        # definition, and the textbook two-pass evaluation misses every one.
+        self.assertEqual(conn.execute(_SQLITE_STATISTICS_TWO_PASS_PROBE).fetchall(), [(0.1,), (0.2,), (0.4,)])
+        xs = [Fraction(0.1), Fraction(0.2), Fraction(0.4)]
+        mean = sum(xs) / 3
+        ss = sum((x - mean) ** 2 for x in xs)
+        exact = {
+            "var_pop": float(ss / 3),
+            "var_samp": float(ss / 2),
+            "stddev_pop": correctly_rounded_sqrt(ss / 3),
+            "stddev_samp": correctly_rounded_sqrt(ss / 2),
+        }
+        self.assertEqual({k: v[3] for k, v in _SQLITE_STATISTICS_EXPECTED.items()}, exact)
+        for name in self.STAT_NAMES:
+            agg = self._two_pass(name)()
+            for x in (0.1, 0.2, 0.4):
                 agg.step(x)
             self.assertNotEqual(agg.finalize(), exact[name], name)
 
@@ -2935,13 +3021,17 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         aggregate that yields 0.0 for no row, as sqlean's did before 3.54; a
         Python UDF cannot, so a scripted connection supplies it), the result
         type (an integer where the exact definition is a float) and the
-        rounding of the rounding-sensitive input."""
-        from matview.engines import _SQLITE_STATISTICS_EXPECTED, _SQLITE_STATISTICS_ROUNDING_PROBE
+        rounding of each rounding-sensitive input."""
+        from matview.engines import (
+            _SQLITE_STATISTICS_EXPECTED,
+            _SQLITE_STATISTICS_ROUNDING_PROBE,
+            _SQLITE_STATISTICS_TWO_PASS_PROBE,
+        )
         from matview.engines import probe_sqlite_nonstandard_statistics as probe
 
         class Scripted:
-            def __init__(self, many, one, none, rounding) -> None:
-                self.answers = {"many": many, "one": one, "none": none, "rounding": rounding}
+            def __init__(self, many, one, none, rounding, two_pass) -> None:
+                self.answers = {"many": many, "one": one, "none": none, "rounding": rounding, "two_pass": two_pass}
 
             def cursor(self):
                 answers = self.answers
@@ -2954,6 +3044,8 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
                             key = "none"
                         elif _SQLITE_STATISTICS_ROUNDING_PROBE in sql:
                             key = "rounding"
+                        elif _SQLITE_STATISTICS_TWO_PASS_PROBE in sql:
+                            key = "two_pass"
                         elif "UNION ALL" in sql:
                             key = "many"
                         else:
@@ -2968,10 +3060,12 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         exact = {"var_pop": (2.0, 0.0), "var_samp": (2.5, None), "stddev_pop": (math.sqrt(2.0), 0.0),
                  "stddev_samp": (math.sqrt(2.5), None)}
 
-        def run(name, many, one, none, rounding=None):
+        def run(name, many, one, none, rounding=None, two_pass=None):
             if rounding is None:
                 rounding = _SQLITE_STATISTICS_EXPECTED[name][2]
-            conn = Scripted(many, one, none, rounding)
+            if two_pass is None:
+                two_pass = _SQLITE_STATISTICS_EXPECTED[name][3]
+            conn = Scripted(many, one, none, rounding, two_pass)
             # Only `name` is defined: the others report no such function.
             cur_factory = conn.cursor
 
@@ -2998,6 +3092,10 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         rounded = _SQLITE_STATISTICS_EXPECTED["var_samp"][2]
         self.assertEqual(  # one ulp off on the rounding-sensitive input
             run("var_samp", many, one, None, math.nextafter(rounded, 0)), frozenset({"var_samp"})
+        )
+        two_pass = _SQLITE_STATISTICS_EXPECTED["var_samp"][3]
+        self.assertEqual(  # one ulp off on the two-pass-sensitive input
+            run("var_samp", many, one, None, two_pass=math.nextafter(two_pass, math.inf)), frozenset({"var_samp"})
         )
         self.assertEqual(run("var_pop", 2.0, 0, None), frozenset({"var_pop"}))
 
