@@ -673,7 +673,7 @@ class Tier1JoinMixin(MixinHost):
                         and toks[i_t + 1].token_type == SQLGlotTokenType.DOT
                         and _is_word_or_ident_token(toks[i_t + 2])
                     ):
-                        key_low = _unquote_ident(tk.text, dialect=self.dialect).lower()
+                        key_low = tk.text.lower()
                         if key_low in alias_remap:
                             if tk.start > cursor:
                                 out.append(q_frag[cursor : tk.start])
@@ -1788,13 +1788,27 @@ class Tier1JoinMixin(MixinHost):
             # SQLite/MySQL/MariaDB: a collation-sensitive text key shows a spelling some
             # member row has. After the OLD row left, a group whose stored spelling no
             # member has anymore takes a survivor's (all such columns from one row).
+            spelled_grp_aliases: Set[str] = set()
+            if grp_exprs and self.dialect in (Dialect.SQLITE, Dialect.MYSQL):
+                for g_raw in grp_exprs:
+                    if self._key_spelling_sensitive(self._key_class_for_key(g_raw)):
+                        spelled_grp_aliases.add(self._group_col_alias(g_raw).lower())
+                        g_no_coll = re.sub(
+                            r'\s+COLLATE\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\S+)\s*$',
+                            "",
+                            g_raw.strip(),
+                            flags=re.IGNORECASE,
+                        ).strip()
+                        if g_no_coll and g_no_coll != g_raw.strip():
+                            spelled_grp_aliases.add(self._group_col_alias(g_no_coll).lower())
+                            spelled_grp_aliases.add(_unquote_ident(g_no_coll, dialect=self.dialect).lower())
             spelled_items = [
                 it
                 for it in work_items
                 if grp_exprs
                 and not it.is_aggregate
                 and self.dialect in (Dialect.SQLITE, Dialect.MYSQL)
-                and self._key_item_spelling_sensitive(it)
+                and (self._key_item_spelling_sensitive(it) or it.alias.lower() in spelled_grp_aliases)
             ]
             if spelled_items:
                 lite = self.dialect == Dialect.SQLITE
@@ -1823,7 +1837,7 @@ class Tier1JoinMixin(MixinHost):
                 sp_member = _sp_sub(
                     "1",
                     " AND ".join(
-                        f"({e}) IS {mv_table}.{qc} COLLATE BINARY"
+                        f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)"
                         if lite
                         else f"CAST({e} AS BINARY) <=> CAST({mv_table}.{qc} AS BINARY)"
                         for qc, e in zip(sp_cols, sp_sel)
@@ -1840,7 +1854,7 @@ class Tier1JoinMixin(MixinHost):
                     )
                     # Only a group whose stored spelling is the leaving row's can have gone stale.
                     was_old = " AND ".join(
-                        f"{mv_table}.{qc} IS ({one_row_map_old[qc]}) COLLATE BINARY"
+                        f"(({mv_table}.{qc}) COLLATE BINARY) IS (({one_row_map_old[qc]}) COLLATE BINARY)"
                         if lite
                         else f"CAST({mv_table}.{qc} AS BINARY) <=> CAST(({one_row_map_old[qc]}) AS BINARY)"
                         for qc in sp_cols

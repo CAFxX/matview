@@ -4298,15 +4298,12 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
 
 
 class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
-    """Known pre-existing SQLite join group-key defects (TODO.md, "SQLite join
-    group keys: qualifier-blind alias match and NOCASE spelling"): strict
-    expected failures (an unexpected success fails the run under unittest and
-    pytest) that turn into failures once fixed (then drop the mark). Their
-    preconditions (Tier 1, exact after population) are checked separately so
-    that a setup error is never mistaken for the known divergence."""
+    """Regressions for multi-table join group keys with identical column names
+    across joined tables (`_group_col_alias` qualifier awareness) and SQLite
+    case-insensitive / RTRIM join & single-table group-key spelling refresh
+    (including explicit `COLLATE NOCASE`/`COLLATE RTRIM` expressions)."""
 
     CASES = {
-        # MV ('x', 'y', None) vs live ('x', 'y', 8): _group_col_alias ignores the qualifier.
         "same_name_keys": (
             "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT);"
             "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT);"
@@ -4316,7 +4313,6 @@ class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
             "JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
             "UPDATE ch SET v = 8 WHERE id = 1",
         ),
-        # MV ('N0', 2) vs live ('n0', 2): NOCASE join key spelling not refreshed.
         "nocase_spelling": (
             "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE);"
             "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
@@ -4348,13 +4344,336 @@ class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
         for case in self.CASES:
             self._run(case, apply_dml=False)
 
-    @unittest.expectedFailure
     def test_join_group_keys_with_same_column_name_on_two_tables(self) -> None:
+        # Original 3-table repro (nullable keys) + additional DML transitions.
         self._run("same_name_keys", apply_dml=True)
 
-    @unittest.expectedFailure
+        # Expanded multi-table same-name group-key differential suite:
+        # 1) NOT NULL same-name keys (composite native PK: name, pn)
+        # 2) Quoted vs unquoted qualifier/column mismatch (gp."name" vs gp.name)
+        # 3) Unprojected second same-name key (SELECT gp.name ... GROUP BY gp.name, pm.name)
+        # 4) Swapped table aliases with asymmetric nullability (FROM ch JOIN gp AS pm ... JOIN pm AS gp)
+        # 5) Quoted table/alias containing literal dots ("t.1".name, "p.m".name)
+        # 6) Parenthesized group key ((gp.name), pm.name)
+        # 7) Self-join same-name keys (a.name AS an, b.name AS bn)
+        shapes = [
+            (
+                "not_null_same_name",
+                "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL, v INTEGER);"
+                "INSERT INTO gp VALUES (1, 'x'), (2, 'x2');"
+                "INSERT INTO pm VALUES (1, 'y'), (2, 'y2');"
+                "INSERT INTO ch VALUES (1, 1, 1, 4), (2, 2, 1, 10);",
+                "SELECT gp.name, pm.name AS pn, SUM(ch.v) AS s, COUNT(*) AS c "
+                "FROM ch JOIN pm ON ch.pid = pm.id JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
+                [
+                    "UPDATE ch SET v = 8 WHERE id = 1",
+                    "UPDATE pm SET name = 'y_new' WHERE id = 1",
+                    "UPDATE gp SET name = 'x_new' WHERE id = 1",
+                    "INSERT INTO ch VALUES (3, 1, 1, 7)",
+                    "DELETE FROM ch WHERE id = 2",
+                    "DELETE FROM ch WHERE id = 1",
+                ],
+                True,
+            ),
+            (
+                "quoted_vs_unquoted",
+                "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT);"
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER, gid INTEGER, v INTEGER);"
+                "INSERT INTO gp VALUES (1, 'a'), (2, NULL);"
+                "INSERT INTO pm VALUES (1, 'b'), (2, NULL);"
+                "INSERT INTO ch VALUES (1, 1, 1, 5), (2, 2, 2, 9);",
+                'SELECT gp."name", pm."name" AS pn, SUM(ch.v) AS s '
+                "FROM ch JOIN pm ON ch.pid = pm.id JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
+                [
+                    "UPDATE ch SET v = 12 WHERE id = 1",
+                    "UPDATE pm SET name = 'b2' WHERE id = 1",
+                    "UPDATE gp SET name = 'a2' WHERE id = 2",
+                    "DELETE FROM ch WHERE id = 1",
+                ],
+                True,
+            ),
+            (
+                "unprojected_second_same_name",
+                "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL, v INTEGER);"
+                "INSERT INTO gp VALUES (1, 'x');"
+                "INSERT INTO pm VALUES (1, 'y1'), (2, 'y2');"
+                "INSERT INTO ch VALUES (1, 1, 1, 4), (2, 2, 1, 6);",
+                "SELECT gp.name, SUM(ch.v) AS s "
+                "FROM ch JOIN pm ON ch.pid = pm.id JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
+                [
+                    "UPDATE ch SET v = 9 WHERE id = 1",
+                    "INSERT INTO ch VALUES (3, 2, 1, 11)",
+                    "DELETE FROM ch WHERE id = 1",
+                ],
+                True,
+            ),
+            (
+                "swapped_aliases_asymmetric_nullability",
+                "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL, v INTEGER);"
+                "INSERT INTO gp VALUES (1, 'g1'); INSERT INTO pm VALUES (1, NULL); INSERT INTO ch VALUES (1, 1, 1, 3);",
+                "SELECT pm.name AS g_out, gp.name AS p_out, SUM(ch.v) AS s "
+                "FROM ch JOIN gp AS pm ON ch.gid = pm.id JOIN pm AS gp ON ch.pid = gp.id "
+                "GROUP BY pm.name, gp.name",
+                [
+                    "UPDATE ch SET v = 15 WHERE id = 1",
+                    "UPDATE gp SET name = 'g2' WHERE id = 1",
+                    "UPDATE pm SET name = 'p2' WHERE id = 1",
+                    "UPDATE pm SET name = NULL WHERE id = 1",
+                ],
+                True,
+            ),
+            (
+                "quoted_dot_table_and_alias",
+                'CREATE TABLE "t.1" (id INTEGER PRIMARY KEY, name TEXT NOT NULL);'
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL, v INTEGER);"
+                'INSERT INTO "t.1" VALUES (1, \'d1\'); INSERT INTO pm VALUES (1, \'d2\'); INSERT INTO ch VALUES (1, 1, 1, 4);',
+                'SELECT "t.1".name, "p.m".name AS pn, SUM(ch.v) AS s '
+                'FROM ch JOIN pm AS "p.m" ON ch.pid = "p.m".id JOIN "t.1" ON ch.gid = "t.1".id '
+                'GROUP BY "t.1".name, "p.m".name',
+                [
+                    "UPDATE ch SET v = 14 WHERE id = 1",
+                    'UPDATE "t.1" SET name = \'d1b\' WHERE id = 1',
+                    "UPDATE pm SET name = 'd2b' WHERE id = 1",
+                ],
+                True,
+            ),
+            (
+                "parenthesized_group_key",
+                "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL, v INTEGER);"
+                "INSERT INTO gp VALUES (1, 'p1'); INSERT INTO pm VALUES (1, 'p2'); INSERT INTO ch VALUES (1, 1, 1, 2);",
+                "SELECT (gp.name) AS gn, pm.name AS pn, SUM(ch.v) AS s "
+                "FROM ch JOIN pm ON ch.pid = pm.id JOIN gp ON ch.gid = gp.id "
+                "GROUP BY (gp.name), pm.name",
+                [
+                    "UPDATE ch SET v = 10 WHERE id = 1",
+                    "UPDATE gp SET name = 'p1b' WHERE id = 1",
+                    "UPDATE pm SET name = 'p2b' WHERE id = 1",
+                ],
+                True,
+            ),
+            (
+                "self_join_same_name",
+                "CREATE TABLE node (id INTEGER PRIMARY KEY, pid INTEGER, name TEXT NOT NULL, v INTEGER);"
+                "INSERT INTO node VALUES (1, 1, 'root', 2), (2, 1, 'leaf', 5);",
+                "SELECT a.name AS an, b.name AS bn, SUM(a.v) AS s "
+                "FROM node a JOIN node b ON a.pid = b.id GROUP BY a.name, b.name",
+                [
+                    "UPDATE node SET v = 11 WHERE id = 2",
+                    "UPDATE node SET name = 'root2' WHERE id = 1",
+                    "DELETE FROM node WHERE id = 2",
+                ],
+                False,
+            ),
+        ]
+        for label, ddl, q, dmls, require_tier1 in shapes:
+            with self.subTest(shape=label):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(ddl)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    plan = mgr.register_view(f"CREATE VIEW v AS {q};")
+                    if require_tier1:
+                        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, label)
+                    sort_key = lambda row: tuple((x is None, str(x)) for x in row)
+                    self.assertEqual(
+                        sorted(conn.execute("SELECT * FROM v"), key=sort_key),
+                        sorted(conn.execute(q), key=sort_key),
+                        (label, "initial"),
+                    )
+                    for dml in dmls:
+                        conn.execute(dml)
+                        conn.commit()
+                        self.assertEqual(
+                            sorted(conn.execute("SELECT * FROM v"), key=sort_key),
+                            sorted(conn.execute(q), key=sort_key),
+                            (label, dml),
+                        )
+                finally:
+                    conn.close()
+
+        # Cross-dialect offline codegen check: PostgreSQL and MySQL also preserve distinct
+        # group-key aliases (`name` vs `pn`) in Tier 1 join backing tables and triggers,
+        # including 3-part schema-qualified references (`public.gp.name`).
+        for dial in (Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dial.value):
+                schema_ddl = (
+                    "CREATE TABLE gp (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);"
+                    "CREATE TABLE pm (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);"
+                    "CREATE TABLE ch (id INT PRIMARY KEY, pid INT NOT NULL, gid INT NOT NULL, v INT);"
+                )
+                view_sql = (
+                    "CREATE VIEW v_sn AS SELECT gp.name, pm.name AS pn, SUM(ch.v) AS s "
+                    "FROM ch JOIN pm ON ch.pid = pm.id JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name;"
+                )
+                plan = generate_materialized_view(
+                    schema_ddl, view_sql, dialect=dial, ignore_limitations=True
+                )
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                self.assertIn("PRIMARY KEY (name, pn)", plan.backing_table_ddl)
+                trig_sql = "\n".join(plan.trigger_ddls)
+                self.assertIn("pn", trig_sql)
+                self.assertNotIn("PRIMARY KEY (name, name)", plan.backing_table_ddl)
+        for dial, sch_prefix in ((Dialect.POSTGRES, "public"), (Dialect.SQLITE, '"main"')):
+            with self.subTest(dialect=dial.value, kind="three_part_schema_qualified"):
+                plan_3p = generate_materialized_view(
+                    "CREATE TABLE gp (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);"
+                    "CREATE TABLE pm (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);"
+                    "CREATE TABLE ch (id INT PRIMARY KEY, pid INT NOT NULL, gid INT NOT NULL, v INT);",
+                    f"CREATE VIEW v_sn3 AS SELECT {sch_prefix}.gp.name, {sch_prefix}.pm.name AS pn, SUM(ch.v) AS s "
+                    f"FROM ch JOIN {sch_prefix}.pm ON ch.pid = {sch_prefix}.pm.id "
+                    f"JOIN {sch_prefix}.gp ON ch.gid = {sch_prefix}.gp.id "
+                    f"GROUP BY {sch_prefix}.gp.name, {sch_prefix}.pm.name;",
+                    dialect=dial,
+                    ignore_limitations=True,
+                )
+                self.assertEqual(plan_3p.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                self.assertIn("PRIMARY KEY (name, pn)", plan_3p.backing_table_ddl)
+
     def test_join_nocase_group_key_spelling_follows_parent_update(self) -> None:
-        self._run("nocase_spelling", apply_dml=True)
+        # 1. Original 2-row NOCASE join scenario:
+        #    - After updating g=1 ('N0' -> 'n0') while joined g=4 still has 'N0',
+        #      folded group key + count match live AND the displayed spelling is a
+        #      current joined member spelling ({'N0', 'n0'}).
+        #    - Once g=4 is also updated to 'n0' (or t.id=9 is deleted so no joined
+        #      member still has 'N0'), the MV refreshes immediately to 'n0'.
+        ddl, q, dml = self.CASES["nocase_spelling"]
+        for exhaust_dml, exp_cnt in (
+            ("UPDATE d SET name = 'n0' WHERE g = 4", 2),
+            ("DELETE FROM t WHERE id = 9", 1),
+        ):
+            with self.subTest(exhaust=exhaust_dml):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(ddl)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    plan = mgr.register_view(f"CREATE VIEW v AS {q};")
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                    conn.execute(dml)
+                    conn.commit()
+                    mv_mid = conn.execute("SELECT * FROM v").fetchall()
+                    live_mid = conn.execute(q).fetchall()
+                    self.assertEqual([(r[0].lower(), r[1]) for r in mv_mid], [(r[0].lower(), r[1]) for r in live_mid])
+                    members = {
+                        r[0] for r in conn.execute("SELECT d.name FROM t JOIN d ON t.g = d.g")
+                    }
+                    self.assertIn(mv_mid[0][0], members)
+                    conn.execute(exhaust_dml)
+                    conn.commit()
+                    self.assertEqual(conn.execute("SELECT * FROM v").fetchall(), [("n0", exp_cnt)])
+                    self.assertEqual(conn.execute("SELECT * FROM v").fetchall(), conn.execute(q).fetchall())
+                finally:
+                    conn.close()
+
+        # 2. Explicit `COLLATE NOCASE` / `COLLATE RTRIM` expressions in BOTH join
+        #    and single-table views: SQLite's left-operand explicit COLLATE precedence
+        #    must NOT defeat the BINARY member-existence check, including when COLLATE
+        #    appears only in GROUP BY (omitted in SELECT) and on multi-row exhaustion
+        #    and child DELETE (`one_row_old` path).
+        explicit_cases = [
+            (
+                "join_explicit_nocase",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+                "INSERT INTO d VALUES (1, 'N0'); INSERT INTO t VALUES (7, 1, 3);",
+                "SELECT d.name COLLATE NOCASE AS nm, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name COLLATE NOCASE",
+                ["UPDATE d SET name = 'n0' WHERE g = 1"],
+                [("n0", 1)],
+            ),
+            (
+                "join_explicit_nocase_groupby_only",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+                "INSERT INTO d VALUES (1, 'N0'); INSERT INTO t VALUES (7, 1, 3);",
+                "SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name COLLATE NOCASE",
+                ["UPDATE d SET name = 'n0' WHERE g = 1"],
+                [("n0", 1)],
+            ),
+            (
+                "join_explicit_nocase_multi_row_child_delete",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+                "INSERT INTO d VALUES (1, 'N0'), (2, 'n0'); INSERT INTO t VALUES (7, 1, 3), (8, 2, 4);",
+                "SELECT d.name COLLATE NOCASE AS nm, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name COLLATE NOCASE",
+                ["DELETE FROM t WHERE id = 7"],
+                [("n0", 1)],
+            ),
+            (
+                "join_explicit_rtrim",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+                "INSERT INTO d VALUES (1, 'N0  '); INSERT INTO t VALUES (7, 1, 3);",
+                "SELECT d.name COLLATE RTRIM AS nm, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name COLLATE RTRIM",
+                ["UPDATE d SET name = 'N0' WHERE g = 1"],
+                [("N0", 1)],
+            ),
+            (
+                "single_explicit_nocase",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "INSERT INTO d VALUES (1, 'N0');",
+                "SELECT name COLLATE NOCASE AS nm, COUNT(*) AS c FROM d GROUP BY name COLLATE NOCASE",
+                ["UPDATE d SET name = 'n0' WHERE g = 1"],
+                [("n0", 1)],
+            ),
+            (
+                "single_explicit_nocase_groupby_only",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "INSERT INTO d VALUES (1, 'N0'), (2, 'n0');",
+                "SELECT (name) AS nm, COUNT(*) AS c FROM d GROUP BY name COLLATE NOCASE",
+                ["DELETE FROM d WHERE g = 1"],
+                [("n0", 1)],
+            ),
+            (
+                "single_explicit_nocase_multi_row_delete",
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "INSERT INTO d VALUES (1, 'N0'), (2, 'n0');",
+                "SELECT name COLLATE NOCASE AS nm, COUNT(*) AS c FROM d GROUP BY name COLLATE NOCASE",
+                ["DELETE FROM d WHERE g = 1"],
+                [("n0", 1)],
+            ),
+            (
+                "same_name_nocase_join",
+                "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE);"
+                "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE);"
+                "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL);"
+                "INSERT INTO gp VALUES (1, 'G0'); INSERT INTO pm VALUES (1, 'P0'); INSERT INTO ch VALUES (1, 1, 1);",
+                "SELECT gp.name, pm.name AS pn, COUNT(*) AS c "
+                "FROM ch JOIN pm ON ch.pid = pm.id JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
+                ["UPDATE pm SET name = 'p0' WHERE id = 1"],
+                [("G0", "p0", 1)],
+            ),
+        ]
+        for label, c_ddl, c_q, c_dmls, expected in explicit_cases:
+            with self.subTest(case=label):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(c_ddl)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    plan = mgr.register_view(f"CREATE VIEW v AS {c_q};")
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, label)
+                    for c_dml in c_dmls:
+                        conn.execute(c_dml)
+                        conn.commit()
+                    self.assertEqual(conn.execute("SELECT * FROM v").fetchall(), expected, label)
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM v").fetchall(),
+                        conn.execute(c_q).fetchall(),
+                        label,
+                    )
+                finally:
+                    conn.close()
 
 
 def _counter_columns(plan, dialect: Dialect) -> list:

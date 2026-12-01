@@ -167,6 +167,8 @@ from .sql_frontend import (
 # 31: SQLite VAR_*/STDDEV_* are correctly rounded (exact rational multi-limb evaluation).
 # 32: SQLite database-side writer guards requiring recursive_triggers=ON on
 #     every connection that can modify a maintained source table.
+# 33: Qualifier-aware _group_col_alias for multi-table same-name join keys, and
+#     explicit left-operand COLLATE BINARY wrapping on SQLite spelling refreshes.
 MATVIEW_GENERATOR_VERSION = "32"
 
 

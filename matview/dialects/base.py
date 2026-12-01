@@ -586,6 +586,9 @@ class DialectBaseMixin(MixinHost):
         for it in self.view.select_items:
             if it.alias and it.alias.lower() == low:
                 return True
+        for j in self.view.joins:
+            if j.alias and j.alias.lower() == low:
+                return True
         if low in (
             (self.logical_view_name or "").lower(),
             (self.db_view_name or "").lower(),
@@ -622,27 +625,36 @@ class DialectBaseMixin(MixinHost):
         if not _is_simple_column_expr(s, dialect=self.dialect):
             return None
         parts = _split_top_level(s, ".", dialect=self.dialect)
-        if len(parts) == 2:
-            prefix, col_part = parts[0], parts[1]
+        if len(parts) >= 2:
+            prefix, col_part = parts[-2], parts[-1]
             prefix_clean = _unquote_ident(prefix, dialect=self.dialect).lower()
             col_clean = _unquote_ident(col_part, dialect=self.dialect).lower()
             known_qual = False
             for j in self.view.joins:
-                if j.alias.lower() == prefix_clean or j.table_name.lower() == prefix_clean:
+                if j.alias.lower() == prefix_clean:
                     known_qual = True
                     ts = self._schemas_lower.get(j.table_name.lower())
                     if ts:
                         for c_def in ts.columns.values():
                             if c_def.name.lower() == col_clean:
                                 return c_def
-            ts = self._schemas_lower.get(prefix_clean)
-            if ts:
-                known_qual = True
-                for c_def in ts.columns.values():
-                    if c_def.name.lower() == col_clean:
-                        return c_def
-            if known_qual:
-                return None
+            if not known_qual:
+                for j in self.view.joins:
+                    if j.table_name.lower() == prefix_clean:
+                        known_qual = True
+                        ts = self._schemas_lower.get(j.table_name.lower())
+                        if ts:
+                            for c_def in ts.columns.values():
+                                if c_def.name.lower() == col_clean:
+                                    return c_def
+            if not known_qual:
+                ts = self._schemas_lower.get(prefix_clean)
+                if ts:
+                    known_qual = True
+                    for c_def in ts.columns.values():
+                        if c_def.name.lower() == col_clean:
+                            return c_def
+            return None
 
         col_clean = (
             s.lower()
@@ -6121,16 +6133,71 @@ class DialectBaseMixin(MixinHost):
         uall_map = getattr(self, "_uall_grp_alias_map", None)
         if uall_map and g_expr in uall_map:
             return uall_map[g_expr]
+
+        def _col_ref_key(expr: str) -> Optional[Tuple[Optional[int], str]]:
+            s = _unwrap_outer_parens(expr.strip(), dialect=self.dialect).strip()
+            if not _is_simple_column_expr(s, dialect=self.dialect):
+                return None
+            parts = _split_top_level(s, ".", dialect=self.dialect)
+            if len(parts) >= 2:
+                qual_clean = _unquote_ident(parts[-2], dialect=self.dialect).lower()
+                col_clean = _unquote_ident(parts[-1], dialect=self.dialect).lower()
+                if len(self.view.joins) <= 1:
+                    return (0, col_clean)
+                for idx, j in enumerate(self.view.joins):
+                    if j.alias.lower() == qual_clean:
+                        return (idx, col_clean)
+                table_hits = [
+                    idx
+                    for idx, j in enumerate(self.view.joins)
+                    if j.table_name.lower() == qual_clean
+                ]
+                if len(table_hits) == 1:
+                    return (table_hits[0], col_clean)
+                return (None, f"{qual_clean}.{col_clean}")
+            if len(parts) == 1:
+                col_clean = _unquote_ident(s, dialect=self.dialect).lower()
+                if len(self.view.joins) <= 1:
+                    return (0, col_clean)
+                owners = [
+                    idx
+                    for idx, j in enumerate(self.view.joins)
+                    if (ts := self._schemas_lower.get(j.table_name.lower())) is not None
+                    and any(c.lower() == col_clean for c in ts.columns)
+                ]
+                if len(owners) == 1:
+                    return (owners[0], col_clean)
+                return (None, col_clean)
+            return None
+
+        g_norm = _unwrap_outer_parens(g_expr.strip(), dialect=self.dialect).strip().lower()
         for it in self.view.select_items:
-            if not it.is_aggregate and (
-                it.raw_expr.strip().lower() == g_expr.strip().lower()
-                or (
-                    it.source_col
-                    and self._is_simple_col_ref(g_expr)
-                    and it.source_col.lower() == _unquote_ident(g_expr, dialect=self.dialect).lower()
-                )
-            ):
+            if not it.is_aggregate and _unwrap_outer_parens(it.raw_expr.strip(), dialect=self.dialect).strip().lower() == g_norm:
                 return it.alias
+
+        g_unw = _unwrap_outer_parens(g_expr.strip(), dialect=self.dialect).strip()
+        g_key = _col_ref_key(g_unw) if self._is_simple_col_ref(g_unw) else None
+        if g_key is not None:
+            for it in self.view.select_items:
+                if it.is_aggregate:
+                    continue
+                it_unw = _unwrap_outer_parens(it.raw_expr.strip(), dialect=self.dialect).strip()
+                it_key = _col_ref_key(it_unw) if self._is_simple_col_ref(it_unw) else None
+                if it_key is not None and it_key == g_key:
+                    return it.alias
+
+        if len(self.view.joins) > 1:
+            g_qual_norm = self._qualify_join_expr(g_expr).strip().lower()
+            for it in self.view.select_items:
+                if not it.is_aggregate and self._qualify_join_expr(it.raw_expr).strip().lower() == g_qual_norm:
+                    return it.alias
+
+        if len(self.view.joins) <= 1 and self._is_simple_col_ref(g_expr):
+            g_unq = _unquote_ident(g_expr, dialect=self.dialect).lower()
+            for it in self.view.select_items:
+                if not it.is_aggregate and it.source_col and it.source_col.lower() == g_unq:
+                    return it.alias
+
         if self._is_simple_col_ref(g_expr):
             if "." in g_expr.strip():
                 return f"__mv_grp_{_sanitize_ident(g_expr)}"
