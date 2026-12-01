@@ -613,6 +613,7 @@ a local server with the default 0 skips the cell.
 | `ddl_drop_used_column` | Out-of-band ALTER TABLE DROP COLUMN of a column the view uses | refused | refused | refused | refused | SQLite refuses the DDL (a trigger references the column); PostgreSQL/MySQL/MariaDB accept it, then every INSERT/UPDATE of the source fails in the maintenance trigger and check_schema_drift() reports invalid |
 | `ddl_rename_used_column` | Out-of-band ALTER TABLE RENAME COLUMN of a column the view uses | limited | refused | refused | refused | SQLite rewrites the trigger bodies, so maintenance continues on the renamed column while the registered definition no longer compiles (check_schema_drift() reports invalid); PostgreSQL/MySQL/MariaDB maintenance fails on every write, so writes fail closed |
 | `ddl_drop_recreate_source` | Out-of-band DROP TABLE and re-CREATE of a source, then writes | limited | limited | limited | limited | the new table has no maintenance triggers, so the view is stale; check_schema_drift() reports it and repair_view() (MySQL/MariaDB: drop_view() + register_view(), they refuse a non-atomic rebuild) restores exactness |
+| `ddl_drop_not_null_used_column` | Out-of-band DROP NOT NULL of an aggregated column (ALTER COLUMN ... DROP NOT NULL / MODIFY ... NULL), then NULL writes | n/a | limited | limited | limited | a NOT NULL argument lets SUM/AVG reuse the group row count as their non-NULL count, so NULL writes after the DDL make those columns stale (SUM 0 instead of NULL, AVG over the wrong count; on PostgreSQL a view without COUNT(*) also loses a group whose remaining rows are all NULL); check_schema_drift() reports the view drifted (the signature covers nullability) and repair_view() (MySQL/MariaDB: drop_view() + register_view()) restores exactness. SQLite cannot drop NOT NULL in place (that is ddl_drop_recreate_source) |
 | **C. Transactions** | | | | | | |
 | `savepoints_with_upserts` | Upserts and REPLACE inside nested savepoints, ROLLBACK TO and RELEASE | exact | exact | exact | exact | twin |
 | `deferred_constraints` | Deferred UNIQUE/FK constraints failing at COMMIT or at SET CONSTRAINTS ... IMMEDIATE | exact | exact | n/a | n/a | SQLite: a failed COMMIT keeps the transaction open (rolled back by the test); MySQL/MariaDB have no deferred constraints |
@@ -620,7 +621,7 @@ a local server with the default 0 skips the cell.
 | `two_phase_commit` | Two-phase commit: PREPARE TRANSACTION / COMMIT/ROLLBACK PREPARED; XA START ... XA COMMIT/ROLLBACK | n/a | exact | exact | exact | PostgreSQL needs max_prepared_transactions > 0 (enabled in PostgreSQL 15/18 CI, where the cell fails instead of skipping if it is 0; local servers with the default 0 skip this cell) |
 | `statement_fails_midway` | An upsert failing on its third row (CHECK) inside a multi-statement transaction, then more statements | exact | exact | exact | exact | twin; PostgreSQL continues after ROLLBACK TO SAVEPOINT, the others after the statement-level rollback |
 
-Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/1/1/21; postgres 40/2/2/0/21; mysql 31/3/5/0/26; mariadb 33/3/5/0/24.
+Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/1/1/22; postgres 40/3/2/0/21; mysql 31/4/5/0/26; mariadb 33/4/5/0/24.
 <!-- END GENERATED: dml-matrix -->
 
 Not covered by the matrix: MySQL/MariaDB replication appliers, running
