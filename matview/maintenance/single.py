@@ -666,6 +666,8 @@ class Tier1SingleMixin(MixinHost):
                 if rows_filter:
                     u_conds.append(f"({rows_filter})")
                 inner_u = getattr(self, "_union_all_inner_sql", "")
+                if self.dialect == Dialect.MYSQL:
+                    inner_u = self._mysql_apply_locking_read(inner_u)
                 u_alias = getattr(self, "_union_all_sub_alias", "__mv_u")
                 w_u = f" WHERE {' AND '.join(u_conds)}" if u_conds else ""
                 o_u = f" ORDER BY {order_by}" if order_by else ""
@@ -2614,6 +2616,8 @@ class Tier1SingleMixin(MixinHost):
 
         if getattr(self, "_alg_mode", None) == "union_all_agg":
             inner_u = getattr(self, "_union_all_inner_sql", "")
+            if self.dialect == Dialect.MYSQL:
+                inner_u = self._mysql_apply_locking_read(inner_u)
             u_alias = getattr(self, "_union_all_sub_alias", "__mv_u")
             orig_item = getattr(self, "_uall_orig_item_map", {}).get(id(item), item)
             orig_grps = getattr(self, "_uall_orig_grp_exprs", self._effective_group_by_exprs)

@@ -643,7 +643,9 @@ class Tier1JoinMixin(MixinHost):
             ),
         )
 
-        def _build_join_subquery(select_sql_fn: Any, *, limit_one: bool = False) -> str:
+        def _build_join_subquery(
+            select_sql_fn: Any, *, limit_one: bool = False, locking_read: bool = False
+        ) -> str:
             alias_remap: Dict[str, str] = {}
             for idx_j, j in enumerate(self.view.joins):
                 safe_a = f"__mv_j_{idx_j}"
@@ -706,11 +708,14 @@ class Tier1JoinMixin(MixinHost):
             w_sub = f" WHERE {' AND '.join(conds)}" if conds else ""
             lim = " LIMIT 1" if limit_one else ""
             sel_e = select_sql_fn(_remap_to_j)
-            return f"SELECT {sel_e} FROM {' '.join(j_parts)}{w_sub}{lim}"
+            sub_sql = f"SELECT {sel_e} FROM {' '.join(j_parts)}{w_sub}{lim}"
+            if locking_read:
+                sub_sql = self._mysql_apply_locking_read(sub_sql)
+            return sub_sql
 
         def _build_join_recompute_subquery(item: SelectItem) -> str:
             if not self._is_sqlite_resolved_sum(item):
-                return f"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)))})"
+                return f"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)), locking_read=(self.dialect == Dialect.MYSQL))})"
             # Remap only the argument: the generated SQL around it must not go
             # through the identifier remapping.
             eff = self._effective_agg_value_expr(item, record_prefix=None)
@@ -1823,7 +1828,10 @@ class Tier1JoinMixin(MixinHost):
                     conds = base_conds + ([f"({extra})"] if extra else [])
                     w = f" WHERE {' AND '.join(conds)}" if conds else ""
                     o = f" ORDER BY {order}" if order else ""
-                    return f"(SELECT {agg} FROM {full_from_sql}{w}{o} LIMIT 1)"
+                    sub = f"SELECT {agg} FROM {full_from_sql}{w}{o} LIMIT 1"
+                    if self.dialect == Dialect.MYSQL:
+                        sub = self._mysql_apply_locking_read(sub)
+                    return f"({sub})"
 
                 sp_member = _sp_sub(
                     "1",

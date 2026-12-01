@@ -64,19 +64,34 @@ class Tier2Mixin(MixinHost):
     def _inject_where_into_source_query(self, source_query_sql: str, extra_predicate: str) -> str:
         s = source_query_sql.strip().rstrip(";")
         tok_where = _find_top_level_token(s, (SQLGlotTokenType.WHERE,), dialect=self.dialect)
-        tok_group = _find_top_level_token(s, (SQLGlotTokenType.GROUP_BY,), dialect=self.dialect)
+        tok_tail = _find_top_level_token(
+            s,
+            (
+                SQLGlotTokenType.GROUP_BY,
+                SQLGlotTokenType.HAVING,
+                SQLGlotTokenType.WINDOW,
+                SQLGlotTokenType.ORDER_BY,
+                SQLGlotTokenType.LIMIT,
+                SQLGlotTokenType.OFFSET,
+                SQLGlotTokenType.FETCH,
+                SQLGlotTokenType.FOR,
+                SQLGlotTokenType.LOCK,
+                SQLGlotTokenType.INTO,
+            ),
+            dialect=self.dialect,
+        )
         if tok_where is not None:
             insert_pos = tok_where.end + 1
             before = s[: tok_where.start].rstrip()
-            if tok_group is not None:
-                existing_w = s[insert_pos : tok_group.start].strip()
-                after = s[tok_group.start :]
+            if tok_tail is not None:
+                existing_w = s[insert_pos : tok_tail.start].strip()
+                after = s[tok_tail.start :]
                 return f"{before}\nWHERE ({existing_w}) AND ({extra_predicate})\n{after}"
             existing_w = s[insert_pos:].strip()
             return f"{before}\nWHERE ({existing_w}) AND ({extra_predicate})"
-        if tok_group is not None:
-            before = s[: tok_group.start].rstrip()
-            after = s[tok_group.start :]
+        if tok_tail is not None:
+            before = s[: tok_tail.start].rstrip()
+            after = s[tok_tail.start :]
             return f"{before}\nWHERE ({extra_predicate})\n{after}"
         return f"{s}\nWHERE ({extra_predicate})"
 
@@ -781,12 +796,17 @@ class Tier2Mixin(MixinHost):
         pred_mv_new = self._group_scope_predicate_for_table(
             base_t, group_mv_cols, mv_table, "NEW"
         )
+        if pred_mv_old:
+            pred_mv_old = self._mysql_apply_locking_read(pred_mv_old)
+        if pred_mv_new:
+            pred_mv_new = self._mysql_apply_locking_read(pred_mv_new)
         can_push_down = self._can_push_down_group_filter_into_where()
 
+        src_q_trig = self._mysql_apply_locking_read(source_query_sql)
         full_refresh = [
             f"DELETE FROM {mv_table};",
             f"INSERT INTO {mv_table} ({cols_csv})\n"
-            f"    SELECT {src_cols_csv} FROM (\n{source_query_sql}\n    ) AS __mv_src{pg_alias_list};",
+            f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list};",
         ]
 
         if pred_mv_old and pred_mv_new:
@@ -798,10 +818,16 @@ class Tier2Mixin(MixinHost):
                     base_t, group_mv_cols, None, "NEW"
                 )
                 assert pred_inner_old and pred_inner_new
-                q_ins = self._inject_where_into_source_query(source_query_sql, pred_inner_new)
-                q_del = self._inject_where_into_source_query(source_query_sql, pred_inner_old)
-                q_upd = self._inject_where_into_source_query(
-                    source_query_sql, f"({pred_inner_old}) OR ({pred_inner_new})"
+                q_ins = self._mysql_apply_locking_read(
+                    self._inject_where_into_source_query(source_query_sql, pred_inner_new)
+                )
+                q_del = self._mysql_apply_locking_read(
+                    self._inject_where_into_source_query(source_query_sql, pred_inner_old)
+                )
+                q_upd = self._mysql_apply_locking_read(
+                    self._inject_where_into_source_query(
+                        source_query_sql, f"({pred_inner_old}) OR ({pred_inner_new})"
+                    )
                 )
                 ins_stmts = [
                     f"DELETE FROM {mv_table} WHERE {pred_mv_new};",
@@ -823,22 +849,24 @@ class Tier2Mixin(MixinHost):
                     base_t, group_mv_cols, "__mv_src", "NEW"
                 )
                 assert pred_src_old and pred_src_new
+                pred_src_old = self._mysql_apply_locking_read(pred_src_old)
+                pred_src_new = self._mysql_apply_locking_read(pred_src_new)
                 ins_stmts = [
                     f"DELETE FROM {mv_table} WHERE {pred_mv_new};",
                     f"INSERT INTO {mv_table} ({cols_csv})\n"
-                    f"    SELECT {src_cols_csv} FROM (\n{source_query_sql}\n    ) AS __mv_src{pg_alias_list}\n"
+                    f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
                     f"    WHERE {pred_src_new};",
                 ]
                 del_stmts = [
                     f"DELETE FROM {mv_table} WHERE {pred_mv_old};",
                     f"INSERT INTO {mv_table} ({cols_csv})\n"
-                    f"    SELECT {src_cols_csv} FROM (\n{source_query_sql}\n    ) AS __mv_src{pg_alias_list}\n"
+                    f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
                     f"    WHERE {pred_src_old};",
                 ]
                 upd_coalesced_stmts = [
                     f"DELETE FROM {mv_table} WHERE ({pred_mv_old}) OR ({pred_mv_new});",
                     f"INSERT INTO {mv_table} ({cols_csv})\n"
-                    f"    SELECT {src_cols_csv} FROM (\n{source_query_sql}\n    ) AS __mv_src{pg_alias_list}\n"
+                    f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
                     f"    WHERE ({pred_src_old}) OR ({pred_src_new});",
                 ]
             upd_old_stmts = []

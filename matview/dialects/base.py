@@ -1678,6 +1678,320 @@ class DialectBaseMixin(MixinHost):
             return sql
         return f"{sql[:tok_sel.end]} SQL_BIG_RESULT{tail}"
 
+    def _mysql_apply_locking_read(self, sql: str) -> str:
+        """Append ``LOCK IN SHARE MODE`` to every table-reading ``SELECT`` scope
+        inside ``sql`` on MySQL/MariaDB.
+
+        Under MySQL/MariaDB ``READ COMMITTED`` (and ``REPEATABLE READ`` when an
+        earlier read opened a snapshot), a trigger recomputation query without
+        an explicit locking read evaluates against a stale read view that
+        predates the backing-row lock (e.g. opened by an outer
+        ``INSERT ... SELECT``, ``UPDATE ... (SELECT ...)``, or ``JOIN``
+        partner read). InnoDB also does not propagate an outer
+        ``LOCK IN SHARE MODE`` into materialized derived tables or CTEs, so
+        every inner table-reading ``SELECT`` scope must carry its own
+        ``LOCK IN SHARE MODE``.
+
+        Unparenthesized set-operation arms (``UNION``/``INTERSECT``/``EXCEPT``)
+        are wrapped as ``(SELECT ... LOCK IN SHARE MODE)`` while keeping any
+        set-operation-level ``ORDER BY``/``LIMIT`` outside the arm parentheses.
+        MySQL 8.0.19+ ``TABLE tbl`` set-operation arms are rewritten to
+        ``(SELECT * FROM tbl LOCK IN SHARE MODE)``. Scopes with no ``FROM``,
+        unquoted pure ``FROM DUAL``, ``JSON_TABLE(...)`` (MySQL 8.4 error 3569),
+        existing or enclosing set-operation locking clauses, ``INTO``, or
+        references to ``self.watermark_catalog_table`` are left unmodified.
+        """
+        if self.dialect != Dialect.MYSQL or not sql or not sql.strip():
+            return sql
+        toks = _tokenize_sql(sql, read="mysql")
+        if not toks:
+            return sql
+        n = len(toks)
+        depths: List[int] = [0] * n
+        open_to_close: Dict[int, int] = {}
+        enclosing_open: List[int] = [-1] * n
+        paren_stack: List[int] = []
+        cur_d = 0
+        for idx, tk in enumerate(toks):
+            if tk.token_type == SQLGlotTokenType.L_PAREN:
+                enclosing_open[idx] = paren_stack[-1] if paren_stack else -1
+                depths[idx] = cur_d
+                paren_stack.append(idx)
+                cur_d += 1
+            elif tk.token_type == SQLGlotTokenType.R_PAREN:
+                if paren_stack:
+                    op_idx = paren_stack.pop()
+                    open_to_close[op_idx] = idx
+                cur_d = max(0, cur_d - 1)
+                depths[idx] = cur_d
+                enclosing_open[idx] = paren_stack[-1] if paren_stack else -1
+            else:
+                depths[idx] = cur_d
+                enclosing_open[idx] = paren_stack[-1] if paren_stack else -1
+
+        setop_types = (
+            SQLGlotTokenType.UNION,
+            SQLGlotTokenType.INTERSECT,
+            SQLGlotTokenType.EXCEPT,
+        )
+        setop_tail_types = (
+            SQLGlotTokenType.ORDER_BY,
+            SQLGlotTokenType.LIMIT,
+            SQLGlotTokenType.OFFSET,
+            SQLGlotTokenType.FETCH,
+        )
+        from_terminators = (
+            SQLGlotTokenType.WHERE,
+            SQLGlotTokenType.GROUP_BY,
+            SQLGlotTokenType.HAVING,
+            SQLGlotTokenType.WINDOW,
+            SQLGlotTokenType.ORDER_BY,
+            SQLGlotTokenType.LIMIT,
+            SQLGlotTokenType.OFFSET,
+            SQLGlotTokenType.FETCH,
+            SQLGlotTokenType.FOR,
+            SQLGlotTokenType.LOCK,
+            SQLGlotTokenType.INTO,
+        )
+        wm_cat_parts: Tuple[str, ...] = ()
+        if self.watermark_catalog_table:
+            wm_cat_parts = tuple(
+                p.strip("`\" ").lower()
+                for p in self.watermark_catalog_table.split(".")
+                if p.strip("`\" ")
+            )
+
+        def _is_locking_or_into_at(pos: int) -> bool:
+            if pos >= n:
+                return False
+            tt = toks[pos].token_type
+            if tt in (SQLGlotTokenType.LOCK, SQLGlotTokenType.INTO):
+                return True
+            if (
+                tt == SQLGlotTokenType.FOR
+                and pos + 1 < n
+                and toks[pos + 1].text.upper() in ("UPDATE", "SHARE", "KEY", "NO")
+            ):
+                return True
+            return False
+
+        def _is_preceded_by_setop(pos: int, d: int) -> bool:
+            p = pos - 1
+            while p >= 0 and depths[p] == d and toks[p].text.upper() in ("ALL", "DISTINCT"):
+                p -= 1
+            return p >= 0 and depths[p] == d and toks[p].token_type in setop_types
+
+        def _chain_has_outer_lock_or_into(start_pos: int, chain_d: int) -> bool:
+            k = start_pos
+            while k < n:
+                if depths[k] < chain_d:
+                    break
+                if depths[k] > chain_d:
+                    k += 1
+                    continue
+                if toks[k].token_type == SQLGlotTokenType.SEMICOLON:
+                    break
+                if toks[k].token_type == SQLGlotTokenType.L_PAREN and k in open_to_close:
+                    k = open_to_close[k] + 1
+                    continue
+                if _is_locking_or_into_at(k):
+                    return True
+                k += 1
+            return False
+
+        def _matches_wm_cat_at(pos: int) -> bool:
+            if not wm_cat_parts:
+                return False
+            if len(wm_cat_parts) == 1:
+                return toks[pos].text.strip("`\" ").lower() == wm_cat_parts[0]
+            # Match schema.table (with DOT tokens between parts)
+            if pos + 2 * len(wm_cat_parts) - 2 >= n:
+                return False
+            for part_idx, want in enumerate(wm_cat_parts):
+                t_pos = pos + 2 * part_idx
+                if toks[t_pos].text.strip("`\" ").lower() != want:
+                    return False
+                if part_idx > 0 and toks[t_pos - 1].token_type != SQLGlotTokenType.DOT:
+                    return False
+            return True
+
+        # Collect (start_offset, end_offset, sort_key, replacement_text) edits; apply back-to-front.
+        edits: List[Tuple[int, int, int, str]] = []
+        for i, tk in enumerate(toks):
+            d = depths[i]
+
+            # Handle MySQL 8.0.19+ explicit TABLE <tbl> set-operation arms or statements.
+            if tk.token_type == SQLGlotTokenType.TABLE:
+                prev_tok = toks[i - 1] if i > 0 else None
+                at_query_start = (
+                    prev_tok is None
+                    or prev_tok.token_type in (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.SEMICOLON)
+                    or _is_preceded_by_setop(i, d)
+                )
+                if not at_query_start or i + 1 >= n:
+                    continue
+                tbl_start = i + 1
+                tbl_end_idx = tbl_start
+                while (
+                    tbl_end_idx + 2 < n
+                    and toks[tbl_end_idx + 1].token_type == SQLGlotTokenType.DOT
+                    and depths[tbl_end_idx + 1] == d
+                ):
+                    tbl_end_idx += 2
+                if _matches_wm_cat_at(tbl_start):
+                    continue
+                preceded_setop = _is_preceded_by_setop(i, d)
+                after_idx = tbl_end_idx + 1
+                followed_setop = (
+                    after_idx < n
+                    and depths[after_idx] == d
+                    and toks[after_idx].token_type in setop_types
+                )
+                # Check enclosing parenthesized set-op arm or trailing set-op lock/INTO
+                if preceded_setop or followed_setop:
+                    if _chain_has_outer_lock_or_into(after_idx, d):
+                        continue
+                else:
+                    if after_idx < n and depths[after_idx] == d and _is_locking_or_into_at(after_idx):
+                        continue
+                    encl = enclosing_open[i]
+                    if encl >= 0 and encl in open_to_close:
+                        encl_d = depths[encl]
+                        encl_close = open_to_close[encl]
+                        encl_is_setop = _is_preceded_by_setop(encl, encl_d) or (
+                            encl_close + 1 < n
+                            and depths[encl_close + 1] == encl_d
+                            and toks[encl_close + 1].token_type in setop_types
+                        )
+                        if encl_is_setop and _chain_has_outer_lock_or_into(encl_close + 1, encl_d):
+                            continue
+                tbl_sql = sql[toks[tbl_start].start : toks[tbl_end_idx].end + 1]
+                rep = (
+                    f"(SELECT * FROM {tbl_sql} LOCK IN SHARE MODE)"
+                    if (preceded_setop or followed_setop)
+                    else f"SELECT * FROM {tbl_sql} LOCK IN SHARE MODE"
+                )
+                edits.append((tk.start, toks[tbl_end_idx].end + 1, 0, rep))
+                continue
+
+            if tk.token_type != SQLGlotTokenType.SELECT:
+                continue
+
+            preceded_by_setop = _is_preceded_by_setop(i, d)
+            followed_by_setop = False
+            has_from = False
+            in_from_clause = False
+            from_idx = -1
+            from_is_dual = False
+            has_join_or_comma = False
+            has_json_table = False
+            has_lock = False
+            has_into = False
+            reads_wm_cat = False
+
+            j = i + 1
+            while j < n:
+                if depths[j] < d:
+                    break
+                if depths[j] > d:
+                    j += 1
+                    continue
+                tt = toks[j].token_type
+                raw_tok_up = sql[toks[j].start : toks[j].end + 1].upper()
+                if tt == SQLGlotTokenType.SEMICOLON:
+                    break
+                if tt in setop_types:
+                    followed_by_setop = True
+                    break
+                if preceded_by_setop and tt in setop_tail_types:
+                    break
+                if tt == SQLGlotTokenType.FROM:
+                    has_from = True
+                    in_from_clause = True
+                    from_idx = j
+                elif tt in from_terminators:
+                    in_from_clause = False
+                if in_from_clause:
+                    if tt in (SQLGlotTokenType.JOIN, SQLGlotTokenType.COMMA):
+                        has_join_or_comma = True
+                    # Only treat unquoted JSON_TABLE(...) function call as a JSON_TABLE
+                    # source (not quoted `json_table` table/alias/column names).
+                    if (
+                        raw_tok_up == "JSON_TABLE"
+                        and j + 1 < n
+                        and toks[j + 1].token_type == SQLGlotTokenType.L_PAREN
+                        and (
+                            j == 0
+                            or toks[j - 1].token_type
+                            not in (SQLGlotTokenType.DOT, SQLGlotTokenType.ALIAS)
+                        )
+                    ):
+                        has_json_table = True
+                    # Only treat unquoted bare DUAL (not `dual` or schema.dual) as dummy DUAL.
+                    if (
+                        j == from_idx + 1
+                        and raw_tok_up == "DUAL"
+                        and not (j + 1 < n and toks[j + 1].token_type == SQLGlotTokenType.DOT)
+                    ):
+                        from_is_dual = True
+                    if _matches_wm_cat_at(j):
+                        reads_wm_cat = True
+                if tt == SQLGlotTokenType.LOCK:
+                    has_lock = True
+                elif (
+                    tt == SQLGlotTokenType.FOR
+                    and j + 1 < n
+                    and toks[j + 1].text.upper() in ("UPDATE", "SHARE", "KEY", "NO")
+                ):
+                    has_lock = True
+                elif tt == SQLGlotTokenType.INTO:
+                    has_into = True
+                j += 1
+
+            if (
+                not has_from
+                or (from_is_dual and not has_join_or_comma)
+                or has_json_table
+                or has_lock
+                or has_into
+                or reads_wm_cat
+            ):
+                continue
+
+            # If this SELECT is a set-operation arm (either unparenthesized at
+            # depth d, or wrapped directly inside (...) adjacent to a set
+            # operator at depth d - 1), skip if an outer locking clause or INTO
+            # governs the compound query.
+            if preceded_by_setop or followed_by_setop:
+                if _chain_has_outer_lock_or_into(j, d):
+                    continue
+            else:
+                encl = enclosing_open[i]
+                if encl >= 0 and encl in open_to_close and encl + 1 == i:
+                    encl_d = depths[encl]
+                    encl_close = open_to_close[encl]
+                    encl_is_setop = _is_preceded_by_setop(encl, encl_d) or (
+                        encl_close + 1 < n
+                        and depths[encl_close + 1] == encl_d
+                        and toks[encl_close + 1].token_type in setop_types
+                    )
+                    if encl_is_setop and _chain_has_outer_lock_or_into(encl_close + 1, encl_d):
+                        continue
+
+            end_pos = toks[j - 1].end + 1
+            if preceded_by_setop or followed_by_setop:
+                edits.append((tk.start, tk.start, 0, "("))
+                edits.append((end_pos, end_pos, 1, " LOCK IN SHARE MODE)"))
+            else:
+                edits.append((end_pos, end_pos, 1, " LOCK IN SHARE MODE"))
+
+        if not edits:
+            return sql
+        out = sql
+        for start_p, end_p, _ord, txt in sorted(edits, key=lambda e: (e[0], e[2]), reverse=True):
+            out = out[:start_p] + txt + out[end_p:]
+        return out
+
     def _infer_cte_or_subquery_col_type(
         self,
         col_name: str,

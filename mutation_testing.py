@@ -1545,6 +1545,56 @@ MUTANTS = (
             "test_join_nocase_group_key_spelling_follows_parent_update"
         ),
     ),
+    Mutant(
+        name="mysql-join-recompute-drops-locking-read",
+        source_path="matview/maintenance/join.py",
+        original="            return f\"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)), locking_read=(self.dialect == Dialect.MYSQL))})\"",
+        replacement="            return f\"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)), locking_read=False)})\"",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-union-all-recompute-drops-locking-read",
+        source_path="matview/maintenance/single.py",
+        original="        if getattr(self, \"_alg_mode\", None) == \"union_all_agg\":\n            inner_u = getattr(self, \"_union_all_inner_sql\", \"\")\n            if self.dialect == Dialect.MYSQL:\n                inner_u = self._mysql_apply_locking_read(inner_u)",
+        replacement="        if getattr(self, \"_alg_mode\", None) == \"union_all_agg\":\n            inner_u = getattr(self, \"_union_all_inner_sql\", \"\")",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-apply-locking-read-noop",
+        source_path="matview/dialects/base.py",
+        original="        if self.dialect != Dialect.MYSQL or not sql or not sql.strip():\n            return sql",
+        replacement="        return sql",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_apply_locking_read_rewriter_edge_cases"
+        ),
+    ),
+    Mutant(
+        name="mysql-tier2-exists-predicate-drops-locking-read",
+        source_path="matview/maintenance/tier2.py",
+        original="        if pred_mv_new:\n            pred_mv_new = self._mysql_apply_locking_read(pred_mv_new)",
+        replacement="        if False and pred_mv_new:\n            pred_mv_new = self._mysql_apply_locking_read(pred_mv_new)",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-tier3-refresh-drops-locking-read",
+        source_path="matview/maintenance/tier3.py",
+        original="        refresh_query = self._mysql_apply_locking_read(raw_query)",
+        replacement="        refresh_query = raw_query",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
 )
 
 
