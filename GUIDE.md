@@ -1602,7 +1602,9 @@ Correctness gaps (the materialized view can differ from the original view):
 - [Exact Maintenance When a User Trigger or FK Action Runs Before the Maintenance Trigger](TODO.md)
 - [Resolve SQLite SUM Overflow Edge Cases](TODO.md)
 - [Strategy ladder: replace refusals with fallbacks](TODO.md) (open sub-item: `MIN`/`MAX` of text values that compare equal under the column's collation but differ (`'a'` and `'a '` under a PAD SPACE collation, `'b'` and `'B'` under a case-insensitive one, SQLite `NOCASE`) may return a different one of those values than the live query, whose choice depends on its plan; adding an index can change it)
-- [Canonical Group Keys on MySQL/MariaDB and SQLite](TODO.md) (a nullable `DECIMAL` key 1.0 next to 1.00, a float 0 next to -0, or keys equal under a case-insensitive collation can be split into two groups)
+- [Canonical Group Keys on SQLite](TODO.md) (numeric storage-class edge cases and case-insensitive collations not yet re-verified natively)
+- [Group Representative After Merging Equal Keys on MySQL](TODO.md) (MySQL: a FLOAT/DOUBLE group holding both +0 and -0 shows the value it was created with, while the live view shows the first row its plan scans)
+- [MariaDB UNION ALL Result Types of Mixed Integer Branches](TODO.md) (result metadata only; values match)
 
 Operational gaps:
 
