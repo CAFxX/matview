@@ -41,6 +41,8 @@ from test_matview_sync import (
     _rows_equal,
     _query_column_tolerances,
     _AGGREGATE_NUMERIC_TOLERANCES,
+    _statement_keeps_table_definitions,
+    Dialect,
 )
 
 # The differential oracle no longer applies any budget to SUM/TOTAL/AVG
@@ -253,6 +255,71 @@ class OptedInColumnExclusionTests(unittest.TestCase):
                                 _verify_external_db_mv(cur, mv, live, name)
                     finally:
                         _ORDER_SENSITIVE_OPT_IN_VIEWS.discard(mv)
+
+
+class OraclePolicyMemoizationTests(unittest.TestCase):
+    """The oracle memoizes its per-view comparison policy (it is asked the same
+    question for every state of a batch). The memo must never change an answer."""
+
+    def test_memoized_exclusion_depends_on_column_types_and_returns_fresh_sets(self) -> None:
+        sql = "SELECT g, SUM(k) AS s FROM t GROUP BY g"
+        exact = _order_sensitive_projection_indices(sql, {"k": ["BIGINT"]}, "postgres")
+        approximate = _order_sensitive_projection_indices(sql, {"k": ["DOUBLE PRECISION"]}, "postgres")
+        self.assertEqual((exact, approximate), (set(), {1}))
+        approximate.add(0)  # a caller mutating its result must not poison the memo
+        self.assertEqual(_order_sensitive_projection_indices(sql, {"k": ["DOUBLE PRECISION"]}, "postgres"), {1})
+        self.assertIsNone(_order_sensitive_projection_indices("SELECT * FROM t", {"k": ["BIGINT"]}))
+
+    def test_only_dml_and_transaction_control_keep_the_column_type_cache(self) -> None:
+        keeps = [
+            ("INSERT INTO t VALUES (1)", Dialect.SQLITE),
+            ("UPDATE t SET a = 1 WHERE b IN (SELECT b FROM u)", Dialect.POSTGRES),
+            ("DELETE FROM t", Dialect.MYSQL),
+            ("INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = VALUES(a);", Dialect.MYSQL),
+            ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = excluded.a;", Dialect.POSTGRES),
+            ("REPLACE INTO t VALUES (1)", Dialect.MYSQL),
+            ("BEGIN;", Dialect.SQLITE), ("START TRANSACTION;", Dialect.MYSQL), ("COMMIT;", Dialect.POSTGRES),
+            ("SAVEPOINT sp_1;", Dialect.POSTGRES), ("ROLLBACK TO SAVEPOINT sp_1;", Dialect.MYSQL),
+            ("RELEASE SAVEPOINT sp_1;", Dialect.SQLITE), ("ROLLBACK;", Dialect.SQLITE),
+        ]
+        drops = [
+            ("ALTER TABLE t ADD COLUMN x INT", Dialect.POSTGRES),
+            ("ALTER TABLE t MODIFY COLUMN k DOUBLE", Dialect.MYSQL),
+            ("DROP TABLE t", Dialect.SQLITE),
+            ("CREATE TABLE u (a INT)", Dialect.POSTGRES),
+            ("UPDATE t SET a = 1; ALTER TABLE t ALTER COLUMN k TYPE float8", Dialect.POSTGRES),
+            ("not sql at all (((", Dialect.POSTGRES),
+        ]
+        for sql, dialect in keeps:
+            with self.subTest(sql=sql):
+                self.assertTrue(_statement_keeps_table_definitions(sql, dialect))
+        for sql, dialect in drops:
+            with self.subTest(sql=sql):
+                self.assertFalse(_statement_keeps_table_definitions(sql, dialect))
+
+    def test_column_type_cache_is_reused_and_decides_the_exclusion(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (g INT, k REAL)")
+        cur.execute("INSERT INTO t VALUES (1, 2.5)")
+        cur.execute("CREATE TABLE mv_cache (g INT, s REAL)")
+        cur.execute("INSERT INTO mv_cache VALUES (1, 2.5000000000000004)")  # 1 ulp off
+        live = "SELECT g, SUM(k) AS s FROM t GROUP BY g"
+        _ORDER_SENSITIVE_OPT_IN_VIEWS.add("mv_cache")
+        try:
+            # k is REAL: SUM(k) of an opted-in view is excluded, cache or not.
+            _verify_external_db_mv(cur, "mv_cache", live, "uncached")
+            cache: dict = {}
+            _verify_external_db_mv(cur, "mv_cache", live, "first", column_types_cache=cache)
+            self.assertEqual(cache, {("t",): {"g": ["INT"], "k": ["REAL"]}})
+            # The oracle uses the cached types (the cache is the caller's
+            # promise that the DDL did not change): an exact cached type keeps
+            # SUM(k) compared, so the 1-ulp difference is reported.
+            cache[("t",)] = {"g": ["INT"], "k": ["INTEGER"]}
+            with self.assertRaises(AssertionError):
+                _verify_external_db_mv(cur, "mv_cache", live, "cached", column_types_cache=cache)
+        finally:
+            _ORDER_SENSITIVE_OPT_IN_VIEWS.discard("mv_cache")
 
 
 class FloatingPointCancellationTests(unittest.TestCase):

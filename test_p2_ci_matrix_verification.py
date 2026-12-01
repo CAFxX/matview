@@ -1211,10 +1211,11 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
     # Scale-3 fuzz: failing-seed report with replay env, artifacts like ci-extended.yml.
     steps = fuzz.get("steps") or []
     runs = [str(s.get("run", "")) for s in steps]
-    fuzz_idx = next((i for i, r in enumerate(runs) if "test_matview_sync.py --fuzz" in r), None)
+    fuzz_idx = next((i for i, r in enumerate(runs) if "test_matview_sync.py" in r and "--seed-shard" in r), None)
     if fuzz_idx is None:
-        errors.append("ci-deferred.yml fuzz-stress has no fuzz step")
+        errors.append("ci-deferred.yml fuzz-stress has no seed-sharded fuzz step")
     else:
+        errors += _deferred_fuzz_shard_errors(fuzz, runs[fuzz_idx])
         after = steps[fuzz_idx + 1:]
         report = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
         if not report or "--engine-env" not in str(report[0].get("run", "")):
@@ -1266,6 +1267,40 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
 
     errors += issue_reporter_errors("ci-deferred.yml", deferred, DEFERRED_REPORTED_JOBS, ("'schedule'",),
                                     "fuzz-deferred-*")
+    return errors
+
+
+def _deferred_fuzz_shard_errors(fuzz: Dict[str, Any], run: str) -> List[str]:
+    """The scale-3 campaign is split into one job per seed shard (owner budget:
+    every job within 15 minutes). Together the shards of a target must run the
+    whole campaign: every seed exactly once (shards 0..SEED_SHARDS-1 of
+    ``seeds[i::n]``), at scale 3, and the Suite 13 corpus once (shard 0)."""
+    from test_matview_sync import fuzz_campaign_config, select_seed_shard
+
+    errors: List[str] = []
+    matrix = (fuzz.get("strategy") or {}).get("matrix") or {}
+    try:
+        n = int(str((fuzz.get("env") or {}).get("SEED_SHARDS", "")))
+    except ValueError:
+        return ["ci-deferred.yml fuzz-stress must set SEED_SHARDS (the number of seed shards)"]
+    shards = [int(v) for v in matrix.get("shard") or []]
+    if shards != list(range(n)):
+        errors.append(f"ci-deferred.yml fuzz-stress shard axis {shards} must be 0..{n - 1} (SEED_SHARDS={n})")
+    if '--seed-shard "$SHARD/$SEED_SHARDS"' not in run or "${{ matrix.shard }}" not in str(
+        next((st.get("env") or {} for st in fuzz.get("steps") or [] if str(st.get("run", "")) == run), {}).get("SHARD", "")
+    ):
+        errors.append("ci-deferred.yml fuzz-stress must pass --seed-shard \"$SHARD/$SEED_SHARDS\" with SHARD = matrix.shard")
+    if "--fuzz-scale 3" not in run:
+        errors.append("ci-deferred.yml fuzz-stress must run the scale-3 campaign (--fuzz-scale 3)")
+    if not re.search(r'if \[ "\$SHARD" = "0" \]; then\s+suites=12,13', run) or '--suites "$suites"' not in run:
+        errors.append("ci-deferred.yml fuzz-stress must run Suite 12 in every shard and Suite 13 once, in shard 0")
+    seeds = fuzz_campaign_config({"MATVIEW_FUZZ_SCALE": "3"}, random_seed_source=iter(range(10**6)).__next__)["seeds"]
+    if n > len(seeds):
+        errors.append(f"ci-deferred.yml fuzz-stress SEED_SHARDS={n} exceeds the {len(seeds)} scale-3 seeds (empty shards)")
+    elif n >= 1:
+        covered = sorted(x for i in range(n) for x in select_seed_shard(seeds, f"{i}/{n}"))
+        if covered != sorted(seeds):
+            errors.append("ci-deferred.yml fuzz-stress seed shards do not partition the scale-3 seeds")
     return errors
 
 
@@ -1392,6 +1427,7 @@ class TestWorkflowHygiene(unittest.TestCase):
         wf = copy.deepcopy(self.deferred)
         _workflow_triggers(wf)["schedule"] = [{"cron": "17 3 * * 1"}]
         wf["jobs"]["fuzz-stress"]["strategy"]["matrix"]["include"][1]["replay-env"] = ""
+        wf["jobs"]["fuzz-stress"]["strategy"]["matrix"]["shard"] = wf["jobs"]["fuzz-stress"]["strategy"]["matrix"]["shard"][:-1]
         for st in wf["jobs"]["dependency-minimum"]["steps"]:
             if "min-requirements.txt" in str(st.get("run", "")):
                 st["run"] = 'pip install "sqlglot==25.0.0"'
@@ -1400,8 +1436,30 @@ class TestWorkflowHygiene(unittest.TestCase):
         wf["jobs"]["compatibility-sweep"]["strategy"]["matrix"]["include"][0]["image"] = "mariadb:13.1-rc"
         del wf["jobs"]["report-failure"]
         errors = deferred_workflow_errors(wf, self.requirements + "\nnewdep\n")
-        for needle in ("schedules", "APSW SQLite", "derive its exact pins", "hand-copy", "must not be allow-failure", "must not set continue-on-error",
+        for needle in ("schedules", "APSW SQLite", "shard axis", "derive its exact pins", "hand-copy", "must not be allow-failure", "must not set continue-on-error",
                        "pre-release", "issue-reporting", "'newdep'"):
+            self.assertTrue(any(needle in e for e in errors), (needle, errors))
+
+    def test_deferred_fuzz_shard_validator_detects_regressions(self) -> None:
+        import copy
+        fuzz = self.deferred["jobs"]["fuzz-stress"]
+        run = next(str(st["run"]) for st in fuzz["steps"] if "--seed-shard" in str(st.get("run", "")))
+        self.assertEqual(_deferred_fuzz_shard_errors(fuzz, run), [])
+        for mutate, needle in (
+            (lambda f: f["env"].update(SEED_SHARDS="12"), "exceeds"),
+            (lambda f: f["env"].update(SEED_SHARDS="5"), "shard axis"),
+            (lambda f: f["env"].pop("SEED_SHARDS"), "must set SEED_SHARDS"),
+        ):
+            wf = copy.deepcopy(fuzz)
+            mutate(wf)
+            errors = _deferred_fuzz_shard_errors(wf, run)
+            self.assertTrue(any(needle in e for e in errors), (needle, errors))
+        for bad_run, needle in (
+            (run.replace("--fuzz-scale 3", "--fuzz-scale 2"), "scale-3"),
+            (run.replace("suites=12,13", "suites=12"), "Suite 13 once"),
+            (run.replace('--seed-shard "$SHARD/$SEED_SHARDS"', '--seed-shard "0/$SEED_SHARDS"'), "--seed-shard"),
+        ):
+            errors = _deferred_fuzz_shard_errors(fuzz, bad_run)
             self.assertTrue(any(needle in e for e in errors), (needle, errors))
 
     def test_deferred_success_skips_fuzz_only_on_the_nightly_schedule(self) -> None:
