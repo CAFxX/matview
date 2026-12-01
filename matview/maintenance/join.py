@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
+import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
@@ -350,6 +351,46 @@ class Tier1JoinMixin(MixinHost):
             eff = self._effective_agg_value_expr(item, record_prefix=None).strip().lower()
             return f"{'dist:' if item.is_distinct else ''}{eff}"
 
+        def _can_reuse_join_row_count(item: SelectItem) -> bool:
+            """Whether every joined row contributes one non-NULL aggregate argument.
+
+            A source column's NOT NULL constraint is sufficient only for INNER/CROSS
+            joins: an outer join can null-extend that column, and FILTER and
+            DISTINCT make the aggregate's contribution count differ from the
+            joined-row count. The argument must parse (sqlglot AST) as a plain
+            column that resolves to exactly one base-table column of the join
+            graph; CTE and derived-table sources (whose names can shadow a base
+            table) and any ambiguity keep a dedicated counter.
+            """
+            if item.is_distinct or item.filter_where or not item.arg_expr:
+                return False
+            if self.view.has_cte or self.view.has_subquery_in_from:
+                return False
+            if any(j.join_type not in ("FROM", "INNER JOIN", "CROSS JOIN") for j in self.view.joins):
+                return False
+            try:
+                node = parse_sql_ast(item.arg_expr, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            if not (
+                isinstance(node, sqlglot_exp.Column)
+                and isinstance(node.this, sqlglot_exp.Identifier)
+                and not node.args.get("db")
+                and not node.args.get("catalog")
+            ):
+                return False
+            qualifier = node.table.lower()
+            name = node.name.lower()
+            matches: List[ColumnDef] = []
+            for j in self.view.joins:
+                if qualifier and (j.alias or j.table_name).lower() != qualifier:
+                    continue
+                ts = self._schemas_lower.get(j.table_name.lower())
+                if ts is None:
+                    return False
+                matches.extend(c for c_name, c in ts.columns.items() if c_name.lower() == name)
+            return len(matches) == 1 and matches[0].not_null
+
         col_nonnull_count_map: Dict[str, str] = {}
         col_sum_map: Dict[str, str] = {}
         col_sum2_map: Dict[str, str] = {}
@@ -437,10 +478,13 @@ class Tier1JoinMixin(MixinHost):
                 if item.agg_func == AggFunc.COUNT_STAR and item.filter_where:
                     col_nonnull_count_map[ekey] = self._q(item.alias)
                 elif ekey not in col_nonnull_count_map:
-                    aux_idx += 1
-                    cnt_col = f"__mv_cnt_{safe_id}_{aux_idx}"
-                    col_nonnull_count_map[ekey] = cnt_col
-                    col_defs_sql.append(f"{cnt_col} {self._int_type()} NOT NULL DEFAULT 0")
+                    if _can_reuse_join_row_count(item):
+                        col_nonnull_count_map[ekey] = row_count_col
+                    else:
+                        aux_idx += 1
+                        cnt_col = f"__mv_cnt_{safe_id}_{aux_idx}"
+                        col_nonnull_count_map[ekey] = cnt_col
+                        col_defs_sql.append(f"{cnt_col} {self._int_type()} NOT NULL DEFAULT 0")
 
             if item.agg_func in (
                 AggFunc.AVG,

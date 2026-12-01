@@ -4274,6 +4274,75 @@ class TestUnionAllNonNullCounterReuse(unittest.TestCase):
                 plan = self._positional_plan(dialect, "SELECT k, m AS other, n AS x FROM branch_b")
                 self.assertFalse(_counter_columns(plan, dialect))
 
+class TestJoinNonNullAggregateCountReuse(unittest.TestCase):
+    """The joined-row count is also the non-NULL count for proven-safe arguments."""
+
+    _SCHEMA = """
+        CREATE TABLE orders (
+            id INT PRIMARY KEY,
+            customer_id INT NOT NULL,
+            amount INT NOT NULL
+        );
+        CREATE TABLE customers (
+            id INT PRIMARY KEY,
+            region TEXT NOT NULL
+        );
+    """
+
+    def _plan(self, select: str, *, amount_nullable: bool = False):
+        schema_sql = self._SCHEMA.replace(
+            "amount INT NOT NULL",
+            "amount INT" if amount_nullable else "amount INT NOT NULL",
+        )
+        schemas = parse_table_schema(schema_sql, dialect=Dialect.POSTGRES)
+        return generate_materialized_view(
+            schemas,
+            "CREATE VIEW mv_join_count AS " + select,
+            dialect=Dialect.POSTGRES,
+            ignore_limitations=True,
+        )
+
+    def test_inner_join_reuses_hidden_row_count_without_count_star_output(self) -> None:
+        plan = self._plan(
+            "SELECT c.region, SUM(o.amount) AS total, AVG(o.amount) AS mean "
+            "FROM orders o JOIN customers c ON c.id = o.customer_id "
+            "GROUP BY c.region"
+        )
+        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+        backing = sqlglot.parse_one(plan.backing_table_ddl, read="postgres")
+        self.assertIn("__mv_row_count", [c.name for c in backing.find_all(sqlglot.exp.ColumnDef)])
+        self.assertFalse(_counter_columns(plan, Dialect.POSTGRES))
+
+    def test_inner_join_reuses_selected_count_star_alias(self) -> None:
+        plan = self._plan(
+            "SELECT c.region, COUNT(*) AS n, SUM(o.amount) AS total, AVG(o.amount) AS mean "
+            "FROM orders o JOIN customers c ON c.id = o.customer_id "
+            "GROUP BY c.region"
+        )
+        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+        backing = sqlglot.parse_one(plan.backing_table_ddl, read="postgres")
+        columns = [c.name for c in backing.find_all(sqlglot.exp.ColumnDef)]
+        self.assertIn("n", columns)
+        self.assertNotIn("__mv_row_count", columns)
+        self.assertFalse([c for c in columns if c.startswith("__mv_cnt_")], columns)
+
+    def test_nullable_filtered_and_distinct_arguments_keep_separate_counts(self) -> None:
+        nullable = self._plan(
+            "SELECT c.region, SUM(o.amount) AS total "
+            "FROM orders o JOIN customers c ON c.id = o.customer_id "
+            "GROUP BY c.region",
+            amount_nullable=True,
+        )
+        filtered = self._plan(
+            "SELECT c.region, SUM(o.amount) FILTER (WHERE o.amount > 0) AS total "
+            "FROM orders o JOIN customers c ON c.id = o.customer_id "
+            "GROUP BY c.region"
+        )
+        # (SUM(DISTINCT) over a join is group-scoped: it keeps no counters.)
+        for plan in (nullable, filtered):
+            self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+            self.assertTrue(_counter_columns(plan, Dialect.POSTGRES))
+
 
 if __name__ == "__main__":
     unittest.main()
