@@ -484,8 +484,8 @@ MUTANTS = (
     Mutant(
         name="zset-union-populate-unquoted-cols",
         source_path="matview/maintenance/zset.py",
-        original="            pk_u = self._canonical_group_pk_expr(q_user_columns)\n            grp_u = \", \".join(self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True))\n            initial_populate_sqls.append(\n                f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
-        replacement="            pk_u = self._canonical_group_pk_expr(user_columns)\n            grp_u = \", \".join(self._group_by_exprs_for_query(user_columns, include_canonical_pk=True))\n            initial_populate_sqls.append(\n                f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
+        original="            pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)\n            grp_u = \", \".join(\n                self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)\n            )\n            initial_populate_sqls.append(\n                f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
+        replacement="            pk_u = self._canonical_group_pk_expr(user_columns, key_types=setop_key_types)\n            grp_u = \", \".join(\n                self._group_by_exprs_for_query(user_columns, include_canonical_pk=True, key_types=setop_key_types)\n            )\n            initial_populate_sqls.append(\n                f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
         target_test=(
             "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
             "test_dotted_base_tables_and_special_char_user_indexes"

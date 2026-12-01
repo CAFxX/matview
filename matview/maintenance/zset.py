@@ -326,6 +326,11 @@ class Tier1ZSetMixin(MixinHost):
                 dt = "VARCHAR(255)"
             merged_col_types.append(dt)
             col_defs_sql.append(f"{self._q(it.alias)} {dt}")
+        # MySQL/MariaDB: de-duplicating set operations key each row in the widened
+        # output types, so equal values from differently typed branches share a key.
+        setop_key_types: Optional[Tuple[Optional[str], ...]] = (
+            tuple(merged_col_types) if self.dialect == Dialect.MYSQL else None
+        )
 
         if op_type in ("UNION", "UNION ALL"):
             col_defs_sql.append(f"__mv_row_count {self._int_type()} NOT NULL DEFAULT 0")
@@ -452,8 +457,10 @@ class Tier1ZSetMixin(MixinHost):
                     else self._q(bs.base_table)
                 )
                 u_parts.append(f"    SELECT {sel_aliased} FROM {from_tbl}{w_sql}")
-            pk_u = self._canonical_group_pk_expr(q_user_columns)
-            grp_u = ", ".join(self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True))
+            pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)
+            grp_u = ", ".join(
+                self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)
+            )
             initial_populate_sqls.append(
                 f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
                 f"SELECT {pk_u}, {', '.join(q_user_columns)}, COUNT(*) FROM (\n"
@@ -487,8 +494,10 @@ class Tier1ZSetMixin(MixinHost):
                 u_parts.append(
                     f"    SELECT {sel_aliased}, {b0} AS __mv_b0, {b1} AS __mv_b1 FROM {from_tbl}{w_sql}"
                 )
-            pk_u = self._canonical_group_pk_expr(q_user_columns)
-            grp_u = ", ".join(self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True))
+            pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)
+            grp_u = ", ".join(
+                self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)
+            )
             initial_populate_sqls.append(
                 f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_cnt_0, __mv_cnt_1)\n"
                 f"SELECT {pk_u}, {', '.join(q_user_columns)}, SUM(__mv_b0), SUM(__mv_b1) FROM (\n"
@@ -710,8 +719,8 @@ class Tier1ZSetMixin(MixinHost):
                             f"    WHERE ({w_old}) AND ({mv_table}.__mv_pk = ({pk_old})) AND {mv_table}.__mv_row_count <= 0;"
                         )
                 elif op_type == "UNION":
-                    pk_new = self._canonical_group_pk_expr(new_vals)
-                    pk_old = self._canonical_group_pk_expr(old_vals)
+                    pk_new = self._canonical_group_pk_expr(new_vals, key_types=setop_key_types)
+                    pk_old = self._canonical_group_pk_expr(old_vals, key_types=setop_key_types)
                     if self.dialect == Dialect.MYSQL:
                         plus_s = (
                             f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
@@ -743,8 +752,8 @@ class Tier1ZSetMixin(MixinHost):
                         f"    WHERE ({w_old}) AND ({mv_table}.__mv_pk = ({pk_old})) AND {mv_table}.__mv_row_count <= 0;"
                     )
                 else:  # INTERSECT or EXCEPT
-                    pk_new = self._canonical_group_pk_expr(new_vals)
-                    pk_old = self._canonical_group_pk_expr(old_vals)
+                    pk_new = self._canonical_group_pk_expr(new_vals, key_types=setop_key_types)
+                    pk_old = self._canonical_group_pk_expr(old_vals, key_types=setop_key_types)
                     cnt_col = f"__mv_cnt_{b_idx}"
                     init_c0 = "1" if b_idx == 0 else "0"
                     init_c1 = "1" if b_idx == 1 else "0"

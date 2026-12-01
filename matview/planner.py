@@ -3251,14 +3251,15 @@ class PlannerMixin(MixinHost):
                 expressions=(reason,),
                 message=exact_fallback_message(
                     Strategy.FULL_REFRESH,
-                    f"incremental maintenance cannot keep this key exact under its collation: {reason}.",
+                    f"incremental maintenance cannot keep this key exact under the engine's key equality: {reason}.",
                     "every write to a table the view reads recomputes the whole view from the original query "
                     "(cost proportional to the size of the view query, on every engine).",
                     "use a single-table GROUP BY over a plain base-table column (or an expression with an "
                     "explicit COLLATE) whose collation is supported (SQLite BINARY/NOCASE/RTRIM; MySQL/MariaDB "
                     "any single-level collation), keep DISTINCT/set-operation/join/DISTINCT-aggregate keys "
-                    "on byte-exact collations (SQLite BINARY; MySQL/MariaDB NO PAD binary), or fold the value "
-                    "explicitly.",
+                    "on byte-exact collations (SQLite BINARY; MySQL/MariaDB NO PAD binary), keep MySQL "
+                    "set-operation columns off FLOAT/DOUBLE (an exact numeric type has one representation per "
+                    "value), or fold the value explicitly.",
                 ),
                 details={"maintenance_strategy": strategy.value, "natural_strategy": nat_strategy.value, "natural_mode": nat_mode},
             ),

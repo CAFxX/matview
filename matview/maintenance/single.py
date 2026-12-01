@@ -607,7 +607,7 @@ class Tier1SingleMixin(MixinHost):
             if item.is_aggregate or self._q(item.alias) in seen_cols:
                 continue
             seen_cols.add(self._q(item.alias))
-            if self._key_spelling_sensitive(self._key_class_for_key(item.raw_expr)):
+            if self._key_item_spelling_sensitive(item):
                 sensitive.append(item)
         if not sensitive:
             return []
@@ -1017,8 +1017,12 @@ class Tier1SingleMixin(MixinHost):
             )
 
         if grp_exprs:
-            new_key = self._canonical_group_pk_expr([self._rewrite_expr_for_record(g, "NEW") for g in grp_exprs])
-            old_key = self._canonical_group_pk_expr([self._rewrite_expr_for_record(g, "OLD") for g in grp_exprs])
+            new_key = self._canonical_group_pk_expr(
+                [self._rewrite_expr_for_record(g, "NEW") for g in grp_exprs], key_types=self._group_key_output_types()
+            )
+            old_key = self._canonical_group_pk_expr(
+                [self._rewrite_expr_for_record(g, "OLD") for g in grp_exprs], key_types=self._group_key_output_types()
+            )
             new_first = f"({new_key}) < ({old_key})"
         else:
             new_first = "FALSE"
@@ -1983,8 +1987,8 @@ class Tier1SingleMixin(MixinHost):
                 dist_sel.append("1")
             elif has_nullable_grp:
                 dist_cols.append("__mv_pk")
-                dist_sel.append(self._canonical_group_pk_expr(grp_exprs))
-                dist_grp.extend(self._group_by_exprs_for_query(grp_exprs, include_canonical_pk=True))
+                dist_sel.append(self._canonical_group_pk_expr(grp_exprs, key_types=self._group_key_output_types()))
+                dist_grp.extend(self._group_by_exprs_for_query(grp_exprs, include_canonical_pk=True, key_types=self._group_key_output_types()))
             else:
                 for g_expr in grp_exprs:
                     dist_cols.append(self._group_col_alias(g_expr))
@@ -2017,7 +2021,7 @@ class Tier1SingleMixin(MixinHost):
             select_exprs.append("1")
         elif has_nullable_grp:
             target_cols.append("__mv_pk")
-            select_exprs.append(self._canonical_group_pk_expr(grp_exprs))
+            select_exprs.append(self._canonical_group_pk_expr(grp_exprs, key_types=self._group_key_output_types()))
 
         non_agg_aliases_lower = {
             item.alias.lower() for item in work_items if not item.is_aggregate
@@ -2062,7 +2066,9 @@ class Tier1SingleMixin(MixinHost):
         where_sql = f"\nWHERE {norm_where}" if norm_where else ""
         if grp_exprs:
             norm_grps = [self._rewrite_expr_for_record(g, None) for g in grp_exprs]
-            grp_for_q = self._group_by_exprs_for_query(norm_grps, include_canonical_pk=has_nullable_grp)
+            grp_for_q = self._group_by_exprs_for_query(
+                norm_grps, include_canonical_pk=has_nullable_grp, key_types=self._group_key_output_types()
+            )
             group_sql = f"\nGROUP BY {', '.join(grp_for_q)}"
             having_sql = ""
         else:
@@ -2177,7 +2183,7 @@ class Tier1SingleMixin(MixinHost):
                 raise UnsupportedMaterializedViewError(
                     f"the view definition contains the reserved backfill token {GROUP_KEY_PLACEHOLDERS}"
                 )
-            grp_expr = self._canonical_group_pk_expr(grp_exprs)
+            grp_expr = self._canonical_group_pk_expr(grp_exprs, key_types=self._group_key_output_types())
             w_grp = f" WHERE {self.view.where_clause}" if self.view.where_clause else ""
             dist_grp_query = (
                 f"SELECT DISTINCT {grp_expr} AS __gkey FROM {q_base_t}{w_grp} ORDER BY __gkey"
@@ -2194,7 +2200,9 @@ class Tier1SingleMixin(MixinHost):
                 dist_grp_list = []
                 if has_nullable_grp:
                     dist_sel.append(grp_expr)
-                    dist_grp_list.extend(self._group_by_exprs_for_query(grp_exprs, include_canonical_pk=True))
+                    dist_grp_list.extend(
+                        self._group_by_exprs_for_query(grp_exprs, include_canonical_pk=True, key_types=self._group_key_output_types())
+                    )
                 else:
                     for g_expr in grp_exprs:
                         dist_sel.append(g_expr)
@@ -2720,7 +2728,7 @@ class Tier1SingleMixin(MixinHost):
             return f"{target_table}.__mv_global_id = 1"
         if self._has_nullable_group_col():
             rec_exprs = [self._rewrite_expr_for_record(g, record_prefix) for g in grp_exprs]
-            return f"{target_table}.__mv_pk = ({self._canonical_group_pk_expr(rec_exprs)})"
+            return f"{target_table}.__mv_pk = ({self._canonical_group_pk_expr(rec_exprs, key_types=self._group_key_output_types())})"
         preds: List[str] = []
         for g_expr in grp_exprs:
             mv_col = self._q(self._group_col_alias(g_expr))
@@ -2763,7 +2771,7 @@ class Tier1SingleMixin(MixinHost):
             elif has_nullable_grp:
                 ins_cols.append("__mv_pk")
                 rec_exprs = [self._rewrite_expr_for_record(g, record_prefix) for g in grp_exprs]
-                ins_vals.append(self._canonical_group_pk_expr(rec_exprs))
+                ins_vals.append(self._canonical_group_pk_expr(rec_exprs, key_types=self._group_key_output_types()))
             else:
                 for g_expr in grp_exprs:
                     ins_cols.append(self._group_col_alias(g_expr))
@@ -2866,7 +2874,7 @@ class Tier1SingleMixin(MixinHost):
         elif has_nullable_grp:
             insert_cols.append("__mv_pk")
             rec_exprs = [self._rewrite_expr_for_record(g, record_prefix) for g in grp_exprs]
-            insert_vals.append(self._canonical_group_pk_expr(rec_exprs))
+            insert_vals.append(self._canonical_group_pk_expr(rec_exprs, key_types=self._group_key_output_types()))
 
         non_agg_aliases_lower = {
             item.alias.lower() for item in work_items if not item.is_aggregate

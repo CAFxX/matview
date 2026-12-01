@@ -897,6 +897,9 @@ class LogicalIR:
     uall_orig_grp_exprs: Optional[Tuple[str, ...]] = None
     uall_grp_alias_map: Optional[Mapping[str, str]] = None
     uall_orig_item_map: Optional[Mapping[int, SelectItem]] = None
+    # View-output type of each group key (aligned with effective_group_by_exprs)
+    # where it differs from what the current context infers (UNION ALL branches).
+    group_key_types: Optional[Tuple[Optional[str], ...]] = None
 
     def __post_init__(self) -> None:
         for name in (
