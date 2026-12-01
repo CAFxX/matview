@@ -42,6 +42,76 @@ from ..sql_frontend import (
 from .templates import render_procedural_sql
 
 
+
+def mysql_read_committed_guard_sql(mysql_major: int) -> str:
+    """The trigger-body prologue rejecting READ COMMITTED DML on MySQL (see
+    ``DialectEmitMixin._mysql_cross_source_join_guard``)."""
+    isolation_var = "@@transaction_isolation" if mysql_major >= 8 else "@@tx_isolation"
+    return (
+        f"IF UPPER({isolation_var}) = 'READ-COMMITTED' THEN\n"
+        "    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = "
+        "'matview multi-source view maintenance requires REPEATABLE READ or SERIALIZABLE on MySQL';\n"
+        "END IF;"
+    )
+
+
+def _cte_bodies(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.Expr]) -> Dict[str, sqlglot_exp.Expr]:
+    """``ctes`` extended with the common table expressions ``node`` defines."""
+    defined = node.args.get("with_") if isinstance(node, sqlglot_exp.Query) else None
+    if defined is None:
+        return ctes
+    out = dict(ctes)
+    for cte in defined.expressions:
+        out[cte.alias_or_name.lower()] = cte.this
+    return out
+
+
+def _table_occurrences(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.Expr], depth: int = 0) -> int:
+    """Base-table occurrences read by ``node``; a CTE reference counts the
+    occurrences of the CTE's body (a recursive CTE counts as two)."""
+    if depth > 32:
+        return 2
+    ctes = _cte_bodies(node, ctes)
+    count = 0
+    for table in node.find_all(sqlglot_exp.Table):
+        if not table.name:
+            continue
+        ancestor = table.parent
+        inside_with = False
+        while ancestor is not None and ancestor is not node:
+            if isinstance(ancestor, sqlglot_exp.With):
+                inside_with = True
+                break
+            ancestor = ancestor.parent
+        if inside_with:
+            continue
+        body = ctes.get(table.name.lower()) if not table.db else None
+        count += 1 if body is None else _table_occurrences(body, ctes, depth + 1)
+    return count
+
+
+def _has_multi_source_scope(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.Expr]) -> bool:
+    """True when one SELECT scope of ``node`` reads two or more base-table
+    occurrences (a join, a self-join, a subquery over another table, a CTE
+    join). Set-operation branches are separate scopes, and a SELECT that reads
+    nothing but its single derived-table or CTE source is judged by that body."""
+    ctes = _cte_bodies(node, ctes)
+    if isinstance(node, sqlglot_exp.Subquery):
+        return _has_multi_source_scope(node.this, ctes)
+    if isinstance(node, sqlglot_exp.SetOperation):
+        return _has_multi_source_scope(node.this, ctes) or _has_multi_source_scope(node.expression, ctes)
+    total = _table_occurrences(node, ctes)
+    source = node.args.get("from_") if isinstance(node, sqlglot_exp.Select) else None
+    if source is not None and not node.args.get("joins"):
+        inner = source.this
+        if total == _table_occurrences(inner, ctes):
+            if isinstance(inner, sqlglot_exp.Subquery):
+                return _has_multi_source_scope(inner.this, ctes)
+            if isinstance(inner, sqlglot_exp.Table) and not inner.db and inner.name.lower() in ctes:
+                return _has_multi_source_scope(ctes[inner.name.lower()], ctes)
+    return total > 1
+
+
 class DialectEmitMixin(MixinHost):
     def _build_readonly_view_and_triggers(
         self,
@@ -672,6 +742,30 @@ class DialectEmitMixin(MixinHost):
             ):
                 raise AssertionError(f"not a SQLite trigger-body statement: {stmt!r}")
 
+    def _mysql_cross_source_join_guard(self) -> Optional[str]:
+        """Fail closed for MySQL cross-source maintenance under READ COMMITTED.
+
+        Under InnoDB READ COMMITTED a row trigger's read of another table
+        occurrence of the same SELECT scope (a join partner, an EXISTS / IN /
+        scalar subquery, a self-join) does not wait for a concurrent writer's
+        uncommitted row there: two writers that each insert one side of a
+        matching pair both miss the other and both commit, leaving the
+        materialized view without the pair (reproduced natively on MySQL 8.4
+        for joins, self-joins, EXISTS / IN semi-joins and CTE joins). Set
+        operations whose every branch reads a single table occurrence are
+        maintained per branch and are not guarded. MariaDB 10.11 and 11.8
+        make the second writer wait in every measured shape, so the guard is
+        MySQL-only.
+        """
+        if self.dialect != Dialect.MYSQL or self.engine_version.subdialect != EngineSubdialect.MYSQL:
+            return None
+        multi_source = len(self.view.joins) > 1 or _has_multi_source_scope(
+            parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect), {}
+        )
+        if not multi_source:
+            return None
+        return mysql_read_committed_guard_sql(self.engine_version.major)
+
     def _emit_dialect_triggers_for_table(
         self,
         view_name: str,
@@ -690,6 +784,7 @@ class DialectEmitMixin(MixinHost):
         pg_au_body: Optional[str] = None,
         pg_bracket: Optional[Any] = None,
         mysql_prelock: Optional[Dict[str, str]] = None,
+        mysql_statement_guard: Optional[str] = None,
         mysql_same_group_cond: Optional[str] = None,
         mysql_same_group_stmts: Optional[List[str]] = None,
         sqlite_same_group_cond: Optional[str] = None,
@@ -920,6 +1015,11 @@ class DialectEmitMixin(MixinHost):
             plus_block = "\n        ".join(upd_new_stmts)
             cleanup_block = "\n        ".join(cleanup_stmts)
 
+            def _guarded_body(body: str) -> str:
+                if not mysql_statement_guard:
+                    return body
+                return f"{mysql_statement_guard}\n{body}"
+
             ins_section = (
                 f"IF ({where_new}) THEN\n        {ins_block}\n    END IF;"
                 if where_new and ins_block
@@ -1100,21 +1200,21 @@ class DialectEmitMixin(MixinHost):
                 trg_name=t_ai_name,
                 event="INSERT",
                 q_base_t=q_base_t,
-                body=ins_section,
+                body=_guarded_body(ins_section),
             )
             trig_del = render_procedural_sql(
                 "mysql_row_trigger",
                 trg_name=t_ad_name,
                 event="DELETE",
                 q_base_t=q_base_t,
-                body=del_section,
+                body=_guarded_body(del_section),
             )
             trig_upd = render_procedural_sql(
                 "mysql_row_trigger",
                 trg_name=t_au_name,
                 event="UPDATE",
                 q_base_t=q_base_t,
-                body=f"{after_guard_open}{upd_inner}{after_guard_close}",
+                body=_guarded_body(f"{after_guard_open}{upd_inner}{after_guard_close}"),
             )
             t_names = [t_ai_name, t_ad_name, t_au_name]
             if not mysql_prelock and not bu_count_stmt:

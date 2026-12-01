@@ -329,6 +329,7 @@ class Tier3Mixin(MixinHost):
                 pg_ad_body=pg_refresh,
                 pg_au_body=pg_refresh,
                 pg_bracket=pg_bracket,
+                mysql_statement_guard=self._mysql_cross_source_join_guard(),
             )
             trigger_ddls.extend(t_ddls)
             trig_names.extend(t_ns)

@@ -886,6 +886,7 @@ class Tier2Mixin(MixinHost):
             pg_ad_body=pg_ad_body,
             pg_au_body=pg_au_body,
             pg_bracket=pg_bracket,
+            mysql_statement_guard=self._mysql_cross_source_join_guard(),
         )
 
 

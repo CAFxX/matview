@@ -156,7 +156,8 @@ from .sql_frontend import (
 #     marker) and the reader view raises "integer overflow".
 # 27: PostgreSQL statement triggers fold BIT_XOR from the transition deltas
 #     instead of recomputing the group after a retraction.
-MATVIEW_GENERATOR_VERSION = "27"
+# 28: MySQL multi-source (join) triggers reject READ COMMITTED writes.
+MATVIEW_GENERATOR_VERSION = "28"
 
 
 def _definition_digest(select_sql: str) -> str:
