@@ -23,7 +23,7 @@ recorded outcome per product (``sqlite``, ``postgres``, ``mysql``,
   the view stays exact (strict). Each names its TODO.md item.
 * ``N/A``: the engine has no such feature; not run.
 
-The README section "DML and trigger interaction support" is generated from
+The GUIDE.md section "DML and trigger interaction support" is generated from
 ``CELLS`` (``python3 test_native_dml_interactions.py --print-matrix``) and
 ``test_readme_matrix_is_current`` fails when it drifts, so the published
 matrix is exactly what these tests assert.
@@ -2237,7 +2237,7 @@ def test_interaction(target: Target, c: Cell) -> None:
             except ViewMismatch as exc:
                 pytest.xfail(f"SILENTLY-WRONG (TODO.md '{c.todo}'): {exc}")
             pytest.fail(f"{c.id} is recorded SILENTLY-WRONG on {ctx.product} but the view stayed exact: "
-                        "update CELLS and regenerate the README matrix")
+                        "update CELLS and regenerate the GUIDE.md matrix")
         c.run(ctx)
     finally:
         ctx.finish()
@@ -2281,14 +2281,14 @@ def render_matrix() -> str:
 
 
 def _readme_block() -> str:
-    text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md"), encoding="utf-8").read()
-    assert README_BEGIN in text and README_END in text, "README.md lacks the generated DML matrix markers"
+    text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDE.md"), encoding="utf-8").read()
+    assert README_BEGIN in text and README_END in text, "GUIDE.md lacks the generated DML matrix markers"
     return text.split(README_BEGIN, 1)[1].split(README_END, 1)[0].strip("\n")
 
 
 def test_readme_matrix_is_current() -> None:
     assert _readme_block() == render_matrix(), (
-        "README 'DML and trigger interaction support' is stale: run "
+        "GUIDE.md 'DML and trigger interaction support' is stale: run "
         "python3 test_native_dml_interactions.py --print-matrix and paste it between the markers")
 
 

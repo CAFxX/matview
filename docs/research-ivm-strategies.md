@@ -1,10 +1,14 @@
 # Research: More Efficient Maintenance Strategies for More SQL Constructs
 
 Status: research input for the "Strategy ladder: replace refusals with
-fallbacks" initiative in [TODO.md](../TODO.md). Nothing here is implemented.
-The ranked lanes at the end are tracked as TODO items under that initiative.
-The inventory describes master `b5220f6`, after bulk-maintenance stage 2,
-when statement-level triggers became the only PostgreSQL mechanism.
+fallbacks" initiative in [TODO.md](../TODO.md). Of the lanes in section 7.3,
+only L1 (unrecognised aggregates fall back to group-scoped recompute,
+`matview/diagnostics.py`, `test_unrecognized_aggregates.py`) is implemented;
+L2-L13 and the strategy registry (`matview/diagnostics.py` has only the
+`Strategy` enum) are open and tracked as TODO items under that initiative. The
+inventory in section 2 describes master `b5220f6`, after bulk-maintenance
+stage 2, when statement-level triggers became the only PostgreSQL mechanism;
+rows changed since are marked "(since changed)".
 
 The goal is to make more SQL constructs cheap to maintain on SQLite,
 PostgreSQL, MySQL and MariaDB: incrementally, or at least more cheaply than
@@ -53,28 +57,28 @@ Legend:
 - **Cost**: per changed source row. On P the same work runs once per
   statement over the transition tables.
 - **"exact"**: the design target, verified by the existing differential
-  tests. Known divergences are listed in the README.
+  tests. Known divergences are listed in GUIDE.md ("Known limitations") and TODO.md.
 
 ### 2.1 Matrix
 
 | Construct | S | P | M | Cost class | Guarantee |
 |---|---|---|---|---|---|
 | COUNT, integer/DECIMAL SUM, AVG(int) | T1 | T1 | T1 | O(1) | exact |
-| float SUM/TOTAL | T1 while the group holds only integers, else T2 | T1 fold | T1 fold | S O(1) or O(group). P/M O(1) | S exact. **P/M drift** (README, TODO P0) |
+| float SUM/TOTAL | T1 while the group holds only integers, else T2 | T1 fold | T1 fold | S O(1) or O(group). P/M O(1) | S exact. **P/M drift** (since changed: refused by default on P/M, best-effort per-code opt-in; GUIDE.md "Floating-point aggregates") |
 | float AVG, NUMERIC AVG (P) | T2 recompute | T2 | T2 | O(group) | exact |
-| MIN/MAX | insert: compare. Deleting the current extreme recomputes the group | same | same | insert O(1). Extreme delete O(group). Recommended index is `(group)`, not `(group, arg)` | exact |
+| MIN/MAX | insert: compare. Deleting the current extreme recomputes the group | same | same | insert O(1). Extreme delete O(group). Recommended index is `(group)`, not `(group, arg)` (since changed: `(group, arg)` is recommended, `test_minmax_group_arg_index.py`) | exact |
 | BIT_AND/BIT_OR | fold; recompute on delete | same | same | delete O(group) | exact |
 | BIT_XOR | T1 XOR fold | **recompute** | T1 | P O(group), elsewhere O(1) | exact |
 | BOOL_AND/OR | counters | counters | counters | O(1) | exact |
 | VAR/STDDEV | T2 | T2 | T2 | O(group) | P maps `VARIANCE`/`STDDEV` to POP (TODO) |
 | GROUP_CONCAT/STRING_AGG/ARRAY_AGG/JSON_GROUP_* | T2 | T2 | T2 | O(group) | exact |
-| JSON_AGG, JSON_OBJECT_AGG, percentile_cont/disc, mode(), ANY_VALUE, regr_*, other unrecognised aggregates | — | **registration fails** (section 2.3) | not verified | — | fails closed, but there is no fallback |
+| JSON_AGG, JSON_OBJECT_AGG, percentile_cont/disc, mode(), ANY_VALUE, regr_*, other unrecognised aggregates | — | **registration fails** (section 2.3; since changed: unrecognised aggregates fall back to group-scoped recompute, lane L1) | not verified | — | fails closed, but there is no fallback |
 | Any aggregate without GROUP BY that needs a recompute | T3 | T3 | T3 | O(table) | exact |
 | COUNT(DISTINCT), single table | refcount aux table | refcount, but the count is **recounted** from the aux table | refcount | S/M O(1). P O(distinct values in group) | exact |
 | DISTINCT aggregates over joins, MIN/MAX(DISTINCT) | T2 | T2 | T2 | O(group) | exact |
 | FILTER, HAVING, compound aggregate expressions | T1 rewrite, or residual in the reader view | same | same | as the elementary aggregates | exact |
 | GROUP BY expression | T1 | T1 + canonical key | T1 | O(1) | exact (S/M `1.0` vs `1.00` key split, TODO) |
-| ROLLUP/CUBE/GROUPING SETS | `ValueError` (incidental) | same | same | — | refused |
+| ROLLUP/CUBE/GROUPING SETS | `ValueError` (incidental; since changed: `atomic_query_sync`) | same | same | — | T3 |
 | SELECT DISTINCT, single table | T1 counted | T1 | T1 | O(1) | exact |
 | Windows with a common PARTITION BY | T2 partition recompute | T2 | T2 | O(partition) | exact |
 | Windows without PARTITION BY, named WINDOW, windows + GROUP BY, windows + outer join | T3 | T3 | T3 | O(table) | exact |

@@ -1,10 +1,16 @@
 # Design: In-Database Maintenance for Bulk Statements
 
-Status: decided. Stage 1 (harness) and stage 2 (PostgreSQL statement-level
-maintenance, `matview/dialects/pg_statement.py`) are implemented; the other
-stages are tracked as P0 items in [TODO.md](../TODO.md) ("Bulk maintenance
-stage 1" to "stage 7"). The "Current state" section below describes master
-before stage 2.
+Status: decided; partly implemented. Implemented: stage 1 harness
+(`test_native_bulk_statements.py`, `scripts/bench_bulk.py`; the TODO.md item
+still lists open parts), stage 2 (PostgreSQL statement-level maintenance,
+`matview/dialects/pg_statement.py`), stage 3 (PostgreSQL multi-source
+co-modification, `matview/maintenance/join.py`) and stage 4 (lean row-trigger
+bodies on SQLite/MySQL/MariaDB, `matview/maintenance/`). Open: stage 5 (its
+default-refusal part is superseded by the strategy ladder), stage 6 and stage 7;
+all tracked in [TODO.md](../TODO.md) ("Bulk maintenance stage 1" to "stage 7",
+"Strategy ladder: replace refusals with fallbacks"). The measurement,
+findings and appendix sections record the state of master `f1f6561`, before
+stages 2-4; they are historical data that justify the decisions.
 
 ## Goal and contract
 
@@ -26,12 +32,12 @@ A mechanism that makes the view lag, depends on a process outside the
 database, or exists only in a Python client is not the default. If it is
 offered at all, it is a separate, documented opt-in.
 
-## Current state before stage 2 (master `f1f6561`)
+## State before stage 2 (master `f1f6561`; historical)
 
 - SQLite, MySQL and MariaDB have only row-level triggers. Every row of a
   statement runs the view's whole maintenance body.
-- PostgreSQL uses row-level triggers by default.
-  `pg_use_transition_tables=True` (`--pg-transition-tables`, default **off**,
+- PostgreSQL used row-level triggers by default (removed by stage 2: see
+  Decisions). `pg_use_transition_tables=True` (`--pg-transition-tables`, default **off**,
   PostgreSQL 10+) installs `AFTER ... FOR EACH STATEMENT` triggers with
   `REFERENCING NEW/OLD TABLE`. When `pg_vectorize_transition_tables` is on (the
   default) and the body has no `NEW.`/`OLD.` reference, the triggers are
@@ -50,7 +56,8 @@ offered at all, it is a separate, documented opt-in.
   drop/recreate on SQLite) for a block that runs on the manager's connection.
   It then repopulates the views from their sources in the same transaction. It
   helps only Python callers that use the manager's connection. On PostgreSQL
-  the refresh races with concurrent writers (see README "Concurrency notes").
+  the refresh races with concurrent writers (see `GUIDE.md`, "Concurrency
+  notes").
 
 ## Measurements
 
@@ -83,9 +90,9 @@ container in the same VM, so differences under about 30% are noise; every
 conclusion below rests on differences of 5x or more, or on the quiet reruns in
 the appendix. On MySQL/MariaDB the `INSERT ... SELECT` column is the noisiest
 (the first, cold run of a fresh container). The
-throwaway harness is not committed. It ran from the design worktree
+measurement tables were produced by throwaway scripts that are not committed
 (`bench.py`, `protos.py`, `pg_sem.py`, `pg_conc.py`, `my_conc.py`,
-`read_cost.py`).
+`read_cost.py`); `scripts/bench_bulk.py` reproduces the benchmark tables.
 
 ### Baseline: 100k-row statements, seconds
 
@@ -222,6 +229,11 @@ and 48.8 ms.
 
 ### Correctness findings (native, independent connections)
 
+Observed on master `f1f6561`. Findings 1-4 are fixed on PostgreSQL by stages 2
+and 3 and are permanent regression tests in `test_native_bulk_statements.py`
+and `test_pg_statement_maintenance.py`; the named prototype scripts are not
+committed.
+
 1. **The `MIN`/`MAX` recompute after a lock wait is stale under READ
    COMMITTED (`pg_conc.py stale`, PG 15 and 18).** Session A deletes a
    group's minimum. B deletes another row of the same group and blocks on the
@@ -328,8 +340,7 @@ tables, plus an `AFTER TRUNCATE` trigger. Each trigger follows these rules:
    - Statements that run one after another (functions, separate statements)
      never overlap and pay nothing.
    - Three or more co-modified sources use inclusion–exclusion over the
-     stored deltas. Until that is implemented, they fail closed with an
-     error.
+     stored deltas (`matview/maintenance/join.py`).
 7. **Floating point:** the existing exactness and refusal rules apply
    unchanged. The set-based form changes only how often the recompute runs,
    not whether it runs.
@@ -344,8 +355,7 @@ than the current transition path. Other user triggers fire as usual. Inside a
 statement, user row triggers see the view as of the statement start, which
 was already not a consistent state with row triggers. Transition tables are
 tuplestores that spill to disk beyond `work_mem`, so memory is bounded; the
-cost is temporary-file I/O for very large statements, to be measured in
-stage 2.
+cost is temporary-file I/O for very large statements.
 
 ### SQLite, MySQL, MariaDB: eager row triggers with bounded per-row work
 
@@ -370,8 +380,9 @@ commit hook. No trigger can tell where a statement or a transaction ends.
     MariaDB and needs a privilege; SQLite has no scheduler.
 
   The one real benefit, no hot-row lock contention between writers, belongs
-  to the existing P3 "Asynchronous, Bulk-Based, and Atomically-Updated
-  Materialized Views" opt-in tier, not to this roadmap.
+  to the asynchronous opt-in tier (see
+  [research-async-view-maintenance.md](research-async-view-maintenance.md)),
+  not to this roadmap.
 - **(c) Row triggers made as cheap as possible: adopted.**
   - Every per-row body must be O(1) indexed statements: one upsert per
     affected backing or auxiliary row, empty-group deletes restricted to the
@@ -385,7 +396,10 @@ commit hook. No trigger can tell where a statement or a transaction ends.
     explicit limitation code that names the cost and the missing index. An
     opt-in (`allow_superlinear_row_maintenance=True`) installs it anyway,
     warns, and documents that a statement of N rows costs O(N × group) or
-    O(N × table).
+    O(N × table). Not implemented (the option does not exist), and the default
+    refusal is superseded by the strategy ladder: the planner falls back to a
+    cheaper exact strategy and refuses only when none qualifies (`AGENTS.md`,
+    `TODO.md` "Strategy ladder: replace refusals with fallbacks").
 
   The irreducible cost is the floor plus one indexed DML statement per
   affected backing row and source row: about 1–3 µs per row on SQLite and
@@ -413,7 +427,7 @@ cannot remove it.
 On PostgreSQL it becomes unnecessary: statement-level maintenance is faster
 than the suspend-and-refresh path (PG 18 `agg`: 0.33–0.75 s against
 0.59–1.64 s), and that path carries the refresh-versus-concurrent-writer races
-listed in the README. On PostgreSQL the context manager keeps its
+listed in `GUIDE.md` ("Concurrency notes"). On PostgreSQL the context manager keeps its
 transaction-ownership contract but no longer suspends or refreshes anything.
 
 On SQLite, MySQL and MariaDB it remains an optional, Python-only optimisation
@@ -422,7 +436,7 @@ for very large loads on the manager's connection (SQLite `agg` 100k update:
 other feature may depend on it, and every refusal or opt-in above must be
 expressed without it.
 
-## Roadmap (one reviewable PR per stage, each a P0 TODO item)
+## Roadmap (one reviewable change per stage, each a P0 TODO item)
 
 1. **Native bulk-statement differential and benchmark harness.** This stage
    adds tests only. Findings 1–4 enter as strict expected failures (each
@@ -441,6 +455,10 @@ expressed without it.
    - The suite covers the `agg`, `mm`, `j`, `ds`, `pj` and window shapes.
    - Committed benchmark script and a CI job (not a required check) that
      reports per-engine timings and trigger counts for 1k/100k-row statements.
+     The script (`scripts/bench_bulk.py`) is committed and run by hand; no CI
+     job runs it yet.
+     The script (`scripts/bench_bulk.py`) is committed and run by hand; no CI
+     job runs it yet.
 2. **PostgreSQL statement-level maintenance becomes the only PostgreSQL
    mechanism.** This stage implements decision rules 1–5 and 7 for every
    strategy the planner emits:
@@ -460,7 +478,7 @@ expressed without it.
        the recompute, drop partition triggers, drop the key restriction).
 3. **PostgreSQL multi-source co-modification** (rule 6).
    - Bracket detection, the exact two-source correction, and fail-closed
-     handling for three or more sources.
+     handling for three or more sources (implemented as inclusion–exclusion).
    - Tests:
      - writable CTEs over 2 and 3 join sources, with insert, update and
        delete mixes;
@@ -516,22 +534,22 @@ superseded by this roadmap.
 - Row-trigger deadlocks between concurrent multi-row statements on
   MySQL/MariaDB remain. They fail closed, but applications need to retry.
 - PostgreSQL single-row statements get about 6–10 µs slower. This is accepted
-  for O(groups) bulk cost; stage 2 sets the budget.
+  for O(groups) bulk cost.
 - PostgreSQL maintenance triggers are `ENABLE ALWAYS`, so
   `session_replication_role = replica` does not bypass them. This does NOT make
   logical-replication subscribers work: the apply worker fires only row-level
   triggers, and these triggers are statement-level, so replicated
   INSERT/UPDATE/DELETE are not maintained. Views over subscription targets are
   refused at registration and reported `invalid` by `check_schema_drift()`
-  (see the README and `test_pg_logical_subscription.py`); supporting them needs a
+  (see `GUIDE.md` and `test_pg_logical_subscription.py`); supporting them needs a
   row-level maintenance path (TODO.md). `ALTER TABLE ... DISABLE TRIGGER` and MySQL
   `TRUNCATE` still bypass maintenance and remain tracked in "Close Unsafe DML
   Paths That Bypass Trigger-Based Maintenance".
 - Rule 6 relies on the `BEFORE`/`AFTER STATEMENT` firing order traced in
-  finding 3. That order was observed on PG 18 for a CTE, an FK cascade and a
-  PL/pgSQL function only. Stage 3 must verify it natively on every supported
-  version and statement kind (`MERGE`, `ON CONFLICT`, nested cascades)
-  before relying on it.
+  finding 3, observed on PG 18 for a CTE, an FK cascade and a PL/pgSQL
+  function. Stage 3 tests it natively on the PR-gate PostgreSQL versions
+  (`test_native_bulk_statements.py`, `test_native_dml_interactions.py`);
+  versions and statement kinds outside those tests are not verified.
 - The measurements come from one VM with default settings and partly
   overlapping runs. They decide the design (differences of 5x or more), not
   performance claims.
