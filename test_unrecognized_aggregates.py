@@ -577,6 +577,46 @@ class PostgresUnrecognizedAggregateTests(unittest.TestCase):
         self.conn.commit()
         self.assertEqual(mv, live)
 
+    def test_full_refresh_follows_the_sessions_planner_settings(self) -> None:
+        """The full refresh plans the original query afresh at every refresh.
+
+        Unordered STRING_AGG / ARRAY_AGG is plan-dependent: HashAggregate feeds
+        each group its rows in scan order, a sort-based GroupAggregate in the
+        sort's order. When the PL/pgSQL trigger ran the INSERT ... SELECT as a
+        static statement, the session's first refresh cached its plan, so after
+        ``SET enable_hashagg = off`` the next write refreshed through the old
+        HashAggregate while the live view used a GroupAggregate (deterministic
+        MV != live). A read with no write in between may still differ (the
+        live view's own result changed with the setting: the README states this)."""
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE pf (id INT PRIMARY KEY, g INT NOT NULL, s TEXT NOT NULL)")
+        cur.execute("INSERT INTO pf SELECT i, i % 3, 'x' || i FROM generate_series(1, 40) AS i")
+        self.conn.commit()
+        live = "SELECT g, STRING_AGG(s, ',') AS sa, ARRAY_AGG(id) AS ai FROM pf GROUP BY g"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = MaterializedViewManager(self.conn).register_view(f"CREATE VIEW pf_v AS {live}")
+        self.assertEqual(plan.strategy, T3)
+        self.conn.commit()
+
+        def plan_root() -> str:
+            cur.execute("EXPLAIN " + live)
+            return str(cur.fetchone()[0]).split()[0]
+
+        cur.execute("UPDATE pf SET s = s WHERE id = 1")  # the trigger's first refresh (HashAggregate)
+        self.assertEqual(plan_root(), "HashAggregate")
+        self.assertEqual(_snapshot(cur, "SELECT * FROM pf_v"), _snapshot(cur, live))
+        cur.execute("SET enable_hashagg = off")
+        self.assertEqual(plan_root(), "GroupAggregate")
+        for step in ("UPDATE pf SET s = s WHERE id = 2", "INSERT INTO pf VALUES (41, 1, 'x41')", "DELETE FROM pf WHERE id = 4"):
+            cur.execute(step)
+            self.assertEqual(_snapshot(cur, "SELECT * FROM pf_v"), _snapshot(cur, live), step)
+        self.conn.commit()
+        cur.execute("RESET enable_hashagg")
+        cur.execute("UPDATE pf SET s = s WHERE id = 5")
+        self.assertEqual(_snapshot(cur, "SELECT * FROM pf_v"), _snapshot(cur, live), "after RESET")
+        self.conn.commit()
+
     def test_pg_json_agg_and_array_agg_full_differential(self) -> None:
         """Native PostgreSQL differential tests for json_agg/jsonb_agg/json_object_agg
         and array_agg: unaliased output column names (including pg_catalog.-qualified
