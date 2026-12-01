@@ -9785,7 +9785,9 @@ def run_suite_12_differential_random_fuzzer(runner: MVTestRunner) -> None:
         "scale": scale,
         "seeds": seeds,
         "seed_shard": os.environ.get("MATVIEW_SUITE12_SEED_SHARD") or None,
-        "random_seeds": config["random_seeds"],
+        # Only the random seeds this process runs (a seed shard keeps one slot
+        # of its own random draw), so the report lists exactly what ran.
+        "random_seeds": [s for s in config["random_seeds"] if s in seeds],
         "scenarios_per_seed": num_scenarios,
         "views_per_schema": views_count,
         "mutations_per_scenario": mutations_count,
