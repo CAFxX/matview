@@ -280,7 +280,7 @@ class TestPGTransitionTableVectorizationSemantics(unittest.TestCase):
             view_sql,
             dialect=Dialect.POSTGRES,
         )
-        for ddl in plan.create_structure_statements() + plan.trigger_ddls:
+        for ddl in [*plan.create_structure_statements(), *plan.trigger_ddls]:
             self.cur.execute(ddl)
 
         # 1. Multi-row batch insert: 6 rows across 2 warehouses
@@ -329,7 +329,7 @@ class TestPGTransitionTableVectorizationSemantics(unittest.TestCase):
             view_sql,
             dialect=Dialect.POSTGRES,
         )
-        for ddl in plan.create_structure_statements() + plan.trigger_ddls:
+        for ddl in [*plan.create_structure_statements(), *plan.trigger_ddls]:
             self.cur.execute(ddl)
 
         # Batch insert including NULL assignee
@@ -369,7 +369,7 @@ class TestPGTransitionTableVectorizationSemantics(unittest.TestCase):
             view_sql,
             dialect=Dialect.POSTGRES,
         )
-        for ddl in plan.create_structure_statements() + plan.trigger_ddls:
+        for ddl in [*plan.create_structure_statements(), *plan.trigger_ddls]:
             self.cur.execute(ddl)
 
         # Insert batch with duplicates (user 101 clicked 'home' twice)
@@ -422,7 +422,7 @@ class TestPGTransitionTableVectorizationSemantics(unittest.TestCase):
         )
         self.assertNotRegex(fn_sql, r"FOR\s+(NEW|OLD)\s+IN\s+SELECT")
 
-        for ddl in plan.create_structure_statements() + plan.trigger_ddls:
+        for ddl in [*plan.create_structure_statements(), *plan.trigger_ddls]:
             self.cur.execute(ddl)
 
         def assert_matches_live_view() -> None:
@@ -486,7 +486,7 @@ class TestPGTransitionTableVectorizationSemantics(unittest.TestCase):
         self.assertNotRegex(fn_sql, r"\(SELECT AVG\(")
         self.assertIn(")::NUMERIC / (", fn_sql)
 
-        for ddl in plan.create_structure_statements() + plan.trigger_ddls:
+        for ddl in [*plan.create_structure_statements(), *plan.trigger_ddls]:
             self.cur.execute(ddl)
 
         def assert_matches_live_view() -> None:
@@ -575,7 +575,7 @@ class TestNativePGTransitionTableVectorizationSemantics(unittest.TestCase):
                     dialect=Dialect.POSTGRES,
                     accept_limitations=FLOAT_OPT_IN,
                 )
-                for ddl in plan.create_structure_statements() + plan.trigger_ddls:
+                for ddl in [*plan.create_structure_statements(), *plan.trigger_ddls]:
                     cur.execute(ddl)
 
                 oracle_sql = """

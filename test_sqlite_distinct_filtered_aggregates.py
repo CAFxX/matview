@@ -828,7 +828,7 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
         lead = "exact result required: falling back to strategy full refresh of the original query. "
         for name, reason in tier3.items():
             if name not in got:
-                self.assertEqual(self.env.plans[name].strategy_diagnostics, [], name)
+                self.assertEqual(tuple(self.env.plans[name].strategy_diagnostics), (), name)
                 continue
             diags = self.env.plans[name].strategy_diagnostics
             self.assertEqual([d.code for d in diags], [codes.get(name, "FULL_REFRESH_FALLBACK")], name)
@@ -866,7 +866,7 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             self.assertTrue(diag.expressions, name)
         for name in ("mv_t1_bit_bool", "mv_t1_glob_filt"):
             self.assertEqual(self.env.plans[name].strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, name)
-            self.assertEqual(self.env.plans[name].strategy_diagnostics, [], name)
+            self.assertEqual(tuple(self.env.plans[name].strategy_diagnostics), (), name)
 
     def test_distinct_group_recompute_diagnostics_consistent_across_aggregates_and_dialects(self) -> None:
         """Every grouped DISTINCT aggregate routed to group-scoped recompute gets
@@ -919,7 +919,7 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             with self.subTest(dialect="sqlite_tier1", sel=sel):
                 plan = generate_materialized_view(SCHEMA, f"CREATE VIEW v AS {sel};", dialect=Dialect.SQLITE)
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
-                self.assertEqual(plan.strategy_diagnostics, [])
+                self.assertEqual(plan.strategy_diagnostics, ())
 
         # PostgreSQL & MySQL grouped DISTINCT non-algebraic shapes also announce DISTINCT_AGGREGATE_GROUP_RECOMPUTE.
         pg_schema = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, b INT, active INT);"

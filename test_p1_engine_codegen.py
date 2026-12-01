@@ -1257,7 +1257,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         lock_tbl = "__matview_lock_v_alg_j"
         self.assertEqual(
             alg_plan.auxiliary_table_names,
-            [lock_tbl, "__matview_stg_v_alg_j__t", "__matview_stg_v_alg_j__d"],
+            (lock_tbl, "__matview_stg_v_alg_j__t", "__matview_stg_v_alg_j__d"),
         )
         self.assertTrue(
             any(f"CREATE TABLE {lock_tbl}" in ddl for ddl in alg_plan.auxiliary_table_ddls),
@@ -1286,7 +1286,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         )
         self.assertEqual(t2_join_plan.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
         t2_lock_tbl = "__matview_lock_v_t2_lj"
-        self.assertEqual(t2_join_plan.auxiliary_table_names, [t2_lock_tbl])
+        self.assertEqual(tuple(t2_join_plan.auxiliary_table_names), tuple([t2_lock_tbl]))
         t2_fn_ddls = [
             d
             for d in t2_join_plan.trigger_ddls
@@ -1597,7 +1597,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             "JOIN p4 ON p4.uid = u.uid JOIN p5 ON p5.p4id = p4.p4id GROUP BY d.name;",
             dialect=Dialect.POSTGRES,
         )
-        self.assertEqual(p5.auxiliary_table_names, ["__matview_lock_v_s3_5"])
+        self.assertEqual(tuple(p5.auxiliary_table_names), tuple(["__matview_lock_v_s3_5"]))
         self.assertFalse(any("__matview_fn_s3_" in d for d in p5.trigger_ddls))
         self.assertEqual(
             sum(
@@ -2486,7 +2486,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             "CREATE VIEW v_t2g AS SELECT g, STRING_AGG(CAST(id AS TEXT), ',' ORDER BY id) AS ids FROM t GROUP BY g;",
             dialect=Dialect.POSTGRES,
         )
-        self.assertEqual(p_t2g.auxiliary_table_names, ["__matview_lock_v_t2g", "__matview_stg_v_t2g__t"])
+        self.assertEqual(tuple(p_t2g.auxiliary_table_names), tuple(["__matview_lock_v_t2g", "__matview_stg_v_t2g__t"]))
         self.assertIn("PERFORM __matview_fn_s3_v_t2g_reconcile();", "\n".join(p_t2g.trigger_ddls))
 
         p_t2w = generate_materialized_view(
@@ -2494,7 +2494,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             "CREATE VIEW v_t2w AS SELECT id, SUM(v) OVER (ORDER BY id) AS rs FROM t;",
             dialect=Dialect.POSTGRES,
         )
-        self.assertEqual(p_t2w.auxiliary_table_names, ["__matview_lock_v_t2w"])
+        self.assertEqual(tuple(p_t2w.auxiliary_table_names), tuple(["__matview_lock_v_t2w"]))
         self.assertIn("__mv_re <> 0", "\n".join(p_t2w.trigger_ddls))
 
         p_t3 = generate_materialized_view(
@@ -2502,7 +2502,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             "CREATE VIEW v_t3 AS SELECT id, v FROM t ORDER BY v DESC LIMIT 5;",
             dialect=Dialect.POSTGRES,
         )
-        self.assertEqual(p_t3.auxiliary_table_names, ["__matview_lock_v_t3"])
+        self.assertEqual(tuple(p_t3.auxiliary_table_names), tuple(["__matview_lock_v_t3"]))
         self.assertIn("__mv_re <> 0", "\n".join(p_t3.trigger_ddls))
 
         # 3. Native-PK projection, DISTINCT, UNION/EXCEPT/UNION ALL, and UNION ALL agg
@@ -2521,7 +2521,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             ),
         ):
             plan = generate_materialized_view(schema, vsql, dialect=Dialect.POSTGRES)
-            self.assertEqual(plan.auxiliary_table_names, exp_aux, vname)
+            self.assertEqual(tuple(plan.auxiliary_table_names), tuple(exp_aux), vname)
             all_tr = "\n".join(plan.trigger_ddls)
             self.assertIn(f"PERFORM __matview_fn_s3_{vname}_reconcile();", all_tr, vname)
             self.assertIn("__mv_re <> 0", all_tr, vname)
@@ -2530,7 +2530,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         p_bag = generate_materialized_view(
             schema, "CREATE VIEW v_bag AS SELECT g, v FROM t_npk;", dialect=Dialect.POSTGRES
         )
-        self.assertEqual(p_bag.auxiliary_table_names, ["__matview_lock_v_bag"])
+        self.assertEqual(tuple(p_bag.auxiliary_table_names), tuple(["__matview_lock_v_bag"]))
         bag_tr = "\n".join(p_bag.trigger_ddls)
         self.assertIn("__mv_re <> 0", bag_tr)
         self.assertIn("ELSIF __mv_dirty THEN", bag_tr)
@@ -2596,7 +2596,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             ") AS x GROUP BY g;",
             dialect=Dialect.POSTGRES,
         )
-        self.assertEqual(p_uagg_ci.auxiliary_table_names, ["__matview_stg_v_uagg_ci__t"])
+        self.assertEqual(tuple(p_uagg_ci.auxiliary_table_names), tuple(["__matview_stg_v_uagg_ci__t"]))
 
 
 def detect_version_for(conn):
@@ -3454,8 +3454,8 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             self.assertIn(f"Only {' and '.join(events)} on {parent} rebuild the view", diag.message)
             self.assertIn("every INSERT", diag.message)
             self.assertIn("NO ACTION/RESTRICT", diag.message)
-            self.assertEqual(diag.details["rebuild_tables"], [parent], v_sql)
-            self.assertEqual(diag.details["rebuild_events"], {parent: events}, v_sql)
+            self.assertEqual(diag.to_dict()["details"]["rebuild_tables"], [parent], v_sql)
+            self.assertEqual(diag.to_dict()["details"]["rebuild_events"], {parent: events}, v_sql)
             if "UPDATE" in events:
                 # Every view here reads COUNT(*), so every column of the parent
                 # counts as read: the diagnostic must not promise a skip.
@@ -3494,7 +3494,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         self.assertEqual([d.code for d in p_self.strategy_diagnostics], ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"])
         self.assertEqual(p_self.strategy_diagnostics[0].strategy, Strategy.FULL_REFRESH)
         self.assertEqual(
-            p_self.strategy_diagnostics[0].details["rebuild_events"], {"nodes": ["INSERT", "UPDATE", "DELETE"]}
+            p_self.strategy_diagnostics[0].to_dict()["details"]["rebuild_events"], {"nodes": ["INSERT", "UPDATE", "DELETE"]}
         )
         self.assertIn("every write to a joined table re-runs the view query", p_self.strategy_diagnostics[0].message)
         assert p_self.diagnostics is not None and p_self.diagnostics.fallback_reason is not None
@@ -3560,9 +3560,9 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         # (Every other join occurrence counts as its cascade parent.)
         self.assertEqual(p_manual.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
         self.assertEqual([d.code for d in p_manual.strategy_diagnostics], ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"])
-        self.assertEqual(p_manual.strategy_diagnostics[0].details["rebuild_tables"], ["d"])
+        self.assertEqual(p_manual.strategy_diagnostics[0].to_dict()["details"]["rebuild_tables"], ["d"])
         # (Only a DELETE can fire an ON DELETE action, whatever the parent.)
-        self.assertEqual(p_manual.strategy_diagnostics[0].details["rebuild_events"], {"d": ["DELETE"]})
+        self.assertEqual(p_manual.strategy_diagnostics[0].to_dict()["details"]["rebuild_events"], {"d": ["DELETE"]})
         self.assertEqual(
             _sqlite_rebuilding_triggers(
                 "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);\n"
@@ -3579,7 +3579,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             "CREATE VIEW v_man AS SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
             dialect=Dialect.SQLITE,
         )
-        self.assertEqual(p_odd.strategy_diagnostics[0].details["rebuild_events"], {"d": ["UPDATE", "DELETE"]})
+        self.assertEqual(p_odd.strategy_diagnostics[0].to_dict()["details"]["rebuild_events"], {"d": ["UPDATE", "DELETE"]})
 
     def test_sqlite_pragma_and_sqlalchemy_fk_edge_introspection(self) -> None:
         import sqlite3
@@ -3794,7 +3794,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                 plan = mgr.register_view(f"CREATE VIEW {vn} AS {q};")
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
                 self.assertEqual(
-                    [(d.code, d.details["rebuild_tables"]) for d in plan.strategy_diagnostics],
+                    [(d.code, d.to_dict()["details"]["rebuild_tables"]) for d in plan.strategy_diagnostics],
                     [("SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", ["d"])],
                     vn,
                 )
@@ -3998,7 +3998,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                 plan = plans[vn]
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
                 self.assertEqual(
-                    [d.details["rebuild_events"] for d in plan.strategy_diagnostics],
+                    [d.to_dict()["details"]["rebuild_events"] for d in plan.strategy_diagnostics],
                     [events] if events is not None else [],
                     vn,
                 )

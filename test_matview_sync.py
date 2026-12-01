@@ -5994,7 +5994,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             dialect=Dialect.SQLITE,
         )
         self.assertEqual(p_star.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
-        self.assertEqual(p_star.user_columns, ["tenant_id", "item_id", "category", "price", "mask_64"])
+        self.assertEqual(p_star.user_columns, ("tenant_id", "item_id", "category", "price", "mask_64"))
         # And uses native composite primary key (tenant_id, item_id) without __mv_pk string concatenation
         self.assertIn("PRIMARY KEY (tenant_id, item_id)", p_star.backing_table_ddl)
         self.assertNotIn("__mv_pk ", p_star.backing_table_ddl)

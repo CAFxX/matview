@@ -19,11 +19,15 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import asdict, dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, Sequence, Tuple
 
+from ._immutable import deep_freeze as _deep_freeze, deep_thaw as _deep_thaw
+
 _LOG = logging.getLogger("matview")
+
 
 EXACT_LEAD = "exact result required: falling back to strategy"
 RELAXED_LEAD = "relaxed result allowed: using strategy"
@@ -73,15 +77,24 @@ class Diagnostic:
     columns: Tuple[str, ...]
     expressions: Tuple[str, ...]
     message: str
-    details: Dict[str, Any] = field(default_factory=dict)
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "columns", tuple(self.columns))
+        object.__setattr__(self, "expressions", tuple(self.expressions))
+        object.__setattr__(self, "details", _deep_freeze(self.details))
 
     def to_dict(self) -> Dict[str, Any]:
-        out = asdict(self)
-        out["severity"] = self.severity.value
-        out["strategy"] = self.strategy.value
-        out["columns"] = list(self.columns)
-        out["expressions"] = list(self.expressions)
-        return out
+        return {
+            "code": self.code,
+            "severity": self.severity.value,
+            "view": self.view,
+            "strategy": self.strategy.value,
+            "columns": list(self.columns),
+            "expressions": list(self.expressions),
+            "message": self.message,
+            "details": _deep_thaw(self.details),
+        }
 
     def __str__(self) -> str:
         return f"[{self.code}] view {self.view}: {self.message}"

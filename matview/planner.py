@@ -3501,8 +3501,15 @@ class PlannerMixin(MixinHost):
         strict_notes = self._sqlite_strict_notes(raw_plan.strategy)
         strategy_diagnostics.extend(strict_notes)
         if strict_notes and diagnostics is not None:
-            # CLI text and --json read recommendations from the plan diagnostics.
-            diagnostics.details["recommendations"] = [d.to_dict() for d in strict_notes]
+            # Plan diagnostics are immutable; create a new value with the
+            # additional CLI recommendation rather than mutating its details.
+            diagnostics = replace(
+                diagnostics,
+                details={
+                    **diagnostics.details,
+                    "recommendations": [d.to_dict() for d in strict_notes],
+                },
+            )
         emit_diagnostics(strategy_diagnostics)
         return MaterializedViewPlan(
             dialect=raw_plan.dialect,

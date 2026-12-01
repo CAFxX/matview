@@ -5251,7 +5251,7 @@ class MaterializedViewManager:
                     signature_hash=sig,
                     current_signature_hash=None,
                     diagnostics=plan.diagnostics,
-                    pending_ddls=plan.create_structure_statements() + plan.trigger_ddls,
+                    pending_ddls=[*plan.create_structure_statements(), *plan.trigger_ddls],
                     pending_changes=pending_changes,
                     summary=f"View '{v_name}' is not registered; pending creation.",
                     plan=plan,
@@ -5386,7 +5386,7 @@ class MaterializedViewManager:
                         },
                     }
                     if needs_replace:
-                        pending_ddls = plan.drop_statements() + plan.create_structure_statements() + plan.trigger_ddls
+                        pending_ddls = [*plan.drop_statements(), *plan.create_structure_statements(), *plan.trigger_ddls]
                         if pg_drift_needs_replace and not (
                             query_sql_changed
                             or strategy_changed

@@ -13,11 +13,13 @@ import subprocess
 import sys
 import unittest
 import warnings
+from typing import Any, cast
 from pathlib import Path
 
 import matview
 import matview_sync as ms
-from matview.diagnostics import DiagnosticSeverity
+from matview.diagnostics import Diagnostic, DiagnosticSeverity, Strategy
+from matview.logical_ir import ColumnDef, CompilationContext, LogicalIR, PlanDiagnostics, TableSchema, IncrementalBackfillSpec
 
 
 class TestModularPackageArchitecture(unittest.TestCase):
@@ -322,6 +324,97 @@ for name in matview.__all__:
             return set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", output))
 
         self.assertEqual(long_options(r1.stdout), long_options(r2.stdout))
+
+
+class TestDeepImmutability(unittest.TestCase):
+    def test_table_schema_detaches_and_freezes_columns(self) -> None:
+        columns = {"id": ColumnDef("id", "INTEGER", primary_key=True)}
+        schema = TableSchema("t", columns)
+        columns["later"] = ColumnDef("later", "TEXT")
+        self.assertNotIn("later", schema.columns)
+        with self.assertRaises(TypeError):
+            schema.columns["later"] = ColumnDef("later", "TEXT")  # type: ignore[index]
+
+    def test_backfill_templates_are_detached_and_frozen(self) -> None:
+        templates = ["INSERT INTO x VALUES (1)"]
+        spec = IncrementalBackfillSpec("pk_range_fold", chunk_sql_templates=templates)
+        templates.append("DELETE FROM x")
+        self.assertEqual(spec.chunk_sql_templates, ("INSERT INTO x VALUES (1)",))
+        with self.assertRaises(AttributeError):
+            spec.chunk_sql_templates.append("DELETE FROM x")  # type: ignore[attr-defined]
+
+    def test_plan_diagnostics_deep_freeze_and_detached_serialization(self) -> None:
+        nested = {"engine": {"warnings": ["first"]}}
+        diagnostics = PlanDiagnostics(
+            strategy="algebraic_delta", tier=1, is_incremental=True,
+            selection_reason="exact", details=nested,
+        )
+        nested["engine"]["warnings"].append("late")
+        self.assertEqual(diagnostics.details["engine"]["warnings"], ("first",))
+        with self.assertRaises(TypeError):
+            diagnostics.details["engine"]["new"] = True  # type: ignore[index]
+        rendered = diagnostics.to_dict()
+        rendered["details"]["engine"]["warnings"].append("caller mutation")
+        self.assertEqual(diagnostics.details["engine"]["warnings"], ("first",))
+
+    def test_diagnostic_details_are_deeply_immutable_and_to_dict_is_detached(self) -> None:
+        nested = {"a": [{"b": 1}]}
+        diagnostic = Diagnostic(
+            code="TEST", severity=DiagnosticSeverity.NOTE, view="v",
+            strategy=Strategy.ALGEBRAIC_DELTA, columns=(), expressions=(),
+            message="recommendation: test", details=nested,
+        )
+        nested["a"][0]["b"] = 2
+        with self.assertRaises(TypeError):
+            diagnostic.details["a"][0]["b"] = 3  # type: ignore[index]
+        exported = diagnostic.to_dict()
+        exported["details"]["a"][0]["b"] = 4
+        self.assertEqual(diagnostic.details["a"][0]["b"], 1)
+
+    def test_logical_ir_and_context_copy_mapping_inputs(self) -> None:
+        columns = {"id": ColumnDef("id", "INTEGER", primary_key=True)}
+        schema = TableSchema("t", columns)
+        schemas = {"t": schema}
+        ir = LogicalIR(
+            raw_view=cast(Any, None), view=cast(Any, None), logical_view_name="v", db_view_name="v",
+            primary_schema=schema, working_select_items=(), compound_reader_exprs=(),
+            extra_having_select_items=(), rewritten_having_clause=None,
+            decomposed_ok=True, effective_group_by_exprs=(),
+            uall_grp_alias_map={"g": "g"}, uall_orig_item_map={},
+        )
+        context = CompilationContext(
+            schemas=schemas, schemas_lower=schemas, engine_version=cast(Any, None), dialect=cast(Any, None),
+            subdialect=cast(Any, None), ignore_limitations=False, object_prefix="__mv_",
+            incremental_backfill=False, batch_size=1, strict=False,
+            watermark_catalog_table=None, pg_fillfactor=None, limitations=(),
+            strategy=cast(Any, None), alg_mode="single", ir=ir,
+        )
+        schemas["later"] = schema
+        self.assertNotIn("later", context.schemas)
+        with self.assertRaises(TypeError):
+            cast(Any, ir.uall_grp_alias_map)["new"] = "x"
+
+    def test_materialized_view_plan_freezes_public_sequences_and_nested_recommendations(self) -> None:
+        plan = ms.generate_materialized_view(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER)",
+            "CREATE VIEW v AS SELECT g, SUM(v) AS total FROM t GROUP BY g",
+            dialect=ms.Dialect.SQLITE,
+        )
+        self.assertIsInstance(plan.trigger_ddls, tuple)
+        with self.assertRaises(AttributeError):
+            plan.trigger_ddls.append("CREATE TRIGGER injected")  # type: ignore[attr-defined]
+        recommendations = [{"table": "t", "columns": ["g"]}]
+        frozen_plan = type(plan)(
+            dialect=plan.dialect, strategy=plan.strategy, view_spec=plan.view_spec,
+            backing_table_name=plan.backing_table_name, backing_table_ddl=plan.backing_table_ddl,
+            auxiliary_table_ddls=plan.auxiliary_table_ddls, index_ddls=plan.index_ddls,
+            initial_populate_sqls=plan.initial_populate_sqls, trigger_ddls=plan.trigger_ddls,
+            base_index_recommendations=recommendations,
+        )
+        recommendations[0]["columns"].append("id")
+        self.assertEqual(frozen_plan.base_index_recommendations[0]["columns"], ("g",))
+        with self.assertRaises(TypeError):
+            frozen_plan.base_index_recommendations[0]["table"] = "other"  # type: ignore[index]
 
 
 if __name__ == "__main__":

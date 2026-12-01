@@ -213,7 +213,7 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         # Recompiling with existing index eliminates recommendation and records leverage
         indexed_schema = base_schema + "\nCREATE INDEX idx_emps_dept ON emps (dept_id);\nCREATE INDEX idx_depts_name ON depts (name);"
         plan_indexed = ms.generate_materialized_view(indexed_schema, view_sql, dialect=ms.Dialect.SQLITE)
-        self.assertEqual(plan_indexed.recommended_base_indexes, [])
+        self.assertEqual(tuple(plan_indexed.recommended_base_indexes), ())
         used_idx_names = {
             name
             for entry in plan_indexed.diagnostics.details["existing_base_indexes_used"]
@@ -241,7 +241,7 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         plan_my = ms.generate_materialized_view(
             schema_sql, view_sql, dialect=ms.Dialect.MYSQL, ignore_limitations=True
         )
-        self.assertEqual(plan_my.recommended_base_indexes, [])
+        self.assertEqual(tuple(plan_my.recommended_base_indexes), ())
 
     def test_mysql_tier2_single_table_store_uses_natural_group_primary_key(self) -> None:
         view_sql = """
@@ -454,7 +454,7 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
                         schemas, view_sql, dialect=dialect, ignore_limitations=(dialect == ms.Dialect.MYSQL)
                     )
                     self.assertEqual(plan.strategy, ms.MaintenanceStrategy.ALGEBRAIC_DELTA)
-                    self.assertEqual(plan.recommended_base_indexes, expected)
+                    self.assertEqual(tuple(plan.recommended_base_indexes), tuple(expected))
         finally:
             with eng.begin() as conn:
                 conn.exec_driver_sql("DROP TABLE IF EXISTS p2_idx_emps")
