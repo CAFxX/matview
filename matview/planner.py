@@ -3017,7 +3017,7 @@ class PlannerMixin(MixinHost):
         if (
             self.dialect != Dialect.MYSQL
             or self.subdialect == EngineSubdialect.MARIADB
-            or not self.view.group_by_cols
+            or not (self.view.group_by_cols or self.view.has_top_level_distinct)
         ):
             return ()
         sql_dialect = _sqlglot_dialect(self.dialect)
@@ -3071,7 +3071,22 @@ class PlannerMixin(MixinHost):
                     out = out.transform(_unwrap_safe)
                     while isinstance(out, sqlglot_exp.Paren) and out.this is not None:
                         out = out.this
-                return out.sql(dialect=sql_dialect).lower()
+                rendered = out.sql(dialect=sql_dialect)
+                # Lowercase SQL keywords/identifiers while preserving string-literal case.
+                toks = _tokenize_sql(rendered, read=sql_dialect)
+                if not toks:
+                    return rendered.lower()
+                parts: List[str] = []
+                pos = 0
+                for tk in toks:
+                    if tk.start > pos:
+                        parts.append(rendered[pos:tk.start].lower())
+                    seg = rendered[tk.start : tk.end + 1]
+                    parts.append(seg if tk.token_type == SQLGlotTokenType.STRING else seg.lower())
+                    pos = tk.end + 1
+                if pos < len(rendered):
+                    parts.append(rendered[pos:].lower())
+                return "".join(parts)
             except Exception:
                 return None
 
