@@ -58,7 +58,7 @@ customer_sales algebraic_delta __matview_store_customer_sales
 [(10, 2, 150)]
 [(10, 1, 100), (20, 1, 70)]
 True
-['CREATE INDEX __matview_base_idx_orders__customer_id ON orders (customer_id);']
+('CREATE INDEX __matview_base_idx_orders__customer_id ON orders (customer_id);',)
 ```
 
 `MaterializedViewManager` also accepts a database URL (`sqlite:///app.db`, a
