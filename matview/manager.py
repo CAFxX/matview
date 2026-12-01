@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -541,6 +541,30 @@ class UnsafeReplacementError(RuntimeError):
     implicitly) and for replacements populated by an incremental backfill
     (batches commit separately). The published view is left untouched.
     """
+
+
+class UnsafeDropError(RuntimeError):
+    """Dropping a registered materialized view could affect objects it does not own.
+
+    Raised by ``drop_view()`` / ``planned_drop()`` before any change when a
+    user view still reads the materialized view (or one of its storage
+    tables), when an object recorded for the view is also recorded for
+    another registered view, or when the objects to drop differ from the
+    ``expected_objects`` the caller reviewed.
+    """
+
+
+class DropObject(NamedTuple):
+    """One step of ``drop_view()``: the object it drops and the exact statement.
+
+    ``kind`` is ``view``, ``trigger``, ``function``, ``table`` or
+    ``catalog entry``; ``sql`` is empty for the catalog entry (a
+    parameterized ``DELETE`` of the view's row).
+    """
+
+    kind: str
+    name: str
+    sql: str
 
 
 class BulkChangesConnectionError(RuntimeError):
@@ -1414,38 +1438,259 @@ class MaterializedViewManager:
             )
         return "\n".join(parts)
 
-    @_manager_owned_operation("drop_view")
-    def drop_view(self, view_name: str) -> bool:
-        """Drops a registered materialized view, its triggers, read-only view, and backing tables."""
-        catalog = self.get_catalog()
+    @_manager_read_operation
+    def planned_drop(self, view_name: str) -> Optional[List[DropObject]]:
+        """The objects ``drop_view(view_name)`` would drop, in execution order.
+
+        Changes nothing. Returns None when ``view_name`` (logical or prefixed
+        name) is not registered. Raises RuntimeError when the catalog cannot be
+        read and UnsafeDropError when ``drop_view()`` would refuse.
+        """
+        catalog = self._read_catalog(required=True)
         resolved_name = self._resolve_catalog_name(view_name, catalog)
         entry = catalog.get(resolved_name)
+        if entry is None:
+            return None
         with self._cursor() as cur:
-            if entry:
-                # One transaction on SQLite too (its DDL otherwise commits
-                # statement by statement), so a failure drops nothing.
-                self._reserve_sqlite_writer(cur)
-                self._drop_registered_objects(cur, resolved_name, entry)
-                self._commit()
-                return True
-            else:
-                raw_logical = (
-                    view_name[len(self.object_prefix) :]
-                    if self.object_prefix and view_name.startswith(self.object_prefix)
-                    else view_name
-                )
-                db_v = f"{self.object_prefix}{raw_logical}"
-                cur.execute(build_drop_sql("VIEW", db_v, dialect=self.dialect, allow_qualified=False))
-                cur.execute(build_drop_sql("VIEW", raw_logical, dialect=self.dialect, allow_qualified=False))
-                cur.execute(build_drop_sql("TABLE", f"{self.object_prefix}store_{raw_logical}", dialect=self.dialect, allow_qualified=False))
-                if not re.fullmatch(r"[A-Za-z0-9_]+", raw_logical):
-                    p = self.object_prefix if self.object_prefix else "__matview_"
-                    safe = re.sub(r"[^A-Za-z0-9_]+", "_", raw_logical).strip("_").lower() or "v"
-                    h = hashlib.sha1(raw_logical.encode("utf-8")).hexdigest()[:8]
-                    avail = max(1, 62 - len(f"{p}store_") - 9)
-                    cur.execute(build_drop_sql("TABLE", f"{p}store_{safe[:avail]}_{h}", dialect=self.dialect, allow_qualified=False))
-                self._commit()
+            self._check_drop_is_safe(cur, resolved_name, entry, catalog, check_dependents=True)
+        return self._drop_steps(resolved_name, entry)
+
+    @_manager_owned_operation("drop_view")
+    def drop_view(
+        self, view_name: str, expected_objects: Optional[Sequence[DropObject]] = None
+    ) -> bool:
+        """Drop a registered materialized view: exactly the objects its catalog entry records.
+
+        Drops the application-facing view itself (its name stops resolving;
+        no plain view is left in its place), its maintenance triggers and
+        functions, its backing and auxiliary tables and its catalog entry
+        (see ``planned_drop()``). Base tables, their data and every other
+        object are left untouched. Returns False, changing nothing, when
+        ``view_name`` is not registered. Raises RuntimeError, changing
+        nothing, when the catalog cannot be read, and UnsafeDropError,
+        changing nothing, when a user view reads the view or one of its
+        tables, when an object it records is also recorded for another
+        registered view, or when ``expected_objects`` (a ``planned_drop()``
+        result the caller reviewed) differs from what would be dropped.
+
+        SQLite and PostgreSQL drop everything in one transaction. MySQL and
+        MariaDB commit each DROP: the view is dropped first and the catalog
+        entry last, so a failure part-way leaves the view unreadable but
+        still registered, and calling ``drop_view()`` again finishes the drop.
+        """
+        return self._drop_view(view_name, check_dependents=True, expected_objects=expected_objects)
+
+    def _drop_view(
+        self,
+        view_name: str,
+        check_dependents: bool,
+        expected_objects: Optional[Sequence[DropObject]] = None,
+    ) -> bool:
+        with self._cursor() as cur:
+            # Take SQLite's single writer lock before reading the catalog, so
+            # the entry cannot change between the read and the drop. One
+            # transaction on SQLite too (its DDL otherwise commits statement
+            # by statement), so a failure drops nothing.
+            self._reserve_sqlite_writer(cur)
+            catalog = self._read_catalog(required=True)
+            resolved_name = self._resolve_catalog_name(view_name, catalog)
+            entry = catalog.get(resolved_name)
+            if entry is None:
                 return False
+            steps = self._drop_steps(resolved_name, entry)
+            if expected_objects is not None and [tuple(s) for s in expected_objects] != [
+                tuple(s) for s in steps
+            ]:
+                raise UnsafeDropError(
+                    f"Refusing to drop materialized view '{resolved_name}': its catalog entry "
+                    f"changed since the objects to drop were reviewed. Nothing was changed."
+                )
+            self._check_drop_is_safe(cur, resolved_name, entry, catalog, check_dependents=check_dependents)
+            self._execute_drop_steps(cur, resolved_name, steps)
+            self._commit()
+            return True
+
+    @staticmethod
+    def _recorded_object_names(view_name: str, entry: Dict[str, Any]) -> Set[str]:
+        names = {view_name, entry["backing_table"], *entry["aux_tables"], *entry["trigger_names"]}
+        names.update(str(fn).split("(", 1)[0] for fn in entry["function_names"])
+        return {str(n).lower() for n in names if n}
+
+    def _check_drop_is_safe(
+        self,
+        cur: Any,
+        resolved_name: str,
+        entry: Dict[str, Any],
+        catalog: Dict[str, Dict[str, Any]],
+        check_dependents: bool,
+    ) -> None:
+        """Raise UnsafeDropError if dropping ``entry`` could drop or break objects it does not own."""
+        own = self._recorded_object_names(resolved_name, entry)
+        for other_name, other in catalog.items():
+            if other_name == resolved_name:
+                continue
+            shared = own & self._recorded_object_names(other_name, other)
+            if shared:
+                raise UnsafeDropError(
+                    f"Refusing to drop materialized view '{resolved_name}': the catalog records "
+                    f"{', '.join(sorted(shared))} for registered view '{other_name}' as well, so "
+                    f"dropping it would break that view. Nothing was changed."
+                )
+        if not check_dependents:
+            return
+        owned_relations = [resolved_name, entry["backing_table"], *entry["aux_tables"]]
+        dependents = self._dependent_user_views(cur, resolved_name, owned_relations)
+        if dependents:
+            raise UnsafeDropError(
+                f"Refusing to drop materialized view '{resolved_name}': user view(s) "
+                f"{', '.join(dependents)} read it or its storage tables and would stop working. "
+                f"Drop or redefine them first. Nothing was changed."
+            )
+
+    def _dependent_user_views(self, cur: Any, own_view: str, relations: Sequence[str]) -> List[str]:
+        """Views other than ``own_view`` (the view being dropped) that read any of ``relations``.
+
+        PostgreSQL answers from its dependency catalog (pg_depend, every
+        schema). SQLite (``main``) and MySQL/MariaDB (every database whose
+        view definitions the user can read) do not track view dependencies:
+        their view definitions are parsed with sqlglot, and a definition that
+        cannot be parsed counts as dependent.
+        """
+        found: List[str] = []
+        if self.dialect == Dialect.POSTGRES:
+            for rel in relations:
+                self._execute_param(
+                    cur,
+                    "SELECT DISTINCT n.nspname, c.relname FROM pg_catalog.pg_depend d "
+                    "JOIN pg_catalog.pg_rewrite r ON r.oid = d.objid "
+                    "JOIN pg_catalog.pg_class c ON c.oid = r.ev_class "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass "
+                    "AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+                    "AND d.refobjid = pg_catalog.to_regclass(pg_catalog.quote_ident(?)) "
+                    "AND r.ev_class <> d.refobjid "
+                    "AND r.ev_class IS DISTINCT FROM pg_catalog.to_regclass(pg_catalog.quote_ident(?)) "
+                    "ORDER BY 1, 2",
+                    (rel, own_view),
+                )
+                for schema, name in cur.fetchall():
+                    label = f"{schema}.{name}"
+                    if label not in found:
+                        found.append(label)
+            return found
+
+        targets = {r.lower() for r in relations}
+        if self.dialect == Dialect.SQLITE:
+            current_db = "main"
+            cur.execute("SELECT 'main', name, sql FROM sqlite_master WHERE type = 'view' ORDER BY name")
+        else:
+            cur.execute("SELECT DATABASE()")
+            row = cur.fetchone()
+            current_db = str(row[0]) if row and row[0] is not None else ""
+            cur.execute(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS "
+                "WHERE TABLE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema') "
+                "ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            )
+        for schema, name, definition in cur.fetchall():
+            schema_s, name_s = str(schema), str(name)
+            if schema_s.lower() == current_db.lower() and name_s.lower() == own_view.lower():
+                continue
+            if not definition:
+                # MySQL/MariaDB hide the definition of views the user may not
+                # SHOW; such a view cannot be one this user depends on.
+                continue
+            label = name_s if self.dialect == Dialect.SQLITE else f"{schema_s}.{name_s}"
+            try:
+                tree = parse_sql_ast(str(definition), dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                found.append(f"{label} (definition could not be analyzed)")
+                continue
+            for table in tree.find_all(sqlglot_exp.Table):
+                ref_db = (table.db or schema_s).lower()
+                if self.dialect == Dialect.SQLITE and ref_db in ("", "main"):
+                    ref_db = current_db
+                if table.name.lower() in targets and ref_db == current_db.lower():
+                    found.append(label)
+                    break
+        return found
+
+    def _drop_steps(self, resolved_name: str, entry: Dict[str, Any]) -> List[DropObject]:
+        """Every statement dropping one registered generation, in execution order.
+
+        The view goes first, so on MySQL/MariaDB (each DROP commits) a failure
+        part-way never leaves a published view without maintenance; the
+        catalog entry goes last, so the drop can be retried.
+        """
+        steps: List[DropObject] = [
+            DropObject("view", resolved_name, build_drop_sql("VIEW", resolved_name, dialect=self.dialect, allow_qualified=False))
+        ]
+        if self.dialect != Dialect.POSTGRES:
+            for t_name in entry["trigger_names"]:
+                steps.append(
+                    DropObject("trigger", t_name, build_drop_sql("TRIGGER", t_name, dialect=self.dialect, allow_qualified=False))
+                )
+        for fn_name in entry["function_names"]:
+            signature = fn_name if "(" in fn_name else fn_name + "()"
+            steps.append(DropObject("function", signature, f"DROP FUNCTION IF EXISTS {signature} CASCADE;"))
+        if self.dialect == Dialect.POSTGRES:
+            # DROP FUNCTION ... CASCADE removes triggers still pointing at our
+            # functions (including on DETACHed partitions), but a trigger
+            # repointed out-of-band to another function would otherwise survive
+            # and collide when repair_view() reinstalls it.
+            seen_drop_pairs: Set[Tuple[str, str]] = set()
+            for trg, table, *_ in self._pg_parse_expected_triggers(entry.get("trigger_ddls") or []):
+                pair = (trg, table)
+                if pair in seen_drop_pairs:
+                    continue
+                seen_drop_pairs.add(pair)
+                lit_t = "'" + table.replace("'", "''") + "'"
+                lit_trg = "'" + trg.replace("'", "''") + "'"
+                steps.append(
+                    DropObject(
+                        "trigger",
+                        f"{trg} ON {table} (and inheriting tables)",
+                        "DO $mv_drop$ DECLARE __mv_rel pg_catalog.regclass; BEGIN "
+                        "FOR __mv_rel IN "
+                        "  WITH RECURSIVE __mv_tree(relid, depth) AS ("
+                        f"    SELECT pg_catalog.to_regclass({lit_t})::oid, 0"
+                        "    UNION ALL SELECT i.inhrelid, __mv_tree.depth + 1 FROM pg_catalog.pg_inherits i"
+                        "    JOIN __mv_tree ON i.inhparent = __mv_tree.relid"
+                        "  ) SELECT relid::pg_catalog.regclass FROM __mv_tree"
+                        "    WHERE relid IS NOT NULL ORDER BY depth, relid "
+                        "LOOP "
+                        f"  EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS %I ON %s', {lit_trg}, __mv_rel); "
+                        "END LOOP; END $mv_drop$;",
+                    )
+                )
+        for t_name in [entry["backing_table"], *entry["aux_tables"]]:
+            steps.append(
+                DropObject("table", t_name, build_drop_sql("TABLE", t_name, dialect=self.dialect, allow_qualified=False))
+            )
+        steps.append(DropObject("catalog entry", resolved_name, ""))
+        return steps
+
+    def _execute_drop_steps(self, cur: Any, resolved_name: str, steps: Sequence[DropObject]) -> None:
+        for step in steps:
+            if step.kind != "catalog entry":
+                cur.execute(step.sql)
+                continue
+            if self.dialect == Dialect.SQLITE and self.engine_version.supports_sqlite_returning:
+                self._execute_param(
+                    cur,
+                    f"DELETE FROM {self.catalog_table} WHERE view_name = ? RETURNING view_name;",
+                    (resolved_name,),
+                )
+                try:
+                    cur.fetchall()
+                except Exception:
+                    pass
+            else:
+                self._execute_param(
+                    cur,
+                    f"DELETE FROM {self.catalog_table} WHERE view_name = ?;",
+                    (resolved_name,),
+                )
 
     def _reserve_sqlite_writer(self, cur: Any) -> None:
         """On SQLite, open the manager-owned write transaction (BEGIN IMMEDIATE).
@@ -1460,57 +1705,7 @@ class MaterializedViewManager:
 
     def _drop_registered_objects(self, cur: Any, resolved_name: str, entry: Dict[str, Any]) -> None:
         """Drop one registered generation (objects and catalog row) without committing."""
-        for t_name in entry["trigger_names"]:
-            if self.dialect != Dialect.POSTGRES:
-                cur.execute(build_drop_sql("TRIGGER", t_name, dialect=self.dialect, allow_qualified=False))
-        for fn_name in entry["function_names"]:
-            cur.execute(f"DROP FUNCTION IF EXISTS {fn_name if '(' in fn_name else fn_name + '()'} CASCADE;")
-        if self.dialect == Dialect.POSTGRES:
-            # DROP FUNCTION ... CASCADE removes triggers still pointing at our
-            # functions (including on DETACHed partitions), but a trigger
-            # repointed out-of-band to another function would otherwise survive
-            # and collide when repair_view() reinstalls it.
-            seen_drop_pairs: Set[Tuple[str, str]] = set()
-            for trg, table, *_ in self._pg_parse_expected_triggers(entry.get("trigger_ddls") or []):
-                pair = (trg, table)
-                if pair in seen_drop_pairs:
-                    continue
-                seen_drop_pairs.add(pair)
-                lit_t = "'" + table.replace("'", "''") + "'"
-                lit_trg = "'" + trg.replace("'", "''") + "'"
-                cur.execute(
-                    "DO $mv_drop$ DECLARE __mv_rel pg_catalog.regclass; BEGIN "
-                    "FOR __mv_rel IN "
-                    "  WITH RECURSIVE __mv_tree(relid, depth) AS ("
-                    f"    SELECT pg_catalog.to_regclass({lit_t})::oid, 0"
-                    "    UNION ALL SELECT i.inhrelid, __mv_tree.depth + 1 FROM pg_catalog.pg_inherits i"
-                    "    JOIN __mv_tree ON i.inhparent = __mv_tree.relid"
-                    "  ) SELECT relid::pg_catalog.regclass FROM __mv_tree"
-                    "    WHERE relid IS NOT NULL ORDER BY depth, relid "
-                    "LOOP "
-                    f"  EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS %I ON %s', {lit_trg}, __mv_rel); "
-                    "END LOOP; END $mv_drop$;"
-                )
-        cur.execute(build_drop_sql("VIEW", resolved_name, dialect=self.dialect, allow_qualified=False))
-        cur.execute(build_drop_sql("TABLE", entry["backing_table"], dialect=self.dialect, allow_qualified=False))
-        for aux_t in entry["aux_tables"]:
-            cur.execute(build_drop_sql("TABLE", aux_t, dialect=self.dialect, allow_qualified=False))
-        if self.dialect == Dialect.SQLITE and self.engine_version.supports_sqlite_returning:
-            self._execute_param(
-                cur,
-                f"DELETE FROM {self.catalog_table} WHERE view_name = ? RETURNING view_name;",
-                (resolved_name,),
-            )
-            try:
-                cur.fetchall()
-            except Exception:
-                pass
-        else:
-            self._execute_param(
-                cur,
-                f"DELETE FROM {self.catalog_table} WHERE view_name = ?;",
-                (resolved_name,),
-            )
+        self._execute_drop_steps(cur, resolved_name, self._drop_steps(resolved_name, entry))
 
     def _replacement_refusal(
         self, view_name: str, existing: Dict[str, Any], populate: bool, incremental_backfill: bool
@@ -2671,7 +2866,7 @@ class MaterializedViewManager:
             populate and incremental_backfill
         )
         if existing and not atomic_replacement:
-            self.drop_view(plan.view_name)
+            self._drop_view(plan.view_name, check_dependents=False)
 
         # Install structure, maintenance triggers, single-shot backfill, and catalog record
         # inside a single atomic transaction so concurrent readers/writers never observe an
