@@ -1598,7 +1598,7 @@ class MaterializedViewManager:
                 continue
             if not definition:
                 # MySQL/MariaDB hide the definition of views the user may not
-                # SHOW; such a view cannot be one this user depends on.
+                # SHOW: this check cannot see them (documented limit).
                 continue
             label = name_s if self.dialect == Dialect.SQLITE else f"{schema_s}.{name_s}"
             try:
