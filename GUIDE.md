@@ -420,6 +420,10 @@ SQL and refusals](#supported-sql-and-refusals).
 
 ## Supported SQL and refusals
 
+For worked examples, with the selected strategy and the generated SQLite
+triggers for common SQL shapes, see the
+[SQL construct compilation showcase](docs/sql-construct-showcase.md).
+
 Input is one or more `CREATE VIEW name AS SELECT ...` (or `WITH ...`)
 statements in the target dialect, parsed with `sqlglot`. The strategy table in
 [How it works](#how-it-works) summarizes which shapes are maintained how; it is
