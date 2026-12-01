@@ -14,6 +14,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 
 from ._host import MixinHost
 from .diagnostics import (
+    MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
     SQLITE_STRICT_RECOMMENDED,
     Diagnostic,
@@ -3005,6 +3006,170 @@ class PlannerMixin(MixinHost):
             )
         return tuple(out)
 
+    def _mysql_generated_index_key_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """Warn when a MySQL source table has an index on a generated column
+        whose expression matches a grouped integer key narrowed to INT.
+
+        MySQL's own live wire type for such a grouped query depends on the
+        optimizer's access path (INT without the generated-column index,
+        BIGINT when that index serves the GROUP BY); values are identical,
+        only the wire type code differs."""
+        if (
+            self.dialect != Dialect.MYSQL
+            or self.subdialect == EngineSubdialect.MARIADB
+            or not self.view.group_by_cols
+        ):
+            return ()
+        sql_dialect = _sqlglot_dialect(self.dialect)
+
+        def _canon_expr(
+            raw_sql: str,
+            owner_table: str,
+            owner_aliases: Set[str],
+            *,
+            qualify_unqualified: bool,
+        ) -> Optional[str]:
+            try:
+                node = parse_sql_ast(raw_sql, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return None
+            while isinstance(node, sqlglot_exp.Paren) and node.this is not None:
+                node = node.this
+            owner_low = owner_table.lower()
+
+            def _norm_col(n: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+                if isinstance(n, sqlglot_exp.Column):
+                    tbl = (n.table or "").lower()
+                    if tbl in owner_aliases or (not tbl and qualify_unqualified):
+                        return sqlglot_exp.Column(
+                            this=sqlglot_exp.Identifier(this=n.name.lower(), quoted=False),
+                            table=sqlglot_exp.Identifier(this=owner_low, quoted=False),
+                        )
+                    return sqlglot_exp.Column(
+                        this=sqlglot_exp.Identifier(this=n.name.lower(), quoted=False),
+                        table=sqlglot_exp.Identifier(this=tbl, quoted=False) if tbl else None,
+                    )
+                return n
+
+            try:
+                out = node.transform(_norm_col)
+                # Unwrap redundant parens around leaves/nested parens only,
+                # preserving operator-precedence parens like `(s + s) % 3`.
+                changed = True
+                while changed:
+                    changed = False
+
+                    def _unwrap_safe(n: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+                        nonlocal changed
+                        if isinstance(n, sqlglot_exp.Paren) and isinstance(
+                            n.this, (sqlglot_exp.Column, sqlglot_exp.Literal, sqlglot_exp.Null, sqlglot_exp.Paren)
+                        ):
+                            changed = True
+                            return n.this
+                        return n
+
+                    out = out.transform(_unwrap_safe)
+                    while isinstance(out, sqlglot_exp.Paren) and out.this is not None:
+                        out = out.this
+                return out.sql(dialect=sql_dialect).lower()
+            except Exception:
+                return None
+
+        # Collect indexed generated columns across all referenced source tables.
+        indexed_gen: List[Tuple[str, str, str, str, Set[str]]] = []
+        source_refs: List[Tuple[str, Set[str]]] = []
+        seen_tables: Set[str] = set()
+        for j in self.view.joins:
+            t_low = j.table_name.lower()
+            aliases = {t_low}
+            if j.alias:
+                aliases.add(j.alias.lower())
+            if t_low not in seen_tables:
+                seen_tables.add(t_low)
+                source_refs.append((j.table_name, aliases))
+            else:
+                for idx_i, (tn, al) in enumerate(source_refs):
+                    if tn.lower() == t_low:
+                        source_refs[idx_i] = (tn, al | aliases)
+        if not source_refs and self.view.base_table:
+            source_refs.append((self.view.base_table, {self.view.base_table.lower()}))
+
+        single_source = len(source_refs) == 1
+        for t_name, aliases in source_refs:
+            ts = self._schemas_lower.get(t_name.lower())
+            if ts is None:
+                continue
+            cols_low = {k.lower(): cd for k, cd in ts.columns.items()}
+            index_entries: List[Tuple[str, Tuple[str, ...]]] = [
+                (ix.name, ix.columns) for ix in ts.indexes
+            ]
+            if ts.pk_columns:
+                index_entries.append(("PRIMARY", ts.pk_columns))
+            for ix_name, ix_cols in index_entries:
+                for col_name in ix_cols:
+                    cd = cols_low.get(col_name.lower())
+                    if cd is None or not cd.generated or not cd.generation_expr:
+                        continue
+                    canon_gen = _canon_expr(
+                        cd.generation_expr, ts.name, aliases, qualify_unqualified=True
+                    )
+                    if canon_gen:
+                        indexed_gen.append((ts.name, cd.name, ix_name, canon_gen, aliases))
+
+        if not indexed_gen:
+            return ()
+
+        strategy_map = {
+            MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
+            MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
+            MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
+        }
+        out: List[Diagnostic] = []
+        seen_matches: Set[Tuple[str, str, str, str]] = set()
+        for item in self.view.select_items:
+            if item.is_aggregate:
+                continue
+            narrow = self._mysql_group_key_narrow_integer_type(item.raw_expr)
+            if narrow not in ("INT", "INT UNSIGNED"):
+                continue
+            for t_name, gen_col, ix_name, canon_gen, aliases in indexed_gen:
+                canon_key = _canon_expr(
+                    item.raw_expr,
+                    t_name,
+                    aliases,
+                    qualify_unqualified=single_source,
+                )
+                if canon_key != canon_gen:
+                    continue
+                match_id = (item.alias, t_name, gen_col, ix_name)
+                if match_id in seen_matches:
+                    continue
+                seen_matches.add(match_id)
+                out.append(
+                    Diagnostic(
+                        code=MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
+                        severity=DiagnosticSeverity.INFO,
+                        view=self.logical_view_name,
+                        strategy=strategy_map[strategy],
+                        columns=(item.alias,),
+                        expressions=(item.raw_expr.strip(),),
+                        message=(
+                            f"grouped integer key {item.raw_expr.strip()!r} (column {item.alias!r}) matches "
+                            f"indexed generated column {t_name}.{gen_col} (index {ix_name}). "
+                            f"MySQL reports INT for this live GROUP BY without that index and BIGINT when "
+                            f"the optimizer serves the GROUP BY through {ix_name}; values are identical, "
+                            f"only the wire type code is plan-dependent, and the materialized view stores {narrow}."
+                        ),
+                        details={
+                            "table": t_name,
+                            "generated_column": gen_col,
+                            "index": ix_name,
+                            "stored_type": narrow,
+                        },
+                    )
+                )
+        return tuple(out)
+
     def _fallback_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Announced fallbacks of this plan (see matview.diagnostics)."""
         routed = (
@@ -3320,6 +3485,7 @@ class PlannerMixin(MixinHost):
             existing_base_indexes=existing_inv,
         )
         strategy_diagnostics = list(self._fallback_diagnostics(raw_plan.strategy))
+        strategy_diagnostics.extend(self._mysql_generated_index_key_diagnostics(raw_plan.strategy))
         strict_notes = self._sqlite_strict_notes(raw_plan.strategy)
         strategy_diagnostics.extend(strict_notes)
         if strict_notes and diagnostics is not None:

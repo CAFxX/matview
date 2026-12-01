@@ -1318,6 +1318,56 @@ MUTANTS = (
             "test_mariadb_update_ignore_guard_codegen_shapes"
         ),
     ),
+    Mutant(
+        name="mysql-group-key-drops-mixed-signed-unsigned-rule",
+        source_path="matview/dialects/base.py",
+        original="                u = ua or ub\n                return (\"INT\", d, d if u else d + 1, u, 5)\n            if kind == \"IntDiv\":",
+        replacement="                u = ua and ub\n                return (\"INT\", d, d if u else d + 1, u, 5)\n            if kind == \"IntDiv\":",
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_grouped_integer_arithmetic_follows_the_length_rule"
+        ),
+    ),
+    Mutant(
+        name="mysql-group-key-drops-null-arith-double",
+        source_path="matview/dialects/base.py",
+        original='                if a[0] in ("NULL", "DOUBLE") or b[0] in ("NULL", "DOUBLE"):\n                    return ("DOUBLE", 0, 0, False, 0)',
+        replacement='                if a[0] == "DOUBLE" or b[0] == "DOUBLE":\n                    return ("DOUBLE", 0, 0, False, 0)',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_grouped_integer_arithmetic_follows_the_length_rule"
+        ),
+    ),
+    Mutant(
+        name="mysql-generated-index-key-diagnostic-omitted",
+        source_path="matview/planner.py",
+        original="        strategy_diagnostics.extend(self._mysql_generated_index_key_diagnostics(raw_plan.strategy))",
+        replacement="        pass",
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_mysql_generated_index_key_diagnostic_offline"
+        ),
+    ),
+    Mutant(
+        name="mysql-positive-literal-omits-sign-width",
+        source_path="matview/dialects/base.py",
+        original='                    return ("INT", d, d if is_u else d + 1, is_u, 5)',
+        replacement='                    return ("INT", d, d, is_u, 5)',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_grouped_integer_arithmetic_follows_the_length_rule"
+        ),
+    ),
+    Mutant(
+        name="mysql-inline-fulltext-index-not-filtered",
+        source_path="matview/sql_frontend.py",
+        original='            if ix_kind in ("FULLTEXT", "SPATIAL"):\n                continue',
+        replacement='            if False and ix_kind in ("FULLTEXT", "SPATIAL"):\n                continue',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_mysql_generated_index_key_diagnostic_offline"
+        ),
+    ),
 )
 
 

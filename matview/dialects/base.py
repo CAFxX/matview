@@ -1534,6 +1534,8 @@ class DialectBaseMixin(MixinHost):
         _outer_only: bool = False,
     ) -> Optional[str]:
         raw_col = col_name.strip()
+        if not raw_col or not _is_simple_column_expr(raw_col, dialect=self.dialect):
+            return None
         qual_low: Optional[str] = None
         if "." in raw_col:
             q_part, c_part = raw_col.rsplit(".", 1)
@@ -1976,110 +1978,368 @@ class DialectBaseMixin(MixinHost):
 
     # MariaDB integer column display lengths (sign included when signed); the
     # declared display width (INT(5)) does not change arithmetic lengths.
-    _MARIADB_INT_DIGITS = {"TINYINT": (3, 3), "SMALLINT": (5, 5), "MEDIUMINT": (8, 8),
-                           "INT": (10, 10), "INTEGER": (10, 10), "BIGINT": (19, 20)}
+    _MARIADB_INT_DIGITS = {
+        "BOOLEAN": (3, 3), "BOOL": (3, 3),
+        "TINYINT": (3, 3), "SMALLINT": (5, 5), "MEDIUMINT": (8, 8),
+        "INT": (10, 10), "INTEGER": (10, 10), "BIGINT": (19, 20),
+    }
+    _MYSQL_INT_RANK = {
+        "BOOLEAN": 1, "BOOL": 1,
+        "TINYINT": 1, "SMALLINT": 2, "MEDIUMINT": 3, "INT": 4, "INTEGER": 4, "BIGINT": 5,
+    }
     _MARIADB_INT_COLUMN_RE = re.compile(
-        r"(TINYINT|SMALLINT|MEDIUMINT|INTEGER|INT|BIGINT)(?:\s*\(\s*\d+\s*\))?(\s+UNSIGNED)?(?:\s+ZEROFILL)?"
+        r"(BOOLEAN|BOOL|TINYINT|SMALLINT|MEDIUMINT|INTEGER|INT|BIGINT)(?:\s*\(\s*\d+\s*\))?(\s+UNSIGNED)?(\s+ZEROFILL)?"
     )
+
+    def _mysql_int_expr_shape(
+        self,
+        root: Any,
+        *,
+        is_mariadb: bool,
+        include_cond: bool = False,
+    ) -> Optional[Tuple[str, int, int, bool, int]]:
+        """Exact MySQL 8.4/9.7 and MariaDB display-length & signedness model for
+        integer expressions (arithmetic, unary minus, ABS, DIV, CAST, NULL
+        propagation, and conditional functions COALESCE/IFNULL/IF/CASE/GREATEST/LEAST).
+
+        Returns ``(kind, digits_or_prec, max_length, unsigned, rank)`` where
+        ``kind`` is ``"INT"``, ``"DOUBLE"``, or ``"DECIMAL"``, or ``None`` when
+        ``root`` is outside the modeled subset (or is a bare column/literal).
+        """
+        sql_dialect = _sqlglot_dialect(self.dialect)
+
+        def strip_parens(node: Any) -> Any:
+            while node is not None and node.__class__.__name__ == "Paren":
+                node = node.this
+            return node
+
+        def shape_from_dtype(dt: str) -> Optional[Tuple[str, int, int, bool, int]]:
+            m = self._MARIADB_INT_COLUMN_RE.fullmatch(re.sub(r"\s+", " ", dt.strip().upper()))
+            if m is None:
+                return None
+            base_t = m.group(1)
+            is_u = bool(m.group(2) or m.group(3))  # ZEROFILL implies UNSIGNED
+            signed_d, unsigned_d = self._MARIADB_INT_DIGITS[base_t]
+            d = unsigned_d if is_u else signed_d
+            ml = d if is_u else d + 1
+            return ("INT", d, ml, is_u, self._MYSQL_INT_RANK[base_t])
+
+        active_cols: Set[Tuple[str, str]] = set()
+
+        # Internal tuple: (kind, digits_or_prec, max_length, unsigned, rank)
+        # rank: 1=TINY/BOOL, 2=SMALL, 3=MEDIUM, 4=INT, 5=BIGINT/expr/literal, 0=NULL/DOUBLE/DECIMAL
+        def shape(node: Any) -> Optional[Tuple[str, int, int, bool, int]]:
+            node = strip_parens(node)
+            if node is None:
+                return None
+            kind = node.__class__.__name__
+            if kind == "Null":
+                return ("NULL", 0, 0, False, 0)
+            if kind == "Column":
+                col_key = ((node.table or "").lower(), (node.name or "").lower())
+                if col_key not in active_cols:
+                    resolved_cte = self._resolve_cte_column_expression(node)
+                    if resolved_cte is not None and not isinstance(resolved_cte, sqlglot_exp.Column):
+                        active_cols.add(col_key)
+                        try:
+                            return shape(resolved_cte)
+                        finally:
+                            active_cols.discard(col_key)
+                    cte_t = (
+                        self._infer_cte_or_subquery_col_type(node.sql(dialect=sql_dialect))
+                        or (None if node.table else self._infer_cte_or_subquery_col_type(node.name))
+                    )
+                    if cte_t is not None:
+                        return shape_from_dtype(cte_t)
+                c_def = self._lookup_col_def(node.sql(dialect=sql_dialect))
+                if c_def is None and not node.table:
+                    c_def = self._lookup_col_def(node.name)
+                if c_def is None:
+                    return None
+                return shape_from_dtype(c_def.data_type)
+            if kind == "Literal":
+                text = str(node.this)
+                if node.args.get("is_string"):
+                    return None
+                if text.isdigit():
+                    val = int(text)
+                    if val >= (1 << 64):
+                        return ("DECIMAL", len(text), len(text) + 1, False, 0)
+                    is_u = val >= (1 << 63)
+                    d = len(text)
+                    # Positive signed integer literals reserve +1 sign char in
+                    # MySQL conditional functions (e.g. COALESCE(s, 123456789) -> len=10 -> BIGINT).
+                    return ("INT", d, d if is_u else d + 1, is_u, 5)
+                return None
+            if kind == "Cast":
+                target = node.args.get("to")
+                if target is None:
+                    return None
+                t_up = re.sub(r"\s+", " ", target.sql(dialect=sql_dialect).strip().upper())
+                if t_up in ("UNSIGNED", "UNSIGNED INTEGER", "UBIGINT", "BIGINT UNSIGNED"):
+                    d = 20 if is_mariadb else 21
+                    return ("INT", d, d, True, 5)
+                if t_up in ("SIGNED", "SIGNED INTEGER", "BIGINT"):
+                    d = 19 if is_mariadb else 20
+                    return ("INT", d, d + 1, False, 5)
+                return None
+            if kind == "Neg":
+                inner = strip_parens(node.this)
+                if inner is None:
+                    return None
+                if inner.__class__.__name__ == "Literal" and not inner.args.get("is_string") and str(inner.this).isdigit():
+                    text = str(inner.this)
+                    d = len(text)
+                    if int(text) > (1 << 63):
+                        return ("DECIMAL", d, d + 1, False, 0)
+                    return ("INT", d, d + 1, False, 5)
+                if inner.__class__.__name__ == "Neg":
+                    inner2 = strip_parens(inner.this)
+                    if (
+                        inner2 is not None
+                        and inner2.__class__.__name__ == "Literal"
+                        and not inner2.args.get("is_string")
+                        and str(inner2.this).isdigit()
+                    ):
+                        d = len(str(inner2.this))
+                        if is_mariadb:
+                            return ("INT", d, d + 1, False, 5)
+                        # MySQL folds double-negated literals like `-(-1)` to DECIMAL.
+                        return ("DECIMAL", d, d + 1, False, 0)
+                x = shape(inner)
+                if x is None:
+                    return None
+                if x[0] == "NULL":
+                    return ("NULL", 0, 0, False, 0)
+                if x[0] == "DOUBLE":
+                    return ("DOUBLE", 0, 0, False, 0)
+                if x[0] == "DECIMAL":
+                    prec = min(65, x[1] + (1 if is_mariadb else 0))
+                    return ("DECIMAL", prec, prec + 1, False, 0)
+                _, d, ml_in, u, _ = x
+                if is_mariadb:
+                    # On MariaDB each unary negation of a signed expression adds +1 display width.
+                    ml = (d + 1) if u else (ml_in + 1)
+                    d_out = d if u else (ml - 1)
+                    return ("INT", d_out, ml, False, 5)
+                return ("INT", d, d + 1, False, 5)
+            if kind == "Abs":
+                x = shape(node.this)
+                if x is None:
+                    return None
+                if x[0] in ("NULL", "DOUBLE", "DECIMAL"):
+                    return x
+                _, d, ml, u, _ = x
+                return ("INT", d, ml, u, 5)
+            if kind in ("Add", "Sub", "Mul", "Mod"):
+                a, b = shape(node.this), shape(node.expression)
+                if a is None or b is None:
+                    return None
+                if a[0] in ("NULL", "DOUBLE") or b[0] in ("NULL", "DOUBLE"):
+                    return ("DOUBLE", 0, 0, False, 0)
+                if a[0] == "DECIMAL" or b[0] == "DECIMAL":
+                    if kind == "Mul":
+                        prec = min(65, a[1] + b[1])
+                    elif kind == "Mod":
+                        prec = min(65, max(a[1], b[1]))
+                    else:
+                        prec = min(65, max(a[1], b[1]) + 1)
+                    return ("DECIMAL", prec, prec + 1, False, 0)
+                if a[0] != "INT" or b[0] != "INT":
+                    return None
+                _, da, _mla, ua, _ = a
+                _, db, _mlb, ub, _ = b
+                if kind == "Mul":
+                    d = da + db
+                    u = ua or ub
+                    return ("INT", d, d if u else d + 1, u, 5)
+                if kind == "Mod":
+                    u = ua
+                    d_mod = max(da, db)
+                    if is_mariadb:
+                        return ("INT", d_mod, d_mod if u else d_mod + 1, u, 5)
+                    # MySQL Item_func_mod always reserves +1 char for sign even when unsigned.
+                    ml = d_mod + 1
+                    return ("INT", ml if u else d_mod, ml, u, 5)
+                d = max(da, db) + 1
+                u = ua or ub
+                return ("INT", d, d if u else d + 1, u, 5)
+            if kind == "IntDiv":
+                a, b = shape(node.this), shape(node.expression)
+                if a is None:
+                    return None
+                # Allow decimal literal divisor (e.g. `s DIV 1.5`, `su DIV 1.5`).
+                if b is None:
+                    rhs = strip_parens(node.expression)
+                    if (
+                        rhs is not None
+                        and rhs.__class__.__name__ == "Literal"
+                        and not rhs.args.get("is_string")
+                        and re.fullmatch(r"\d+\.\d*", str(rhs.this))
+                    ):
+                        b = ("DECIMAL", len(str(rhs.this).split(".")[0]), 0, False, 0)
+                    else:
+                        return None
+                if a[0] not in ("INT", "NULL") or b[0] not in ("INT", "NULL", "DECIMAL"):
+                    return None
+                if a[0] == "NULL":
+                    da, ua = 1, False
+                    ub = b[3] if b[0] == "INT" else False
+                    u = ua or ub
+                    return ("INT", 1, 1, u, 5)
+                _, da, _mla, ua, _ = a
+                ub = b[3] if b[0] == "INT" else False
+                u = ua or ub
+                ml = da if (is_mariadb or u) else da + 1
+                return ("INT", da, ml, u, 5)
+            if include_cond:
+                cond_args: Optional[List[Any]] = None
+                if kind in ("Coalesce", "IfNull", "Greatest", "Least"):
+                    cond_args = [node.this, *list(node.expressions or ())]
+                elif kind == "If":
+                    cond_args = [node.args.get("true"), node.args.get("false")]
+                elif kind == "Case":
+                    cond_args = [w.args.get("true") for w in (node.args.get("ifs") or ())]
+                    if node.args.get("default") is not None:
+                        cond_args.append(node.args.get("default"))
+                if cond_args is not None:
+                    branch_shapes = [shape(arg) for arg in cond_args if arg is not None]
+                    if any(s is None for s in branch_shapes):
+                        return None
+                    non_null = [s for s in branch_shapes if s is not None and s[0] != "NULL"]
+                    if not non_null:
+                        return None
+                    if any(s[0] == "DOUBLE" for s in non_null):
+                        return ("DOUBLE", 0, 0, False, 0)
+                    if any(s[0] == "DECIMAL" for s in non_null):
+                        prec = min(65, max(s[1] for s in non_null))
+                        return ("DECIMAL", prec, prec + 1, False, 0)
+                    if any(s[0] != "INT" for s in non_null):
+                        return None
+                    has_signed = any(not s[3] for s in non_null)
+                    has_unsigned = any(s[3] for s in non_null)
+                    if has_signed and has_unsigned:
+                        if is_mariadb or any(s[3] and s[4] >= 5 for s in non_null):
+                            prec = min(65, max(s[1] for s in non_null))
+                            return ("DECIMAL", prec, prec + 1, False, 0)
+                        ml = max(s[2] for s in non_null)
+                        d = max(0, ml - 1)
+                        max_rank = min(
+                            5,
+                            max(
+                                max(s[4] for s in non_null if not s[3]),
+                                max(s[4] for s in non_null if s[3]) + 1,
+                            ),
+                        )
+                        return ("INT", d, ml, False, max_rank)
+                    u = has_unsigned
+                    ml = max(s[2] for s in non_null)
+                    d = ml if u else max(0, ml - 1)
+                    max_rank = max(s[4] for s in non_null)
+                    return ("INT", d, ml, u, max_rank)
+            return None
+
+        top = strip_parens(root)
+        if top is None:
+            return None
+        allowed_top = ("Add", "Sub", "Mul", "Mod", "IntDiv", "Neg", "Abs")
+        if include_cond:
+            allowed_top = (*allowed_top, "Coalesce", "IfNull", "If", "Case", "Greatest", "Least")
+        if top.__class__.__name__ not in allowed_top:
+            return None
+        res = shape(top)
+        if res is None or res[0] == "NULL":
+            return None
+        return res
 
     def _mariadb_int_arithmetic_length(self, root: Any) -> Optional[int]:
         """MariaDB's display length of an integer arithmetic expression.
 
         MariaDB types an integer expression result as INT when its display
         length is below 10 characters and as BIGINT otherwise, so `i % 7` over
-        INT is BIGINT while `s % 2` over SMALLINT is INT. The length follows
-        the operators' rules (digits, sign): column of the integer type;
-        literal (digits, unsigned); -x (d + 1 if x is signed else d, signed);
-        x + y, x - y (max(d) + 1, either signed); x * y (sum(d), either
-        signed); x % y (max(d), signedness of x); top-level x DIV y (length
-        d(x)). Verified natively on MariaDB 10.11 and 12.3 (test_native_bulk_
-        statements.py::test_integer_expression_group_key_result_type).
-        Returns None when the top-level node is not integer arithmetic or an
-        operand is outside these rules, leaving the caller's default.
+        INT is BIGINT while `s % 2` over SMALLINT is INT. Verified natively on
+        MariaDB 10.11, 11.8, and 12.3.
         """
-        def shape(node: Any) -> Optional[Tuple[int, bool]]:
-            kind = node.__class__.__name__
-            if kind == "Paren":
-                return shape(node.this)
-            if kind == "Column":
-                c_def = self._lookup_col_def(node.sql()) or self._lookup_col_def(node.name)
-                if c_def is None:
-                    return None
-                m = self._MARIADB_INT_COLUMN_RE.fullmatch(re.sub(r"\s+", " ", c_def.data_type.strip().upper()))
-                if m is None:
-                    return None
-                signed_d, unsigned_d = self._MARIADB_INT_DIGITS[m.group(1)]
-                return (unsigned_d, False) if m.group(2) else (signed_d, True)
-            if kind == "Literal":
-                text = str(node.this)
-                return (len(text), False) if not node.args.get("is_string") and text.isdigit() else None
-            if kind == "Neg":
-                inner = node.this
-                while inner.__class__.__name__ == "Paren":
-                    inner = inner.this
-                if inner.__class__.__name__ == "Literal":
-                    lit = shape(inner)
-                    return (lit[0], True) if lit else None
-                x = shape(inner)
-                return (x[0] + 1, True) if x and x[1] else ((x[0], True) if x else None)
-            if kind in ("Add", "Sub", "Mul", "Mod"):
-                a, b = shape(node.this), shape(node.expression)
-                if a is None or b is None:
-                    return None
-                if kind == "Mul":
-                    return (a[0] + b[0], a[1] or b[1])
-                if kind == "Mod":
-                    return (max(a[0], b[0]), a[1])
-                return (max(a[0], b[0]) + 1, a[1] or b[1])
+        res = self._mysql_int_expr_shape(root, is_mariadb=True, include_cond=False)
+        if res is None or res[0] != "INT":
             return None
-
-        top = root
-        while top.__class__.__name__ == "Paren":
-            top = top.this
-        kind = top.__class__.__name__
-        if kind == "IntDiv":
-            left = shape(top.this)
-            return left[0] if left and shape(top.expression) else None
-        if kind not in ("Add", "Sub", "Mul", "Mod", "Neg"):
-            return None
-        s = shape(top)
-        return s[0] + (1 if s[1] else 0) if s else None
+        return res[2]
 
     def _mysql_group_key_narrow_integer_type(self, expr: str) -> Optional[str]:
-        """MySQL's result type of an integer arithmetic expression used as a GROUP BY key.
+        """MySQL's result type of an integer expression used as a GROUP BY or
+        SELECT DISTINCT key.
 
-        MySQL 8.4/9.7 types an integer arithmetic expression as BIGINT in a
-        plain projection, but the same expression as a GROUP BY key is INT when
-        its display length is below 10 characters (the temporary-table field
-        rule, the same threshold MariaDB applies everywhere, see
-        `_mariadb_int_arithmetic_length`) and BIGINT otherwise. The group key
-        is matched by AST against the GROUP BY list (also through a select
-        alias or an ordinal). The length follows MariaDB's operator rules, but
-        only for the subset verified natively against both servers
-        (test_native_result_types.py::test_mysql_group_key_integer_type_matches_
-        the_length_model, a few thousand generated expressions): operands of
-        + and - must agree in signedness (a signed/unsigned mix differs), unary
-        minus applies to literals only, and % needs a leaf or signed left
-        operand. Anything else returns None (conservative BIGINT).
+        MySQL 8.4/9.7 types an integer expression as BIGINT in a plain
+        projection, but the same expression as a GROUP BY / SELECT DISTINCT key
+        is INT [UNSIGNED] when its display length is below 10 characters (the
+        temporary-table field rule) and BIGINT [UNSIGNED] otherwise; arithmetic
+        with a NULL literal yields DOUBLE; and conditional functions mixing
+        signed values with 64-bit unsigned expressions promote to DECIMAL. The
+        group key is matched by AST against the GROUP BY list (also through a
+        select alias or an ordinal, normalizing redundant parens and table
+        qualifiers).
 
         The result is plan dependent in the engine itself (BIGINT when a
         matching generated-column index serves the GROUP BY, see TODO.md and
-        README "Engine exclusions"); the reader follows the plan without one.
+        README "Engine exclusions"); the reader follows the plan without one,
+        and a registration diagnostic flags matching indexed generated columns.
         """
         if (
             self.dialect != Dialect.MYSQL
             or self.subdialect == EngineSubdialect.MARIADB
             or tuple(self.engine_version.version[:2]) not in ((8, 4), (9, 7))
-            or not self.view.group_by_cols
+            or not (self.view.group_by_cols or self.view.has_top_level_distinct)
         ):
             return None
 
         sql_dialect = _sqlglot_dialect(self.dialect)
+        single_table_aliases: Set[str] = set()
+        if len(self.view.joins) <= 1:
+            if self.view.base_table:
+                single_table_aliases.add(self.view.base_table.lower())
+            for j in self.view.joins:
+                single_table_aliases.add(j.table_name.lower())
+                if j.alias:
+                    single_table_aliases.add(j.alias.lower())
 
         def strip_parens(node: Any) -> Any:
             while node.__class__.__name__ == "Paren":
                 node = node.this
             return node
+
+        def canon_node(node: Any) -> Any:
+            """Normalize redundant parens around leaves and single-table qualifiers
+            without altering operator precedence."""
+            node = strip_parens(node)
+
+            def _norm_col(n: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+                if isinstance(n, sqlglot_exp.Column):
+                    tbl = (n.table or "").lower()
+                    if tbl and tbl in single_table_aliases:
+                        return sqlglot_exp.Column(this=sqlglot_exp.Identifier(this=n.name.lower(), quoted=False))
+                    return sqlglot_exp.Column(
+                        this=sqlglot_exp.Identifier(this=n.name.lower(), quoted=False),
+                        table=sqlglot_exp.Identifier(this=tbl, quoted=False) if tbl else None,
+                    )
+                return n
+
+            out = node.transform(_norm_col)
+            # Iteratively unwrap Parens that wrap leaves or another Paren.
+            changed = True
+            while changed:
+                changed = False
+
+                def _unwrap_safe(n: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+                    nonlocal changed
+                    if isinstance(n, sqlglot_exp.Paren) and isinstance(
+                        n.this, (sqlglot_exp.Column, sqlglot_exp.Literal, sqlglot_exp.Null, sqlglot_exp.Paren)
+                    ):
+                        changed = True
+                        return n.this
+                    return n
+
+                out = strip_parens(out.transform(_unwrap_safe))
+            return out
 
         def parse(text: str) -> Optional[Any]:
             try:
@@ -2088,74 +2348,50 @@ class DialectBaseMixin(MixinHost):
                 return None
 
         root = parse(expr)
-        if root is None or root.__class__.__name__ not in ("Add", "Sub", "Mul", "Mod", "IntDiv"):
-            return None
-        root_sql = root.sql(dialect=sql_dialect)
-
-        def resolved_group_exprs() -> List[str]:
-            out: List[str] = []
-            items = list(self.view.select_items)
-            for g in self.view.group_by_cols:
-                g = g.strip()
-                if re.fullmatch(r"\d+", g) and 1 <= int(g) <= len(items):
-                    out.append(items[int(g) - 1].raw_expr)
-                    continue
-                aliased = [it for it in items if it.alias and it.alias.lower() == g.lower().strip('`"')]
-                out.append(aliased[0].raw_expr if aliased and not self._lookup_col_def(g) else g)
-            return out
-
-        if not any(
-            (gr := parse(g)) is not None and gr.sql(dialect=sql_dialect) == root_sql
-            for g in resolved_group_exprs()
+        if root is None or root.__class__.__name__ not in (
+            "Add", "Sub", "Mul", "Mod", "IntDiv", "Neg", "Abs",
+            "Coalesce", "IfNull", "If", "Case", "Greatest", "Least",
         ):
             return None
-
-        def shape(node: Any, leaf_only: bool = False) -> Optional[Tuple[int, bool, bool, bool]]:
-            """(display digits, signed, is_leaf, is_literal) or None outside the verified subset."""
-            node = strip_parens(node)
-            kind = node.__class__.__name__
-            if kind == "Column":
-                c_def = self._lookup_col_def(node.sql(dialect=sql_dialect)) or self._lookup_col_def(node.name)
-                if c_def is None:
-                    return None
-                m = self._MARIADB_INT_COLUMN_RE.fullmatch(re.sub(r"\s+", " ", c_def.data_type.strip().upper()))
-                if m is None or "ZEROFILL" in c_def.data_type.upper():
-                    return None
-                signed_d, unsigned_d = self._MARIADB_INT_DIGITS[m.group(1)]
-                return (unsigned_d, False, True, False) if m.group(2) else (signed_d, True, True, False)
-            if kind == "Literal":
-                text = str(node.this)
-                if node.args.get("is_string") or not text.isdigit():
-                    return None
-                return (len(text), False, True, True)
-            if kind == "Neg":
-                inner = strip_parens(node.this)
-                lit = shape(inner) if inner.__class__.__name__ == "Literal" else None
-                return (lit[0], True, True, True) if lit else None
-            if leaf_only or kind not in ("Add", "Sub", "Mul", "Mod"):
-                return None
-            a, b = shape(node.this), shape(node.expression)
-            if a is None or b is None:
-                return None
-            if kind == "Mul":
-                return (a[0] + b[0], a[1] or b[1], False, False)
-            if kind == "Mod":
-                if not (a[2] or a[1]):  # unsigned non-leaf left operand: not verified
-                    return None
-                return (max(a[0], b[0]), a[1], False, False)
-            if a[1] != b[1] and not (a[3] or b[3]):
-                return None  # signed/unsigned column mix in + or -: not verified
-            return (max(a[0], b[0]) + 1, a[1] or b[1], False, False)
-
-        if root.__class__.__name__ == "IntDiv":
-            left, right = shape(root.this), shape(root.expression)
-            length = left[0] if left and right else None
-        else:
-            top = shape(root)
-            length = top[0] + (1 if top[1] else 0) if top else None
-        if length is None:
+        # Constant GROUP BY / DISTINCT expressions (no column reference) are
+        # eliminated by MySQL's optimizer rather than placed in a temporary
+        # table, so they keep plain-projection BIGINT rather than narrowing to INT.
+        if not any(root.find_all(sqlglot_exp.Column)):
             return None
-        return "BIGINT" if length >= 10 else "INT"
+
+        if self.view.group_by_cols:
+            root_sql = canon_node(root).sql(dialect=sql_dialect).lower()
+
+            def resolved_group_exprs() -> List[str]:
+                out: List[str] = []
+                items = list(self.view.select_items)
+                for g in self.view.group_by_cols:
+                    g = g.strip()
+                    if re.fullmatch(r"\d+", g) and 1 <= int(g) <= len(items):
+                        out.append(items[int(g) - 1].raw_expr)
+                        continue
+                    aliased = [it for it in items if it.alias and it.alias.lower() == g.lower().strip('`"')]
+                    out.append(aliased[0].raw_expr if aliased and not self._lookup_col_def(g) else g)
+                return out
+
+            if not any(
+                (gr := parse(g)) is not None and canon_node(gr).sql(dialect=sql_dialect).lower() == root_sql
+                for g in resolved_group_exprs()
+            ):
+                return None
+
+        res = self._mysql_int_expr_shape(root, is_mariadb=False, include_cond=True)
+        if res is None:
+            return None
+        kind, digits_or_prec, length, unsigned, _rank = res
+        if kind == "DOUBLE":
+            return self._float_type()
+        if kind == "DECIMAL":
+            prec = min(65, max(1, digits_or_prec))
+            return f"DECIMAL({prec}, 0)"
+        if length >= 10:
+            return "BIGINT UNSIGNED" if unsigned else "BIGINT"
+        return "INT UNSIGNED" if unsigned else "INT"
 
     def _infer_ast_expr_storage_type(self, expr: str) -> Optional[str]:
         """Infer storage type across dialects from AST nodes (CASE, COALESCE, arithmetic, scalars)."""
@@ -3170,21 +3406,36 @@ class DialectBaseMixin(MixinHost):
                     return base_t
             return None
 
+        if self.dialect == Dialect.MYSQL:
+            is_mdb = self.subdialect == EngineSubdialect.MARIADB
+            top_node = root
+            while top_node is not None and top_node.__class__.__name__ == "Paren":
+                top_node = top_node.this
+            top_is_cond = top_node is not None and top_node.__class__.__name__ in (
+                "Coalesce", "IfNull", "If", "Case", "Greatest", "Least",
+            )
+            my_shape = self._mysql_int_expr_shape(root, is_mariadb=is_mdb, include_cond=True)
+            if my_shape is not None:
+                s_kind, s_prec, s_len, s_u, s_rank = my_shape
+                if s_kind == "DOUBLE":
+                    return self._float_type()
+                if s_kind == "DECIMAL":
+                    return f"DECIMAL({min(65, max(1, s_prec))}, 0)"
+                if s_kind == "INT":
+                    if is_mdb:
+                        if not top_is_cond:
+                            if s_len >= 10:
+                                return "BIGINT UNSIGNED" if s_u else "BIGINT"
+                            return "INT UNSIGNED" if s_u else "INT"
+                        if s_u:
+                            rank_name = {1: "TINYINT", 2: "SMALLINT", 3: "MEDIUMINT", 4: "INT", 5: "BIGINT"}[s_rank]
+                            return f"{rank_name} UNSIGNED"
+                    else:
+                        if not top_is_cond:
+                            return "BIGINT UNSIGNED" if s_u else "BIGINT"
+                        rank_name = {1: "TINYINT", 2: "SMALLINT", 3: "MEDIUMINT", 4: "INT", 5: "BIGINT"}[s_rank]
+                        return f"{rank_name} UNSIGNED" if s_u else rank_name
         inferred = infer(root)
-        if (inferred is None or inferred == "UNKNOWN") and self.dialect == Dialect.MYSQL:
-            top = root
-            while top.__class__.__name__ == "Paren":
-                top = top.this
-            if top.__class__.__name__ == "IntDiv" and self._mariadb_int_arithmetic_length(top) is not None:
-                # `x DIV y` over integer columns, including unsigned ones (which
-                # infer() does not type): an integer result, unsigned when either
-                # operand is (Item_func_int_div), instead of the VARCHAR default.
-                unsigned = any(
-                    (c_def := self._lookup_col_def(c.sql()) or self._lookup_col_def(c.name)) is not None
-                    and "UNSIGNED" in c_def.data_type.upper()
-                    for c in top.find_all(sqlglot_exp.Column)
-                )
-                return "BIGINT UNSIGNED" if unsigned else "BIGINT"
         if inferred is None or inferred == "UNKNOWN":
             return None
         if inferred == "BIGINT UNSIGNED" and self.dialect == Dialect.MYSQL:
@@ -3206,9 +3457,6 @@ class DialectBaseMixin(MixinHost):
             return "BOOLEAN" if self.dialect == Dialect.POSTGRES else "INTEGER"
         if inferred in ("SMALLINT", "INTEGER", "BIGINT") and self.dialect != Dialect.POSTGRES:
             if self.dialect == Dialect.MYSQL and self.subdialect == EngineSubdialect.MARIADB:
-                arith_len = self._mariadb_int_arithmetic_length(root)
-                if arith_len is not None:
-                    return "BIGINT" if arith_len >= 10 else "INT"
                 if inferred == "INTEGER":
                     return "INT"
             return self._int_type()
