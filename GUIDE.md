@@ -1260,9 +1260,22 @@ views, each key value is mapped to a canonical text by a per-view function
   overflows is rejected), and registering a join or `UNION ALL` view while its
   `SUM` overflows fails. An integer fold that never overflowed in trigger order
   is not re-checked in the view's scan order:
-  [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
-  their own plan-order limitation:
-  [Make SQLite Join SUM/TOTAL/AVG Recompute Visit Rows in the Original View's Order (or Reject)](TODO.md).
+  [Resolve SQLite SUM Overflow Edge Cases](TODO.md).
+- SQLite grouped joins: a recompute restricted to one group can read the joined
+  rows in another order than the original query (its join loop order differs),
+  and SQLite's `SUM`/`TOTAL`/`AVG` result depends on that order (`1e308, -1e308,
+  1e308` sums to `1e308`, read as `1e308, 1e308, -1e308` to `inf`). By default
+  such a view is therefore maintained by the exact full refresh of the original
+  query (announced as `SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH`; it re-runs
+  the view query once per changed row). The incremental join strategies are kept
+  when every `SUM`/`TOTAL`/`AVG` argument is provably INTEGER (an `INT`/`INTEGER`
+  column of a STRICT table, an `INTEGER PRIMARY KEY`, an integer literal, or a
+  `CASE`/`COALESCE` of those) or the call has an aggregate-level `ORDER BY`
+  covering every source's `INTEGER PRIMARY KEY` (SQLite 3.44+, e.g.
+  `SUM(b.x ORDER BY a.id, b.id)`, maintained by the group-scoped recompute).
+  `--accept-limitation ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE` selects the
+  cheaper per-group recompute instead, announced as a relaxed (best-effort)
+  result; `--ignore-limitations` does not.
 - Group keys follow the grouped expression's collation: values the engine groups
   together (SQLite `COLLATE NOCASE`/`RTRIM`, MySQL/MariaDB case-/accent-insensitive
   and PAD SPACE collations, including the servers' defaults) share one group, and the

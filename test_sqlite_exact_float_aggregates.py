@@ -25,7 +25,9 @@ import tempfile
 import unittest
 from typing import Any, List, Optional, Sequence, Tuple
 
-from matview import install_materialized_view_sqlite
+import warnings
+
+from matview import MaterializedViewManager, MatviewDiagnosticWarning, install_materialized_view_sqlite
 
 
 def _same_value(a: Any, b: Any) -> bool:
@@ -1686,6 +1688,226 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
         conn.execute("UPDATE t SET flag = 1 WHERE id = 3")
         self.assertViewExact(conn, "v", view_w, "where entry of id=3")
         conn.close()
+
+
+class TestJoinAggregateOrder(ExactAssertions):
+    """SQLite accumulates SUM/TOTAL/AVG in the order the plan reads the rows.
+    A grouped join's original plan here scans ``b`` in rowid order
+    (1e308, -1e308, 1e308 -> 1e308), while a recompute restricted to one
+    group loops over ``a`` first (1e308, 1e308, -1e308 -> inf). The default
+    plan must therefore be the exact full refresh of the original query."""
+
+    SCHEMA = (
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, g INTEGER NOT NULL);"
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, x REAL);"
+        "CREATE INDEX b_a ON b (a_id);"
+    )
+    FULL_REFRESH = "SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH"
+    RELAXED = "SQLITE_JOIN_ORDER_SENSITIVE_SUM_RELAXED"
+    OPT_IN = "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"
+
+    @staticmethod
+    def _view(join: str) -> str:
+        return (
+            "SELECT a.g AS g, COUNT(b.id) AS n, SUM(b.x) AS s, TOTAL(b.x) AS t, AVG(b.x) AS m "
+            f"FROM a {join} b ON b.a_id = a.id GROUP BY a.g"
+        )
+
+    def _register(self, conn: sqlite3.Connection, view: str, accept: Sequence[str] = ()) -> Any:
+        conn.executescript(self.SCHEMA)
+        conn.execute("INSERT INTO a VALUES (1, 1), (2, 1), (3, 2)")
+        conn.commit()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            plan = MaterializedViewManager(conn).register_view(
+                f"CREATE VIEW v AS {view}", accept_limitations=list(accept)
+            )
+        self.diagnostic_messages = [
+            str(w.message) for w in caught if isinstance(w.message, MatviewDiagnosticWarning)
+        ]
+        return plan
+
+    def test_default_full_refresh_matches_live_view_across_dml(self) -> None:
+        for join in ("JOIN", "LEFT JOIN"):
+            with self.subTest(join=join):
+                view = self._view(join)
+                conn = sqlite3.connect(":memory:")
+                try:
+                    plan = self._register(conn, view)
+                    self.assertEqual(plan.strategy.value, "atomic_query_sync")
+                    self.assertEqual([d.code for d in plan.strategy_diagnostics], [self.FULL_REFRESH])
+                    self.assertTrue(any(
+                        "exact result required: falling back to strategy full refresh" in m
+                        for m in self.diagnostic_messages), self.diagnostic_messages)
+                    self.assertViewExact(conn, "v", view, f"{join}: initial")
+                    steps = [
+                        "INSERT INTO b VALUES (1, 2, 1e308)",
+                        "INSERT INTO b VALUES (2, 2, -1e308)",
+                        "INSERT INTO b VALUES (3, 1, 1e308)",
+                        "UPDATE b SET x = 1e308 WHERE id = 3",
+                        "UPDATE a SET g = 2 WHERE id = 1",
+                        "UPDATE a SET g = 1 WHERE id = 1",
+                        "DELETE FROM b WHERE id = 3",
+                        "INSERT INTO b VALUES (3, 1, 1e308), (4, 3, 0.1), (5, 3, 0.2), (6, 3, 0.3)",
+                        "DELETE FROM a WHERE id = 3",
+                    ]
+                    for st in steps:
+                        conn.execute(st)
+                        conn.commit()
+                        self.assertViewExact(conn, "v", view, f"{join}: after {st}")
+                    if join == "JOIN":
+                        # Fixture sensitivity: the inner join's live plan scans b
+                        # in rowid order (1e308); a group-first loop gets inf.
+                        self.assertEqual(
+                            conn.execute(view + " ORDER BY g").fetchall()[0][2], 1e308, "fixture order"
+                        )
+                    conn.execute("SAVEPOINT sp")
+                    conn.execute("INSERT INTO b VALUES (7, 2, 1e308)")
+                    self.assertViewExact(conn, "v", view, f"{join}: inside savepoint")
+                    conn.execute("ROLLBACK TO sp")
+                    conn.execute("RELEASE sp")
+                    conn.commit()
+                    self.assertViewExact(conn, "v", view, f"{join}: after rollback")
+                finally:
+                    conn.close()
+
+    def test_opt_in_uses_group_recompute_and_is_announced_as_relaxed(self) -> None:
+        for join in ("JOIN", "LEFT JOIN"):
+            with self.subTest(join=join):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    plan = self._register(conn, self._view(join), accept=[self.OPT_IN])
+                    self.assertNotEqual(plan.strategy.value, "atomic_query_sync")
+                    self.assertIn(self.RELAXED, [d.code for d in plan.strategy_diagnostics])
+                    self.assertTrue(any(
+                        "relaxed result allowed: using strategy" in m for m in self.diagnostic_messages
+                    ), self.diagnostic_messages)
+                finally:
+                    conn.close()
+
+    @unittest.skipUnless(sqlite3.sqlite_version_info >= (3, 44, 0), "aggregate ORDER BY needs SQLite 3.44+")
+    def test_total_aggregate_order_keeps_exact_group_recompute(self) -> None:
+        # b's rowid order (1e308, -1e308, 1e308 -> 1e308) differs from a
+        # group-first join loop (1e308, 1e308, -1e308 -> inf).
+        for order, expected in (("b.id, a.id", "group_scoped_delta"), ("a.id", "atomic_query_sync")):
+            with self.subTest(order=order):
+                view = (
+                    f"SELECT a.g AS g, SUM(b.x ORDER BY {order}) AS s, TOTAL(b.x ORDER BY {order}) AS t "
+                    "FROM a JOIN b ON b.a_id = a.id GROUP BY a.g"
+                )
+                conn = sqlite3.connect(":memory:")
+                try:
+                    plan = self._register(conn, view)
+                    self.assertEqual(plan.strategy.value, expected)
+                    for st in (
+                        "INSERT INTO b VALUES (1, 2, 1e308), (2, 2, -1e308), (3, 1, 1e308)",
+                        "UPDATE b SET x = -1e308 WHERE id = 1",
+                        "INSERT INTO b VALUES (4, 1, 0.1), (5, 2, 0.2)",
+                        "DELETE FROM b WHERE id = 2",
+                    ):
+                        conn.execute(st)
+                        conn.commit()
+                        self.assertViewExact(conn, "v", view, f"{order}: after {st}")
+                        if order == "b.id, a.id" and st.startswith("INSERT INTO b VALUES (1,"):
+                            self.assertEqual(conn.execute(view + " ORDER BY g").fetchall()[0][1], 1e308)
+                finally:
+                    conn.close()
+
+    def test_ignore_limitations_does_not_relax(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(self.SCHEMA)
+            conn.commit()
+            plan = MaterializedViewManager(conn).register_view(
+                f"CREATE VIEW v AS {self._view('JOIN')}", ignore_limitations=True
+            )
+            self.assertEqual(plan.strategy.value, "atomic_query_sync")
+        finally:
+            conn.close()
+
+    def test_order_insensitive_join_aggregates_stay_incremental(self) -> None:
+        # COUNT/MIN/MAX and SUM/TOTAL/AVG over STRICT INTEGER columns (or an
+        # INTEGER PRIMARY KEY) do not depend on the read order below int64
+        # overflow: no full refresh.
+        schema = (
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, g INTEGER NOT NULL) STRICT;"
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, k INTEGER, x REAL) STRICT;"
+            "CREATE INDEX b_a ON b (a_id);"
+        )
+        views = (
+            "SELECT a.g AS g, COUNT(*) AS n, MIN(b.x) AS lo, MAX(b.x) AS hi FROM a JOIN b ON b.a_id = a.id GROUP BY a.g",
+            "SELECT a.g AS g, SUM(b.k) AS s, TOTAL(b.k) AS t, AVG(b.id) AS m, "
+            "SUM(CASE WHEN b.x > 0 THEN 1 ELSE 0 END) AS pos FROM a JOIN b ON b.a_id = a.id GROUP BY a.g",
+            "SELECT a.g AS g, SUM(b.k) AS s FROM a LEFT JOIN b ON b.a_id = a.id GROUP BY a.g",
+        )
+        for view in views:
+            with self.subTest(view=view):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(schema)
+                    conn.execute("INSERT INTO a VALUES (1, 1), (2, 1), (3, 2)")
+                    conn.commit()
+                    plan = MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view}")
+                    self.assertNotEqual(plan.strategy.value, "atomic_query_sync", view)
+                    self.assertNotIn(self.FULL_REFRESH, [d.code for d in plan.strategy_diagnostics])
+                    for st in (
+                        "INSERT INTO b VALUES (1, 2, 5, 1e308), (2, 2, -3, -1e308), (3, 1, 7, 1e308)",
+                        "UPDATE b SET k = k + 1, x = 0.5 WHERE id = 3",
+                        "UPDATE a SET g = 2 WHERE id = 1",
+                        "DELETE FROM b WHERE id = 1",
+                    ):
+                        conn.execute(st)
+                        conn.commit()
+                        self.assertViewExact(conn, "v", view, f"after {st}")
+                finally:
+                    conn.close()
+
+
+class TestOrderedJoinAggregates(ExactAssertions):
+    @unittest.skipUnless(
+        sqlite3.sqlite_version_info >= (3, 44, 0),
+        "SQLite aggregate-local ORDER BY requires SQLite 3.44+",
+    )
+    def test_ordered_sum_total_avg_join_recompute_matches_live_query(self) -> None:
+        schema = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, x REAL NOT NULL);"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER NOT NULL, w REAL NOT NULL);"
+        )
+        view = (
+            "SELECT l.g AS g, "
+            "SUM(l.x * r.w ORDER BY l.id, r.id) AS s, "
+            "TOTAL(l.x * r.w ORDER BY l.id, r.id) AS tt, "
+            "AVG(l.x * r.w ORDER BY l.id, r.id) AS a "
+            "FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g"
+        )
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(schema)
+            conn.executemany(
+                "INSERT INTO t VALUES (?, 'a', ?)",
+                [(1, 1e16), (2, 1.5), (3, -1e16)],
+            )
+            conn.executemany(
+                "INSERT INTO u VALUES (?, ?, ?)",
+                [(10, 1, 1.0), (20, 2, 1.0), (21, 2, 0.5), (30, 3, 1.0)],
+            )
+            _install(conn, "v", view, schema)
+            self.assertViewExact(conn, "v", view, "initial ordered join aggregate")
+
+            conn.execute("INSERT INTO t VALUES (4, 'a', 0.125)")
+            self.assertViewExact(conn, "v", view, "after inserting a preserved-side row")
+            conn.execute("INSERT INTO u VALUES (40, 4, 1.0)")
+            self.assertViewExact(conn, "v", view, "after inserting a matching row")
+            conn.execute("UPDATE t SET x = 0.25 WHERE id = 2")
+            self.assertViewExact(conn, "v", view, "after updating an ordered input")
+            conn.execute("UPDATE u SET w = 0.75 WHERE id = 21")
+            self.assertViewExact(conn, "v", view, "after updating a second match")
+            conn.execute("DELETE FROM u WHERE id = 30")
+            self.assertViewExact(conn, "v", view, "after turning a match into a NULL-extended row")
+            conn.execute("DELETE FROM t WHERE id = 1")
+            self.assertViewExact(conn, "v", view, "after deleting the first ordered row")
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

@@ -7584,6 +7584,9 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 "SELECT id, bucket, amount FROM filtered_source WHERE amount >= 10"
             )
             plan = manager.register_view(view_sql)
+            # STRICT INTEGER amounts keep the joined SUM on the Tier 1 join
+            # delta (a non-STRICT column could hold REALs, whose sum depends on
+            # the join's read order: exact full refresh).
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
 
             def assert_matches_live(label: str) -> None:
@@ -7740,12 +7743,12 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         CREATE TABLE join_customers (
             id INTEGER PRIMARY KEY,
             segment TEXT NOT NULL
-        );
+        ) STRICT;
         CREATE TABLE join_orders (
             id INTEGER PRIMARY KEY,
             customer_id INTEGER NOT NULL REFERENCES join_customers(id),
             amount INTEGER
-        );
+        ) STRICT;
         INSERT INTO join_customers VALUES (1, 'A'), (2, 'A'), (3, 'B');
         INSERT INTO join_orders VALUES
             (10, 1, 11), (11, 1, 13), (12, 2, 17), (13, 3, 19),

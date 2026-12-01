@@ -25,7 +25,7 @@ from .engines import (
     _sqlglot_dialect,
     parse_engine_version,
 )
-from .aggregate_semantics import KNOWN_AGGREGATE_NAMES
+from .aggregate_semantics import KNOWN_AGGREGATE_NAMES, aggregate_order_keys
 from .logical_ir import (
     ColumnDef,
     JoinSpec,
@@ -2018,10 +2018,21 @@ def _unwrap_outer_parens(
     return s
 
 
+def _aggregate_level_order(call: sqlglot_exp.Expr) -> Optional[sqlglot_exp.Order]:
+    """The ``ORDER BY`` node directly inside an aggregate call's argument list
+    (``SUM(x ORDER BY k)`` parses as ``Sum(this=Order(this=x, ...))``; SQLite
+    ``TOTAL`` as ``Anonymous(expressions=[Order(...)])``), or None."""
+    for child in (call.this, *call.expressions):
+        if isinstance(child, sqlglot_exp.Order):
+            return child
+    return None
+
+
 def _parse_single_agg_expr(
     expr: str,
     alias: str,
     dialect: Dialect = Dialect.SQLITE,
+    allow_sqlite_join_ordered_aggregates: bool = False,
 ) -> Optional[SelectItem]:
     """Parses a single top-level aggregate function call using `sqlglot.parse_one` and `sqlglot.tokenize`."""
     s = _unwrap_outer_parens(expr, dialect=dialect)
@@ -2115,9 +2126,11 @@ def _parse_single_agg_expr(
     if in_toks and in_toks[0].token_type == SQLGlotTokenType.DISTINCT:
         is_dist = True
         inner_args_sql = inner_args_sql[in_toks[0].end + 1 :].strip()
+        in_toks = _tokenize_sql(inner_args_sql, read=sg_d)
     elif in_toks and in_toks[0].token_type == SQLGlotTokenType.ALL:
         is_dist = False
         inner_args_sql = inner_args_sql[in_toks[0].end + 1 :].strip()
+        in_toks = _tokenize_sql(inner_args_sql, read=sg_d)
 
     if fn_raw == "COUNT" or (
         fn_raw in _FN_TO_AGG_ENUM
@@ -2127,15 +2140,26 @@ def _parse_single_agg_expr(
         )
     ):
         depth = 0
-        for itk in _tokenize_sql(inner_args_sql, read=sg_d):
+        for itk in in_toks:
             if itk.token_type == SQLGlotTokenType.L_PAREN:
                 depth += 1
             elif itk.token_type == SQLGlotTokenType.R_PAREN:
                 depth -= 1
             elif depth == 0 and itk.token_type == SQLGlotTokenType.ORDER_BY:
-                # PostgreSQL accepts SUM(x ORDER BY y); the maintenance SQL
-                # would carry the clause into positions where it is a syntax
-                # error (native: "syntax error at or near ORDER").
+                # SQLite 3.44+ supports aggregate-local ORDER BY. Keep it in
+                # raw_expr for the original-view group recompute, but exclude
+                # it from arg_expr so ordinary aggregate metadata sees only
+                # the value expression. Other engines retain the rejection:
+                # their maintenance SQL cannot safely carry this clause.
+                if dialect == Dialect.SQLITE and allow_sqlite_join_ordered_aggregates and fn_raw in {"SUM", "TOTAL", "AVG"}:
+                    order_node = _aggregate_level_order(agg_node)
+                    if order_node is not None and isinstance(order_node.this, sqlglot_exp.Expr):
+                        value_node = order_node.this
+                        if isinstance(value_node, sqlglot_exp.Distinct) and len(value_node.expressions) == 1:
+                            value_node = value_node.expressions[0]
+                        inner_args_sql = value_node.sql(dialect=sg_d)
+                        in_toks = _tokenize_sql(inner_args_sql, read=sg_d)
+                        break
                 raise UnsupportedMaterializedViewError(
                     f"ORDER BY inside {fn_raw}(...) is not supported in materialized views: {expr.strip()!r}"
                 )
@@ -2344,10 +2368,31 @@ def _pg_default_function_col_name(node: sqlglot_exp.Expr, raw_expr: str) -> Opti
     return None
 
 
+def _reject_unsupported_sqlite_ordered_aggregates(
+    sql_text: str, dialect: Dialect, allow_sqlite_join_ordered_aggregates: bool
+) -> None:
+    """Keep aggregate-local ordering out of SQLite shapes we cannot prove safe."""
+    if dialect != Dialect.SQLITE or allow_sqlite_join_ordered_aggregates:
+        return
+    try:
+        root = parse_sql_ast(sql_text, dialect=dialect)
+    except sqlglot.errors.SqlglotError:
+        return
+    for call in root.walk():
+        if isinstance(call, (sqlglot_exp.Sum, sqlglot_exp.Avg)) or (
+            isinstance(call, sqlglot_exp.Anonymous) and str(call.name).upper() == "TOTAL"
+        ):
+            if aggregate_order_keys(call) is not None:
+                raise UnsupportedMaterializedViewError(
+                    f"ORDER BY inside {call.sql(dialect=_sqlglot_dialect(dialect))} "
+                    "is supported only for grouped SQLite joins with a provably total row order"
+                )
+
 def _parse_select_item(
     raw_item: str,
     idx: int,
     dialect: Dialect = Dialect.SQLITE,
+    allow_sqlite_join_ordered_aggregates: bool = False,
 ) -> SelectItem:
     """Parses a single `SELECT` projection item via `sqlglot.parse_one`."""
     s = raw_item.strip()
@@ -2381,7 +2426,13 @@ def _parse_select_item(
             )
             alias = pg_fn_alias if pg_fn_alias else f"col_{idx}"
 
-    parsed_agg = _parse_single_agg_expr(expr, alias, dialect=dialect)
+    _reject_unsupported_sqlite_ordered_aggregates(
+        expr, dialect, allow_sqlite_join_ordered_aggregates
+    )
+    parsed_agg = _parse_single_agg_expr(
+        expr, alias, dialect=dialect,
+        allow_sqlite_join_ordered_aggregates=allow_sqlite_join_ordered_aggregates,
+    )
     if parsed_agg is not None:
         return parsed_agg
 
@@ -3386,8 +3437,18 @@ def _parse_single_create_view_stmt(
     else:
         raw_proj_items = [proj.sql(sg_d) for proj in first_select.expressions]
 
+    from_clause = _slice_fb_clause(from_tok_i)
+    joins, has_subquery_in_from = _parse_from_and_joins(from_clause, cte_names, dialect=dialect)
+    group_raw = _slice_fb_clause(group_tok_i)
+    group_by_cols = [g.strip() for g in _split_top_level(group_raw, ",", dialect=dialect) if g.strip()] if group_raw else []
+    allow_sqlite_join_ordered_aggregates = (
+        dialect == Dialect.SQLITE and len(joins) > 1 and bool(group_by_cols)
+    )
     select_items = [
-        _parse_select_item(raw_p, idx, dialect=dialect)
+        _parse_select_item(
+            raw_p, idx, dialect=dialect,
+            allow_sqlite_join_ordered_aggregates=allow_sqlite_join_ordered_aggregates,
+        )
         for idx, raw_p in enumerate(raw_proj_items)
     ]
     if dialect == Dialect.POSTGRES and len(select_items) > 1:
@@ -3421,15 +3482,14 @@ def _parse_single_create_view_stmt(
             deduped_items.append(it)
         select_items = deduped_items
 
-    from_clause = _slice_fb_clause(from_tok_i)
     where_raw = _slice_fb_clause(where_tok_i)
     where_clause = where_raw if where_raw else None
-    group_raw = _slice_fb_clause(group_tok_i)
-    group_by_cols = [g.strip() for g in _split_top_level(group_raw, ",", dialect=dialect) if g.strip()] if group_raw else []
     having_raw = _slice_fb_clause(having_tok_i)
+    if having_raw:
+        _reject_unsupported_sqlite_ordered_aggregates(
+            having_raw, dialect, allow_sqlite_join_ordered_aggregates
+        )
     having_clause = having_raw if having_raw else None
-
-    joins, has_subquery_in_from = _parse_from_and_joins(from_clause, cte_names, dialect=dialect)
     ref_tables = _extract_all_referenced_tables(raw_select, cte_names, known_tables=known_tables, dialect=dialect)
     cte_lower = {c.lower() for c in cte_names}
     if (

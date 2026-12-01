@@ -1009,6 +1009,148 @@ class OfflineRoutingTests(unittest.TestCase):
                     if expected == T3:
                         self.assertEqual([d.code for d in plan.strategy_diagnostics], ["ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH"], shape)
 
+    def _sqlite_join_codes(self, plan: Any) -> List[str]:
+        return [d.code for d in plan.strategy_diagnostics if d.code.startswith("SQLITE_JOIN_ORDER_SENSITIVE_SUM")]
+
+    def test_sqlite_join_sum_total_avg_default_to_exact_full_refresh(self) -> None:
+        schema = parse_table_schema(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x REAL);"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER NOT NULL, w INTEGER);",
+            dialect=Dialect.SQLITE,
+        )
+        full, relaxed = "SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH", "SQLITE_JOIN_ORDER_SENSITIVE_SUM_RELAXED"
+        opt_in = "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"
+        selects = (
+            ("SELECT l.g, SUM(l.x * r.w) AS a FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g", T2),
+            ("SELECT l.g, TOTAL(l.x * r.w) AS a FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g", T2),
+            ("SELECT l.g, AVG(l.x * r.w) AS a FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g", T2),
+            ("SELECT l.g, COALESCE(SUM(l.x * r.w), 0) AS a FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g", T2),
+            ("SELECT l.g, COUNT(*) AS n FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g HAVING SUM(l.x * r.w) > 0", T2),
+            # Tier 1 join (its native group recompute reads in the group's plan order too).
+            ("SELECT l.g, COUNT(*) AS n, SUM(l.x) AS a FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+            # A non-STRICT INTEGER column can store REAL values.
+            ("SELECT l.g, SUM(r.w) AS a FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+        )
+        for select, relaxed_strategy in selects:
+            with self.subTest(select=select):
+                for ignore in (False, True):
+                    plan = generate_materialized_view(
+                        schema, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE, ignore_limitations=ignore,
+                    )
+                    self.assertEqual(plan.strategy, T3)
+                    self.assertEqual(self._sqlite_join_codes(plan), [full])
+                    self.assertNotIn(opt_in, {lim.code for lim in plan.limitations})
+                if "HAVING" in select:
+                    diag = next(d for d in plan.strategy_diagnostics if d.code == full)
+                    self.assertIn("SUM(l.x * r.w)", diag.expressions)
+                plan = generate_materialized_view(
+                    schema, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE, accept_limitations=[opt_in],
+                )
+                self.assertEqual(plan.strategy, relaxed_strategy, select)
+                self.assertEqual(self._sqlite_join_codes(plan), [relaxed])
+
+        strict = parse_table_schema(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x REAL, k INT) STRICT;"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER NOT NULL, w INTEGER) STRICT;",
+            dialect=Dialect.SQLITE,
+        )
+        # Provably INTEGER arguments (order matters only beyond int64) and
+        # order-insensitive aggregates keep the incremental strategies.
+        for select, expected in (
+            ("SELECT l.g, COUNT(*) AS n, SUM(r.w) AS s, AVG(l.k) AS a, TOTAL(r.id) AS t "
+             "FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+            ("SELECT l.g, SUM(CASE WHEN l.x > 0 THEN 1 ELSE -1 END) AS s, SUM(COALESCE(r.w, 0)) AS z "
+             "FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+            ("SELECT l.g, SUM(r.w) AS s FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g", T2),
+            ("SELECT l.g, COUNT(*) AS n, MIN(l.x) AS lo, MAX(l.x) AS hi FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g",
+             MaintenanceStrategy.ALGEBRAIC_DELTA),
+        ):
+            with self.subTest(select=select):
+                plan = generate_materialized_view(strict, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE)
+                self.assertEqual(plan.strategy, expected)
+                self.assertEqual(self._sqlite_join_codes(plan), [])
+        for select in (
+            # REAL column, integer arithmetic (can overflow into REAL), or a REAL literal.
+            "SELECT l.g, SUM(l.x) AS s FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g",
+            "SELECT l.g, SUM(r.w * 2) AS s FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g",
+            "SELECT l.g, SUM(CASE WHEN l.x > 0 THEN 1 ELSE 0.5 END) AS s FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g",
+        ):
+            with self.subTest(select=select):
+                plan = generate_materialized_view(strict, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE)
+                self.assertEqual(plan.strategy, T3)
+                self.assertEqual(self._sqlite_join_codes(plan), [full])
+        # Single-source SUM, a SUM in an independent scalar subquery, and an
+        # aggregate used only to order the output are outside this routing.
+        self._plan("sqlite", "SELECT g, SUM(x) AS a FROM t GROUP BY g")
+        for select in (
+            "SELECT l.g, (SELECT SUM(x) FROM t) AS a FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g",
+            "SELECT l.g, COUNT(*) AS n FROM t AS l JOIN u AS r ON r.tid = l.id GROUP BY l.g ORDER BY SUM(l.x * r.w)",
+            "SELECT l.g, SUM(l.x) OVER (PARTITION BY l.g) AS w FROM t AS l JOIN u AS r ON r.tid = l.id",
+        ):
+            with self.subTest(select=select):
+                plan = generate_materialized_view(
+                    schema, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE, ignore_limitations=True,
+                )
+                self.assertEqual(self._sqlite_join_codes(plan), [])
+
+    def test_sqlite_join_aggregate_local_order_requires_a_total_key(self) -> None:
+        schema = parse_table_schema(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x REAL);"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER NOT NULL, w INTEGER);",
+            dialect=Dialect.SQLITE,
+        )
+        full = "SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH"
+        for aggregate in ("SUM", "TOTAL", "AVG"):
+            for join in ("LEFT JOIN", "JOIN"):
+                with self.subTest(aggregate=aggregate, join=join):
+                    # Both rowid-alias keys make the aggregate-local order total;
+                    # the group-scoped recompute re-runs the call with it (the
+                    # Tier 1 join fold cannot, so an inner join leaves Tier 1).
+                    ordered = (
+                        "CREATE VIEW mv_ordered AS SELECT l.g, "
+                        f"{aggregate}(l.x * r.w ORDER BY l.id, r.id) AS a "
+                        f"FROM t AS l {join} u AS r ON r.tid = l.id GROUP BY l.g"
+                    )
+                    plan = generate_materialized_view(schema, ordered, dialect=Dialect.SQLITE)
+                    self.assertEqual(plan.strategy, T2)
+                    self.assertEqual(self._sqlite_join_codes(plan), [])
+                    if join == "JOIN":
+                        self.assertIn(
+                            "SQLITE_ORDERED_AGGREGATE_GROUP_RECOMPUTE", [d.code for d in plan.strategy_diagnostics]
+                        )
+                    generated_sql = "\n".join(
+                        [*plan.initial_populate_sqls, *plan.incremental_populate_sqls, *plan.trigger_ddls]
+                    )
+                    self.assertIn("ORDER BY l.id, r.id", generated_sql)
+                    # Ordering only by the preserved-side key leaves the matching
+                    # right-side rows tied: exact full refresh.
+                    partial = ordered.replace("ORDER BY l.id, r.id", "ORDER BY l.id")
+                    plan = generate_materialized_view(schema, partial, dialect=Dialect.SQLITE)
+                    self.assertEqual(plan.strategy, T3)
+                    self.assertEqual(self._sqlite_join_codes(plan), [full])
+
+        ordered = (
+            "CREATE VIEW mv_ordered AS SELECT l.g, SUM(l.x * r.w ORDER BY l.id, r.id) AS a "
+            "FROM t AS l LEFT JOIN u AS r ON r.tid = l.id GROUP BY l.g"
+        )
+        for label, ddl in (
+            # No declared key: the visible sort terms do not prove a total order.
+            ("no_pk", "CREATE TABLE t (id INTEGER, g INTEGER NOT NULL, x REAL);"
+                      "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER NOT NULL, w INTEGER);"),
+            # A TEXT key's collation (not modelled) may differ from the ORDER BY's.
+            ("text_pk", "CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, g INTEGER NOT NULL, x REAL);"
+                        "CREATE TABLE u (id INTEGER PRIMARY KEY, tid TEXT NOT NULL, w INTEGER);"),
+            # Legacy rowid tables allow NULL in a non-INTEGER PRIMARY KEY.
+            ("nullable_pk", "CREATE TABLE t (id TEXT PRIMARY KEY, g INTEGER NOT NULL, x REAL);"
+                            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid TEXT NOT NULL, w INTEGER);"),
+        ):
+            with self.subTest(schema=label):
+                plan = generate_materialized_view(
+                    parse_table_schema(ddl, dialect=Dialect.SQLITE), ordered, dialect=Dialect.SQLITE
+                )
+                self.assertEqual(plan.strategy, T3)
+                self.assertEqual(self._sqlite_join_codes(plan), [full])
+
     def test_window_aggregates_need_a_total_window_order(self) -> None:
         # Order-sensitive window aggregates, tie-dependent window functions
         # (ROW_NUMBER, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE),

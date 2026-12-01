@@ -352,9 +352,11 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
             conn.close()
 
     def test_sqlite_left_join_parent_moves_children_between_matched_and_null_groups(self) -> None:
+        # STRICT INTEGER amounts: the joined SUM is order-insensitive (no int64
+        # overflow here), so the default plan is the group-scoped recompute.
         schema = (
-            "CREATE TABLE o (id INTEGER PRIMARY KEY, pid INTEGER, amt INTEGER NOT NULL);\n"
-            "CREATE TABLE p (id INTEGER PRIMARY KEY, g TEXT);"
+            "CREATE TABLE o (id INTEGER PRIMARY KEY, pid INTEGER, amt INTEGER NOT NULL) STRICT;\n"
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, g TEXT) STRICT;"
         )
         ops = [
             "DELETE FROM p WHERE id = 1",

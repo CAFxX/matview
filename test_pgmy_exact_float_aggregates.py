@@ -1710,6 +1710,10 @@ class OfflineDefaultRefusal(unittest.TestCase):
                     self.assertFalse(_codes(plan) & set(PER_CODE_OPT_IN_LIMITATIONS), _codes(plan))
 
     def test_sqlite_float_aggregates_need_no_opt_in(self) -> None:
+        # SQLite needs no opt-in for any shape: grouped joins, whose per-group
+        # recompute can read the joined rows in another order than the original
+        # query, fall back to the exact full refresh (announced); the per-code
+        # opt-in selects the cheaper per-group recompute, announced as relaxed.
         parsed = parse_table_schema(_SHAPE_SCHEMA.format(ty="REAL"), dialect=Dialect.SQLITE)
         for label, select, _ in _ORDER_SENSITIVE_SHAPES:
             with self.subTest(shape=label):
@@ -1717,6 +1721,23 @@ class OfflineDefaultRefusal(unittest.TestCase):
                     warnings.simplefilter("error", EngineLimitationWarning)
                     plan = generate_materialized_view(parsed, f"CREATE VIEW v AS {select};", dialect=Dialect.SQLITE)
                 self.assertFalse(_codes(plan) & set(PER_CODE_OPT_IN_LIMITATIONS))
+                diag_codes = [d.code for d in plan.strategy_diagnostics]
+                if label in ("join", "left_join"):
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                    self.assertEqual(diag_codes, ["SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH"])
+                    self.assertTrue(plan.strategy_diagnostics[0].message.startswith(
+                        "exact result required: falling back to strategy full refresh of the original query"))
+                    relaxed = generate_materialized_view(
+                        parsed, f"CREATE VIEW v AS {select};", dialect=Dialect.SQLITE,
+                        accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"],
+                    )
+                    self.assertNotEqual(relaxed.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                    relaxed_diags = [d for d in relaxed.strategy_diagnostics
+                                     if d.code == "SQLITE_JOIN_ORDER_SENSITIVE_SUM_RELAXED"]
+                    self.assertEqual(len(relaxed_diags), 1)
+                    self.assertTrue(relaxed_diags[0].message.startswith("relaxed result allowed: using strategy"))
+                else:
+                    self.assertNotIn("SQLITE_JOIN_ORDER_SENSITIVE_SUM_FULL_REFRESH", diag_codes)
 
     def test_mysql_float_variance_over_integers_is_order_sensitive(self) -> None:
         # MySQL/MariaDB VAR/STDDEV accumulate in DOUBLE for every argument type.
@@ -1768,6 +1789,18 @@ class OfflineAggregateOrderBy(unittest.TestCase):
                     parsed, "CREATE VIEW v AS SELECT g, SUM(x) AS s FROM t GROUP BY g ORDER BY g;",
                     dialect=dialect, ignore_limitations=True,
                 )
+                generate_materialized_view(
+                    parsed, "CREATE VIEW v AS SELECT g, GROUP_CONCAT(x ORDER BY id) AS s FROM t GROUP BY g;",
+                    dialect=dialect, ignore_limitations=True,
+                )
+            if dialect == Dialect.SQLITE:
+                for wrapped in (
+                    "SELECT g, COALESCE(SUM(x ORDER BY id), 0) AS a FROM t GROUP BY g",
+                    "SELECT g, SUM(x) AS a FROM t GROUP BY g HAVING SUM(x ORDER BY id) > 0",
+                ):
+                    with self.subTest(wrapped=wrapped):
+                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "ORDER BY inside"):
+                            generate_materialized_view(parsed, f"CREATE VIEW v AS {wrapped};", dialect=dialect)
                 generate_materialized_view(
                     parsed, "CREATE VIEW v AS SELECT g, GROUP_CONCAT(x ORDER BY id) AS s FROM t GROUP BY g;",
                     dialect=dialect, ignore_limitations=True,
