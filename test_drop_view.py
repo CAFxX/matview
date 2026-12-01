@@ -586,6 +586,21 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         return [
             ("view in another schema", [f'CREATE SCHEMA "{other}"', f'CREATE VIEW "{other}".uv2 AS SELECT * FROM "{self.schema}".v_sum'], [f'DROP SCHEMA "{other}" CASCADE']),
             ("materialized view", ["CREATE MATERIALIZED VIEW u_mv AS SELECT * FROM v_sum"], ["DROP MATERIALIZED VIEW u_mv"]),
+            # Functions in another schema that pin a search_path without this
+            # schema yet reach v_sum at run time: each must refuse the drop.
+            *[
+                (
+                    f"other-schema function re-resolving v_sum ({how})",
+                    [f'CREATE SCHEMA "{other}"', f'CREATE FUNCTION "{other}".evade() RETURNS bigint LANGUAGE plpgsql {pin} AS $$DECLARE n bigint; BEGIN {body} RETURN n; END$$'],
+                    [f'DROP SCHEMA "{other}" CASCADE'],
+                )
+                for how, pin, body in (
+                    ("SET LOCAL", f'SET search_path = "{other}"', f'SET LOCAL search_path = "{self.schema}"; SELECT count(*) INTO n FROM v_sum;'),
+                    ("set_config", f'SET search_path = "{other}"', f"PERFORM set_config('search_path', '{self.schema}', true); SELECT count(*) INTO n FROM v_sum;"),
+                    ("EXECUTE literal", f'SET search_path = "{other}"', f"PERFORM set_config('search_path', '{self.schema}', true); EXECUTE 'SELECT count(*) FROM v_sum' INTO n;"),
+                    ("empty pinned search_path", "SET search_path = ''", f"PERFORM set_config('search_path', '{self.schema}', true); SELECT count(*) INTO n FROM v_sum;"),
+                )
+            ],
             (
                 "user function named with the generated-object prefix",
                 ["CREATE FUNCTION __mv_u_fn() RETURNS bigint LANGUAGE plpgsql AS $$BEGIN RETURN (SELECT count(*) FROM v_sum); END$$"],

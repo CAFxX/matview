@@ -13,17 +13,19 @@ the definitions of views, triggers, routines and events with sqlglot's
 tokenizer: a definition counts as a reader when any identifier token in it
 names one of the view's relations or functions (string literals and command
 arguments are scanned for embedded SQL, three levels deep), unless that
-identifier is qualified with a different schema, or is unqualified where
-unqualified names resolve elsewhere (objects of another MySQL/MariaDB
-database; PostgreSQL functions whose pinned search_path lacks the schema).
-Only objects the catalog records are skipped, by exact name and kind. The scan is lexical, hence conservative (an identically
-named column also counts), and fails closed: a definition that cannot be
+identifier is qualified with a different schema, or is unqualified in an
+object of another MySQL/MariaDB database (it resolves there). Only objects a
+matview catalog records are skipped, by exact name and kind (PostgreSQL
+functions of another schema: when that schema's own catalog, if readable,
+records them). The scan is lexical, hence conservative (an identically named
+column also counts), and fails closed: a definition that cannot be
 tokenized, is hidden from the current user, or is written in a procedural
 language other than SQL/PL/pgSQL makes the drop refuse.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -452,28 +454,48 @@ def dependents_mysql(
     return found
 
 
-def _search_path_excludes(config: Any, schema: str, rules: NameRules) -> bool:
-    """Whether a function's ``proconfig`` pins a search_path that does not contain ``schema``."""
-    for item in config or ():
-        key, sep, value = str(item).partition("=")
-        if not sep or key.strip().lower() != "search_path":
-            continue
+def _function_signatures(function_names: Sequence[Any]) -> Set[Tuple[str, str]]:
+    """(name, argument types without blanks) of recorded functions (``fn`` or ``fn(types)``)."""
+    out: Set[Tuple[str, str]] = set()
+    for fn in function_names:
+        name, _, args = str(fn).partition("(")
+        out.add((name, "".join(args.rstrip(")").split())))
+    return out
+
+
+def _schema_catalog_functions(cur: Any, execute: Execute, schema: str, catalog_table: str) -> Optional[Set[Tuple[str, str]]]:
+    """Function signatures recorded by the matview catalog in ``schema``; None when it has none or it is unreadable."""
+    execute(
+        cur,
+        "SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = ? AND c.relname = ? AND c.relkind IN ('r', 'p') "
+        "AND pg_catalog.has_table_privilege(c.oid, 'SELECT')",
+        (schema, catalog_table),
+    )
+    if not cur.fetchall():
+        return None
+    qualified = (
+        f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."
+        f"{quote_sql_identifier(catalog_table, Dialect.POSTGRES, force=True)}"
+    )
+    cur.execute(f"SELECT function_names_json FROM {qualified}")
+    names: List[Any] = []
+    for (raw,) in cur.fetchall():
         try:
-            tokens = sqlglot.tokenize(value, read=_sqlglot_dialect(Dialect.POSTGRES))
-        except sqlglot.errors.TokenError:
-            return False
-        names = [
-            rules.written(t.text, t.token_type == TokenType.IDENTIFIER)
-            for t in tokens
-            if t.token_type != TokenType.COMMA
-        ]
-        # "$user" (the calling role's schema) might be ``schema``: not excluded.
-        return schema not in names and "$user" not in names
-    return False
+            names.extend(json.loads(raw) if isinstance(raw, str) else raw or [])
+        except (TypeError, ValueError):
+            return None
+    return _function_signatures(names)
 
 
 def dependents_postgres(
-    cur: Any, execute: Execute, schema: str, plan: DropPlan, catalog: Dict[str, Dict[str, Any]], rules: NameRules
+    cur: Any,
+    execute: Execute,
+    schema: str,
+    plan: DropPlan,
+    catalog: Dict[str, Dict[str, Any]],
+    catalog_table: str,
+    rules: NameRules,
 ) -> List[str]:
     found: List[str] = []
     rel_oids, fn_oids, trg_oids = plan.pg_relation_oids, plan.pg_function_oids, plan.pg_trigger_oids
@@ -497,7 +519,7 @@ def dependents_postgres(
     # Procedural bodies are not tracked by pg_depend: scan them.
     execute(
         cur,
-        "SELECT n.nspname, p.proname, l.lanname, p.prosrc, p.proconfig FROM pg_catalog.pg_proc p "
+        "SELECT n.nspname, p.proname, l.lanname, p.prosrc, pg_catalog.oidvectortypes(p.proargtypes) FROM pg_catalog.pg_proc p "
         "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
         "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
         "WHERE l.lanname NOT IN ('c', 'internal') "
@@ -509,18 +531,32 @@ def dependents_postgres(
         (fn_oids,),
     )
     targets = _targets(plan, rules)
-    recorded_functions = _recorded(catalog, "function", rules)
-    for ns, name, lang, src, config in cur.fetchall():
+    # A function is matview's own only when the matview catalog of its own
+    # schema verifiably records it (this catalog for the registered schema;
+    # another schema's catalog when it exists and is readable). Every other
+    # function whose body mentions the view's objects refuses the drop,
+    # whatever search_path it pins or sets: names can be re-resolved at run
+    # time (SET LOCAL, set_config, EXECUTE).
+    owned: Dict[str, Optional[Set[Tuple[str, str]]]] = {
+        schema: _function_signatures([fn for e in catalog.values() for fn in e["function_names"]])
+    }
+    candidates: List[Tuple[str, str, str, str]] = []
+    for ns, name, lang, src, args in cur.fetchall():
         ns_s, name_s = str(ns), str(name)
-        if ns_s == schema and name_s in recorded_functions:
-            continue  # matview's own (this catalog records it)
-        label = f"function {ns_s}.{name_s}"
+        label = f"function {ns_s}.{name_s}({args})"
         if str(lang) not in ("plpgsql", "sql"):
-            found.append(f"{label} (written in {lang}, which cannot be analyzed)")
+            candidates.append((ns_s, name_s, str(args), f"{label} (written in {lang}, which cannot be analyzed)"))
             continue
         try:
-            if mentions(str(src or ""), targets, schema, rules, qualified_only=_search_path_excludes(config, schema, rules)):
-                found.append(label)
+            if mentions(str(src or ""), targets, schema, rules):
+                candidates.append((ns_s, name_s, str(args), label))
         except sqlglot.errors.TokenError:
-            found.append(f"{label} (definition could not be analyzed)")
+            candidates.append((ns_s, name_s, str(args), f"{label} (definition could not be analyzed)"))
+    for ns_s, name_s, args, label in candidates:
+        if ns_s not in owned:
+            owned[ns_s] = _schema_catalog_functions(cur, execute, ns_s, catalog_table)
+        recorded = owned[ns_s]
+        if recorded is not None and (name_s, "".join(args.split())) in recorded:
+            continue  # matview's own, recorded by the catalog of its schema
+        found.append(label)
     return found
