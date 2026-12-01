@@ -2564,6 +2564,11 @@ class TranspiledConnectionAdapter:
             # Logical-replication subscription probe: SQLite has none (emulation,
             # not evidence; native coverage is test_pg_logical_subscription.py).
             return [(0,)], 1
+        if self.dialect == Dialect.POSTGRES and "PG_CATALOG.PG_DEPEND" in s_up:
+            # drop_view()'s dependent-view probe: the emulation has no
+            # dependency catalog (emulation, not evidence; native coverage is
+            # test_drop_view.py).
+            return [], 0
         if self.dialect == Dialect.POSTGRES and s_up.startswith("SELECT TO_REGCLASS("):
             name = str((params or [None])[0])
             found = self._sq_conn.execute(
@@ -2599,6 +2604,9 @@ class TranspiledConnectionAdapter:
             ).fetchall()
             out_v = [("public", r[0], r[1]) for r in rows_v]
             return out_v, len(out_v)
+        if self.dialect == Dialect.MYSQL and s_up == "SELECT DATABASE()":
+            # The emulated database's views are reported in schema "main" below.
+            return [("main",)], 1
         if "INFORMATION_SCHEMA.VIEWS" in s_up:
             rows_v = self._sq_conn.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL ORDER BY name"
