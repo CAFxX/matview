@@ -87,7 +87,7 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
             pop_sql = "\n".join(plan.initial_populate_sqls)
             self.assertIn("WITH RECURSIVE __mv_bounds AS", pop_sql)
             self.assertIn("__mv_batches(lo, hi, max_id) AS", pop_sql)
-            for stmt in [plan.backing_table_ddl] + plan.auxiliary_table_ddls + plan.index_ddls + [plan.reader_view_ddl] + plan.initial_populate_sqls:
+            for stmt in [plan.backing_table_ddl, *plan.auxiliary_table_ddls, *plan.index_ddls, plan.reader_view_ddl, *plan.initial_populate_sqls]:
                 conn.execute(stmt)
             expected = conn.execute(
                 "SELECT cat, COUNT(*), SUM(val) FROM items WHERE val >= 50 GROUP BY cat ORDER BY cat"
@@ -111,7 +111,7 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
                 join_ts, v_join_vs, dialect="sqlite", incremental_backfill=True, batch_size=2
             ).compile()
             self.assertIn("WITH __mv_batched_src AS", "\n".join(join_plan.initial_populate_sqls))
-            for stmt in [join_plan.backing_table_ddl] + join_plan.auxiliary_table_ddls + join_plan.index_ddls + [join_plan.reader_view_ddl] + join_plan.initial_populate_sqls:
+            for stmt in [join_plan.backing_table_ddl, *join_plan.auxiliary_table_ddls, *join_plan.index_ddls, join_plan.reader_view_ddl, *join_plan.initial_populate_sqls]:
                 conn.execute(stmt)
             join_actual = conn.execute("SELECT name, cnt FROM v_join_batched ORDER BY name").fetchall()
             join_expected = conn.execute(

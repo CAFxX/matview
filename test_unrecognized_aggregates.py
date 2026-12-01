@@ -1355,55 +1355,55 @@ class OfflineRoutingTests(unittest.TestCase):
         #    function column name, bind Tier 2 derived-table columns positionally,
         #    and deduplicate repeated unaliased calls cleanly.
         p_ja_u = self._plan("postgres", "SELECT g, json_agg(v) FROM t GROUP BY g")
-        self.assertEqual(p_ja_u.user_columns, ["g", "json_agg"])
+        self.assertEqual(tuple(p_ja_u.user_columns), tuple(["g", "json_agg"]))
         self.assertRegex(p_ja_u.backing_table_ddl, r"\bjson_agg\s+JSON\b")
         self.assertIn("ROW(__mv_init.json_agg)::pg_catalog.text", p_ja_u.incremental_backfill_spec.offset_insert_template or "")
 
         p_ja_o = self._plan("postgres", "SELECT g, json_agg(v ORDER BY id) FROM t GROUP BY g")
         self.assertEqual(p_ja_o.strategy, T2)
-        self.assertEqual(p_ja_o.user_columns, ["g", "json_agg"])
+        self.assertEqual(tuple(p_ja_o.user_columns), tuple(["g", "json_agg"]))
         self.assertIn("AS __mv_init (g, json_agg)", p_ja_o.initial_populate_sqls[0])
         self.assertIn("ROW(__mv_init.json_agg)::pg_catalog.text", p_ja_o.incremental_backfill_spec.offset_insert_template or "")
 
         p_aa_o = self._plan("postgres", "SELECT g, array_agg(v ORDER BY id) FROM t GROUP BY g")
         self.assertEqual(p_aa_o.strategy, T2)
-        self.assertEqual(p_aa_o.user_columns, ["g", "array_agg"])
+        self.assertEqual(tuple(p_aa_o.user_columns), tuple(["g", "array_agg"]))
         self.assertRegex(p_aa_o.backing_table_ddl, r"\barray_agg\s+INT\[\](?:\s|,|$)")
         self.assertIn("AS __mv_init (g, array_agg)", p_aa_o.initial_populate_sqls[0])
 
         p_dup = self._plan("postgres", "SELECT g, json_agg(v ORDER BY id), json_agg(x ORDER BY id) FROM t GROUP BY g")
-        self.assertEqual(p_dup.user_columns, ["g", "json_agg", "col_2"])
+        self.assertEqual(tuple(p_dup.user_columns), tuple(["g", "json_agg", "col_2"]))
         # Duplicate unaliased aggregates that also set source_col (SUM) deduplicate too.
         p_dup_sum = self._plan("postgres", "SELECT g, SUM(v), SUM(h) FROM t GROUP BY g ORDER BY g")
-        self.assertEqual(p_dup_sum.user_columns, ["g", "sum", "col_2"])
+        self.assertEqual(tuple(p_dup_sum.user_columns), tuple(["g", "sum", "col_2"]))
 
         # Colliding later explicit aliases & reserved col_k names never duplicate.
         p_col_later = self._plan("postgres", "SELECT g, json_agg(v ORDER BY id), g AS json_agg FROM t GROUP BY g")
-        self.assertEqual(p_col_later.user_columns, ["g", "col_1", "json_agg"])
+        self.assertEqual(tuple(p_col_later.user_columns), tuple(["g", "col_1", "json_agg"]))
         p_col_k = self._plan(
             "postgres",
             "SELECT g, json_agg(v ORDER BY id), json_agg(x ORDER BY id), g AS col_2 FROM t GROUP BY g",
         )
-        self.assertEqual(p_col_k.user_columns, ["g", "json_agg", "col_3", "col_2"])
+        self.assertEqual(tuple(p_col_k.user_columns), tuple(["g", "json_agg", "col_3", "col_2"]))
 
         # Infix operators that inherit from sqlglot_exp.Func must NOT steal
         # PostgreSQL's default function column name; pg_catalog.-qualified FILTER
         # calls, comments, and parenthesized quoted function names resolve cleanly.
         p_op = self._plan("postgres", "SELECT id, lower(s) ~ 'a', lower(s) FROM t")
-        self.assertEqual(p_op.user_columns, ["id", "col_1", "lower"])
+        self.assertEqual(tuple(p_op.user_columns), tuple(["id", "col_1", "lower"]))
         p_pgcat = self._plan(
             "postgres",
             "SELECT g, pg_catalog.json_agg(v ORDER BY id) FILTER (WHERE v > 0), /* c */ array_agg(v ORDER BY id) FROM t GROUP BY g",
         )
-        self.assertEqual(p_pgcat.user_columns, ["g", "json_agg", "array_agg"])
+        self.assertEqual(tuple(p_pgcat.user_columns), tuple(["g", "json_agg", "array_agg"]))
         self.assertRegex(p_pgcat.backing_table_ddl, r"\bjson_agg\s+JSON\b")
         self.assertRegex(p_pgcat.backing_table_ddl, r"\barray_agg\s+INT\[\](?:\s|,|$)")
         p_pgcat_aa = self._plan("postgres", "SELECT g, pg_catalog.array_agg(v ORDER BY id) AS aa FROM t GROUP BY g")
         self.assertRegex(p_pgcat_aa.backing_table_ddl, r"\baa\s+INT\[\](?:\s|,|$)")
         p_dp = self._plan("postgres", "SELECT id, date_part('day', INTERVAL '3 days') FROM t")
-        self.assertEqual(p_dp.user_columns, ["id", "date_part"])
+        self.assertEqual(tuple(p_dp.user_columns), tuple(["id", "date_part"]))
         p_quoted_fn = self._plan("postgres", 'SELECT g, ("json_agg"(v ORDER BY id)) FROM t GROUP BY g')
-        self.assertEqual(p_quoted_fn.user_columns, ["g", "json_agg"])
+        self.assertEqual(tuple(p_quoted_fn.user_columns), tuple(["g", "json_agg"]))
         # Distinct case-only quoted aliases preserve positional backfill types.
         p_case_alias = self._plan(
             "postgres",

@@ -99,7 +99,7 @@ class OfflineRecommendationTests(unittest.TestCase):
                 self.assertEqual(len(notes), 1, (dialect, existing))
                 self.assertRegex(notes[0], r"CREATE INDEX \S+ ON t \(g, v\);")
             plan = _plan(dialect, SCHEMA + "CREATE INDEX t_gv ON t (g, v);", select)
-            self.assertEqual(plan.base_index_recommendations, [])
+            self.assertEqual(plan.base_index_recommendations, ())
             self.assertFalse([n for n in plan.diagnostics.details["performance_notes"] if n.startswith("minmax_extreme_recompute")])
             used = plan.diagnostics.details["existing_base_indexes_used"]
             self.assertEqual([u["reason"] for u in used], ["minmax_extreme_recompute"])

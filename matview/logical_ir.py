@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .diagnostics import Diagnostic, DiagnosticSeverity
+from ._immutable import deep_freeze as _deep_freeze, deep_thaw as _deep_thaw
 from .engines import (
     AggFunc,
     DEFAULT_OBJECT_PREFIX,
@@ -19,6 +20,7 @@ from .engines import (
     TransparencyLimitation,
     parse_engine_version,
 )
+
 
 @dataclass(frozen=True)
 class ColumnDef:
@@ -154,11 +156,14 @@ class TableIndexDef:
     where_clause: Optional[str] = None
     is_primary: bool = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "columns", tuple(self.columns))
+
 
 @dataclass(frozen=True)
 class TableSchema:
     name: str
-    columns: Dict[str, ColumnDef]
+    columns: Mapping[str, ColumnDef]
     fk_cascade_actions: Tuple[str, ...] = ()
     fk_cascade_edges: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     has_foreign_keys: bool = False
@@ -172,6 +177,13 @@ class TableSchema:
     @property
     def fk_cascade_targets(self) -> Tuple[str, ...]:
         return tuple(t for t, _ in self.fk_cascade_edges if t)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "columns", _deep_freeze(self.columns))
+        object.__setattr__(self, "indexes", tuple(self.indexes))
+        object.__setattr__(self, "pk_columns", tuple(self.pk_columns))
+        object.__setattr__(self, "fk_cascade_actions", tuple(self.fk_cascade_actions))
+        object.__setattr__(self, "fk_cascade_edges", _deep_freeze(self.fk_cascade_edges))
 
     def effective_pk_columns(self) -> Tuple[str, ...]:
         if self.pk_columns:
@@ -242,6 +254,9 @@ class ViewIndexSpec:
     using_method: Optional[str] = None
     target_view: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "columns", tuple(self.columns))
+
 
 @dataclass(frozen=True)
 class ViewSpec:
@@ -284,6 +299,15 @@ class ViewSpec:
     unclassified_functions: Tuple[Tuple[str, str], ...] = ()
     functions_classified: bool = False
 
+    def __post_init__(self) -> None:
+        for name in (
+            "joins", "referenced_tables", "select_items", "group_by_cols",
+            "user_indexes", "additional_views", "referenced_plain_views",
+            "native_aggregates", "native_scalar_types", "native_result_types",
+            "unclassified_functions",
+        ):
+            object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
+
 
 # Marks where a ``group_key_batch`` chunk template takes its ``?, ?, ...`` key
 # placeholders. A literal token (replaced with ``str.replace``) rather than a
@@ -296,10 +320,13 @@ GROUP_KEY_PLACEHOLDERS = "/*matview:group-key-placeholders*/"
 class IncrementalBackfillSpec:
     mode: str  # "pk_range_fold", "group_key_batch", "offset_batch"
     pk_column: Optional[str] = None
-    chunk_sql_templates: List[str] = field(default_factory=list)
+    chunk_sql_templates: Sequence[str] = ()
     distinct_group_query: Optional[str] = None
     group_insert_template: Optional[str] = None
     offset_insert_template: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "chunk_sql_templates", tuple(self.chunk_sql_templates))
 
 
 @dataclass(frozen=True)
@@ -310,13 +337,20 @@ class PlanDiagnostics:
     selection_reason: str
     fallback_reason: Optional[str] = None
     algebraic_mode: Optional[str] = None
-    engine_limitations: List[Dict[str, Any]] = field(default_factory=list)
+    engine_limitations: Sequence[Mapping[str, Any]] = ()
     backing_table: str = ""
-    auxiliary_tables: List[str] = field(default_factory=list)
-    triggers: List[str] = field(default_factory=list)
-    indexes: List[str] = field(default_factory=list)
+    auxiliary_tables: Sequence[str] = ()
+    triggers: Sequence[str] = ()
+    indexes: Sequence[str] = ()
     reader_view: Optional[str] = None
-    details: Dict[str, Any] = field(default_factory=dict)
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "engine_limitations", tuple(_deep_freeze(self.engine_limitations)))
+        object.__setattr__(self, "auxiliary_tables", tuple(self.auxiliary_tables))
+        object.__setattr__(self, "triggers", tuple(self.triggers))
+        object.__setattr__(self, "indexes", tuple(self.indexes))
+        object.__setattr__(self, "details", _deep_freeze(self.details))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -326,13 +360,13 @@ class PlanDiagnostics:
             "selection_reason": self.selection_reason,
             "fallback_reason": self.fallback_reason,
             "algebraic_mode": self.algebraic_mode,
-            "engine_limitations": list(self.engine_limitations),
+            "engine_limitations": _deep_thaw(self.engine_limitations),
             "backing_table": self.backing_table,
             "auxiliary_tables": list(self.auxiliary_tables),
             "triggers": list(self.triggers),
             "indexes": list(self.indexes),
             "reader_view": self.reader_view,
-            "details": dict(self.details),
+            "details": _deep_thaw(self.details),
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -364,36 +398,46 @@ class MaterializedViewPlan:
     view_spec: ViewSpec
     backing_table_name: str
     backing_table_ddl: str
-    auxiliary_table_ddls: List[str]
-    index_ddls: List[str]
-    initial_populate_sqls: List[str]
-    trigger_ddls: List[str]
-    readonly_trigger_ddls: List[str] = field(default_factory=list)
-    user_columns: List[str] = field(default_factory=list)
+    auxiliary_table_ddls: Sequence[str]
+    index_ddls: Sequence[str]
+    initial_populate_sqls: Sequence[str]
+    trigger_ddls: Sequence[str]
+    readonly_trigger_ddls: Sequence[str] = ()
+    user_columns: Sequence[str] = ()
     reader_view_ddl: Optional[str] = None
     incremental_backfill_spec: Optional[IncrementalBackfillSpec] = None
-    auxiliary_table_names: List[str] = field(default_factory=list)
-    trigger_names: List[str] = field(default_factory=list)
-    function_names: List[str] = field(default_factory=list)
+    auxiliary_table_names: Sequence[str] = ()
+    trigger_names: Sequence[str] = ()
+    function_names: Sequence[str] = ()
     limitations: Sequence[TransparencyLimitation] = field(default_factory=list)
     object_prefix: str = DEFAULT_OBJECT_PREFIX
     db_view_name: str = ""
-    index_names: List[str] = field(default_factory=list)
-    user_indexes: List[ViewIndexSpec] = field(default_factory=list)
-    sub_plans: List["MaterializedViewPlan"] = field(default_factory=list)
+    index_names: Sequence[str] = ()
+    user_indexes: Sequence[ViewIndexSpec] = ()
+    sub_plans: Sequence["MaterializedViewPlan"] = ()
     incremental_backfill: bool = False
     batch_size: int = 1000
-    full_populate_sqls: List[str] = field(default_factory=list)
-    incremental_populate_sqls: List[str] = field(default_factory=list)
+    full_populate_sqls: Sequence[str] = ()
+    incremental_populate_sqls: Sequence[str] = ()
     engine_version: Optional[EngineVersion] = None
     diagnostics: Optional[PlanDiagnostics] = None
-    recommended_base_indexes: List[str] = field(default_factory=list)
-    base_index_recommendations: List[Dict[str, Any]] = field(default_factory=list)
+    recommended_base_indexes: Sequence[str] = ()
+    base_index_recommendations: Sequence[Mapping[str, Any]] = ()
     # matview.diagnostics.Diagnostic objects: the maintenance strategy chosen
     # where the fast exact algebraic maintenance does not apply.
-    strategy_diagnostics: List[Diagnostic] = field(default_factory=list)
+    strategy_diagnostics: Sequence[Diagnostic] = ()
 
     def __post_init__(self) -> None:
+        for name in (
+            "auxiliary_table_ddls", "index_ddls", "initial_populate_sqls",
+            "trigger_ddls", "readonly_trigger_ddls", "user_columns",
+            "auxiliary_table_names", "trigger_names", "function_names",
+            "index_names", "user_indexes", "sub_plans", "full_populate_sqls",
+            "incremental_populate_sqls", "recommended_base_indexes",
+            "strategy_diagnostics", "limitations",
+        ):
+            object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
+        object.__setattr__(self, "base_index_recommendations", _deep_freeze(self.base_index_recommendations))
         if self.diagnostics is None:
             object.__setattr__(self, "diagnostics", self._build_default_diagnostics())
 
@@ -417,14 +461,14 @@ class MaterializedViewPlan:
             selection_reason=sel_reason,
             fallback_reason=fb_reason,
             algebraic_mode=None,
-            engine_limitations=[
+            engine_limitations=tuple([
                 {
                     "code": lim.code,
                     "description": lim.description,
                     "severity": lim.severity.value,
                 }
                 for lim in self.limitations
-            ],
+            ]),
             backing_table=self.backing_table_name,
             auxiliary_tables=list(self.auxiliary_table_names),
             triggers=list(self.trigger_names),
@@ -854,6 +898,19 @@ class LogicalIR:
     uall_grp_alias_map: Optional[Mapping[str, str]] = None
     uall_orig_item_map: Optional[Mapping[int, SelectItem]] = None
 
+    def __post_init__(self) -> None:
+        for name in (
+            "working_select_items", "compound_reader_exprs", "extra_having_select_items",
+            "effective_group_by_exprs", "user_indexes", "setop_pk_cols", "union_all_branch_specs",
+        ):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        if self.uall_orig_grp_exprs is not None:
+            object.__setattr__(self, "uall_orig_grp_exprs", _deep_freeze(self.uall_orig_grp_exprs))
+        if self.uall_grp_alias_map is not None:
+            object.__setattr__(self, "uall_grp_alias_map", _deep_freeze(self.uall_grp_alias_map))
+        if self.uall_orig_item_map is not None:
+            object.__setattr__(self, "uall_orig_item_map", _deep_freeze(self.uall_orig_item_map))
+
     @property
     def compound_reader_exprs_dict(self) -> Dict[str, str]:
         return dict(self.compound_reader_exprs)
@@ -904,6 +961,12 @@ class CompilationContext:
     # SQLite: WITHOUT ROWID for narrow NOT NULL-keyed tables (default); False keeps every rowid.
     sqlite_without_rowid: bool = True
     usage: CompileUsage = field(default_factory=CompileUsage, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "schemas", _deep_freeze(self.schemas))
+        object.__setattr__(self, "schemas_lower", _deep_freeze(self.schemas_lower))
+        object.__setattr__(self, "limitations", tuple(self.limitations))
+        object.__setattr__(self, "accepted_limitations", tuple(self.accepted_limitations))
 
     def with_ir(self, **ir_changes: Any) -> "CompilationContext":
         return replace(self, ir=self.ir.with_updates(**ir_changes))

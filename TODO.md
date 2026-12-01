@@ -759,8 +759,8 @@ Owner order: get rid of every regex / ad-hoc string parse of SQL text and make s
 
 ## P1 — Modular Architecture, Engine/Version Optimizations & Developer Experience
  
-- [ ] **Make LogicalIR, CompilationContext and Plan Data Deeply Immutable**:
-  PR #214 uses frozen dataclasses, but TableSchema.columns, IncrementalBackfillSpec.chunk_sql_templates, PlanDiagnostics lists/details and LogicalIR mapping fields remain mutable. MappingProxyType only protects the outer schemas mapping; nested TableSchema dictionaries remain mutable, and PlanDiagnostics.to_dict performs shallow copies. Normalize mutable inputs to tuples/immutable mappings or detached private copies and test nested mutation attempts, including mutation of diagnostic output after compilation.
+- [x] **Make LogicalIR, CompilationContext and Plan Data Deeply Immutable**:
+  Frozen IR/plan dataclasses now snapshot sequence inputs as tuples and recursively freeze nested mappings (including `TableSchema.columns`, `LogicalIR` maps, `CompilationContext.schemas`, plan recommendations and diagnostic details). `PlanDiagnostics.to_dict()` and `Diagnostic.to_dict()` recursively return detached mutable data. Adversarial regressions cover source-input mutation, nested mutation, and serialization round trips (`test_p1_modular_package.py`).
 - [x] **Expand Modular-Package Compatibility Tests After the Refactor**:
   - Done: `test_p1_modular_package.py` verifies package-module discovery, complete `matview.__all__` object-identity parity through the legacy `matview_sync` facade, both import orders in fresh interpreters, compiler/IR non-mutation across dialects, and exact CLI/API SQL-output parity for SQLite, PostgreSQL and MySQL (full population, incremental backfill and no-populate modes). The suite runs in the SQLite PR gate; the full native differential and concurrency suites run on the exact PR head in the engine matrix.
 - [ ] **Normalize Introspected SQL Type Metadata Semantically**:

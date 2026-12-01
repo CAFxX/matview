@@ -382,7 +382,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         signature_hash=sig,
                         current_signature_hash=None,
                         diagnostics=p.diagnostics,
-                        pending_ddls=p.create_structure_statements() + p.trigger_ddls,
+                        pending_ddls=[*p.create_structure_statements(), *p.trigger_ddls],
                         pending_changes={
                             "backing_table": {"name": p.backing_table_name, "action": "CREATE"},
                             "auxiliary_tables": [{"name": a, "action": "CREATE"} for a in p.auxiliary_table_names],

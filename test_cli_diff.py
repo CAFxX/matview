@@ -88,8 +88,8 @@ class TestPlanDiagnostics(unittest.TestCase):
         self.assertIsNone(diag.fallback_reason)
         self.assertIn("single-table", diag.selection_reason)
         self.assertEqual(diag.backing_table, plan.backing_table_name)
-        self.assertEqual(diag.triggers, list(plan.trigger_names))
-        self.assertEqual(diag.indexes, list(plan.index_names))
+        self.assertEqual(diag.triggers, tuple(plan.trigger_names))
+        self.assertEqual(diag.indexes, tuple(plan.index_names))
 
     def test_tier1_join_diagnostics(self) -> None:
         view_sql = (

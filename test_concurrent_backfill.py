@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 
 import os
@@ -305,8 +306,18 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             populate=False,
         )
         spec = plan.incremental_backfill_spec
+        self.assertIsNotNone(spec)
+        assert spec is not None
         self.assertEqual(spec.mode, "pk_range_fold")
-        spec.chunk_sql_templates.append("SELECT __mv_test_fault(?, ?);")
+        # Fault injection creates a new immutable plan value; it must not
+        # mutate the compiler's published plan in place.
+        plan = replace(
+            plan,
+            incremental_backfill_spec=replace(
+                spec,
+                chunk_sql_templates=(*spec.chunk_sql_templates, "SELECT __mv_test_fault(?, ?);"),
+            ),
+        )
         # Treat only the injected victim (surfaced by sqlite3 as an
         # OperationalError from the UDF) as transient, as an engine deadlock is.
         manager._is_transient_lock_error = (
