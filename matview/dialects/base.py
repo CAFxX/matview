@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
@@ -49,7 +50,146 @@ from ..sql_frontend import (
     quote_sql_identifier,
     tokenize_sql,
 )
+from ..sql_type_text import (
+    collapse_type_spacing,
+    collation_clause_name,
+    drop_charset_clauses,
+    find_type_word,
+    has_quoted_identifier,
+    parse_type_text,
+    split_array_suffix,
+    split_trailing_collate,
+    trailing_collation_name,
+    type_base_upper,
+    type_head_word,
+    type_text_words,
+    unwrap_generic_array_type,
+)
 from .templates import render_procedural_sql
+
+
+_ASCII_IDENT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _ascii_ident_runs(name: str) -> str:
+    """`name` with each run of characters outside ``[A-Za-z0-9_]`` replaced by one ``_``."""
+    out: List[str] = []
+    in_run = False
+    for ch in name:
+        if ch in _ASCII_IDENT_CHARS:
+            out.append(ch)
+            in_run = False
+        elif not in_run:
+            out.append("_")
+            in_run = True
+    return "".join(out)
+
+
+_APPROX_NUMERIC_WORDS = frozenset({"FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "REAL"})
+_INTEGER_TYPE_WORDS = frozenset({
+    "TINYINT", "UTINYINT", "SMALLINT", "USMALLINT", "MEDIUMINT", "UMEDIUMINT",
+    "INTEGER", "INT", "UINT", "INT2", "INT4", "INT8", "BIGINT", "UBIGINT",
+    "SMALLSERIAL", "SERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "BIGSERIAL",
+})
+_BIGINT_TYPE_WORDS = frozenset({"BIGINT", "INT8", "BIGSERIAL", "SERIAL8"})
+_DECIMAL_TYPE_WORDS = frozenset({"DECIMAL", "NUMERIC", "DEC", "FIXED"})
+_DECIMAL_NUMERIC_WORDS = frozenset({"DECIMAL", "NUMERIC"})
+
+_PG_INTEGER_TYPE_NAMES = frozenset({
+    "SMALLINT", "INTEGER", "INT", "INT2", "INT4", "INT8", "BIGINT",
+    "SMALLSERIAL", "SERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "BIGSERIAL",
+})
+_MYSQL_INTEGER_TYPE_NAMES = frozenset({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"})
+_MYSQL_NUMERIC_MODIFIERS = frozenset({(), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL")})
+
+
+def _simple_type_shape(
+    type_text: str, dialect: Dialect
+) -> Optional[Tuple[str, Tuple[str, ...], Optional[Tuple[int, ...]]]]:
+    """``(NAME, (MODIFIER, ...), (int arg, ...) or None)`` for a type text of the
+    shape ``<one bare word> [ ( <unsigned int> [, ...] ) ] [ <bare words> ]``:
+    ``("INT", ("UNSIGNED",), (11,))`` for ``int(11) unsigned``. None for any other
+    shape (qualified or quoted name, non-integer argument, array, COLLATE)."""
+    tt = parse_type_text(type_text, dialect)
+    if tt is None or not tt.plain_head or tt.qualified or tt.array_dims or tt.collation is not None:
+        return None
+    if tt.params is not None and (len(tt.head_words) != 1 or not tt.params_are_ints):
+        return None
+    words = tt.words
+    params = None if tt.params is None else tuple(tt.param_int(i) or 0 for i in range(len(tt.params)))
+    return words[0], words[1:], params
+
+
+def _mysql_int_shape(type_text: str, names: FrozenSet[str]) -> Optional[Tuple[str, bool, bool]]:
+    """``(NAME, unsigned, zerofill)`` for a MySQL integer type text
+    ``<name> [ ( <width> ) ] [ UNSIGNED ] [ ZEROFILL ]`` whose name is in `names`."""
+    shape = _simple_type_shape(type_text, Dialect.MYSQL)
+    if shape is None or shape[0] not in names or shape[1] not in _MYSQL_NUMERIC_MODIFIERS:
+        return None
+    if shape[2] is not None and len(shape[2]) != 1:
+        return None
+    return shape[0], "UNSIGNED" in shape[1], "ZEROFILL" in shape[1]
+
+_MYSQL_CHAR_TYPE_HEADS = frozenset({
+    ("VARCHAR",), ("CHAR",), ("CHARACTER", "VARYING"), ("CHARACTER",), ("NVARCHAR",), ("NCHAR",),
+})
+
+
+def _mysql_int_like_shape(type_text: str) -> Optional[Tuple[str, bool, Optional[int]]]:
+    """``(NAME, unsigned, width)`` for a MySQL type text ``<name> [ ( <n> ) ]
+    [ UNSIGNED | ZEROFILL ...]`` (the shape of the integer, BOOL, YEAR and BIT
+    types), or None for any other shape."""
+    shape = _simple_type_shape(type_text, Dialect.MYSQL)
+    if shape is None or any(w not in ("UNSIGNED", "ZEROFILL") for w in shape[1]):
+        return None
+    if shape[2] is not None and len(shape[2]) != 1:
+        return None
+    return shape[0], "UNSIGNED" in shape[1], (shape[2][0] if shape[2] is not None else None)
+
+
+def _pg_collation_key(coll_clause: str) -> str:
+    """A ``COLLATE <name>`` clause's name for equality checks: ``"C"`` for both
+    ``COLLATE "C"`` and ``COLLATE pg_catalog."C"`` (an unquoted ``pg_catalog``
+    qualifier is dropped). A clause of another shape keys as its whole text."""
+    parts = collation_clause_name(coll_clause, Dialect.POSTGRES)
+    if parts is None:
+        return collapse_type_spacing(coll_clause, Dialect.POSTGRES)
+    if len(parts) == 2 and not parts[0][2] and parts[0][1].upper() == "PG_CATALOG":
+        parts = parts[1:]
+    return ".".join(part[0] for part in parts)
+
+
+def _plain_decimal_parts(number: str) -> Optional[Tuple[str, str]]:
+    """``(integer digits, fraction digits)`` of a numeric-literal token value of the
+    shape ``<digits>.<digits?>`` (no sign or exponent), else None."""
+    int_part, dot, frac_part = number.partition(".")
+    if dot != "." or not int_part.isdigit() or (frac_part != "" and not frac_part.isdigit()):
+        return None
+    return int_part, frac_part
+
+
+def _group_by_position(group_expr: str, dialect: Dialect) -> Optional[int]:
+    """The position of a ``GROUP BY <n>`` item (one unsigned integer literal token), or None."""
+    toks = _raw_select_tokens(group_expr, dialect)
+    if len(toks) != 1 or toks[0].token_type != SQLGlotTokenType.NUMBER or not toks[0].text.isdecimal():
+        return None
+    return int(toks[0].text)
+
+
+def _integer_literal_value(value: str) -> Optional[int]:
+    """The value of a numeric literal's text when it is an optionally signed
+    run of decimal digits (``42``, ``-7``), else None (``1.5``, ``1e3``)."""
+    digits = value[1:] if value[:1] in ("+", "-") else value
+    return int(value) if digits.isdecimal() else None
+
+
+@functools.lru_cache(maxsize=256)
+def _raw_select_tokens(sql: str, dialect: Dialect) -> Tuple[Any, ...]:
+    """The sqlglot tokens of a view's SELECT text (cached; never mutated)."""
+    try:
+        return tuple(_tokenize_sql(sql, read=dialect, commands=False))
+    except sqlglot.errors.SqlglotError:
+        return ()
 
 
 class DialectBaseMixin(MixinHost):
@@ -91,30 +231,32 @@ class DialectBaseMixin(MixinHost):
         forbids as a table or view column."""
         if not data_type:
             return False
-        s = re.sub(r"\s+COLLATE\s+.*$", "", data_type.strip(), flags=re.IGNORECASE).strip()
-        s = re.sub(r"(?:\[\])+$", "", s).strip()
-        # Strip optional pg_catalog. or "pg_catalog". schema prefix (quoted
-        # "PG_CATALOG" is a distinct schema, not the built-in catalog).
-        if s.startswith('"pg_catalog".'):
-            s = s[len('"pg_catalog".'):].strip()
-        else:
-            s = re.sub(r"^pg_catalog\.", "", s, flags=re.IGNORECASE).strip()
-        s = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip()
-        if s.startswith('"') and s.endswith('"') and len(s) >= 2:
-            inner = s[1:-1]
+        tt = parse_type_text(data_type.strip(), Dialect.POSTGRES)
+        if tt is None or tt.modifiers or tt.array_sized or not tt.flat_params:
+            return False
+        parts = [t for t in tt.head_tokens if t.token_type != SQLGlotTokenType.DOT]
+        if len(parts) == 2:
+            # Optional pg_catalog. or "pg_catalog". schema prefix (quoted
+            # "PG_CATALOG" is a distinct schema, not the built-in catalog).
+            schema = parts.pop(0)
+            if schema.token_type == SQLGlotTokenType.IDENTIFIER:
+                if schema.text != "pg_catalog":
+                    return False
+            elif schema.text.upper() != "PG_CATALOG":
+                return False
+        if len(parts) != 1:
+            return False
+        name = parts[0].text
+        if parts[0].token_type == SQLGlotTokenType.IDENTIFIER and name != name.lower():
             # Built-in PostgreSQL pseudo-types are all lowercase identifiers:
             # `"record"` / `"any"` / `"void"` name the pseudo-type, whereas
             # `"RECORD"` (uppercase quoted) is a distinct user identifier.
-            if '"' in inner or inner != inner.lower():
-                return False
-            return inner.upper() in cls._PG_PSEUDOTYPE_BASE_NAMES
-        if '"' in s:
             return False
-        return s.upper() in cls._PG_PSEUDOTYPE_BASE_NAMES
+        return name.upper() in cls._PG_PSEUDOTYPE_BASE_NAMES
 
     def _bounded_ident(self, prefix: str, stem: str, suffix: str = "", max_len: int = 62) -> str:
-        needs_sanitize = not bool(re.fullmatch(r"[A-Za-z0-9_]+", stem))
-        safe_stem = re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_").lower() if needs_sanitize else stem
+        needs_sanitize = not stem or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
+        safe_stem = _ascii_ident_runs(stem).strip("_").lower() if needs_sanitize else stem
         if needs_sanitize and not safe_stem:
             safe_stem = "v"
         full = f"{prefix}{safe_stem}{suffix}"
@@ -587,20 +729,14 @@ class DialectBaseMixin(MixinHost):
         is_container_or_interval = any(
             token in source_type for token in ("[", "]", "ARRAY", "RANGE", "INTERVAL")
         )
-        is_approximate = (not is_container_or_interval) and bool(
-            re.search(r"\b(?:FLOAT|FLOAT4|FLOAT8|DOUBLE|REAL)\b", source_type)
-        )
+        # Classify the source spelling: a quoted PostgreSQL name is case-sensitive.
+        type_text = source.data_type.strip() if source is not None else source_type
+        words = type_text_words(type_text, self.dialect)
+        is_approximate = (not is_container_or_interval) and bool(words & _APPROX_NUMERIC_WORDS)
         is_integer = (not is_container_or_interval) and (not is_approximate) and bool(
-            re.search(
-                r"\b(?:TINYINT|UTINYINT|SMALLINT|USMALLINT|MEDIUMINT|UMEDIUMINT|"
-                r"INTEGER|INT|UINT|INT2|INT4|INT8|BIGINT|UBIGINT|"
-                r"SMALLSERIAL|SERIAL|SERIAL2|SERIAL4|SERIAL8|BIGSERIAL)\b",
-                source_type,
-            )
+            words & _INTEGER_TYPE_WORDS
         )
-        is_exact_decimal = (not is_container_or_interval) and bool(
-            re.search(r"\b(?:DECIMAL|NUMERIC|DEC|FIXED)\b", source_type)
-        )
+        is_exact_decimal = (not is_container_or_interval) and bool(words & _DECIMAL_TYPE_WORDS)
 
         if self.dialect == Dialect.MYSQL:
             # MySQL SUM returns DECIMAL for exact-value arguments (integers
@@ -608,22 +744,18 @@ class DialectBaseMixin(MixinHost):
             if is_approximate:
                 return "DOUBLE"
             if is_integer or is_exact_decimal:
-                match = re.search(
-                    r"\b(?:DECIMAL|NUMERIC)\s*\(\s*\d+\s*,\s*(\d+)\s*\)",
-                    source_type,
-                )
-                scale = int(match.group(1)) if match else 0
+                found = find_type_word(type_text, self.dialect, _DECIMAL_NUMERIC_WORDS)
+                params = found[1] if found is not None else None
+                scale = params[1] if params is not None and len(params) == 2 else 0
                 return f"DECIMAL(65, {scale})"
         elif self.dialect == Dialect.POSTGRES:
             # PostgreSQL widens smallint/integer SUM to bigint and bigint /
             # numeric SUM to numeric; approximate SUM retains its input family.
-            if is_exact_decimal or bool(
-                re.search(r"\b(?:BIGINT|INT8|BIGSERIAL|SERIAL8)\b", source_type)
-            ):
+            if is_exact_decimal or bool(words & _BIGINT_TYPE_WORDS):
                 return "NUMERIC"
             if is_integer:
                 return "BIGINT"
-            if bool(re.search(r"\b(?:REAL|FLOAT4)\b", source_type)):
+            if words & {"REAL", "FLOAT4"}:
                 return "REAL"
             if is_approximate:
                 return "DOUBLE PRECISION"
@@ -671,31 +803,35 @@ class DialectBaseMixin(MixinHost):
         return 30
 
     def _numeric_precision_scale_from_type(self, data_type: str) -> Optional[Tuple[int, int]]:
-        upper = re.sub(r"\s+", " ", data_type.strip().upper())
+        upper = data_type.strip().upper()
         if any(token in upper for token in ("[", "]", "ARRAY", "RANGE", "INTERVAL")):
             return None
-        if re.search(r"\b(?:FLOAT|FLOAT4|FLOAT8|DOUBLE|REAL)\b", upper):
+        words = type_text_words(data_type, self.dialect)
+        if words & _APPROX_NUMERIC_WORDS:
             return None
-        decimal_match = re.search(
-            r"\b(?:DECIMAL|NUMERIC|DEC|FIXED)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?",
-            upper,
-        )
-        if decimal_match:
-            return int(decimal_match.group(1) or 10), int(decimal_match.group(2) or 0)
-        if re.search(r"\b(?:TINYINT|UTINYINT)\b", upper):
+        decimal = find_type_word(data_type, self.dialect, _DECIMAL_TYPE_WORDS)
+        if decimal is not None:
+            params = decimal[1]
+            if params is None or len(params) not in (1, 2):
+                return 10, 0
+            return params[0], (params[1] if len(params) == 2 else 0)
+        if words & {"TINYINT", "UTINYINT"}:
             return 3, 0
-        if re.search(r"\b(?:SMALLINT|USMALLINT|INT2|SMALLSERIAL|SERIAL2)\b", upper):
+        if words & {"SMALLINT", "USMALLINT", "INT2", "SMALLSERIAL", "SERIAL2"}:
             return 5, 0
-        if re.search(r"\b(?:MEDIUMINT|UMEDIUMINT)\b", upper):
+        if words & {"MEDIUMINT", "UMEDIUMINT"}:
             return 7, 0
-        if re.search(r"\b(?:BIGINT|UBIGINT|INT8|BIGSERIAL|SERIAL8)\b", upper):
-            return (20 if "UNSIGNED" in upper or "UBIGINT" in upper or "SERIAL" in upper else 19), 0
-        if re.search(r"\b(?:INTEGER|INT|UINT|INT4|SERIAL4)\b", upper):
+        if words & _BIGINT_TYPE_WORDS or "UBIGINT" in words:
+            return (20 if words & {"UNSIGNED", "UBIGINT", "BIGSERIAL", "SERIAL8"} else 19), 0
+        if words & {"INTEGER", "INT", "UINT", "INT4", "SERIAL4"}:
             return 10, 0
-        if re.search(r"\bSERIAL\b", upper):
+        if "SERIAL" in words:
             return (20 if self.dialect == Dialect.MYSQL else 10), 0
-        if re.fullmatch(r"(?:SIGNED|UNSIGNED)(?:\s+INTEGER)?", upper):
-            return (20 if "UNSIGNED" in upper else 19), 0
+        tt = parse_type_text(upper, self.dialect)
+        if tt is not None and tt.params is None and not tt.array_dims and tt.collation is None and tt.words in (
+            ("SIGNED",), ("UNSIGNED",), ("SIGNED", "INTEGER"), ("UNSIGNED", "INTEGER")
+        ):
+            return (20 if tt.words[0] == "UNSIGNED" else 19), 0
         return None
 
     def _resolve_cte_column_expression(self, column: Any) -> Optional[Any]:
@@ -1334,12 +1470,6 @@ class DialectBaseMixin(MixinHost):
     _PG_INTEGER_TYPE_RE = re.compile(
         r"(?:SMALLINT|INTEGER|INT|INT2|INT4|INT8|BIGINT|SMALLSERIAL|SERIAL|SERIAL2|SERIAL4|SERIAL8|BIGSERIAL)"
     )
-    _MYSQL_INTEGER_TYPE_RE = re.compile(
-        r"(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)(?:\s*\(\s*\d+\s*\))?(?:\s+UNSIGNED)?(?:\s+ZEROFILL)?"
-    )
-    _MYSQL_DECIMAL_TYPE_RE = re.compile(
-        r"(?:DECIMAL|NUMERIC|DEC|FIXED)(?:\s*\(\s*\d+\s*(?:,\s*(\d+)\s*)?\))?(?:\s+UNSIGNED)?(?:\s+ZEROFILL)?"
-    )
 
     def _avg_native_sum_scale(self, item: SelectItem) -> Optional[int]:
         """Return the native SUM scale when AVG(x) == SUM(x)/COUNT(x) exactly.
@@ -1371,15 +1501,20 @@ class DialectBaseMixin(MixinHost):
         source = self._lookup_source_col_def(item.arg_expr)
         if source is None:
             return None
-        source_type = re.sub(r"\s+", " ", source.data_type.strip().upper())
         if self.dialect == Dialect.POSTGRES:
-            return 0 if self._PG_INTEGER_TYPE_RE.fullmatch(source_type) else None
+            shape = _simple_type_shape(source.data_type, Dialect.POSTGRES)
+            return 0 if shape is not None and shape[0] in _PG_INTEGER_TYPE_NAMES and shape[1:] == ((), None) else None
         if self.dialect == Dialect.MYSQL:
-            if self._MYSQL_INTEGER_TYPE_RE.fullmatch(source_type):
+            if _mysql_int_shape(source.data_type, _MYSQL_INTEGER_TYPE_NAMES) is not None:
                 return 0
-            match = self._MYSQL_DECIMAL_TYPE_RE.fullmatch(source_type)
-            if match:
-                return int(match.group(1) or 0)
+            shape = _simple_type_shape(source.data_type, Dialect.MYSQL)
+            if (
+                shape is not None
+                and shape[0] in _DECIMAL_TYPE_WORDS
+                and shape[1] in _MYSQL_NUMERIC_MODIFIERS
+                and (shape[2] is None or len(shape[2]) in (1, 2))
+            ):
+                return shape[2][1] if shape[2] is not None and len(shape[2]) == 2 else 0
         return None
 
     def _avg_from_sum_count_sql(self, item: SelectItem, sum_sql: str, cnt_sql: str) -> str:
@@ -1449,16 +1584,15 @@ class DialectBaseMixin(MixinHost):
         s = dt.strip()
         u = s.upper()
         if self.dialect == Dialect.POSTGRES:
-            m_generic_arr = re.match(r"^ARRAY\s*<\s*(.+)\s*>$", s, flags=re.IGNORECASE)
-            if m_generic_arr:
-                inner = m_generic_arr.group(1).strip()
+            generic_inner = unwrap_generic_array_type(s, Dialect.POSTGRES)
+            if generic_inner is not None:
+                inner = generic_inner
                 norm_inner = self._normalize_dialect_type(inner)
                 if inner.strip().upper() == "CHARACTER VARYING":
                     norm_inner = "CHARACTER VARYING"
                 return f"{norm_inner}[]"
-            m_pg_arr = re.match(r"^(.*?)((?:\[\])+)$", s)
-            if m_pg_arr:
-                elem_raw, brackets = m_pg_arr.group(1).strip(), m_pg_arr.group(2)
+            elem_raw, brackets = split_array_suffix(s, Dialect.POSTGRES)
+            if brackets:
                 if elem_raw.upper() in ("CHARACTER VARYING", "VARCHAR"):
                     return f"{elem_raw}{brackets}"
                 return f"{self._normalize_dialect_type(elem_raw)}{brackets}"
@@ -1493,23 +1627,28 @@ class DialectBaseMixin(MixinHost):
         if self.dialect != Dialect.MYSQL:
             return False
         has_grp = bool(self._effective_group_by_exprs or self.view.group_by_cols)
-        if not has_grp and not re.search(r"\bGROUP\s+BY\b", self.view.raw_select_sql or "", flags=re.IGNORECASE):
+        raw_tokens = _raw_select_tokens(self.view.raw_select_sql or "", self.dialect)
+        if not has_grp and not any(tok.token_type == SQLGlotTokenType.GROUP_BY for tok in raw_tokens):
             return False
         items = list(self._working_select_items) or list(self.view.select_items)
         for it in items:
             if it.is_aggregate and it.agg_func in (AggFunc.MIN, AggFunc.MAX):
                 dt = self._infer_expr_storage_type_or_none(it) or ""
-                if re.match(r"^\s*TIMESTAMP(?:\s*\(\s*\d+\s*\))?\b", dt, flags=re.IGNORECASE):
+                if type_head_word(dt, Dialect.MYSQL) == "TIMESTAMP":
                     return True
-        if self.strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC and re.search(
-            r"\b(?:MIN|MAX)\s*\(", self.view.raw_select_sql or "", flags=re.IGNORECASE
+        if self.strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC and any(
+            _is_word_or_ident_token(tok)
+            and tok.token_type != SQLGlotTokenType.IDENTIFIER
+            and tok.text.upper() in ("MIN", "MAX")
+            and nxt.token_type == SQLGlotTokenType.L_PAREN
+            for tok, nxt in zip(raw_tokens, raw_tokens[1:])
         ):
             for tbl in self.view.referenced_tables:
                 ts = self._schemas_lower.get(tbl.lower())
                 if ts is None:
                     continue
                 for col in ts.columns.values():
-                    if re.match(r"^\s*TIMESTAMP(?:\s*\(\s*\d+\s*\))?\b", col.data_type, flags=re.IGNORECASE):
+                    if type_head_word(col.data_type, Dialect.MYSQL) == "TIMESTAMP":
                         return True
         return False
 
@@ -1813,7 +1952,7 @@ class DialectBaseMixin(MixinHost):
                             if self.dialect == Dialect.POSTGRES and br_ctx._pg_type_supports_collation(ast_t):
                                 c_coll = br_ctx._infer_pg_expr_collation(br_expr_sql)
                                 if c_coll:
-                                    ast_t = f"{self._PG_COLLATE_TAIL_RE.sub('', ast_t).strip()}{c_coll}"
+                                    ast_t = f"{split_trailing_collate(ast_t, Dialect.POSTGRES)[0]}{c_coll}"
                             b_types.append(ast_t)
                             b_exp_colls.append(exp_c)
                             b_ids.append(branch_arm_ids[br_i])
@@ -1988,9 +2127,8 @@ class DialectBaseMixin(MixinHost):
         "BOOLEAN": 1, "BOOL": 1,
         "TINYINT": 1, "SMALLINT": 2, "MEDIUMINT": 3, "INT": 4, "INTEGER": 4, "BIGINT": 5,
     }
-    _MARIADB_INT_COLUMN_RE = re.compile(
-        r"(BOOLEAN|BOOL|TINYINT|SMALLINT|MEDIUMINT|INTEGER|INT|BIGINT)(?:\s*\(\s*\d+\s*\))?(\s+UNSIGNED)?(\s+ZEROFILL)?"
-    )
+    # Integer-family type names accepted for a MySQL/MariaDB column shape (BOOL is TINYINT(1)).
+    _MYSQL_INT_COLUMN_NAMES = _MYSQL_INTEGER_TYPE_NAMES | frozenset({"BOOLEAN", "BOOL"})
 
     def _mysql_int_expr_shape(
         self,
@@ -2015,11 +2153,11 @@ class DialectBaseMixin(MixinHost):
             return node
 
         def shape_from_dtype(dt: str) -> Optional[Tuple[str, int, int, bool, int]]:
-            m = self._MARIADB_INT_COLUMN_RE.fullmatch(re.sub(r"\s+", " ", dt.strip().upper()))
-            if m is None:
+            int_shape = _mysql_int_shape(dt, self._MYSQL_INT_COLUMN_NAMES)
+            if int_shape is None:
                 return None
-            base_t = m.group(1)
-            is_u = bool(m.group(2) or m.group(3))  # ZEROFILL implies UNSIGNED
+            base_t = int_shape[0]
+            is_u = int_shape[1] or int_shape[2]  # ZEROFILL implies UNSIGNED
             signed_d, unsigned_d = self._MARIADB_INT_DIGITS[base_t]
             d = unsigned_d if is_u else signed_d
             ml = d if is_u else d + 1
@@ -2102,7 +2240,12 @@ class DialectBaseMixin(MixinHost):
                 target = node.args.get("to")
                 if target is None:
                     return None
-                t_up = re.sub(r"\s+", " ", target.sql(dialect=sql_dialect).strip().upper())
+                cast_tt = parse_type_text(target.sql(dialect=sql_dialect), self.dialect)
+                t_up = (
+                    " ".join(cast_tt.words)
+                    if cast_tt is not None and cast_tt.params is None and cast_tt.collation is None and not cast_tt.array_dims
+                    else ""
+                )
                 if t_up in ("UNSIGNED", "UNSIGNED INTEGER", "UBIGINT", "BIGINT UNSIGNED"):
                     d = 20 if is_mariadb else 21
                     return ("INT", d, d, True, 5)
@@ -2202,9 +2345,9 @@ class DialectBaseMixin(MixinHost):
                         rhs is not None
                         and rhs.__class__.__name__ == "Literal"
                         and not rhs.args.get("is_string")
-                        and re.fullmatch(r"\d+\.\d*", str(rhs.this))
+                        and _plain_decimal_parts(str(rhs.this)) is not None
                     ):
-                        int_part, frac_part = str(rhs.this).split(".", 1)
+                        int_part, frac_part = _plain_decimal_parts(str(rhs.this)) or ("", "")
                         b = ("DECIMAL", len(int_part), len(frac_part), False, 0)
                     else:
                         return None
@@ -2397,8 +2540,9 @@ class DialectBaseMixin(MixinHost):
                 items = list(self.view.select_items)
                 for g in self.view.group_by_cols:
                     g = g.strip()
-                    if re.fullmatch(r"\d+", g) and 1 <= int(g) <= len(items):
-                        out.append(items[int(g) - 1].raw_expr)
+                    pos = _group_by_position(g, self.dialect)
+                    if pos is not None and 1 <= pos <= len(items):
+                        out.append(items[pos - 1].raw_expr)
                         continue
                     aliased = [it for it in items if it.alias and it.alias.lower() == g.lower().strip('`"')]
                     out.append(aliased[0].raw_expr if aliased and not self._lookup_col_def(g) else g)
@@ -2488,7 +2632,7 @@ class DialectBaseMixin(MixinHost):
             elem_s = elem_raw.strip()
             if '"' in elem_s:
                 return elem_s
-            elem_up = re.sub(r"\s+", " ", elem_s.upper())
+            elem_up = collapse_type_spacing(elem_s, Dialect.POSTGRES).upper()
             elem_canon = {
                 "DECIMAL": "NUMERIC",
                 "DEC": "NUMERIC",
@@ -2511,7 +2655,7 @@ class DialectBaseMixin(MixinHost):
         def _pg_strip_arr_elem_mod(elem: str) -> str:
             if '"' in elem:
                 return elem
-            base = re.sub(r"\s*\([^)]*\)", "", elem).strip().upper()
+            base = type_base_upper(elem, Dialect.POSTGRES)
             return {
                 "DECIMAL": "NUMERIC",
                 "DEC": "NUMERIC",
@@ -2536,48 +2680,55 @@ class DialectBaseMixin(MixinHost):
                 norm_dt = self._normalize_dialect_type(stripped_dt)
                 # Strip trailing COLLATE clause before parsing array brackets or
                 # checking for quoted custom type names (e.g. `VARCHAR(20) COLLATE "C"`).
-                no_coll = self._PG_COLLATE_TAIL_RE.sub("", norm_dt.strip()).strip()
-                no_coll_raw = self._PG_COLLATE_TAIL_RE.sub("", stripped_dt).strip()
-                m_arr = re.match(r"^(.*?)((?:\[\])+)$", no_coll)
-                if m_arr:
-                    elem_raw = m_arr.group(1).strip()
+                no_coll = split_trailing_collate(norm_dt, Dialect.POSTGRES)[0]
+                no_coll_raw = split_trailing_collate(stripped_dt, Dialect.POSTGRES)[0]
+                elem_raw, brackets = split_array_suffix(no_coll, Dialect.POSTGRES)
+                if brackets:
                     # PostgreSQL array columns/values all share a single 1D
                     # array type OID regardless of declared bracket count.
                     return f"{_pg_canonical_arr_elem(elem_raw)}[]"
-                if '"' in no_coll_raw:
+                if has_quoted_identifier(no_coll_raw, Dialect.POSTGRES):
                     return no_coll_raw
-                dt_up = re.sub(r"\s+", " ", no_coll_raw.upper())
-                if dt_up == "BIT" or re.match(r"^BIT\s*\(\s*\d+\s*\)$", dt_up):
-                    return re.sub(r"\s+", "", dt_up)
-                if dt_up in ("VARBIT", "BIT VARYING") or re.match(
-                    r"^(?:VARBIT|BIT VARYING)\s*\(\s*\d+\s*\)$", dt_up
+                bit_tt = parse_type_text(no_coll_raw.upper(), Dialect.POSTGRES)
+                if (
+                    bit_tt is not None
+                    and not bit_tt.qualified
+                    and not bit_tt.modifiers
+                    and not bit_tt.array_dims
+                    and bit_tt.collation is None
+                    and (bit_tt.params is None or (len(bit_tt.params) == 1 and bit_tt.params_are_ints))
                 ):
-                    return "BIT VARYING"
+                    if bit_tt.head_words == ("BIT",):
+                        return "BIT" + ("" if bit_tt.params is None else f"({bit_tt.params[0][0].text})")
+                    if bit_tt.head_words in (("VARBIT",), ("BIT", "VARYING")):
+                        return "BIT VARYING"
                 data_type = no_coll_raw
             # Introspected MySQL/MariaDB string types carry their collation
             # ("CHAR(5) COLLATE UTF8MB4_UNICODE_CI" under a non-default
             # server collation): the clause does not change the family.
-            bare = re.sub(r"\s+(?:COLLATE|CHARACTER\s+SET|CHARSET)\s+\S+", "", data_type.upper())
-            bare = re.sub(r"\s+ZEROFILL\b", "", bare)
+            bare = drop_charset_clauses(data_type.upper(), self.dialect)
             if self.dialect == Dialect.MYSQL:
-                m_my_temp = re.fullmatch(
-                    r"(TIME|DATETIME|TIMESTAMP)(?:\s*\(\s*(\d+)\s*\))?",
-                    bare.strip(),
-                )
-                if m_my_temp:
-                    t_name = m_my_temp.group(1)
-                    fsp_n = int(m_my_temp.group(2)) if m_my_temp.group(2) is not None else 0
-                    return f"{t_name}({fsp_n})" if fsp_n > 0 else t_name
-                m_my_str = re.fullmatch(
-                    r"(VARCHAR|CHAR|CHARACTER VARYING|CHARACTER|NVARCHAR|NCHAR)\s*\(\s*(\d+)\s*\)",
-                    bare.strip(),
-                )
-                if m_my_str:
-                    base_s = "CHAR" if m_my_str.group(1) in ("CHAR", "CHARACTER", "NCHAR") else "VARCHAR"
-                    return f"{base_s}({int(m_my_str.group(2))})"
-                if bare.strip() in ("TINYTEXT", "MEDIUMTEXT", "LONGTEXT"):
-                    return bare.strip()
-            upper = re.sub(r"\s+", " ", re.sub(r"\s*\([^)]*\)", "", bare)).strip()
+                my_tt = parse_type_text(bare, Dialect.MYSQL)
+                if (
+                    my_tt is not None
+                    and my_tt.plain_head
+                    and not my_tt.qualified
+                    and not my_tt.modifiers
+                    and not my_tt.array_dims
+                    and my_tt.collation is None
+                    and (my_tt.params is None or (len(my_tt.params) == 1 and my_tt.params_are_ints))
+                ):
+                    my_len = my_tt.param_int(0)
+                    if my_tt.head_words in (("TIME",), ("DATETIME",), ("TIMESTAMP",)):
+                        t_name = my_tt.head_words[0]
+                        fsp_n = my_len or 0
+                        return f"{t_name}({fsp_n})" if fsp_n > 0 else t_name
+                    if my_len is not None and my_tt.head_words in _MYSQL_CHAR_TYPE_HEADS:
+                        base_s = "CHAR" if my_tt.head_words in (("CHAR",), ("CHARACTER",), ("NCHAR",)) else "VARCHAR"
+                        return f"{base_s}({my_len})"
+                    if my_len is None and my_tt.head_words in (("TINYTEXT",), ("MEDIUMTEXT",), ("LONGTEXT",)):
+                        return my_tt.head_words[0]
+            upper = type_base_upper(bare, self.dialect)
             if self.dialect == Dialect.MYSQL and upper in ("UNSIGNED", "UNSIGNED INTEGER", "UBIGINT"):
                 # CAST(x AS UNSIGNED [INTEGER]) is a BIGINT UNSIGNED (MySQL and MariaDB).
                 return "BIGINT UNSIGNED"
@@ -2612,7 +2763,8 @@ class DialectBaseMixin(MixinHost):
             ):
                 return "INTERVAL" if upper.startswith("INTERVAL") else upper
             if self.dialect == Dialect.POSTGRES and self._is_pg_pseudotype(data_type):
-                return re.sub(r"^PG_CATALOG\.", "", upper)
+                pseudo_tt = parse_type_text(bare, Dialect.POSTGRES)
+                return pseudo_tt.head_words[-1] if pseudo_tt is not None else upper
             return None
 
         def merge(types: Sequence[Optional[str]]) -> Optional[str]:
@@ -2659,7 +2811,7 @@ class DialectBaseMixin(MixinHost):
                     if all(v in ("INET", "CIDR") for v in known):
                         return "INET"
                 if self.dialect == Dialect.POSTGRES and all(value.endswith("[]") for value in known):
-                    elems = [re.sub(r"(?:\[\])+$", "", v).strip() for v in known]
+                    elems = [split_array_suffix(v, Dialect.POSTGRES)[0] for v in known]
                     if all(e == elems[0] for e in elems):
                         return f"{elems[0]}[]"
                     stripped = [_pg_strip_arr_elem_mod(e) for e in elems]
@@ -2680,9 +2832,15 @@ class DialectBaseMixin(MixinHost):
                     def _my_str_w(v: str) -> Optional[Tuple[str, int]]:
                         if v in ("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"):
                             return ("text", {"TINYTEXT": 1, "TEXT": 2, "MEDIUMTEXT": 3, "LONGTEXT": 4}[v])
-                        m_vc = re.fullmatch(r"(VARCHAR|CHAR)\((\d+)\)", v)
-                        if m_vc:
-                            return (m_vc.group(1).lower(), int(m_vc.group(2)))
+                        vc_shape = _simple_type_shape(v, Dialect.MYSQL)
+                        if (
+                            vc_shape is not None
+                            and vc_shape[0] in ("VARCHAR", "CHAR")
+                            and not vc_shape[1]
+                            and vc_shape[2] is not None
+                            and len(vc_shape[2]) == 1
+                        ):
+                            return (vc_shape[0].lower(), vc_shape[2][0])
                         return None
 
                     my_strs = [_my_str_w(v) for v in known]
@@ -2703,13 +2861,13 @@ class DialectBaseMixin(MixinHost):
 
                     my_temps: List[Optional[Tuple[str, int]]] = []
                     for v in known:
-                        m_tp = re.fullmatch(
-                            r"(DATE|TIME|DATETIME|TIMESTAMP)(?:\s*\(\s*(\d+)\s*\))?",
-                            v,
-                        )
+                        tp_shape = _simple_type_shape(v, Dialect.MYSQL)
                         my_temps.append(
-                            (m_tp.group(1), int(m_tp.group(2)) if m_tp.group(2) is not None else 0)
-                            if m_tp
+                            (tp_shape[0], tp_shape[2][0] if tp_shape[2] is not None else 0)
+                            if tp_shape is not None
+                            and tp_shape[0] in ("DATE", "TIME", "DATETIME", "TIMESTAMP")
+                            and not tp_shape[1]
+                            and (tp_shape[2] is None or len(tp_shape[2]) == 1)
                             else None
                         )
                     if all(tp is not None for tp in my_temps):
@@ -3002,7 +3160,7 @@ class DialectBaseMixin(MixinHost):
                             )
                         )
                         if dt_raw:
-                            no_coll = self._PG_COLLATE_TAIL_RE.sub("", dt_raw.strip()).strip()
+                            no_coll = split_trailing_collate(dt_raw, Dialect.POSTGRES)[0]
                             if not no_coll.endswith("[]"):
                                 base_str = _pg_strip_arr_elem_mod(no_coll)
                                 if base_str in ("VARCHAR", "BPCHAR", "NAME"):
@@ -3040,7 +3198,7 @@ class DialectBaseMixin(MixinHost):
                     )
                     if col_def is None or col_def.data_type.strip().endswith("]"):
                         return None
-                    opaque.append(self._PG_COLLATE_TAIL_RE.sub("", col_def.data_type).strip())
+                    opaque.append(split_trailing_collate(col_def.data_type, Dialect.POSTGRES)[0])
                 if opaque and len({o.lower() for o in opaque}) == 1:
                     return f"{opaque[0]}[]"
                 return None
@@ -3506,8 +3664,9 @@ class DialectBaseMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             if literal.args.get("is_string"):
                 return "TEXT"
-            if re.fullmatch(r"[+-]?\d+", text):
-                n = int(text)
+            n_lit = _integer_literal_value(text)
+            if n_lit is not None:
+                n = n_lit
                 if -(2 ** 31) <= n < 2 ** 31:
                     return "INTEGER"
                 return "BIGINT" if -(2 ** 63) <= n < 2 ** 63 else "NUMERIC"
@@ -3515,8 +3674,8 @@ class DialectBaseMixin(MixinHost):
             return "NUMERIC"
         if (
             self.subdialect == EngineSubdialect.MARIADB
-            and re.fullmatch(r"[+-]?\d+", text)
-            and -(2 ** 31) <= int(text) < 2 ** 31
+            and (n_maria := _integer_literal_value(text)) is not None
+            and -(2 ** 31) <= n_maria < 2 ** 31
         ):
             # MariaDB types a small integer literal column as INT (a recursive
             # CTE's `0` seed column is INT; checked natively).
@@ -3542,12 +3701,10 @@ class DialectBaseMixin(MixinHost):
         if kind == "Column":
             col = self._lookup_col_def(node.sql()) or self._lookup_col_def(node.name)
             if col is not None:
-                dt_raw = re.sub(r"\s+COLLATE\s+.*$", "", col.data_type.strip(), flags=re.IGNORECASE)
-                return self._pg_string_result_type_from_name(dt_raw)
+                return self._pg_string_result_type_from_name(col.data_type)
             cte_t = self._infer_cte_or_subquery_col_type(node.name)
             if cte_t is not None:
-                dt_raw = re.sub(r"\s+COLLATE\s+.*$", "", cte_t.strip(), flags=re.IGNORECASE)
-                return self._pg_string_result_type_from_name(dt_raw)
+                return self._pg_string_result_type_from_name(cte_t)
             return "TEXT"
         if kind == "Cast":
             target = node.args.get("to")
@@ -3604,8 +3761,10 @@ class DialectBaseMixin(MixinHost):
 
     @staticmethod
     def _pg_string_result_type_from_name(type_name: str) -> str:
-        clean = re.sub(r"\s+COLLATE\s+.*$", "", type_name.strip(), flags=re.IGNORECASE)
-        base = re.sub(r"\s*\(.*\)\s*$", "", clean.upper()).strip()
+        tt = parse_type_text(type_name.strip(), Dialect.POSTGRES)
+        if tt is None or tt.modifiers or tt.array_dims:
+            return "TEXT"
+        base = tt.name
         if base in ("VARCHAR", "CHARACTER VARYING"):
             return "VARCHAR"
         if base in ("CHAR", "CHARACTER", "BPCHAR", "NCHAR"):
@@ -3615,11 +3774,7 @@ class DialectBaseMixin(MixinHost):
         return "TEXT"
 
     def _pg_split_type_and_collation(self, data_type: str) -> Tuple[str, str]:
-        s = data_type.strip()
-        m = self._PG_COLLATE_TAIL_RE.search(s)
-        if m:
-            return s[: m.start()].strip(), s[m.start() :].rstrip()
-        return s, ""
+        return split_trailing_collate(data_type, Dialect.POSTGRES)
 
     def _pg_cast_expr_to_type(self, expr: str, target_dt: str) -> str:
         type_part, coll_tail = self._pg_split_type_and_collation(target_dt)
@@ -3660,21 +3815,26 @@ class DialectBaseMixin(MixinHost):
     def _pg_canonical_compare_type(self, data_type: str) -> str:
         """Canonicalize a PostgreSQL type string for widened-branch equality checks."""
         type_part, coll_tail = self._pg_split_type_and_collation(data_type)
-        m_arr = re.match(r"^(.*?)((?:\[\])+)$", type_part)
-        arr_suffix = "[]" if m_arr else ""
-        elem = m_arr.group(1).strip() if m_arr else type_part
+        elem, brackets = split_array_suffix(type_part, Dialect.POSTGRES)
+        arr_suffix = "[]" if brackets else ""
         if '"' in elem:
-            low_e = re.sub(r"\s+", " ", elem).strip()
+            low_e = collapse_type_spacing(elem, Dialect.POSTGRES)
             if low_e.lower() in ('"bit"', 'pg_catalog."bit"'):
                 norm_elem = 'pg_catalog."bit"'
             else:
                 norm_elem = low_e
         else:
-            u = re.sub(r"\s+", " ", elem.upper()).strip()
-            m_mod = re.match(r"^([A-Z ]+?)\s*(\([^)]*\))(.*)$", u)
-            if m_mod:
-                base_n = f"{m_mod.group(1).strip()}{m_mod.group(3)}".strip()
-                mod_s = re.sub(r"\s+", "", m_mod.group(2))
+            u = collapse_type_spacing(elem, Dialect.POSTGRES).upper()
+            tt = parse_type_text(u, Dialect.POSTGRES)
+            if (
+                tt is not None
+                and tt.params is not None
+                and tt.flat_params
+                and not tt.qualified
+                and all(w.isascii() and w.isalpha() for w in tt.head_words)
+            ):
+                base_n = f"{' '.join(tt.head_words)}{tt.after_params}".strip()
+                mod_s = "(" + ",".join("".join(u[t.start : t.end + 1] for t in arg) for arg in tt.params) + ")"
             else:
                 base_n, mod_s = u, ""
             alias_map = {
@@ -3712,11 +3872,14 @@ class DialectBaseMixin(MixinHost):
                     mod_s = "(1)"
             norm_elem = f"{canon_base}{mod_s}"
         norm_coll = ""
-        if coll_tail:
-            c_body = re.sub(r"^\s*COLLATE\s+", "", coll_tail.strip(), flags=re.IGNORECASE)
-            c_body = re.sub(r'^(?:"pg_catalog"|pg_catalog)\.', "", c_body, flags=re.IGNORECASE).strip()
-            if c_body and not c_body.startswith('"'):
-                c_body = f'"{c_body.lower()}"'
+        coll_parts = trailing_collation_name(data_type, Dialect.POSTGRES) if coll_tail else None
+        if coll_parts:
+            if len(coll_parts) == 2 and coll_parts[0][1].upper() == "PG_CATALOG":
+                coll_parts = coll_parts[1:]
+            if coll_parts[0][2]:
+                c_body = ".".join(part[0] for part in coll_parts)
+            else:
+                c_body = '"' + ".".join(part[0] for part in coll_parts).lower() + '"'
             norm_coll = f" COLLATE {c_body}"
         return f"{norm_elem}{arr_suffix}{norm_coll}"
 
@@ -3752,9 +3915,7 @@ class DialectBaseMixin(MixinHost):
         from the DOUBLE PRECISION node and is exact)."""
         ranks: Dict[int, int] = {}
         for t, arm in zip(types, arm_ids):
-            base = re.sub(
-                r"\s*\([^)]*\)", "", re.sub(r"\s+", " ", self._pg_split_type_and_collation(t)[0].upper())
-            ).strip()
+            base = type_base_upper(self._pg_split_type_and_collation(t)[0], Dialect.POSTGRES)
             rank = self._PG_NUMERIC_CHAIN_RANK.get(base)
             if rank is None:
                 return  # not a purely numeric column: category rules decide
@@ -4560,7 +4721,7 @@ class DialectBaseMixin(MixinHost):
                 if self.dialect == Dialect.POSTGRES and self._pg_type_supports_collation(ast_inferred):
                     inferred_coll = self._infer_pg_expr_collation(raw_expr)
                     if inferred_coll:
-                        base_no_coll = self._PG_COLLATE_TAIL_RE.sub("", ast_inferred).strip()
+                        base_no_coll = split_trailing_collate(ast_inferred, Dialect.POSTGRES)[0]
                         return f"{base_no_coll}{inferred_coll}"
                 return ast_inferred
             m_coal = re.match(
@@ -4635,7 +4796,7 @@ class DialectBaseMixin(MixinHost):
                 if self.dialect == Dialect.POSTGRES and self._pg_type_supports_collation(compound_t):
                     comp_coll = self._infer_pg_expr_collation(unwrapped_raw)
                     if comp_coll:
-                        base_no_coll = self._PG_COLLATE_TAIL_RE.sub("", compound_t).strip()
+                        base_no_coll = split_trailing_collate(compound_t, Dialect.POSTGRES)[0]
                         return f"{base_no_coll}{comp_coll}"
                 return compound_t
             if self.dialect == Dialect.POSTGRES:
@@ -5206,17 +5367,18 @@ class DialectBaseMixin(MixinHost):
         """
         if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB:
             return arg_type
-        u = re.sub(r"\s+", " ", arg_type.strip().upper())
-        unsigned = " UNSIGNED" if "UNSIGNED" in u else ""
-        base = re.sub(r"\s*\(\d+\)", "", u).replace(" UNSIGNED", "").replace(" ZEROFILL", "").strip()
+        shape = _mysql_int_like_shape(arg_type)
+        if shape is None:
+            return arg_type
+        base, is_unsigned, width = shape
+        unsigned = " UNSIGNED" if is_unsigned else ""
         if base in ("TINYINT", "SMALLINT", "MEDIUMINT", "BOOL", "BOOLEAN"):
             return "INT" + unsigned
         if base in ("INT", "INTEGER"):
             return "BIGINT" + unsigned
         if base == "YEAR":
             return "INT UNSIGNED"
-        bit = re.match(r"^BIT(?:\s*\((\d+)\))?", u)
-        if bit:
+        if base == "BIT":
             # Window MIN/MAX over BIT changed between the measured releases:
             # MySQL 8.4 widens it to an integer, 9.7 keeps BIT (bytes vs int
             # values). Only those release series are known; any other version
@@ -5225,8 +5387,7 @@ class DialectBaseMixin(MixinHost):
             if major_minor == (9, 7):
                 return arg_type
             if major_minor == (8, 4):
-                width = int(bit.group(1) or 1)
-                return "INT UNSIGNED" if width <= 9 else "BIGINT UNSIGNED"
+                return "INT UNSIGNED" if (1 if width is None else width) <= 9 else "BIGINT UNSIGNED"
             raise UnsupportedMaterializedViewError(
                 f"Window MIN/MAX over {arg_type} on MySQL {self.engine_version.label}: its result type "
                 "is only known for MySQL 8.4 (integer) and 9.7 (BIT); this version was not measured."
@@ -5239,18 +5400,26 @@ class DialectBaseMixin(MixinHost):
         (measured on MySQL 8.4/9.7: type 253 with the argument's character
         length; ENUM/SET with the longest member), while the grouped
         aggregate keeps CHAR. Returns None for other types."""
-        u = arg_type.strip()
-        m = re.match(r"(?i)^(?:CHAR|CHARACTER|NCHAR)\s*\(\s*(\d+)\s*\)(.*)$", u)
-        if m:
-            return f"VARCHAR({int(m.group(1))}){m.group(2)}"
-        if re.match(r"(?i)^CHAR(?:ACTER)?\s*$", u):
-            return "VARCHAR(1)"
-        m = re.match(r"(?i)^(ENUM|SET)\s*\((.*)\)\s*$", u, re.S)
-        if m:
-            members = [x.replace("''", "'") for x in re.findall(r"'((?:''|[^'])*)'", m.group(2))]
+        tt = parse_type_text(arg_type.strip(), Dialect.MYSQL)
+        if tt is None or tt.qualified or not tt.plain_head or tt.array_dims:
+            return None
+        if tt.params is None:
+            if tt.words in (("CHAR",), ("CHARACTER",)) and tt.collation is None:
+                return "VARCHAR(1)"
+            return None
+        if len(tt.head_words) != 1:
+            return None
+        name = tt.head_words[0]
+        if name in ("CHAR", "CHARACTER", "NCHAR"):
+            length = tt.param_int(0)
+            if length is None or len(tt.params) != 1:
+                return None
+            return f"VARCHAR({length}){tt.after_params}"
+        if name in ("ENUM", "SET") and not tt.modifiers and tt.collation is None:
+            members = [t.text for arg in tt.params for t in arg if t.token_type == SQLGlotTokenType.STRING]
             if not members:
                 return None
-            if m.group(1).upper() == "ENUM":
+            if name == "ENUM":
                 width = max(len(x) for x in members)
             else:
                 width = sum(len(x) for x in members) + len(members) - 1
@@ -5265,11 +5434,13 @@ class DialectBaseMixin(MixinHost):
         argument type. Unsigned and BIT values keep an unsigned column."""
         if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB:
             return arg_type
-        u = re.sub(r"\s+", " ", arg_type.strip().upper())
-        base = re.sub(r"\s*\(\d+\)", "", u).replace(" UNSIGNED", "").replace(" ZEROFILL", "").strip()
+        shape = _mysql_int_like_shape(arg_type)
+        if shape is None:
+            return arg_type
+        base, unsigned, _width = shape
         if base in ("TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "BOOL", "BOOLEAN", "YEAR"):
-            return "BIGINT UNSIGNED" if "UNSIGNED" in u else "BIGINT"
-        if base.startswith("BIT"):
+            return "BIGINT UNSIGNED" if unsigned else "BIGINT"
+        if base == "BIT":
             return "BIGINT UNSIGNED"
         return arg_type
 
@@ -5364,12 +5535,6 @@ class DialectBaseMixin(MixinHost):
             return bool(next(iter(sources.values())))
         return False
 
-    _PG_COLLATE_TAIL_RE = re.compile(
-        r'\s+COLLATE\s+(?:(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)\.)?'
-        r'(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)\s*$',
-        re.IGNORECASE,
-    )
-
     def _extract_pg_explicit_collation(self, expr: Optional[str]) -> Optional[str]:
         """Return ``' COLLATE <coll>'`` when ``expr`` has a top-level PostgreSQL COLLATE clause."""
         if self.dialect != Dialect.POSTGRES or not expr or not expr.strip():
@@ -5412,18 +5577,16 @@ class DialectBaseMixin(MixinHost):
 
         def _norm_coll_key(coll_clause: str) -> str:
             # Normalize pg_catalog."C" vs "C" for consistency comparison.
-            body = re.sub(r"^\s*COLLATE\s+", "", coll_clause.strip(), flags=re.IGNORECASE)
-            body = re.sub(r"^(?:pg_catalog\.)", "", body, flags=re.IGNORECASE)
-            return body.strip()
+            return _pg_collation_key(coll_clause)
 
         def _extract_from_dt(dt: Optional[str]) -> Optional[str]:
             if not dt:
                 return None
-            m = self._PG_COLLATE_TAIL_RE.search(dt.strip())
-            if m:
-                return m.group(0).rstrip()
-            elem_no_br = re.sub(r"(?:\[\])+$", "", dt.strip()).strip()
-            base_u = re.sub(r"\s*\([^)]*\)", "", elem_no_br.upper()).strip()
+            coll_tail = split_trailing_collate(dt, Dialect.POSTGRES)[1]
+            if coll_tail:
+                return coll_tail
+            elem_no_br = split_array_suffix(dt, Dialect.POSTGRES)[0]
+            base_u = type_base_upper(elem_no_br, Dialect.POSTGRES)
             if base_u == "NAME":
                 return ' COLLATE "C"'
             return None
@@ -5526,10 +5689,18 @@ class DialectBaseMixin(MixinHost):
         arrays thereof) cannot appear bare in ORDER BY; cast via ROW(...)::text."""
         if self.dialect != Dialect.POSTGRES or not col_type:
             return str(pos)
-        clean = self._PG_COLLATE_TAIL_RE.sub("", col_type.strip()).strip()
-        clean = re.sub(r"(?:\[\])+$", "", clean).strip()
-        base = re.sub(r"\s*\([^)]*\)", "", re.sub(r"\s+", " ", clean.upper())).strip()
-        base = re.sub(r"^PG_CATALOG\.", "", base)
+        clean = split_array_suffix(split_trailing_collate(col_type, Dialect.POSTGRES)[0], Dialect.POSTGRES)[0]
+        tt = parse_type_text(clean, Dialect.POSTGRES)
+        head = tt.head_tokens if tt is not None else ()
+        if (
+            len(head) > 2
+            and head[0].token_type != SQLGlotTokenType.IDENTIFIER
+            and head[0].text.upper() == "PG_CATALOG"
+            and head[1].token_type == SQLGlotTokenType.DOT
+            and head[1].start == head[0].end + 1 == head[2].start - 1
+        ):
+            clean = clean[head[1].end + 1 :]
+        base = type_base_upper(clean, Dialect.POSTGRES)
         if base in (
             "JSON",
             "XML",
@@ -5555,10 +5726,9 @@ class DialectBaseMixin(MixinHost):
     @classmethod
     def _pg_type_supports_collation(cls, data_type: str) -> bool:
         """Whether a PostgreSQL storage type accepts a column-level COLLATE clause."""
-        clean = cls._PG_COLLATE_TAIL_RE.sub("", data_type.strip()).strip()
-        m_arr = re.match(r"^(.*?)((?:\[\])+)$", clean)
-        elem = m_arr.group(1).strip() if m_arr else clean
-        base = re.sub(r"\s*\([^)]*\)", "", re.sub(r"\s+", " ", elem.upper())).strip()
+        clean = split_trailing_collate(data_type, Dialect.POSTGRES)[0]
+        elem = split_array_suffix(clean, Dialect.POSTGRES)[0]
+        base = type_base_upper(elem, Dialect.POSTGRES)
         return base in (
             "TEXT",
             "VARCHAR",
@@ -5580,10 +5750,10 @@ class DialectBaseMixin(MixinHost):
         Fixed-scale ``NUMERIC(p, s)`` and fixed-width ``CHAR(n)`` return False."""
         if not data_type or not data_type.strip():
             return False
-        clean = cls._PG_COLLATE_TAIL_RE.sub("", data_type.strip()).strip()
-        is_array = clean.endswith("[]")
-        elem = re.sub(r"(?:\[\])+$", "", clean).strip()
-        dt_u = re.sub(r"\s+", " ", elem.upper())
+        clean = split_trailing_collate(data_type, Dialect.POSTGRES)[0]
+        elem, brackets = split_array_suffix(clean, Dialect.POSTGRES)
+        is_array = bool(brackets)
+        dt_u = collapse_type_spacing(elem, Dialect.POSTGRES).upper()
         # PostgreSQL 15 format_type('bpchar[]', -1) returns 'character[]'.
         return dt_u in ("NUMERIC", "DECIMAL", "DEC", "NUMRANGE", "NUMMULTIRANGE", "BPCHAR") or (
             is_array and dt_u == "CHARACTER"
@@ -5627,14 +5797,7 @@ class DialectBaseMixin(MixinHost):
             arg_type = self._mysql_derived_minmax_type(arg_type)
         if self.dialect != Dialect.POSTGRES:
             return arg_type
-        s_raw = arg_type.strip()
-        m_coll = self._PG_COLLATE_TAIL_RE.search(s_raw)
-        if m_coll:
-            type_part = s_raw[: m_coll.start()].strip()
-            coll_tail = s_raw[m_coll.start() :].rstrip()
-        else:
-            type_part = s_raw
-            coll_tail = ""
+        type_part, coll_tail = split_trailing_collate(arg_type, Dialect.POSTGRES)
         explicit_coll = self._extract_pg_explicit_collation(arg_expr)
         if explicit_coll:
             coll_tail = explicit_coll
@@ -5642,13 +5805,11 @@ class DialectBaseMixin(MixinHost):
             inferred_coll = self._infer_pg_expr_collation(arg_expr)
             if inferred_coll:
                 coll_tail = inferred_coll
-        m_arr = re.match(r"^(.*?)((?:\[\])+)$", type_part)
-        if m_arr:
-            elem_raw, brackets = m_arr.group(1).strip(), m_arr.group(2)
-            if '"' in elem_raw:
+        elem_raw, brackets = split_array_suffix(type_part, Dialect.POSTGRES)
+        if brackets:
+            if has_quoted_identifier(elem_raw, Dialect.POSTGRES):
                 return f"{elem_raw}{brackets}{coll_tail}"
-            elem_u = re.sub(r"\s+", " ", elem_raw.upper())
-            elem_base = re.sub(r"\s*\([^)]*\)", "", elem_u).strip()
+            elem_base = type_base_upper(elem_raw, Dialect.POSTGRES)
             # PostgreSQL MIN/MAX(anyarray) is polymorphic over the array type
             # and drops element typmods (e.g. VARCHAR(20)[] -> VARCHAR[],
             # CHAR(3)[] -> BPCHAR[], NUMERIC(10,2)[] -> NUMERIC[]).
@@ -5677,8 +5838,7 @@ class DialectBaseMixin(MixinHost):
             if elem_base.startswith("INTERVAL"):
                 return f"INTERVAL{brackets}"
             return f"{type_part}{coll_tail}" if coll_tail and self._pg_type_supports_collation(type_part) else type_part
-        u = re.sub(r"\s+", " ", type_part.upper())
-        base = re.sub(r"\s*\([^)]*\)", "", u).strip()
+        base = type_base_upper(type_part, Dialect.POSTGRES)
         if base in ("NUMERIC", "DECIMAL", "DEC"):
             return "NUMERIC"
         if base == "NAME":
@@ -6008,16 +6168,12 @@ class DialectBaseMixin(MixinHost):
     @classmethod
     def _is_strict_integer_type(cls, data_type: str) -> bool:
         """True only for exact integer column types (never INTERVAL, POINT, arrays, or ranges)."""
-        dt = re.sub(r"\s+", " ", (data_type or "").strip().upper())
-        if not dt:
+        shape = _simple_type_shape((data_type or "").upper(), Dialect.SQLITE)
+        if shape is None or (shape[2] is not None and len(shape[2]) != 1):
             return False
-        m = re.match(
-            r"^([A-Z0-9_]+)(?:\s*\(\s*\d+\s*\))?(?:\s+(?:UNSIGNED|SIGNED|ZEROFILL))*$",
-            dt,
-        )
-        if not m:
+        if any(w not in ("UNSIGNED", "SIGNED", "ZEROFILL") for w in shape[1]):
             return False
-        return m.group(1) in cls._STRICT_INT_BASE_TYPES
+        return shape[0] in cls._STRICT_INT_BASE_TYPES
 
     def _is_implicit_sqlite_rowid(self, col_name: Optional[str]) -> bool:
         if self.dialect != Dialect.SQLITE or not col_name:

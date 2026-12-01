@@ -311,8 +311,8 @@ MUTANTS = (
     Mutant(
         name="pg-minmax-drops-collation-on-varchar",
         source_path="matview/dialects/base.py",
-        original="        m_coll = self._PG_COLLATE_TAIL_RE.search(s_raw)",
-        replacement="        m_coll = None",
+        original="        type_part, coll_tail = split_trailing_collate(arg_type, Dialect.POSTGRES)",
+        replacement="        type_part, coll_tail = arg_type.strip(), \"\"",
         target_test=(
             "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
             "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
@@ -791,8 +791,8 @@ MUTANTS = (
     Mutant(
         name="mysql-ast-expr-drops-temporal-fsp",
         source_path="matview/dialects/base.py",
-        original='            if self.dialect == Dialect.MYSQL:\n                m_my_temp = re.fullmatch(\n                    r"(TIME|DATETIME|TIMESTAMP)(?:\\s*\\(\\s*(\\d+)\\s*\\))?",\n                    bare.strip(),\n                )',
-        replacement='            if False and self.dialect == Dialect.MYSQL:\n                m_my_temp = re.fullmatch(\n                    r"(TIME|DATETIME|TIMESTAMP)(?:\\s*\\(\\s*(\\d+)\\s*\\))?",\n                    bare.strip(),\n                )',
+        original='            if self.dialect == Dialect.MYSQL:\n                my_tt = parse_type_text(bare, Dialect.MYSQL)',
+        replacement='            if False and self.dialect == Dialect.MYSQL:\n                my_tt = parse_type_text(bare, Dialect.MYSQL)',
         target_test=(
             "test_native_result_types.MySQLPlannedResultTypeTests."
             "test_temporal_precision_introspection_and_expression_types"
