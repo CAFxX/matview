@@ -1478,6 +1478,34 @@ def parse_table_schema(
                     )
                 )
 
+        for ix_node in schema_node.find_all(sqlglot_exp.IndexColumnConstraint):
+            ix_kind = str(ix_node.args.get("kind") or "").strip().upper()
+            if ix_kind in ("FULLTEXT", "SPATIAL"):
+                continue
+            ix_exprs = list(ix_node.expressions or ())
+            ix_cols_list: List[str] = []
+            valid_btree = True
+            for c in ix_exprs:
+                inner_c = c.this if isinstance(c, sqlglot_exp.Ordered) else c
+                if isinstance(inner_c, sqlglot_exp.ColumnPrefix):
+                    valid_btree = False
+                    break
+                if isinstance(inner_c, (sqlglot_exp.Column, sqlglot_exp.Identifier)) and inner_c.name:
+                    ix_cols_list.append(inner_c.name)
+                else:
+                    valid_btree = False
+                    break
+            if valid_btree and ix_cols_list:
+                ix_name = ix_node.name or f"idx_{table_name}_{'_'.join(ix_cols_list)}"
+                inline_indexes.append(
+                    TableIndexDef(
+                        name=ix_name,
+                        table_name=table_name,
+                        columns=tuple(ix_cols_list),
+                        unique=False,
+                    )
+                )
+
         without_rowid = False
         strict = False
         is_partitioned = bool(re.search(r"\bPARTITION\s+BY\b", _strip_sql_comments(raw_stmt_s), re.IGNORECASE))

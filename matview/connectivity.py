@@ -948,14 +948,26 @@ def introspect_schemas_with_sqlalchemy(
                 gen_info = pg_gen_cols.get((t_name.lower(), c_name.lower()))
                 if gen_info is not None and gen_info[2]:
                     c_type = gen_info[2]
+                sa_computed = col.get("computed") if isinstance(col, dict) else None
+                is_generated = gen_info is not None or bool(sa_computed)
+                is_gen_virtual = (
+                    (gen_info is not None and gen_info[0] == "v")
+                    if gen_info is not None
+                    else (bool(sa_computed) and not bool(sa_computed.get("persisted", False)) if isinstance(sa_computed, dict) else False)
+                )
+                gen_expr_val = (
+                    gen_info[1]
+                    if gen_info is not None
+                    else (str(sa_computed.get("sqltext")) if isinstance(sa_computed, dict) and sa_computed.get("sqltext") else None)
+                )
                 col_defs[c_name] = ColumnDef(
                     name=c_name,
                     data_type=c_type,
                     not_null=is_notnull,
                     primary_key=is_pk,
-                    generated=gen_info is not None,
-                    generated_virtual=(gen_info is not None and gen_info[0] == "v"),
-                    generation_expr=(gen_info[1] if gen_info is not None else None),
+                    generated=is_generated,
+                    generated_virtual=is_gen_virtual,
+                    generation_expr=gen_expr_val,
                 )
 
             fk_actions: List[str] = []
@@ -1562,7 +1574,7 @@ def introspect_database_schemas(
         cur.execute(
             """
             SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, c.column_key, c.column_type,
-                   c.collation_name
+                   c.collation_name, c.generation_expression, c.extra
             FROM information_schema.columns c
             JOIN information_schema.tables t
               ON c.table_schema = t.table_schema AND c.table_name = t.table_name
@@ -1606,11 +1618,18 @@ def introspect_database_schemas(
                 dt_up = f"{dt_up}{col_type[col_type.index('('):]}"
             is_pk = col_key.upper() == "PRI"
             coll_name = _dec(row[6]) if len(row) > 6 and row[6] is not None else None
+            gen_expr_raw = _dec(row[7]).strip() if len(row) > 7 and row[7] is not None else ""
+            extra_up = _dec(row[8]).upper() if len(row) > 8 and row[8] is not None else ""
+            is_gen = bool(gen_expr_raw) or ("GENERATED" in extra_up)
+            is_gen_virt = is_gen and ("VIRTUAL" in extra_up)
             grouped_my.setdefault(t_name, {})[c_name] = ColumnDef(
                 name=c_name,
                 data_type=dt_up,
                 not_null=(str(is_null).upper() == "NO") or is_pk,
                 primary_key=is_pk,
+                generated=is_gen,
+                generated_virtual=is_gen_virt,
+                generation_expr=gen_expr_raw or None,
                 collation=coll_name.upper() if coll_name else None,
             )
         my_pk_by_table: Dict[str, List[str]] = {}

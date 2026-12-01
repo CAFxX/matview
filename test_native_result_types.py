@@ -370,7 +370,9 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
 
     SCHEMA = (
         "CREATE TABLE ik (id INT PRIMARY KEY, i INT, s SMALLINT, b BIGINT, "
-        "ti TINYINT, mi MEDIUMINT, u INT UNSIGNED, su SMALLINT UNSIGNED);"
+        "ti TINYINT, mi MEDIUMINT, u INT UNSIGNED, su SMALLINT UNSIGNED, "
+        "tu TINYINT UNSIGNED, mu MEDIUMINT UNSIGNED, bu BIGINT UNSIGNED, "
+        "sz SMALLINT UNSIGNED ZEROFILL, bl BOOL);"
     )
 
     def _key_type(self, dialect: str, select_tail: str, expr: str) -> str:
@@ -382,25 +384,309 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
             dialect=dialect,
             ignore_limitations=True,
         )
-        match = re.search(r'(?im)^\s*[\x60"]?k[\x60"]?\s+([A-Z]+(?:\s+UNSIGNED)?)\b', plan.backing_table_ddl)
+        match = re.search(
+            r'(?im)^\s*[\x60"]?k[\x60"]?\s+([A-Z]+(?:\(\d+(?:,\s*\d+)?\))?(?:\s+UNSIGNED)?)',
+            plan.backing_table_ddl,
+        )
         self.assertIsNotNone(match, plan.backing_table_ddl)
         assert match is not None
         return match.group(1)
 
     def test_grouped_integer_arithmetic_follows_the_length_rule(self) -> None:
-        # Display length below 10 characters => INT, else BIGINT (natively
-        # verified in test_mysql_group_key_integer_type_matches_the_length_model);
-        # shapes outside the verified subset stay BIGINT (never a wrong INT).
+        import re
+
+        # Exact MySQL 8.4/9.7 GROUP BY key length/signedness/conditional/NULL
+        # rules (verified natively against MySQL 8.4/9.7 in
+        # test_mysql_group_key_integer_type_matches_the_length_model).
         cases = {
-            "s % 2": "INT", "ti % 2": "INT", "mi % 2": "INT", "s + s": "INT", "s - s": "INT", "s * 2": "INT",
-            "su + su": "INT", "(s + s) % 3": "INT", "s DIV 2": "INT", "s + 123456": "INT",
-            "i % 3": "BIGINT", "s * s": "BIGINT", "mi + mi": "BIGINT", "i + 1": "BIGINT", "b % 2": "BIGINT",
-            "-s": "BIGINT", "su + s": "BIGINT", "(u + u) % 3": "BIGINT",
+            "s % 2": "INT",
+            "ti % 2": "INT",
+            "mi % 2": "INT",
+            "s + s": "INT",
+            "s - s": "INT",
+            "s * 2": "INT",
+            "su + su": "INT UNSIGNED",
+            "su + s": "INT UNSIGNED",
+            "mi + tu": "INT UNSIGNED",
+            "s - su": "INT UNSIGNED",
+            "sz + sz": "INT UNSIGNED",
+            "-s": "INT",
+            "-mi": "INT",
+            "-i": "BIGINT",
+            "(s + s) % 3": "INT",
+            "(su + su) % 3": "INT UNSIGNED",
+            "(mu + mu) % 3": "BIGINT UNSIGNED",
+            "(u + u) % 3": "BIGINT UNSIGNED",
+            "s DIV 2": "INT",
+            "s DIV su": "INT UNSIGNED",
+            "bu DIV 1": "BIGINT UNSIGNED",
+            "s DIV NULL": "INT",
+            "bu DIV NULL": "BIGINT UNSIGNED",
+            "s + 123456": "INT",
+            "i % 3": "BIGINT",
+            "s * s": "BIGINT",
+            "mi + mi": "BIGINT",
+            "i + 1": "BIGINT",
+            "b % 2": "BIGINT",
+            "s + NULL": "DOUBLE",
+            "ti * NULL": "DOUBLE",
+            "s % NULL": "DOUBLE",
+            "ABS(s)": "INT",
+            "ABS(su)": "INT UNSIGNED",
+            "ABS(mi)": "INT",
+            "ABS(i)": "BIGINT",
+            "ABS(bu)": "BIGINT UNSIGNED",
+            "ABS(100)": "BIGINT",
+            "COALESCE(s, 0)": "INT",
+            "COALESCE(su, 0)": "INT",
+            "COALESCE(i, 0)": "BIGINT",
+            "COALESCE(s, su)": "INT",
+            "COALESCE(bu, 0)": "DECIMAL(20, 0)",
+            "COALESCE(s, 123456789)": "BIGINT",
+            "COALESCE(su, 123456789)": "BIGINT",
+            "COALESCE(ti, 100000000)": "BIGINT",
+            "COALESCE(s, 99999999)": "INT",
+            "COALESCE(s, 99999999) + 1": "BIGINT",
+            "COALESCE(ti, 123456) * 100": "BIGINT",
+            "COALESCE(s, ABS(su))": "DECIMAL(5, 0)",
+            "COALESCE(i, su + 1)": "DECIMAL(10, 0)",
+            "COALESCE(b, su + 1)": "DECIMAL(19, 0)",
+            "COALESCE(bu, 0) % 7": "DECIMAL(20, 0)",
+            "-COALESCE(bu, 0)": "DECIMAL(20, 0)",
+            "ABS(COALESCE(bu, 0))": "DECIMAL(20, 0)",
+            "COALESCE(CAST(s AS UNSIGNED), 0)": "DECIMAL(21, 0)",
+            "COALESCE(CAST(s AS SIGNED), bu)": "DECIMAL(20, 0)",
+            "CAST(s AS UNSIGNED) DIV 1": "BIGINT UNSIGNED",
+            "CAST(s AS UNSIGNED) + 1": "BIGINT UNSIGNED",
+            "CAST(s AS UNSIGNED) + NULL": "DOUBLE",
+            "-(-s)": "INT",
+            "-(-mi)": "INT",
+            "-(-i)": "BIGINT",
+            "s + -(-1)": "DECIMAL(6, 0)",
+            "s + -9223372036854775809": "DECIMAL(20, 0)",
+            "s + -9223372036854775808": "BIGINT",
+            "s + (-NULL)": "DOUBLE",
+            "s + ABS(NULL)": "DOUBLE",
+            "NULL DIV s": "INT",
+            "NULL DIV su": "INT UNSIGNED",
+            "s DIV 1.5": "INT",
+            "su DIV 1.5": "INT UNSIGNED",
+            "bl + bl": "INT",
+            "COALESCE(bl, 0)": "INT",
+            "COALESCE(7, (7 - 100))": "BIGINT",
+            "(123456 * COALESCE((mu + 100), (i + ti)))": "DECIMAL(17, 0)",
+            "IFNULL(s, 0)": "INT",
+            "IF(s > 0, s, 0)": "INT",
+            "CASE WHEN s > 0 THEN s ELSE 0 END": "INT",
+            "GREATEST(ti, s)": "INT",
+            "LEAST(s, su)": "INT",
         }
         for dialect in ("mysql:8.4", "mysql:9.7"):
             for expr, expected_type in cases.items():
                 with self.subTest(dialect=dialect, expr=expr):
                     self.assertEqual(self._key_type(dialect, f"GROUP BY {expr}", expr), expected_type)
+
+        # Plain projections keep BIGINT [UNSIGNED] on MySQL, DOUBLE for NULL arithmetic,
+        # DECIMAL(p, 0) for signed+unsigned64 conditionals, and narrow column types for
+        # column-only conditionals (never VARCHAR(255) or signed BIGINT overflow).
+        for dialect in ("mysql:8.4", "mysql:9.7"):
+            for expr, expected_type in (
+                ("bu DIV 1", "BIGINT UNSIGNED"),
+                ("ABS(bu)", "BIGINT UNSIGNED"),
+                ("s + NULL", "DOUBLE"),
+                ("s + su", "BIGINT UNSIGNED"),
+                ("COALESCE(bu, 0)", "DECIMAL(20, 0)"),
+                ("COALESCE(0, bu)", "DECIMAL(20, 0)"),
+                ("COALESCE(b, bu)", "DECIMAL(20, 0)"),
+                ("COALESCE(s, bu)", "DECIMAL(20, 0)"),
+                ("LEAST(s, su)", "MEDIUMINT"),
+                ("CAST(s AS UNSIGNED) DIV 1", "BIGINT UNSIGNED"),
+                ("COALESCE(CAST(s AS UNSIGNED), 0)", "DECIMAL(21, 0)"),
+            ):
+                with self.subTest(dialect=dialect, plain_expr=expr):
+                    plan = generate_materialized_view(
+                        self.SCHEMA,
+                        f"CREATE VIEW v AS SELECT id, {expr} AS k FROM ik;",
+                        dialect=dialect,
+                        ignore_limitations=True,
+                    )
+                    m = re.search(
+                        r'(?im)^\s*[\x60"]?k[\x60"]?\s+([A-Z]+(?:\(\d+(?:,\s*\d+)?\))?(?:\s+UNSIGNED)?)',
+                        plan.backing_table_ddl,
+                    )
+                    self.assertIsNotNone(m, plan.backing_table_ddl)
+                    assert m is not None
+                    self.assertEqual(m.group(1), expected_type)
+
+            # SELECT DISTINCT uses the same temp-table typing as GROUP BY.
+            for expr, expected_type in (
+                ("s + s", "INT"),
+                ("COALESCE(bu, 0)", "DECIMAL(20, 0)"),
+            ):
+                with self.subTest(dialect=dialect, distinct_expr=expr):
+                    plan = generate_materialized_view(
+                        self.SCHEMA,
+                        f"CREATE VIEW v AS SELECT DISTINCT {expr} AS k FROM ik;",
+                        dialect=dialect,
+                        ignore_limitations=True,
+                    )
+                    m = re.search(
+                        r'(?im)^\s*[\x60"]?k[\x60"]?\s+([A-Z]+(?:\(\d+(?:,\s*\d+)?\))?(?:\s+UNSIGNED)?)',
+                        plan.backing_table_ddl,
+                    )
+                    self.assertIsNotNone(m, plan.backing_table_ddl)
+                    assert m is not None
+                    self.assertEqual(m.group(1), expected_type)
+
+            # Qualifier/paren normalization in GROUP BY matching and CTE column shadowing.
+            with self.subTest(dialect=dialect, case="qualified_select_unqualified_groupby"):
+                plan = generate_materialized_view(
+                    self.SCHEMA,
+                    "CREATE VIEW v AS SELECT ik.s + ik.s AS k, COUNT(*) AS c FROM ik GROUP BY s + s;",
+                    dialect=dialect,
+                    ignore_limitations=True,
+                )
+                self.assertRegex(plan.backing_table_ddl, r'(?im)^\s*[\x60"]?k[\x60"]?\s+INT\b')
+            with self.subTest(dialect=dialect, case="cte_shadows_narrow_base_col"):
+                plan = generate_materialized_view(
+                    self.SCHEMA,
+                    "CREATE VIEW v AS WITH c AS (SELECT id, b AS s FROM ik) "
+                    "SELECT c.s + 1 AS k, COUNT(*) AS cnt FROM c JOIN ik g ON g.id = c.id GROUP BY c.s + 1;",
+                    dialect=dialect,
+                    ignore_limitations=True,
+                )
+                self.assertRegex(plan.backing_table_ddl, r'(?im)^\s*[\x60"]?k[\x60"]?\s+BIGINT\b')
+
+        for expr, expected_type in (
+            ("mi + tu", "INT UNSIGNED"),
+            ("(mu + mu) % 3", "INT UNSIGNED"),
+            ("-mi", "BIGINT"),
+            ("-(-i)", "BIGINT"),
+            ("s + -(-1)", "INT"),
+            ("bu DIV 1", "BIGINT UNSIGNED"),
+            ("CAST(s AS UNSIGNED) DIV 1", "BIGINT UNSIGNED"),
+            ("COALESCE(CAST(s AS UNSIGNED), 0)", "DECIMAL(20, 0)"),
+            ("s + NULL", "DOUBLE"),
+            ("ABS(s)", "INT"),
+            ("ABS(bu)", "BIGINT UNSIGNED"),
+            ("COALESCE(bu, 0)", "DECIMAL(20, 0)"),
+            ("-COALESCE(bu, 0)", "DECIMAL(21, 0)"),
+            ("bl + bl", "INT"),
+        ):
+            with self.subTest(dialect="mariadb:11.8", expr=expr):
+                self.assertEqual(self._key_type("mariadb:11.8", f"GROUP BY {expr}", expr), expected_type)
+
+    def test_mysql_generated_index_key_diagnostic_offline(self) -> None:
+        """MySQL registration must emit MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT
+        when a source table has an index on a generated column whose expression
+        matches a grouped integer key narrowed to INT, and stay silent otherwise."""
+        import warnings
+        from matview.diagnostics import (
+            MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
+            MatviewDiagnosticWarning,
+        )
+
+        schema = (
+            "CREATE TABLE gk ("
+            "id INT PRIMARY KEY, "
+            "s SMALLINT NOT NULL, "
+            "i INT NOT NULL, "
+            "g_s_mod INT GENERATED ALWAYS AS (s % 2) STORED, "
+            "g_paren INT GENERATED ALWAYS AS (((`s` + `s`) % 3)) STORED, "
+            "g_neg INT GENERATED ALWAYS AS ((-(`s`))) STORED, "
+            "g_unindexed INT GENERATED ALWAYS AS (s + s) STORED, "
+            "g_big INT GENERATED ALWAYS AS (i % 2) STORED, "
+            "KEY idx_s_mod (g_s_mod), "
+            "KEY idx_paren (g_paren), "
+            "KEY idx_neg (g_neg), "
+            "KEY idx_big (g_big)"
+            ") ENGINE=InnoDB;"
+        )
+        # 1. Matching indexed generated columns on MySQL 8.4/9.7 (including
+        #    MySQL-formatted inner parens / backticks and qualified keys) emit diagnostic + warning.
+        for dialect in ("mysql:8.4", "mysql:9.7"):
+            for view_sql, exp_col, exp_ix in (
+                ("CREATE VIEW v_hit AS SELECT gk.s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY gk.s % 2;", "g_s_mod", "idx_s_mod"),
+                ("CREATE VIEW v_par AS SELECT (gk.s + gk.s) % 3 AS k, COUNT(*) AS c FROM gk GROUP BY (gk.s + gk.s) % 3;", "g_paren", "idx_paren"),
+                ("CREATE VIEW v_neg AS SELECT -s AS k, COUNT(*) AS c FROM gk GROUP BY -s;", "g_neg", "idx_neg"),
+            ):
+                with self.subTest(dialect=dialect, exp_col=exp_col):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", MatviewDiagnosticWarning)
+                        plan = generate_materialized_view(
+                            schema, view_sql, dialect=dialect, ignore_limitations=True,
+                        )
+                    diags = [
+                        d for d in plan.strategy_diagnostics
+                        if d.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT
+                    ]
+                    self.assertEqual(len(diags), 1, plan.strategy_diagnostics)
+                    self.assertEqual(diags[0].details.get("generated_column"), exp_col)
+                    self.assertEqual(diags[0].details.get("index"), exp_ix)
+                    self.assertTrue(
+                        any(
+                            isinstance(w.message, MatviewDiagnosticWarning)
+                            and w.message.diagnostic.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT
+                            for w in caught
+                        )
+                    )
+
+        # 2. Must NOT fire for: unindexed generated column, precedence-different expression
+        #    (s + s % 3 != (s + s) % 3), BIGINT key, plain projection, or MariaDB.
+        silent_cases = (
+            ("mysql:8.4", "CREATE VIEW v_unidx AS SELECT s + s AS k, COUNT(*) AS c FROM gk GROUP BY s + s;"),
+            ("mysql:8.4", "CREATE VIEW v_prec AS SELECT s + s % 3 AS k, COUNT(*) AS c FROM gk GROUP BY s + s % 3;"),
+            ("mysql:8.4", "CREATE VIEW v_big AS SELECT i % 2 AS k, COUNT(*) AS c FROM gk GROUP BY i % 2;"),
+            ("mysql:8.4", "CREATE VIEW v_plain AS SELECT id, s % 2 AS k FROM gk;"),
+            ("mariadb:11.8", "CREATE VIEW v_mdb AS SELECT s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY s % 2;"),
+        )
+        for dialect, view_sql in silent_cases:
+            with self.subTest(dialect=dialect, view_sql=view_sql):
+                plan = generate_materialized_view(
+                    schema, view_sql, dialect=dialect, ignore_limitations=True
+                )
+                diags = [
+                    d for d in plan.strategy_diagnostics
+                    if d.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT
+                ]
+                self.assertEqual(diags, [])
+
+        # 3. Multi-table join must not conflate t1.s % 2 with t2's generated column s % 2.
+        join_schema = (
+            "CREATE TABLE t1 (id INT PRIMARY KEY, s SMALLINT NOT NULL) ENGINE=InnoDB;"
+            "CREATE TABLE t2 (id INT PRIMARY KEY, s SMALLINT NOT NULL, "
+            "g_s_mod INT GENERATED ALWAYS AS (s % 2) STORED, KEY idx_t2 (g_s_mod)) ENGINE=InnoDB;"
+        )
+        plan_j = generate_materialized_view(
+            join_schema,
+            "CREATE VIEW v_j AS SELECT t1.s % 2 AS k, COUNT(*) AS c FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.s % 2;",
+            dialect="mysql:8.4",
+            ignore_limitations=True,
+        )
+        self.assertEqual(
+            [d for d in plan_j.strategy_diagnostics if d.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT],
+            [],
+        )
+
+        # 4. FULLTEXT and prefix inline indexes must NOT be parsed as plain B-tree
+        #    indexes (must not suppress MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX).
+        from matview import EngineLimitationError
+
+        for idx_def in ("FULLTEXT KEY ft_v (v)", "KEY pfx_v (v(10))"):
+            with self.subTest(idx_def=idx_def):
+                ft_schema = (
+                    f"CREATE TABLE ft_t (id INT PRIMARY KEY, v VARCHAR(100) NOT NULL, "
+                    f"f DOUBLE NOT NULL, {idx_def}) ENGINE=InnoDB;"
+                )
+                with self.assertRaises(EngineLimitationError) as ctx:
+                    generate_materialized_view(
+                        ft_schema,
+                        "CREATE VIEW v_ft AS SELECT v, SUM(f) AS s FROM ft_t GROUP BY v;",
+                        dialect="mysql:8.4",
+                        accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"],
+                        ignore_limitations=True,
+                    )
+                self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", str(ctx.exception))
 
     def test_unsigned_casts_and_div_are_never_stored_as_strings(self) -> None:
         # CAST(x AS UNSIGNED) and DIV over unsigned columns used to fall through
@@ -831,39 +1117,61 @@ class NativeResultTypeTests(unittest.TestCase):
         return failures
 
     def test_mysql_group_key_integer_type_matches_the_length_model(self) -> None:
-        """Generated integer arithmetic group keys: the type the compiler stores
-        must equal the wire type MySQL sends for the live GROUP BY query, for
-        every expression inside the verified subset; expressions outside it
-        must fall back to the conservative BIGINT (documented gap in TODO.md,
-        never a wrong INT). One table, one compile, one query: all expressions
-        are keys of the same views."""
+        """Generated integer arithmetic, conditional, NULL, and ZEROFILL group keys:
+        the type and signedness the compiler stores must equal the wire type
+        MySQL sends for the live GROUP BY query with zero mismatches and zero
+        conservative fallbacks across the full modeled subset."""
         import random
         import re
 
         mysql_engines = [(engine, dsn) for engine, dsn in _native_engines() if engine == Dialect.MYSQL]
         if not mysql_engines:
             self.skipTest("set MYSQL_DSN for native MySQL GROUP BY result-type tests")
-        cols = ["ti", "tu", "s", "su", "mi", "mu", "i", "iu", "b", "bu"]
+        cols = ["ti", "tu", "s", "su", "mi", "mu", "i", "iu", "b", "bu", "tz", "sz", "mz"]
         decl = {"ti": "TINYINT", "tu": "TINYINT UNSIGNED", "s": "SMALLINT", "su": "SMALLINT UNSIGNED",
                 "mi": "MEDIUMINT", "mu": "MEDIUMINT UNSIGNED", "i": "INT", "iu": "INT UNSIGNED",
-                "b": "BIGINT", "bu": "BIGINT UNSIGNED"}
+                "b": "BIGINT", "bu": "BIGINT UNSIGNED",
+                "tz": "TINYINT UNSIGNED ZEROFILL", "sz": "SMALLINT UNSIGNED ZEROFILL",
+                "mz": "MEDIUMINT UNSIGNED ZEROFILL"}
         rng = random.Random(20261123)
 
         def gen(depth: int) -> str:
             if depth == 0 or rng.random() < 0.3:
                 return rng.choice(cols) if rng.random() < 0.75 else str(rng.choice([1, 2, 7, 100, 123456]))
+            r = rng.random()
+            if r < 0.12:
+                return f"ABS({gen(depth - 1)})"
+            if r < 0.24:
+                return f"COALESCE({gen(depth - 1)}, {gen(depth - 1)})"
             op = rng.choice(["+", "-", "*", "%", "+", "-"])
             return f"({gen(depth - 1)} {op} {gen(depth - 1)})"
 
-        exprs = [e for e in (gen(rng.randint(1, 3)) for _ in range(160)) if re.search(r"[a-z].*[-+*%]|[-+*%].*[a-z]", e)][:50]
-        # Boundaries of the length rule (signed/unsigned, every operator, literals, DIV, nesting).
-        exprs += ["s - s", "s * 2", "-s", "-5 + s", "su + su", "su + s", "(s + s) % 3", "(su + su) % 3", "mi + mi",
-                  "mi + tu", "mi % 2", "mu + mu", "mu - mu", "i + 1", "i % 2", "iu + 1", "b % 2", "ti * ti",
-                  "ti * mi", "s DIV 2", "i DIV 2", "s + 123456", "s * 123456", "tu - tu", "ti + 99999", "s - su",
-                  "(mu + mu) % 3", "(ti + ti) * (ti + ti)", "s % su", "su % s", "iu DIV 2", "s DIV su",
-                  "CAST(s AS UNSIGNED)", "CAST(i AS SIGNED)"]
+        exprs = [e for e in (gen(rng.randint(1, 3)) for _ in range(180)) if re.search(r"[a-z].*[-+*%]|[-+*%].*[a-z]|ABS\(|COALESCE\(", e)][:60]
+        # Boundaries of the length, signedness, conditional, NULL, and ZEROFILL rules.
+        exprs += ["s - s", "s * 2", "-s", "-mi", "-su", "-(-s)", "-(-mi)", "-5 + s", "su + su", "su + s",
+                  "(s + s) % 3", "(su + su) % 3", "mi + mi", "mi + tu", "mi % 2", "mu + mu",
+                  "mu - mu", "i + 1", "i % 2", "iu + 1", "b % 2", "ti * ti", "ti * mi",
+                  "s DIV 2", "i DIV 2", "bu DIV 1", "b DIV bu", "s DIV NULL", "bu DIV NULL",
+                  "NULL DIV s", "NULL DIV su", "s DIV 1.5", "su DIV 1.5",
+                  "CAST(s AS UNSIGNED) DIV 1", "CAST(s AS UNSIGNED) + 1", "CAST(s AS UNSIGNED) + NULL",
+                  "s + 123456", "s * 123456", "tu - tu", "ti + 99999", "s - su",
+                  "(mu + mu) % 3", "(ti + ti) * (ti + ti)", "s % su", "su % s", "iu DIV 2",
+                  "s DIV su", "CAST(s AS UNSIGNED)", "CAST(i AS SIGNED)",
+                  "tz + tz", "sz + sz", "mz + mi", "s + NULL", "ti * NULL", "s % NULL",
+                  "s + (-NULL)", "s + ABS(NULL)", "s + -(-1)", "s + -9223372036854775809",
+                  "ABS(ti)", "ABS(s)", "ABS(mi)", "ABS(mu)", "ABS(i)", "ABS(bu)",
+                  "COALESCE(s, 0)", "COALESCE(su, 0)", "COALESCE(i, 0)", "COALESCE(s, su)",
+                  "COALESCE(s, 123456789)", "COALESCE(su, 123456789)", "COALESCE(s, 99999999) + 1",
+                  "COALESCE(ti, 123456) * 100", "COALESCE(s, ABS(su))", "COALESCE(i, su + 1)",
+                  "COALESCE(bu, 0)", "COALESCE(b, bu)", "COALESCE(bu, 0) % 7",
+                  "-COALESCE(bu, 0)", "ABS(COALESCE(bu, 0))",
+                  "COALESCE(CAST(s AS UNSIGNED), 0)", "COALESCE(CAST(s AS SIGNED), bu)",
+                  "IFNULL(s, 0)", "IF(s > 0, s, 0)",
+                  "CASE WHEN s > 0 THEN s ELSE 0 END", "CASE WHEN s > 0 THEN ti ELSE mi END",
+                  "GREATEST(ti, s)", "GREATEST(s, su)", "LEAST(s, su)"]
         exprs = sorted(set(exprs))
         schema = "CREATE TABLE gl (" + ", ".join(f"{c} {decl[c]}" for c in cols) + ");"
+        type_code_map = {3: "INT", 5: "DOUBLE", 8: "BIGINT", 246: "DECIMAL"}
         for engine, dsn in mysql_engines:
             conn = _connect(engine, dsn)
             cur = conn.cursor()
@@ -880,14 +1188,26 @@ class NativeResultTypeTests(unittest.TestCase):
                 # No rows: the result metadata does not depend on them, and
                 # unsigned subtraction over real values would overflow.
                 conn.commit()
-                wrong, conservative = [], 0
+                wrong = []
                 # Compile time grows quadratically with the number of keys of one
                 # view, so the expressions are checked in small views.
                 for start in range(0, len(exprs), 20):
                     chunk = exprs[start:start + 20]
                     keys = ", ".join(chunk)
                     cur.execute(f"SELECT {keys} FROM {table} GROUP BY {keys}")
-                    actual = ["BIGINT" if d[1] == 8 else "INT" if d[1] == 3 else str(d[1]) for d in cur.description]
+                    fields = getattr(getattr(cur, "_result", None), "fields", None)
+                    actual = []
+                    for idx_d, d in enumerate(cur.description):
+                        base = type_code_map.get(d[1], str(d[1]))
+                        is_u = bool(fields[idx_d].flags & 32) if fields is not None else False
+                        if base == "DECIMAL" and fields is not None:
+                            # Signed DECIMAL(P, 0) has wire length = P + 1.
+                            dec_p = max(1, int(fields[idx_d].length) - (0 if is_u else 1))
+                            actual.append(f"DECIMAL({dec_p}, 0)")
+                        elif base in ("INT", "BIGINT") and is_u:
+                            actual.append(f"{base} UNSIGNED")
+                        else:
+                            actual.append(base)
                     plan = generate_materialized_view(
                         schema.replace("gl", table, 1),
                         "CREATE VIEW v AS SELECT "
@@ -896,17 +1216,17 @@ class NativeResultTypeTests(unittest.TestCase):
                         dialect=dialect,
                         ignore_limitations=True,
                     )
-                    ddl_types = dict(re.findall(r"(?m)^\s*[`\"]?(k\d+)[`\"]?\s+([A-Z]+)\b", plan.backing_table_ddl))
+                    ddl_types = dict(
+                        re.findall(
+                            r"(?m)^\s*[`\"]?(k\d+)[`\"]?\s+([A-Z]+(?:\(\d+,\s*\d+\))?(?:\s+UNSIGNED)?)",
+                            plan.backing_table_ddl,
+                        )
+                    )
                     for n, e in enumerate(chunk):
                         stored = ddl_types[f"k{n}"]
-                        if stored == actual[n]:
-                            continue
-                        if stored == "BIGINT":
-                            conservative += 1  # outside the verified subset: the engine says INT
-                        else:
+                        if stored != actual[n]:
                             wrong.append((e, stored, actual[n]))
-                self.assertEqual(wrong, [], f"{version}: stored INT where the engine sends BIGINT")
-                self.assertLess(conservative, len(exprs) * 0.2, f"{version}: subset too narrow ({conservative}/{len(exprs)})")
+                self.assertEqual(wrong, [], f"{version}: group-key type/signedness mismatches")
                 cur.execute(f"DROP TABLE {table}")
                 conn.commit()
             finally:
@@ -1032,6 +1352,95 @@ class NativeResultTypeTests(unittest.TestCase):
 
         if not tested_mysql:
             self.skipTest("MYSQL_DSN resolves to MariaDB; this MySQL-only type rule is not applicable")
+
+    def test_native_mysql_bigint_unsigned_div_and_generated_index_diagnostic(self) -> None:
+        """Native MySQL/MariaDB verification for:
+        1. `bu DIV 1` storing values > 2^63-1 as BIGINT UNSIGNED without overflow.
+        2. Live schema introspection populating MySQL generated-column metadata
+           and emitting MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT on MySQL
+           (and staying silent on MariaDB)."""
+        from matview.diagnostics import MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT
+
+        mysql_engines = [(engine, dsn) for engine, dsn in _native_engines() if engine == Dialect.MYSQL]
+        if not mysql_engines:
+            self.skipTest("set MYSQL_DSN for native MySQL/MariaDB integer-expression tests")
+
+        for engine, dsn in mysql_engines:
+            conn = _connect(engine, dsn)
+            cur = conn.cursor()
+            suffix = uuid.uuid4().hex[:8]
+            t_u = f"bu_div_{suffix}"
+            v_u = f"v_bu_div_{suffix}"
+            t_g = f"gix_{suffix}"
+            v_g = f"v_gix_{suffix}"
+            mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL)
+            try:
+                cur.execute("SELECT VERSION()")
+                is_mariadb = "mariadb" in str(cur.fetchone()[0]).lower()
+                cur.execute(
+                    f"CREATE TABLE {t_u} (id INT PRIMARY KEY, bu BIGINT UNSIGNED NOT NULL, s SMALLINT) ENGINE=InnoDB"
+                )
+                huge = (1 << 63) + 5
+                cur.executemany(
+                    f"INSERT INTO {t_u} VALUES (%s, %s, %s)",
+                    [(1, huge, 4), (2, huge, None), (3, (1 << 64) - 1, -2)],
+                )
+                conn.commit()
+                plan_u = mgr.register_view(
+                    f"CREATE VIEW {v_u} AS SELECT bu DIV 1 AS k, COUNT(*) AS c FROM {t_u} GROUP BY bu DIV 1;",
+                    ignore_limitations=True,
+                )
+                self.assertIn("BIGINT UNSIGNED", plan_u.backing_table_ddl)
+                cur.execute(f"SELECT k, c FROM {v_u} ORDER BY k")
+                mv_rows = cur.fetchall()
+                cur.execute(f"SELECT bu DIV 1 AS k, COUNT(*) AS c FROM {t_u} GROUP BY bu DIV 1 ORDER BY k")
+                live_rows = cur.fetchall()
+                self.assertEqual(mv_rows, live_rows)
+                # Live DML above 2^63 must succeed without out-of-range error.
+                cur.execute(f"INSERT INTO {t_u} VALUES (4, %s, 7)", ((1 << 63) + 99,))
+                conn.commit()
+                cur.execute(f"SELECT k, c FROM {v_u} ORDER BY k")
+                mv_rows2 = cur.fetchall()
+                cur.execute(f"SELECT bu DIV 1 AS k, COUNT(*) AS c FROM {t_u} GROUP BY bu DIV 1 ORDER BY k")
+                self.assertEqual(mv_rows2, cur.fetchall())
+
+                # Live introspection + generated-column index diagnostic.
+                cur.execute(
+                    f"CREATE TABLE {t_g} ("
+                    "id INT PRIMARY KEY, s SMALLINT NOT NULL, "
+                    "g_mod INT GENERATED ALWAYS AS (s % 2) STORED, "
+                    "KEY idx_g_mod (g_mod)"
+                    ") ENGINE=InnoDB"
+                )
+                cur.execute(f"INSERT INTO {t_g} (id, s) VALUES (1, 3), (2, 4)")
+                conn.commit()
+                plan_g = mgr.register_view(
+                    f"CREATE VIEW {v_g} AS SELECT s % 2 AS k, COUNT(*) AS c FROM {t_g} GROUP BY s % 2;",
+                    ignore_limitations=True,
+                )
+                g_diags = [
+                    d for d in plan_g.strategy_diagnostics
+                    if d.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT
+                ]
+                if is_mariadb:
+                    self.assertEqual(g_diags, [])
+                else:
+                    self.assertEqual(len(g_diags), 1, plan_g.strategy_diagnostics)
+                    self.assertEqual(g_diags[0].details.get("generated_column"), "g_mod")
+                    self.assertEqual(g_diags[0].details.get("index"), "idx_g_mod")
+            finally:
+                for vn in (v_u, v_g):
+                    try:
+                        mgr.drop_view(vn)
+                    except Exception:
+                        conn.rollback()
+                for tn in (t_u, t_g):
+                    try:
+                        cur.execute(f"DROP TABLE IF EXISTS {tn}")
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                conn.close()
 
     def test_native_result_types_match_live_views(self) -> None:
         engines = _native_engines()
