@@ -37,6 +37,7 @@ REGRESSION_TESTS = \
 	test_p0_compiler_alias_aux_pk_safety.py \
 	test_p1_dialect_parsing.py \
 	test_cli_diff.py \
+	test_drop_view.py \
 	test_p1_packaging_version.py \
 	test_p1_manager_safety.py \
 	test_p1_engine_codegen.py \

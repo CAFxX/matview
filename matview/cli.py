@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
 from .diagnostics import DiagnosticSeverity
-from .connectivity import detect_engine_version, introspect_database_schemas
+from .connectivity import detect_engine_version, introspect_database_schemas, normalize_sqlalchemy_url
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
     Dialect,
@@ -21,8 +22,10 @@ from .engines import (
 )
 from .logical_ir import ViewDiff, ViewDiffReport
 from .manager import (
+    DropObject,
     MaterializedViewManager,
     TransactionOwnershipError,
+    UnsafeDropError,
     UnsafeReplacementError,
     _resolve_dialect_and_engine_version,
     generate_materialized_view,
@@ -48,6 +51,108 @@ def _announce_recommendations(plan: Any, as_json: bool) -> None:
     else:
         for d in notes:
             print(f"NOTE {d}", file=sys.stderr)
+
+
+def _describe_drop(objects: Sequence[DropObject]) -> List[str]:
+    return [f"  {obj.kind}: {obj.name}" for obj in objects]
+
+
+def _run_drop(args: argparse.Namespace) -> int:
+    """`drop`: drop one registered materialized view after review and confirmation.
+
+    Exit codes: 0 dropped, dry run, or confirmation declined; 1 not
+    registered; 2 usage error, refused drop, missing/unreadable catalog or
+    failed drop.
+    """
+    if not args.db or not args.view:
+        print("ERROR: matview drop requires --db and --view <registered_view_name>.", file=sys.stderr)
+        return 2
+    if args.dry_run and args.yes:
+        print("ERROR: --yes cannot be combined with --dry-run.", file=sys.stderr)
+        return 2
+    sa_url, url_dialect, _connect_args = normalize_sqlalchemy_url(args.db)
+    if url_dialect == Dialect.SQLITE:
+        from sqlalchemy.engine import make_url
+
+        db_file = make_url(sa_url).database or ""
+        if not db_file or not os.path.exists(db_file):
+            # sqlite3 would create an empty database file for a mistyped path.
+            print(f"ERROR: SQLite database file '{db_file}' does not exist; nothing was changed.", file=sys.stderr)
+            return 2
+    mgr = MaterializedViewManager(
+        args.db,
+        dialect=args.dialect,
+        object_prefix=args.object_prefix,
+        engine_version=args.engine_version,
+        # Reading the catalog must not create it in a database that has none.
+        skip_ensure_catalog=True,
+    )
+    try:
+        try:
+            objects = mgr.planned_drop(args.view)
+        except UnsafeDropError:
+            raise
+        except RuntimeError as exc:
+            print(
+                f"ERROR: cannot drop '{args.view}': {exc}. Is --db a database with registered "
+                f"materialized views (and --object-prefix the one they were registered with)? "
+                f"Nothing was changed.",
+                file=sys.stderr,
+            )
+            return 2
+        if objects is None:
+            print(f"ERROR: '{args.view}' is not a registered materialized view; nothing was changed.", file=sys.stderr)
+            return 1
+        resolved = objects[0].name
+        print(
+            f"Dropping materialized view '{resolved}' drops these objects (the name '{resolved}' "
+            f"stops resolving; no plain view is left in its place):"
+        )
+        for line in _describe_drop(objects):
+            print(line)
+        if args.dry_run:
+            print("Dry run: nothing was changed.")
+            return 0
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "ERROR: refusing to drop a materialized view non-interactively; pass --yes to "
+                    "confirm or --dry-run to inspect. Nothing was changed.",
+                    file=sys.stderr,
+                )
+                return 2
+            answer = input(f"Drop materialized view '{resolved}' and the objects above? [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                print("Cancelled; nothing was changed.")
+                return 0
+        try:
+            dropped = mgr.drop_view(resolved, expected_objects=objects)
+        except UnsafeDropError:
+            raise
+        except Exception as exc:
+            if mgr.dialect == Dialect.MYSQL:
+                outcome = (
+                    "MySQL/MariaDB commit each DROP, so the drop may be partly applied: the "
+                    "view's catalog entry is removed last, so re-running this command finishes it"
+                )
+            else:
+                outcome = "the transaction was rolled back, nothing was changed"
+            print(f"ERROR: dropping '{resolved}' failed ({outcome}): {exc}", file=sys.stderr)
+            return 2
+        if not dropped:
+            print(f"ERROR: '{resolved}' is no longer registered; nothing was dropped.", file=sys.stderr)
+            return 1
+        print(f"Dropped materialized view '{resolved}'.")
+        return 0
+    except UnsafeDropError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        try:
+            mgr.conn.close()
+        except Exception:
+            pass
+
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
@@ -196,48 +301,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.drop:
-            if not args.db or not args.view:
-                print("ERROR: matview drop requires --db and --view <registered_view_name>.", file=sys.stderr)
-                return 2
-            if args.dry_run and args.yes:
-                print("ERROR: --yes cannot be combined with --dry-run.", file=sys.stderr)
-                return 2
-            mgr = MaterializedViewManager(
-                args.db,
-                dialect=args.dialect,
-                ignore_limitations=args.ignore_limitations,
-                accept_limitations=args.accept_limitations or None,
-                object_prefix=args.object_prefix,
-                strict=args.strict,
-                engine_version=args.engine_version,
-            )
-            try:
-                catalog = mgr.get_catalog()
-                resolved_view = mgr._resolve_catalog_name(args.view, catalog)
-                if resolved_view not in catalog:
-                    print(f"ERROR: materialized view '{args.view}' is not registered.", file=sys.stderr)
-                    return 1
-                if args.dry_run:
-                    print(f"Would drop materialized view '{resolved_view}'.")
-                    return 0
-                if not args.yes:
-                    if not sys.stdin.isatty():
-                        print("ERROR: refusing to drop a materialized view non-interactively; pass --yes to confirm or --dry-run to inspect.", file=sys.stderr)
-                        return 2
-                    answer = input(f"Drop materialized view '{resolved_view}'? [y/N] ")
-                    if answer.strip().lower() not in ("y", "yes"):
-                        print("Cancelled.")
-                        return 0
-                if not mgr.drop_view(resolved_view):
-                    print(f"ERROR: materialized view '{resolved_view}' was not dropped.", file=sys.stderr)
-                    return 1
-                print(f"Dropped materialized view '{resolved_view}'.")
-                return 0
-            finally:
-                try:
-                    mgr.conn.close()
-                except Exception:
-                    pass
+            return _run_drop(args)
 
         if args.diff:
             if not args.db and not args.schema:
@@ -475,10 +539,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except UnsafeReplacementError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         print(
-            "The CLI has no drop command: drop the named view(s) through the Python API "
-            "(MaterializedViewManager(<--db>).drop_view(<name>)), then re-run this command "
-            "(apply any schema DDL in between). Readers see the view disappear until it is "
-            "registered and populated again.",
+            "Drop the named view(s) with `drop --db <dsn> --view <name>` (or "
+            "MaterializedViewManager.drop_view()), then re-run this command (apply any schema "
+            "DDL in between). Readers see the view disappear until it is registered and "
+            "populated again.",
             file=sys.stderr,
         )
         return EXIT_UNSAFE_REPLACEMENT

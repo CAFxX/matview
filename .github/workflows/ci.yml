@@ -401,6 +401,9 @@ jobs:
       - name: Test matview diff CLI command & compilation plan diagnostics
         run: python3 test_cli_diff.py
 
+      - name: Test guarded materialized-view drop (API and CLI)
+        run: python3 test_drop_view.py
+
       - name: Test standardized engine version parsing with packaging
         run: python3 test_p1_packaging_version.py
 
@@ -609,6 +612,7 @@ jobs:
             --task "python3 test_p0_pk_swap_and_collation.py" \
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_p2_window_partition_scoping.py" \
+            --task "python3 test_drop_view.py" \
             --serial "python3 test_concurrent_backfill.py" \
             --serial "python3 test_minmax_group_arg_index.py" \
             --serial "python3 test_unrecognized_aggregates.py" \
@@ -745,6 +749,7 @@ jobs:
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_p2_window_partition_scoping.py" \
+            --task "python3 test_drop_view.py" \
             --serial "python3 test_concurrent_backfill.py" \
             --serial "python3 test_minmax_group_arg_index.py" \
             --serial "python3 test_unrecognized_aggregates.py" \
@@ -887,6 +892,7 @@ jobs:
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_p2_window_partition_scoping.py" \
+            --task "python3 test_drop_view.py" \
             --serial "python3 test_concurrent_backfill.py" \
             --serial "python3 test_minmax_group_arg_index.py" \
             --serial "python3 test_unrecognized_aggregates.py" \
