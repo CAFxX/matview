@@ -623,6 +623,55 @@ class DialectEmitMixin(MixinHost):
         eq = f"{old} IS {new} COLLATE BINARY" if is_nullable else f"{old} = {new} COLLATE BINARY"
         return f"({eq} AND typeof({old}) = typeof({new}) AND NOT (typeof({old}) = 'real' AND {old} = 0.0))"
 
+    def _sqlite_full_rebuild_stmts(
+        self,
+        backing_table: str,
+        auxiliary_table_names: Sequence[str],
+        auxiliary_table_ddls: Sequence[str],
+        populate_sqls: Sequence[str],
+    ) -> List[str]:
+        """Statements that reset every table the plan maintains and repopulate
+        them from the base tables with the plan's own (full, not incremental)
+        population statements -- the same sequence ``repair_view`` runs."""
+        stmts = [f"DELETE FROM {aux_t};" for aux_t in auxiliary_table_names]
+        for aux_ddl in auxiliary_table_ddls:
+            # Seed rows of an auxiliary table (its CREATE statements are not re-run).
+            try:
+                aux_ast = parse_sql_ast(aux_ddl.strip().rstrip(";"), dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                aux_ast = None
+            if isinstance(aux_ast, sqlglot_exp.Insert):
+                stmts.append(aux_ddl.strip().rstrip(";") + ";")
+        stmts.append(f"DELETE FROM {backing_table};")
+        stmts.extend(pop_s.strip().rstrip(";") + ";" for pop_s in populate_sqls)
+        return stmts
+
+    def _assert_sqlite_trigger_body_statements(self, stmts: Sequence[str]) -> None:
+        """Fail closed unless every statement is one INSERT/UPDATE/DELETE that
+        SQLite accepts in a trigger body (SQLite rejects a statement-level
+        ``WITH`` prefix there)."""
+        sg_dial = _sqlglot_dialect(self.dialect)
+        for stmt in stmts:
+            try:
+                parsed = sqlglot.parse(stmt, read=sg_dial)
+            except sqlglot.errors.SqlglotError:
+                # SQL sqlglot cannot parse (an engine-specific function): only a
+                # leading WITH is rejected, so check the statement's first token.
+                toks = sqlglot.Dialect.get_or_raise(sg_dial).tokenize(stmt)
+                if not toks or toks[0].token_type not in (
+                    SQLGlotTokenType.INSERT, SQLGlotTokenType.UPDATE, SQLGlotTokenType.DELETE
+                ):
+                    raise AssertionError(f"not a SQLite trigger-body statement: {stmt!r}")
+                continue
+            nodes = [n for n in parsed if n is not None]
+            if (
+                len(nodes) != 1
+                or not isinstance(nodes[0], (sqlglot_exp.Insert, sqlglot_exp.Update, sqlglot_exp.Delete))
+                or nodes[0].args.get("with") is not None
+                or nodes[0].args.get("with_") is not None
+            ):
+                raise AssertionError(f"not a SQLite trigger-body statement: {stmt!r}")
+
     def _emit_dialect_triggers_for_table(
         self,
         view_name: str,
@@ -645,7 +694,14 @@ class DialectEmitMixin(MixinHost):
         mysql_same_group_stmts: Optional[List[str]] = None,
         sqlite_same_group_cond: Optional[str] = None,
         sqlite_same_group_stmts: Optional[List[str]] = None,
+        sqlite_rebuild_stmts: Optional[List[str]] = None,
     ) -> Tuple[List[str], List[str], List[str]]:
+        """Emit the INSERT/DELETE/UPDATE maintenance triggers of ``base_t``.
+
+        ``sqlite_rebuild_stmts`` (SQLite) resets and repopulates every table of
+        the plan from the base tables; it replaces the ``AFTER DELETE`` and
+        ``AFTER UPDATE`` bodies of a cascade-parent source (see
+        ``_sqlite_fk_cascade_rebuild_supported``) and is required for one."""
         if self.dialect == Dialect.POSTGRES:
             # Statement-level transition-table triggers are the only
             # PostgreSQL mechanism (matview/dialects/pg_statement.py); every
@@ -760,13 +816,50 @@ class DialectEmitMixin(MixinHost):
                 when_clause=where_new,
                 body="\n    ".join(lean_ins_stmts),
             )
-            trig_del = render_procedural_sql(
-                "trigger_sqlite_after_delete",
-                trg_name=t_ad_name,
-                q_base_t=q_base_t,
-                when_clause=where_old,
-                body="\n    ".join(del_stmts),
-            )
+            # A cascade parent: its FK actions (and the cascaded rows' own
+            # triggers) ran before its AFTER triggers, so each event that can
+            # cascade into another source (DELETE and/or UPDATE) rebuilds from
+            # the current state instead of applying a join delta. INSERT never
+            # cascades and keeps the algebraic body, as does an event none of
+            # whose FK actions reach another source.
+            rebuild_events = self._sqlite_fk_cascade_rebuild_events().get(base_t.lower(), ())
+            rebuild_body: Optional[str] = None
+            if rebuild_events:
+                if not sqlite_rebuild_stmts:
+                    raise AssertionError(
+                        f"no SQLite rebuild statements for cascade parent {base_t!r} of view {self.logical_view_name!r}"
+                    )
+                self._assert_sqlite_trigger_body_statements(sqlite_rebuild_stmts)
+                rebuild_body = "\n    ".join(sqlite_rebuild_stmts)
+            if rebuild_body is not None and "DELETE" in rebuild_events:
+                trig_del = render_procedural_sql(
+                    "trigger_sqlite_after_delete",
+                    trg_name=t_ad_name,
+                    q_base_t=q_base_t,
+                    when_clause=where_old,
+                    body=rebuild_body,
+                )
+            else:
+                trig_del = render_procedural_sql(
+                    "trigger_sqlite_after_delete",
+                    trg_name=t_ad_name,
+                    q_base_t=q_base_t,
+                    when_clause=where_old,
+                    body="\n    ".join(del_stmts),
+                )
+            if rebuild_body is not None and "UPDATE" in rebuild_events:
+                # Unchanged referenced columns leave the view unchanged: a
+                # cascade they do not cause changes no column the view reads
+                # from this table, so the cascaded rows' own deltas are exact.
+                trig_upd = render_procedural_sql(
+                    "trigger_sqlite_after_update",
+                    trg_name=t_au_name,
+                    upd_of_clause=upd_of_clause,
+                    q_base_t=q_base_t,
+                    when_clause=changed_guard,
+                    body=rebuild_body,
+                )
+                return [trig_ins, trig_del, trig_upd], [t_ai_name, t_ad_name, t_au_name], []
             upd_new_guarded = (
                 [self._apply_where_guard_to_stmt(s, where_new) for s in upd_new_stmts]
                 if where_new

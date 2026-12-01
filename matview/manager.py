@@ -148,7 +148,7 @@ from .sql_frontend import (
 #     column names, positional Tier 2/3 derived-table column bindings, exact
 #     array/json expression/window/CTE/collation typing, and ROW(...)::text
 #     ordering for non-btree offset-batch backfill columns.
-MATVIEW_GENERATOR_VERSION = "23"
+MATVIEW_GENERATOR_VERSION = "24"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -1318,6 +1318,9 @@ class MaterializedViewManager:
                     h.update(
                         f"{ts.name}:fk:{','.join(sorted(set(ts.fk_cascade_actions)))}".encode("utf-8")
                     )
+                if ts.fk_cascade_edges:
+                    edge_sig = ";".join(f"{t}:{','.join(acts)}" for t, acts in ts.fk_cascade_edges)
+                    h.update(f"{ts.name}:fk_edges:{edge_sig}".encode("utf-8"))
                 if (
                     self.dialect == Dialect.MYSQL
                     and self.subdialect == EngineSubdialect.MARIADB
@@ -1338,7 +1341,44 @@ class MaterializedViewManager:
                     h.update(f"{ts.name}:without_rowid".encode("utf-8"))
                 if ts.strict:
                     h.update(f"{ts.name}:strict".encode("utf-8"))
+        if self.dialect == Dialect.SQLITE:
+            # The SQLite planner couples join sources over cascading FK paths
+            # through any table of the schema (_sqlite_fk_cascade_coupling), so
+            # the cascading edges of every table reachable from a source along
+            # such edges are part of the plan: adding or dropping a cascading
+            # FK on an intermediate table off the view changes the closure.
+            ref_low = {t.lower() for t in plan.view_spec.referenced_tables}
+            for ts in self._fk_cascade_closure(low_map, ref_low):
+                if ts.name.lower() in ref_low:
+                    continue  # hashed above
+                edge_sig = ";".join(f"{t}:{','.join(acts)}" for t, acts in ts.fk_cascade_edges)
+                h.update(f"fk_closure:{ts.name}:{edge_sig}:{','.join(sorted(set(ts.fk_cascade_actions)))}".encode("utf-8"))
         return h.hexdigest()
+
+    @staticmethod
+    def _fk_cascade_closure(low_map: Dict[str, TableSchema], roots: Set[str]) -> List[TableSchema]:
+        """Tables (sorted by lower-cased name) reachable from ``roots`` along
+        cascading FK edges (parent to child), plus every table with cascading
+        actions toward an unrecorded parent (which may be any table)."""
+        children_of: Dict[str, Set[str]] = {}
+        unknown: Set[str] = set()
+        for t_low, ts in low_map.items():
+            for parent_low, _acts in ts.fk_cascade_edges:
+                if parent_low:
+                    children_of.setdefault(parent_low, set()).add(t_low)
+                else:
+                    unknown.add(t_low)
+            if ts.fk_cascade_actions and not ts.fk_cascade_edges:
+                unknown.add(t_low)
+        seen: Set[str] = set(roots) | unknown
+        stack = sorted(seen)
+        while stack:
+            cur = stack.pop()
+            for child in children_of.get(cur, ()):
+                if child not in seen:
+                    seen.add(child)
+                    stack.append(child)
+        return [low_map[t] for t in sorted(seen) if t in low_map]
 
     @staticmethod
     def _serialize_view_sql_with_indexes(plan: MaterializedViewPlan, raw_view_sql: Optional[str] = None) -> str:

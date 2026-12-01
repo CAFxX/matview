@@ -1159,6 +1159,136 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-fk-cascade-join-routing-omitted",
+        source_path="matview/planner.py",
+        original=(
+            "        if self._sqlite_fk_cascade_join_reason(strategy, mode) and not self._sqlite_fk_cascade_rebuild_supported(\n"
+            "            strategy, mode\n"
+            "        ):\n"
+        ),
+        replacement="        if False:\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        # The cascade parent's AFTER DELETE trigger applies the algebraic join
+        # delta (computed against the already-cascaded children) instead of
+        # rebuilding.
+        name="sqlite-fk-cascade-parent-delete-rebuild-omitted",
+        source_path="matview/dialects/emitters.py",
+        original="                    when_clause=where_old,\n                    body=rebuild_body,",
+        replacement="                    when_clause=where_old,\n                    body=\"\\n    \".join(del_stmts),",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_hybrid_randomized_differential"
+        ),
+    ),
+    Mutant(
+        # Same for the cascade parent's AFTER UPDATE trigger.
+        name="sqlite-fk-cascade-parent-update-rebuild-omitted",
+        source_path="matview/dialects/emitters.py",
+        original="                    when_clause=changed_guard,\n                    body=rebuild_body,",
+        replacement=(
+            "                    when_clause=changed_guard,\n"
+            "                    body=\"\\n    \".join([*upd_old_stmts, *upd_new_stmts, *cleanup_stmts]),"
+        ),
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_hybrid_randomized_differential"
+        ),
+    ),
+    Mutant(
+        name="sqlite-fk-cascade-transitive-hops-omitted",
+        source_path="matview/planner.py",
+        original="                            queue.append((nxt_low, nxt_ev, nxt_path))",
+        replacement="                            pass",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        # Every cascading action fires on both parent events: an ON DELETE-only
+        # parent also rebuilds on UPDATE (exact but needlessly O(view)).
+        name="sqlite-fk-cascade-event-filter-ignored",
+        source_path="matview/planner.py",
+        original="                elif fired[0] == event:\n",
+        replacement="                elif True:\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        # Only UPDATE events propagate: an ON DELETE-only parent does not
+        # rebuild on DELETE and keeps the algebraic delete delta.
+        name="sqlite-fk-cascade-delete-only-parent-not-rebuilt",
+        source_path="matview/planner.py",
+        original="                elif fired[0] == event:\n",
+        replacement="                elif fired[0] == event == \"UPDATE\":\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_event_aware_rebuild_randomized_differential"
+        ),
+    ),
+    Mutant(
+        # ON DELETE SET NULL treated as deleting the child rows: a parent
+        # DELETE no longer follows the child's ON UPDATE CASCADE onward.
+        name="sqlite-fk-cascade-set-null-child-event-wrong",
+        source_path="matview/planner.py",
+        original='    "ON DELETE SET NULL": ("DELETE", "UPDATE"),\n',
+        replacement='    "ON DELETE SET NULL": ("DELETE", "DELETE"),\n',
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_event_aware_rebuild_randomized_differential"
+        ),
+    ),
+    Mutant(
+        # The drift signature ignores cascading FK edges on tables off the view.
+        name="sqlite-fk-cascade-drift-closure-omitted",
+        source_path="matview/manager.py",
+        original="            for ts in self._fk_cascade_closure(low_map, ref_low):\n",
+        replacement="            for ts in ():\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_intermediate_table_edge_change_is_drift"
+        ),
+    ),
+    Mutant(
+        # Quoted identifiers / literals spelling DEFERRABLE or ON CONFLICT
+        # words are stripped like the clauses themselves.
+        name="sqlite-ddl-constraint-clause-strip-ignores-quoting",
+        source_path="matview/sql_frontend.py",
+        original="    return src.upper() if src == tok.text and src.replace(\"_\", \"\").isalnum() else \"\"\n",
+        replacement="    return tok.text.upper()\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_constraint_clause_stripping_is_token_based"
+        ),
+    ),
+    Mutant(
+        name="sqlite-fk-cascade-targets-not-extracted",
+        source_path="matview/sql_frontend.py",
+        original="                    if ref_target_low:\n                        fk_edges_map.setdefault(ref_target_low, set()).add(opt_s)",
+        replacement="                    pass",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        name="sqlite-pragma-fk-edges-not-extracted",
+        source_path="matview/connectivity.py",
+        original="            fk_edges = tuple(sorted((t, tuple(sorted(acts))) for t, acts in fk_edges_map.items()))\n            return fk_list, fk_edges, bool(fk_rows)",
+        replacement="            return fk_list, (), bool(fk_rows)",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_pragma_and_sqlalchemy_fk_edge_introspection"
+        ),
+    ),
+    Mutant(
         name="mariadb-partitioned-guard-omitted",
         source_path="matview/dialects/emitters.py",
         original='            or getattr(t_schema, "is_partitioned", False)',

@@ -959,13 +959,17 @@ def introspect_schemas_with_sqlalchemy(
                 )
 
             fk_actions: List[str] = []
+            fk_edges_map: Dict[str, Set[str]] = {}
             sa_fks = insp.get_foreign_keys(t_name) or []
             if sa_fks:
                 fk_tables_sa.add(t_name.lower())
             for fk in sa_fks:
-                ref_tbl = str(fk.get("referred_table") or "").strip().lower()
+                ref_tbl = str(fk.get("referred_table") or "").lower()
                 ref_schema = str(fk.get("referred_schema") or "").strip().lower()
-                if ref_tbl and (not ref_schema or not default_schema_low or ref_schema == default_schema_low):
+                same_schema_ref = bool(
+                    ref_tbl and (not ref_schema or not default_schema_low or ref_schema == default_schema_low)
+                )
+                if same_schema_ref:
                     fk_tables_sa.add(ref_tbl)
                 opts = fk.get("options") or {}
                 for opt_key, sql_kw in (("ondelete", "ON DELETE"), ("onupdate", "ON UPDATE")):
@@ -982,6 +986,9 @@ def introspect_schemas_with_sqlalchemy(
                         act_str = f"{sql_kw} {norm_act}"
                         if act_str not in fk_actions:
                             fk_actions.append(act_str)
+                        if same_schema_ref:
+                            fk_edges_map.setdefault(ref_tbl, set()).add(act_str)
+            fk_edges = tuple(sorted((t, tuple(sorted(acts))) for t, acts in fk_edges_map.items()))
 
             idx_defs: List[TableIndexDef] = []
             seen_idx_names = set()
@@ -1031,6 +1038,7 @@ def introspect_schemas_with_sqlalchemy(
                 name=t_name,
                 columns=col_defs,
                 fk_cascade_actions=tuple(sorted(fk_actions)),
+                fk_cascade_edges=fk_edges,
                 has_foreign_keys=(t_name.lower() in fk_tables_sa),
                 is_partitioned=(t_name.lower() in partitioned_tables_sa),
                 indexes=tuple(idx_defs),
@@ -1043,6 +1051,7 @@ def introspect_schemas_with_sqlalchemy(
                         name=existing_ts.name,
                         columns=existing_ts.columns,
                         fk_cascade_actions=existing_ts.fk_cascade_actions,
+                        fk_cascade_edges=existing_ts.fk_cascade_edges,
                         has_foreign_keys=True,
                         is_partitioned=existing_ts.is_partitioned,
                         has_on_conflict_replace=existing_ts.has_on_conflict_replace,
@@ -1122,34 +1131,50 @@ def introspect_sqlite_schemas(
         # Enrich parsed tables with authoritative live FK actions from PRAGMA foreign_key_list
         # (fail-closed: never swallow FK metadata query errors), and fall back to PRAGMA
         # table_info / index_list / foreign_key_list for tables without standard DDL.
-        def _read_sqlite_fk_actions(table_name: str) -> List[str]:
+        def _read_sqlite_fk_actions(
+            table_name: str,
+        ) -> Tuple[List[str], Tuple[Tuple[str, Tuple[str, ...]], ...], bool]:
             t_q = table_name.replace('"', '""')
             fk_list: List[str] = []
+            fk_edges_map: Dict[str, Set[str]] = {}
             cur.execute(f'PRAGMA foreign_key_list("{t_q}")')
-            for fk_r in (cur.fetchall() or []):
+            fk_rows = cur.fetchall() or []
+            for fk_r in fk_rows:
+                ref_tbl = str(fk_r[2]).lower() if len(fk_r) > 2 and fk_r[2] else ""
                 on_upd = str(fk_r[5]).upper() if len(fk_r) > 5 and fk_r[5] else ""
                 on_del = str(fk_r[6]).upper() if len(fk_r) > 6 and fk_r[6] else ""
                 if on_del in ("CASCADE", "SET NULL", "SET DEFAULT"):
                     act = f"ON DELETE {on_del}"
                     if act not in fk_list:
                         fk_list.append(act)
+                    if ref_tbl:
+                        fk_edges_map.setdefault(ref_tbl, set()).add(act)
                 if on_upd in ("CASCADE", "SET NULL", "SET DEFAULT"):
                     act = f"ON UPDATE {on_upd}"
                     if act not in fk_list:
                         fk_list.append(act)
-            return fk_list
+                    if ref_tbl:
+                        fk_edges_map.setdefault(ref_tbl, set()).add(act)
+            fk_edges = tuple(sorted((t, tuple(sorted(acts))) for t, acts in fk_edges_map.items()))
+            return fk_list, fk_edges, bool(fk_rows)
 
         for t_str in table_names:
             known_key = low_known.get(t_str.lower(), t_str)
             existing = schemas.get(known_key)
             if existing and existing.columns:
-                live_fks = tuple(sorted(set(_read_sqlite_fk_actions(t_str))))
-                if live_fks != existing.fk_cascade_actions:
+                raw_fks, live_edges, has_any_fk = _read_sqlite_fk_actions(t_str)
+                live_fks = tuple(sorted(set(raw_fks)))
+                if (
+                    live_fks != existing.fk_cascade_actions
+                    or live_edges != existing.fk_cascade_edges
+                    or (has_any_fk and not existing.has_foreign_keys)
+                ):
                     schemas[known_key] = TableSchema(
                         name=existing.name,
                         columns=existing.columns,
                         fk_cascade_actions=live_fks,
-                        has_foreign_keys=existing.has_foreign_keys,
+                        fk_cascade_edges=live_edges,
+                        has_foreign_keys=existing.has_foreign_keys or has_any_fk,
                         is_partitioned=existing.is_partitioned,
                         has_on_conflict_replace=existing.has_on_conflict_replace,
                         indexes=existing.indexes,
@@ -1201,7 +1226,7 @@ def introspect_sqlite_schemas(
                     primary_key=c_pk,
                     is_rowid_alias=c_rowid_alias,
                 )
-            fk_actions = _read_sqlite_fk_actions(t_str)
+            fk_actions, fk_edges, has_any_fk = _read_sqlite_fk_actions(t_str)
             sq_idx_defs: List[TableIndexDef] = []
             try:
                 cur.execute(f'PRAGMA index_list("{t_q}")')
@@ -1233,6 +1258,8 @@ def introspect_sqlite_schemas(
                 name=t_str,
                 columns=cols,
                 fk_cascade_actions=tuple(sorted(fk_actions)),
+                fk_cascade_edges=fk_edges,
+                has_foreign_keys=has_any_fk,
                 indexes=tuple(sq_idx_defs),
                 pk_columns=pk_cols_seq,
                 without_rowid=fb_without_rowid,

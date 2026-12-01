@@ -1228,6 +1228,62 @@ def _normalize_pg_virtual_generated_ddl(raw_stmt: str) -> Tuple[str, Set[str]]:
     return raw_stmt[: lp + 1] + ",".join(new_parts) + raw_stmt[rp:], virtual_cols
 
 
+_SQLITE_CONFLICT_RESOLUTIONS = frozenset({"ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"})
+
+
+def _sqlite_bare_word(sql: str, tok: Any) -> str:
+    """The upper-cased source text of ``tok`` when it is an unquoted word,
+    else ``""`` (a quoted identifier or a string literal spans its quotes, so
+    its source text differs from its token text)."""
+    src = sql[tok.start : tok.end + 1]
+    return src.upper() if src == tok.text and src.replace("_", "").isalnum() else ""
+
+
+def _sqlite_constraint_clause_spans(sql: str) -> Tuple[List[Tuple[int, int]], bool]:
+    """Source spans ``(start, end_exclusive)`` of the SQLite constraint
+    clauses ``[NOT] DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]`` and ``ON
+    CONFLICT <resolution>`` in ``sql``, and whether an ``ON CONFLICT REPLACE``
+    clause is present. Found on the sqlglot token stream: quoted identifiers
+    and string literals that spell the same words are never matched."""
+    toks = _tokenize_sql(sql, read="sqlite")
+    words = [_sqlite_bare_word(sql, t) for t in toks]
+    spans: List[Tuple[int, int]] = []
+    has_replace = False
+    i = 0
+    n = len(toks)
+    while i < n:
+        w = words[i]
+        if w == "ON" and i + 2 < n and words[i + 1] == "CONFLICT" and words[i + 2] in _SQLITE_CONFLICT_RESOLUTIONS:
+            has_replace = has_replace or words[i + 2] == "REPLACE"
+            spans.append((toks[i].start, toks[i + 2].end + 1))
+            i += 3
+            continue
+        if w == "DEFERRABLE" or (w == "NOT" and i + 1 < n and words[i + 1] == "DEFERRABLE"):
+            j = i + 1 if w == "DEFERRABLE" else i + 2
+            if j + 1 < n and words[j] == "INITIALLY" and words[j + 1] in ("DEFERRED", "IMMEDIATE"):
+                j += 2
+            spans.append((toks[i].start, toks[j - 1].end + 1))
+            i = j
+            continue
+        i += 1
+    return spans, has_replace
+
+
+def _strip_sqlite_constraint_clauses(sql: str) -> str:
+    """``sql`` without the SQLite constraint clauses that sqlglot's SQLite
+    parser rejects (see ``_sqlite_constraint_clause_spans``); every other
+    character, including quoted identifiers and literals, is kept verbatim."""
+    spans, _ = _sqlite_constraint_clause_spans(sql)
+    out: List[str] = []
+    pos = 0
+    for start, end in spans:
+        out.append(sql[pos:start])
+        out.append(" ")
+        pos = end
+    out.append(sql[pos:])
+    return "".join(out)
+
+
 def parse_table_schema(
     schema_sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -1288,7 +1344,15 @@ def parse_table_schema(
                     stmt_ast = parse_sql_ast(sanitized_sql, dialect=eff_dialect)
                     used_sqlite_type_fallback = True
                 except sqlglot.errors.SqlglotError:
-                    continue
+                    # SQLite accepts constraint clauses such as NOT DEFERRABLE
+                    # [INITIALLY IMMEDIATE|DEFERRED] and inline ON CONFLICT
+                    # clauses that sqlglot's SQLite parser rejects.
+                    sq_relax_sql = _strip_sqlite_constraint_clauses(sanitized_sql)
+                    try:
+                        stmt_ast = parse_sql_ast(sq_relax_sql, dialect=eff_dialect)
+                        used_sqlite_type_fallback = True
+                    except sqlglot.errors.SqlglotError:
+                        continue
             elif eff_dialect == Dialect.MYSQL and mysql_compatible_sql is not None:
                 try:
                     stmt_ast = parse_sql_ast(mysql_compatible_sql, dialect=eff_dialect)
@@ -1314,7 +1378,12 @@ def parse_table_schema(
         table_pk_cols: Set[str] = set()
         inline_indexes: List[TableIndexDef] = []
         fk_cascades: List[str] = []
-        has_on_conflict_replace = False
+        fk_edges_map: Dict[str, Set[str]] = {}
+        # Read from the original statement's tokens: the sqlglot fallback parse
+        # above may have dropped the ON CONFLICT clauses.
+        has_on_conflict_replace = (
+            eff_dialect == Dialect.SQLITE and _sqlite_constraint_clause_spans(raw_stmt_s)[1]
+        )
 
         st_sql = stmt_ast.sql(sg_d)
         st_toks = _tokenize_sql(st_sql, read=sg_d)
@@ -1351,17 +1420,30 @@ def parse_table_schema(
             ref_target = ref_node.this
             if isinstance(ref_target, sqlglot_exp.Schema):
                 ref_target = ref_target.this
+            ref_target_low = ""
             if isinstance(ref_target, sqlglot_exp.Table) and ref_target.name:
-                fk_tables.add(ref_target.name.lower())
+                ref_target_low = ref_target.name.lower()
+                fk_tables.add(ref_target_low)
             elif isinstance(ref_target, sqlglot_exp.Identifier) and ref_target.name:
-                fk_tables.add(ref_target.name.lower())
+                ref_target_low = ref_target.name.lower()
+                fk_tables.add(ref_target_low)
             for opt in (ref_node.args.get("options") or []):
-                opt_s = str(opt).strip().upper()
+                opt_s = " ".join(str(opt).strip().upper().split())
                 if opt_s in (
                     "ON DELETE CASCADE", "ON DELETE SET NULL", "ON DELETE SET DEFAULT",
                     "ON UPDATE CASCADE", "ON UPDATE SET NULL", "ON UPDATE SET DEFAULT",
-                ) and opt_s not in fk_cascades:
-                    fk_cascades.append(opt_s)
+                ):
+                    if opt_s not in fk_cascades:
+                        fk_cascades.append(opt_s)
+                    if ref_target_low:
+                        fk_edges_map.setdefault(ref_target_low, set()).add(opt_s)
+        attributed_fk_actions = {act for acts in fk_edges_map.values() for act in acts}
+        unattributed_fk_actions = set(fk_cascades) - attributed_fk_actions
+        if unattributed_fk_actions:
+            fk_edges_map.setdefault("", set()).update(unattributed_fk_actions)
+        fk_cascade_edges = tuple(
+            sorted((t, tuple(sorted(acts))) for t, acts in fk_edges_map.items())
+        )
 
         for pk_node in schema_node.find_all(sqlglot_exp.PrimaryKey):
             for pk_id in pk_node.expressions:
@@ -1555,6 +1637,7 @@ def parse_table_schema(
             name=table_name,
             columns=cols,
             fk_cascade_actions=tuple(sorted(fk_cascades)),
+            fk_cascade_edges=fk_cascade_edges,
             has_foreign_keys=has_fk or bool(fk_cascades),
             is_partitioned=is_partitioned,
             has_on_conflict_replace=has_on_conflict_replace,
@@ -1579,6 +1662,7 @@ def parse_table_schema(
                 name=existing.name,
                 columns=existing.columns,
                 fk_cascade_actions=existing.fk_cascade_actions,
+                fk_cascade_edges=existing.fk_cascade_edges,
                 has_foreign_keys=existing.has_foreign_keys,
                 is_partitioned=existing.is_partitioned,
                 has_on_conflict_replace=existing.has_on_conflict_replace,
@@ -1594,6 +1678,7 @@ def parse_table_schema(
                     name=existing.name,
                     columns=existing.columns,
                     fk_cascade_actions=existing.fk_cascade_actions,
+                    fk_cascade_edges=existing.fk_cascade_edges,
                     has_foreign_keys=True,
                     is_partitioned=existing.is_partitioned,
                     has_on_conflict_replace=existing.has_on_conflict_replace,

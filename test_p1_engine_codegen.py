@@ -10,7 +10,8 @@ import math
 import os
 import sqlite3
 import unittest
-from typing import Dict, Optional
+from dataclasses import replace
+from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from test_matview_sync import FLOAT_OPT_IN, pin_native_plan
@@ -26,6 +27,7 @@ from matview_sync import (
     parse_engine_version,
     parse_table_schema,
 )
+from matview.diagnostics import Strategy
 
 
 class TestPostgresVarianceNullifGuards(unittest.TestCase):
@@ -3208,6 +3210,831 @@ class TestMariaDBUpdateIgnoreGuard(unittest.TestCase):
             conn.commit()
             cur.close()
             conn.close()
+
+
+def _sqlite_rebuilding_triggers(schema_ddl: str, plan: Any) -> Set[Tuple[str, str]]:
+    """``{(table, event)}`` of the plan's triggers whose body deletes every row
+    of the backing store (an unconditional ``DELETE FROM <store>``, i.e. a
+    rebuild), read back from a native SQLite install and parsed with sqlglot."""
+    import sqlglot
+    from sqlglot import TokenType, exp
+    from sqlglot.dialects.sqlite import SQLite
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(schema_ddl)
+        for stmt in plan.all_statements():
+            conn.execute(stmt)
+        found: Set[Tuple[str, str]] = set()
+        rows = conn.execute("SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall()
+        for tbl_name, trg_sql in rows:
+            toks = SQLite().tokenize(trg_sql)
+            words = [t.text.upper() for t in toks]
+            i_when = words.index("AFTER") if "AFTER" in words else words.index("INSTEAD") + 1
+            event = words[i_when + 1]
+            i_begin = next(i for i, t in enumerate(toks) if t.token_type == TokenType.BEGIN or words[i] == "BEGIN")
+            body = trg_sql[toks[i_begin].end + 1 : toks[-1].start]
+            for stmt_ast in sqlglot.parse(body, read="sqlite"):
+                if (
+                    isinstance(stmt_ast, exp.Delete)
+                    and stmt_ast.this.name == plan.backing_table_name
+                    and stmt_ast.args.get("where") is None
+                ):
+                    found.add((tbl_name, event))
+        return found
+    finally:
+        conn.close()
+
+
+class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
+    """Verify SQLite FK referential actions connecting join sources stay exact:
+    a Tier 1 join keeps its algebraic triggers and rebuilds only in the cascade
+    parents' AFTER UPDATE/DELETE triggers, a Tier 2 self-join falls back to a
+    full refresh (both announced as SQLITE_FK_CASCADE_JOIN_FULL_REFRESH),
+    across direct, transitive, and self-join cascades, while unrelated FKs,
+    NO ACTION/RESTRICT FKs, and single-table views stay on plain Tier 1."""
+
+    def test_sqlite_fk_cascade_targets_and_routing_contracts(self) -> None:
+        ddl = (
+            'CREATE TABLE "my parent" (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\n'
+            'CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT);\n'
+            'CREATE TABLE x (xid INTEGER PRIMARY KEY, tag TEXT NOT NULL);\n'
+            'CREATE TABLE mid (mid INTEGER PRIMARY KEY, did INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE CASCADE);\n'
+            'CREATE TABLE leaf (lid INTEGER PRIMARY KEY, mid INTEGER REFERENCES mid(mid) ON DELETE CASCADE, v INTEGER);\n'
+            'CREATE TABLE t (\n'
+            '    id INTEGER PRIMARY KEY,\n'
+            '    g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,\n'
+            '    xid INTEGER REFERENCES x(xid) ON DELETE NO ACTION,\n'
+            '    mp INTEGER REFERENCES "my parent" ON DELETE SET DEFAULT,\n'
+            '    v INTEGER\n'
+            ');\n'
+            'CREATE TABLE nodes (\n'
+            '    id INTEGER PRIMARY KEY,\n'
+            '    pid INTEGER REFERENCES nodes(id) ON UPDATE CASCADE ON DELETE CASCADE,\n'
+            '    name TEXT NOT NULL,\n'
+            '    v INTEGER\n'
+            ');\n'
+            'CREATE TABLE nd (\n'
+            '    id INTEGER PRIMARY KEY ON CONFLICT REPLACE,\n'
+            '    g INTEGER REFERENCES d(g) ON UPDATE CASCADE NOT DEFERRABLE INITIALLY IMMEDIATE,\n'
+            '    v INTEGER\n'
+            ');\n'
+        )
+        schemas = parse_table_schema(ddl, dialect=Dialect.SQLITE)
+        self.assertEqual(schemas["t"].fk_cascade_targets, ("d", "my parent"))
+        self.assertEqual(
+            schemas["t"].fk_cascade_edges,
+            (("d", ("ON DELETE SET NULL", "ON UPDATE CASCADE")), ("my parent", ("ON DELETE SET DEFAULT",))),
+        )
+        self.assertEqual(schemas["mid"].fk_cascade_targets, ("d",))
+        self.assertEqual(schemas["leaf"].fk_cascade_targets, ("mid",))
+        self.assertEqual(schemas["nodes"].fk_cascade_targets, ("nodes",))
+        # Valid SQLite tables with NOT DEFERRABLE / ON CONFLICT REPLACE are not dropped.
+        self.assertIn("nd", schemas)
+        self.assertTrue(schemas["nd"].has_on_conflict_replace)
+        self.assertEqual(schemas["nd"].fk_cascade_edges, (("d", ("ON UPDATE CASCADE",)),))
+
+        # Direct, transitive, CROSS JOIN, 3-table JOIN and quoted-parent
+        # cascading FKs keep Tier 1: only the cascade parent's AFTER triggers
+        # of the events whose FK actions reach another source rebuild
+        # (SQLITE_FK_CASCADE_JOIN_FULL_REFRESH); an UPDATE fires only ON
+        # UPDATE actions and a DELETE only ON DELETE actions.
+        both = ["UPDATE", "DELETE"]
+        for v_sql, parent, events in (
+            ("CREATE VIEW v_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;", "d", both),
+            ("CREATE VIEW v_cross AS SELECT d.name, COUNT(*) AS c FROM t CROSS JOIN d GROUP BY d.name;", "d", both),
+            ("CREATE VIEW v_3way AS SELECT x.tag, COUNT(*) AS c FROM t JOIN d ON t.g = d.g JOIN x ON t.xid = x.xid GROUP BY x.tag;", "d", both),
+            # t -> "my parent" has only ON DELETE SET DEFAULT.
+            ('CREATE VIEW v_qp AS SELECT p.label, COUNT(*) AS c FROM t JOIN "my parent" p ON t.mp = p.id GROUP BY p.label;', "my parent", ["DELETE"]),
+            # Transitive 2-hop cascade d -> mid -> leaf with mid absent from the
+            # view: a d UPDATE updates mid (whose leaf FK is ON DELETE only),
+            # so only DELETE reaches leaf.
+            ("CREATE VIEW v_trans AS SELECT d.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN d ON leaf.lid = d.g GROUP BY d.name;", "d", ["DELETE"]),
+            # NOT DEFERRABLE + ON CONFLICT REPLACE table joined to parent (ON UPDATE only).
+            ("CREATE VIEW v_nd AS SELECT d.name, COUNT(*) AS c FROM nd JOIN d ON nd.g = d.g GROUP BY d.name;", "d", ["UPDATE"]),
+        ):
+            plan = generate_materialized_view(schemas, v_sql, dialect=Dialect.SQLITE)
+            self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, v_sql)
+            self.assertEqual(
+                [d.code for d in plan.strategy_diagnostics],
+                ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"],
+                v_sql,
+            )
+            diag = plan.strategy_diagnostics[0]
+            self.assertEqual(diag.strategy, Strategy.CASCADE_PARENT_REBUILD, v_sql)
+            self.assertTrue(
+                diag.message.startswith(
+                    "exact result required: falling back to strategy rebuild on cascading parent UPDATE/DELETE. "
+                ),
+                v_sql,
+            )
+            self.assertIn(f"Only {' and '.join(events)} on {parent} rebuild the view", diag.message)
+            self.assertIn("every INSERT", diag.message)
+            self.assertIn("NO ACTION/RESTRICT", diag.message)
+            self.assertEqual(diag.details["rebuild_tables"], [parent], v_sql)
+            self.assertEqual(diag.details["rebuild_events"], {parent: events}, v_sql)
+            if "UPDATE" in events:
+                # Every view here reads COUNT(*), so every column of the parent
+                # counts as read: the diagnostic must not promise a skip.
+                self.assertIn(f"an UPDATE of {parent} rebuilds unless it leaves every column", diag.message)
+                self.assertNotIn("unchanged is skipped", diag.message)
+            assert plan.diagnostics is not None and plan.diagnostics.fallback_reason is not None
+            self.assertIn("foreign-key referential actions", plan.diagnostics.fallback_reason, v_sql)
+            # Structurally (installed natively, trigger bodies parsed): only the
+            # parent's triggers of those events rebuild; no child trigger and
+            # no INSERT trigger does.
+            self.assertEqual(
+                _sqlite_rebuilding_triggers(ddl, plan),
+                {(parent, ev) for ev in events},
+                v_sql,
+            )
+
+        # Without COUNT(*)/*, an UPDATE leaving the read columns unchanged is skipped.
+        p_cols = generate_materialized_view(
+            schemas,
+            "CREATE VIEW v_cols AS SELECT d.name, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
+            dialect=Dialect.SQLITE,
+        )
+        self.assertIn(
+            "an UPDATE of d leaving the columns the view reads from it (g, name) unchanged is skipped",
+            p_cols.strategy_diagnostics[0].message,
+        )
+
+        # A Tier 2 self-INNER join over a self-referencing cascading FK keeps the
+        # whole-view full refresh (every write re-runs the query).
+        p_self = generate_materialized_view(
+            schemas,
+            "CREATE VIEW v_self_agg AS SELECT b.name AS parent_name, COUNT(*) AS c, SUM(a.v) AS s FROM nodes a JOIN nodes b ON a.pid = b.id GROUP BY b.name;",
+            dialect=Dialect.SQLITE,
+        )
+        self.assertEqual(p_self.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+        self.assertEqual([d.code for d in p_self.strategy_diagnostics], ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"])
+        self.assertEqual(p_self.strategy_diagnostics[0].strategy, Strategy.FULL_REFRESH)
+        self.assertEqual(
+            p_self.strategy_diagnostics[0].details["rebuild_events"], {"nodes": ["INSERT", "UPDATE", "DELETE"]}
+        )
+        self.assertIn("every write to a joined table re-runs the view query", p_self.strategy_diagnostics[0].message)
+        assert p_self.diagnostics is not None and p_self.diagnostics.fallback_reason is not None
+        self.assertIn("foreign-key referential actions", p_self.diagnostics.fallback_reason)
+
+        # Verify exact per-edge diagnostic attribution: v_j (t JOIN d) must NOT
+        # leak the unrelated ON DELETE SET DEFAULT action from t -> "my parent".
+        p_vj = generate_materialized_view(
+            schemas,
+            "CREATE VIEW v_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
+            dialect=Dialect.SQLITE,
+        )
+        msg_vj = p_vj.strategy_diagnostics[0].message
+        self.assertIn("d -> t (ON DELETE SET NULL, ON UPDATE CASCADE)", msg_vj)
+        self.assertNotIn("SET DEFAULT", msg_vj)
+
+        # Transitive chain diagnostic attributes each hop accurately.
+        p_trans = generate_materialized_view(
+            schemas,
+            "CREATE VIEW v_trans AS SELECT d.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN d ON leaf.lid = d.g GROUP BY d.name;",
+            dialect=Dialect.SQLITE,
+        )
+        self.assertIn(
+            "d -> mid (ON DELETE CASCADE, ON UPDATE CASCADE) -> leaf (ON DELETE CASCADE)",
+            p_trans.strategy_diagnostics[0].message,
+        )
+
+        # Views already naturally Tier 3 on SQLite (join projection, join DISTINCT)
+        # keep FULL_REFRESH_FALLBACK without diagnostic hijacking.
+        for t3_sql in (
+            "CREATE VIEW v_pj AS SELECT t.id, d.name, t.v FROM t JOIN d ON t.g = d.g;",
+            "CREATE VIEW v_dist AS SELECT DISTINCT d.name, t.v FROM t JOIN d ON t.g = d.g;",
+        ):
+            p_t3 = generate_materialized_view(schemas, t3_sql, dialect=Dialect.SQLITE)
+            self.assertEqual(p_t3.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, t3_sql)
+            self.assertEqual([d.code for d in p_t3.strategy_diagnostics], ["FULL_REFRESH_FALLBACK"], t3_sql)
+
+        # Negative controls: single-table views, NO ACTION/RESTRICT FKs,
+        # unrelated FKs, and PostgreSQL joins stay Tier 1.
+        for v_sql, dial in (
+            ("CREATE VIEW v_agg AS SELECT g, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY g;", Dialect.SQLITE),
+            ("CREATE VIEW v_nsingle AS SELECT pid, COUNT(*) AS c FROM nodes GROUP BY pid;", Dialect.SQLITE),
+            ("CREATE VIEW v_noact AS SELECT x.tag, COUNT(*) AS c FROM t JOIN x ON t.xid = x.xid GROUP BY x.tag;", Dialect.SQLITE),
+            ("CREATE VIEW v_self_other AS SELECT x.tag, COUNT(*) AS c FROM nodes JOIN x ON nodes.id = x.xid GROUP BY x.tag;", Dialect.SQLITE),
+            ("CREATE VIEW v_pg_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;", Dialect.POSTGRES),
+        ):
+            plan = generate_materialized_view(schemas, v_sql, dialect=dial)
+            self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, (dial, v_sql))
+
+        # Manually constructed TableSchema with fk_cascade_actions but no
+        # fk_cascade_edges fails closed on SQLite joins.
+        from matview.logical_ir import ColumnDef, TableSchema
+
+        manual_schemas = {
+            "d": TableSchema("d", {"g": ColumnDef("g", "INTEGER", not_null=True, primary_key=True, is_rowid_alias=True), "name": ColumnDef("name", "TEXT", not_null=True)}, pk_columns=("g",)),
+            "t": TableSchema("t", {"id": ColumnDef("id", "INTEGER", not_null=True, primary_key=True, is_rowid_alias=True), "g": ColumnDef("g", "INTEGER"), "v": ColumnDef("v", "INTEGER")}, fk_cascade_actions=("ON DELETE CASCADE",), pk_columns=("id",)),
+        }
+        p_manual = generate_materialized_view(
+            manual_schemas,
+            "CREATE VIEW v_man AS SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
+            dialect=Dialect.SQLITE,
+        )
+        # (Every other join occurrence counts as its cascade parent.)
+        self.assertEqual(p_manual.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+        self.assertEqual([d.code for d in p_manual.strategy_diagnostics], ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"])
+        self.assertEqual(p_manual.strategy_diagnostics[0].details["rebuild_tables"], ["d"])
+        # (Only a DELETE can fire an ON DELETE action, whatever the parent.)
+        self.assertEqual(p_manual.strategy_diagnostics[0].details["rebuild_events"], {"d": ["DELETE"]})
+        self.assertEqual(
+            _sqlite_rebuilding_triggers(
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);\n"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);",
+                p_manual,
+            ),
+            {("d", "DELETE")},
+        )
+        # An unrecognised recorded action fails closed (both events rebuild).
+        manual_odd = dict(manual_schemas)
+        manual_odd["t"] = replace(manual_schemas["t"], fk_cascade_actions=("ON DELETE FROB",))
+        p_odd = generate_materialized_view(
+            manual_odd,
+            "CREATE VIEW v_man AS SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
+            dialect=Dialect.SQLITE,
+        )
+        self.assertEqual(p_odd.strategy_diagnostics[0].details["rebuild_events"], {"d": ["UPDATE", "DELETE"]})
+
+    def test_sqlite_pragma_and_sqlalchemy_fk_edge_introspection(self) -> None:
+        import sqlite3
+        from matview.connectivity import introspect_sqlite_schemas
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE x (xid INTEGER PRIMARY KEY);
+                CREATE TABLE "my parent" (id INTEGER PRIMARY KEY);
+                CREATE TABLE child_mixed (
+                    id INTEGER PRIMARY KEY,
+                    g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,
+                    xid INTEGER REFERENCES x(xid) ON DELETE NO ACTION,
+                    mp INTEGER REFERENCES "my parent"(id) ON DELETE CASCADE
+                );
+                CREATE TABLE child_noact (
+                    id INTEGER PRIMARY KEY,
+                    xid INTEGER REFERENCES x(xid) ON DELETE NO ACTION
+                );
+                """
+            )
+            conn.commit()
+            live = introspect_sqlite_schemas(conn)
+            self.assertEqual(
+                live["child_mixed"].fk_cascade_edges,
+                (("d", ("ON DELETE SET NULL", "ON UPDATE CASCADE")), ("my parent", ("ON DELETE CASCADE",))),
+            )
+            self.assertEqual(live["child_mixed"].fk_cascade_targets, ("d", "my parent"))
+            self.assertTrue(live["child_mixed"].has_foreign_keys)
+            self.assertEqual(live["child_noact"].fk_cascade_edges, ())
+            self.assertTrue(live["child_noact"].has_foreign_keys)
+        finally:
+            conn.close()
+
+        # Also exercise SQLAlchemy reflection path on SQLite when SQLAlchemy is available.
+        from matview.connectivity import introspect_schemas_with_sqlalchemy
+
+        try:
+            import sqlalchemy as sa
+        except ImportError:
+            return
+        eng = sa.create_engine("sqlite:///:memory:")
+        try:
+            with eng.begin() as sa_conn:
+                sa_conn.execute(sa.text("CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL)"))
+                sa_conn.execute(sa.text('CREATE TABLE "my parent" (id INTEGER PRIMARY KEY)'))
+                sa_conn.execute(
+                    sa.text(
+                        'CREATE TABLE child_sa ('
+                        'id INTEGER PRIMARY KEY, '
+                        'g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL, '
+                        'mp INTEGER REFERENCES "my parent"(id) ON DELETE CASCADE)'
+                    )
+                )
+                sa_schemas = introspect_schemas_with_sqlalchemy(sa_conn, Dialect.SQLITE)
+            self.assertEqual(
+                sa_schemas["child_sa"].fk_cascade_edges,
+                (("d", ("ON DELETE SET NULL", "ON UPDATE CASCADE")), ("my parent", ("ON DELETE CASCADE",))),
+            )
+            self.assertTrue(sa_schemas["child_sa"].has_foreign_keys)
+        finally:
+            eng.dispose()
+
+    def test_sqlite_fk_cascade_join_live_exactness_direct_transitive_self_and_rollback(self) -> None:
+        import sqlite3
+        from matview.manager import MaterializedViewManager
+
+        for rec_triggers in (0, 1):
+            with self.subTest(recursive_triggers=rec_triggers):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    conn.execute(f"PRAGMA recursive_triggers = {rec_triggers};")
+                    conn.executescript(
+                        """
+                        CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                        CREATE TABLE t (
+                            id INTEGER PRIMARY KEY,
+                            g INTEGER DEFAULT 99 REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,
+                            v INTEGER NOT NULL
+                        );
+                        CREATE TABLE t_def (
+                            id INTEGER PRIMARY KEY,
+                            g INTEGER DEFAULT 99 REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET DEFAULT,
+                            v INTEGER NOT NULL
+                        );
+                        CREATE TABLE a (aid INTEGER PRIMARY KEY, label TEXT NOT NULL);
+                        CREATE TABLE b (bid INTEGER PRIMARY KEY, aid INTEGER UNIQUE REFERENCES a(aid) ON DELETE CASCADE ON UPDATE CASCADE);
+                        CREATE TABLE c (cid INTEGER PRIMARY KEY, aid_b INTEGER REFERENCES b(aid) ON DELETE CASCADE ON UPDATE CASCADE, v INTEGER NOT NULL);
+                        CREATE TABLE nodes (
+                            id INTEGER PRIMARY KEY,
+                            pid INTEGER REFERENCES nodes(id) ON UPDATE CASCADE ON DELETE CASCADE,
+                            name TEXT NOT NULL,
+                            v INTEGER NOT NULL
+                        );
+                        INSERT INTO d VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma'), (99, 'fallback');
+                        INSERT INTO t VALUES (10, 1, 5), (11, 1, 7), (12, 2, 11), (13, 3, 13);
+                        INSERT INTO t_def VALUES (20, 3, 17), (21, 1, 19);
+                        INSERT INTO a VALUES (1, 'a1'), (2, 'a2');
+                        INSERT INTO b VALUES (10, 1), (20, 2);
+                        INSERT INTO c VALUES (100, 1, 4), (101, 1, 6), (102, 2, 9);
+                        INSERT INTO nodes VALUES (1, NULL, 'root', 10), (2, 1, 'child', 20), (3, 2, 'leaf', 30);
+                        """
+                    )
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    views = {
+                        "v_j": "SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name",
+                        "v_pj": "SELECT t.id, d.name, t.v FROM t JOIN d ON t.g = d.g",
+                        "v_dist": "SELECT DISTINCT d.name, t.v FROM t JOIN d ON t.g = d.g",
+                        "v_def": "SELECT d.name, COUNT(*) AS c, SUM(t_def.v) AS s FROM t_def JOIN d ON t_def.g = d.g GROUP BY d.name",
+                        # 2-hop transitive ON UPDATE CASCADE + ON DELETE CASCADE (a -> b -> c) with b absent from view!
+                        "v_trans": "SELECT a.label, COUNT(*) AS c, SUM(c.v) AS s FROM c JOIN a ON c.aid_b = a.aid GROUP BY a.label",
+                        "v_self": "SELECT ch.id, pa.name AS pname, ch.v + pa.v AS total FROM nodes ch JOIN nodes pa ON ch.pid = pa.id",
+                        "v_self_agg": "SELECT pa.name AS pname, COUNT(*) AS c, SUM(ch.v) AS s FROM nodes ch JOIN nodes pa ON ch.pid = pa.id GROUP BY pa.name",
+                        "v_agg": "SELECT g, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY g",
+                    }
+                    plans = {}
+                    for vn, q in views.items():
+                        plans[vn] = mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+                    # MaterializedViewManager configures recursive_triggers = ON; restore
+                    # and verify the setting under test so rec_triggers=0 is genuinely exercised.
+                    conn.execute(f"PRAGMA recursive_triggers = {rec_triggers};")
+                    self.assertEqual(conn.execute("PRAGMA recursive_triggers").fetchone()[0], rec_triggers)
+                    # Tier 1 joins keep the algebraic delta (parent UPDATE/DELETE rebuild);
+                    # join projections/DISTINCT are Tier 3 anyway and the Tier 2
+                    # self-join falls back to a full refresh on every write.
+                    for vn in ("v_agg", "v_j", "v_def", "v_trans"):
+                        self.assertEqual(plans[vn].strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
+                    for vn in ("v_pj", "v_dist", "v_self", "v_self_agg"):
+                        self.assertEqual(plans[vn].strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, vn)
+
+                    def _assert_all_exact(step: str) -> None:
+                        for vn, q in views.items():
+                            mv_rows = sorted(conn.execute(f"SELECT * FROM {vn}").fetchall(), key=lambda r: tuple((x is None, str(x)) for x in r))
+                            lv_rows = sorted(conn.execute(q).fetchall(), key=lambda r: tuple((x is None, str(x)) for x in r))
+                            self.assertEqual(mv_rows, lv_rows, f"{vn} diverged at {step}")
+
+                    _assert_all_exact("initial")
+                    for sql in (
+                        "UPDATE d SET g = g + 100 WHERE g IN (1, 2)",
+                        "DELETE FROM d WHERE g = 3",
+                        "UPDATE a SET aid = 10 WHERE aid = 1",
+                        "DELETE FROM a WHERE aid = 2",
+                        "UPDATE nodes SET id = 11 WHERE id = 1",
+                        "DELETE FROM nodes WHERE id = 11",
+                    ):
+                        conn.execute(sql)
+                        _assert_all_exact(f"in-tx {sql}")
+                        conn.commit()
+                        _assert_all_exact(f"committed {sql}")
+
+                    # Verify ROLLBACK restores exact state across cascading updates/deletes.
+                    conn.execute("DELETE FROM d WHERE g = 101")
+                    _assert_all_exact("before rollback")
+                    conn.rollback()
+                    _assert_all_exact("after rollback")
+                    self.assertEqual(mgr.check_schema_drift(), {vn: "ok" for vn in views})
+                finally:
+                    conn.close()
+
+
+    def test_sqlite_fk_cascade_hybrid_randomized_differential(self) -> None:
+        """Seeded random DML over cascading FKs (parent key UPDATE, multi-row
+        key UPDATE, DELETE with SET NULL and CASCADE, non-key UPDATE, INSERT,
+        INSERT OR REPLACE and UPSERT of a parent; INSERT/UPDATE/DELETE of both
+        children), committed or rolled back, with each Tier 1 join view
+        compared with its original SELECT on the same database after every
+        step and after every COMMIT/ROLLBACK (values and storage classes,
+        multiset)."""
+        import random
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(
+                """
+                CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
+                CREATE TABLE t (
+                    id INTEGER PRIMARY KEY,
+                    g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE SET NULL,
+                    v INTEGER,
+                    u INTEGER
+                );
+                CREATE TABLE e (
+                    id INTEGER PRIMARY KEY,
+                    g INTEGER REFERENCES d(g) ON UPDATE CASCADE ON DELETE CASCADE,
+                    x INTEGER
+                );
+                """
+            )
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            views = {
+                # Grouped by a parent column, by a child column, by both (with a
+                # parent filter and MIN/MAX), and a 3-way join with two children.
+                "rv_parent": "SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name",
+                "rv_child": "SELECT t.u, COUNT(*) AS c, SUM(d.k) AS sk, SUM(t.v) AS sv FROM t JOIN d ON t.g = d.g GROUP BY t.u",
+                "rv_mixed": (
+                    "SELECT t.u, d.name, COUNT(*) AS c, MIN(t.v) AS mn, MAX(d.k) AS mx "
+                    "FROM t JOIN d ON t.g = d.g WHERE d.k > 0 GROUP BY t.u, d.name"
+                ),
+                "rv_3way": (
+                    "SELECT d.name, e.x, COUNT(*) AS c, SUM(t.v) AS s "
+                    "FROM t JOIN d ON t.g = d.g JOIN e ON e.g = d.g GROUP BY d.name, e.x"
+                ),
+            }
+            for vn, q in views.items():
+                plan = mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
+                self.assertEqual(
+                    [(d.code, d.details["rebuild_tables"]) for d in plan.strategy_diagnostics],
+                    [("SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", ["d"])],
+                    vn,
+                )
+            # INSERT OR REPLACE deletes through the DELETE trigger only with
+            # recursive_triggers ON, which the manager configures.
+            self.assertEqual(conn.execute("PRAGMA recursive_triggers").fetchone()[0], 1)
+
+            def _rows(sql: str) -> list:
+                return sorted(
+                    (tuple((type(v).__name__, v) for v in r) for r in conn.execute(sql).fetchall()), key=repr
+                )
+
+            def _assert_exact(where: str) -> None:
+                for vn, q in views.items():
+                    self.assertEqual(_rows(f"SELECT * FROM {vn}"), _rows(q), f"{vn} diverged {where}")
+
+            names = ("n0", "n1", "n2")
+
+            def _keys(rnd: random.Random) -> list:
+                return [r[0] for r in conn.execute("SELECT g FROM d ORDER BY g")] or [1]
+
+            def _ids(tbl: str) -> list:
+                return [r[0] for r in conn.execute(f"SELECT id FROM {tbl} ORDER BY id")] or [0]
+
+            def _maybe(rnd: random.Random, val: object) -> object:
+                return None if rnd.random() < 0.15 else val
+
+            ops = {
+                "parent_key_update": lambda r: ("UPDATE d SET g = (SELECT MAX(g) + 1 FROM d) WHERE g = ?", (r.choice(_keys(r)),)),
+                "parent_multi_key_update": lambda r: ("UPDATE d SET g = g + 100 WHERE g IN (?, ?)", (r.choice(_keys(r)), r.choice(_keys(r)))),
+                "parent_delete": lambda r: ("DELETE FROM d WHERE g = ?", (r.choice(_keys(r)),)),
+                "parent_nonkey_update": lambda r: ("UPDATE d SET name = ?, k = ? WHERE g = ?", (r.choice(names), _maybe(r, r.randint(0, 3)), r.choice(_keys(r)))),
+                "parent_insert": lambda r: ("INSERT INTO d (g, name, k) VALUES ((SELECT COALESCE(MAX(g), 0) + 1 FROM d), ?, ?)", (r.choice(names), r.randint(0, 3))),
+                "parent_replace": lambda r: ("INSERT OR REPLACE INTO d (g, name, k) VALUES (?, ?, ?)", (r.choice(_keys(r)), r.choice(names), r.randint(0, 3))),
+                "parent_upsert": lambda r: ("INSERT INTO d (g, name, k) VALUES (?, ?, ?) ON CONFLICT (g) DO UPDATE SET g = excluded.g + 50, k = excluded.k", (r.choice(_keys(r)), r.choice(names), r.randint(0, 3))),
+                "child_insert": lambda r: ("INSERT INTO t (g, v, u) VALUES (?, ?, ?)", (_maybe(r, r.choice(_keys(r))), _maybe(r, r.randint(-3, 9)), _maybe(r, r.randint(0, 2)))),
+                "child_key_update": lambda r: ("UPDATE t SET g = ? WHERE id % 3 = ?", (_maybe(r, r.choice(_keys(r))), r.randint(0, 2))),
+                "child_value_update": lambda r: ("UPDATE t SET v = ?, u = ? WHERE id = ?", (_maybe(r, r.randint(-3, 9)), r.randint(0, 2), r.choice(_ids("t")))),
+                "child_delete": lambda r: ("DELETE FROM t WHERE g = ?", (r.choice(_keys(r)),)),
+                "child2_insert": lambda r: ("INSERT INTO e (g, x) VALUES (?, ?)", (_maybe(r, r.choice(_keys(r))), r.randint(0, 2))),
+                "child2_update": lambda r: ("UPDATE e SET g = ?, x = ? WHERE id = ?", (r.choice(_keys(r)), r.randint(0, 2), r.choice(_ids("e")))),
+                "child2_delete": lambda r: ("DELETE FROM e WHERE id = ?", (r.choice(_ids("e")),)),
+            }
+            applied = {name: 0 for name in ops}
+            rollbacks = 0
+            for seed in range(6):
+                rnd = random.Random(seed)
+                conn.execute("DELETE FROM e")
+                conn.execute("DELETE FROM t")
+                conn.execute("DELETE FROM d")
+                conn.executemany("INSERT INTO d VALUES (?, ?, ?)", [(i, rnd.choice(names), rnd.randint(0, 3)) for i in range(1, 6)])
+                conn.executemany("INSERT INTO t (g, v, u) VALUES (?, ?, ?)", [(_maybe(rnd, rnd.randint(1, 5)), _maybe(rnd, rnd.randint(-3, 9)), rnd.randint(0, 2)) for _ in range(20)])
+                conn.executemany("INSERT INTO e (g, x) VALUES (?, ?)", [(rnd.randint(1, 5), rnd.randint(0, 2)) for _ in range(12)])
+                conn.commit()
+                _assert_exact(f"seed={seed} after reset")
+                for step in range(30):
+                    op = rnd.choice(sorted(ops))
+                    sql, params = ops[op](rnd)
+                    where = f"seed={seed} step={step} {op} {sql} {params}"
+                    try:
+                        cur = conn.execute(sql, params)
+                    except sqlite3.IntegrityError:
+                        pass  # statement rolled back by SQLite
+                    else:
+                        if cur.rowcount:
+                            applied[op] += 1
+                    _assert_exact(where)
+                    if rnd.random() < 0.2:
+                        conn.rollback()
+                        rollbacks += 1
+                        _assert_exact(f"after ROLLBACK of {where}")
+                    else:
+                        conn.commit()
+                # A rolled-back transaction of several cascading statements.
+                k_first, k_last = _keys(rnd)[0], _keys(rnd)[-1]
+                conn.execute("INSERT INTO t (g, v, u) VALUES (?, 4, 1)", (k_first,))
+                conn.execute("UPDATE d SET g = g + 1000 WHERE g = ?", (k_first,))
+                conn.execute("DELETE FROM d WHERE g = ?", (k_last,))
+                _assert_exact(f"seed={seed} in multi-statement transaction")
+                conn.rollback()
+                _assert_exact(f"seed={seed} after multi-statement ROLLBACK")
+            # Every DML kind changed rows at least once (no vacuous coverage).
+            self.assertEqual([op for op, n in applied.items() if n == 0], [])
+            self.assertGreater(rollbacks, 0)
+        finally:
+            conn.close()
+
+    def test_sqlite_fk_cascade_event_aware_rebuild_randomized_differential(self) -> None:
+        """Per-event rebuilds: ON DELETE-only edges rebuild only on the parent's
+        DELETE, ON UPDATE-only edges only on its UPDATE, a transitive path whose
+        ON DELETE SET NULL hop turns a parent DELETE into an intermediate UPDATE
+        that cascades on (ON UPDATE CASCADE) rebuilds on both, and a path that
+        cannot reach the other source (ON DELETE CASCADE then ON UPDATE-only)
+        stays plain Tier 1. Routing is checked on the installed triggers, and
+        seeded random DML (FK violations included, committed or rolled back)
+        is compared with the original SELECT after every step."""
+        import random
+
+        ddl = """
+            CREATE TABLE pd (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
+            CREATE TABLE pu (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
+            CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL, k INTEGER);
+            CREATE TABLE c_del (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE CASCADE, v INTEGER);
+            CREATE TABLE c_sn (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE SET NULL, v INTEGER);
+            CREATE TABLE m2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pd(id) ON DELETE CASCADE);
+            CREATE TABLE leaf2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES m2(id) ON UPDATE CASCADE, v INTEGER);
+            CREATE TABLE c_upd (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pu(id) ON UPDATE CASCADE, v INTEGER);
+            CREATE TABLE m (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE REFERENCES p(id) ON DELETE SET NULL ON UPDATE CASCADE);
+            CREATE TABLE leaf (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES m(pid) ON UPDATE CASCADE, v INTEGER);
+        """
+        views = {
+            "ev_del": ("SELECT pd.name, COUNT(*) AS c, SUM(c_del.v) AS s FROM c_del JOIN pd ON c_del.pid = pd.id GROUP BY pd.name", {"pd": ["DELETE"]}),
+            "ev_sn": ("SELECT pd.name, COUNT(*) AS c, SUM(c_sn.v) AS s FROM c_sn JOIN pd ON c_sn.pid = pd.id GROUP BY pd.name", {"pd": ["DELETE"]}),
+            "ev_nopath": ("SELECT pd.name, COUNT(*) AS c, SUM(leaf2.v) AS s FROM leaf2 JOIN pd ON leaf2.pid = pd.id GROUP BY pd.name", None),
+            "ev_upd": ("SELECT pu.name, SUM(c_upd.v) AS s FROM c_upd JOIN pu ON c_upd.pid = pu.id GROUP BY pu.name", {"pu": ["UPDATE"]}),
+            "ev_mixed": ("SELECT p.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN p ON leaf.pid = p.id GROUP BY p.name", {"p": ["UPDATE", "DELETE"]}),
+            "ev_3way": (
+                "SELECT p.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN m ON leaf.pid = m.pid JOIN p ON m.pid = p.id GROUP BY p.name",
+                {"p": ["UPDATE", "DELETE"], "m": ["UPDATE"]},
+            ),
+        }
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(ddl)
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            plans = {vn: mgr.register_view(f"CREATE VIEW {vn} AS {q};") for vn, (q, _events) in views.items()}
+            conn.commit()
+
+            def _rows(sql: str) -> list:
+                return sorted(
+                    (tuple((type(v).__name__, v) for v in r) for r in conn.execute(sql).fetchall()), key=repr
+                )
+
+            def _assert_exact(where: str) -> None:
+                for vn, (q, _events) in views.items():
+                    self.assertEqual(_rows(f"SELECT * FROM {vn}"), _rows(q), f"{vn} diverged {where}")
+
+            def _ids(tbl: str, col: str = "id") -> list:
+                return [r[0] for r in conn.execute(f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL ORDER BY 1")] or [0]
+
+            names = ("n0", "n1", "n2")
+            ops: Dict[str, Any] = {}
+            for par in ("pd", "pu", "p"):
+                ops[f"{par}_key_update"] = lambda r, par=par: (f"UPDATE {par} SET id = (SELECT MAX(id) + 1 FROM {par}) WHERE id = ?", (r.choice(_ids(par)[-4:]),))
+                ops[f"{par}_delete"] = lambda r, par=par: (f"DELETE FROM {par} WHERE id = ?", (r.choice(_ids(par)),))
+                ops[f"{par}_nonkey_update"] = lambda r, par=par: (f"UPDATE {par} SET name = ?, k = ? WHERE id = ?", (r.choice(names), r.randint(0, 3), r.choice(_ids(par))))
+                ops[f"{par}_insert"] = lambda r, par=par: (f"INSERT INTO {par} (id, name, k) VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM {par}), ?, ?)", (r.choice(names), r.randint(0, 3)))
+            for child, par, pcol in (("c_del", "pd", "id"), ("c_sn", "pd", "id"), ("m2", "pd", "id"), ("leaf2", "m2", "id"), ("c_upd", "pu", "id"), ("m", "p", "id"), ("leaf", "m", "pid")):
+                has_v = child not in ("m", "m2")
+                ops[f"{child}_insert"] = (
+                    lambda r, child=child, par=par, pcol=pcol, has_v=has_v: (
+                        f"INSERT INTO {child} (pid{', v' if has_v else ''}) VALUES (?{', ?' if has_v else ''})",
+                        (None if r.random() < 0.2 else r.choice(_ids(par, pcol)),) + ((r.randint(-3, 9),) if has_v else ()),
+                    )
+                )
+                ops[f"{child}_fk_update"] = lambda r, child=child, par=par, pcol=pcol: (f"UPDATE {child} SET pid = ? WHERE id = ?", (None if r.random() < 0.3 else r.choice(_ids(par, pcol)), r.choice(_ids(child))))
+                ops[f"{child}_delete"] = lambda r, child=child: (f"DELETE FROM {child} WHERE id = ?", (r.choice(_ids(child)),))
+            applied = {name: 0 for name in ops}
+            rollbacks = 0
+            for seed in range(6):
+                rnd = random.Random(seed)
+                for tbl in ("leaf", "m", "c_upd", "leaf2", "m2", "c_sn", "c_del", "p", "pu", "pd"):
+                    conn.execute(f"DELETE FROM {tbl}")
+                for par in ("pd", "pu", "p"):
+                    conn.executemany(f"INSERT INTO {par} VALUES (?, ?, ?)", [(i, rnd.choice(names), rnd.randint(0, 3)) for i in range(1, 9)])
+                for child, par in (("c_del", 6), ("c_sn", 6), ("c_upd", 6), ("leaf", 0)):
+                    if par:
+                        conn.executemany(f"INSERT INTO {child} (pid, v) VALUES (?, ?)", [(rnd.choice([None, 1, 2, 3, 4, 5, 6]), rnd.randint(-3, 9)) for _ in range(8)])
+                conn.executemany("INSERT INTO m (pid) VALUES (?)", [(i,) for i in rnd.sample(range(1, 7), 4)])
+                conn.executemany("INSERT INTO leaf (pid, v) VALUES (?, ?)", [(rnd.choice(_ids("m", "pid") + [None]), rnd.randint(-3, 9)) for _ in range(8)])
+                conn.executemany("INSERT INTO m2 (pid) VALUES (?)", [(rnd.randint(1, 6),) for _ in range(3)])
+                conn.executemany("INSERT INTO leaf2 (pid, v) VALUES (?, ?)", [(rnd.choice(_ids("m2") + [None]), rnd.randint(-3, 9)) for _ in range(3)])
+                conn.commit()
+                _assert_exact(f"seed={seed} after reset")
+                for step in range(60):
+                    op = rnd.choice(sorted(ops))
+                    sql, params = ops[op](rnd)
+                    where = f"seed={seed} step={step} {op} {sql} {params}"
+                    try:
+                        cur = conn.execute(sql, params)
+                    except sqlite3.IntegrityError:
+                        pass  # FK/UNIQUE violation: statement rolled back by SQLite
+                    else:
+                        if cur.rowcount:
+                            applied[op] += 1
+                    _assert_exact(where)
+                    if rnd.random() < 0.15:
+                        conn.rollback()
+                        rollbacks += 1
+                        _assert_exact(f"after ROLLBACK of {where}")
+                    else:
+                        conn.commit()
+            # Every DML kind changed rows at least once (no vacuous coverage).
+            self.assertEqual([op for op, n in applied.items() if n == 0], [])
+            self.assertGreater(rollbacks, 0)
+            # Routing (checked last, so that a routing fault is first caught
+            # by the differential comparison above).
+            for vn, (q, events) in views.items():
+                plan = plans[vn]
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
+                self.assertEqual(
+                    [d.details["rebuild_events"] for d in plan.strategy_diagnostics],
+                    [events] if events is not None else [],
+                    vn,
+                )
+                self.assertEqual(
+                    _sqlite_rebuilding_triggers(ddl, plan),
+                    {(t, ev) for t, evs in (events or {}).items() for ev in evs},
+                    vn,
+                )
+        finally:
+            conn.close()
+
+    def test_sqlite_fk_cascade_intermediate_table_edge_change_is_drift(self) -> None:
+        """Adding a cascading FK on a table outside the view that completes a
+        cascade path between two join sources (p -> x -> c) changes the plan;
+        check_schema_drift() must report it, and repair_view() restores
+        exactness. An unrelated cascading FK elsewhere is not drift."""
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(
+                """
+                CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE x (pid INTEGER UNIQUE);
+                CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES x(pid) ON UPDATE CASCADE ON DELETE CASCADE, v INTEGER);
+                CREATE TABLE q (id INTEGER PRIMARY KEY);
+                INSERT INTO p VALUES (1, 'a'), (2, 'b');
+                INSERT INTO x VALUES (1), (2);
+                INSERT INTO c VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7);
+                """
+            )
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            q = "SELECT p.name, COUNT(*) AS n, SUM(c.v) AS s FROM c JOIN p ON c.pid = p.id GROUP BY p.name"
+            plan = mgr.register_view(f"CREATE VIEW v3 AS {q};")
+            self.assertEqual(list(plan.strategy_diagnostics), [])
+
+            def _assert_exact(where: str) -> None:
+                self.assertEqual(sorted(conn.execute("SELECT * FROM v3")), sorted(conn.execute(q)), where)
+
+            # Unrelated cascading FK (not reachable from p or c): no drift.
+            conn.execute("CREATE TABLE z (id INTEGER PRIMARY KEY, qid INTEGER REFERENCES q(id) ON DELETE CASCADE)")
+            conn.commit()
+            self.assertEqual(mgr.check_schema_drift(), {"v3": "ok"})
+            # 12-step rebuild of x with a cascading FK to p: p -> x -> c.
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.executescript(
+                """
+                CREATE TABLE x_new (pid INTEGER UNIQUE REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE);
+                INSERT INTO x_new SELECT pid FROM x;
+                DROP TABLE x;
+                ALTER TABLE x_new RENAME TO x;
+                """
+            )
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.commit()
+            self.assertEqual(mgr.check_schema_drift(), {"v3": "drifted"})
+            self.assertEqual(mgr.repair_view("v3"), {"v3": "rebuilt"})
+            self.assertEqual(mgr.check_schema_drift(), {"v3": "ok"})
+            _assert_exact("after repair")
+            for sql in ("UPDATE p SET id = 3 WHERE id = 1", "DELETE FROM p WHERE id = 2", "INSERT INTO p VALUES (2, 'b')", "INSERT INTO x VALUES (2)", "INSERT INTO c VALUES (4, 2, 1)", "DELETE FROM p WHERE id = 3"):
+                conn.execute(sql)
+                conn.commit()
+                _assert_exact(sql)
+        finally:
+            conn.close()
+
+    def test_sqlite_constraint_clause_stripping_is_token_based(self) -> None:
+        """The sqlglot fallback for SQLite DDL drops only real [NOT] DEFERRABLE
+        [INITIALLY ...] and ON CONFLICT <resolution> clauses: a quoted column
+        name or string literal spelling those words is kept, and ON CONFLICT
+        REPLACE is detected only as a clause."""
+        ddl = (
+            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT);\n"
+            'CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, "not deferrable x" INTEGER, "deferrable" INTEGER, '
+            "g INTEGER REFERENCES d(g) ON DELETE CASCADE NOT DEFERRABLE);\n"
+            "CREATE TABLE lit (id INTEGER PRIMARY KEY, note TEXT CHECK (note <> 'on conflict replace'), "
+            "\"on conflict replace\" INTEGER, \"deferrable\" INTEGER, g INTEGER REFERENCES d(g) DEFERRABLE INITIALLY DEFERRED);\n"
+        )
+        schemas = parse_table_schema(ddl, dialect=Dialect.SQLITE)
+        self.assertEqual(list(schemas["t"].columns), ["id", "not deferrable x", "deferrable", "g"])
+        self.assertTrue(schemas["t"].has_on_conflict_replace)
+        self.assertEqual(schemas["t"].fk_cascade_edges, (("d", ("ON DELETE CASCADE",)),))
+        self.assertEqual(list(schemas["lit"].columns), ["id", "note", "on conflict replace", "deferrable", "g"])
+        self.assertFalse(schemas["lit"].has_on_conflict_replace)
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(ddl)
+            conn.executescript("INSERT INTO d VALUES (1, 'a'); INSERT INTO t VALUES (1, 4, 0, 1), (2, 5, 0, 1), (3, NULL, 0, NULL);")
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            q = 'SELECT t.g, SUM(t."not deferrable x") AS s FROM t GROUP BY t.g'
+            mgr.register_view(f"CREATE VIEW v1 AS {q};")
+            mgr.register_view(f"CREATE VIEW v1x AS {q};", schema_sql=ddl)
+            conn.execute("INSERT INTO t VALUES (1, 9, 0, 1)")  # ON CONFLICT REPLACE
+            for vn in ("v1", "v1x"):
+                self.assertEqual(sorted(conn.execute(f"SELECT * FROM {vn}"), key=repr), sorted(conn.execute(q), key=repr), vn)
+        finally:
+            conn.close()
+
+
+class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
+    """Known pre-existing SQLite join group-key defects (TODO.md, "SQLite join
+    group keys: qualifier-blind alias match and NOCASE spelling"): strict
+    expected failures (an unexpected success fails the run under unittest and
+    pytest) that turn into failures once fixed (then drop the mark). Their
+    preconditions (Tier 1, exact after population) are checked separately so
+    that a setup error is never mistaken for the known divergence."""
+
+    CASES = {
+        # MV ('x', 'y', None) vs live ('x', 'y', 8): _group_col_alias ignores the qualifier.
+        "same_name_keys": (
+            "CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT);"
+            "CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT);"
+            "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER, gid INTEGER, v INTEGER);"
+            "INSERT INTO gp VALUES (1, 'x'); INSERT INTO pm VALUES (1, 'y'); INSERT INTO ch VALUES (1, 1, 1, 4);",
+            "SELECT gp.name, pm.name AS pn, SUM(ch.v) AS s FROM ch JOIN pm ON ch.pid = pm.id "
+            "JOIN gp ON ch.gid = gp.id GROUP BY gp.name, pm.name",
+            "UPDATE ch SET v = 8 WHERE id = 1",
+        ),
+        # MV ('N0', 2) vs live ('n0', 2): NOCASE join key spelling not refreshed.
+        "nocase_spelling": (
+            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE);"
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+            "INSERT INTO d VALUES (1, 'N0'), (4, 'N0'); INSERT INTO t VALUES (7, 1, 3), (9, 4, 0);",
+            "SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name",
+            "UPDATE d SET name = 'n0' WHERE g = 1",
+        ),
+    }
+
+    def _run(self, case: str, apply_dml: bool) -> None:
+        ddl, q, dml = self.CASES[case]
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(ddl)
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            plan = mgr.register_view(f"CREATE VIEW v AS {q};")
+            if not apply_dml:
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, case)
+                self.assertEqual(sorted(conn.execute("SELECT * FROM v")), sorted(conn.execute(q)), case)
+                return
+            conn.execute(dml)
+            conn.commit()
+            self.assertEqual(sorted(conn.execute("SELECT * FROM v")), sorted(conn.execute(q)), dml)
+        finally:
+            conn.close()
+
+    def test_preconditions_tier1_and_exact_after_population(self) -> None:
+        for case in self.CASES:
+            self._run(case, apply_dml=False)
+
+    @unittest.expectedFailure
+    def test_join_group_keys_with_same_column_name_on_two_tables(self) -> None:
+        self._run("same_name_keys", apply_dml=True)
+
+    @unittest.expectedFailure
+    def test_join_nocase_group_key_spelling_follows_parent_update(self) -> None:
+        self._run("nocase_spelling", apply_dml=True)
 
 
 if __name__ == "__main__":

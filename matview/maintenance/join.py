@@ -1301,6 +1301,14 @@ class Tier1JoinMixin(MixinHost):
                 out_a.append(cur)
             return out_a
 
+        # SQLite: the AFTER UPDATE/DELETE triggers of a source whose cascading
+        # FK actions reach another join occurrence rebuild the view (see
+        # _sqlite_fk_cascade_rebuild_supported).
+        sqlite_rebuild_stmts: Optional[List[str]] = (
+            self._sqlite_full_rebuild_stmts(mv_table, aux_table_names, aux_table_ddls, [initial_populate_sql])
+            if self._sqlite_fk_cascade_rebuild_tables()
+            else None
+        )
         for j_idx, j in enumerate(self.view.joins):
             base_t = j.table_name
             j_alias = j.alias
@@ -1810,6 +1818,7 @@ class Tier1JoinMixin(MixinHost):
                 pg_ad_body=pg_ad_body,
                 pg_au_body=pg_au_body,
                 pg_bracket=pg_brackets_by_idx.get(j_idx),
+                sqlite_rebuild_stmts=sqlite_rebuild_stmts,
             )
             trigger_ddls.extend(t_ddls)
             trig_names.extend(t_ns)
