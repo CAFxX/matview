@@ -6688,6 +6688,640 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 pass
             admin.close()
 
+    def test_native_mysql_join_retry_after_lock_error_and_index_plan(self) -> None:
+        """Deterministic regression for MySQL 8.4 cached-trigger `Item_equal`
+        corruption on multi-table `UPDATE`/`DELETE ... INNER JOIN (...) AS __mv_delta`:
+        retrying on the same connection after a 1205 lock-wait timeout or 1213
+        deadlock on the backing table row must stay exact across 3-table UPDATE/DELETE,
+        global join aggregates, 2-table keyless joins, and nullable group keys, while
+        keeping O(1) PRIMARY index access on both MySQL and MariaDB."""
+        dsn = self._mysql_dsn()
+        from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
+
+        tag = f"mjrt_{uuid.uuid4().hex[:8]}"
+        t1 = f"t1_{tag}"
+        t2 = f"t2_{tag}"
+        t3 = f"t3_{tag}"
+        kl2 = f"kl2_{tag}"
+        nl2 = f"nl2_{tag}"
+        u2_ord = f"u2o_{tag}"
+        u2_cust = f"u2c_{tag}"
+        wt_tbl = f"wt_{tag}"
+        v_j3 = f"v_j3_{tag}"
+        v_j3c = f"v_j3c_{tag}"
+        v_jg = f"v_jg_{tag}"
+        v_kl = f"v_kl_{tag}"
+        v_nl = f"v_nl_{tag}"
+        v_u2 = f"v_u2_{tag}"
+        admin = self._connect(dsn)
+        monitor = self._connect(dsn)
+        mgr: Optional[MaterializedViewManager] = None
+        try:
+            cur = admin.cursor()
+            cur.execute("SELECT VERSION()")
+            ver_row = cur.fetchone()
+            self.assertIsNotNone(ver_row)
+            assert ver_row is not None
+            ver_str = str(ver_row[0])
+            is_mariadb = "mariadb" in ver_str.lower()
+
+            cur.execute(
+                f"CREATE TABLE {t1} (id INT PRIMARY KEY, k1 INT NOT NULL, amt INT NOT NULL, INDEX(k1)) ENGINE=InnoDB"
+            )
+            cur.execute(
+                f"CREATE TABLE {t2} (id INT PRIMARY KEY, k1 INT NOT NULL, k2 INT NOT NULL, w INT NOT NULL, "
+                "INDEX(k1), INDEX(k2)) ENGINE=InnoDB"
+            )
+            cur.execute(
+                f"CREATE TABLE {t3} (id INT PRIMARY KEY, k2 INT NOT NULL, grp INT NOT NULL, grp2 INT NOT NULL, INDEX(k2)) ENGINE=InnoDB"
+            )
+            cur.execute(f"CREATE TABLE {kl2} (k1 INT NOT NULL, grp INT NOT NULL) ENGINE=InnoDB")
+            cur.execute(
+                f"CREATE TABLE {nl2} (id INT PRIMARY KEY, k1 INT NOT NULL, grp INT NULL, INDEX(k1)) ENGINE=InnoDB"
+            )
+            cur.execute(f"CREATE TABLE {u2_cust} (id INT PRIMARY KEY, grp INT NOT NULL) ENGINE=InnoDB")
+            cur.execute(
+                f"CREATE TABLE {u2_ord} (id INT PRIMARY KEY, cust_id INT NOT NULL, amt INT NOT NULL, INDEX(cust_id)) ENGINE=InnoDB"
+            )
+            cur.execute(f"CREATE TABLE {wt_tbl} (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB")
+            admin.commit()
+
+            mgr = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", EngineLimitationWarning)
+                p_j3 = mgr.register_view(
+                    f"CREATE VIEW {v_j3} AS SELECT c.grp, COUNT(*) AS cnt, SUM(a.amt * b.w) AS s "
+                    f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2 GROUP BY c.grp;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+                p_j3c = mgr.register_view(
+                    f"CREATE VIEW {v_j3c} AS SELECT c.grp, c.grp2, COUNT(*) AS cnt, SUM(a.amt * b.w) AS s "
+                    f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2 GROUP BY c.grp, c.grp2;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+                p_jg = mgr.register_view(
+                    f"CREATE VIEW {v_jg} AS SELECT COUNT(*) AS cnt, SUM(a.amt * b.w) AS s "
+                    f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+                p_kl = mgr.register_view(
+                    f"CREATE VIEW {v_kl} AS SELECT b.grp, COUNT(*) AS cnt, SUM(a.amt) AS s "
+                    f"FROM {t1} a JOIN {kl2} b ON a.k1 = b.k1 GROUP BY b.grp;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+                p_nl = mgr.register_view(
+                    f"CREATE VIEW {v_nl} AS SELECT b.grp, COUNT(*) AS cnt, SUM(a.amt) AS s "
+                    f"FROM {t1} a JOIN {nl2} b ON a.k1 = b.k1 GROUP BY b.grp;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+                p_u2 = mgr.register_view(
+                    f"CREATE VIEW {v_u2} AS SELECT c.grp, COUNT(*) AS cnt, SUM(o.amt) AS s "
+                    f"FROM {u2_ord} o JOIN {u2_cust} c ON o.cust_id = c.id GROUP BY c.grp;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+            admin.commit()
+
+            def _seed_all() -> None:
+                cur.execute(f"DELETE FROM {t1}")
+                cur.execute(f"DELETE FROM {t2}")
+                cur.execute(f"DELETE FROM {t3}")
+                cur.execute(f"DELETE FROM {kl2}")
+                cur.execute(f"DELETE FROM {nl2}")
+                cur.execute(f"DELETE FROM {u2_ord}")
+                cur.execute(f"DELETE FROM {u2_cust}")
+                cur.execute(f"DELETE FROM {wt_tbl}")
+                cur.execute(f"INSERT INTO {t1} VALUES (1, 1, 10), (2, 2, 20)")
+                cur.execute(f"INSERT INTO {t2} VALUES (1, 1, 1, 2), (2, 2, 2, 3)")
+                cur.execute(f"INSERT INTO {t3} VALUES (1, 1, 1, 10), (2, 2, 2, 20)")
+                cur.execute(f"INSERT INTO {kl2} VALUES (1, 1), (2, 2)")
+                cur.execute(f"INSERT INTO {nl2} VALUES (1, 1, 1), (2, 2, NULL)")
+                cur.execute(f"INSERT INTO {u2_cust} VALUES (1, 1), (2, 2)")
+                cur.execute(f"INSERT INTO {u2_ord} VALUES (1, 1, 100), (2, 2, 200)")
+                cur.executemany(f"INSERT INTO {wt_tbl} VALUES (%s, 0)", [(i,) for i in range(1, 21)])
+                admin.commit()
+
+            def _run_1205_retry_case(
+                label: str,
+                lock_sql: str,
+                retry_sql: str,
+                mv_sql: str,
+                live_sql: str,
+            ) -> None:
+                _seed_all()
+                c1 = self._connect(dsn)
+                c2 = self._connect(dsn)
+                try:
+                    cur1 = c1.cursor()
+                    cur2 = c2.cursor()
+                    cur1.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    cur2.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    cur2.execute("SET SESSION innodb_lock_wait_timeout = 1")
+                    c1.commit()
+                    c2.commit()
+                    cur1.execute(lock_sql)
+                    got_lock_err = False
+                    try:
+                        cur2.execute(retry_sql)
+                    except Exception as exc:
+                        self.assertEqual(
+                            getattr(exc, "args", (None,))[0],
+                            1205,
+                            f"{label}: expected InnoDB 1205 lock wait timeout, got {exc!r}",
+                        )
+                        got_lock_err = True
+                        c2.rollback()
+                    self.assertTrue(got_lock_err, f"{label}: writer did not hit lock wait")
+                    c1.rollback()
+                    # Standard application retry on the SAME connection (same cached trigger plan).
+                    cur2.execute(retry_sql)
+                    c2.commit()
+                    cur1.close()
+                    cur2.close()
+                finally:
+                    for c_obj in (c1, c2):
+                        try:
+                            c_obj.rollback()
+                            c_obj.close()
+                        except Exception:
+                            pass
+                admin.rollback()
+                cur.execute(mv_sql)
+                mv = [tuple(r) for r in cur.fetchall()]
+                cur.execute(live_sql)
+                live = [tuple(r) for r in cur.fetchall()]
+                admin.commit()
+                self.assertEqual(mv, live, f"{label} ({ver_str}): MV={mv!r} != LIVE={live!r}")
+
+            j3_mv = f"SELECT grp, cnt, s FROM {v_j3} ORDER BY grp"
+            j3_live = (
+                f"SELECT c.grp, COUNT(*), SUM(a.amt * b.w) "
+                f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2 GROUP BY c.grp ORDER BY c.grp"
+            )
+            _run_1205_retry_case(
+                "3tbl_UPDATE_const_grp",
+                f"UPDATE {p_j3.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"UPDATE {t3} SET k2 = 2 WHERE id = 1",
+                j3_mv,
+                j3_live,
+            )
+            _run_1205_retry_case(
+                "3tbl_DELETE_const_grp",
+                f"UPDATE {p_j3.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"DELETE FROM {t3} WHERE id = 1",
+                j3_mv,
+                j3_live,
+            )
+            _run_1205_retry_case(
+                "3tbl_global_agg_UPDATE",
+                f"UPDATE {p_jg.backing_table_name} SET cnt = cnt",
+                f"UPDATE {t1} SET amt = 50 WHERE id = 1",
+                f"SELECT cnt, s FROM {v_jg}",
+                f"SELECT COUNT(*), SUM(a.amt * b.w) FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2",
+            )
+            _run_1205_retry_case(
+                "2tbl_keyless_UPDATE",
+                f"UPDATE {p_kl.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"UPDATE {kl2} SET grp = 2 WHERE k1 = 1",
+                f"SELECT grp, cnt, s FROM {v_kl} ORDER BY grp",
+                f"SELECT b.grp, COUNT(*), SUM(a.amt) FROM {t1} a JOIN {kl2} b ON a.k1 = b.k1 GROUP BY b.grp ORDER BY b.grp",
+            )
+            _run_1205_retry_case(
+                "2tbl_nullable_grp_UPDATE",
+                f"UPDATE {p_nl.backing_table_name} SET cnt = cnt",
+                f"UPDATE {nl2} SET grp = 2 WHERE id = 1",
+                f"SELECT grp, cnt, s FROM {v_nl} ORDER BY grp IS NULL, grp",
+                f"SELECT b.grp, COUNT(*), SUM(a.amt) FROM {t1} a JOIN {nl2} b ON a.k1 = b.k1 GROUP BY b.grp ORDER BY b.grp IS NULL, b.grp",
+            )
+            _run_1205_retry_case(
+                "3tbl_composite_pk_UPDATE",
+                f"UPDATE {p_j3c.backing_table_name} SET cnt = cnt WHERE grp = 1 AND grp2 = 10",
+                f"UPDATE {t3} SET k2 = 2 WHERE id = 1",
+                f"SELECT grp, grp2, cnt, s FROM {v_j3c} ORDER BY grp, grp2",
+                f"SELECT c.grp, c.grp2, COUNT(*), SUM(a.amt * b.w) "
+                f"FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 JOIN {t3} c ON b.k2 = c.k2 GROUP BY c.grp, c.grp2 ORDER BY c.grp, c.grp2",
+            )
+            _run_1205_retry_case(
+                "2tbl_unique_pk_lookup_UPDATE",
+                f"UPDATE {p_u2.backing_table_name} SET cnt = cnt WHERE grp = 1",
+                f"UPDATE {u2_ord} SET amt = 500 WHERE id = 1",
+                f"SELECT grp, cnt, s FROM {v_u2} ORDER BY grp",
+                f"SELECT c.grp, COUNT(*), SUM(o.amt) FROM {u2_ord} o JOIN {u2_cust} c ON o.cust_id = c.id GROUP BY c.grp ORDER BY c.grp",
+            )
+
+            # Deterministic 1213 deadlock retry on the SAME connection:
+            # Give c2 strictly higher InnoDB transaction weight (20 modified rows in
+            # wt_tbl) before c2 X-locks p_j3's backing row (grp=1) and requests t3(id=2),
+            # so InnoDB deterministically picks c1 as the 1213 deadlock victim inside
+            # t3's AFTER UPDATE trigger minus_stmt. Then unconditionally assert c1
+            # got errno 1213 and retry UPDATE t3 on the same c1 connection.
+            _seed_all()
+            c1 = self._connect(dsn)
+            c2 = self._connect(dsn)
+            try:
+                c1_sid = _session_id(Dialect.MYSQL, c1)
+                c2_sid = _session_id(Dialect.MYSQL, c2)
+                cur1 = c1.cursor()
+                cur2 = c2.cursor()
+                cur1.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                cur2.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                c1.commit()
+                c2.commit()
+                cur1.execute(f"SELECT id FROM {t3} WHERE id = 2 FOR UPDATE")
+                cur2.execute(f"UPDATE {wt_tbl} SET v = v + 1")
+                cur2.execute(f"UPDATE {p_j3.backing_table_name} SET cnt = cnt + 1 - 1 WHERE grp = 1")
+                dl_res: Dict[str, Any] = {}
+                c1_done = threading.Event()
+
+                def _run_c1() -> None:
+                    try:
+                        cur1.execute(f"UPDATE {t3} SET k2 = 2 WHERE id = 1")
+                        c1.commit()
+                        dl_res["c1"] = "ok"
+                    except Exception as exc:
+                        c1.rollback()
+                        dl_res["c1"] = exc
+                    finally:
+                        c1_done.set()
+
+                th1 = threading.Thread(target=_run_c1)
+                th1.start()
+                try:
+                    _wait_until_lock_waiting(
+                        Dialect.MYSQL, monitor, c1_sid, c1_done, blocker_sid=c2_sid
+                    )
+                except Exception:
+                    try:
+                        c2.rollback()
+                    except Exception:
+                        pass
+                    th1.join(timeout=10.0)
+                    raise
+                try:
+                    cur2.execute(f"SELECT id FROM {t3} WHERE id = 2 FOR UPDATE")
+                    c2.rollback()
+                    dl_res["c2"] = "ok"
+                except Exception as exc:
+                    c2.rollback()
+                    dl_res["c2"] = exc
+                th1.join(timeout=10.0)
+                if th1.is_alive():
+                    self.fail("1213 deadlock worker thread did not exit within timeout")
+                c1_err = dl_res.get("c1")
+                self.assertIsInstance(c1_err, Exception, f"c1 must be the 1213 victim: {dl_res!r}")
+                assert isinstance(c1_err, Exception)
+                self.assertEqual(
+                    getattr(c1_err, "args", (None,))[0],
+                    1213,
+                    f"expected InnoDB 1213 deadlock on c1, got {c1_err!r}",
+                )
+                # Standard retry on the deadlocked c1 connection (same cached trigger).
+                cur1.execute(f"UPDATE {t3} SET k2 = 2 WHERE id = 1")
+                c1.commit()
+                cur1.close()
+                cur2.close()
+            finally:
+                for c_obj in (c1, c2):
+                    try:
+                        c_obj.rollback()
+                        c_obj.close()
+                    except Exception:
+                        pass
+            admin.rollback()
+            cur.execute(j3_mv)
+            mv_dl = [tuple(r) for r in cur.fetchall()]
+            cur.execute(j3_live)
+            live_dl = [tuple(r) for r in cur.fetchall()]
+            admin.commit()
+            self.assertEqual(mv_dl, live_dl, f"1213 deadlock retry mismatch: {mv_dl!r} != {live_dl!r}")
+
+            # Verify EXPLAIN plans keep O(1) PRIMARY access (never ALL full table scan)
+            # on both MySQL (`<=>`) and MariaDB (`=`) across const, multi-group eq_ref,
+            # and composite-PK queries with 30 groups in the backing table.
+            cur.execute(f"DELETE FROM {t1}")
+            cur.execute(f"DELETE FROM {t2}")
+            cur.execute(f"DELETE FROM {t3}")
+            for i in range(1, 31):
+                cur.execute(f"INSERT INTO {t1} VALUES (%s, %s, %s)", (i, (i % 5) + 1, i))
+                cur.execute(f"INSERT INTO {t2} VALUES (%s, %s, %s, 1)", (i, (i % 5) + 1, (i % 5) + 1))
+                cur.execute(f"INSERT INTO {t3} VALUES (%s, %s, %s, %s)", (i, (i % 5) + 1, i, i % 4))
+            admin.commit()
+            op = "=" if is_mariadb else "<=>"
+            # Plain EXPLAIN defaults to TREE format on MySQL 9.7; request tabular
+            # FORMAT=TRADITIONAL on MySQL so `table`/`type`/`key` columns are present.
+            explain_kw = "EXPLAIN" if is_mariadb else "EXPLAIN FORMAT=TRADITIONAL"
+            explain_checks = [
+                (
+                    "single_pk_const",
+                    p_j3.backing_table_name,
+                    f"{explain_kw} UPDATE {p_j3.backing_table_name} "
+                    f"INNER JOIN (SELECT 1 AS grp, COUNT(*) AS cnt FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 "
+                    f"WHERE b.k2 = 1 GROUP BY 1) AS __mv_delta "
+                    f"ON {p_j3.backing_table_name}.grp {op} __mv_delta.grp "
+                    f"SET {p_j3.backing_table_name}.cnt = {p_j3.backing_table_name}.cnt - __mv_delta.cnt",
+                ),
+                (
+                    "single_pk_multigroup_eq_ref",
+                    p_j3.backing_table_name,
+                    f"{explain_kw} UPDATE {p_j3.backing_table_name} "
+                    f"INNER JOIN (SELECT c.grp AS grp, COUNT(*) AS cnt FROM {t2} b JOIN {t3} c ON b.k2 = c.k2 "
+                    f"WHERE b.k1 = 1 GROUP BY c.grp) AS __mv_delta "
+                    f"ON {p_j3.backing_table_name}.grp {op} __mv_delta.grp "
+                    f"SET {p_j3.backing_table_name}.cnt = {p_j3.backing_table_name}.cnt - __mv_delta.cnt",
+                ),
+                (
+                    "composite_pk_eq_ref",
+                    p_j3c.backing_table_name,
+                    f"{explain_kw} UPDATE {p_j3c.backing_table_name} "
+                    f"INNER JOIN (SELECT c.grp AS grp, c.grp2 AS grp2, COUNT(*) AS cnt FROM {t2} b JOIN {t3} c ON b.k2 = c.k2 "
+                    f"WHERE b.k1 = 1 GROUP BY c.grp, c.grp2) AS __mv_delta "
+                    f"ON {p_j3c.backing_table_name}.grp {op} __mv_delta.grp "
+                    f"AND {p_j3c.backing_table_name}.grp2 {op} __mv_delta.grp2 "
+                    f"SET {p_j3c.backing_table_name}.cnt = {p_j3c.backing_table_name}.cnt - __mv_delta.cnt",
+                ),
+            ]
+            for exp_lbl, mv_tbl_name, explain_sql in explain_checks:
+                cur.execute(explain_sql)
+                col_names = [str(d[0]).lower() for d in (cur.description or ())]
+                exp_dicts = [dict(zip(col_names, r)) for r in cur.fetchall()]
+                mv_plan_rows = [d for d in exp_dicts if str(d.get("table", "")).lower() == mv_tbl_name.lower()]
+                self.assertEqual(len(mv_plan_rows), 1, (exp_lbl, exp_dicts))
+                self.assertIn(str(mv_plan_rows[0].get("type", "")).lower(), ("const", "eq_ref"), (exp_lbl, mv_plan_rows))
+                self.assertEqual(str(mv_plan_rows[0].get("key", "")).upper(), "PRIMARY", (exp_lbl, mv_plan_rows))
+            if not is_mariadb:
+                cur.execute("SELECT @@performance_schema")
+                ps_row = cur.fetchone()
+                if ps_row and int(ps_row[0]) == 1:
+                    cur.execute(
+                        f"UPDATE {p_j3.backing_table_name} "
+                        f"INNER JOIN (SELECT 1 AS grp, COUNT(*) AS cnt FROM {t1} a JOIN {t2} b ON a.k1 = b.k1 "
+                        f"WHERE b.k2 = 1 GROUP BY 1) AS __mv_delta "
+                        f"ON {p_j3.backing_table_name}.grp <=> __mv_delta.grp "
+                        f"SET {p_j3.backing_table_name}.cnt = {p_j3.backing_table_name}.cnt - __mv_delta.cnt"
+                    )
+                    cur.execute(
+                        "SELECT INDEX_NAME, LOCK_MODE, LOCK_DATA FROM performance_schema.data_locks "
+                        "WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = %s AND LOCK_TYPE = 'RECORD' "
+                        "AND THREAD_ID = PS_CURRENT_THREAD_ID()",
+                        (p_j3.backing_table_name,),
+                    )
+                    rec_locks = [tuple(r) for r in cur.fetchall()]
+                    admin.rollback()
+                    self.assertEqual(rec_locks, [("PRIMARY", "X,REC_NOT_GAP", "1")], rec_locks)
+            admin.commit()
+        finally:
+            try:
+                monitor.rollback()
+                monitor.close()
+            except Exception:
+                pass
+            try:
+                admin.rollback()
+                if mgr is not None:
+                    for vn in (v_j3, v_j3c, v_jg, v_kl, v_nl, v_u2):
+                        try:
+                            mgr.drop_view(vn)
+                        except Exception:
+                            admin.rollback()
+                c = admin.cursor()
+                for tn in (t1, t2, t3, kl2, nl2, u2_ord, u2_cust, wt_tbl):
+                    c.execute(f"DROP TABLE IF EXISTS {tn}")
+                admin.commit()
+                c.close()
+            except Exception:
+                pass
+            admin.close()
+
+    def test_native_mysql_three_table_keyless_and_pk_join_concurrent_writers(self) -> None:
+        """3-table join view (both with a keyless middle table and all-PK) under
+        3 concurrent REPEATABLE READ writers issuing multi-statement INSERT /
+        UPDATE / DELETE / ON DUPLICATE KEY UPDATE transactions must never diverge
+        from the live view across retries of 1213/1205/1020."""
+        import random
+        from matview.engines import MaintenanceStrategy
+
+        dsn = self._mysql_dsn()
+        tag = f"mj3c_{uuid.uuid4().hex[:8]}"
+        admin = self._connect(dsn)
+        mgr: Optional[MaterializedViewManager] = None
+        created_views: List[str] = []
+        created_tables: List[str] = []
+        total_retries = 0
+        try:
+            cur = admin.cursor()
+            mgr = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
+            for mode in ("keyless", "allpk"):
+                ta = f"a_{mode}_{tag}"
+                tb = f"b_{mode}_{tag}"
+                tc = f"c_{mode}_{tag}"
+                vn = f"v_{mode}_{tag}"
+                created_tables.extend([ta, tb, tc])
+                created_views.append(vn)
+                cur.execute(
+                    f"CREATE TABLE {ta} (id INT PRIMARY KEY, k1 INT NOT NULL, amt INT NOT NULL, INDEX(k1)) ENGINE=InnoDB"
+                )
+                if mode == "allpk":
+                    cur.execute(
+                        f"CREATE TABLE {tb} (id INT PRIMARY KEY, k1 INT NOT NULL, k2 INT NOT NULL, "
+                        "weight INT NOT NULL, INDEX(k1), INDEX(k2)) ENGINE=InnoDB"
+                    )
+                else:
+                    cur.execute(
+                        f"CREATE TABLE {tb} (k1 INT NOT NULL, k2 INT NOT NULL, weight INT NOT NULL) ENGINE=InnoDB"
+                    )
+                cur.execute(
+                    f"CREATE TABLE {tc} (id INT PRIMARY KEY, k2 INT NOT NULL, grp INT NOT NULL, INDEX(k2)) ENGINE=InnoDB"
+                )
+                admin.commit()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", EngineLimitationWarning)
+                    plan = mgr.register_view(
+                        f"CREATE VIEW {vn} AS SELECT c.grp, COUNT(*) AS cnt, SUM(a.amt * b.weight) AS s "
+                        f"FROM {ta} a JOIN {tb} b ON a.k1 = b.k1 JOIN {tc} c ON b.k2 = c.k2 GROUP BY c.grp;",
+                        accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                    )
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                admin.commit()
+
+                for seed in range(4):
+                    cur.execute(f"DELETE FROM {ta}")
+                    cur.execute(f"DELETE FROM {tb}")
+                    cur.execute(f"DELETE FROM {tc}")
+                    cur.execute(f"INSERT INTO {ta} VALUES (1, 1, 10), (2, 2, 20)")
+                    if mode == "allpk":
+                        cur.execute(f"INSERT INTO {tb} VALUES (1, 1, 1, 2), (2, 2, 2, 3)")
+                    else:
+                        cur.execute(f"INSERT INTO {tb} VALUES (1, 1, 2), (2, 2, 3)")
+                    cur.execute(f"INSERT INTO {tc} VALUES (1, 1, 1), (2, 2, 2)")
+                    admin.commit()
+
+                    errors: List[str] = []
+                    commits = [0, 0, 0]
+                    retries = [0, 0, 0]
+
+                    def _worker(
+                        wid: int,
+                        _mode: str = mode,
+                        _seed: int = seed,
+                        _ta: str = ta,
+                        _tb: str = tb,
+                        _tc: str = tc,
+                        _errors: List[str] = errors,
+                        _commits: List[int] = commits,
+                        _retries: List[int] = retries,
+                    ) -> None:
+                        con = self._connect(dsn)
+                        rng = random.Random(_seed * 1000 + wid)
+                        try:
+                            wcur = con.cursor()
+                            wcur.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                            wcur.execute("SET SESSION innodb_lock_wait_timeout = 5")
+                            con.commit()
+                            for _step in range(25):
+                                batch: List[tuple[str, tuple[Any, ...]]] = []
+                                for _ in range(2):
+                                    op = rng.choice(["ins", "upd", "del"])
+                                    if wid == 0:
+                                        rid = rng.randint(1, 5)
+                                        k1 = rng.randint(1, 3)
+                                        amt = rng.randint(1, 10)
+                                        if op == "ins":
+                                            batch.append((
+                                                f"INSERT INTO {_ta} VALUES (%s, %s, %s) "
+                                                "ON DUPLICATE KEY UPDATE k1 = VALUES(k1), amt = VALUES(amt)",
+                                                (rid, k1, amt),
+                                            ))
+                                        elif op == "upd":
+                                            batch.append((
+                                                f"UPDATE {_ta} SET k1 = %s, amt = %s WHERE id = %s",
+                                                (k1, amt, rid),
+                                            ))
+                                        else:
+                                            batch.append((f"DELETE FROM {_ta} WHERE id = %s", (rid,)))
+                                    elif wid == 1:
+                                        rid = rng.randint(1, 5)
+                                        k1 = rng.randint(1, 3)
+                                        k2 = rng.randint(1, 3)
+                                        w = rng.randint(1, 5)
+                                        if _mode == "allpk":
+                                            if op == "ins":
+                                                batch.append((
+                                                    f"INSERT INTO {_tb} VALUES (%s, %s, %s, %s) "
+                                                    "ON DUPLICATE KEY UPDATE k1 = VALUES(k1), "
+                                                    "k2 = VALUES(k2), weight = VALUES(weight)",
+                                                    (rid, k1, k2, w),
+                                                ))
+                                            elif op == "upd":
+                                                batch.append((
+                                                    f"UPDATE {_tb} SET k1 = %s, weight = %s WHERE id = %s",
+                                                    (k1, w, rid),
+                                                ))
+                                            else:
+                                                batch.append((f"DELETE FROM {_tb} WHERE id = %s", (rid,)))
+                                        else:
+                                            if op == "ins":
+                                                batch.append((
+                                                    f"INSERT INTO {_tb} VALUES (%s, %s, %s)",
+                                                    (k1, k2, w),
+                                                ))
+                                            elif op == "upd":
+                                                batch.append((
+                                                    f"UPDATE {_tb} SET k1 = %s, weight = %s WHERE k2 = %s LIMIT 1",
+                                                    (k1, w, k2),
+                                                ))
+                                            else:
+                                                batch.append((
+                                                    f"DELETE FROM {_tb} WHERE k1 = %s LIMIT 1",
+                                                    (k1,),
+                                                ))
+                                    else:
+                                        rid = rng.randint(1, 5)
+                                        k2 = rng.randint(1, 3)
+                                        grp = rng.randint(1, 2)
+                                        if op == "ins":
+                                            batch.append((
+                                                f"INSERT INTO {_tc} VALUES (%s, %s, %s) "
+                                                "ON DUPLICATE KEY UPDATE k2 = VALUES(k2), grp = VALUES(grp)",
+                                                (rid, k2, grp),
+                                            ))
+                                        elif op == "upd":
+                                            batch.append((
+                                                f"UPDATE {_tc} SET k2 = %s, grp = %s WHERE id = %s",
+                                                (k2, grp, rid),
+                                            ))
+                                        else:
+                                            batch.append((f"DELETE FROM {_tc} WHERE id = %s", (rid,)))
+                                committed = False
+                                for _attempt in range(25):
+                                    try:
+                                        for stmt, params in batch:
+                                            wcur.execute(stmt, params)
+                                        con.commit()
+                                        _commits[wid] += 1
+                                        committed = True
+                                        break
+                                    except Exception as exc:
+                                        con.rollback()
+                                        if self._is_retryable_mysql_lock_err(exc):
+                                            _retries[wid] += 1
+                                        else:
+                                            _errors.append(f"w{wid}: {exc!r}")
+                                            break
+                                if not committed and not _errors:
+                                    _errors.append(f"w{wid}: exhausted retry budget on step {_step}")
+                                if _errors:
+                                    break
+                            wcur.close()
+                        finally:
+                            try:
+                                con.rollback()
+                                con.close()
+                            except Exception:
+                                pass
+
+                    threads = [threading.Thread(target=_worker, args=(w,)) for w in range(3)]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=60.0)
+                    # Abort before reseeding or dropping tables if any worker is still running.
+                    self.assertTrue(
+                        all(not th.is_alive() for th in threads),
+                        f"mode={mode} seed={seed}: worker still alive after timeout",
+                    )
+                    with self.subTest(mode=mode, seed=seed):
+                        self.assertEqual(errors, [], f"mode={mode} seed={seed} errors: {errors!r}")
+                        self.assertEqual(commits, [25, 25, 25], f"writers missed commits: {commits!r}")
+                        total_retries += sum(retries)
+
+                        admin.rollback()
+                        cur.execute(f"SELECT grp, cnt, s FROM {vn} ORDER BY grp")
+                        got = [tuple(r) for r in cur.fetchall()]
+                        cur.execute(
+                            f"SELECT c.grp, COUNT(*), SUM(a.amt * b.weight) "
+                            f"FROM {ta} a JOIN {tb} b ON a.k1 = b.k1 JOIN {tc} c ON b.k2 = c.k2 "
+                            "GROUP BY c.grp ORDER BY c.grp"
+                        )
+                        exp = [tuple(r) for r in cur.fetchall()]
+                        admin.commit()
+                        self.assertEqual(got, exp, f"mode={mode} seed={seed}: MV={got!r} != LIVE={exp!r}")
+        finally:
+            try:
+                admin.rollback()
+                if mgr is not None:
+                    for vn in created_views:
+                        try:
+                            mgr.drop_view(vn)
+                        except Exception:
+                            admin.rollback()
+                c = admin.cursor()
+                for tn in created_tables:
+                    c.execute(f"DROP TABLE IF EXISTS {tn}")
+                admin.commit()
+                c.close()
+            except Exception:
+                pass
+            admin.close()
+
 
 class TestMySqlChunkedBackfillConcurrency(unittest.TestCase):
     """Offline and native MySQL/MariaDB tests for chunked pk-range backfill

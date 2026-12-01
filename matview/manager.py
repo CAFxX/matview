@@ -159,7 +159,11 @@ from .sql_frontend import (
 # 27: PostgreSQL statement triggers fold BIT_XOR from the transition deltas
 #     instead of recomputing the group after a retraction.
 # 28: MySQL multi-source (join) triggers reject READ COMMITTED writes.
-MATVIEW_GENERATOR_VERSION = "28"
+# 29: MySQL algebraic join triggers use null-safe `<=>` in `delta_pk_match` on
+#     MySQL proper (preserving `PRIMARY` const/eq_ref lookup and keeping `=` on
+#     MariaDB) to avoid MySQL 8.4 cached-trigger `Item_equal` corruption after
+#     1213/1205 lock-error retries.
+MATVIEW_GENERATOR_VERSION = "29"
 
 
 def _definition_digest(select_sql: str) -> str:
