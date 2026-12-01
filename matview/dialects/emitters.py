@@ -482,9 +482,9 @@ class DialectEmitMixin(MixinHost):
             p_depth = 0
             for idx_tk, ptk in enumerate(pop_toks):
                 tt = ptk.token_type
-                if tt == SQLGlotTokenType.L_PAREN:
+                if tt in (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET):
                     p_depth += 1
-                elif tt == SQLGlotTokenType.R_PAREN and p_depth > 0:
+                elif tt in (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET) and p_depth > 0:
                     p_depth -= 1
                 elif p_depth == 0:
                     if sel_tok_idx is None and tt in (SQLGlotTokenType.SELECT, with_tok_type):
