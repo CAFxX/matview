@@ -556,6 +556,26 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
                     ignore_limitations=True,
                 )
                 self.assertRegex(plan.backing_table_ddl, r'(?im)^\s*[\x60"]?k[\x60"]?\s+BIGINT\b')
+            with self.subTest(dialect=dialect, case="base_table_qualified_not_shadowed_by_cte"):
+                plan = generate_materialized_view(
+                    self.SCHEMA,
+                    "CREATE VIEW v AS WITH c AS (SELECT id, b AS bu FROM ik) "
+                    "SELECT t.bu DIV 1 AS kb, c.bu DIV 1 AS kc, COUNT(*) AS cnt "
+                    "FROM ik t JOIN c ON c.id = t.id GROUP BY t.bu DIV 1, c.bu DIV 1;",
+                    dialect=dialect,
+                    ignore_limitations=True,
+                )
+                self.assertRegex(plan.backing_table_ddl, r'(?im)^\s*[\x60"]?kb[\x60"]?\s+BIGINT UNSIGNED\b')
+                self.assertRegex(plan.backing_table_ddl, r'(?im)^\s*[\x60"]?kc[\x60"]?\s+BIGINT(?!\s+UNSIGNED)\b')
+            # Decimal-literal DIV fractional scale widens MySQL result length.
+            for div_expr, exp_div_type in (
+                ("s DIV 1.000", "INT"),
+                ("s DIV 1.0000", "BIGINT"),
+                ("su DIV 1.0000", "INT UNSIGNED"),
+                ("su DIV 1.00000", "BIGINT UNSIGNED"),
+            ):
+                with self.subTest(dialect=dialect, div_expr=div_expr):
+                    self.assertEqual(self._key_type(dialect, f"GROUP BY {div_expr}", div_expr), exp_div_type)
 
         for expr, expected_type in (
             ("mi + tu", "INT UNSIGNED"),
@@ -609,6 +629,7 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
                 ("CREATE VIEW v_hit AS SELECT gk.s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY gk.s % 2;", "g_s_mod", "idx_s_mod"),
                 ("CREATE VIEW v_par AS SELECT (gk.s + gk.s) % 3 AS k, COUNT(*) AS c FROM gk GROUP BY (gk.s + gk.s) % 3;", "g_paren", "idx_paren"),
                 ("CREATE VIEW v_neg AS SELECT -s AS k, COUNT(*) AS c FROM gk GROUP BY -s;", "g_neg", "idx_neg"),
+                ("CREATE VIEW v_dist AS SELECT DISTINCT gk.s % 2 AS k FROM gk;", "g_s_mod", "idx_s_mod"),
             ):
                 with self.subTest(dialect=dialect, exp_col=exp_col):
                     with warnings.catch_warnings(record=True) as caught:
@@ -668,11 +689,12 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
             [],
         )
 
-        # 4. FULLTEXT and prefix inline indexes must NOT be parsed as plain B-tree
-        #    indexes (must not suppress MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX).
+        # 4. FULLTEXT, prefix, and INVISIBLE inline indexes must NOT be parsed as
+        #    active plain B-tree indexes (must not suppress
+        #    MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX or trigger the generated-index diagnostic).
         from matview import EngineLimitationError
 
-        for idx_def in ("FULLTEXT KEY ft_v (v)", "KEY pfx_v (v(10))"):
+        for idx_def in ("FULLTEXT KEY ft_v (v)", "KEY pfx_v (v(10))", "KEY inv_v (v) INVISIBLE"):
             with self.subTest(idx_def=idx_def):
                 ft_schema = (
                     f"CREATE TABLE ft_t (id INT PRIMARY KEY, v VARCHAR(100) NOT NULL, "
@@ -687,6 +709,42 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
                         ignore_limitations=True,
                     )
                 self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", str(ctx.exception))
+
+        # 5. String-literal case in generated-column expressions is preserved when
+        #    canonicalizing, and INVISIBLE indexes on generated columns do not trigger
+        #    MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT.
+        lit_schema = (
+            "CREATE TABLE gk_lit ("
+            "id INT PRIMARY KEY, "
+            "s SMALLINT NOT NULL, "
+            "tag VARCHAR(8) NOT NULL, "
+            "g_lit INT GENERATED ALWAYS AS (CASE WHEN tag = 'A' THEN s ELSE 0 END) STORED, "
+            "g_inv INT GENERATED ALWAYS AS (s % 2) STORED, "
+            "KEY idx_lit (g_lit), "
+            "KEY idx_inv (g_inv) INVISIBLE"
+            ") ENGINE=InnoDB;"
+        )
+        plan_lit_diff = generate_materialized_view(
+            lit_schema,
+            "CREATE VIEW v_lit_diff AS SELECT CASE WHEN tag = 'a' THEN s ELSE 0 END AS k, COUNT(*) AS c "
+            "FROM gk_lit GROUP BY CASE WHEN tag = 'a' THEN s ELSE 0 END;",
+            dialect="mysql:8.4",
+            ignore_limitations=True,
+        )
+        self.assertEqual(
+            [d for d in plan_lit_diff.strategy_diagnostics if d.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT],
+            [],
+        )
+        plan_inv = generate_materialized_view(
+            lit_schema,
+            "CREATE VIEW v_inv AS SELECT s % 2 AS k, COUNT(*) AS c FROM gk_lit GROUP BY s % 2;",
+            dialect="mysql:8.4",
+            ignore_limitations=True,
+        )
+        self.assertEqual(
+            [d for d in plan_inv.strategy_diagnostics if d.code == MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT],
+            [],
+        )
 
     def test_unsigned_casts_and_div_are_never_stored_as_strings(self) -> None:
         # CAST(x AS UNSIGNED) and DIV over unsigned columns used to fall through
@@ -1153,6 +1211,7 @@ class NativeResultTypeTests(unittest.TestCase):
                   "mu - mu", "i + 1", "i % 2", "iu + 1", "b % 2", "ti * ti", "ti * mi",
                   "s DIV 2", "i DIV 2", "bu DIV 1", "b DIV bu", "s DIV NULL", "bu DIV NULL",
                   "NULL DIV s", "NULL DIV su", "s DIV 1.5", "su DIV 1.5",
+                  "s DIV 1.000", "s DIV 1.0000", "su DIV 1.0000", "su DIV 1.00000",
                   "CAST(s AS UNSIGNED) DIV 1", "CAST(s AS UNSIGNED) + 1", "CAST(s AS UNSIGNED) + NULL",
                   "s + 123456", "s * 123456", "tu - tu", "ti + 99999", "s - su",
                   "(mu + mu) % 3", "(ti + ti) * (ti + ti)", "s % su", "su % s", "iu DIV 2",
@@ -1172,6 +1231,7 @@ class NativeResultTypeTests(unittest.TestCase):
         exprs = sorted(set(exprs))
         schema = "CREATE TABLE gl (" + ", ".join(f"{c} {decl[c]}" for c in cols) + ");"
         type_code_map = {3: "INT", 5: "DOUBLE", 8: "BIGINT", 246: "DECIMAL"}
+        ran_mysql = False
         for engine, dsn in mysql_engines:
             conn = _connect(engine, dsn)
             cur = conn.cursor()
@@ -1180,6 +1240,7 @@ class NativeResultTypeTests(unittest.TestCase):
                 version = str(cur.fetchone()[0])
                 if "mariadb" in version.lower():
                     continue
+                ran_mysql = True
                 m = re.match(r"(\d+)\.(\d+)", version)
                 assert m is not None
                 dialect = f"mysql:{m.group(1)}.{m.group(2)}"
@@ -1201,9 +1262,15 @@ class NativeResultTypeTests(unittest.TestCase):
                         base = type_code_map.get(d[1], str(d[1]))
                         is_u = bool(fields[idx_d].flags & 32) if fields is not None else False
                         if base == "DECIMAL" and fields is not None:
-                            # Signed DECIMAL(P, 0) has wire length = P + 1.
-                            dec_p = max(1, int(fields[idx_d].length) - (0 if is_u else 1))
-                            actual.append(f"DECIMAL({dec_p}, 0)")
+                            dec_scale = int(getattr(fields[idx_d], "scale", 0) or 0)
+                            # Signed DECIMAL(P, S) wire length = P + (0 if unsigned else 1) + (1 if S > 0 else 0).
+                            dec_p = max(
+                                1,
+                                int(fields[idx_d].length)
+                                - (0 if is_u else 1)
+                                - (1 if dec_scale > 0 else 0),
+                            )
+                            actual.append(f"DECIMAL({dec_p}, {dec_scale})")
                         elif base in ("INT", "BIGINT") and is_u:
                             actual.append(f"{base} UNSIGNED")
                         else:
@@ -1231,6 +1298,8 @@ class NativeResultTypeTests(unittest.TestCase):
                 conn.commit()
             finally:
                 conn.close()
+        if not ran_mysql:
+            self.skipTest("No MySQL (non-MariaDB) DSN configured")
 
     def test_mysql_group_key_integer_type_is_plan_dependent_engine_behaviour(self) -> None:
         mysql_engines = [(engine, dsn) for engine, dsn in _native_engines() if engine == Dialect.MYSQL]

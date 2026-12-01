@@ -2026,6 +2026,23 @@ class DialectBaseMixin(MixinHost):
 
         active_cols: Set[Tuple[str, str]] = set()
 
+        cte_names_lower: Set[str] = set()
+        if self.view.has_cte and self.view.raw_select_sql:
+            try:
+                _q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+                for _cte in _q_ast.find_all(sqlglot_exp.CTE):
+                    _cn = (_cte.alias_or_name or "").lower()
+                    if _cn:
+                        cte_names_lower.add(_cn)
+            except sqlglot.errors.SqlglotError:
+                pass
+        base_table_aliases_lower: Set[str] = set()
+        for _j in self.view.joins:
+            if _j.table_name.lower() in self._schemas_lower and _j.table_name.lower() not in cte_names_lower:
+                base_table_aliases_lower.add(_j.table_name.lower())
+                if _j.alias and _j.alias.lower() not in cte_names_lower:
+                    base_table_aliases_lower.add(_j.alias.lower())
+
         # Internal tuple: (kind, digits_or_prec, max_length, unsigned, rank)
         # rank: 1=TINY/BOOL, 2=SMALL, 3=MEDIUM, 4=INT, 5=BIGINT/expr/literal, 0=NULL/DOUBLE/DECIMAL
         def shape(node: Any) -> Optional[Tuple[str, int, int, bool, int]]:
@@ -2036,7 +2053,16 @@ class DialectBaseMixin(MixinHost):
             if kind == "Null":
                 return ("NULL", 0, 0, False, 0)
             if kind == "Column":
-                col_key = ((node.table or "").lower(), (node.name or "").lower())
+                tbl_low = (node.table or "").lower()
+                col_key = (tbl_low, (node.name or "").lower())
+                # If qualified with a non-CTE base-table name/alias (e.g. `t.bu`
+                # in `WITH c AS (SELECT id, b AS bu FROM t) SELECT t.bu DIV 1
+                # FROM t JOIN c ON c.id = t.id`), bind directly to that base
+                # table before consulting CTE column inference.
+                if tbl_low and tbl_low in base_table_aliases_lower:
+                    c_def_q = self._lookup_col_def(node.sql(dialect=sql_dialect))
+                    if c_def_q is not None:
+                        return shape_from_dtype(c_def_q.data_type)
                 if col_key not in active_cols:
                     resolved_cte = self._resolve_cte_column_expression(node)
                     if resolved_cte is not None and not isinstance(resolved_cte, sqlglot_exp.Column):
@@ -2168,7 +2194,7 @@ class DialectBaseMixin(MixinHost):
                 a, b = shape(node.this), shape(node.expression)
                 if a is None:
                     return None
-                # Allow decimal literal divisor (e.g. `s DIV 1.5`, `su DIV 1.5`).
+                # Allow decimal literal divisor (e.g. `s DIV 1.5`, `su DIV 1.0000`).
                 if b is None:
                     rhs = strip_parens(node.expression)
                     if (
@@ -2177,21 +2203,24 @@ class DialectBaseMixin(MixinHost):
                         and not rhs.args.get("is_string")
                         and re.fullmatch(r"\d+\.\d*", str(rhs.this))
                     ):
-                        b = ("DECIMAL", len(str(rhs.this).split(".")[0]), 0, False, 0)
+                        int_part, frac_part = str(rhs.this).split(".", 1)
+                        b = ("DECIMAL", len(int_part), len(frac_part), False, 0)
                     else:
                         return None
                 if a[0] not in ("INT", "NULL") or b[0] not in ("INT", "NULL", "DECIMAL"):
                     return None
+                rhs_scale = b[2] if (b[0] == "DECIMAL" and not is_mariadb) else 0
                 if a[0] == "NULL":
-                    da, ua = 1, False
+                    da, ua = 1 + rhs_scale, False
                     ub = b[3] if b[0] == "INT" else False
                     u = ua or ub
-                    return ("INT", 1, 1, u, 5)
+                    return ("INT", da, da, u, 5)
                 _, da, _mla, ua, _ = a
+                da_eff = da + rhs_scale
                 ub = b[3] if b[0] == "INT" else False
                 u = ua or ub
-                ml = da if (is_mariadb or u) else da + 1
-                return ("INT", da, ml, u, 5)
+                ml = da_eff if (is_mariadb or u) else da_eff + 1
+                return ("INT", da_eff, ml, u, 5)
             if include_cond:
                 cond_args: Optional[List[Any]] = None
                 if kind in ("Coalesce", "IfNull", "Greatest", "Least"):

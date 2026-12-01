@@ -1482,6 +1482,11 @@ def parse_table_schema(
             ix_kind = str(ix_node.args.get("kind") or "").strip().upper()
             if ix_kind in ("FULLTEXT", "SPATIAL"):
                 continue
+            if any(
+                isinstance(opt, sqlglot_exp.IndexConstraintOption) and opt.args.get("visible") is False
+                for opt in (ix_node.args.get("options") or ())
+            ):
+                continue
             ix_exprs = list(ix_node.expressions or ())
             ix_cols_list: List[str] = []
             valid_btree = True
