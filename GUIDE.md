@@ -603,9 +603,7 @@ stored with the view: if a schema change makes the definition need one (for
 example a `DECIMAL` column becomes `DOUBLE`), the rebuild is refused and
 `--check-drift` reports the view as `invalid`.
 
-Some trigger-bypassing operations are not detected and not refused: `INSERT OR
-REPLACE`/`REPLACE` on a SQLite connection whose `PRAGMA recursive_triggers` is
-off (see [SQLite writer connections](#sqlite-writer-connections)), and other
+Some trigger-bypassing operations are not detected and not refused: other
 engine features that skip triggers (see
 [Close Unsafe DML Paths That Bypass Trigger-Based Maintenance](TODO.md)). On
 MySQL/MariaDB, a session that sets the maintenance-bypass variable
@@ -663,7 +661,7 @@ a local server with the default 0 skips the cell.
 | `merge_all_branches` | MERGE with WHEN MATCHED [AND] UPDATE / DELETE / DO NOTHING and WHEN NOT MATCHED [AND] INSERT / DO NOTHING | n/a | exact (15+) | n/a | n/a | twin |
 | `merge_by_source_returning` | MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING merge_action() | n/a | exact (17+) | n/a | n/a | twin (returned rows compared) |
 | `sqlite_replace_configured` | INSERT OR REPLACE / REPLACE / UPDATE OR REPLACE deleting PK- and UNIQUE-conflicting rows | exact | n/a | n/a | n/a | writer connection configured with configure_sqlite_connection() (recursive_triggers ON); twin |
-| `sqlite_replace_unconfigured_writer` | INSERT OR REPLACE / REPLACE through a writer connection with recursive_triggers OFF (SQLite default) | **WRONG** | n/a | n/a | n/a | the replaced rows' DELETE triggers do not fire, so the view keeps them (documented under SQLite writer connections; nothing detects it); TODO: Close Unsafe DML Paths That Bypass Trigger-Based Maintenance |
+| `sqlite_replace_unconfigured_writer` | INSERT OR REPLACE / REPLACE through a writer connection with recursive_triggers OFF (SQLite default) | refused | n/a | n/a | n/a | BEFORE INSERT/UPDATE guards reject INSERT/UPDATE on an unconfigured connection (a trigger cannot see the REPLACE conflict algorithm); DELETE stays allowed and exact; TODO: Close Unsafe DML Paths That Bypass Trigger-Based Maintenance |
 | `sqlite_table_on_conflict_replace` | Plain INSERT/UPDATE into a table whose UNIQUE constraint declares ON CONFLICT REPLACE | exact | n/a | n/a | n/a | configured writer connection |
 | `sqlite_or_ignore` | INSERT OR IGNORE / UPDATE OR IGNORE (PK, UNIQUE and CHECK conflicts) | exact | n/a | n/a | n/a | twin |
 | `sqlite_or_abort_fail` | INSERT/UPDATE OR ABORT (statement rolled back) and OR FAIL (earlier rows of the statement kept) | exact | n/a | n/a | n/a | twin; failures inside an open transaction |
@@ -688,7 +686,7 @@ a local server with the default 0 skips the cell.
 | `sqlite_benign_user_trigger_after_registration` | A user AFTER trigger created after registration that only writes a table no view reads | exact | n/a | n/a | n/a | fires before the maintenance trigger, which it cannot disturb; check_schema_drift() stays ok |
 | `user_after_trigger_writes_same_table` | User AFTER row trigger that updates the same row and inserts/deletes other rows of the source | exact | exact | n/a | n/a | PostgreSQL: exact via the re-entrant statement bracket (nested DML stages its signed delta and reconciles at the outermost closing trigger). SQLite: Stage 4's same-group in-place UPDATE trigger avoids transiently deleting the group when a newer user AFTER INSERT trigger updates a non-group column on an existing group (still wrong if the user trigger changes a group key or updates an aggregated column of a brand-new group before INSERT maintenance runs); check_schema_drift() therefore still reports triggers_out_of_order for such a newer self-writing trigger and repair_view() puts the maintenance triggers first. MySQL/MariaDB forbid a trigger writing its own table (error 1442) |
 | `user_after_trigger_updates_aggregated_column` | User AFTER row trigger that updates an aggregated column of the row the statement just inserted | limited | exact | n/a | n/a | PostgreSQL: exact via the re-entrant statement bracket (nested DML sets the bracket re-entry flag, stages signed transition rows, and reconciles the net delta at the outermost closing trigger). SQLite: diverges while the user trigger fires first; check_schema_drift() reports triggers_out_of_order and repair_view() puts the maintenance triggers first |
-| `sqlite_recursive_user_trigger` | A user trigger that re-fires itself (unguarded self-UPDATE) | limited | n/a | n/a | n/a | configure_sqlite_connection() turns recursive_triggers ON, so such a trigger recurses until SQLite's depth limit and the statement fails (it ran once with the SQLite default); the view stays exact either way; PostgreSQL user triggers recurse regardless (guard with pg_trigger_depth()) |
+| `sqlite_recursive_user_trigger` | A user trigger that re-fires itself (unguarded self-UPDATE) | limited | n/a | n/a | n/a | configure_sqlite_connection() turns recursive_triggers ON, so such a trigger recurses until SQLite's depth limit and the statement fails; an unconfigured connection (SQLite default OFF) is rejected by the writer guard; the view stays exact either way; PostgreSQL user triggers recurse regardless (guard with pg_trigger_depth()) |
 | `user_trigger_raises` | A user trigger raising an error mid-statement (RAISE EXCEPTION / SIGNAL / RAISE(ABORT/FAIL/ROLLBACK)) | exact | exact | exact | exact | rollback atomicity of the statement (SQLite FAIL keeps the earlier rows, ROLLBACK ends the transaction) |
 | `sqlite_user_trigger_raise_fail` | A user AFTER trigger created after registration raising RAISE(FAIL) on the second row of a statement | limited | n/a | n/a | n/a | FAIL keeps the rows already written, including the failing row itself; while the newer user trigger fires first the failing row's maintenance never runs. check_schema_drift() reports triggers_out_of_order (also for RAISE(IGNORE)) and repair_view() puts the maintenance triggers first |
 | `sqlite_user_trigger_writes_source_indirectly` | A newer user trigger whose writes reach the source only through other triggers: it inserts into a table whose trigger updates the source, or into a view whose INSTEAD OF trigger updates the source | limited | n/a | n/a | n/a | check_schema_drift() follows the trigger chain (bounded depth) and reports triggers_out_of_order; repair_view() puts the maintenance triggers first. Writes hidden in application functions are not seen. The check is conservative: a RAISE(FAIL/IGNORE) anywhere in the chain, even on an unrelated table, or a chain deeper than 16 is reported too |
@@ -723,7 +721,7 @@ a local server with the default 0 skips the cell.
 | `two_phase_commit` | Two-phase commit: PREPARE TRANSACTION / COMMIT/ROLLBACK PREPARED; XA START ... XA COMMIT/ROLLBACK | n/a | exact | exact | exact | PostgreSQL needs max_prepared_transactions > 0 (enabled in PostgreSQL 15/18 CI, where the cell fails instead of skipping if it is 0; local servers with the default 0 skip this cell) |
 | `statement_fails_midway` | An upsert failing on its third row (CHECK) inside a multi-statement transaction, then more statements | exact | exact | exact | exact | twin; PostgreSQL continues after ROLLBACK TO SAVEPOINT, the others after the statement-level rollback |
 
-Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/1/1/22; postgres 40/3/2/0/21; mysql 31/4/5/0/26; mariadb 33/4/5/0/24.
+Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/2/0/22; postgres 40/3/2/0/21; mysql 31/4/5/0/26; mariadb 33/4/5/0/24.
 <!-- END GENERATED: dml-matrix -->
 
 Not covered by the matrix: MySQL/MariaDB replication appliers, running
@@ -1034,16 +1032,32 @@ the view with the new facts.
 
 Every SQLite connection that writes source tables (for example in a
 connection-pool hook) must run `PRAGMA recursive_triggers = ON` on that
-connection: the setting is per connection, and without it `INSERT OR REPLACE` /
-`REPLACE` does not fire `DELETE` triggers for the rows it replaces, so the
-materialized view silently keeps them. Nothing enforces or detects this: matview
-sets it only on the connections it opens itself (the CLI's, and the Python
-manager's). Prefer `INSERT ... ON CONFLICT (...) DO UPDATE` where update
-semantics are intended. The Python API has a helper that sets and verifies the
+connection: the setting is per connection. Every maintained source table also
+has database-side `BEFORE INSERT` and `BEFORE UPDATE` guards that reject an
+`INSERT` or `UPDATE` from a connection with the pragma OFF before it changes
+source data: SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
+`REPLACE`, `UPDATE OR REPLACE`, or a constraint declared `ON CONFLICT REPLACE`)
+otherwise deletes conflicting rows without firing their `DELETE` triggers, so
+the materialized view would silently keep them, and a trigger cannot tell which
+conflict algorithm a statement uses. `DELETE` never replaces rows and stays
+allowed (and exact) on any connection. matview sets the pragma only on the
+connections it opens itself (the CLI's, and the Python manager's). The guards
+are not a security boundary against arbitrary user triggers: SQLite does not
+guarantee trigger ordering, and a later-created user `BEFORE` trigger that
+executes `RAISE(IGNORE)` can prevent a matview guard from running. Avoid such
+trigger patterns; see the trigger interaction limitations above. Prefer
+`INSERT ... ON CONFLICT (...) DO UPDATE` where update semantics are intended.
+The guards read the pragma through SQLite's `pragma_recursive_triggers` table-valued
+function, which SQLite refuses to run from a trigger on a connection whose
+`PRAGMA trusted_schema` is OFF (the default of the `sqlite3` shell; Python's
+`sqlite3` module has it ON): such a writer fails with `unsafe use of virtual
+table "pragma_recursive_triggers"` until it also runs `PRAGMA trusted_schema =
+ON`. The Python API has a helper that sets and verifies the recursive-triggers
 pragma (no CLI; [docs/internal-api.md](docs/internal-api.md#sqlite-writer-connections)).
 
 ```sql
 PRAGMA recursive_triggers = ON;   -- on every connection that writes source tables
+PRAGMA trusted_schema = ON;       -- only where it is off by default (the sqlite3 shell)
 ```
 
 Because recursive triggers are enabled, a user trigger that updates its own
