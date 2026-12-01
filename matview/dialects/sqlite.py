@@ -26,6 +26,7 @@ from ..engines import (
 )
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
+    _fresh_internal_prefix,
     _has_subquery_ast,
     _split_top_level,
     _tokenize_sql,
@@ -185,6 +186,407 @@ class SQLiteDialectMixin(MixinHost):
             for i in range(0, len(terms), 8)
         ]
         return "(" + " | ".join(chunks) + ")"
+
+    def _sqlite_exact_stat_sql(
+        self,
+        val_expr: str,
+        *,
+        is_sample: bool,
+        is_stddev: bool,
+        prefix: str = "__mv_",
+    ) -> str:
+        """Return a pure-SQLite aggregate expression computing the **correctly
+        rounded** binary64 ``VAR_POP``, ``VAR_SAMP``, ``STDDEV_POP``, or
+        ``STDDEV_SAMP`` of ``val_expr`` against the exact rational variance of
+        the exact row values (exact 64-bit ``INTEGER`` and exact IEEE-754
+        binary64 ``REAL``, with SQLite numeric coercion ``1.0 * x`` for
+        ``TEXT``/``BLOB``).
+
+        Properties:
+        - Zero external functions or extensions (does not require ``SQRT()`` /
+          ``SQLITE_ENABLE_MATH_FUNCTIONS``; works on SQLite 3, APSW, SQLCipher
+          4, and Turso libSQL).
+        - Exact base-2^26 multi-limb accumulation of ``S1 = SUM(x)`` and
+          ``S2 = SUM(x^2)``, exact ``M2_num = n * S2 - S1^2 >= 0``, bit-by-bit
+          long division by ``Q = n * n`` (population) or ``Q = n * (n - 1)``
+          (sample), and exact 54-bit binary integer square root for ``STDDEV``
+          (eliminating double rounding from ``SQRT(fl(V))``), followed by a
+          single IEEE-754 round-to-nearest-even conversion (including subnormals
+          down to ``2^-1074`` and overflow to ``+Inf``).
+        - Linear CTE pipeline (each CTE referenced at most once) so SQLite
+          never re-materializes correlated group aggregates.
+        - ``val_expr`` is only evaluated in scopes without internal CTE columns,
+          preventing any user column name from being shadowed.
+        """
+        B = 1 << 26  # 67108864
+        M = B - 1    # 67108863
+        min_n = 2 if is_sample else 1
+        p = f"{prefix}st_"
+        # Prefix every internal CTE column name with ``c`` (derived from the
+        # collision-free ``prefix``) so downstream join qualification
+        # (``_qualify_join_expr``) can never mistake an internal CTE column for
+        # a base-table column even when the user names columns ``a``, ``e``,
+        # ``st``, ``x``, etc.
+        c = f"{prefix}c_"
+        q_expr = f"{c}n * ({c}n - 1)" if is_sample else f"{c}n * {c}n"
+
+        def _map_get(map_col: str, pos_e: str) -> str:
+            ke = f"(';' || ({pos_e}) || '=')"
+            return (
+                f"(CASE WHEN instr({map_col}, {ke}) = 0 THEN 0 "
+                f"ELSE CAST(substr({map_col}, instr({map_col}, {ke}) + length({ke})) AS INTEGER) END)"
+            )
+
+        # Encode each non-NULL row value into a comma/semicolon-free exact token:
+        #   'i<int64>'       exact 64-bit integer (or exact-zero float -> 'i0')
+        #   'I'              +/-Inf
+        #   'p<m>:<p>' / 'n<m>:<p>'  exact non-zero finite REAL = +/- m * 2^p
+        p64 = "18446744073709551616.0"
+        # Exact powers of two 2^(2^(k-1)) for the exponent-ladder step k,
+        # built by exact multiplication of the exact literal 2^64 (no decimal
+        # literal parsing of large constants).
+        p128 = f"({p64} * {p64})"
+        p256 = f"({p128} * {p128})"
+
+        def pw_of(k: int) -> str:
+            return {
+                10: f"({p256} * {p256})", 9: p256, 8: p128, 7: p64,
+                6: "4294967296.0", 5: "65536.0", 4: "256.0", 3: "16.0", 2: "4.0", 1: "2.0",
+            }[k]
+
+        sh_expr = f"(1 << ({c}st - 1))"
+
+        def start_case(r16: str, r64: str, r128: str, rest: str) -> str:
+            # The ladder starting at step k normalizes |v| in [2^-(2^k), 2^(2^k));
+            # start at the smallest step covering |v| (fewer recursive steps).
+            av = f"ABS(1.0 * {c}v)"
+            return (
+                f"CASE WHEN {av} >= 1.0 / 65536.0 AND {av} < 65536.0 THEN {r16} "
+                f"WHEN {av} >= 1.0 / {p64} AND {av} < {p64} THEN {r64} "
+                f"WHEN {av} >= 1.0 / {p128} AND {av} < {p128} THEN {r128} ELSE {rest} END"
+            )
+
+        # The power of the next step (st - 1), carried as a column so each step
+        # is a plain projection (no per-step join with a power table).
+        pw_next = f"CASE {c}st " + " ".join(f"WHEN {k + 1} THEN {pw_of(k)}" for k in range(1, 10)) + " ELSE 1.0 END"
+        enc = (
+            f"(WITH RECURSIVE "
+            f"{p}v({c}v) AS (SELECT ({val_expr})), "
+            f"{p}e({c}st, {c}sg, {c}a, {c}e, {c}pw) AS ("
+            f"SELECT {start_case('4', '6', '7', '10')}, "
+            f"CASE WHEN (1.0 * {c}v) < 0.0 THEN 'n' ELSE 'p' END, "
+            f"CASE WHEN ABS(1.0 * {c}v) < 1e-280 THEN ABS(1.0 * {c}v) * {p64} ELSE ABS(1.0 * {c}v) END, "
+            f"CASE WHEN ABS(1.0 * {c}v) < 1e-280 THEN -64 ELSE 0 END, "
+            f"{start_case(pw_of(4), pw_of(6), pw_of(7), pw_of(10))} "
+            f"FROM {p}v WHERE {c}v IS NOT NULL AND typeof({c}v) <> 'integer' AND ((1.0 * {c}v) - (1.0 * {c}v)) IS NOT NULL AND (1.0 * {c}v) != 0.0 "
+            f"UNION ALL "
+            f"SELECT {c}st - 1, {c}sg, "
+            f"CASE WHEN {c}a >= {c}pw THEN {c}a / {c}pw WHEN {c}a < 1.0 / {c}pw THEN {c}a * {c}pw ELSE {c}a END, "
+            f"CASE WHEN {c}a >= {c}pw THEN {c}e + ({sh_expr}) WHEN {c}a < 1.0 / {c}pw THEN {c}e - ({sh_expr}) ELSE {c}e END, "
+            f"{pw_next} "
+            f"FROM {p}e WHERE {c}st > 0) "
+            f"SELECT CASE WHEN {c}v IS NULL THEN NULL "
+            f"WHEN typeof({c}v) = 'integer' THEN 'i' || {c}v "
+            f"WHEN ((1.0 * {c}v) - (1.0 * {c}v)) IS NULL THEN 'I' "
+            f"WHEN (1.0 * {c}v) = 0.0 THEN 'i0' "
+            f"ELSE (SELECT {c}sg || CAST((CASE WHEN {c}a < 1.0 THEN {c}a * 2.0 ELSE {c}a END) * 4503599627370496.0 AS INTEGER) "
+            f"|| ':' || ((CASE WHEN {c}a < 1.0 THEN {c}e - 1 ELSE {c}e END) - 52) FROM {p}e WHERE {c}st = 0) END "
+            f"FROM {p}v)"
+        )
+
+        # Optimization barrier (SQLite never flattens a subquery with an OFFSET):
+        # without it the limb CTEs are inlined into their consumers and every
+        # column reference re-evaluates (and duplicates) the whole per-row
+        # parse/limb/square expression chain, ~5x the per-row cost.
+        nf = " LIMIT -1 OFFSET 0"
+
+        r2_expr = f"({c}rem * 2 + (({c}cd >> {c}o) & 1))"
+        if is_stddev:
+            stop_expr = (
+                f"2 * (MAX((CASE WHEN ({c}i - 1) >= 0 THEN ({c}i - 1) / 2 "
+                f"ELSE (({c}i - 1) - 1) / 2 END) - 52, -1074) - 1)"
+            )
+            floor_stop = -2150
+            w_hi_step = (
+                f"CASE WHEN {r2_expr} >= {c}q "
+                f"AND (({c}i - 1) - (CASE WHEN {c}go = 1 THEN {c}ist ELSE {stop_expr} END)) >= 54 "
+                f"THEN {c}wh | (1 << ((({c}i - 1) - (CASE WHEN {c}go = 1 THEN {c}ist ELSE {stop_expr} END)) - 54)) "
+                f"ELSE {c}wh END"
+            )
+            w_lo_step = (
+                f"CASE WHEN {r2_expr} >= {c}q "
+                f"AND (({c}i - 1) - (CASE WHEN {c}go = 1 THEN {c}ist ELSE {stop_expr} END)) BETWEEN 0 AND 53 "
+                f"THEN {c}wl | (1 << (({c}i - 1) - (CASE WHEN {c}go = 1 THEN {c}ist ELSE {stop_expr} END))) "
+                f"ELSE {c}wl END"
+            )
+            overflow_cond = f"(CASE WHEN {c}ev >= 0 THEN {c}ev / 2 ELSE ({c}ev - 1) / 2 END) > 1023"
+            q_final = f"{c}y"
+            sticky_cond = f"{c}r > 0 OR {c}di = 1"
+            l_out = f"MAX((CASE WHEN {c}ev >= 0 THEN {c}ev / 2 ELSE ({c}ev - 1) / 2 END) - 52, -1074)"
+        else:
+            stop_expr = f"MAX(({c}i - 1) - 52, -1074) - 1"
+            floor_stop = -1075
+            w_hi_step = "0"
+            w_lo_step = f"({c}wl << 1) | (CASE WHEN {r2_expr} >= {c}q THEN 1 ELSE 0 END)"
+            overflow_cond = f"{c}ev > 1023"
+            q_final = f"{c}wl"
+            sticky_cond = f"{c}di = 1"
+            l_out = f"MAX({c}ev - 52, -1074)"
+
+        final_sig = (
+            f"CAST((({q_final} >> 1) + (CASE WHEN ({q_final} & 1) = 1 "
+            f"AND (({sticky_cond}) OR (({q_final} >> 1) & 1) = 1) THEN 1 ELSE 0 END)) AS REAL)"
+        )
+        i_stop_k = f"(CASE WHEN {c}ist >= 0 THEN {c}ist / 26 ELSE ({c}ist - 25) / 26 END)"
+
+        body = (
+            f"(WITH RECURSIVE "
+            f"{p}sides({c}k) AS (VALUES (0), (1)), "
+            f"{p}chk({c}s) AS ("
+            f"SELECT GROUP_CONCAT({enc}) || ',' "
+            f"UNION ALL "
+            f"SELECT CASE WHEN {p}sides.{c}k = 0 "
+            f"THEN substr({p}chk.{c}s, 1, (length({p}chk.{c}s) / 2) + instr(substr({p}chk.{c}s, (length({p}chk.{c}s) / 2) + 1, 32), ',')) "
+            f"ELSE substr({p}chk.{c}s, (length({p}chk.{c}s) / 2) + instr(substr({p}chk.{c}s, (length({p}chk.{c}s) / 2) + 1, 32), ',') + 1) END "
+            f"FROM {p}chk CROSS JOIN {p}sides "
+            f"WHERE length({p}chk.{c}s) > 256 AND instr(substr({p}chk.{c}s, (length({p}chk.{c}s) / 2) + 1, 32), ',') > 0), "
+            f"{p}tok({c}tok, {c}rest) AS ("
+            f"SELECT NULL, {c}s FROM {p}chk WHERE {c}s IS NOT NULL AND {c}s != '' AND length({c}s) <= 256 "
+            f"UNION ALL "
+            f"SELECT substr({c}rest, 1, instr({c}rest, ',') - 1), substr({c}rest, instr({c}rest, ',') + 1) "
+            f"FROM {p}tok WHERE {c}rest IS NOT NULL AND {c}rest != ''), "
+            f"{p}parsed AS ("
+            f"SELECT {c}tok, {c}mult, "
+            f"CASE WHEN {c}tok = 'I' THEN 1 ELSE 0 END AS {c}inf, "
+            f"CASE WHEN substr({c}tok, 1, 1) = 'i' THEN CAST(substr({c}tok, 2) AS INTEGER) ELSE 0 END AS {c}iv, "
+            f"CASE WHEN substr({c}tok, 1, 1) IN ('p', 'n') THEN CAST(substr({c}tok, 2, instr({c}tok, ':') - 2) AS INTEGER) ELSE 0 END AS {c}m, "
+            f"CASE WHEN substr({c}tok, 1, 1) IN ('p', 'n') THEN CAST(substr({c}tok, instr({c}tok, ':') + 1) AS INTEGER) ELSE 0 END AS {c}p "
+            f"FROM (SELECT {c}tok, COUNT(*) AS {c}mult FROM {p}tok WHERE {c}tok IS NOT NULL AND {c}tok != '' GROUP BY {c}tok){nf}), "
+            f"{p}limbs AS ("
+            f"SELECT "
+            f"CASE WHEN {c}inf = 1 OR substr({c}tok, 1, 1) = 'i' THEN 0 WHEN {c}p >= 0 THEN {c}p / 26 ELSE ({c}p - 25) / 26 END AS {c}b, "
+            f"CASE WHEN {c}inf = 1 THEN 0 WHEN substr({c}tok, 1, 1) = 'i' THEN (CASE WHEN {c}iv < 0 THEN -1 WHEN {c}iv > 0 THEN 1 ELSE 0 END) WHEN substr({c}tok, 1, 1) = 'n' THEN -1 ELSE 1 END AS {c}s, "
+            f"{c}mult, {c}inf, "
+            f"CASE WHEN {c}inf = 1 THEN 0 WHEN substr({c}tok, 1, 1) = 'i' THEN (CASE WHEN {c}iv = -9223372036854775808 THEN 0 ELSE ABS({c}iv) & {M} END) "
+            f"ELSE (({c}m & {M}) << ({c}p - 26 * (CASE WHEN {c}p >= 0 THEN {c}p / 26 ELSE ({c}p - 25) / 26 END))) & {M} END AS {c}u0, "
+            f"CASE WHEN {c}inf = 1 THEN 0 WHEN substr({c}tok, 1, 1) = 'i' THEN (CASE WHEN {c}iv = -9223372036854775808 THEN 0 ELSE (ABS({c}iv) >> 26) & {M} END) "
+            f"ELSE ((({c}m >> 26) << ({c}p - 26 * (CASE WHEN {c}p >= 0 THEN {c}p / 26 ELSE ({c}p - 25) / 26 END))) + ((({c}m & {M}) << ({c}p - 26 * (CASE WHEN {c}p >= 0 THEN {c}p / 26 ELSE ({c}p - 25) / 26 END))) >> 26)) & {M} END AS {c}u1, "
+            f"CASE WHEN {c}inf = 1 THEN 0 WHEN substr({c}tok, 1, 1) = 'i' THEN (CASE WHEN {c}iv = -9223372036854775808 THEN 2048 ELSE ABS({c}iv) >> 52 END) "
+            f"ELSE ((({c}m >> 26) << ({c}p - 26 * (CASE WHEN {c}p >= 0 THEN {c}p / 26 ELSE ({c}p - 25) / 26 END))) + ((({c}m & {M}) << ({c}p - 26 * (CASE WHEN {c}p >= 0 THEN {c}p / 26 ELSE ({c}p - 25) / 26 END))) >> 26)) >> 26 END AS {c}u2 "
+            f"FROM {p}parsed{nf}), "
+            f"{p}sq0 AS (SELECT {c}b, {c}s, {c}mult, {c}inf, {c}u0, {c}u1, {c}u2, ({c}u0 * {c}u0) AS {c}w0, (2 * {c}u0 * {c}u1) AS {c}p1, ({c}u1 * {c}u1 + 2 * {c}u0 * {c}u2) AS {c}p2, (2 * {c}u1 * {c}u2) AS {c}p3, ({c}u2 * {c}u2) AS {c}p4 FROM {p}limbs{nf}), "
+            f"{p}sq1 AS (SELECT {c}b, {c}s, {c}mult, {c}inf, {c}u0, {c}u1, {c}u2, {c}w0 & {M} AS {c}q0, ({c}p1 + ({c}w0 >> 26)) AS {c}w1, {c}p2, {c}p3, {c}p4 FROM {p}sq0{nf}), "
+            f"{p}sq2 AS (SELECT {c}b, {c}s, {c}mult, {c}inf, {c}u0, {c}u1, {c}u2, {c}q0, {c}w1 & {M} AS {c}q1, ({c}p2 + ({c}w1 >> 26)) AS {c}w2, {c}p3, {c}p4 FROM {p}sq1{nf}), "
+            f"{p}sq3 AS (SELECT {c}b, {c}s, {c}mult, {c}inf, {c}u0, {c}u1, {c}u2, {c}q0, {c}q1, {c}w2 & {M} AS {c}q2, ({c}p3 + ({c}w2 >> 26)) AS {c}w3, {c}p4 FROM {p}sq2{nf}), "
+            f"{p}sq4 AS (SELECT {c}b, {c}s, {c}mult, {c}inf, {c}u0, {c}u1, {c}u2, {c}q0, {c}q1, {c}q2, {c}w3 & {M} AS {c}q3, ({c}p4 + ({c}w3 >> 26)) AS {c}w4 FROM {p}sq3{nf}), "
+            f"{p}by_b AS ("
+            f"SELECT {c}b, SUM({c}mult) AS {c}cnt, MAX({c}inf) AS {c}inf, "
+            f"SUM({c}mult * {c}s * {c}u0) AS {c}l0, SUM({c}mult * {c}s * {c}u1) AS {c}l1, SUM({c}mult * {c}s * {c}u2) AS {c}l2, "
+            f"SUM({c}mult * {c}q0) AS {c}q0, SUM({c}mult * {c}q1) AS {c}q1, SUM({c}mult * {c}q2) AS {c}q2, "
+            f"SUM({c}mult * {c}q3) AS {c}q3, SUM({c}mult * ({c}w4 & {M})) AS {c}q4, SUM({c}mult * ({c}w4 >> 26)) AS {c}q5 "
+            f"FROM {p}sq4 GROUP BY {c}b), "
+            f"{p}slots({c}kind, {c}k) AS (VALUES (1,0),(1,1),(1,2),(2,0),(2,1),(2,2),(2,3),(2,4),(2,5)), "
+            f"{p}pack1 AS ("
+            f"SELECT COALESCE(SUM({c}cnt), 0) AS {c}n, COALESCE(MAX({c}inf), 0) AS {c}inf, "
+            f"MIN(CASE WHEN {c}kind = 1 AND {c}v != 0 THEN {c}pos END) AS {c}s1lo, "
+            f"MAX(CASE WHEN {c}kind = 1 AND {c}v != 0 THEN {c}pos END) AS {c}s1hi, "
+            f"';' || COALESCE(GROUP_CONCAT(CASE WHEN {c}kind = 1 AND {c}v != 0 THEN {c}pos || '=' || {c}v END, ';'), '') || ';' AS {c}s1mp, "
+            f"MIN(CASE WHEN {c}kind = 2 AND {c}v != 0 THEN {c}pos END) AS {c}s2lo, "
+            f"MAX(CASE WHEN {c}kind = 2 AND {c}v != 0 THEN {c}pos END) AS {c}s2hi, "
+            f"';' || COALESCE(GROUP_CONCAT(CASE WHEN {c}kind = 2 AND {c}v != 0 THEN {c}pos || '=' || {c}v END, ';'), '') || ';' AS {c}s2mp "
+            f"FROM ("
+            f"SELECT {p}o.{c}kind AS {c}kind, CASE WHEN {p}o.{c}kind = 1 THEN {c}b + {p}o.{c}k ELSE 2 * {c}b + {p}o.{c}k END AS {c}pos, "
+            f"SUM(CASE WHEN {p}o.{c}kind = 1 THEN (CASE {p}o.{c}k WHEN 0 THEN {c}l0 WHEN 1 THEN {c}l1 ELSE {c}l2 END) "
+            f"ELSE (CASE {p}o.{c}k WHEN 0 THEN {c}q0 WHEN 1 THEN {c}q1 WHEN 2 THEN {c}q2 WHEN 3 THEN {c}q3 WHEN 4 THEN {c}q4 ELSE {c}q5 END) END) AS {c}v, "
+            f"SUM(CASE WHEN {p}o.{c}kind = 1 AND {p}o.{c}k = 0 THEN {c}cnt ELSE 0 END) AS {c}cnt, MAX({c}inf) AS {c}inf "
+            f"FROM {p}by_b CROSS JOIN {p}slots AS {p}o "
+            f"GROUP BY {p}o.{c}kind, (CASE WHEN {p}o.{c}kind = 1 THEN {c}b + {p}o.{c}k ELSE 2 * {c}b + {p}o.{c}k END))), "
+            f"{p}s1_norm({c}pos, {c}d, {c}c, {c}hi, {c}mp, {c}n, {c}inf, {c}s2lo, {c}s2hi, {c}s2mp) AS ("
+            f"SELECT {c}s1lo, CASE WHEN {c}s1lo IS NULL THEN 0 ELSE {_map_get(f'{c}s1mp', f'{c}s1lo')} % {B} END, "
+            f"CASE WHEN {c}s1lo IS NULL THEN 0 ELSE {_map_get(f'{c}s1mp', f'{c}s1lo')} / {B} END, "
+            f"{c}s1hi, {c}s1mp, {c}n, {c}inf, {c}s2lo, {c}s2hi, {c}s2mp FROM {p}pack1 "
+            f"UNION ALL "
+            f"SELECT {c}pos + 1, ({_map_get(f'{c}mp', f'{c}pos + 1')} + {c}c) % {B}, ({_map_get(f'{c}mp', f'{c}pos + 1')} + {c}c) / {B}, "
+            f"{c}hi, {c}mp, {c}n, {c}inf, {c}s2lo, {c}s2hi, {c}s2mp FROM {p}s1_norm "
+            f"WHERE {c}pos IS NOT NULL AND {c}n >= {min_n} AND {c}inf = 0 AND ({c}pos < {c}hi OR ({c}c != 0 AND {c}pos < {c}hi + 4))), "
+            f"{p}s1_done AS ("
+            f"SELECT MAX({c}n) AS {c}n, MAX({c}inf) AS {c}inf, MAX({c}s2lo) AS {c}s2lo, MAX({c}s2hi) AS {c}s2hi, MAX({c}s2mp) AS {c}s2mp, "
+            f"COALESCE(GROUP_CONCAT(CASE WHEN {c}pos IS NOT NULL AND {c}d != 0 THEN {c}pos || ':' || {c}d END, ','), '') AS {c}s1s "
+            f"FROM {p}s1_norm), "
+            f"{p}s2_norm({c}pos, {c}d, {c}c, {c}hi, {c}mp, {c}n, {c}inf, {c}s1s) AS ("
+            f"SELECT {c}s2lo, CASE WHEN {c}s2lo IS NULL THEN 0 ELSE {_map_get(f'{c}s2mp', f'{c}s2lo')} & {M} END, "
+            f"CASE WHEN {c}s2lo IS NULL THEN 0 ELSE {_map_get(f'{c}s2mp', f'{c}s2lo')} >> 26 END, "
+            f"{c}s2hi, {c}s2mp, {c}n, {c}inf, {c}s1s FROM {p}s1_done "
+            f"UNION ALL "
+            f"SELECT {c}pos + 1, ({_map_get(f'{c}mp', f'{c}pos + 1')} + {c}c) & {M}, ({_map_get(f'{c}mp', f'{c}pos + 1')} + {c}c) >> 26, "
+            f"{c}hi, {c}mp, {c}n, {c}inf, {c}s1s FROM {p}s2_norm "
+            f"WHERE {c}pos IS NOT NULL AND {c}n >= {min_n} AND {c}inf = 0 AND ({c}pos < {c}hi OR ({c}c != 0 AND {c}pos < {c}hi + 4))), "
+            f"{p}s2_done AS ("
+            f"SELECT MAX({c}n) AS {c}n, MAX({c}inf) AS {c}inf, MAX({c}s1s) AS {c}s1s, "
+            f"COALESCE(GROUP_CONCAT(CASE WHEN {c}pos IS NOT NULL AND {c}d != 0 THEN {c}pos || ':' || {c}d END, ','), '') AS {c}s2s "
+            f"FROM {p}s2_norm), "
+            f"{p}m2_acc({c}ph, {c}r1, {c}r2, {c}p1, {c}d1, {c}cur, {c}n, {c}inf, {c}s1s) AS ("
+            f"SELECT 0, CASE WHEN {c}s2s = '' THEN '' ELSE {c}s2s || ',' END, '', 0, 0, '', {c}n, {c}inf, "
+            f"CASE WHEN {c}s1s = '' THEN '' ELSE {c}s1s || ',' END FROM {p}s2_done "
+            f"UNION ALL "
+            f"SELECT "
+            f"CASE WHEN {c}ph = 0 AND {c}r1 != '' THEN 0 WHEN {c}ph = 0 THEN 1 "
+            f"WHEN {c}ph = 1 AND {c}r2 != '' THEN 1 WHEN {c}ph = 1 AND {c}r1 != '' THEN 1 ELSE 2 END, "
+            f"CASE WHEN {c}ph = 0 AND {c}r1 != '' THEN substr({c}r1, instr({c}r1, ',') + 1) "
+            f"WHEN {c}ph = 0 THEN {c}s1s WHEN {c}ph = 1 AND {c}r2 != '' THEN {c}r1 "
+            f"WHEN {c}ph = 1 AND {c}r1 != '' THEN substr({c}r1, instr({c}r1, ',') + 1) ELSE '' END, "
+            f"CASE WHEN {c}ph = 0 THEN '' WHEN {c}ph = 1 AND {c}r2 != '' THEN substr({c}r2, instr({c}r2, ',') + 1) "
+            f"WHEN {c}ph = 1 AND {c}r1 != '' THEN {c}s1s ELSE '' END, "
+            f"CASE WHEN {c}ph = 1 AND {c}r2 != '' THEN {c}p1 "
+            f"WHEN {c}ph = 1 AND {c}r1 != '' THEN CAST(substr({c}r1, 1, instr({c}r1, ':') - 1) AS INTEGER) ELSE 0 END, "
+            f"CASE WHEN {c}ph = 1 AND {c}r2 != '' THEN {c}d1 "
+            f"WHEN {c}ph = 1 AND {c}r1 != '' THEN CAST(substr({c}r1, instr({c}r1, ':') + 1, instr({c}r1, ',') - instr({c}r1, ':') - 1) AS INTEGER) ELSE 0 END, "
+            f"CASE WHEN {c}ph = 0 AND {c}r1 != '' THEN substr({c}r1, 1, instr({c}r1, ':')) || ({c}n * CAST(substr({c}r1, instr({c}r1, ':') + 1, instr({c}r1, ',') - instr({c}r1, ':') - 1) AS INTEGER)) "
+            f"WHEN {c}ph = 1 AND {c}r2 != '' THEN ({c}p1 + CAST(substr({c}r2, 1, instr({c}r2, ':') - 1) AS INTEGER)) || ':' || (-({c}d1 * CAST(substr({c}r2, instr({c}r2, ':') + 1, instr({c}r2, ',') - instr({c}r2, ':') - 1) AS INTEGER))) "
+            f"ELSE '' END, {c}n, {c}inf, {c}s1s "
+            f"FROM {p}m2_acc WHERE {c}n >= {min_n} AND {c}inf = 0 AND {c}ph < 2), "
+            f"{p}m2_pack AS ("
+            f"SELECT MAX({c}n) AS {c}n, MAX({c}inf) AS {c}inf, MIN({c}pos) AS {c}lo, MAX({c}pos) AS {c}hi, "
+            f"';' || COALESCE(GROUP_CONCAT(CASE WHEN {c}pos IS NOT NULL THEN {c}pos || '=' || {c}v END, ';'), '') || ';' AS {c}mp "
+            f"FROM ("
+            f"SELECT MAX({c}n) AS {c}n, MAX({c}inf) AS {c}inf, "
+            f"CASE WHEN {c}cur != '' THEN CAST(substr({c}cur, 1, instr({c}cur, ':') - 1) AS INTEGER) END AS {c}pos, "
+            f"SUM(CASE WHEN {c}cur != '' THEN CAST(substr({c}cur, instr({c}cur, ':') + 1) AS INTEGER) ELSE 0 END) AS {c}v "
+            f"FROM {p}m2_acc "
+            f"GROUP BY (CASE WHEN {c}cur != '' THEN CAST(substr({c}cur, 1, instr({c}cur, ':') - 1) AS INTEGER) END) "
+            f"HAVING (CASE WHEN {c}cur != '' THEN CAST(substr({c}cur, 1, instr({c}cur, ':') - 1) AS INTEGER) END) IS NULL "
+            f"OR SUM(CASE WHEN {c}cur != '' THEN CAST(substr({c}cur, instr({c}cur, ':') + 1) AS INTEGER) ELSE 0 END) != 0)), "
+            f"{p}m2_norm({c}pos, {c}d, {c}c, {c}hi, {c}mp, {c}n, {c}inf) AS ("
+            f"SELECT {c}lo, CASE WHEN {c}lo IS NULL THEN 0 ELSE {_map_get(f'{c}mp', f'{c}lo')} & {M} END, "
+            f"CASE WHEN {c}lo IS NULL THEN 0 ELSE {_map_get(f'{c}mp', f'{c}lo')} >> 26 END, "
+            f"{c}hi, {c}mp, {c}n, {c}inf FROM {p}m2_pack "
+            f"UNION ALL "
+            f"SELECT {c}pos + 1, ({_map_get(f'{c}mp', f'{c}pos + 1')} + {c}c) & {M}, ({_map_get(f'{c}mp', f'{c}pos + 1')} + {c}c) >> 26, "
+            f"{c}hi, {c}mp, {c}n, {c}inf FROM {p}m2_norm "
+            f"WHERE {c}pos IS NOT NULL AND {c}n >= {min_n} AND {c}inf = 0 AND ({c}pos < {c}hi OR ({c}c != 0 AND {c}pos < {c}hi + 4))), "
+            f"{p}m2_done AS ("
+            f"SELECT {c}n, {c}inf, {c}kmax, {c}kmin, {c}m2s, CASE WHEN {c}kmax IS NULL THEN 0 ELSE {_map_get(f'{c}m2s', f'{c}kmax')} END AS {c}topd "
+            f"FROM (SELECT MAX({c}n) AS {c}n, MAX({c}inf) AS {c}inf, "
+            f"MAX(CASE WHEN {c}pos IS NOT NULL AND {c}d != 0 THEN {c}pos END) AS {c}kmax, "
+            f"MIN(CASE WHEN {c}pos IS NOT NULL AND {c}d != 0 THEN {c}pos END) AS {c}kmin, "
+            f"';' || COALESCE(GROUP_CONCAT(CASE WHEN {c}pos IS NOT NULL AND {c}d != 0 THEN {c}pos || '=' || {c}d END, ';'), '') || ';' AS {c}m2s "
+            f"FROM {p}m2_norm)), "
+            f"{p}div({c}i, {c}k, {c}o, {c}cd, {c}rem, {c}go, {c}ev, {c}ist, {c}wh, {c}wl, {c}q, {c}m2s, {c}kmin, {c}n, {c}inf, {c}nz) AS ("
+            f"SELECT CASE WHEN {c}kmax IS NULL THEN 0 ELSE 26 * {c}kmax + {c}h + 1 END, "
+            f"COALESCE({c}kmax, 0), {c}h, {c}topd, 0, 0, 0, -99999, 0, 0, {q_expr}, {c}m2s, {c}kmin, {c}n, {c}inf, "
+            f"CASE WHEN {c}kmax IS NOT NULL THEN 1 ELSE 0 END "
+            f"FROM (SELECT *, "
+            f"CASE WHEN {c}topd >= 33554432 THEN 25 WHEN {c}topd >= 16777216 THEN 24 WHEN {c}topd >= 8388608 THEN 23 "
+            f"WHEN {c}topd >= 4194304 THEN 22 WHEN {c}topd >= 2097152 THEN 21 WHEN {c}topd >= 1048576 THEN 20 "
+            f"WHEN {c}topd >= 524288 THEN 19 WHEN {c}topd >= 262144 THEN 18 WHEN {c}topd >= 131072 THEN 17 "
+            f"WHEN {c}topd >= 65536 THEN 16 WHEN {c}topd >= 32768 THEN 15 WHEN {c}topd >= 16384 THEN 14 "
+            f"WHEN {c}topd >= 8192 THEN 13 WHEN {c}topd >= 4096 THEN 12 WHEN {c}topd >= 2048 THEN 11 "
+            f"WHEN {c}topd >= 1024 THEN 10 WHEN {c}topd >= 512 THEN 9 WHEN {c}topd >= 256 THEN 8 "
+            f"WHEN {c}topd >= 128 THEN 7 WHEN {c}topd >= 64 THEN 6 WHEN {c}topd >= 32 THEN 5 "
+            f"WHEN {c}topd >= 16 THEN 4 WHEN {c}topd >= 8 THEN 3 WHEN {c}topd >= 4 THEN 2 "
+            f"WHEN {c}topd >= 2 THEN 1 ELSE 0 END AS {c}h FROM {p}m2_done) "
+            f"UNION ALL "
+            f"SELECT {c}i - 1, CASE WHEN {c}o > 0 THEN {c}k ELSE {c}k - 1 END, CASE WHEN {c}o > 0 THEN {c}o - 1 ELSE 25 END, "
+            f"CASE WHEN {c}o > 0 THEN {c}cd ELSE {_map_get(f'{c}m2s', f'{c}k - 1')} END, "
+            f"CASE WHEN {r2_expr} >= {c}q THEN {r2_expr} - {c}q ELSE {r2_expr} END, "
+            f"CASE WHEN {c}go = 1 THEN 1 WHEN {r2_expr} >= {c}q THEN 1 ELSE 0 END, "
+            f"CASE WHEN {c}go = 1 THEN {c}ev WHEN {r2_expr} >= {c}q THEN {c}i - 1 ELSE 0 END, "
+            f"CASE WHEN {c}go = 1 THEN {c}ist WHEN {r2_expr} >= {c}q THEN {stop_expr} ELSE {c}ist END, "
+            f"{w_hi_step}, {w_lo_step}, {c}q, {c}m2s, {c}kmin, {c}n, {c}inf, {c}nz "
+            f"FROM {p}div "
+            f"WHERE {c}nz = 1 AND {c}n >= {min_n} AND {c}inf = 0 "
+            f"AND (({c}go = 0 AND {c}i > {floor_stop}) OR ({c}go = 1 AND {c}i > {c}ist))), "
+            f"{p}div_done AS ("
+            f"SELECT {c}rem, {c}go, {c}ev, {c}ist, {c}wh, {c}wl, {c}n, {c}inf, {c}nz, "
+            f"({c}rem != 0 OR ({c}kmin < {i_stop_k}) OR (({_map_get(f'{c}m2s', i_stop_k)} & ((1 << ({c}ist - 26 * {i_stop_k})) - 1)) != 0)) AS {c}di "
+            f"FROM (SELECT * FROM {p}div ORDER BY {c}i ASC LIMIT 1)), "
+            f"{p}sqrt({c}k, {c}y, {c}r, {c}wh, {c}wl, {c}go, {c}ev, {c}di, {c}n, {c}inf, {c}nz) AS ("
+            f"SELECT {54 if is_stddev else 0}, 0, 0, {c}wh, {c}wl, {c}go, {c}ev, {c}di, {c}n, {c}inf, {c}nz FROM {p}div_done "
+            f"UNION ALL "
+            f"SELECT {c}k - 1, "
+            f"CASE WHEN (({c}r << 2) | (CASE WHEN ({c}k - 1) >= 27 THEN ({c}wh >> (2 * (({c}k - 1) - 27))) & 3 ELSE ({c}wl >> (2 * ({c}k - 1))) & 3 END)) >= (({c}y << 2) | 1) "
+            f"THEN ({c}y << 1) | 1 ELSE ({c}y << 1) END, "
+            f"CASE WHEN (({c}r << 2) | (CASE WHEN ({c}k - 1) >= 27 THEN ({c}wh >> (2 * (({c}k - 1) - 27))) & 3 ELSE ({c}wl >> (2 * ({c}k - 1))) & 3 END)) >= (({c}y << 2) | 1) "
+            f"THEN (({c}r << 2) | (CASE WHEN ({c}k - 1) >= 27 THEN ({c}wh >> (2 * (({c}k - 1) - 27))) & 3 ELSE ({c}wl >> (2 * ({c}k - 1))) & 3 END)) - (({c}y << 2) | 1) "
+            f"ELSE (({c}r << 2) | (CASE WHEN ({c}k - 1) >= 27 THEN ({c}wh >> (2 * (({c}k - 1) - 27))) & 3 ELSE ({c}wl >> (2 * ({c}k - 1))) & 3 END)) END, "
+            f"{c}wh, {c}wl, {c}go, {c}ev, {c}di, {c}n, {c}inf, {c}nz "
+            f"FROM {p}sqrt WHERE {c}k > 0 AND {c}nz = 1 AND {c}go = 1 AND {c}n >= {min_n} AND {c}inf = 0), "
+            f"{p}sc({c}ph, {c}k, {c}e2, {c}pw, {c}v, {c}df, {c}sr) AS ("
+            f"SELECT 0, ({l_out}) / 2, ({l_out}) - (({l_out}) / 2), 2.0, {final_sig}, "
+            f"CASE WHEN {c}n < {min_n} OR {c}inf = 1 OR {c}nz = 0 OR {c}go = 0 OR ({overflow_cond}) THEN 1 ELSE 0 END, "
+            f"CASE WHEN {c}n < {min_n} OR {c}inf = 1 THEN NULL WHEN {c}nz = 0 OR {c}go = 0 THEN 0.0 WHEN ({overflow_cond}) THEN 1e999 ELSE NULL END "
+            f"FROM (SELECT * FROM {p}sqrt ORDER BY {c}k ASC LIMIT 1) "
+            f"UNION ALL "
+            f"SELECT CASE WHEN {c}ph = 0 AND {c}k = 0 THEN 1 ELSE {c}ph END, "
+            f"CASE WHEN {c}ph = 0 AND {c}k = 0 THEN {c}e2 WHEN {c}k > 0 THEN {c}k / 2 ELSE -((-{c}k) / 2) END, "
+            f"{c}e2, "
+            f"CASE WHEN {c}ph = 0 AND {c}k = 0 THEN 2.0 WHEN {c}k IN (1, -1) THEN 1.0 ELSE {c}pw * {c}pw END, "
+            f"CASE WHEN {c}ph = 0 AND {c}k = 0 THEN {c}v WHEN {c}k > 0 AND ({c}k & 1) != 0 THEN {c}v * {c}pw WHEN {c}k < 0 AND ((-{c}k) & 1) != 0 THEN {c}v / {c}pw ELSE {c}v END, "
+            f"{c}df, {c}sr "
+            f"FROM {p}sc WHERE {c}df = 0 AND ({c}ph = 0 OR ({c}ph = 1 AND {c}k != 0))) "
+            f"SELECT CASE WHEN {c}df = 1 THEN {c}sr ELSE {c}v END "
+            f"FROM {p}sc WHERE {c}df = 1 OR ({c}ph = 1 AND {c}k = 0) LIMIT 1)"
+        )
+
+        # Fast paths before entering the recursive exact-rational CTE:
+        # 1. COUNT(val) < min_n -> NULL (also guarantees SQLite treats the
+        #    enclosing SELECT as an aggregate query even on empty tables).
+        # 2. Any non-finite (+/-Inf) input -> NULL.
+        # 3. Identical non-NULL value and storage class across the group -> 0.0
+        #    (covers COUNT = 1 finite, constant/non-column-correlated
+        #    expressions whose GROUP_CONCAT inside a scalar subquery would
+        #    otherwise bind to the inner anchor instead of the outer group,
+        #    and all-equal groups; mixed types like INT 2^63-1 vs REAL 2^63.0
+        #    do not match MIN(typeof) = MAX(typeof) and fall through to exact
+        #    multi-limb arithmetic).
+        # 4. For VAR_POP/VAR_SAMP (not STDDEV, which needs exact isqrt to avoid
+        #    double rounding): when every non-NULL input is an exact integer in
+        #    [-32767, 32767] and COUNT <= 1024, both M2 = n*S2 - S1^2 <= 2^50
+        #    and Q <= 2^20 are exact binary64 floats, so one IEEE division is
+        #    guaranteed correctly rounded.
+        inf_cnt = (
+            f"SUM(CASE WHEN ({val_expr}) IS NOT NULL AND typeof({val_expr}) <> 'integer' "
+            f"AND ((1.0 * ({val_expr})) - (1.0 * ({val_expr}))) IS NULL THEN 1 ELSE 0 END)"
+        )
+        const_group_when = (
+            f"WHEN MIN(({val_expr}) COLLATE BINARY) = MAX(({val_expr}) COLLATE BINARY) "
+            f"AND MIN(CASE WHEN ({val_expr}) IS NOT NULL THEN typeof({val_expr}) END) = "
+            f"MAX(CASE WHEN ({val_expr}) IS NOT NULL THEN typeof({val_expr}) END) "
+            f"THEN 0.0 "
+        )
+        if not is_stddev:
+            q_cnt = (
+                f"(COUNT({val_expr}) * (COUNT({val_expr}) - 1))"
+                if is_sample
+                else f"(COUNT({val_expr}) * COUNT({val_expr}))"
+            )
+            s1_int = (
+                f"SUM(CASE WHEN typeof({val_expr}) = 'integer' "
+                f"AND ({val_expr}) BETWEEN -32767 AND 32767 THEN ({val_expr}) ELSE 0 END)"
+            )
+            s2_int = (
+                f"SUM(CASE WHEN typeof({val_expr}) = 'integer' "
+                f"AND ({val_expr}) BETWEEN -32767 AND 32767 THEN ({val_expr}) * ({val_expr}) ELSE 0 END)"
+            )
+            non_small_int = (
+                f"SUM(CASE WHEN ({val_expr}) IS NOT NULL "
+                f"AND (typeof({val_expr}) <> 'integer' OR ({val_expr}) < -32767 OR ({val_expr}) > 32767) "
+                f"THEN 1 ELSE 0 END)"
+            )
+            return (
+                f"(CASE WHEN COUNT({val_expr}) < {min_n} THEN NULL "
+                f"WHEN {inf_cnt} > 0 THEN NULL "
+                f"{const_group_when}"
+                f"WHEN {non_small_int} = 0 AND COUNT({val_expr}) <= 1024 "
+                f"THEN CAST((COUNT({val_expr}) * {s2_int} - {s1_int} * {s1_int}) AS REAL) / CAST({q_cnt} AS REAL) "
+                f"ELSE {body} END)"
+            )
+        return (
+            f"(CASE WHEN COUNT({val_expr}) < {min_n} THEN NULL "
+            f"WHEN {inf_cnt} > 0 THEN NULL "
+            f"{const_group_when}"
+            f"ELSE {body} END)"
+        )
 
     def _sqlite_enclosing_select_context(
         self,
@@ -535,11 +937,7 @@ class SQLiteDialectMixin(MixinHost):
             # Prefix of every generated column/alias name; extended until it cannot
             # occur in the user's SQL, so a user column named ``__mv_g0`` (or an
             # alias ``__mv_u``) can never be shadowed by or collide with ours.
-            mv_tag = ""
-            sql_lower = sql.lower()
-            while f"__mv{mv_tag}_" in sql_lower:
-                mv_tag += "x"
-            mv_ = f"__mv{mv_tag}_"
+            mv_ = _fresh_internal_prefix([sql], read=_sqlglot_dialect(self.dialect))
 
             def _ctx_checked(
                 cur_sql: str, cur_toks: Sequence[Any], fn_idx: int
@@ -553,49 +951,12 @@ class SQLiteDialectMixin(MixinHost):
                 is_samp: bool,
                 is_std: bool,
             ) -> str:
-                anchor_k = "0.0"
-                if ctx is not None and ctx[0] is not None:
-                    from_joins_sql, where_sql, grp_items = ctx
-                    inner_where_parts: List[str] = []
-                    if where_sql:
-                        inner_where_parts.append(f"({where_sql})")
-                    inner_where_parts.append(f"({eff_arg}) IS NOT NULL")
-                    inner_where = " AND ".join(inner_where_parts)
-                    if grp_items:
-                        g_sel = ", ".join(
-                            f"({g_expr}) AS {mv_}g{i}" for i, (g_expr, _) in enumerate(grp_items)
-                        )
-                        g_grp = ", ".join(f"({g_expr})" for g_expr, _ in grp_items)
-                        corr_where = " AND ".join(
-                            f"({mv_}a.{mv_}g{i} IS ({g_expr}){g_coll})"
-                            for i, (g_expr, g_coll) in enumerate(grp_items)
-                        )
-                        anchor_k = (
-                            f"COALESCE((SELECT {mv_}a.{mv_}k "
-                            f"FROM (SELECT {g_sel}, MIN(1.0 * ({eff_arg})) AS {mv_}k "
-                            f"FROM {from_joins_sql} WHERE {inner_where} "
-                            f"GROUP BY {g_grp}) AS {mv_}a "
-                            f"WHERE {corr_where}), 0.0)"
-                        )
-                    else:
-                        anchor_k = (
-                            f"COALESCE((SELECT MIN(1.0 * ({eff_arg})) "
-                            f"FROM {from_joins_sql} WHERE {inner_where}), 0.0)"
-                        )
-                d = f"((1.0 * ({eff_arg})) - {anchor_k})"
-                raw_m2 = f"(SUM({d} * {d}) - (SUM({d}) * SUM({d})) / COUNT({eff_arg}))"
-                m2_s = (
-                    f"(CASE WHEN COUNT({eff_arg}) < 1 THEN NULL "
-                    f"WHEN COUNT({eff_arg}) = 1 OR MIN(1.0 * ({eff_arg})) = MAX(1.0 * ({eff_arg})) THEN 0.0 "
-                    f"WHEN ({raw_m2}) < 0.0 THEN 0.0 "
-                    f"ELSE ({raw_m2}) END)"
-                )
-                return self._variance_formula_sql(
-                    new_cnt=f"COUNT({eff_arg})",
-                    new_sum=f"SUM(1.0 * ({eff_arg}))",
-                    new_sum2=m2_s,
+                del ctx
+                return self._sqlite_exact_stat_sql(
+                    eff_arg,
                     is_sample=is_samp,
                     is_stddev=is_std,
+                    prefix=mv_,
                 )
 
             def _sq_distinct_agg_expr(
@@ -610,7 +971,11 @@ class SQLiteDialectMixin(MixinHost):
                         return f"({eff_arg})"
                     if is_samp:
                         return "NULL"
-                    return f"(CASE WHEN ({eff_arg}) IS NULL THEN NULL ELSE 0.0 END)"
+                    return (
+                        f"(CASE WHEN ({eff_arg}) IS NULL "
+                        f"OR (typeof({eff_arg}) <> 'integer' AND ((1.0 * ({eff_arg})) - (1.0 * ({eff_arg}))) IS NULL) "
+                        f"THEN NULL ELSE 0.0 END)"
+                    )
                 from_joins_sql, where_sql, grp_items = ctx
                 inner_where_parts: List[str] = []
                 if where_sql:
@@ -649,30 +1014,17 @@ class SQLiteDialectMixin(MixinHost):
                         f"FROM {from_joins_sql} WHERE {inner_where}) AS {mv_}u) END)"
                     )
 
-                d_expr = f"((1.0 * ({mv_}u.{mv_}dv)) - {mv_}a.{mv_}k)"
-                raw_m2 = f"(SUM({d_expr} * {d_expr}) - (SUM({d_expr}) * SUM({d_expr})) / COUNT({mv_}u.{mv_}dv))"
-                m2_s = (
-                    f"(CASE WHEN COUNT({mv_}u.{mv_}dv) < 1 THEN NULL "
-                    f"WHEN COUNT({mv_}u.{mv_}dv) = 1 OR MIN(1.0 * ({mv_}u.{mv_}dv)) = MAX(1.0 * ({mv_}u.{mv_}dv)) THEN 0.0 "
-                    f"WHEN ({raw_m2}) < 0.0 THEN 0.0 "
-                    f"ELSE ({raw_m2}) END)"
-                )
-                var_body = self._variance_formula_sql(
-                    new_cnt=f"COUNT({mv_}u.{mv_}dv)",
-                    new_sum=f"SUM(1.0 * ({mv_}u.{mv_}dv))",
-                    new_sum2=m2_s,
+                var_body = self._sqlite_exact_stat_sql(
+                    f"{mv_}u.{mv_}dv",
                     is_sample=is_samp,
                     is_stddev=is_std,
+                    prefix=mv_,
                 )
                 if grp_items:
                     g_sel = ", ".join(
                         f"({g_expr}) AS {mv_}g{i}" for i, (g_expr, _) in enumerate(grp_items)
                     )
                     g_grp = ", ".join(f"({g_expr})" for g_expr, _ in grp_items)
-                    on_cond = " AND ".join(
-                        f"({mv_}u.{mv_}g{i} IS {mv_}a.{mv_}g{i}{g_coll})"
-                        for i, (_, g_coll) in enumerate(grp_items)
-                    )
                     corr_where = " AND ".join(
                         f"({mv_}u.{mv_}g{i} IS ({g_expr}){g_coll})"
                         for i, (g_expr, g_coll) in enumerate(grp_items)
@@ -682,22 +1034,48 @@ class SQLiteDialectMixin(MixinHost):
                         f"FROM (SELECT {g_sel}, ({eff_arg}) AS {mv_}dv "
                         f"FROM {from_joins_sql} WHERE {inner_where} "
                         f"GROUP BY {g_grp}, ({eff_arg})) AS {mv_}u "
-                        f"JOIN (SELECT {g_sel}, MIN(1.0 * ({eff_arg})) AS {mv_}k "
-                        f"FROM {from_joins_sql} WHERE {inner_where} "
-                        f"GROUP BY {g_grp}) AS {mv_}a "
-                        f"ON {on_cond} "
                         f"WHERE {corr_where})"
                     )
                 return (
                     f"(CASE WHEN COUNT(*) >= 0 THEN (SELECT {var_body} "
                     f"FROM (SELECT DISTINCT ({eff_arg}) AS {mv_}dv "
-                    f"FROM {from_joins_sql} WHERE {inner_where}) AS {mv_}u "
-                    f"JOIN (SELECT MIN(1.0 * ({eff_arg})) AS {mv_}k "
-                    f"FROM {from_joins_sql} WHERE {inner_where}) AS {mv_}a "
-                    f"ON 1 = 1) END)"
+                    f"FROM {from_joins_sql} WHERE {inner_where}) AS {mv_}u) END)"
                 )
 
             s_sq = sql
+            # Each lowered call is replaced in ``s_sq`` by a placeholder
+            # identifier (``{mv_}ph<i>_``) mapped to its fully expanded lowering,
+            # so later iterations tokenize only the short placeholder text and
+            # never the large lowered CTE trees. Slices of ``s_sq`` reused by a
+            # later lowering (its argument, FILTER condition, FROM/WHERE/GROUP BY
+            # context) are expanded first, token by token.
+            placeholders: Dict[str, str] = {}
+            ph_tok_types = (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER)
+
+            def _expand_ph(text: str) -> str:
+                if not placeholders:
+                    return text
+                parts: List[str] = []
+                pos = 0
+                for ptk in _tokenize_sql(text, read=_sqlglot_dialect(self.dialect)):
+                    if ptk.token_type in ph_tok_types and ptk.text in placeholders:
+                        parts.append(text[pos:ptk.start])
+                        parts.append(placeholders[ptk.text])
+                        pos = ptk.end + 1
+                parts.append(text[pos:])
+                return "".join(parts)
+
+            def _expand_ctx(
+                ctx: Optional[Tuple[Optional[str], Optional[str], List[Tuple[str, str]]]],
+            ) -> Optional[Tuple[Optional[str], Optional[str], List[Tuple[str, str]]]]:
+                if ctx is None:
+                    return None
+                from_joins_sql, where_sql, grp_items = ctx
+                return (
+                    None if from_joins_sql is None else _expand_ph(from_joins_sql),
+                    None if where_sql is None else _expand_ph(where_sql),
+                    [(_expand_ph(g_expr), g_coll) for g_expr, g_coll in grp_items],
+                )
             sq_fn_targets = {
                 "VAR_POP", "VARIANCE", "VARIANCE_POP", "VAR_SAMP", "VARIANCE_SAMP",
                 "STDDEV_POP", "STDDEV", "STD", "STDDEV_SAMP",
@@ -807,6 +1185,9 @@ class SQLiteDialectMixin(MixinHost):
                     inner_arg = s_sq[toks[idx + 2].end + 1 : toks[rp_idx].start].strip()
                 else:
                     inner_arg = s_sq[toks[idx + 1].end + 1 : toks[rp_idx].start].strip()
+                inner_arg = _expand_ph(inner_arg)
+                if filter_cond:
+                    filter_cond = _expand_ph(filter_cond)
                 eff_arg = (
                     f"(CASE WHEN ({filter_cond}) THEN ({inner_arg}) ELSE NULL END)"
                     if filter_cond
@@ -818,19 +1199,19 @@ class SQLiteDialectMixin(MixinHost):
                     "STDDEV_POP", "STDDEV", "STD", "STDDEV_SAMP",
                     "BIT_XOR",
                 ):
-                    ctx = _ctx_checked(s_sq, toks, idx)
+                    ctx = _expand_ctx(_ctx_checked(s_sq, toks, idx))
                     rep = _sq_distinct_agg_expr(fn_up, eff_arg, ctx)
                 elif fn_up in ("VAR_POP", "VARIANCE", "VARIANCE_POP"):
-                    ctx = _ctx_checked(s_sq, toks, idx)
+                    ctx = _expand_ctx(_ctx_checked(s_sq, toks, idx))
                     rep = _sq_var_expr(eff_arg, ctx, False, False)
                 elif fn_up in ("VAR_SAMP", "VARIANCE_SAMP"):
-                    ctx = _ctx_checked(s_sq, toks, idx)
+                    ctx = _expand_ctx(_ctx_checked(s_sq, toks, idx))
                     rep = _sq_var_expr(eff_arg, ctx, True, False)
                 elif fn_up in ("STDDEV_POP", "STDDEV", "STD"):
-                    ctx = _ctx_checked(s_sq, toks, idx)
+                    ctx = _expand_ctx(_ctx_checked(s_sq, toks, idx))
                     rep = _sq_var_expr(eff_arg, ctx, False, True)
                 elif fn_up == "STDDEV_SAMP":
-                    ctx = _ctx_checked(s_sq, toks, idx)
+                    ctx = _expand_ctx(_ctx_checked(s_sq, toks, idx))
                     rep = _sq_var_expr(eff_arg, ctx, True, True)
                 elif fn_up == "BIT_AND":
                     rep = self._sqlite_bit_or_tree([f"(MIN((({eff_arg}) >> {b}) & 1) << {b})" for b in range(64)])
@@ -842,8 +1223,10 @@ class SQLiteDialectMixin(MixinHost):
                     rep = f"(CASE WHEN COUNT({eff_arg}) = 0 THEN NULL WHEN MIN(CASE WHEN ({eff_arg}) IS NULL THEN NULL WHEN ({eff_arg}) THEN 1 ELSE 0 END) = 1 THEN 1 ELSE 0 END)"
                 else:
                     rep = f"(CASE WHEN COUNT({eff_arg}) = 0 THEN NULL WHEN MAX(CASE WHEN ({eff_arg}) IS NULL THEN NULL WHEN ({eff_arg}) THEN 1 ELSE 0 END) = 1 THEN 1 ELSE 0 END)"
-                s_sq = s_sq[: tk.start] + rep + s_sq[toks[end_idx].end + 1 :]
-            return s_sq
+                ph = f"{mv_}ph{len(placeholders)}_"
+                placeholders[ph] = rep
+                s_sq = s_sq[: tk.start] + ph + s_sq[toks[end_idx].end + 1 :]
+            return _expand_ph(s_sq)
 
         # Non-SQLite dialects
         s = sql

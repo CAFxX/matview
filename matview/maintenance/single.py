@@ -41,6 +41,7 @@ from ..sql_frontend import (
     _extract_set_op_branches_from_ast,
     _extract_verbatim_cte_or_subquery_sql,
     _find_top_level_token,
+    _fresh_internal_prefix,
     _is_simple_column_expr,
     _is_word_or_ident_token,
     _parse_index_col_ast,
@@ -132,15 +133,21 @@ class Tier1SingleMixin(MixinHost):
                 assert item.agg_func is not None
                 fn_s = item.agg_func.value
                 return f"{fn_s}({dist}{eff})"
-            cnt_e = f"COUNT({eff})"
-            sum_e = f"SUM(1.0 * ({eff}))"
-            m2_e = self._sqlite_m2_agg_sql(item, eff_override=eff)
-            return self._variance_formula_sql(
-                new_cnt=cnt_e,
-                new_sum=sum_e,
-                new_sum2=m2_e,
+            if item.is_distinct:
+                raise AssertionError(
+                    "SQLite DISTINCT statistical aggregates must use _sq_distinct_agg_expr (Tier 2/3), "
+                    "not _sql_backfill_agg_expr."
+                )
+            prefix = _fresh_internal_prefix(
+                [self.raw_view.raw_select_sql, eff],
+                [col for ts in self._schemas_lower.values() for col in ts.columns],
+                read=_sqlglot_dialect(self.dialect),
+            )
+            return self._sqlite_exact_stat_sql(
+                eff,
                 is_sample=item.agg_func in (AggFunc.VAR_SAMP, AggFunc.STDDEV_SAMP),
                 is_stddev=item.agg_func in (AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP),
+                prefix=prefix,
             )
         if item.agg_func in (AggFunc.BIT_AND, AggFunc.BIT_OR, AggFunc.BIT_XOR):
             if self.dialect in (Dialect.POSTGRES, Dialect.MYSQL):
@@ -1256,7 +1263,7 @@ class Tier1SingleMixin(MixinHost):
             cond += (
                 f" OR NOT EXISTS (SELECT 1 FROM {self.watermark_catalog_table} "
                 f"WHERE view_name = '{view_lit}' AND backfill_active = 1 "
-                f"AND {q_base_t}.{q_pk} <= backfill_max_pk)"
+                f"AND (backfill_cursor_pk IS NULL OR {q_base_t}.{q_pk} <= backfill_max_pk))"
             )
         return cond
 
@@ -2112,6 +2119,7 @@ class Tier1SingleMixin(MixinHost):
                 expr_key_fn=expr_key_fn,
                 use_mysql_values=(self.dialect == Dialect.MYSQL and not is_mysql_alias),
                 incoming_alias=incoming_alias,
+                pk_col=pk_col,
             )
             q_pk_cols = [self._q(c) for c in pk_cols]
             aliased_select_exprs = [
@@ -2341,6 +2349,7 @@ class Tier1SingleMixin(MixinHost):
         expr_key_fn: Callable[[SelectItem], str],
         use_mysql_values: bool = False,
         incoming_alias: Optional[str] = None,
+        pk_col: Optional[str] = None,
     ) -> List[str]:
         assignments: List[str] = []
         updated: Set[str] = set()
@@ -2457,25 +2466,16 @@ class Tier1SingleMixin(MixinHost):
                 AggFunc.STDDEV_POP,
                 AggFunc.STDDEV_SAMP,
             ):
-                native_stat_input = self.dialect in (Dialect.POSTGRES, Dialect.MYSQL)
-                if native_stat_input or self._sqlite_exact_sum_enabled():
-                    recomputed = self._build_recompute_subquery_raw(item, mv_table)
-                    assignments.append(f"{c} = {recomputed}")
-                else:
-                    cnt_c = self._q(col_nonnull_count_map[ekey])
-                    sum_c = self._q(col_sum_map[ekey])
-                    sum2_c = self._q(col_sum2_map[ekey])
-                    new_cnt = f"({mv_table}.{cnt_c} + {_incoming(cnt_c)})"
-                    new_sum = _merged_sum(sum_c)
-                    new_sum2 = _merged_sum2(ekey, sum2_c)
-                    formula = self._variance_formula_sql(
-                        new_cnt=new_cnt,
-                        new_sum=new_sum,
-                        new_sum2=new_sum2,
-                        is_sample=item.agg_func in (AggFunc.VAR_SAMP, AggFunc.STDDEV_SAMP),
-                        is_stddev=item.agg_func in (AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP),
+                if self.dialect == Dialect.SQLITE and pk_col is not None:
+                    recomputed = self._build_native_group_recompute(
+                        self._sql_backfill_agg_expr(item),
+                        mv_table,
+                        processed_only=False,
+                        rows_filter=self._sqlite_chunk_rows_filter(pk_col),
                     )
-                    assignments.append(f"{c} = {formula}")
+                else:
+                    recomputed = self._build_recompute_subquery_raw(item, mv_table)
+                assignments.append(f"{c} = {recomputed}")
             elif item.agg_func == AggFunc.MIN:
                 assignments.append(
                     f"{c} = CASE WHEN {inc_c} IS NULL THEN {mv_table}.{c} "
@@ -2937,16 +2937,24 @@ class Tier1SingleMixin(MixinHost):
                 else:
                     insert_vals.append(f"(CASE WHEN ({val_e}) IS NULL THEN NULL ELSE 1.0 * ({val_e}) END)")
             elif item.agg_func in (AggFunc.VAR_POP, AggFunc.STDDEV_POP):
-                # A one-row population statistic is zero. PostgreSQL's NUMERIC
-                # variants return it with scale 0 (`0`, not `0.0`); keep the
-                # native representation, which is observable as text.
-                zero = (
-                    "0"
-                    if self.dialect == Dialect.POSTGRES
-                    and self._statistical_result_storage_type(item) == "NUMERIC"
-                    else "0.0"
-                )
-                insert_vals.append(f"(CASE WHEN ({val_e}) IS NULL THEN NULL ELSE {zero} END)")
+                # A one-row population statistic is zero for finite values (NULL
+                # for NULL or +/-Inf). PostgreSQL's NUMERIC variants return it
+                # with scale 0 (`0`, not `0.0`); keep the native representation,
+                # which is observable as text.
+                if self.dialect == Dialect.SQLITE:
+                    insert_vals.append(
+                        f"(CASE WHEN ({val_e}) IS NULL "
+                        f"OR (typeof({val_e}) <> 'integer' AND ((1.0 * ({val_e})) - (1.0 * ({val_e}))) IS NULL) "
+                        f"THEN NULL ELSE 0.0 END)"
+                    )
+                else:
+                    zero = (
+                        "0"
+                        if self.dialect == Dialect.POSTGRES
+                        and self._statistical_result_storage_type(item) == "NUMERIC"
+                        else "0.0"
+                    )
+                    insert_vals.append(f"(CASE WHEN ({val_e}) IS NULL THEN NULL ELSE {zero} END)")
             elif item.agg_func in (AggFunc.VAR_SAMP, AggFunc.STDDEV_SAMP):
                 insert_vals.append("NULL")
             elif item.agg_func in (AggFunc.BIT_AND, AggFunc.BIT_OR, AggFunc.BIT_XOR) and self.dialect == Dialect.MYSQL:

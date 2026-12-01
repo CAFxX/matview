@@ -164,7 +164,8 @@ from .sql_frontend import (
 #     view-output type (UNION ALL / set-operation widened types, IEEE signed
 #     zero folded, DATETIME/TIME at precision 6, TIMESTAMP as its epoch); MySQL
 #     FLOAT/DOUBLE keys refresh their shown +0/-0 from surviving members.
-MATVIEW_GENERATOR_VERSION = "30"
+# 31: SQLite VAR_*/STDDEV_* are correctly rounded (exact rational multi-limb evaluation).
+MATVIEW_GENERATOR_VERSION = "31"
 
 
 def _definition_digest(select_sql: str) -> str:

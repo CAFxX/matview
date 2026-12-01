@@ -1398,6 +1398,103 @@ MUTANTS = (
             "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
         ),
     ),
+    Mutant(
+        name="sqlite-exact-stat-drops-round-to-even-tie-break",
+        source_path="matview/dialects/sqlite.py",
+        original='            f"AND (({sticky_cond}) OR (({q_final} >> 1) & 1) = 1) THEN 1 ELSE 0 END)) AS REAL)"',
+        replacement='            f"AND ({sticky_cond}) THEN 1 ELSE 0 END)) AS REAL)"',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-subnormal-prescale",
+        source_path="matview/dialects/sqlite.py",
+        original='            f"CASE WHEN ABS(1.0 * {c}v) < 1e-280 THEN ABS(1.0 * {c}v) * {p64} ELSE ABS(1.0 * {c}v) END, "',
+        replacement='            f"ABS(1.0 * {c}v), "',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-ladder-start-too-short",
+        source_path="matview/dialects/sqlite.py",
+        original='                f"WHEN {av} >= 1.0 / {p64} AND {av} < {p64} THEN {r64} "',
+        replacement='                f"WHEN {av} >= 1.0 / {p64} AND {av} < {p64} THEN {r16} "',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-stat-probe-ignores-two-pass-input",
+        source_path="matview/engines.py",
+        original="                two_pass[0],",
+        replacement="                expected_two_pass,",
+        target_test=(
+            "test_p1_engine_codegen.TestNonstandardSqliteStatisticsRefusal."
+            "test_probe_flags_the_textbook_two_pass_evaluation"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-stddev-isqrt-remainder-sticky",
+        source_path="matview/dialects/sqlite.py",
+        original='            sticky_cond = f"{c}r > 0 OR {c}di = 1"',
+        replacement='            sticky_cond = f"{c}di = 1"',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-single-row-insert-ignores-infinity",
+        source_path="matview/maintenance/single.py",
+        original='                        f"OR (typeof({val_e}) <> \'integer\' AND ((1.0 * ({val_e})) - (1.0 * ({val_e}))) IS NULL) "',
+        replacement='                        f""',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-subnormal-var-floor-too-low",
+        source_path="matview/dialects/sqlite.py",
+        original="            floor_stop = -1075",
+        replacement="            floor_stop = -1076",
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-constant-expr-fast-path",
+        source_path="matview/dialects/sqlite.py",
+        original=(
+            '        const_group_when = (\n'
+            '            f"WHEN MIN(({val_expr}) COLLATE BINARY) = MAX(({val_expr}) COLLATE BINARY) "\n'
+            '            f"AND MIN(CASE WHEN ({val_expr}) IS NOT NULL THEN typeof({val_expr}) END) = "\n'
+            '            f"MAX(CASE WHEN ({val_expr}) IS NOT NULL THEN typeof({val_expr}) END) "\n'
+            '            f"THEN 0.0 "\n'
+            '        )'
+        ),
+        replacement='        const_group_when = ""',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-chunk-merge-reads-unprocessed-rows",
+        source_path="matview/maintenance/single.py",
+        original="                        rows_filter=self._sqlite_chunk_rows_filter(pk_col),",
+        replacement="                        rows_filter=None,",
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_chunked_backfill_concurrent_delete_does_not_corrupt_sqlite_statistics"
+        ),
+    ),
 )
 
 

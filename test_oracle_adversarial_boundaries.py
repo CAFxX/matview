@@ -102,64 +102,574 @@ class PgCatalogTranspileTests(unittest.TestCase):
 class SqliteStatisticsExactReferenceTests(unittest.TestCase):
     """SQLite VAR/STDDEV maintenance against exact references: the variance
     over the exact row values in rational arithmetic (fractions.Fraction),
-    rounded once to the nearest float (STDDEV: the square root of the exact
-    variance to 60 digits, rounded once). Deterministic datasets whose
-    correctly rounded result the maintained value must reproduce exactly."""
+    rounded once to the nearest binary64 float (STDDEV: exact integer square
+    root of the scaled exact rational variance, rounded once without double
+    rounding). Deterministic datasets whose correctly rounded result the
+    maintained value must reproduce bit-for-bit."""
 
     @staticmethod
     def _exact(values, sample: bool, sqrt: bool):
         from fractions import Fraction
-        from decimal import Decimal, getcontext
 
-        vals = [Fraction(v) for v in values if v is not None]
+        vals = []
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, float) and not math.isfinite(v):
+                return None
+            vals.append(Fraction(v))
         n = len(vals)
         if n == 0 or (sample and n < 2):
             return None
-        mean = sum(vals) / n
-        var = sum((v - mean) ** 2 for v in vals) / (n - 1 if sample else n)
+        mean = sum(vals, Fraction(0)) / n
+        var = sum(((v - mean) ** 2 for v in vals), Fraction(0)) / (n - 1 if sample else n)
         if not sqrt:
-            return float(var)
-        getcontext().prec = 60
-        return float((Decimal(var.numerator) / Decimal(var.denominator)).sqrt())
+            try:
+                return float(var)
+            except OverflowError:
+                return float("inf")
+        if var == 0:
+            return 0.0
+        p, q = var.numerator, var.denominator
+        e_v = p.bit_length() - q.bit_length()
+        if (p << max(0, -e_v)) < (q << max(0, e_v)):
+            e_v -= 1
+        e_s = e_v // 2
+        if e_s > 1023:
+            return float("inf")
+        l_s = max(e_s - 52, -1074)
+        shift = -2 * (l_s - 1)
+        num, den = (p << shift, q) if shift >= 0 else (p, q << (-shift))
+        w, rem_div = divmod(num, den)
+        y = math.isqrt(w)
+        rem_sqrt = w - y * y
+        sig, rbit = y >> 1, y & 1
+        sticky = 1 if (rem_sqrt > 0 or rem_div > 0) else 0
+        inc = 1 if (rbit == 1 and (sticky == 1 or (sig & 1) == 1)) else 0
+        try:
+            return math.ldexp(float(sig + inc), l_s)
+        except OverflowError:
+            return float("inf")
 
-    # Known product defect (TODO.md 'Make SQLite VAR/STDDEV Correctly Rounded'):
-    # the folded (count, mean, M2) maintenance is not correctly rounded
-    # (VAR_POP 12.559999999999999 where the exact value rounds to 12.56).
-    @unittest.expectedFailure
+    @staticmethod
+    def _exact_rational_var(values, sample: bool):
+        from fractions import Fraction
+
+        vals = []
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, float) and not math.isfinite(v):
+                return None
+            vals.append(Fraction(v))
+        n = len(vals)
+        if n == 0 or (sample and n < 2):
+            return None
+        mean = sum(vals, Fraction(0)) / n
+        return sum(((v - mean) ** 2 for v in vals), Fraction(0)) / (n - 1 if sample else n)
+
+    def _assert_ieee_interval_exact(self, got, values, sample: bool, is_stddev: bool, ctx) -> None:
+        """Independent IEEE-754 binary64 rounding check using exact rational
+        midpoint intervals (no math.isqrt shared with the implementation)."""
+        import struct
+        import sys
+        from fractions import Fraction
+
+        exact_v = self._exact_rational_var(values, sample)
+        if exact_v is None:
+            self.assertIsNone(got, ctx)
+            return
+        self.assertIsInstance(got, float, ctx)
+        self.assertFalse(math.isnan(got), ctx)
+        self.assertGreaterEqual(got, 0.0, ctx)
+        max_f = sys.float_info.max
+        ovf_mid = Fraction(max_f) + Fraction(math.ulp(max_f)) / 2
+        ovf_bound = ovf_mid * ovf_mid if is_stddev else ovf_mid
+        if math.isinf(got):
+            # max_f has odd significand LSB 1, so the tie at ovf_mid rounds to +Inf.
+            self.assertGreaterEqual(exact_v, ovf_bound, ctx)
+            return
+        self.assertLess(exact_v, ovf_bound, ctx)
+        if got == 0.0:
+            self.assertGreater(math.copysign(1.0, got), 0.0, ctx)
+            hi_mid = Fraction(math.nextafter(0.0, math.inf)) / 2
+            hi_bound = hi_mid * hi_mid if is_stddev else hi_mid
+            self.assertLessEqual(exact_v, hi_bound, ctx)
+            return
+        bits = struct.unpack(">Q", struct.pack(">d", got))[0]
+        lsb_even = (bits & 1) == 0
+        lo_mid = (Fraction(math.nextafter(got, -math.inf)) + Fraction(got)) / 2
+        hi_mid = (
+            ovf_mid
+            if got == max_f
+            else (Fraction(got) + Fraction(math.nextafter(got, math.inf))) / 2
+        )
+        lo_bound = lo_mid * lo_mid if is_stddev else lo_mid
+        hi_bound = hi_mid * hi_mid if is_stddev else hi_mid
+        if lsb_even:
+            self.assertGreaterEqual(exact_v, lo_bound, ctx)
+            self.assertLessEqual(exact_v, hi_bound, ctx)
+        else:
+            self.assertGreater(exact_v, lo_bound, ctx)
+            self.assertLess(exact_v, hi_bound, ctx)
+
     def test_maintained_statistics_equal_exact_references(self) -> None:
         conn = sqlite3.connect(":memory:")
-        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, w INTEGER)")
-        conn.commit()
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, w INTEGER)")
+            conn.commit()
+            from matview_sync import MaterializedViewManager
+
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            plan = mgr.register_view(
+                "CREATE VIEW v AS SELECT g, VAR_POP(w) AS vp, VAR_SAMP(w) AS vs, STDDEV_POP(w) AS sp, "
+                "STDDEV_SAMP(w) AS ss FROM t GROUP BY g;"
+            )
+            # SQLite STDDEV lowering uses exact integer isqrt and never calls SQRT().
+            from sqlglot import TokenType
+            from matview.sql_frontend import _tokenize_sql
+
+            def calls_sqrt(sql: str) -> bool:
+                toks = _tokenize_sql(sql, read="sqlite")
+                return any(
+                    tok.text.upper() == "SQRT" and nxt.token_type == TokenType.L_PAREN
+                    for tok, nxt in zip(toks, toks[1:])
+                )
+
+            self.assertFalse(calls_sqrt(plan.initial_populate_sql))
+            for trig in plan.trigger_ddls:
+                self.assertFalse(calls_sqrt(trig))
+
+            def apply(sql, params=()):
+                conn.execute(sql, params)
+                conn.commit()
+
+            steps = [("INSERT INTO t VALUES (?, ?, ?)", (i, i % 3, (i * 7) % 11 - 5)) for i in range(1, 25)]
+            steps += [("UPDATE t SET w = w * 2 + 1 WHERE id = ?", (i,)) for i in range(1, 25, 5)]
+            steps += [("DELETE FROM t WHERE id = ?", (i,)) for i in range(2, 25, 6)]
+            steps += [("UPDATE t SET g = (g + 1) % 3 WHERE id = ?", (i,)) for i in range(3, 25, 7)]
+            for sql, params in steps:
+                apply(sql, params)
+                rows = {}
+                for g, w in conn.execute("SELECT g, w FROM t"):
+                    rows.setdefault(g, []).append(w)
+                got = {r[0]: r[1:] for r in conn.execute("SELECT g, vp, vs, sp, ss FROM v")}
+                self.assertEqual(set(got), set(rows), sql)
+                for g, vals in rows.items():
+                    expected = (
+                        self._exact(vals, False, False), self._exact(vals, True, False),
+                        self._exact(vals, False, True), self._exact(vals, True, True),
+                    )
+                    self.assertEqual(got[g], expected, (sql, params, g, vals))
+        finally:
+            conn.close()
+
+    def test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities(self) -> None:
+        """Exercises decimals, catastrophic cancellation, extreme exponents,
+        subnormals, DBL_MAX overflow (where VAR overflows to +Inf while
+        STDDEV_POP stays finite), full int64, mixed INTEGER/REAL, exact
+        round-to-nearest-even midpoint ties, STDDEV double-rounding traps,
+        anti-shadowing column names, +/-Inf inputs, and chunked backfill."""
+        from fractions import Fraction
         from matview_sync import MaterializedViewManager
 
-        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        mgr.register_view(
-            "CREATE VIEW v AS SELECT g, VAR_POP(w) AS vp, VAR_SAMP(w) AS vs, STDDEV_POP(w) AS sp, "
-            "STDDEV_SAMP(w) AS ss FROM t GROUP BY g;"
-        )
-        rows = {}
+        # Confirm our double-rounding trap genuinely differs under SQRT(fl(V)):
+        # For [0, 1, 2, 5]: mean = 2, M2 = 4+1+0+9 = 14, VAR_SAMP = 14/3.
+        trap_vals = [0, 1, 2, 5]
+        trap_var = Fraction(14, 3)
+        trap_double = math.sqrt(float(trap_var))
+        trap_exact = self._exact(trap_vals, True, True)
+        if trap_double == trap_exact:
+            # Find a small deterministic integer set where math.sqrt(float(V)) != exact sqrt(V).
+            for c in range(1, 30):
+                cand = [0, 1, c]
+                mv = sum((Fraction(x) - Fraction(sum(cand), 3)) ** 2 for x in cand) / 2
+                if math.sqrt(float(mv)) != self._exact(cand, True, True):
+                    trap_vals = cand
+                    trap_double = math.sqrt(float(mv))
+                    trap_exact = self._exact(cand, True, True)
+                    break
+        self.assertNotEqual(trap_double, trap_exact)
 
-        def apply(sql, params=()):
-            conn.execute(sql, params)
+        datasets = {
+            "dec_0123": [0.1, 0.2, 0.3],
+            "cancel_1e12": [1e12 + 0.1, 1e12 + 0.2, 1e12 + 0.3],
+            "huge_1e200": [1e200, 1e200 + 1e185, 1e200 + 2e185],
+            "tiny_1e_200": [1e-200, 2e-200, 3e-200],
+            "subnormal": [5e-324, 1e-323, 1.5e-323],
+            "subnormal_tie_even": [0.0, 5e-324],
+            "subnormal_tie_odd": [0.0, 1.5e-323],
+            "subnormal_var_below_half": [0.0] * 6 + [2.0**-536],
+            "subnormal_var_samp_below_half": [0.0, 0.0, 2.0**-537],
+            "subnormal_var_samp_tie_even": [0.0, 2.0**-537],
+            "subnormal_var_above_half": [0.0, 2.0**-537, 2.0**-537],
+            "subnormal_stddev_below_half": [0.0, 0.0, 5e-324],
+            "normal_tie_even": [0, (1 << 53) + 1],
+            "normal_tie_odd": [0, (1 << 53) + 3],
+            "int64_extremes": [-(1 << 63), (1 << 63) - 1],
+            "int64_2_62": [1 << 62, (1 << 62) + 1, (1 << 62) + 2],
+            "mixed_int_real": [(1 << 53) + 1, float(1 << 53)],
+            "dbl_max_overflow": [1.7976931348623157e308, -1.7976931348623157e308],
+            "stddev_carryout_inf": [1.7976931348623157e308, -1.7976931348623157e308, 1.5 * (2.0**998)],
+            "double_round_trap": trap_vals,
+            "single_inf": [float("inf")],
+            "multi_inf": [float("-inf"), 1.0, 2.0],
+            "single_finite": [0.1],
+            "all_null": [None, None],
+        }
+        # Exponent-ladder start buckets of the exact value decomposition
+        # (|x| in [2^-16, 2^16), [2^-64, 2^64), [2^-128, 2^128), the rest): each
+        # bucket edge with its neighbours, so every value's limbs matter.
+        for edge_exp in (16, -16, 64, -64, 128, -128):
+            edge = 2.0 ** edge_exp
+            datasets[f"ladder_edge_{edge_exp}"] = [
+                math.nextafter(edge, 0.0), edge, math.nextafter(edge, math.inf), -edge,
+            ]
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            # Deliberately name columns `a`, `e`, `st` to verify internal CTE
+            # columns can never shadow user columns.
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, st TEXT NOT NULL, a, e)")
+            conn.execute("CREATE TABLE j (id INTEGER PRIMARY KEY, st TEXT NOT NULL, k INTEGER NOT NULL)")
+            rid = 1
+            for grp, vals in datasets.items():
+                conn.execute("INSERT INTO j VALUES (?, ?, 1)", (rid, grp))
+                for v in vals:
+                    conn.execute("INSERT INTO t VALUES (?, ?, ?, ?)", (rid, grp, v, v))
+                    rid += 1
             conn.commit()
 
-        steps = [("INSERT INTO t VALUES (?, ?, ?)", (i, i % 3, (i * 7) % 11 - 5)) for i in range(1, 25)]
-        steps += [("UPDATE t SET w = w * 2 + 1 WHERE id = ?", (i,)) for i in range(1, 25, 5)]
-        steps += [("DELETE FROM t WHERE id = ?", (i,)) for i in range(2, 25, 6)]
-        steps += [("UPDATE t SET g = (g + 1) % 3 WHERE id = ?", (i,)) for i in range(3, 25, 7)]
-        for sql, params in steps:
-            apply(sql, params)
-            rows = {}
-            for g, w in conn.execute("SELECT g, w FROM t"):
-                rows.setdefault(g, []).append(w)
-            got = {r[0]: r[1:] for r in conn.execute("SELECT g, vp, vs, sp, ss FROM v")}
-            self.assertEqual(set(got), set(rows), sql)
-            for g, vals in rows.items():
-                expected = (
-                    self._exact(vals, False, False), self._exact(vals, True, False),
-                    self._exact(vals, False, True), self._exact(vals, True, True),
-                )
-                self.assertEqual(got[g], expected, (sql, params, g, vals))
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr.register_view(
+                "CREATE VIEW v_t1 AS SELECT st, VAR_POP(a) AS vp, VAR_SAMP(a) AS vs, "
+                "STDDEV_POP(e) AS sp, STDDEV_SAMP(e) AS ss FROM t GROUP BY st;",
+                incremental_backfill=True,
+                batch_size=3,
+            )
+            mgr.register_view(
+                "CREATE VIEW v_join AS SELECT j.st, VAR_POP(t.a) AS vp, STDDEV_SAMP(t.e) AS ss "
+                "FROM j JOIN t ON t.st = j.st GROUP BY j.st;"
+            )
+            mgr.register_view(
+                "CREATE VIEW v_uall AS SELECT st, VAR_POP(a) AS vp, STDDEV_POP(e) AS sp FROM ("
+                "SELECT st, a, e FROM t WHERE id % 2 = 0 UNION ALL SELECT st, a, e FROM t WHERE id % 2 = 1"
+                ") AS u GROUP BY st;"
+            )
+
+            def assert_all_match(step_label: str) -> None:
+                live_groups = {}
+                for grp, val in conn.execute("SELECT st, a FROM t"):
+                    live_groups.setdefault(grp, []).append(val)
+                rows_t1 = conn.execute("SELECT st, vp, vs, sp, ss FROM v_t1").fetchall()
+                rows_join = conn.execute("SELECT st, vp, ss FROM v_join").fetchall()
+                rows_uall = conn.execute("SELECT st, vp, sp FROM v_uall").fetchall()
+                self.assertEqual(len(rows_t1), len(live_groups), (step_label, "t1_count"))
+                self.assertEqual(len(rows_join), len(live_groups), (step_label, "join_count"))
+                self.assertEqual(len(rows_uall), len(live_groups), (step_label, "uall_count"))
+                got_t1 = {r[0]: r[1:] for r in rows_t1}
+                got_join = {r[0]: r[1:] for r in rows_join}
+                got_uall = {r[0]: r[1:] for r in rows_uall}
+                self.assertEqual(set(got_t1), set(live_groups), step_label)
+                self.assertEqual(set(got_join), set(live_groups), step_label)
+                self.assertEqual(set(got_uall), set(live_groups), step_label)
+                for grp, vals in live_groups.items():
+                    exp_vp = self._exact(vals, False, False)
+                    exp_vs = self._exact(vals, True, False)
+                    exp_sp = self._exact(vals, False, True)
+                    exp_ss = self._exact(vals, True, True)
+                    self.assertEqual(got_t1[grp], (exp_vp, exp_vs, exp_sp, exp_ss), (step_label, "t1", grp, vals))
+                    self.assertEqual(got_join[grp], (exp_vp, exp_ss), (step_label, "join", grp, vals))
+                    self.assertEqual(got_uall[grp], (exp_vp, exp_sp), (step_label, "uall", grp, vals))
+                    for got_v, smp, is_sd in (
+                        (got_t1[grp][0], False, False),
+                        (got_t1[grp][1], True, False),
+                        (got_t1[grp][2], False, True),
+                        (got_t1[grp][3], True, True),
+                    ):
+                        self._assert_ieee_interval_exact(
+                            got_v, vals, smp, is_sd, (step_label, grp, smp, is_sd)
+                        )
+
+            assert_all_match("initial_backfill")
+
+            # Live trigger DML: insert into new group with +Inf, insert into
+            # existing decimal/tie groups, update, delete, rollback.
+            conn.execute("INSERT INTO j VALUES (900, 'new_inf', 1)")
+            conn.execute("INSERT INTO t VALUES (900, 'new_inf', 1e999, 1e999)")
+            conn.execute("INSERT INTO t VALUES (901, 'dec_0123', 0.4, 0.4)")
+            conn.execute("UPDATE t SET a = 1e12 + 0.4, e = 1e12 + 0.4 WHERE st = 'cancel_1e12' AND a = ?", (1e12 + 0.3,))
+            conn.execute("DELETE FROM t WHERE st = 'subnormal' AND a = 1e-323")
+            conn.commit()
+            assert_all_match("after_dml")
+
+            conn.execute("INSERT INTO t VALUES (902, 'dec_0123', 99.99, 99.99)")
+            conn.rollback()
+            assert_all_match("after_rollback")
+
+            # Constant / non-column-correlated statistical expressions (both
+            # grouped and global, including FILTER and >1024-row small-int).
+            conn.execute("CREATE TABLE tc_const (id INTEGER PRIMARY KEY, g INTEGER NOT NULL)")
+            conn.executemany(
+                "INSERT INTO tc_const VALUES (?, ?)",
+                [(i, 1 if i <= 3 else 2) for i in range(1, 1029)],
+            )
+            conn.commit()
+            mgr.register_view(
+                "CREATE VIEW v_const_grp AS SELECT g, "
+                "STDDEV_POP(1.5) AS sp, STDDEV_SAMP(1.5) AS ss, "
+                "VAR_POP(100000) AS vp, VAR_SAMP(100000) AS vs, "
+                "VAR_SAMP(1) AS vs1, "
+                "STDDEV_SAMP(1.5) FILTER (WHERE 1 = 1) AS ssf "
+                "FROM tc_const GROUP BY g;"
+            )
+            mgr.register_view(
+                "CREATE VIEW v_const_glob AS SELECT "
+                "STDDEV_SAMP(1.5) AS ss, VAR_SAMP(100000) AS vs, VAR_SAMP(1) AS vs1 "
+                "FROM tc_const;"
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT g, sp, ss, vp, vs, vs1, ssf FROM v_const_grp ORDER BY g"
+                ).fetchall(),
+                [
+                    (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    (2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                ],
+            )
+            self.assertEqual(
+                conn.execute("SELECT ss, vs, vs1 FROM v_const_glob").fetchall(),
+                [(0.0, 0.0, 0.0)],
+            )
+            # Adding a singleton group must return NULL for sample stats and 0.0 for pop stats.
+            conn.execute("INSERT INTO tc_const VALUES (2000, 3)")
+            conn.commit()
+            self.assertEqual(
+                conn.execute(
+                    "SELECT sp, ss, vp, vs, vs1, ssf FROM v_const_grp WHERE g = 3"
+                ).fetchone(),
+                (0.0, None, 0.0, None, None, None),
+            )
+            conn.execute("INSERT INTO tc_const VALUES (2001, 3)")
+            conn.commit()
+            self.assertEqual(
+                conn.execute(
+                    "SELECT sp, ss, vp, vs, vs1, ssf FROM v_const_grp WHERE g = 3"
+                ).fetchone(),
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            )
+        finally:
+            conn.close()
+
+    def test_chunked_backfill_concurrent_delete_does_not_corrupt_sqlite_statistics(self) -> None:
+        """During SQLite pk_range_fold chunked backfill, chunk merge recomputation
+        for VAR_*/STDDEV_* must only read rows folded so far (<= upper_pk or
+        above backfill_max_pk). Otherwise a concurrent writer deleting an
+        unprocessed future row leaves that deleted row's variance baked in."""
+        import os
+        import tempfile
+        from matview_sync import MaterializedViewManager
+
+        fd, db_path = tempfile.mkstemp(prefix="mv_stat_chunk_", suffix=".db")
+        os.close(fd)
+        c1 = sqlite3.connect(db_path, timeout=10)
+        c2 = sqlite3.connect(db_path, timeout=10)
+        try:
+            c1.execute("PRAGMA journal_mode=WAL;")
+            c1.execute("PRAGMA busy_timeout=10000;")
+            c2.execute("PRAGMA busy_timeout=10000;")
+            c1.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INT NOT NULL, x REAL NOT NULL);")
+            c1.executemany(
+                "INSERT INTO t VALUES (?, ?, ?);",
+                [(1, 1, 10.0), (2, 1, 20.0), (3, 1, 100.0)],
+            )
+            c1.commit()
+
+            deleted = False
+
+            def on_progress(batches_run: int, _rows: int) -> None:
+                nonlocal deleted
+                if batches_run == 2 and not deleted:
+                    deleted = True
+                    # Row 3 is still inside (cursor_pk, backfill_max_pk]: the
+                    # writer's trigger watermark guard skips it, and chunk 3
+                    # sees zero rows in (2, 3].
+                    c2.execute("DELETE FROM t WHERE id = 3;")
+                    c2.commit()
+
+            mgr = MaterializedViewManager(c1, dialect=Dialect.SQLITE)
+            mgr.register_view(
+                "CREATE VIEW v AS SELECT g, COUNT(*) AS n, SUM(x) AS s, "
+                "VAR_POP(x) AS vp, VAR_SAMP(x) AS vs, "
+                "STDDEV_POP(x) AS sp, STDDEV_SAMP(x) AS ss "
+                "FROM t GROUP BY g;",
+                incremental_backfill=True,
+                batch_size=1,
+                on_progress=on_progress,
+            )
+            self.assertTrue(deleted)
+            row = c1.execute("SELECT g, n, s, vp, vs, sp, ss FROM v").fetchone()
+            self.assertEqual(
+                row,
+                (
+                    1,
+                    2,
+                    30.0,
+                    self._exact([10.0, 20.0], False, False),
+                    self._exact([10.0, 20.0], True, False),
+                    self._exact([10.0, 20.0], False, True),
+                    self._exact([10.0, 20.0], True, True),
+                ),
+            )
+        finally:
+            c1.close()
+            c2.close()
+            for suffix in ("", "-wal", "-shm"):
+                p = db_path + suffix
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_standalone_sqlite_incremental_script_and_large_group_exactness(self) -> None:
+        """Standalone SQLite incremental populate scripts must have zero unbound
+        `?2` placeholders (including on ON CONFLICT), and large groups (>1024
+        rows bypassing the small-integer fast path) must split tokens in
+        O(N log N) time without quadratic tail-string copying."""
+        from matview_sync import generate_materialized_view
+
+        ddl = "CREATE TABLE big_t (id INTEGER PRIMARY KEY, g INT NOT NULL, x INT NOT NULL);"
+        view_sql = (
+            "CREATE VIEW v_big AS SELECT g, COUNT(*) AS n, "
+            "VAR_POP(x) AS vp, STDDEV_POP(x) AS sp FROM big_t GROUP BY g;"
+        )
+        plan = generate_materialized_view(
+            ddl, view_sql, dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=500
+        )
+        inc_sqls = plan.get_populate_statements(incremental_backfill=True)
+        self.assertTrue(inc_sqls)
+        from sqlglot import TokenType
+        from matview.sql_frontend import _tokenize_sql
+
+        def has_numbered_param_2(sql: str) -> bool:
+            toks = _tokenize_sql(sql, read="sqlite")
+            return any(
+                a.token_type == TokenType.PLACEHOLDER and b.token_type == TokenType.NUMBER
+                and b.text == "2" and b.start == a.end + 1
+                for a, b in zip(toks, toks[1:])
+            )
+
+        for stmt in inc_sqls:
+            self.assertFalse(has_numbered_param_2(stmt), stmt[:500])
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute(ddl)
+            conn.execute(plan.backing_table_ddl)
+            for idx_ddl in plan.index_ddls:
+                conn.execute(idx_ddl)
+            if plan.reader_view_ddl:
+                conn.execute(plan.reader_view_ddl)
+            # 20,000 alternating rows in one group bypasses the COUNT <= 1024 fast path.
+            conn.executemany(
+                "INSERT INTO big_t VALUES (?, 1, ?)",
+                [(i, 1 if i % 2 else 3) for i in range(1, 20001)],
+            )
+            conn.commit()
+            # Execute standalone incremental populate with ZERO bound parameters.
+            for stmt in inc_sqls:
+                conn.execute(stmt)
+            self.assertEqual(
+                conn.execute("SELECT g, n, vp, sp FROM v_big").fetchall(),
+                [(1, 20000, 1.0, 1.0)],
+            )
+            # Re-running with an existing group row exercises the ON CONFLICT path
+            # with zero bound parameters.
+            for stmt in inc_sqls:
+                conn.execute(stmt)
+            self.assertEqual(
+                conn.execute("SELECT g, vp, sp FROM v_big").fetchall(),
+                [(1, 1.0, 1.0)],
+            )
+
+            # A string literal containing `<= ?2` in the view predicate must be
+            # preserved verbatim while actual `?2` placeholder tokens are replaced.
+            lit_ddl = (
+                "CREATE TABLE lit_t (id INTEGER PRIMARY KEY, g INT NOT NULL, "
+                "x INT NOT NULL, note TEXT NOT NULL);"
+            )
+            lit_view = (
+                "CREATE VIEW v_lit AS SELECT g, COUNT(*) AS n, VAR_POP(x) AS vp "
+                "FROM lit_t WHERE note = '<= ?2' GROUP BY g;"
+            )
+            lit_plan = generate_materialized_view(
+                lit_ddl, lit_view, dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=2
+            )
+            lit_inc = lit_plan.get_populate_statements(incremental_backfill=True)
+            self.assertTrue(
+                any(
+                    tok.token_type == TokenType.STRING and tok.text == "<= ?2"
+                    for stmt in lit_inc
+                    for tok in _tokenize_sql(stmt, read="sqlite")
+                ),
+                lit_inc,
+            )
+            self.assertFalse(any(has_numbered_param_2(stmt) for stmt in lit_inc), lit_inc)
+            conn.execute(lit_ddl)
+            conn.execute(lit_plan.backing_table_ddl)
+            for idx_ddl in lit_plan.index_ddls:
+                conn.execute(idx_ddl)
+            if lit_plan.reader_view_ddl:
+                conn.execute(lit_plan.reader_view_ddl)
+            conn.executemany(
+                "INSERT INTO lit_t VALUES (?, ?, ?, ?)",
+                [
+                    (1, 1, 1, "<= ?2"),
+                    (2, 1, 3, "<= ?2"),
+                    (3, 1, 100, "other"),
+                    (4, 2, 10, "<= ?2"),
+                    (5, 2, 14, "<= ?2"),
+                ],
+            )
+            for stmt in lit_inc:
+                conn.execute(stmt)
+            self.assertEqual(
+                conn.execute("SELECT g, n, vp FROM v_lit ORDER BY g").fetchall(),
+                [(1, 2, 1.0), (2, 2, 4.0)],
+            )
+
+            # DISTINCT VAR_*/STDDEV_* must deduplicate duplicates ([1, 1, 3] -> VAR_POP = 1.0,
+            # VAR_SAMP = 2.0, never 8/9 or 4/3) across initial populate and incremental writes.
+            dist_ddl = "CREATE TABLE dist_t (id INTEGER PRIMARY KEY, g INT NOT NULL, x INT NOT NULL);"
+            dist_view = (
+                "CREATE VIEW v_dist AS SELECT g, "
+                "VAR_POP(DISTINCT x) AS vp, VAR_SAMP(DISTINCT x) AS vs, "
+                "STDDEV_POP(DISTINCT x) AS sp, STDDEV_SAMP(DISTINCT x) AS ss "
+                "FROM dist_t GROUP BY g;"
+            )
+            dist_plan = generate_materialized_view(dist_ddl, dist_view, dialect=Dialect.SQLITE)
+            conn.execute(dist_ddl)
+            conn.execute("INSERT INTO dist_t VALUES (1, 1, 1), (2, 1, 1), (3, 1, 3)")
+            conn.execute(dist_plan.backing_table_ddl)
+            for idx_ddl in dist_plan.index_ddls:
+                conn.execute(idx_ddl)
+            for stmt in dist_plan.initial_populate_sqls:
+                conn.execute(stmt)
+            for trg in dist_plan.trigger_ddls:
+                conn.execute(trg)
+            if dist_plan.reader_view_ddl:
+                conn.execute(dist_plan.reader_view_ddl)
+            row = conn.execute("SELECT g, vp, vs, sp, ss FROM v_dist").fetchone()
+            self.assertEqual(row[:4], (1, 1.0, 2.0, 1.0))
+            self._assert_ieee_interval_exact(row[4], [1, 3], sample=True, is_stddev=True, ctx="dist_init")
+            conn.execute("INSERT INTO dist_t VALUES (4, 1, 3)")
+            row2 = conn.execute("SELECT g, vp, vs, sp, ss FROM v_dist").fetchone()
+            self.assertEqual(row2[:4], (1, 1.0, 2.0, 1.0))
+            self._assert_ieee_interval_exact(row2[4], [1, 3], sample=True, is_stddev=True, ctx="dist_dup_ins")
+            conn.execute("DELETE FROM dist_t WHERE id = 1")
+            row3 = conn.execute("SELECT g, vp, vs, sp, ss FROM v_dist").fetchone()
+            self.assertEqual(row3[:4], (1, 1.0, 2.0, 1.0))
+            self._assert_ieee_interval_exact(row3[4], [1, 3], sample=True, is_stddev=True, ctx="dist_dup_del")
+        finally:
+            conn.close()
 
 
 class OptedInColumnExclusionTests(unittest.TestCase):
@@ -523,7 +1033,7 @@ class FloatingPointCancellationTests(unittest.TestCase):
         )
         self.assertEqual(naive_variance, 0.0)
 
-        # The oracle's VAR_POP tolerance (relative=1e-13, absolute=1e-12, max_ulps=64) MUST reject
+        # The oracle's exact VAR_POP tolerance (zero tolerance) MUST reject
         # the corrupted naive variance against the true variance:
         var_tol = _AGGREGATE_NUMERIC_TOLERANCES["VAR_POP"]
         self.assertFalse(

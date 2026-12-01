@@ -15,25 +15,16 @@ multiplicity, same values, same Python/SQLite storage class (``int`` vs
 Oracle. The mirror connection carries *reference* aggregates registered as
 application-defined functions (SQLite itself applies DISTINCT and FILTER to
 them): BIT_*/BOOL_* in Python integer arithmetic, VAR_*/STDDEV_* as the exact
-rational variance rounded once (``fractions.Fraction``; the square root with
-100 significant digits, then rounded once to binary64). The mirror never sees
-the materialized-view machinery and the materialized-view connection never
-sees the reference functions, so a lowering that leaked a call to them would
-fail at install time rather than pass silently.
+rational variance rounded once (``fractions.Fraction``; exact integer square
+root of the scaled rational variance for STDDEV, rounded once to binary64). The
+mirror never sees the materialized-view machinery and the materialized-view
+connection never sees the reference functions, so a lowering that leaked a call
+to them would fail at install time rather than pass silently.
 
-Known exclusion (TODO.md "Make SQLite VAR/STDDEV Correctly Rounded"). SQLite
-float VAR/STDDEV are computed by shifted sums in binary64, which is not
-correctly rounded in general (the same defect as the existing non-DISTINCT
-Tier 1 fold). The exact differential therefore draws VAR/STDDEV inputs from
-small dyadic rationals and evaluates VAR/STDDEV only for groups whose number
-of distinct (filtered) inputs is 0, 1, 2 or 4 (at most 2 for STDDEV_SAMP;
-``stat()`` below): then every shifted sum, the mean and ``M2`` are exactly
-representable and at most one rounding remains, so the product must be
-bit-identical to the correctly rounded reference. For every other group ``stat()`` yields NULL on both sides, and
-the unrestricted domain is pinned by
-``test_known_defect_float_statistics_are_not_correctly_rounded``, which asserts
-that the discrepancy still exists (same groups and NULL pattern, different
-float bits) and fails once it is fixed, forcing the exclusion to be removed.
+Exact rounding. SQLite VAR_*/STDDEV_* lower to exact multi-limb rational
+accumulation and single-rounded binary64 / integer-isqrt evaluation (no
+``SQRT()`` function required), so every group size and arbitrary decimal/float
+values must match the rational reference bit-for-bit with no domain guard.
 
 Limits: CPython ``sqlite3`` and SQLCipher only (the reference aggregates need
 a DB-API ``create_aggregate``; APSW and libSQL skip), one base table family
@@ -73,16 +64,6 @@ def _connect() -> Any:
     if engine not in ("", "sqlite3", "sqlite"):
         raise unittest.SkipTest(f"reference aggregates cannot be registered on SQLITE_COMPAT_ENGINE={engine}")
     return sqlite3.connect(":memory:")
-
-
-def _ensure_sqrt(conn: Any) -> None:
-    """The STDDEV lowering calls SQRT(), which SQLite only has when built with
-    SQLITE_ENABLE_MATH_FUNCTIONS (some SQLCipher builds lack it; see TODO.md).
-    ``math.sqrt`` is the same correctly rounded IEEE operation."""
-    try:
-        conn.execute("SELECT SQRT(4.0)").fetchall()
-    except Exception:  # driver-specific OperationalError class
-        conn.create_function("SQRT", 1, lambda v: None if v is None or v < 0 else math.sqrt(v))
 
 
 SCHEMA = """
@@ -131,9 +112,32 @@ def _exact_variance(vals: Sequence[float], sample: bool) -> Optional[Fraction]:
     return m2 / (n - 1 if sample else n)
 
 
-def _round_sqrt(fr: Fraction) -> float:
-    getcontext().prec = 100
-    return float((Decimal(fr.numerator) / Decimal(fr.denominator)).sqrt())
+def _round_sqrt(q: Fraction) -> float:
+    """sqrt(q) of a non-negative Fraction rounded once to binary64 (nearest,
+    ties to even), found by exact comparison of q with the squared rounding
+    midpoints around a floating-point estimate: independent of the integer
+    square-root construction matview generates."""
+    import struct
+
+    if q == 0:
+        return 0.0
+    dmax = 1.7976931348623157e308
+    ovf_mid = Fraction(dmax) + Fraction(math.ulp(dmax)) / 2
+    if q >= ovf_mid * ovf_mid:
+        return math.inf
+    k = (q.numerator.bit_length() - q.denominator.bit_length()) // 2
+    try:
+        c = math.ldexp(math.sqrt(float(q / Fraction(4) ** k)), k)
+    except OverflowError:
+        c = dmax
+    for _ in range(4):
+        lo = (Fraction(math.nextafter(c, 0.0)) + Fraction(c)) / 2 if c > 0 else Fraction(0)
+        hi = ovf_mid if c == dmax else (Fraction(c) + Fraction(math.nextafter(c, math.inf))) / 2
+        even = (struct.unpack(">Q", struct.pack(">d", c))[0] & 1) == 0
+        if lo * lo < q < hi * hi or (even and q in (lo * lo, hi * hi)):
+            return c
+        c = math.nextafter(c, math.inf) if q >= hi * hi else math.nextafter(c, 0.0)
+    raise AssertionError(f"no correctly rounded square root found for {q}")
 
 
 def _stat_class(sample: bool, std: bool) -> type:
@@ -143,13 +147,18 @@ def _stat_class(sample: bool, std: bool) -> type:
 
         def step(self, x: Any) -> None:
             if x is not None:
-                self.vals.append(float(x))
+                self.vals.append(x if isinstance(x, int) and not isinstance(x, bool) else float(x))
 
         def finalize(self) -> Optional[float]:
             v = _exact_variance(self.vals, sample)
             if v is None:
                 return None
-            return _round_sqrt(v) if std else float(v)
+            if std:
+                return _round_sqrt(v)
+            try:
+                return float(v)
+            except OverflowError:
+                return float("inf")
 
     return _Stat
 
@@ -242,14 +251,9 @@ def register_reference_aggregates(conn: Any) -> None:
 # --------------------------------------------------------------------------
 
 def stat(fn: str, arg: str = "x", flt: Optional[str] = None) -> str:
-    """VAR/STDDEV over DISTINCT ``arg`` (optionally FILTERed), restricted to the
-    domain where the correctly rounded result needs no intermediate rounding in
-    the product: 0, 1, 2 or 4 distinct dyadic inputs (n and n - 1 for the
-    population/sample divisor must be 1, 2 or 4 for VAR, and the variance must
-    itself be exact for STDDEV, so STDDEV_SAMP allows at most 2). NULL otherwise."""
+    """VAR/STDDEV over DISTINCT ``arg`` (optionally FILTERed) with no domain guard."""
     f = f" FILTER (WHERE {flt})" if flt else ""
-    counts = "0, 1, 2" if fn == "STDDEV_SAMP" else "0, 1, 2, 4"
-    return f"CASE WHEN COUNT(DISTINCT {arg}){f} IN ({counts}) THEN {fn}(DISTINCT {arg}){f} END"
+    return f"{fn}(DISTINCT {arg}){f}"
 
 
 def _four_stats(arg: str = "x", flt: Optional[str] = None) -> str:
@@ -354,7 +358,6 @@ class _Env:
         self.mv = _connect()
         self.live = _connect()
         MaterializedViewManager.configure_sqlite_connection(self.mv)
-        _ensure_sqrt(self.mv)
         self.mv.executescript(SCHEMA)
         self.live.executescript(SCHEMA)
         register_reference_aggregates(self.live)
@@ -555,7 +558,7 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
         """Seeded random DML (INSERT, UPDATE, DELETE, UPSERT, bulk, rollback,
         multi-statement transactions) checked after every transaction."""
         seeds = range(int(os.environ.get("MATVIEW_DISTINCT_FILTER_SEEDS", "2")))
-        xs: List[Any] = [None, -3.5, -1.0, 0.0, 0.5, 2.0, 2.5, 4.0, 7.25]
+        xs: List[Any] = [None, -12.34, -3.5, -1.0, 0.0, 0.1, 0.2, 0.3, 0.5, 2.0, 2.5, 4.0, 7.25, 56.78]
         bs: List[Any] = [None, -(2**63), -9, -2, -1, 0, 3, 5, 7, 12, 2**62 + 1, "abc", "", 2.5]
         flags: List[Any] = [None, 0, 1, 2, 3, 10, 0.5, "abc", "", "2x", "0.0 ", " 1"]
         gs: List[Any] = [1, 2, 3, 4, None]
@@ -783,8 +786,6 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             try:
                 for conn in (env.mv, env.live):
                     conn.executemany(
-                        # Dyadic values: VAR/STDDEV are exact only without intermediate rounding
-                        # (known defect, test_known_defect_float_statistics_are_not_correctly_rounded).
                         "INSERT INTO tc VALUES (?, ?, ?)", [(i, "abc"[i % 3], i * 0.25) for i in range(1, 9)]
                     )
                     conn.commit()
@@ -943,49 +944,33 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
                 self.assertEqual([d.code for d in plan.strategy_diagnostics], ["DISTINCT_AGGREGATE_GROUP_RECOMPUTE"])
                 self.assertEqual(plan.strategy_diagnostics[0].expressions, exp_exprs)
 
-    def test_known_defect_float_statistics_are_not_correctly_rounded(self) -> None:
-        """TODO.md "Make SQLite VAR/STDDEV Correctly Rounded": over decimal inputs
-        and any number of distinct values the shifted-sum result differs from the
-        correctly rounded variance in the last bits. Registration, DML and the
-        oracle run outside any expected-failure scope (an SQL error is an error);
-        the test asserts that the known numeric discrepancy still exists and fails
-        when it disappears, which is the signal to remove the ``stat()`` guard
-        and this test."""
+    def test_float_statistics_are_correctly_rounded(self) -> None:
+        """Over ordinary two-decimal inputs and arbitrary group cardinalities,
+        both DISTINCT/FILTER and non-DISTINCT VAR_*/STDDEV_* views must be
+        bit-identical to the exact rational reference (single rounding)."""
         views = {
             "mv_dec": (
                 "SELECT g, VAR_POP(DISTINCT x) AS vp, VAR_SAMP(DISTINCT x) AS vs, "
                 "STDDEV_POP(DISTINCT x) AS sp, STDDEV_SAMP(DISTINCT x) AS ss FROM t GROUP BY g"
             ),
             "mv_dec_f": "SELECT g, VAR_POP(DISTINCT x) FILTER (WHERE active = 1) AS vp_f FROM t GROUP BY g",
+            "mv_dec_plain": (
+                "SELECT g, VAR_POP(x) AS vp, VAR_SAMP(x) AS vs, "
+                "STDDEV_POP(x) AS sp, STDDEV_SAMP(x) AS ss FROM t GROUP BY g"
+            ),
         }
         rng = random.Random(7)
         env = _Env(views)
         try:
             env.register()
-            mismatched: List[str] = []
             for i in range(1, 40):
                 env.apply([_ins(i, rng.choice([1, 2]), round(rng.uniform(-100, 100), 2), None, None, rng.randint(0, 1))])
-                for name, select_sql in views.items():
-                    got = env.mv.execute(f"SELECT * FROM {name}").fetchall()
-                    want = env.live.execute(select_sql).fetchall()
-                    # Same groups and the same NULL pattern (structure), different float bits.
-                    self.assertEqual(
-                        sorted((r[0], tuple(v is None for v in r[1:])) for r in got),
-                        sorted((r[0], tuple(v is None for v in r[1:])) for r in want),
-                        f"insert {i}: {name} structure",
-                    )
-                    for g_row in got:
-                        for w_row in want:
-                            if g_row[0] == w_row[0]:
-                                for gv, wv in zip(g_row[1:], w_row[1:]):
-                                    self.assertIsInstance(gv, (float, type(None)))
-                                    if gv != wv:
-                                        mismatched.append(f"{name} insert {i} group {g_row[0]}: {gv!r} != {wv!r}")
-            self.assertTrue(
-                mismatched,
-                "float VAR/STDDEV is now bit-identical to the correctly rounded reference: "
-                "remove the stat() domain guard, this test and the README/TODO exclusion",
-            )
+                env.check(self, f"decimal insert {i}")
+            # Exercise UPDATE and DELETE retraction over non-dyadic decimals too.
+            env.apply([("UPDATE t SET x = 0.1 WHERE id IN (1, 3, 5)", ())])
+            env.check(self, "decimal update")
+            env.apply([("DELETE FROM t WHERE id % 3 = 0", ())])
+            env.check(self, "decimal delete")
         finally:
             env.close()
 
