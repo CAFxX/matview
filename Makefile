@@ -56,6 +56,7 @@ REGRESSION_TESTS = \
 	test_pg_statement_maintenance.py \
 	test_pg_logical_subscription.py \
 	test_readme_examples.py \
+	test_sql_construct_showcase.py \
 	test_schema_graph_minimizer.py \
 	test_unrecognized_aggregates.py \
 	test_sqlite_strict_integer_aggregates.py \
