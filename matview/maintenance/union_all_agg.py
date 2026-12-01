@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
+import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
@@ -48,6 +49,7 @@ from ..sql_frontend import (
     build_create_view_sql,
     build_insert_select_sql,
     build_select_sql,
+    parse_sql_ast,
     parse_view_ast,
     quote_sql_identifier,
 )
@@ -235,6 +237,51 @@ class Tier1UnionAllAggMixin(MixinHost):
         if count_star_alias is None:
             col_defs_sql.append(f"{row_count_col} {self._int_type()} NOT NULL DEFAULT 0")
 
+        def _union_arg_is_not_null(item: SelectItem) -> bool:
+            """Whether COUNT(arg) provably equals the UNION ALL group's row count.
+
+            UNION ALL output columns are positional: the outer query names them
+            by the first branch's aliases, and every other branch contributes
+            the item at the same position whatever its own alias is. The
+            argument must therefore resolve (AST, not text) to one output
+            column, and that position must be a plain NOT NULL source column in
+            every branch. Expressions, FILTER and DISTINCT never qualify, and
+            any missing or ambiguous metadata keeps a dedicated counter.
+            """
+            if item.filter_where or item.is_distinct or not item.arg_expr:
+                return False
+            try:
+                node = parse_sql_ast(item.arg_expr, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            if not (isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Identifier)):
+                return False
+            qualifier = node.table
+            if qualifier and qualifier.lower() != (u_alias or "").lower():
+                return False
+            name = node.name.lower()
+            width = len(branch_specs[0].select_items)
+            positions = [
+                pos for pos, it in enumerate(branch_specs[0].select_items) if it.alias.lower() == name
+            ]
+            if len(positions) != 1:
+                return False
+            pos = positions[0]
+            for branch in branch_specs:
+                if len(branch.select_items) != width:
+                    return False
+                branch_item = branch.select_items[pos]
+                if branch_item.is_aggregate or not branch_item.source_col:
+                    return False
+                schema = self._schemas_lower.get(branch.base_table.lower())
+                if schema is None:
+                    return False
+                src = branch_item.source_col.lower()
+                columns = [c for c_name, c in schema.columns.items() if c_name.lower() == src]
+                if len(columns) != 1 or not columns[0].not_null:
+                    return False
+            return True
+
         aux_idx = 0
         for item in work_items:
             if not item.is_aggregate or item.agg_func is None:
@@ -255,10 +302,15 @@ class Tier1UnionAllAggMixin(MixinHost):
                 if item.agg_func == AggFunc.COUNT_STAR and item.filter_where:
                     col_nonnull_count_map[ekey] = self._q(item.alias)
                 elif ekey not in col_nonnull_count_map:
-                    aux_idx += 1
-                    cnt_col = f"__mv_cnt_{safe_id}_{aux_idx}"
-                    col_nonnull_count_map[ekey] = cnt_col
-                    col_defs_sql.append(f"{cnt_col} {self._int_type()} NOT NULL DEFAULT 0")
+                    if _union_arg_is_not_null(item):
+                        # For UNION ALL, COUNT(arg) equals the group's row
+                        # count only when arg is NOT NULL in every branch.
+                        col_nonnull_count_map[ekey] = row_count_col
+                    else:
+                        aux_idx += 1
+                        cnt_col = f"__mv_cnt_{safe_id}_{aux_idx}"
+                        col_nonnull_count_map[ekey] = cnt_col
+                        col_defs_sql.append(f"{cnt_col} {self._int_type()} NOT NULL DEFAULT 0")
 
             # Natively recomputed aggregates (PostgreSQL) need no running sums.
             hidden_sums_needed = not merged_ctx._pgmy_native_recompute_item(item)

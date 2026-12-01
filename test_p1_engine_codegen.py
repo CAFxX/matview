@@ -11,6 +11,8 @@ import os
 import sqlite3
 import unittest
 from dataclasses import replace
+
+import sqlglot
 from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
@@ -4156,6 +4158,121 @@ class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
     @unittest.expectedFailure
     def test_join_nocase_group_key_spelling_follows_parent_update(self) -> None:
         self._run("nocase_spelling", apply_dml=True)
+
+
+def _counter_columns(plan, dialect: Dialect) -> list:
+    """Hidden non-NULL counter columns (`__mv_cnt_*`) of the backing table, from its syntax tree."""
+    read = {Dialect.SQLITE: "sqlite", Dialect.POSTGRES: "postgres", Dialect.MYSQL: "mysql"}[dialect]
+    ddl = sqlglot.parse_one(plan.backing_table_ddl, read=read)
+    return [c.name for c in ddl.find_all(sqlglot.exp.ColumnDef) if c.name.startswith("__mv_cnt_")]
+
+
+class TestUnionAllNonNullCounterReuse(unittest.TestCase):
+    def _plan(self, nullable_second_branch: bool, dialect: Dialect):
+        nullability = "" if nullable_second_branch else " NOT NULL"
+        schema_sql = (
+            "CREATE TABLE branch_a (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);"
+            f" CREATE TABLE branch_b (id INT PRIMARY KEY, k INT NOT NULL, x INT{nullability});"
+        )
+        schemas = parse_table_schema(schema_sql, dialect=dialect)
+        view_sql = (
+            "CREATE VIEW v AS "
+            "SELECT k, COUNT(*) AS n, SUM(u.x) AS s, AVG(u.x) AS a "
+            "FROM (SELECT k, x FROM branch_a UNION ALL SELECT k, x FROM branch_b) AS u "
+            "GROUP BY k"
+        )
+        return generate_materialized_view(
+            schemas, view_sql, dialect=dialect, ignore_limitations=True
+        )
+
+    def test_not_null_argument_reuses_count_star_for_every_branch_and_dialect(self):
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect):
+                plan = self._plan(nullable_second_branch=False, dialect=dialect)
+                self.assertFalse(_counter_columns(plan, dialect))
+
+    def test_nullable_argument_in_any_branch_keeps_dedicated_counter(self):
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect):
+                plan = self._plan(nullable_second_branch=True, dialect=dialect)
+                self.assertTrue(_counter_columns(plan, dialect))
+
+    def test_expression_argument_does_not_reuse_row_count(self):
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect):
+                schemas = parse_table_schema(
+                    "CREATE TABLE branch_a (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);"
+                    " CREATE TABLE branch_b (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);",
+                    dialect=dialect,
+                )
+                view_sql = (
+                    "CREATE VIEW v AS SELECT k, COUNT(*) AS n, SUM(u.x + 1) AS s "
+                    "FROM (SELECT k, x FROM branch_a UNION ALL SELECT k, x FROM branch_b) AS u "
+                    "GROUP BY k"
+                )
+                plan = generate_materialized_view(
+                    schemas, view_sql, dialect=dialect, ignore_limitations=True
+                )
+                self.assertTrue(_counter_columns(plan, dialect))
+
+    def test_filtered_argument_does_not_reuse_row_count(self):
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect):
+                schemas = parse_table_schema(
+                    "CREATE TABLE branch_a (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);"
+                    " CREATE TABLE branch_b (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);",
+                    dialect=dialect,
+                )
+                view_sql = (
+                    "CREATE VIEW v AS SELECT k, COUNT(*) AS n, "
+                    "SUM(u.x) FILTER (WHERE u.x > 0) AS s "
+                    "FROM (SELECT k, x FROM branch_a UNION ALL SELECT k, x FROM branch_b) AS u "
+                    "GROUP BY k"
+                )
+                plan = generate_materialized_view(
+                    schemas, view_sql, dialect=dialect, ignore_limitations=True
+                )
+                self.assertTrue(_counter_columns(plan, dialect))
+
+    def test_casefold_ambiguous_branch_alias_keeps_counter(self):
+        schemas = parse_table_schema(
+            "CREATE TABLE branch_a (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);"
+            " CREATE TABLE branch_b (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);",
+            dialect=Dialect.POSTGRES,
+        )
+        view_sql = (
+            'CREATE VIEW v AS SELECT k, COUNT(*) AS n, SUM(u."X") AS s '
+            'FROM (SELECT k, x AS "X", x AS "x" FROM branch_a '
+            'UNION ALL SELECT k, x AS "X", x AS "x" FROM branch_b) AS u '
+            "GROUP BY k"
+        )
+        plan = generate_materialized_view(
+            schemas, view_sql, dialect=Dialect.POSTGRES, ignore_limitations=True
+        )
+        self.assertTrue(_counter_columns(plan, Dialect.POSTGRES))
+
+    def _positional_plan(self, dialect: Dialect, second_branch_select: str):
+        schemas = parse_table_schema(
+            "CREATE TABLE branch_a (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL, y INT NOT NULL);"
+            " CREATE TABLE branch_b (id INT PRIMARY KEY, k INT NOT NULL, n INT, m INT NOT NULL);",
+            dialect=dialect,
+        )
+        view_sql = (
+            "CREATE VIEW v AS SELECT k, COUNT(*) AS c, SUM(u.x) AS s FROM "
+            f"(SELECT k, x, y FROM branch_a UNION ALL {second_branch_select}) AS u GROUP BY k"
+        )
+        return generate_materialized_view(schemas, view_sql, dialect=dialect, ignore_limitations=True)
+
+    def test_union_columns_are_matched_by_position_not_by_branch_alias(self):
+        # u.x is the second column: branch_b contributes nullable n there even
+        # though it names its NOT NULL m "x" at another position.
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect):
+                plan = self._positional_plan(dialect, "SELECT k, n AS y, m AS x FROM branch_b")
+                self.assertTrue(_counter_columns(plan, dialect))
+                # Differently named but positionally NOT NULL columns qualify.
+                plan = self._positional_plan(dialect, "SELECT k, m AS other, n AS x FROM branch_b")
+                self.assertFalse(_counter_columns(plan, dialect))
 
 
 if __name__ == "__main__":

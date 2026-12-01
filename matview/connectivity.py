@@ -769,6 +769,86 @@ WHERE pg_catalog.pg_table_is_visible(cl.oid)
 """
 
 
+def _pg_catalog_rows(conn_or_bind: Any, sql: str, savepoint: str) -> Optional[List[Any]]:
+    """Run a read-only PostgreSQL catalog query on a SQLAlchemy engine/connection
+    or a DB-API connection (inside a savepoint when a transaction is open).
+    Returns ``None`` when the query fails."""
+    rows: List[Any] = []
+    try:
+        if isinstance(conn_or_bind, _SAEngine):
+            with conn_or_bind.connect() as sa_conn:
+                rows = list(sa_conn.exec_driver_sql(sql).fetchall() or ())
+        elif isinstance(conn_or_bind, _SAConnection):
+            if conn_or_bind.in_transaction():
+                with conn_or_bind.begin_nested():
+                    rows = list(conn_or_bind.exec_driver_sql(sql).fetchall() or ())
+            else:
+                rows = list(conn_or_bind.exec_driver_sql(sql).fetchall() or ())
+        elif hasattr(conn_or_bind, "cursor"):
+            cur = conn_or_bind.cursor()
+            used_sp = False
+            tx_state = dbapi_transaction_state(conn_or_bind)
+            try:
+                if tx_state is True:
+                    cur.execute(f"SAVEPOINT {savepoint}")
+                    used_sp = True
+                cur.execute(sql)
+                rows = list(cur.fetchall() or ())
+                if used_sp:
+                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except Exception:
+                try:
+                    if used_sp:
+                        cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    elif tx_state is False:
+                        # No caller transaction was open: the failed query
+                        # started (and aborted) this one, so ending it loses
+                        # nothing and keeps the connection usable.
+                        conn_or_bind.rollback()
+                except Exception:
+                    pass
+                return None
+            finally:
+                close_fn = getattr(cur, "close", None)
+                if callable(close_fn):
+                    close_fn()
+    except Exception:
+        return None
+    return rows
+
+
+_PG_UNVALIDATED_NOT_NULL_SQL = """
+SELECT cl.relname, a.attname
+FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_class cl ON cl.oid = con.conrelid
+JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)
+WHERE con.contype = 'n'
+  AND NOT con.convalidated
+  AND cl.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema())::oid
+  AND cl.relkind IN ('r', 'p')
+"""
+
+
+def _pg_introspect_unvalidated_not_null(conn_or_bind: Any) -> Optional[Set[Tuple[str, str]]]:
+    """Return ``(table_lower, col_lower)`` of columns whose NOT NULL constraint is
+    ``NOT VALID`` (PostgreSQL 18+).
+
+    PostgreSQL 18 sets ``pg_attribute.attnotnull`` (and so
+    ``information_schema.columns.is_nullable = 'NO'`` and SQLAlchemy's
+    ``nullable=False``) for a NOT NULL constraint added ``NOT VALID``, although
+    rows that existed when it was added may still hold NULL. Such a column is
+    nullable for every proof matview makes. Before PostgreSQL 18 NOT NULL is not
+    a ``pg_constraint`` row, so the query returns nothing. ``None`` means the
+    catalog could not be read: callers must then treat every non-key column as
+    nullable.
+    """
+    rows = _pg_catalog_rows(conn_or_bind, _PG_UNVALIDATED_NOT_NULL_SQL, "__mv_pg_nn_introspect")
+    if rows is None:
+        return None
+    return {(str(r[0]).lower(), str(r[1]).lower()) for r in rows if r[0] and r[1]}
+
+
 def _pg_introspect_generated_columns(
     conn_or_bind: Any,
 ) -> Dict[Tuple[str, str], Tuple[str, Optional[str], Optional[str]]]:
@@ -780,41 +860,8 @@ def _pg_introspect_generated_columns(
     preserving exact-case explicit collations) so virtual column casts and
     backing DDL never receive ``USER-DEFINED`` or uppercased collation names.
     """
-    rows: List[Any] = []
-    try:
-        if isinstance(conn_or_bind, _SAEngine):
-            with conn_or_bind.connect() as sa_conn:
-                rows = list(sa_conn.exec_driver_sql(_PG_GENERATED_COLUMNS_SQL).fetchall() or ())
-        elif isinstance(conn_or_bind, _SAConnection):
-            if conn_or_bind.in_transaction():
-                with conn_or_bind.begin_nested():
-                    rows = list(conn_or_bind.exec_driver_sql(_PG_GENERATED_COLUMNS_SQL).fetchall() or ())
-            else:
-                rows = list(conn_or_bind.exec_driver_sql(_PG_GENERATED_COLUMNS_SQL).fetchall() or ())
-        elif hasattr(conn_or_bind, "cursor"):
-            cur = conn_or_bind.cursor()
-            used_sp = False
-            try:
-                if dbapi_transaction_state(conn_or_bind) is True:
-                    cur.execute("SAVEPOINT __mv_pg_gen_introspect")
-                    used_sp = True
-                cur.execute(_PG_GENERATED_COLUMNS_SQL)
-                rows = list(cur.fetchall() or ())
-                if used_sp:
-                    cur.execute("RELEASE SAVEPOINT __mv_pg_gen_introspect")
-            except Exception:
-                if used_sp:
-                    try:
-                        cur.execute("ROLLBACK TO SAVEPOINT __mv_pg_gen_introspect")
-                        cur.execute("RELEASE SAVEPOINT __mv_pg_gen_introspect")
-                    except Exception:
-                        pass
-                return {}
-            finally:
-                close_fn = getattr(cur, "close", None)
-                if callable(close_fn):
-                    close_fn()
-    except Exception:
+    rows = _pg_catalog_rows(conn_or_bind, _PG_GENERATED_COLUMNS_SQL, "__mv_pg_gen_introspect")
+    if rows is None:
         return {}
     out: Dict[Tuple[str, str], Tuple[str, Optional[str], Optional[str]]] = {}
     for r in rows:
@@ -885,6 +932,14 @@ def introspect_schemas_with_sqlalchemy(
             if eff_dialect == Dialect.POSTGRES
             else {}
         )
+        # PostgreSQL 18: a NOT VALID NOT NULL constraint reports nullable=False
+        # although pre-existing rows may still be NULL (None: catalog unreadable,
+        # so trust no non-key NOT NULL).
+        pg_unvalidated_nn: Optional[Set[Tuple[str, str]]] = (
+            _pg_introspect_unvalidated_not_null(bind_or_conn if isinstance(bind_or_conn, (_SAEngine, _SAConnection)) else raw_conn)
+            if eff_dialect == Dialect.POSTGRES
+            else set()
+        )
 
         schemas: Dict[str, TableSchema] = {}
         fk_tables_sa: Set[str] = set()
@@ -944,7 +999,12 @@ def introspect_schemas_with_sqlalchemy(
                     else _format_sa_column_type(col.get("type", "TEXT"), eff_dialect)
                 )
                 is_pk = c_name.lower() in pk_cols_low
-                is_notnull = (not bool(col.get("nullable", True))) or is_pk
+                declared_notnull = not bool(col.get("nullable", True))
+                if declared_notnull and (
+                    pg_unvalidated_nn is None or (t_name.lower(), c_name.lower()) in pg_unvalidated_nn
+                ):
+                    declared_notnull = False
+                is_notnull = declared_notnull or is_pk
                 gen_info = pg_gen_cols.get((t_name.lower(), c_name.lower()))
                 if gen_info is not None and gen_info[2]:
                     c_type = gen_info[2]
@@ -1431,6 +1491,7 @@ def introspect_database_schemas(
 
             pg_array_types = _pg_introspect_native_array_types(conn)
             pg_gen_cols = _pg_introspect_generated_columns(conn)
+            pg_unvalidated_nn = _pg_introspect_unvalidated_not_null(conn)
             cur.execute(
                 """
                 SELECT c.table_name, c.column_name, c.data_type, c.is_nullable,
@@ -1487,7 +1548,11 @@ def introspect_database_schemas(
                 grouped.setdefault(t_name, {})[c_name] = ColumnDef(
                     name=c_name,
                     data_type=dt_up,
-                    not_null=(str(is_null).upper() == "NO") or is_pk,
+                    not_null=is_pk or (
+                        str(is_null).upper() == "NO"
+                        and pg_unvalidated_nn is not None
+                        and (t_name.lower(), c_name.lower()) not in pg_unvalidated_nn
+                    ),
                     primary_key=is_pk,
                     generated=gen_info is not None,
                     generated_virtual=(gen_info is not None and gen_info[0] == "v"),

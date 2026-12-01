@@ -71,6 +71,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 from urllib.parse import urlparse
 
 import pytest
+import sqlglot
 
 from test_matview_sync import FLOAT_OPT_IN
 
@@ -2673,3 +2674,156 @@ def test_randomized_generator_production_coverage(target: Target) -> None:
         f"rows:{n}" for n in ROW_COUNTS if cov[f"rows:{n}"] == 0]
     print(f"[bulk generator coverage {target.id}] " + ", ".join(f"{k}={v}" for k, v in sorted(cov.items())))
     assert not missing, f"unreached productions: {missing}"
+
+
+def _counter_columns(env: Env, view: str) -> List[str]:
+    """The hidden non-NULL counter columns (`__mv_cnt_*`) of a view's backing
+    table, read from its DDL's syntax tree."""
+    read = {"postgres": "postgres", "mysql": "mysql", "sqlite": "sqlite"}[env.family]
+    ddl = sqlglot.parse_one(env.plans[view].backing_table_ddl, read=read)
+    return [c.name for c in ddl.find_all(sqlglot.exp.ColumnDef) if c.name.startswith("__mv_cnt_")]
+
+
+def _register_after_seed(env: Env, views: Sequence[ViewDef]) -> None:
+    """Register `views` on the current (already seeded) source state."""
+    for vd in views:
+        env.register(vd)
+        env.views.append(vd)
+
+
+@pytest.mark.parametrize("target", _params())
+def test_union_all_nonnull_aggregate_count_reuse_matches_native_view(make_env, target: Target) -> None:
+    """UNION ALL SUM/AVG reuse the group row count only for a column that is NOT
+    NULL at the same position in every branch (UNION columns are positional:
+    the outer query names them by the first branch's aliases)."""
+    env = make_env(target, views=[], schema_sql=[
+        "CREATE TABLE ua (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, x INT NOT NULL, y INT NOT NULL)",
+        "CREATE TABLE ub (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, n INT, m INT NOT NULL)",
+    ], seed=False)
+    env.execute("INSERT INTO ua (id, k, x, y) VALUES (1, 1, 10, 20), (2, 2, 5, 6)")
+    env.execute("INSERT INTO ub (id, k, n, m) VALUES (1, 1, NULL, 30), (2, 3, NULL, 40), (3, 2, 7, 8)")
+    env.commit()
+    reused = ViewDef(
+        "v_ua_nn",
+        "SELECT k, SUM(u.x) AS s, AVG(u.x) AS a, COUNT(*) AS c FROM "
+        "(SELECT k, x, y FROM ua UNION ALL SELECT k, m AS other, n AS x FROM ub) AS u GROUP BY k",
+    )
+    # u.x is the second column: ub contributes nullable n there although it
+    # names its NOT NULL m "x" at another position.
+    positional = ViewDef(
+        "v_ua_pos",
+        "SELECT k, SUM(u.x) AS s, AVG(u.x) AS a, COUNT(*) AS c FROM "
+        "(SELECT k, x, y FROM ua UNION ALL SELECT k, n AS y, m AS x FROM ub) AS u GROUP BY k",
+    )
+    _register_after_seed(env, [reused, positional])
+    assert not _counter_columns(env, reused.name)
+    assert _counter_columns(env, positional.name)
+    env.check("initial UNION ALL non-NULL counter reuse")
+    env.execute("INSERT INTO ub (id, k, n, m) VALUES (4, 1, NULL, 50), (5, 4, NULL, 60), (6, 4, 3, 1)")
+    env.check("multi-row insert into the second branch")
+    env.execute("INSERT INTO ua (id, k, x, y) VALUES (3, 3, 1, 1)")
+    env.rollback()
+    env.check("rolled-back insert")
+    env.execute("UPDATE ub SET k = 5 WHERE id = 3")
+    env.check("move a non-NULL row to a new group")
+    # Group 1 is left with only rows whose u.x is NULL in v_ua_pos (ub rows
+    # 1 and 4 contribute n = NULL), so its SUM/AVG must become NULL.
+    env.execute("DELETE FROM ua WHERE id = 1")
+    env.check("delete the only non-NULL row of a group")
+    env.execute("UPDATE ub SET n = NULL, k = 2 WHERE id = 6")
+    env.check("NULL out and move a row")
+    env.execute("DELETE FROM ub WHERE k = 4")
+    env.check("delete a whole group")
+
+
+@pytest.mark.parametrize("target", _params(("postgres",)))
+def test_pg_not_valid_not_null_is_not_a_non_null_proof(make_env, target: Target) -> None:
+    """PostgreSQL 18 reports a NOT VALID NOT NULL column as not nullable
+    (attnotnull, information_schema, SQLAlchemy) although pre-existing rows can
+    still be NULL: no view may reuse the row count for it."""
+    env = make_env(target, views=[], schema_sql=[
+        "CREATE TABLE nv (id INT PRIMARY KEY, g INT, v BIGINT)",
+        "CREATE TABLE nvd (g INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+        "CREATE TABLE nvb (id INT PRIMARY KEY, g INT, v BIGINT NOT NULL)",
+    ], seed=False)
+    if env.version < (18,):
+        pytest.skip("NOT NULL ... NOT VALID needs PostgreSQL 18+")
+    env.execute("INSERT INTO nv VALUES (1, 1, NULL), (2, 1, NULL), (3, 2, 5)")
+    env.execute("INSERT INTO nvd VALUES (1, 'a'), (2, 'b')")
+    env.execute("INSERT INTO nvb VALUES (1, 1, 7)")
+    env.execute("ALTER TABLE nv ADD CONSTRAINT nv_v_nn NOT NULL v NOT VALID")
+    env.commit()
+    import sqlalchemy
+
+    from matview.connectivity import introspect_schemas_with_sqlalchemy
+
+    # Both introspection paths: the manager's DB-API catalog reads (below)
+    # and the SQLAlchemy inspector.
+    engine = sqlalchemy.create_engine(
+        target.dsn.replace("postgresql://", "postgresql+psycopg2://", 1),
+        connect_args={"options": f"-c search_path={env.ns}"},
+    )
+    try:
+        sa_cols = introspect_schemas_with_sqlalchemy(engine)["nv"].columns
+    finally:
+        engine.dispose()
+    assert (sa_cols["v"].not_null, sa_cols["id"].not_null) == (False, True)
+    views = [
+        ViewDef("v_nv_s", "SELECT g, SUM(v) AS s, AVG(v) AS a, COUNT(*) AS c FROM nv GROUP BY g"),
+        ViewDef("v_nv_j", "SELECT nvd.name, SUM(nv.v) AS s, AVG(nv.v) AS a, COUNT(*) AS c "
+                "FROM nv JOIN nvd ON nv.g = nvd.g GROUP BY nvd.name"),
+        ViewDef("v_nv_u", "SELECT g, SUM(v) AS s, AVG(v) AS a, COUNT(*) AS c FROM "
+                "(SELECT g, v FROM nv UNION ALL SELECT g, v FROM nvb) AS u GROUP BY g"),
+    ]
+    _register_after_seed(env, views)
+    for vd in views:
+        assert _counter_columns(env, vd.name), vd.name
+    env.check("initial with NULLs under a NOT VALID NOT NULL")
+    env.execute("INSERT INTO nv VALUES (4, 1, 3)")
+    env.check("insert next to the NULL rows")
+    env.execute("DELETE FROM nv WHERE id = 4")
+    env.check("delete the only non-NULL row of the group")
+    env.execute("DELETE FROM nv WHERE id = 3")
+    env.check("delete a whole group")
+
+
+@pytest.mark.parametrize("target", _params())
+def test_union_all_aggregate_with_join_or_column_list_matches_native_view(make_env, target: Target) -> None:
+    """A UNION ALL aggregate that also joins another table, or renames the
+    UNION columns with a column alias list, is not the plain UNION ALL shape:
+    decomposing it dropped the join (and its filter) or read the wrong
+    positional column from the first row on."""
+    env = make_env(target, views=[], schema_sql=[
+        "CREATE TABLE ja (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, x INT NOT NULL, y INT NOT NULL)",
+        "CREATE TABLE jb (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, n INT, m INT NOT NULL)",
+        "CREATE TABLE jz (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, z INT NOT NULL)",
+    ], seed=False)
+    env.execute("INSERT INTO ja (id, k, x, y) VALUES (1, 1, 10, 20), (2, 2, 3, 4)")
+    env.execute("INSERT INTO jb (id, k, n, m) VALUES (1, 1, NULL, 30), (2, 3, 5, 40)")
+    env.execute("INSERT INTO jz (id, k, z) VALUES (1, 1, 1), (2, 3, 0)")
+    env.commit()
+    views = [ViewDef(
+        "v_uj",
+        "SELECT u.k, SUM(u.x) AS s, COUNT(*) AS c FROM "
+        "(SELECT k, x, y FROM ja UNION ALL SELECT k, m, n FROM jb) AS u "
+        "JOIN jz ON jz.k = u.k AND jz.z > 0 GROUP BY u.k",
+        join=True,
+    )]
+    views.append(ViewDef(
+        "v_ucte",
+        "WITH u(k, y, x) AS (SELECT k, x, y FROM ja UNION ALL SELECT k, m, n FROM jb) "
+        "SELECT k, SUM(u.x) AS s, AVG(u.x) AS a, COUNT(*) AS c FROM u GROUP BY k",
+    ))
+    if target.family == "postgres":  # derived-table column lists: PostgreSQL only
+        views.append(ViewDef(
+            "v_ucl",
+            "SELECT k, SUM(u.x) AS s, AVG(u.x) AS a, COUNT(*) AS c FROM "
+            "(SELECT k, x, y FROM ja UNION ALL SELECT k, m, n FROM jb) AS u(k, y, x) GROUP BY k",
+        ))
+    _register_after_seed(env, views)
+    env.check("initial")
+    env.execute("INSERT INTO jb (id, k, n, m) VALUES (3, 1, NULL, 1), (4, 3, 2, 2)")
+    env.execute("UPDATE jz SET z = 1 WHERE id = 2")
+    env.check("insert and join-filter update")
+    env.execute("DELETE FROM ja WHERE id = 1")
+    env.check("delete")
