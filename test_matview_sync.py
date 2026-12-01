@@ -2564,11 +2564,6 @@ class TranspiledConnectionAdapter:
             # Logical-replication subscription probe: SQLite has none (emulation,
             # not evidence; native coverage is test_pg_logical_subscription.py).
             return [(0,)], 1
-        if self.dialect == Dialect.POSTGRES and "PG_CATALOG.PG_DEPEND" in s_up:
-            # drop_view()'s dependent-view probe: the emulation has no
-            # dependency catalog (emulation, not evidence; native coverage is
-            # test_drop_view.py).
-            return [], 0
         if self.dialect == Dialect.POSTGRES and s_up.startswith("SELECT TO_REGCLASS("):
             name = str((params or [None])[0])
             found = self._sq_conn.execute(
@@ -2604,9 +2599,6 @@ class TranspiledConnectionAdapter:
             ).fetchall()
             out_v = [("public", r[0], r[1]) for r in rows_v]
             return out_v, len(out_v)
-        if self.dialect == Dialect.MYSQL and s_up == "SELECT DATABASE()":
-            # The emulated database's views are reported in schema "main" below.
-            return [("main",)], 1
         if "INFORMATION_SCHEMA.VIEWS" in s_up:
             rows_v = self._sq_conn.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL ORDER BY name"
@@ -3145,6 +3137,52 @@ class TranspiledConnectionAdapter:
         rows = cur.fetchall() or []
         return rows, cur.rowcount
 
+
+
+def _install_emulated_drop_plan() -> None:
+    """Route drop_view() on emulated connections to the recorded-name plan the emulation understands.
+
+    drop_view() resolves objects and dependents from pg_catalog /
+    information_schema, which this SQLite-backed emulation does not have. For
+    TranspiledConnectionAdapter connections only, drop the recorded objects
+    by their unqualified names (emulation, not evidence: the native drop is
+    covered by test_drop_view.py on every engine).
+    """
+    from matview.sql_frontend import build_drop_sql
+    from matview.view_drop import DropObject
+
+    real_plan = MaterializedViewManager._drop_plan
+    real_lock = MaterializedViewManager._acquire_drop_lock
+
+    def plan(self: Any, cur: Any, resolved: str, entry: Dict[str, Any], catalog: Any, check_dependents: bool) -> Any:
+        if not isinstance(self.conn, TranspiledConnectionAdapter):
+            return real_plan(self, cur, resolved, entry, catalog, check_dependents)
+        d = self.dialect
+        steps = [DropObject("view", resolved, build_drop_sql("VIEW", resolved, dialect=d, allow_qualified=False))]
+        if d != Dialect.POSTGRES:
+            steps += [
+                DropObject("trigger", t, build_drop_sql("TRIGGER", t, dialect=d, allow_qualified=False))
+                for t in entry["trigger_names"]
+            ]
+        for fn in entry["function_names"]:
+            sig = fn if "(" in fn else fn + "()"
+            steps.append(DropObject("function", sig, f"DROP FUNCTION IF EXISTS {sig} CASCADE;"))
+        steps += [
+            DropObject("table", t, build_drop_sql("TABLE", t, dialect=d, allow_qualified=False))
+            for t in [entry["backing_table"], *entry["aux_tables"]]
+        ]
+        return [*steps, DropObject("catalog entry", resolved, "")]
+
+    def lock(self: Any, cur: Any) -> bool:
+        if isinstance(self.conn, TranspiledConnectionAdapter):
+            return False  # one emulated session
+        return real_lock(self, cur)
+
+    setattr(MaterializedViewManager, "_drop_plan", plan)
+    setattr(MaterializedViewManager, "_acquire_drop_lock", lock)
+
+
+_install_emulated_drop_plan()
 
 def _sqlite_compat_engine() -> str:
     return os.environ.get("SQLITE_COMPAT_ENGINE", "").strip().lower()

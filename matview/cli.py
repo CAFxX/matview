@@ -103,7 +103,7 @@ def _run_drop(args: argparse.Namespace) -> int:
         if objects is None:
             print(f"ERROR: '{args.view}' is not a registered materialized view; nothing was changed.", file=sys.stderr)
             return 1
-        resolved = objects[0].name
+        resolved = next(obj.name for obj in objects if obj.kind == "catalog entry")
         print(
             f"Dropping materialized view '{resolved}' drops these objects (the name '{resolved}' "
             f"stops resolving; no plain view is left in its place):"

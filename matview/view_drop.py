@@ -1,0 +1,501 @@
+"""Plan, and check the safety of, dropping one registered materialized view.
+
+``MaterializedViewManager.drop_view()`` / ``planned_drop()`` use this module.
+Every object is resolved in the schema that holds the matview catalog (the
+registered schema: SQLite ``main``, the MySQL/MariaDB current database, the
+PostgreSQL schema the catalog table resolves to) from the engine's own catalog,
+and every DROP statement is qualified with that schema, so same-named objects
+elsewhere on the search path (or TEMP objects on SQLite) are never touched.
+
+Objects that would break after the drop are found from the engine's dependency
+catalog where it has one (PostgreSQL ``pg_depend``) and otherwise by scanning
+the definitions of views, triggers, routines and events with sqlglot's
+tokenizer: a definition counts as a reader when any identifier token in it
+names one of the view's relations or functions (string literals and command
+arguments are scanned for embedded SQL, three levels deep), unless that
+identifier is qualified with a different schema. The scan is lexical, hence conservative (an identically
+named column also counts), and fails closed: a definition that cannot be
+tokenized, is hidden from the current user, or is written in a procedural
+language other than SQL/PL/pgSQL makes the drop refuse.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+import sqlglot
+import sqlglot.errors
+from sqlglot import exp as sqlglot_exp
+from sqlglot import TokenType
+
+from .engines import Dialect, _sqlglot_dialect
+from .sql_frontend import quote_sql_identifier
+
+# Prefixes of objects matview generates (for this or any other catalog).
+GENERATED_PREFIXES: Tuple[str, ...] = ("__matview_", "__mv_")
+
+Execute = Callable[[Any, str, Sequence[Any]], Any]
+
+
+class UnsafeDropError(RuntimeError):
+    """Dropping a registered materialized view could drop or break objects it does not own.
+
+    Raised by ``drop_view()`` / ``planned_drop()`` before any change (on
+    PostgreSQL also from a rolled-back drop the server refused because of a
+    dependency) when: a user view, rule, trigger, function, routine or event
+    reads the view, one of its tables or functions; a user trigger is attached
+    to one of its objects or uses one of its functions; an object recorded
+    for it is also recorded for another registered view, or has an unexpected
+    kind in the registered schema; a definition that could read it cannot be
+    inspected; or the objects to drop differ from the ``expected_objects`` the
+    caller reviewed.
+    """
+
+
+class DropObject(NamedTuple):
+    """One step of ``drop_view()``: the object it drops and the exact statement.
+
+    ``kind`` is ``view``, ``trigger``, ``function``, ``table`` or
+    ``catalog entry``; ``sql`` is empty for the catalog entry (a
+    parameterized ``DELETE`` of the view's row).
+    """
+
+    kind: str
+    name: str
+    sql: str
+
+
+class DropPlan(NamedTuple):
+    steps: List[DropObject]
+    relations: List[str]  # the view's relations that exist in the registered schema
+    functions: List[str]  # PostgreSQL: names of the view's functions that exist
+    pg_relation_oids: List[int]
+    pg_function_oids: List[int]
+    pg_trigger_oids: List[int]
+
+
+def _ident(name: str) -> sqlglot_exp.Identifier:
+    return sqlglot_exp.to_identifier(name, quoted=True)
+
+
+def _drop_sql(
+    kind: str,
+    name: str,
+    dialect: Dialect,
+    schema: Optional[str] = None,
+    on: Optional[Tuple[str, str]] = None,
+) -> str:
+    table = sqlglot_exp.Table(this=_ident(name), db=_ident(schema) if schema else None)
+    cluster = (
+        sqlglot_exp.OnProperty(this=sqlglot_exp.Table(this=_ident(on[1]), db=_ident(on[0])))
+        if on
+        else None
+    )
+    node = sqlglot_exp.Drop(tables=[table], kind=kind, exists=True, cluster=cluster)
+    return node.sql(dialect=_sqlglot_dialect(dialect)) + ";"
+
+
+class NameRules:
+    """How the engine compares identifiers (as written in SQL) with stored names."""
+
+    def __init__(self, dialect: Dialect, mysql_case_sensitive: bool = True) -> None:
+        self.dialect = dialect
+        self.mysql_case_sensitive = mysql_case_sensitive
+
+    def stored(self, name: str) -> str:
+        """Normalize a stored object name (catalog/information_schema spelling)."""
+        if self.dialect == Dialect.POSTGRES:
+            return name
+        if self.dialect == Dialect.MYSQL and self.mysql_case_sensitive:
+            return name
+        return name.lower()
+
+    def written(self, text: str, quoted: bool) -> str:
+        """Normalize an identifier as written in a definition."""
+        if self.dialect == Dialect.POSTGRES:
+            return text if quoted else text.lower()
+        return self.stored(text)
+
+    def same(self, a: str, b: str) -> bool:
+        return self.stored(a) == self.stored(b)
+
+
+def _is_string(tok: Any) -> bool:
+    return tok.token_type.name.endswith("STRING")
+
+
+def _identifier_like(tok: Any) -> bool:
+    return not _is_string(tok) and tok.token_type not in (
+        TokenType.NUMBER,
+        TokenType.DOT,
+        TokenType.L_PAREN,
+        TokenType.R_PAREN,
+        TokenType.COMMA,
+        TokenType.SEMICOLON,
+    )
+
+
+def mentions(
+    sql: str,
+    targets: Set[str],
+    schema: str,
+    rules: NameRules,
+    declared_name: Optional[str] = None,
+    _depth: int = 0,
+) -> bool:
+    """Whether any identifier in ``sql`` names one of ``targets`` (normalized with ``rules.stored``).
+
+    An identifier qualified with a schema other than ``schema`` does not count,
+    nor does the first occurrence of ``declared_name`` (the name a ``CREATE``
+    statement declares). Raises sqlglot.errors.TokenError when ``sql`` cannot
+    be tokenized.
+    """
+    tokens = sqlglot.tokenize(sql, read=_sqlglot_dialect(rules.dialect))
+    own_schema = rules.stored(schema)
+    pending_declared = rules.stored(declared_name) if declared_name else None
+    for i, tok in enumerate(tokens):
+        if pending_declared is not None and _identifier_like(tok) and not _is_string(tok):
+            if rules.written(tok.text, tok.token_type == TokenType.IDENTIFIER) == pending_declared:
+                pending_declared = None
+                continue
+        if _is_string(tok):
+            # Command arguments and literals may hold SQL (dynamic SQL, PL/pgSQL
+            # statements the SQL tokenizer reads as COMMAND + STRING): scan them too.
+            if _depth < 3 and tok.text:
+                try:
+                    if mentions(tok.text, targets, schema, rules, None, _depth + 1):
+                        return True
+                except sqlglot.errors.TokenError:
+                    pass
+            continue
+        if not _identifier_like(tok):
+            continue
+        if rules.written(tok.text, tok.token_type == TokenType.IDENTIFIER) not in targets:
+            continue
+        if i >= 2 and tokens[i - 1].token_type == TokenType.DOT and _identifier_like(tokens[i - 2]):
+            qualifier = rules.written(tokens[i - 2].text, tokens[i - 2].token_type == TokenType.IDENTIFIER)
+            if qualifier != own_schema:
+                continue
+        return True
+    return False
+
+
+def is_generated(name: str, object_prefix: str) -> bool:
+    low = name.lower()
+    return low.startswith(GENERATED_PREFIXES) or bool(object_prefix) and low.startswith(object_prefix.lower())
+
+
+def registered_schema(cur: Any, execute: Execute, dialect: Dialect, catalog_table: str) -> str:
+    if dialect == Dialect.SQLITE:
+        return "main"
+    if dialect == Dialect.MYSQL:
+        cur.execute("SELECT DATABASE()")
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            raise RuntimeError("no current database is selected")
+        return str(row[0])
+    execute(
+        cur,
+        "SELECT n.nspname FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(?))",
+        (catalog_table,),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise RuntimeError(f"the materialized-view catalog {catalog_table} could not be read")
+    return str(row[0])
+
+
+def mysql_names_case_sensitive(cur: Any) -> bool:
+    cur.execute("SELECT @@lower_case_table_names")
+    row = cur.fetchone()
+    return bool(row) and int(row[0]) == 0
+
+
+def _relation_roles(view: str, entry: Dict[str, Any]) -> List[Tuple[str, str]]:
+    return [(view, "view")] + [(t, "table") for t in [entry["backing_table"], *entry["aux_tables"]]]
+
+
+def _kind_mismatch(schema: str, name: str, role: str, actual: str) -> UnsafeDropError:
+    return UnsafeDropError(
+        f"Refusing to drop: {schema}.{name} is recorded as the materialized view's {role} but is a "
+        f"{actual} in the registered schema. Nothing was changed."
+    )
+
+
+def _user_trigger_error(view: str, trigger: str, on: str, why: str) -> UnsafeDropError:
+    return UnsafeDropError(
+        f"Refusing to drop materialized view '{view}': user trigger {trigger} on {on} {why}; "
+        f"drop it first. Nothing was changed."
+    )
+
+
+def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) -> DropPlan:
+    cur.execute("SELECT type, name, tbl_name FROM main.sqlite_master WHERE type IN ('table', 'view', 'trigger')")
+    rows = [(str(t), str(n), str(tbl)) for t, n, tbl in cur.fetchall()]
+    by_name = {rules.stored(n): (t, n) for t, n, _ in rows if t in ("table", "view")}
+    steps: List[DropObject] = []
+    relations: List[str] = []
+    for name, role in _relation_roles(view, entry):
+        found = by_name.get(rules.stored(name))
+        if found is None:
+            continue
+        if found[0] != role:
+            raise _kind_mismatch("main", name, role, found[0])
+        relations.append(found[1])
+    owned = {rules.stored(r) for r in relations}
+    recorded = {rules.stored(t) for t in entry["trigger_names"]}
+    triggers: List[str] = []
+    for t, n, tbl in rows:
+        if t != "trigger":
+            continue
+        if rules.stored(n) in recorded:
+            triggers.append(n)
+        elif rules.stored(tbl) in owned:
+            raise _user_trigger_error(view, n, tbl, "is attached to it and would be dropped with it")
+    if relations and rules.same(relations[0], view):
+        steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.SQLITE, "main")))
+    steps += [DropObject("trigger", t, _drop_sql("TRIGGER", t, Dialect.SQLITE, "main")) for t in triggers]
+    steps += [
+        DropObject("table", r, _drop_sql("TABLE", r, Dialect.SQLITE, "main"))
+        for r in relations
+        if not rules.same(r, view)
+    ]
+    return DropPlan(steps, relations, [], [], [], [])
+
+
+def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[str, Any], rules: NameRules) -> DropPlan:
+    execute(cur, "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?", (schema,))
+    by_name = {rules.stored(str(n)): (str(n), "view" if str(t).upper() == "VIEW" else "table") for n, t in cur.fetchall()}
+    relations: List[str] = []
+    for name, role in _relation_roles(view, entry):
+        found = by_name.get(rules.stored(name))
+        if found is None:
+            continue
+        if found[1] != role:
+            raise _kind_mismatch(schema, name, role, found[1])
+        relations.append(found[0])
+    owned = {rules.stored(r) for r in relations}
+    recorded = {rules.stored(t) for t in entry["trigger_names"]}
+    execute(cur, "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?", (schema,))
+    triggers: List[str] = []
+    for n, tbl in cur.fetchall():
+        if rules.stored(str(n)) in recorded:
+            triggers.append(str(n))
+        elif rules.stored(str(tbl)) in owned:
+            raise _user_trigger_error(view, str(n), str(tbl), "is attached to it and would be dropped with it")
+    steps: List[DropObject] = []
+    if relations and rules.same(relations[0], view):
+        steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.MYSQL, schema)))
+    steps += [DropObject("trigger", t, _drop_sql("TRIGGER", t, Dialect.MYSQL, schema)) for t in triggers]
+    steps += [
+        DropObject("table", r, _drop_sql("TABLE", r, Dialect.MYSQL, schema)) for r in relations if not rules.same(r, view)
+    ]
+    return DropPlan(steps, relations, [], [], [], [])
+
+
+def plan_postgres(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[str, Any]) -> DropPlan:
+    roles = _relation_roles(view, entry)
+    execute(
+        cur,
+        "SELECT c.oid, c.relname, c.relkind FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = ? AND c.relname::text = ANY(?::text[])",
+        (schema, [n for n, _ in roles]),
+    )
+    found = {str(name): (int(oid), str(kind)) for oid, name, kind in cur.fetchall()}
+    relations: List[str] = []
+    rel_oids: List[int] = []
+    for name, role in roles:
+        if name not in found:
+            continue
+        oid, kind = found[name]
+        if (role == "view") != (kind == "v") or kind not in ("v", "r", "p"):
+            raise _kind_mismatch(schema, name, role, {"v": "view", "r": "table", "p": "table"}.get(kind, f"relkind {kind}"))
+        relations.append(name)
+        rel_oids.append(oid)
+
+    functions: List[Tuple[int, str, str]] = []  # (oid, name, DROP statement)
+    for fn in entry["function_names"]:
+        signature = fn if "(" in fn else fn + "()"
+        execute(
+            cur,
+            "SELECT p.oid, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) "
+            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure(pg_catalog.quote_ident(?) || '.' || ?)",
+            (schema, schema, signature),
+        )
+        row = cur.fetchone()
+        if row:
+            qualified = (
+                f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."
+                f"{quote_sql_identifier(str(row[1]), Dialect.POSTGRES, force=True)}({row[2]})"
+            )
+            functions.append((int(row[0]), str(row[1]), f"DROP FUNCTION {qualified};"))
+    fn_oids = [f[0] for f in functions]
+
+    # Every trigger on the view's relations, using its functions, or carrying a
+    # recorded name. Partition clones (they depend on their parent trigger) go
+    # with the parent.
+    recorded = set(entry["trigger_names"])
+    execute(
+        cur,
+        "SELECT t.oid, t.tgname, t.tgfoid, t.tgrelid, n.nspname, c.relname, "
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass "
+        "AND d.objid = t.oid AND d.refclassid = 'pg_catalog.pg_trigger'::pg_catalog.regclass) "
+        "FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE NOT t.tgisinternal AND (t.tgrelid = ANY(?::pg_catalog.oid[]) "
+        "OR t.tgfoid = ANY(?::pg_catalog.oid[]) OR t.tgname::text = ANY(?::text[])) "
+        "ORDER BY n.nspname, c.relname, t.tgname",
+        (rel_oids, fn_oids, sorted(recorded)),
+    )
+    rows = [(int(o), str(tg), int(fo), int(rel), str(ns), str(rn), bool(clone)) for o, tg, fo, rel, ns, rn, clone in cur.fetchall()]
+    ours_rel = set(rel_oids)
+    ours_fn = set(fn_oids)
+    tables_with_our_triggers = {rel for _, _, fo, rel, _, _, _ in rows if fo in ours_fn}
+    trigger_oids: List[int] = []
+    trigger_steps: List[DropObject] = []
+    for oid, tg, fo, rel, ns, rn, clone in rows:
+        where = f"{ns}.{rn}"
+        if rel in ours_rel:
+            if tg not in recorded:
+                raise _user_trigger_error(view, tg, where, "is attached to it and would be dropped with it")
+            trigger_oids.append(oid)  # dropped with its relation
+            continue
+        if fo in ours_fn and tg not in recorded:
+            raise _user_trigger_error(view, tg, where, "uses one of its maintenance functions")
+        if tg in recorded and (fo in ours_fn or rel in tables_with_our_triggers):
+            trigger_oids.append(oid)
+            if not clone:
+                trigger_steps.append(
+                    DropObject("trigger", f"{tg} ON {where}", _drop_sql("TRIGGER", tg, Dialect.POSTGRES, on=(ns, rn)))
+                )
+
+    steps: List[DropObject] = list(trigger_steps)
+    if relations and relations[0] == view:
+        steps.append(DropObject("view", f"{schema}.{view}", _drop_sql("VIEW", view, Dialect.POSTGRES, schema)))
+    steps += [DropObject("function", f"{schema}.{name}", sql) for _, name, sql in functions]
+    steps += [
+        DropObject("table", f"{schema}.{r}", _drop_sql("TABLE", r, Dialect.POSTGRES, schema)) for r in relations if r != view
+    ]
+    return DropPlan(steps, relations, [f[1] for f in functions], rel_oids, fn_oids, trigger_oids)
+
+
+def _targets(plan: DropPlan, rules: NameRules) -> Set[str]:
+    return {rules.stored(n) for n in [*plan.relations, *plan.functions]}
+
+
+def dependents_sqlite(
+    cur: Any, view: str, entry: Dict[str, Any], plan: DropPlan, registered: Set[str], object_prefix: str, rules: NameRules
+) -> List[str]:
+    targets = _targets(plan, rules)
+    skip = {rules.stored(n) for n in [view, *registered, *entry["trigger_names"]]}
+    found: List[str] = []
+    for schema in ("main", "temp"):
+        master = "main.sqlite_master" if schema == "main" else "sqlite_temp_master"
+        cur.execute(f"SELECT type, name, sql FROM {master} WHERE type IN ('view', 'trigger') ORDER BY type, name")
+        for kind, name, sql in cur.fetchall():
+            name_s = str(name)
+            if schema == "main" and (rules.stored(name_s) in skip or is_generated(name_s, object_prefix)):
+                continue
+            label = f"{kind} {schema}.{name_s}"
+            try:
+                if mentions(str(sql or ""), targets, "main", rules, declared_name=name_s):
+                    found.append(label)
+            except sqlglot.errors.TokenError:
+                found.append(f"{label} (definition could not be analyzed)")
+    return found
+
+
+def dependents_mysql(
+    cur: Any,
+    execute: Execute,
+    schema: str,
+    view: str,
+    entry: Dict[str, Any],
+    plan: DropPlan,
+    registered: Set[str],
+    object_prefix: str,
+    rules: NameRules,
+) -> List[str]:
+    targets = _targets(plan, rules)
+    own = {rules.stored(n) for n in [view, *registered, *entry["trigger_names"]]}
+    system = "('mysql', 'sys', 'information_schema', 'performance_schema')"
+    queries = [
+        ("view", f"SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA NOT IN {system}"),
+        ("trigger", f"SELECT TRIGGER_SCHEMA, TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA NOT IN {system}"),
+        ("routine", f"SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN {system}"),
+        ("event", f"SELECT EVENT_SCHEMA, EVENT_NAME, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA NOT IN {system}"),
+    ]
+    found: List[str] = []
+    for kind, sql in queries:
+        cur.execute(sql + " ORDER BY 1, 2")
+        for obj_schema, name, definition in cur.fetchall():
+            obj_schema_s, name_s = str(obj_schema), str(name)
+            if rules.same(obj_schema_s, schema) and (rules.stored(name_s) in own or is_generated(name_s, object_prefix)):
+                continue
+            label = f"{kind} {obj_schema_s}.{name_s}"
+            if not definition:
+                found.append(f"{label} (its definition is hidden from this user)")
+                continue
+            try:
+                if mentions(str(definition), targets, schema, rules):
+                    found.append(label)
+            except sqlglot.errors.TokenError:
+                found.append(f"{label} (definition could not be analyzed)")
+    return found
+
+
+def dependents_postgres(
+    cur: Any, execute: Execute, schema: str, plan: DropPlan, object_prefix: str, rules: NameRules
+) -> List[str]:
+    found: List[str] = []
+    rel_oids, fn_oids, trg_oids = plan.pg_relation_oids, plan.pg_function_oids, plan.pg_trigger_oids
+    # Objects the server records as depending on the view's relations or
+    # functions (views, materialized views, rules, SQL-standard function
+    # bodies, foreign keys, defaults, ...), other than the view's own.
+    execute(
+        cur,
+        "SELECT DISTINCT pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_depend d "
+        "WHERE d.deptype = 'n' AND ("
+        "  (d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid = ANY(?::pg_catalog.oid[])) "
+        "  OR (d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid = ANY(?::pg_catalog.oid[]))) "
+        "AND NOT (d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND EXISTS ("
+        "  SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY(?::pg_catalog.oid[]))) "
+        "AND NOT (d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass AND d.objid = ANY(?::pg_catalog.oid[])) "
+        "AND NOT (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ANY(?::pg_catalog.oid[])) "
+        "ORDER BY 1",
+        (rel_oids, fn_oids, rel_oids, trg_oids, rel_oids),
+    )
+    found += [str(r[0]) for r in cur.fetchall()]
+    # Procedural bodies are not tracked by pg_depend: scan them.
+    execute(
+        cur,
+        "SELECT n.nspname, p.proname, l.lanname, p.prosrc FROM pg_catalog.pg_proc p "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+        "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+        "WHERE l.lanname NOT IN ('c', 'internal') "
+        "AND n.nspname <> 'information_schema' AND pg_catalog.left(n.nspname, 3) <> 'pg_' "
+        "AND NOT (p.oid = ANY(?::pg_catalog.oid[])) "
+        "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e WHERE e.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass "
+        "AND e.objid = p.oid AND e.deptype = 'e') "
+        "ORDER BY 1, 2",
+        (fn_oids,),
+    )
+    targets = _targets(plan, rules)
+    for ns, name, lang, src in cur.fetchall():
+        name_s = str(name)
+        if is_generated(name_s, object_prefix):
+            continue
+        label = f"function {ns}.{name_s}"
+        if str(lang) not in ("plpgsql", "sql"):
+            found.append(f"{label} (written in {lang}, which cannot be analyzed)")
+            continue
+        try:
+            if mentions(str(src or ""), targets, schema, rules):
+                found.append(label)
+        except sqlglot.errors.TokenError:
+            found.append(f"{label} (definition could not be analyzed)")
+    return found

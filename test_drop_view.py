@@ -21,7 +21,10 @@ database build to keep the per-engine runtime small.
 from __future__ import annotations
 
 import io
+import json
 import os
+import threading
+import time
 import sqlite3
 import sys
 import tempfile
@@ -34,7 +37,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from unittest.mock import patch
 from urllib.parse import urlparse, urlunparse
 
-from matview import Dialect, DropObject, MaterializedViewManager, UnsafeDropError
+from matview import Dialect, DropObject, MaterializedViewManager, UnsafeDropError, view_drop
 from matview.cli import main as cli_main
 
 # One view per maintenance family the drop has to clean up after:
@@ -77,6 +80,10 @@ class _DropContract:
         raise NotImplementedError
 
     def _drop_scratch(self) -> None:
+        raise NotImplementedError
+
+    def _reader_objects(self) -> List[Tuple[str, List[str], List[str]]]:
+        """(label, CREATE statements, DROP statements) of user objects that read v_sum or use its objects."""
         raise NotImplementedError
 
     # --- shared helpers -----------------------------------------------
@@ -237,6 +244,39 @@ class _DropContract:
         self.assertEqual(self.snapshot(), s_dep)
         self.q("DROP VIEW dep")
 
+        # Every other kind of user object that reads v_sum or uses its
+        # objects: refused (it would break or be dropped with it).
+        for label, create, drop in self._reader_objects():
+            self.q(*create)
+            s_reader = self.snapshot()
+            with self.assertRaises(UnsafeDropError, msg=label):
+                mgr.drop_view("v_sum")
+            self.conn.rollback()
+            if self.dialect != Dialect.MYSQL and label in ("INSTEAD OF trigger on the view", "user trigger using a maintenance function"):
+                # An atomic rebuild drops the old generation without the
+                # dependency check: it must still never drop a user trigger.
+                with self.assertRaises(UnsafeDropError, msg=label):
+                    mgr.register_view(f"CREATE VIEW v_sum AS {VIEWS['v_sum']}", force_rebuild=True)
+                self.conn.rollback()
+            self.assertEqual(self.snapshot(), s_reader, label)
+            self.q(*drop)
+        self.assertEqual(self.snapshot(), s0)
+
+        # An object recorded for two registered views: refused for both.
+        join_aux = self.rows("SELECT aux_tables_json FROM __matview_catalog WHERE view_name = 'v_join'")[0][0]
+        shared = json.dumps([self.catalog["v_sum"]["backing_table"]])
+        self.q(f"UPDATE __matview_catalog SET aux_tables_json = '{shared}' WHERE view_name = 'v_join'")
+        s_shared = self.snapshot()
+        rc, _, err = self.cli("--view", "v_sum", "--yes")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("as well", err)
+        with self.assertRaisesRegex(UnsafeDropError, "as well"):
+            mgr.drop_view("v_join")
+        self.conn.rollback()
+        self.assertEqual(self.snapshot(), s_shared)
+        self.q(f"UPDATE __matview_catalog SET aux_tables_json = '{join_aux}' WHERE view_name = 'v_join'")
+        self.assertEqual(self.snapshot(), s0)
+
         # Reviewed objects no longer matching: refused.
         with self.assertRaises(UnsafeDropError):
             mgr.drop_view("v_join", expected_objects=[*planned])
@@ -274,14 +314,14 @@ class _DropContract:
 
     def test_failure_mid_drop_is_reported_and_recoverable(self) -> None:
         s0 = self.snapshot()
-        original_steps = MaterializedViewManager._drop_steps
+        original_plan = MaterializedViewManager._drop_plan
         boom = DropObject("table", "__mv_drop_missing", "INSERT INTO __mv_drop_no_such_table VALUES (1)")
 
-        def failing_steps(mgr: MaterializedViewManager, resolved: str, entry: Dict[str, Any]) -> List[DropObject]:
-            steps = original_steps(mgr, resolved, entry)
+        def failing_plan(mgr: MaterializedViewManager, *args: Any, **kwargs: Any) -> List[DropObject]:
+            steps = original_plan(mgr, *args, **kwargs)
             return [*steps[:-2], boom, *steps[-2:]]
 
-        with patch.object(MaterializedViewManager, "_drop_steps", failing_steps):
+        with patch.object(MaterializedViewManager, "_drop_plan", failing_plan):
             rc, _, err = self.cli("--view", "v_dist", "--yes")
         self.assertEqual(rc, 2, err)
         catalog_after = set(MaterializedViewManager(self.conn, dialect=self.dialect).get_catalog())
@@ -307,6 +347,77 @@ class _DropContract:
 class _TTY(io.StringIO):
     def isatty(self) -> bool:
         return True
+
+
+class _RaceContract:
+    """Two independent connections: a drop and a drop + re-registration of the same name serialize."""
+
+    def _session_id(self, conn: Any) -> int:
+        raise NotImplementedError
+
+    def _waiting_on_lock(self, observer: Any, session_id: int) -> bool:
+        raise NotImplementedError
+
+    def _observer(self) -> Any:
+        raise NotImplementedError
+
+    def test_concurrent_drop_and_reregister_serialize(self) -> None:
+        t: Any = self
+        new_select = "SELECT name, COUNT(*) AS c FROM cu GROUP BY name"
+        mgr_a = MaterializedViewManager(t.conn, dialect=t.dialect, accept_limitations=t.accepted)
+        conn_b = t._open()
+        try:
+            b_id = self._session_id(conn_b)
+            mgr_b = MaterializedViewManager(conn_b, dialect=t.dialect, accept_limitations=t.accepted)
+            paused, go = threading.Event(), threading.Event()
+            original = MaterializedViewManager._drop_plan
+
+            def pausing(mgr: MaterializedViewManager, *args: Any, **kwargs: Any) -> List[DropObject]:
+                steps = original(mgr, *args, **kwargs)
+                if mgr is mgr_a and not paused.is_set():
+                    paused.set()
+                    go.wait(30)
+                return steps
+
+            res: Dict[str, Any] = {}
+
+            def run(key: str, fn: Any) -> None:
+                try:
+                    res[key] = fn()
+                except Exception as exc:  # reported by the assertions below
+                    res[key] = exc
+
+            observer = self._observer()
+            with patch.object(MaterializedViewManager, "_drop_plan", pausing):
+                ta = threading.Thread(target=run, args=("a", lambda: mgr_a.drop_view("v_dist")))
+                ta.start()
+                t.assertTrue(paused.wait(30), "A never reached its drop plan")
+                tb = threading.Thread(
+                    target=run,
+                    args=("b", lambda: (mgr_b.drop_view("v_dist"), mgr_b.register_view(f"CREATE VIEW v_dist AS {new_select}"))),
+                )
+                tb.start()
+                deadline = time.monotonic() + 20
+                while tb.is_alive() and not self._waiting_on_lock(observer, b_id) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                blocked = tb.is_alive() and self._waiting_on_lock(observer, b_id)
+                go.set()
+                ta.join(60)
+                tb.join(60)
+            observer.close()
+            t.assertTrue(blocked, f"B was not serialized behind A's drop: {res}")
+            t.assertIs(res.get("a"), True, res)
+            t.assertIsInstance(res.get("b"), tuple, res)
+            t.assertIs(res["b"][0], False, "A dropped v_dist first, so B had nothing to drop")
+            catalog = MaterializedViewManager(t.conn, dialect=t.dialect).get_catalog()
+            t.assertEqual(set(catalog), {"v_sum", "v_dist", "v_join"})
+            t.q("INSERT INTO cu VALUES (5, 'ann'), (6, 'zed')", "UPDATE cu SET name = 'ann' WHERE id = 2", "DELETE FROM cu WHERE id = 3")
+            got = Counter(t.rows("SELECT * FROM v_dist"))
+            t.assertEqual(got, Counter(t.rows(new_select)))
+            t.exercise_dml()
+            t.assert_exact(["v_sum", "v_join"])
+        finally:
+            conn_b.close()
 
 
 class SQLiteDropTest(_DropContract, unittest.TestCase):
@@ -337,6 +448,43 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
             for t, n, tbl in self.rows("SELECT type, name, tbl_name FROM sqlite_master")
         }
 
+    def _reader_objects(self) -> List[Tuple[str, List[str], List[str]]]:
+        return [
+            (
+                "base-table trigger reading the view",
+                ["CREATE TRIGGER u_reads AFTER UPDATE ON o BEGIN INSERT INTO audit SELECT 'x' FROM v_sum LIMIT 1; END"],
+                ["DROP TRIGGER u_reads"],
+            ),
+            (
+                "INSTEAD OF trigger on the view",
+                ["CREATE TRIGGER u_instead INSTEAD OF INSERT ON v_sum BEGIN SELECT 1; END"],
+                ["DROP TRIGGER u_instead"],
+            ),
+            ("view reading it in a subquery", ["CREATE VIEW dep2 AS SELECT (SELECT MAX(s) FROM v_sum) AS m"], ["DROP VIEW dep2"]),
+            ("view reading its store", [f"CREATE VIEW dep3 AS SELECT * FROM {self.catalog['v_sum']['backing_table']}"], ["DROP VIEW dep3"]),
+        ]
+
+    def test_temp_objects(self) -> None:
+        """TEMP objects (visible only on this connection) neither shadow the drop nor escape the dependency check."""
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect)
+        self.q("CREATE TEMP VIEW t_reads AS SELECT * FROM v_sum")
+        with self.assertRaises(UnsafeDropError) as ctx:
+            mgr.drop_view("v_sum")
+        self.assertIn("temp.t_reads", str(ctx.exception))
+        self.q("DROP VIEW temp.t_reads", "CREATE TEMP TRIGGER t_trg AFTER UPDATE ON main.o BEGIN SELECT COUNT(*) FROM v_sum; END")
+        with self.assertRaises(UnsafeDropError):
+            mgr.drop_view("v_sum")
+        self.q("DROP TRIGGER temp.t_trg")
+        # A TEMP view named like the materialized view shadows it for this
+        # connection: the drop removes main.v_dist, never the user's TEMP view.
+        self.q("CREATE TEMP VIEW v_dist AS SELECT 42 AS answer")
+        s0 = self.snapshot()
+        self.assertTrue(mgr.drop_view("v_dist"))
+        self.assert_dropped_exactly(s0, self.snapshot(), "v_dist")
+        self.assertEqual(self.rows("SELECT * FROM temp.v_dist"), [(42,)])
+        self.exercise_dml()
+        self.assert_exact(["v_sum", "v_join"])
+
     def test_usage_errors_change_nothing(self) -> None:
         s0 = self.snapshot()
         for argv in (["drop", "--db", self.path], ["drop", "--view", "v_sum", "--yes"]):
@@ -358,7 +506,7 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
         self.assertFalse(os.path.exists(missing))
 
 
-class PostgresDropTest(_DropContract, unittest.TestCase):
+class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
     dialect = Dialect.POSTGRES
 
     def _create_scratch(self) -> None:
@@ -382,7 +530,8 @@ class PostgresDropTest(_DropContract, unittest.TestCase):
         admin = psycopg2.connect(self.dsn)
         admin.autocommit = True
         with admin.cursor() as cur:
-            cur.execute(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE')
+            for schema in (self.schema, f"{self.schema}_u", f"{self.schema}_o"):
+                cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         admin.close()
 
     def _open(self) -> Any:
@@ -405,6 +554,108 @@ class PostgresDropTest(_DropContract, unittest.TestCase):
             "CREATE TRIGGER user_audit AFTER INSERT ON o FOR EACH ROW EXECUTE FUNCTION user_audit_fn()",
         )
 
+    def _session_id(self, conn: Any) -> int:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid()")
+            pid = int(cur.fetchone()[0])
+        conn.commit()
+        return pid
+
+    def _observer(self) -> Any:
+        import psycopg2
+
+        obs = psycopg2.connect(self.dsn)
+        obs.autocommit = True
+        return obs
+
+    def _waiting_on_lock(self, observer: Any, session_id: int) -> bool:
+        with observer.cursor() as cur:
+            cur.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", (session_id,))
+            row = cur.fetchone()
+        return bool(row) and row[0] == "Lock"
+
+    def _reader_objects(self) -> List[Tuple[str, List[str], List[str]]]:
+        fn = next(f for f in self.catalog["v_sum"]["function_names"] if "(" not in f)
+        other = f"{self.schema}_o"
+        return [
+            ("view in another schema", [f'CREATE SCHEMA "{other}"', f'CREATE VIEW "{other}".uv2 AS SELECT * FROM "{self.schema}".v_sum'], [f'DROP SCHEMA "{other}" CASCADE']),
+            ("materialized view", ["CREATE MATERIALIZED VIEW u_mv AS SELECT * FROM v_sum"], ["DROP MATERIALIZED VIEW u_mv"]),
+            ("rule on another table", ["CREATE TABLE r_t (x int)", "CREATE RULE u_rule AS ON INSERT TO r_t DO ALSO SELECT * FROM v_sum"], ["DROP TABLE r_t"]),
+            ("SQL-standard function body", ["CREATE FUNCTION u_sql() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM v_sum; END"], ["DROP FUNCTION u_sql()"]),
+            (
+                "PL/pgSQL trigger function reading the view",
+                [
+                    "CREATE FUNCTION u_reads_fn() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$BEGIN INSERT INTO audit SELECT 'x' FROM v_sum LIMIT 1; RETURN NULL; END$$",
+                    "CREATE TRIGGER u_reads AFTER UPDATE ON o FOR EACH ROW EXECUTE FUNCTION u_reads_fn()",
+                ],
+                ["DROP TRIGGER u_reads ON o", "DROP FUNCTION u_reads_fn()"],
+            ),
+            (
+                "PL/pgSQL dynamic SQL naming the store",
+                [
+                    "CREATE FUNCTION u_dyn() RETURNS bigint LANGUAGE plpgsql AS "
+                    f"$$DECLARE n bigint; BEGIN EXECUTE 'SELECT count(*) FROM {self.catalog['v_sum']['backing_table']}' INTO n; RETURN n; END$$"
+                ],
+                ["DROP FUNCTION u_dyn()"],
+            ),
+            (
+                "INSTEAD OF trigger on the view",
+                [
+                    "CREATE FUNCTION u_noop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$",
+                    "CREATE TRIGGER u_instead INSTEAD OF INSERT ON v_sum FOR EACH ROW EXECUTE FUNCTION u_noop()",
+                ],
+                ["DROP TRIGGER u_instead ON v_sum", "DROP FUNCTION u_noop()"],
+            ),
+            (
+                "user trigger using a maintenance function",
+                [f"CREATE TRIGGER u_uses AFTER INSERT ON audit FOR EACH STATEMENT EXECUTE FUNCTION {fn}()"],
+                ["DROP TRIGGER u_uses ON audit"],
+            ),
+        ]
+
+    def test_search_path_shadowing_and_server_refusal(self) -> None:
+        # A dependency the pre-check misses is refused by the server; the
+        # rolled-back drop is reported as UnsafeDropError.
+        self.q("CREATE VIEW dep AS SELECT * FROM v_sum")
+        s_dep = self.snapshot()
+        with patch.object(view_drop, "dependents_postgres", lambda *a, **k: []):
+            with self.assertRaises(UnsafeDropError) as ctx:
+                MaterializedViewManager(self.conn, dialect=self.dialect).drop_view("v_sum")
+        self.assertIn("depend", str(ctx.exception))
+        self.conn.rollback()
+        self.assertEqual(self.snapshot(), s_dep)
+        self.q("DROP VIEW dep")
+
+        # Same-named user objects in a schema ahead of the registered one on
+        # search_path are never touched; the registered objects are dropped.
+        import psycopg2
+
+        user_schema = f"{self.schema}_u"
+        store = self.catalog["v_dist"]["backing_table"]
+        self.q(
+            f'CREATE SCHEMA "{user_schema}"',
+            f'CREATE VIEW "{user_schema}".v_dist AS SELECT 1 AS user_view',
+            f'CREATE TABLE "{user_schema}"."{store}" (precious int)',
+            f'INSERT INTO "{user_schema}"."{store}" VALUES (7)',
+        )
+        s0 = self.snapshot()
+        shadowed = psycopg2.connect(self.dsn, options=f"-c search_path={user_schema},{self.schema} -c lock_timeout=20s")
+        try:
+            mgr = MaterializedViewManager(shadowed, dialect=self.dialect, skip_ensure_catalog=True)
+            planned = mgr.planned_drop("v_dist")
+            assert planned is not None
+            for step in planned[:-1]:
+                self.assertIn(f'"{self.schema}"', step.sql, step)
+            self.assertTrue(mgr.drop_view("v_dist", expected_objects=planned))
+        finally:
+            shadowed.close()
+        self.assert_dropped_exactly(s0, self.snapshot(), "v_dist")
+        self.assertEqual(self.rows(f'SELECT * FROM "{user_schema}".v_dist'), [(1,)])
+        self.assertEqual(self.rows(f'SELECT * FROM "{user_schema}"."{store}"'), [(7,)])
+        self.exercise_dml()
+        self.assert_exact(["v_sum", "v_join"])
+
     def _objects(self) -> Set[Tuple[str, str, str]]:
         ns = f"'{self.schema}'"
         rels = self.rows(
@@ -425,7 +676,7 @@ class PostgresDropTest(_DropContract, unittest.TestCase):
         return {(str(k), str(n), str(o)) for k, n, o in [*rels, *trgs, *fns]}
 
 
-class MySQLDropTest(_DropContract, unittest.TestCase):
+class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
     dialect = Dialect.MYSQL
     accepted = ("MYSQL_NO_TRUNCATE_TRIGGER",)
 
@@ -459,7 +710,8 @@ class MySQLDropTest(_DropContract, unittest.TestCase):
     def _drop_scratch(self) -> None:
         admin = self._connect(None)
         with admin.cursor() as cur:
-            cur.execute(f"DROP DATABASE IF EXISTS `{self.db}`")
+            for db in (self.db, f"{self.db}_o", f"{self.db}_h"):
+                cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
         admin.close()
 
     def _open(self) -> Any:
@@ -474,6 +726,73 @@ class MySQLDropTest(_DropContract, unittest.TestCase):
 
     def _create_user_objects(self) -> None:
         self.q("CREATE TRIGGER user_audit AFTER INSERT ON o FOR EACH ROW INSERT INTO audit VALUES ('ins')")
+
+    def _session_id(self, conn: Any) -> int:
+        with conn.cursor() as cur:
+            cur.execute("SELECT CONNECTION_ID()")
+            cid = int(cur.fetchone()[0])
+        conn.commit()
+        return cid
+
+    def _observer(self) -> Any:
+        return self._connect(None)
+
+    def _waiting_on_lock(self, observer: Any, session_id: int) -> bool:
+        with observer.cursor() as cur:
+            cur.execute("SELECT STATE FROM information_schema.PROCESSLIST WHERE ID = %s", (session_id,))
+            row = cur.fetchone()
+        return bool(row) and row[0] == "User lock"
+
+    def _reader_objects(self) -> List[Tuple[str, List[str], List[str]]]:
+        return [
+            ("stored function", ["CREATE FUNCTION u_f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM v_sum)"], ["DROP FUNCTION u_f"]),
+            ("stored procedure", [f"CREATE PROCEDURE u_p() SELECT * FROM {self.catalog['v_sum']['backing_table']}"], ["DROP PROCEDURE u_p"]),
+            (
+                "base-table trigger reading the view",
+                ["CREATE TRIGGER u_reads AFTER UPDATE ON o FOR EACH ROW INSERT INTO audit SELECT 'x' FROM v_sum LIMIT 1"],
+                ["DROP TRIGGER u_reads"],
+            ),
+            ("view in another database", [f"CREATE DATABASE `{self.db}_o`", f"CREATE VIEW `{self.db}_o`.uv2 AS SELECT * FROM `{self.db}`.v_sum"], [f"DROP DATABASE `{self.db}_o`"]),
+        ]
+
+    def test_case_variants_and_hidden_definitions(self) -> None:
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
+        if self.rows("SELECT @@lower_case_table_names")[0][0] == 0:
+            # Case-sensitive names: `V_SUM` is a different view, and it reads v_sum.
+            self.q("CREATE VIEW `V_SUM` AS SELECT * FROM v_sum")
+            with self.assertRaises(UnsafeDropError) as ctx:
+                mgr.drop_view("v_sum")
+            self.assertIn("V_SUM", str(ctx.exception))
+            self.q("DROP VIEW `V_SUM`")
+        # A view whose definition this user may not see: the check fails closed.
+        user = "mvdrop" + uuid.uuid4().hex[:8]
+        hidden = f"{self.db}_h"
+        admin = self._connect(None)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(f"CREATE DATABASE `{hidden}`")
+                cur.execute(f"CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'")
+                cur.execute(f"GRANT ALL ON `{self.db}`.* TO '{user}'@'%'")
+                cur.execute(f"GRANT SELECT ON `{hidden}`.* TO '{user}'@'%'")
+                cur.execute(f"CREATE SQL SECURITY INVOKER VIEW `{hidden}`.hv AS SELECT * FROM `{self.db}`.v_sum")
+            import pymysql
+
+            assert self.dsn is not None
+            p = urlparse(self.dsn)
+            limited = pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=user, password="pw", database=self.db)
+            try:
+                s0 = self.snapshot()
+                with self.assertRaises(UnsafeDropError) as ctx:
+                    MaterializedViewManager(limited, dialect=self.dialect, skip_ensure_catalog=True).drop_view("v_dist")
+                self.assertIn("hidden", str(ctx.exception))
+                self.assertEqual(self.snapshot(), s0)
+            finally:
+                limited.close()
+        finally:
+            with admin.cursor() as cur:
+                cur.execute(f"DROP USER IF EXISTS '{user}'@'%'")
+                cur.execute(f"DROP DATABASE IF EXISTS `{hidden}`")
+            admin.close()
 
     def _objects(self) -> Set[Tuple[str, str, str]]:
         db = f"'{self.db}'"
