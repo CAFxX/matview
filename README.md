@@ -140,7 +140,7 @@ exit code 1
 }
 ```
 
-Changing a view definition and running `--apply` again replaces it when that is safe. Every option, the `--json` output, the exit codes and the limitation codes are in the [command-line reference](GUIDE.md#command-line-reference).
+Changing a view definition and running `--apply` again replaces it when that is safe. `drop --db app.db --view NAME` removes a registered view and the objects matview created for it (`--dry-run` lists them first). Every option, the `--json` output, the exit codes and the limitation codes are in the [command-line reference](GUIDE.md#command-line-reference).
 
 ## How it chooses a strategy
 

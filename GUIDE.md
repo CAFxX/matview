@@ -295,7 +295,8 @@ coordination; prefer `--apply` when the database is live
 `matview_sync.py` is one command; flags select the operation. An optional
 leading `diff` word is the same as `--diff`. When several are given, the first
 that applies runs: `diff`, then `--check-drift` / `--repair`, then `--apply`,
-then plain generation.
+then plain generation. `drop` is a separate command word (see [Dropping a
+view](#dropping-a-view)).
 
 | Invocation | Needs | What it does |
 | --- | --- | --- |
@@ -305,14 +306,12 @@ then plain generation.
 | `diff --db D [--view V] [--schema S]` | a database or `--schema` | Show, per view, what `--apply` would do: `CREATE`, `REPLACE`, `ALTER`, `NOOP` or (with `--prune-removed`, for registered views missing from `V`) `DROP`. Changes nothing. Without `--view` the registered views are compared with themselves. Without `--db` every view in `V` is reported as `CREATE`. |
 | `--check-drift --db D` | a database | Compare each registered view with the current tables and triggers; print a JSON object `{view: status}`. |
 | `--repair --db D` | a database | Rebuild or repopulate every registered view from its base tables; print `{view: "repaired" or "rebuilt"}` (`rebuilt` when the base-table schema changed or triggers were missing). With `--check-drift` the drift report is printed first and the exit code is 0. |
+| `drop --db D --view NAME` with `--dry-run` or `--yes` | a database | Drop one registered view and the objects matview created for it. Lists them first; `--dry-run` changes nothing; without a terminal `--yes` is required. See [Dropping a view](#dropping-a-view). |
 
 `--view` takes a file name or inline SQL (a value starting with `CREATE`). It may
 hold several `CREATE VIEW` statements, and `CREATE INDEX` statements on a view
 (or use `--index`). `--db` takes a SQLite file name, `sqlite:///path`,
 `postgresql://...`, `mysql://...` or `mariadb://...`.
-
-There is no command to drop a view yet; see the "CLI is the product surface"
-item in [TODO.md](TODO.md).
 
 ### Options
 
@@ -334,7 +333,9 @@ item in [TODO.md](TODO.md).
 | `--check-drift`, `--repair`, `--apply`, `--diff` | Select the operation (see Modes). |
 | `--json` | Machine-readable output for `diff` and for the recommendations printed by generation and `--apply` (below). |
 | `--exit-code` | `diff` exits with 1 when something would change. |
-| `--prune-removed` | `diff` reports `DROP` for registered views absent from `--view`; the CLI cannot apply a drop. |
+| `--prune-removed` | `diff` reports `DROP` for registered views absent from `--view`; `--apply` never drops them (use `drop`). |
+| `--yes` | `drop`: confirm without the interactive prompt (required without a terminal). Cannot be combined with `--dry-run`. |
+| `--dry-run` | `drop`: list the objects that would be dropped and change nothing. |
 
 `python3 matview_sync.py --help` prints the same list.
 
@@ -389,11 +390,111 @@ algebraic_delta
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Success (also: `diff` without `--exit-code`). |
-| 1 | `--check-drift` found a view that is not `ok` (and `--repair` was not given), or `diff --exit-code` found pending changes. |
-| 2 | Usage error, compilation error (`ERROR: ...`), or a refusal (`WARNING: Refusing ...`, `--strict`). |
+| 0 | Success (also: `diff` without `--exit-code`, `drop --dry-run`, and a `drop` whose confirmation was declined). |
+| 1 | `--check-drift` found a view that is not `ok` (and `--repair` was not given), `diff --exit-code` found pending changes, or the `drop` target is not a registered view. |
+| 2 | Usage error, compilation error (`ERROR: ...`), a refusal (`WARNING: Refusing ...`, `--strict`), or a refused or failed `drop`. |
 | 3 | A published view cannot be replaced safely (`UnsafeReplacementError`); the message says why. |
 | 4 | The connection's transaction cannot be owned (`TransactionOwnershipError`). |
+
+### Dropping a view
+
+`drop --db D --view NAME` removes one registered view and exactly the objects
+matview recorded for it: the reader view, its maintenance triggers and
+functions, its backing and auxiliary tables, and its catalog row. Base tables
+and their data, and every other object, are left untouched. Each object is
+looked up in the schema that holds matview's catalog (SQLite `main`, the current
+MySQL/MariaDB database, the PostgreSQL schema the catalog table resolves to)
+and every `DROP` is qualified with that schema, so same-named objects elsewhere
+on the `search_path`, or SQLite `TEMP` objects, are never touched.
+
+`drop` first lists the objects. `--dry-run` stops there and changes nothing;
+otherwise it asks for confirmation, and without a terminal it refuses (exit
+code 2) unless `--yes` is given. `--yes` together with `--dry-run` is a usage
+error. `--db` must name an existing database (a missing SQLite file is never
+created, and nothing is created in a database without a catalog) and `--object-prefix` must be the one the views were registered with.
+After the drop the name stops resolving: no plain view is left in its place, so
+if applications still read the name, recreate it from the original `CREATE VIEW`
+(matview does not print it; it is stored in the catalog and readable only from
+the Python API, [docs/internal-api.md](docs/internal-api.md#replacement-schema-changes-and-repair)).
+This is also the first step of replacing a view that `--apply` refuses to
+replace (exit code 3), followed by `--apply` of the new definition.
+
+The example drops a view from a copy of the database; the second drop shows
+the exit code for a name that is not registered:
+
+```sh run
+cp app.db drop-demo.db
+python3 matview_sync.py drop --db drop-demo.db --view customer_sales --dry-run
+python3 matview_sync.py drop --db drop-demo.db --view customer_sales --yes | tail -n 1
+python3 matview_sync.py drop --db drop-demo.db --view customer_sales --yes 2>&1 || echo "exit code $?"
+sqlite3 drop-demo.db "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name"
+```
+
+```text output
+Dropping materialized view 'customer_sales' drops these objects (the name 'customer_sales' stops resolving; no plain view is left in its place):
+  view: customer_sales
+  trigger: __matview_trg_customer_sales__ro_ins
+  trigger: __matview_trg_customer_sales__ro_upd
+  trigger: __matview_trg_customer_sales__ro_del
+  trigger: __matview_trg_customer_sales__orders_ai
+  trigger: __matview_trg_customer_sales__orders_ad
+  trigger: __matview_trg_customer_sales__orders_au
+  table: __matview_store_customer_sales
+  catalog entry: customer_sales
+Dry run: nothing was changed.
+Dropped materialized view 'customer_sales'.
+ERROR: 'customer_sales' is not a registered materialized view; nothing was changed.
+exit code 1
+__matview_catalog
+orders
+```
+
+`drop` changes nothing when the name is not registered (exit code 1; a plain
+view of that name is never dropped, and names are matched exactly as
+registered, logical or with `--object-prefix`, not schema-qualified). It
+refuses, changing nothing (exit code 2), when:
+
+- the catalog is missing or unreadable;
+- a user trigger is attached to one of the view's objects or uses one of its
+  functions;
+- a recorded object is also recorded for another registered view, or has an
+  unexpected kind;
+- another object may read the view or use its objects (it would stop working).
+
+Readers are found from PostgreSQL's dependency catalog (views, materialized
+views, rules, SQL-standard function bodies, foreign keys, in every schema) and,
+where the engine does not track them, by scanning definitions with sqlglot's
+tokenizer: PL/pgSQL and SQL function bodies on PostgreSQL; views and triggers
+(`main` and `temp`) on SQLite; views, triggers, routines and events in every
+database on MySQL/MariaDB. A definition counts as a reader when any identifier
+in it, including inside string literals (dynamic SQL), names one of the view's
+tables, the view or (PostgreSQL) its functions, unless qualified with another
+schema, or unqualified in an object of another MySQL/MariaDB database (it
+resolves there). Only objects a matview catalog records are skipped, by exact
+name and kind: a user object named with `__matview_`, `__mv_` or
+`--object-prefix` is still checked, and a PostgreSQL function of another schema
+is skipped only when that schema's own matview catalog (same `--object-prefix`,
+readable by the current user) records it, so another tenant's registered view of
+the same name does not block the drop. Any other PostgreSQL function that names
+the view's objects refuses the drop whatever `search_path` it pins or sets at run
+time.
+
+The scan is lexical and conservative: an identically named column also refuses
+the drop, and so does a definition that cannot be tokenized, that the current
+user may not see (MySQL/MariaDB), or that is written in a procedural language
+other than SQL or PL/pgSQL. SQL built at run time from fragments that never
+spell the name cannot be detected; see [TODO.md](TODO.md) ("CLI is the product
+surface").
+
+SQLite and PostgreSQL drop everything in one transaction, so a failure changes
+nothing (on PostgreSQL a dependency the server reports is also a refusal).
+MySQL/MariaDB commit each `DROP`: concurrent drops are serialized by a named lock
+(`GET_LOCK`), the view goes first and the catalog row last, so a failure
+part-way leaves the view unreadable but still registered, `drop` says so (exit
+code 2), and running it again finishes the drop. Reviewing the object list and
+dropping only if it is unchanged since (what `drop` does between its prompt
+and the drop itself) is available to other callers only from the Python API
+([docs/internal-api.md](docs/internal-api.md#replacement-schema-changes-and-repair)).
 
 ### Limitation codes and opt-ins
 
@@ -857,11 +958,10 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   readable and is restored if anything fails. Where that is impossible
   (MySQL/MariaDB, whose DDL commits implicitly, and replacements populated with
   `--incremental-backfill`), replacing a complete view is refused (exit code 3)
-  before changing anything. The explicit alternative is to drop the view and
-  register it again, so readers see the view disappear and refill; the CLI has
-  no command to drop a view yet (Python API only, see
-  [docs/internal-api.md](docs/internal-api.md#replacement-schema-changes-and-repair)).
-  A view whose backfill is incomplete can always be rebuilt.
+  before changing anything. The explicit alternative is to `drop` the view
+  ([Dropping a view](#dropping-a-view)) and register it again with `--apply`, so
+  readers see the view disappear and refill. A view whose backfill is
+  incomplete can always be rebuilt.
 - `--schema FILE --apply` runs the DDL in `FILE`, then registers the views in
   `--view`; it does not touch other registered views. A change to a table a
   view reads is reported by
@@ -885,8 +985,8 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   MySQL/MariaDB also report `triggers_out_of_order` for a multi-source view
   when a user trigger on one source, placed before the maintenance trigger
   with `PRECEDES`, writes another source. There `--repair` only repopulates and
-  replacing the view with `--apply` is refused (exit code 3): drop it and
-  register it again (Python API), which places the new maintenance triggers
+  replacing the view with `--apply` is refused (exit code 3): `drop` it and
+  register it again with `--apply`, which places the new maintenance triggers
   first. (PostgreSQL reconciles such writes in its multi-source statement
   maintenance.) `diff` shows what a registration would change.
 - `--repair` repopulates (or rebuilds after drift) each view in its own
@@ -1506,7 +1606,7 @@ Correctness gaps (the materialized view can differ from the original view):
 
 Operational gaps:
 
-- [CLI is the product surface](TODO.md) (operations that exist only in the Python API: dropping a view, bulk loads with maintenance suspended, declarative reconciliation of a set of views)
+- [CLI is the product surface](TODO.md) (operations that exist only in the Python API: bulk loads with maintenance suspended, declarative reconciliation of a set of views)
 - [Make `bulk_changes()` Fail-Closed, Exception-Safe and Transaction-Ownership-Safe](TODO.md)
 - [Support Nondeterministic Collations](TODO.md) (PostgreSQL refuses them)
 - [Make Registration, Replacement, Backfill, Publication and Recovery One Explicit Lifecycle Protocol](TODO.md) (no atomic replacement on MySQL/MariaDB, no readiness gate for new incremental registrations)
