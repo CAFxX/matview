@@ -592,7 +592,7 @@ class ShrinkCountSumFaultMachine(hs.RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
-        self.conn = sqlite3.connect(":memory:")
+        self.conn = mv.MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         _get_shrink_template().backup(self.conn)
         _register_sqlite_compat_udfs(self.conn, Dialect.SQLITE)
         self.recorded_steps: List[Tuple[Any, ...]] = []
@@ -651,7 +651,7 @@ class ShrinkInsertUpdateFaultMachine(hs.RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
-        self.conn = sqlite3.connect(":memory:")
+        self.conn = mv.MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         _get_shrink_template().backup(self.conn)
         _register_sqlite_compat_udfs(self.conn, Dialect.SQLITE)
         self.recorded_steps: List[Tuple[Any, ...]] = []

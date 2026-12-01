@@ -83,23 +83,84 @@ class WriterInitializerTests(unittest.TestCase):
                 self.assertEqual(live, [replacement])
                 self.assertEqual(mv_counts, live_counts)
 
-    def test_uninitialized_writer_diverges(self) -> None:
-        # Documents why the initializer is required: with recursive triggers
-        # OFF SQLite skips the implicit-conflict DELETE trigger, so the
-        # aggregate keeps counting the replaced row on every conflict path.
-        # (The keyed projection happens to be overwritten on a PRIMARY KEY
-        # conflict, but keeps the stale row on UNIQUE conflicts.)
+    def test_uninitialized_writer_is_refused_on_every_conflict_path(self) -> None:
+        # With recursive triggers OFF SQLite skips the implicit-conflict DELETE
+        # trigger, so the views would keep the replaced row. The database-side
+        # guard rejects the write before any source row changes instead.
         for target, replacement in (
             ("primary key", (1, "code-2", "tag-2", "new")),
             ("unique_code", (2, "code-1", "tag-2", "new")),
             ("unique_tag", (2, "code-2", "tag-1", "new")),
         ):
             with self.subTest(conflict=target):
-                mv, live, mv_counts, live_counts = self._replace_through_writer(replacement, initialized=False)
-                self.assertEqual(live_counts, [("new", 1)])
-                self.assertEqual(mv_counts, [("new", 1), ("old", 1)])
-                if target != "primary key":
-                    self.assertEqual(mv, sorted([(1, "code-1", "tag-1", "old"), replacement]))
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+                    self._replace_through_writer(replacement, initialized=False)
+
+    def test_uninitialized_writer_delete_is_maintained_exactly(self) -> None:
+        # DELETE never uses the REPLACE conflict algorithm, and
+        # recursive_triggers=OFF only suppresses a trigger already running on
+        # the trigger stack, so DELETEs from an unconfigured connection stay
+        # allowed and exact: a plain DELETE, a self-referencing ON DELETE
+        # CASCADE chain, and a user AFTER DELETE trigger that deletes further
+        # source rows (whose own recursion SQLite suppresses natively).
+        fd, path = tempfile.mkstemp(prefix="matview-writer-", suffix=".sqlite")
+        os.close(fd)
+        setup: Optional[sqlite3.Connection] = None
+        writer: Optional[sqlite3.Connection] = None
+        try:
+            setup = sqlite3.connect(path)
+            setup.executescript(
+                """
+                CREATE TABLE nodes (
+                    id INTEGER PRIMARY KEY,
+                    parent INTEGER REFERENCES nodes(id) ON DELETE CASCADE,
+                    nxt INTEGER,
+                    bucket TEXT NOT NULL
+                );
+                INSERT INTO nodes VALUES
+                    (1, NULL, NULL, 'a'), (2, 1, NULL, 'a'), (3, 2, NULL, 'b'),
+                    (10, NULL, 11, 'a'), (11, NULL, 12, 'b'), (12, NULL, 13, 'b'),
+                    (13, NULL, NULL, 'c'), (20, NULL, NULL, 'c');
+                CREATE TRIGGER user_chain AFTER DELETE ON nodes
+                BEGIN DELETE FROM nodes WHERE id = OLD.nxt; END;
+                """
+            )
+            setup.commit()
+            manager = MaterializedViewManager(setup)
+            views = {
+                "node_rows": "SELECT id, parent, nxt, bucket FROM nodes",
+                "node_counts": "SELECT bucket, COUNT(*) AS n FROM nodes GROUP BY bucket",
+            }
+            for name, sql in views.items():
+                manager.register_view(f"CREATE VIEW {name} AS {sql};")
+
+            writer = sqlite3.connect(path)
+            writer.execute("PRAGMA foreign_keys = ON;")
+            writer.execute("PRAGMA recursive_triggers = OFF;")
+            for stmt in (
+                "DELETE FROM nodes WHERE id = 20",
+                "DELETE FROM nodes WHERE id = 1",
+                "DELETE FROM nodes WHERE id = 10",
+            ):
+                writer.execute(stmt)
+                writer.commit()
+                for name, sql in views.items():
+                    with self.subTest(stmt=stmt, view=name):
+                        self.assertEqual(
+                            sorted(setup.execute(f"SELECT * FROM {name};").fetchall()),
+                            sorted(setup.execute(sql).fetchall()),
+                        )
+            # Native semantics, independent of matview: the cascade removed
+            # 2 and 3; the user trigger removed 11 but its own recursion was
+            # suppressed, so 12 and 13 survive.
+            self.assertEqual(
+                sorted(r[0] for r in setup.execute("SELECT id FROM nodes;").fetchall()), [12, 13]
+            )
+        finally:
+            for c in (writer, setup):
+                if c is not None:
+                    c.close()
+            os.unlink(path)
 
     def test_initializer_fails_closed_and_closes_its_cursor(self) -> None:
         class Cursor:

@@ -42,7 +42,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fd, self.db_path = tempfile.mkstemp(prefix="p0-backfill-safety-", suffix=".sqlite")
         os.close(self.fd)
-        self.conn = sqlite3.connect(self.db_path, timeout=10)
+        self.conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA busy_timeout=10000;")
         _register_sqlite_compat_udfs(self.conn)
@@ -300,7 +300,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
         def independent_worker() -> None:
             try:
-                second = sqlite3.connect(self.db_path, timeout=10)
+                second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
                 try:
                     second.execute("PRAGMA busy_timeout=10000;")
                     _register_sqlite_compat_udfs(second)
@@ -379,7 +379,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
             def independent_worker() -> None:
                 try:
-                    second = sqlite3.connect(self.db_path, timeout=10)
+                    second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
                     try:
                         second.execute("PRAGMA busy_timeout=10000;")
                         _register_sqlite_compat_udfs(second)
@@ -527,7 +527,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
                     def worker() -> None:
                         try:
-                            second = sqlite3.connect(self.db_path, timeout=10)
+                            second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
                             try:
                                 second.execute("PRAGMA busy_timeout=10000;")
                                 _register_sqlite_compat_udfs(second)
@@ -610,7 +610,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
                 def worker() -> None:
                     try:
-                        second = sqlite3.connect(self.db_path, timeout=10)
+                        second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
                         try:
                             second.execute("PRAGMA busy_timeout=10000;")
                             _register_sqlite_compat_udfs(second)
@@ -800,7 +800,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
             def wrk() -> None:
                 try:
-                    c2 = sqlite3.connect(self.db_path, timeout=10)
+                    c2 = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
                     try:
                         c2.execute("PRAGMA busy_timeout=10000;")
                         _register_sqlite_compat_udfs(c2)
@@ -890,7 +890,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
             def wrk() -> None:
                 try:
-                    c2 = sqlite3.connect(self.db_path, timeout=10)
+                    c2 = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(self.db_path, timeout=10))
                     try:
                         c2.execute("PRAGMA busy_timeout=10000;")
                         _register_sqlite_compat_udfs(c2)

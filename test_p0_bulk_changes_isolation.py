@@ -389,7 +389,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
                 mgr.conn.execute("INSERT INTO accounts VALUES (2, 200);")
 
                 # Try concurrent write from Connection B with a short timeout
-                conn_b = sqlite3.connect(dbpath, timeout=0.05)
+                conn_b = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(dbpath, timeout=0.05))
                 try:
                     conn_b.execute("INSERT INTO accounts VALUES (3, 300);")
                     conn_b.commit()
@@ -405,7 +405,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             )
 
             # After Connection A exits bulk_changes(), Connection B can write normally and triggers fire
-            conn_b = sqlite3.connect(dbpath, timeout=5.0)
+            conn_b = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(dbpath, timeout=5.0))
             try:
                 conn_b.execute("INSERT INTO accounts VALUES (3, 300);")
                 conn_b.commit()

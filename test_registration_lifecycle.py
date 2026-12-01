@@ -56,7 +56,10 @@ class _SqliteFile:
         conn.close()
 
     def connect(self, **kwargs: Any) -> sqlite3.Connection:
-        return sqlite3.connect(self.path, timeout=10, **kwargs)
+        # Every connection may write the maintained source table.
+        return MaterializedViewManager.configure_sqlite_connection(
+            sqlite3.connect(self.path, timeout=10, **kwargs)
+        )
 
     def cleanup(self) -> None:
         for suffix in ("", "-wal", "-shm", "-journal"):

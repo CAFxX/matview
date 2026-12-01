@@ -115,7 +115,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
 
     def test_pk_swap_execution_data_loss_prevention(self) -> None:
         """Live execution: demonstrate that NOT EXISTS gate prevents 50% data loss on 2-row PK swap."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         con.execute("CREATE TABLE nodes (id INT, label TEXT);")
         con.execute("CREATE TABLE __matview_store_nodes_mv (id INTEGER PRIMARY KEY, label TEXT);")
 
@@ -154,7 +154,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
 
     def test_3row_pk_cycle_execution(self) -> None:
         """Live execution: 3-row cyclic permutation (1->2, 2->3, 3->1) with zero data loss."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         con.execute("CREATE TABLE nodes (id INT, val TEXT);")
         con.execute("CREATE TABLE __matview_store_nodes_mv (id INTEGER PRIMARY KEY, val TEXT);")
 
@@ -181,7 +181,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
 
     def test_pk_swap_with_where_filter_execution(self) -> None:
         """Live execution: PK swap where one row drops out of WHERE filter."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         con.execute("CREATE TABLE tasks (id INT, val TEXT);")
         con.execute("CREATE TABLE __matview_store_keep_tasks_mv (id INTEGER PRIMARY KEY, val TEXT);")
 
@@ -221,7 +221,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
 
     def test_composite_pk_swap_execution(self) -> None:
         """Live execution: composite PK swap on (tenant_id, item_id)."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         con.execute("CREATE TABLE inventory (tenant_id INT, item_id INT, qty INT);")
         con.execute(
             "CREATE TABLE __matview_store_inv_mv (tenant_id INT, item_id INT, qty INT, PRIMARY KEY (tenant_id, item_id));"
@@ -304,7 +304,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         """Live SQLite filtered native-PK projection: when a row stays at OLD.pk
         but stops satisfying the WHERE predicate, the NOT EXISTS guard must check
         the WHERE predicate so the old row is retracted cleanly."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         try:
             con.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, val TEXT NOT NULL);")
             con.executemany("INSERT INTO tasks (id, val) VALUES (?, ?);", [(1, "keep"), (2, "keep"), (3, "drop")])
@@ -344,7 +344,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         """Live SQLite refcount (__mv_row_count) projection: single-statement swaps,
         key-changing updates, and filtered transitions on a nullable composite PK
         must match the live original SELECT."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         try:
             # Nullable composite PRIMARY KEY compiles to Tier 1 ALGEBRAIC_DELTA
             # projection with uses_native_pk=False (__mv_row_count refcounting),
@@ -417,7 +417,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         rows must preserve exact multiplicity in the reader view across initial
         population, inserts, unprojected-column updates, filtered views, deletes,
         large multiplicity (>1000), and read-only enforcement."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         try:
             con.execute("CREATE TABLE items (id INT PRIMARY KEY, val TEXT, extra TEXT);")
             con.executemany(
@@ -520,7 +520,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
     def test_refcount_projection_and_union_all_incremental_backfill_paths(self) -> None:
         """Incremental backfill (`pk_range_fold` and `offset_batch`) must preserve
         all duplicate NULL-PK rows on nullable INT/TEXT/composite PKs and UNION ALL."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         try:
             # 1. Nullable INT PRIMARY KEY with duplicate NULL-PK rows + incremental_backfill=True
             con.execute("CREATE TABLE ib (id INT PRIMARY KEY, val TEXT);")
@@ -603,7 +603,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
     def test_refcount_projection_sqlite_storage_class_preserved(self) -> None:
         """On SQLite, `(NULL, 1)` and `(NULL, 1.0)` in a BLOB/untyped column have
         distinct storage classes and must not collapse in a bag projection."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         try:
             con.execute("CREATE TABLE vals (id INT PRIMARY KEY, v BLOB);")
             con.executemany(
@@ -636,7 +636,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
     def test_nullable_pk_union_all_duplicate_null_pk_multiplicity_live_equivalence(self) -> None:
         """UNION ALL over SQLite nullable-PK tables (and mixed PK types) must not
         fail NOT NULL / UNIQUE constraints and must preserve exact row multiplicity."""
-        con = sqlite3.connect(":memory:")
+        con = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         try:
             con.execute("CREATE TABLE a (id INT PRIMARY KEY, val TEXT, extra TEXT);")
             con.execute("CREATE TABLE b (id INT PRIMARY KEY, val TEXT, extra TEXT);")

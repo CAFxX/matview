@@ -81,7 +81,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
         committed_during_install: list[bool] = []
 
         def write_from_independent_session() -> None:
-            second = sqlite3.connect(db_path, timeout=10)
+            second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(db_path, timeout=10))
             try:
                 second.execute("PRAGMA busy_timeout=10000;")
                 _register_sqlite_compat_udfs(second)
@@ -195,7 +195,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
 
         def write_from_independent_session() -> None:
             try:
-                second = sqlite3.connect(db_path, timeout=10)
+                second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(db_path, timeout=10))
                 try:
                     second.execute("PRAGMA busy_timeout=10000;")
                     _register_sqlite_compat_udfs(second)
@@ -453,7 +453,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
                     writer_thread: threading.Thread | None = None
 
                     def write_from_independent_session() -> None:
-                        second = sqlite3.connect(db_path, timeout=10)
+                        second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(db_path, timeout=10))
                         try:
                             second.execute("PRAGMA busy_timeout=10000;")
                             _register_sqlite_compat_udfs(second)
@@ -677,7 +677,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
         def writer(worker_id: int) -> None:
             second = None
             try:
-                second = sqlite3.connect(db_path, timeout=30)
+                second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(db_path, timeout=30))
                 second.execute("PRAGMA busy_timeout=30000;")
                 _register_sqlite_compat_udfs(second)
                 start.wait(timeout=15)
@@ -1189,7 +1189,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
         mid_released = False
 
         def concurrent_writer(writer_id: int) -> None:
-            second = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+            second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(db_path, timeout=10, isolation_level=None))
             try:
                 second.execute("PRAGMA busy_timeout=10000;")
                 _register_sqlite_compat_udfs(second)
@@ -2452,7 +2452,7 @@ class BackfillTakeoverOwnershipTests(unittest.TestCase):
             os.close(fd)
 
             def connect():
-                c = sqlite3.connect(path, timeout=30, check_same_thread=False)
+                c = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(path, timeout=30, check_same_thread=False))
                 sessions.append(c)
                 return c
             dialect, ph = Dialect.SQLITE, "?"
@@ -2465,7 +2465,7 @@ class BackfillTakeoverOwnershipTests(unittest.TestCase):
                 sessions.append(c)
                 return c
             dialect, ph = engine, "%s"
-        admin = (sqlite3.connect(path) if engine == "sqlite"
+        admin = (MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(path)) if engine == "sqlite"
                  else IndependentSessionBackfillTests._connect_native(engine, dsn))
         cur = admin.cursor()
         old_sql = f"CREATE VIEW {view} AS SELECT g, COUNT(*) AS c, SUM(amt) AS s FROM {table} GROUP BY g;"
@@ -2640,7 +2640,7 @@ class CatalogUpgradeTests(unittest.TestCase):
             os.close(fd)
 
             def connect():
-                c = sqlite3.connect(path, timeout=30, check_same_thread=False)
+                c = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(path, timeout=30, check_same_thread=False))
                 sessions.append(c)
                 return c
             dialect, ph = Dialect.SQLITE, "?"
@@ -2655,7 +2655,7 @@ class CatalogUpgradeTests(unittest.TestCase):
                 sessions.append(c)
                 return c
             dialect, ph = engine, "%s"
-        admin = sqlite3.connect(path) if engine == "sqlite" else IndependentSessionBackfillTests._connect_native(engine, dsn)
+        admin = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(path)) if engine == "sqlite" else IndependentSessionBackfillTests._connect_native(engine, dsn)
         cur = admin.cursor()
         if engine == Dialect.POSTGRES:
             cur.execute(f'CREATE SCHEMA "{schema}"')
@@ -4862,7 +4862,7 @@ class FailClosedBackfillConcurrencyTests(unittest.TestCase):
             # Runs strictly AFTER register_view committed (NULL, NULL, 1) and
             # strictly BEFORE the watermark range is claimed.
             def run_writer() -> None:
-                second = sqlite3.connect(db_path, timeout=15)
+                second = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(db_path, timeout=15))
                 try:
                     second.execute("PRAGMA busy_timeout=15000;")
                     _register_sqlite_compat_udfs(second)

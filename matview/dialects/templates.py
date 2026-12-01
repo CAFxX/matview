@@ -144,6 +144,15 @@ BEGIN
         SET __mv_offset = __mv_offset + __mv_batch_size;
     UNTIL __mv_rows <= 0 END REPEAT;
 END;""",
+    "trigger_sqlite_before_guard": """CREATE TRIGGER {{ trg_name }}
+BEFORE {{ event }} ON {{ q_base_t }}
+FOR EACH ROW
+BEGIN
+    SELECT CASE
+        WHEN COALESCE((SELECT recursive_triggers FROM pragma_recursive_triggers), 0) = 0
+        THEN RAISE(ABORT, 'matview: configure every SQLite writer connection with MaterializedViewManager.configure_sqlite_connection()')
+    END;
+END;""",
     "trigger_sqlite_after_insert": """CREATE TRIGGER {{ trg_name }}
 AFTER INSERT ON {{ q_base_t }}
 FOR EACH ROW{% if when_clause %}
