@@ -991,13 +991,72 @@ def _register_sqlite_compat_udfs(conn: sqlite3.Connection, dialect: Dialect = Di
 def _strip_row_locking_clause(s: str) -> str:
     # SQLite has no row locks (writers are serialized); emulate
     # `SELECT ... FOR UPDATE/SHARE [NOWAIT]` / `LOCK IN SHARE MODE` as a plain read.
+    had_lism = bool(re.search(r"\bLOCK\s+IN\s+SHARE\s+MODE\b", s, flags=re.IGNORECASE))
     s = re.sub(r"\s+LOCK\s+IN\s+SHARE\s+MODE\b", "", s, flags=re.IGNORECASE)
-    return re.sub(
+    s = re.sub(
         r"\s+FOR\s+(?:UPDATE|(?:KEY\s+)?SHARE)(?:\s+NOWAIT)?\b",
         "",
         s,
         flags=re.IGNORECASE,
     )
+    if had_lism and re.search(r"\b(?:UNION|INTERSECT|EXCEPT)\b", s, flags=re.IGNORECASE):
+        # MySQL requires `(SELECT ... LOCK IN SHARE MODE) UNION ALL (SELECT ... LOCK IN SHARE MODE)`,
+        # whereas SQLite rejects parenthesized set-operation arms. Unwrap arms whose
+        # parens only enclose a SELECT adjacent to a set operator.
+        from matview.sql_frontend import _tokenize_sql
+        from sqlglot import TokenType as _TT
+
+        toks = _tokenize_sql(s, read="mysql")
+        setop_t = (_TT.UNION, _TT.INTERSECT, _TT.EXCEPT)
+        arm_barrier_t = (
+            _TT.UNION,
+            _TT.INTERSECT,
+            _TT.EXCEPT,
+            _TT.ORDER_BY,
+            _TT.LIMIT,
+            _TT.OFFSET,
+            _TT.FETCH,
+        )
+        stack: List[int] = []
+        match_close: Dict[int, int] = {}
+        depths: List[int] = [0] * len(toks)
+        cur_d = 0
+        for idx, tk in enumerate(toks):
+            if tk.token_type == _TT.L_PAREN:
+                depths[idx] = cur_d
+                stack.append(idx)
+                cur_d += 1
+            elif tk.token_type == _TT.R_PAREN:
+                if stack:
+                    match_close[stack.pop()] = idx
+                cur_d = max(0, cur_d - 1)
+                depths[idx] = cur_d
+            else:
+                depths[idx] = cur_d
+        remove_spans: List[Tuple[int, int]] = []
+        for open_i, close_i in match_close.items():
+            if open_i + 1 >= close_i or toks[open_i + 1].token_type != _TT.SELECT:
+                continue
+            inner_d = depths[open_i] + 1
+            # Never unwrap arms that contain nested set operations (precedence)
+            # or per-arm ORDER BY / LIMIT / OFFSET / FETCH.
+            if any(
+                depths[k] == inner_d and toks[k].token_type in arm_barrier_t
+                for k in range(open_i + 1, close_i)
+            ):
+                continue
+            p = open_i - 1
+            while p >= 0 and toks[p].text.upper() in ("ALL", "DISTINCT"):
+                p -= 1
+            prev_is_setop = p >= 0 and toks[p].token_type in setop_t
+            next_is_setop = close_i + 1 < len(toks) and toks[close_i + 1].token_type in setop_t
+            if prev_is_setop or next_is_setop:
+                remove_spans.append((toks[open_i].start, toks[open_i].end + 1))
+                remove_spans.append((toks[close_i].start, toks[close_i].end + 1))
+        if remove_spans:
+            for start_p, end_p in sorted(remove_spans, reverse=True):
+                s = s[:start_p] + s[end_p:]
+    return s
 
 
 def _paren_balanced_pattern(depth: int) -> str:

@@ -282,9 +282,10 @@ class Tier3Mixin(MixinHost):
             ),
         )
 
+        refresh_query = self._mysql_apply_locking_read(raw_query)
         refresh_stmts = [
             f"DELETE FROM {mv_table};",
-            f"INSERT INTO {mv_table} ({cols_csv})\n    {raw_query};",
+            f"INSERT INTO {mv_table} ({cols_csv})\n    {refresh_query};",
         ]
 
         trigger_ddls: List[str] = []

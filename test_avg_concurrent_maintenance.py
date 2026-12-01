@@ -179,6 +179,280 @@ class AvgMaintenanceShapeTests(unittest.TestCase):
                 )
 
 
+class MySQLRecomputeLockingReadTests(unittest.TestCase):
+    """Offline structural guards for MySQL/MariaDB trigger locking reads.
+
+    Under MySQL/MariaDB READ COMMITTED (and REPEATABLE READ with an open read
+    view), a trigger-side recompute query without ``LOCK IN SHARE MODE`` reads a
+    stale statement snapshot predating the backing-row lock. Furthermore, InnoDB
+    does not propagate an outer ``LOCK IN SHARE MODE`` into materialized derived
+    tables or CTEs, so every inner table-reading ``SELECT`` scope must carry its
+    own ``LOCK IN SHARE MODE`` (with unparenthesized set-operation arms wrapped
+    in parentheses).
+    """
+
+    @staticmethod
+    def _compile(
+        ddl: str,
+        view_sql: str,
+        *,
+        dialect: Dialect = Dialect.MYSQL,
+        version: str = "mysql 8.4",
+    ):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", EngineLimitationWarning)
+            return generate_materialized_view(
+                parse_table_schema(ddl, dialect=dialect),
+                view_sql,
+                dialect=dialect,
+                engine_version=version,
+                ignore_limitations=True,
+                accept_limitations=FLOAT_OPT_IN,
+            )
+
+    def test_mysql_apply_locking_read_rewriter_edge_cases(self) -> None:
+        from matview.compiler import IncrementalViewCompiler
+        from matview.sql_frontend import parse_view_definition
+
+        schema = parse_table_schema(
+            "CREATE TABLE t1 (id INT PRIMARY KEY, grp VARCHAR(16), amt INT);"
+            "CREATE TABLE t2 (id INT PRIMARY KEY, grp VARCHAR(16), amt INT);",
+            dialect=Dialect.MYSQL,
+        )
+        vs = parse_view_definition(
+            "CREATE VIEW v AS SELECT grp, SUM(amt) AS s FROM t1 GROUP BY grp;",
+            dialect=Dialect.MYSQL,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", EngineLimitationWarning)
+            comp_my = IncrementalViewCompiler(
+                schema,
+                vs,
+                dialect=Dialect.MYSQL,
+                watermark_catalog_table="__matview_catalog",
+                ignore_limitations=True,
+            )
+            comp_pg = IncrementalViewCompiler(schema, vs, dialect=Dialect.POSTGRES, ignore_limitations=True)
+
+        # Plain SELECT / GROUP BY / WINDOW
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT grp, SUM(amt) FROM t1 GROUP BY grp"),
+            "SELECT grp, SUM(amt) FROM t1 GROUP BY grp LOCK IN SHARE MODE",
+        )
+        # Unparenthesized UNION ALL with trailing set-op ORDER BY / LIMIT
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read(
+                "SELECT grp, amt FROM t1 UNION ALL SELECT grp, amt FROM t2 ORDER BY amt LIMIT 5"
+            ),
+            "(SELECT grp, amt FROM t1 LOCK IN SHARE MODE) UNION ALL (SELECT grp, amt FROM t2 LOCK IN SHARE MODE) ORDER BY amt LIMIT 5",
+        )
+        # Derived table over UNION ALL: inner branches AND outer scope get LOCK IN SHARE MODE
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read(
+                "SELECT AVG(amt) FROM (SELECT grp, amt FROM t1 UNION ALL SELECT grp, amt FROM t2) AS u WHERE grp <=> NEW.grp"
+            ),
+            "SELECT AVG(amt) FROM ((SELECT grp, amt FROM t1 LOCK IN SHARE MODE) UNION ALL (SELECT grp, amt FROM t2 LOCK IN SHARE MODE)) AS u WHERE grp <=> NEW.grp LOCK IN SHARE MODE",
+        )
+        # Already-parenthesized UNION arms keep their own ORDER BY / LIMIT inside
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read(
+                "(SELECT grp, amt FROM t1 ORDER BY amt LIMIT 1) UNION (SELECT grp, amt FROM t2 ORDER BY amt LIMIT 1)"
+            ),
+            "(SELECT grp, amt FROM t1 ORDER BY amt LIMIT 1 LOCK IN SHARE MODE) UNION (SELECT grp, amt FROM t2 ORDER BY amt LIMIT 1 LOCK IN SHARE MODE)",
+        )
+        # WITH RECURSIVE CTE + UNION ALL
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read(
+                "WITH RECURSIVE r AS (SELECT id, amt FROM t1 WHERE id = 1 UNION ALL SELECT id + 1, amt FROM r WHERE id < 2) SELECT * FROM r"
+            ),
+            "WITH RECURSIVE r AS ((SELECT id, amt FROM t1 WHERE id = 1 LOCK IN SHARE MODE) UNION ALL (SELECT id + 1, amt FROM r WHERE id < 2 LOCK IN SHARE MODE)) SELECT * FROM r LOCK IN SHARE MODE",
+        )
+        # Subqueries inside EXISTS / IN
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read(
+                "SELECT id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)"
+            ),
+            "SELECT id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id LOCK IN SHARE MODE) LOCK IN SHARE MODE",
+        )
+        # Exclusions: no FROM, unquoted bare FROM DUAL, existing lock, JSON_TABLE(), watermark catalog, non-MySQL
+        self.assertEqual(comp_my._mysql_apply_locking_read("SELECT 1"), "SELECT 1")
+        self.assertEqual(comp_my._mysql_apply_locking_read("SELECT 1 FROM DUAL"), "SELECT 1 FROM DUAL")
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT id FROM t1 LOCK IN SHARE MODE"),
+            "SELECT id FROM t1 LOCK IN SHARE MODE",
+        )
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT id FROM t1 FOR UPDATE"),
+            "SELECT id FROM t1 FOR UPDATE",
+        )
+        jt_sql = "SELECT j.x FROM t1, JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) j"
+        self.assertEqual(comp_my._mysql_apply_locking_read(jt_sql), jt_sql)
+        wm_sql = "SELECT 1 FROM __matview_catalog WHERE view_name = 'v'"
+        self.assertEqual(comp_my._mysql_apply_locking_read(wm_sql), wm_sql)
+        self.assertEqual(
+            comp_pg._mysql_apply_locking_read("SELECT grp, amt FROM t1"),
+            "SELECT grp, amt FROM t1",
+        )
+
+        # Quoted `dual` / `json_table`, alias `AS json_table`, column `o.json_table` MUST be locked
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT * FROM `dual`"),
+            "SELECT * FROM `dual` LOCK IN SHARE MODE",
+        )
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT * FROM `json_table`"),
+            "SELECT * FROM `json_table` LOCK IN SHARE MODE",
+        )
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT id FROM t1 AS json_table"),
+            "SELECT id FROM t1 AS json_table LOCK IN SHARE MODE",
+        )
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT o.id FROM t1 o JOIN t2 c ON o.json_table = c.id"),
+            "SELECT o.id FROM t1 o JOIN t2 c ON o.json_table = c.id LOCK IN SHARE MODE",
+        )
+        # Set operations with outer trailing locking clause or INTO must NOT get conflicting per-arm locks
+        for compound_locked in (
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 ORDER BY id LIMIT 1 FOR UPDATE",
+            "(SELECT id FROM t1) UNION ALL (SELECT id FROM t2) LOCK IN SHARE MODE",
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 INTO @x",
+        ):
+            self.assertEqual(comp_my._mysql_apply_locking_read(compound_locked), compound_locked)
+        # MySQL 8.0.19+ explicit TABLE arm in UNION ALL
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("SELECT id, amt FROM t1 UNION ALL TABLE t2"),
+            "(SELECT id, amt FROM t1 LOCK IN SHARE MODE) UNION ALL (SELECT * FROM t2 LOCK IN SHARE MODE)",
+        )
+        # Schema-qualified watermark catalog table must still be skipped
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", EngineLimitationWarning)
+            comp_qual_wm = IncrementalViewCompiler(
+                schema,
+                vs,
+                dialect=Dialect.MYSQL,
+                watermark_catalog_table="mydb.__matview_catalog",
+                ignore_limitations=True,
+            )
+        qual_wm_sql = "SELECT 1 FROM mydb.__matview_catalog WHERE view_name = 'v'"
+        self.assertEqual(comp_qual_wm._mysql_apply_locking_read(qual_wm_sql), qual_wm_sql)
+        # Backslash-escaped MySQL string literal containing $a$ must tokenize cleanly
+        bs_sql = "SELECT 'it\\'s $a$ hello $a$' FROM t1"
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read(bs_sql),
+            f"{bs_sql} LOCK IN SHARE MODE",
+        )
+
+    def test_mysql_join_union_tier2_tier3_triggers_use_locking_reads(self) -> None:
+        join_ddl = (
+            "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL);"
+            "CREATE TABLE t2 (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, d DOUBLE, KEY ix_fk (t1_id));"
+        )
+        uall_ddl = (
+            "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, d DOUBLE, KEY ix_g (grp));"
+            "CREATE TABLE t2 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, d DOUBLE, KEY ix_g (grp));"
+        )
+        single_ddl = (
+            "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, KEY ix_g (grp));"
+        )
+
+        # 1. JOIN AVG / VAR_SAMP / MIN-MAX recompute subqueries carry LOCK IN SHARE MODE on MySQL, not PG
+        p_join_my = self._compile(
+            join_ddl,
+            "CREATE VIEW v_j AS SELECT a.grp, AVG(b.amt) AS av, VAR_SAMP(b.d) AS vs, MIN(b.amt) AS mn "
+            "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp;",
+            dialect=Dialect.MYSQL,
+        )
+        trgs_join = "\n".join(p_join_my.trigger_ddls)
+        self.assertRegex(trgs_join, r"SELECT AVG\(__mv_j_1\.amt\) FROM .* LOCK IN SHARE MODE\)")
+        self.assertRegex(trgs_join, r"SELECT VAR_SAMP\(__mv_j_1\.d\) FROM .* LOCK IN SHARE MODE\)")
+        self.assertRegex(trgs_join, r"SELECT MIN\(__mv_j_1\.amt\) FROM .* LOCK IN SHARE MODE\)")
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_join_my.initial_populate_sqls))
+
+        p_join_pg = self._compile(
+            join_ddl,
+            "CREATE VIEW v_j AS SELECT a.grp, AVG(b.amt) AS av, MIN(b.amt) AS mn "
+            "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp;",
+            dialect=Dialect.POSTGRES,
+            version="postgresql 18",
+        )
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_join_pg.trigger_ddls))
+
+        # 2. UNION ALL AVG / VAR_SAMP / MIN-MAX recompute subqueries lock each inner branch in parens
+        p_uall_my = self._compile(
+            uall_ddl,
+            "CREATE VIEW v_u AS SELECT grp, AVG(amt) AS av, VAR_SAMP(d) AS vs, MIN(amt) AS mn "
+            "FROM (SELECT grp, amt, d FROM t1 UNION ALL SELECT grp, amt, d FROM t2) u GROUP BY grp;",
+            dialect=Dialect.MYSQL,
+        )
+        trgs_uall = "\n".join(p_uall_my.trigger_ddls)
+        for agg in ("AVG(amt)", "VAR_SAMP(d)", "MIN(amt)"):
+            self.assertRegex(
+                trgs_uall,
+                rf"SELECT {re.escape(agg)} FROM \(\(SELECT grp, amt, d FROM t1 LOCK IN SHARE MODE\)\s+UNION\s+ALL\s+\(SELECT grp, amt, d FROM t2 LOCK IN SHARE MODE\)\)",
+            )
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_uall_my.initial_populate_sqls))
+
+        # 3. Tier 2 group_scoped_delta (single-table GROUP_CONCAT, Window, and multi-table JOIN EXISTS scope)
+        p_t2_gc = self._compile(
+            single_ddl,
+            "CREATE VIEW v_t2gc AS SELECT grp, GROUP_CONCAT(amt ORDER BY id) AS gc FROM t1 GROUP BY grp;",
+            dialect=Dialect.MYSQL,
+        )
+        self.assertIn("LOCK IN SHARE MODE", "\n".join(p_t2_gc.trigger_ddls))
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_gc.initial_populate_sqls))
+
+        p_t2_win = self._compile(
+            single_ddl,
+            "CREATE VIEW v_t2w AS SELECT id, grp, SUM(amt) OVER (PARTITION BY grp) AS ws FROM t1;",
+            dialect=Dialect.MYSQL,
+        )
+        self.assertIn("LOCK IN SHARE MODE", "\n".join(p_t2_win.trigger_ddls))
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_win.initial_populate_sqls))
+
+        # Multi-table Tier 2 JOIN: DELETE FROM mv WHERE EXISTS (SELECT 1 FROM ... JOIN ... LOCK IN SHARE MODE)
+        p_t2_join = self._compile(
+            join_ddl,
+            "CREATE VIEW v_t2j AS SELECT a.grp, GROUP_CONCAT(b.amt ORDER BY b.id) AS gc "
+            "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp;",
+            dialect=Dialect.MYSQL,
+        )
+        trgs_t2_join = "\n".join(p_t2_join.trigger_ddls)
+        self.assertRegex(
+            trgs_t2_join,
+            r"DELETE FROM __matview_store_v_t2j WHERE EXISTS \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT NEW\.[^;]*LOCK IN SHARE MODE\s*\);",
+        )
+        self.assertRegex(
+            trgs_t2_join,
+            r"DELETE FROM __matview_store_v_t2j WHERE EXISTS \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT OLD\.[^;]*LOCK IN SHARE MODE\s*\);",
+        )
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_join.initial_populate_sqls))
+
+        # JOIN with EXISTS subquery in ON clause locks the inner EXISTS subquery too
+        p_join_on_subq = self._compile(
+            join_ddl + "CREATE TABLE bl (id BIGINT PRIMARY KEY);",
+            "CREATE VIEW v_jons AS SELECT a.grp, AVG(b.amt) AS av "
+            "FROM t1 a JOIN t2 b ON b.t1_id = a.id AND EXISTS (SELECT 1 FROM bl WHERE bl.id = a.id) GROUP BY a.grp;",
+            dialect=Dialect.MYSQL,
+        )
+        self.assertRegex(
+            "\n".join(p_join_on_subq.trigger_ddls),
+            r"EXISTS \(SELECT 1 FROM bl WHERE bl\.id = __mv_j_0\.id LOCK IN SHARE MODE\)",
+        )
+
+        # 4. Tier 3 atomic_query_sync (full refresh including top-level UNION ALL ORDER BY LIMIT)
+        p_t3 = self._compile(
+            uall_ddl,
+            "CREATE VIEW v_t3 AS SELECT grp, amt FROM t1 UNION ALL SELECT grp, amt FROM t2 ORDER BY amt LIMIT 10;",
+            dialect=Dialect.MYSQL,
+        )
+        trgs_t3 = "\n".join(p_t3.trigger_ddls)
+        self.assertRegex(
+            trgs_t3,
+            r"\(SELECT grp, amt FROM t1 LOCK IN SHARE MODE\)\s+UNION\s+ALL\s+\(SELECT grp, amt FROM t2 LOCK IN SHARE MODE\)\s+ORDER BY amt LIMIT 10",
+        )
+        self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t3.initial_populate_sqls))
+
+
 # ---------------------------------------------------------------------------
 # Native deterministic interleavings
 # ---------------------------------------------------------------------------
@@ -820,6 +1094,430 @@ class NativeAvgExactnessTests(unittest.TestCase):
             check("delete group")
         finally:
             _cleanup(engine, conn, manager, plan, schema, table)
+
+
+class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
+    """Native two-session READ COMMITTED lock-wait interleavings for all
+    recomputed MySQL/MariaDB aggregates (AVG(DOUBLE), AVG(DISTINCT),
+    VAR/STDDEV, MIN/MAX/BIT_AND/BIT_OR after DELETE, JOIN, UNION ALL,
+    Tier 2 group-scoped recompute, and Tier 3 full refresh).
+
+    Every case positively verifies that session 2 enters an engine lock wait
+    attributed to session 1 before session 1 commits, then asserts exact
+    equivalence against the live view. On MariaDB 11.6+ where
+    ``innodb_snapshot_isolation=ON`` aborts concurrent DML that opened an outer
+    statement read view (e.g. ``INSERT ... SELECT``) with retryable error 1020,
+    cases using an outer read view are also exercised with
+    ``innodb_snapshot_isolation=OFF`` (matching MariaDB 10.11 defaults) so the
+    ``LOCK IN SHARE MODE`` freshness contract is verified directly.
+    """
+
+    @staticmethod
+    def _has_mariadb_snapshot_isolation_var(conn: Any) -> bool:
+        cur = conn.cursor()
+        try:
+            cur.execute("SHOW VARIABLES LIKE 'innodb_snapshot_isolation'")
+            return bool(cur.fetchall())
+        finally:
+            conn.commit()
+            cur.close()
+
+    def _run_rc_case(
+        self,
+        dsn: str,
+        label: str,
+        setup_sqls: Sequence[str],
+        view_sql: str,
+        oracle_sql: str,
+        first_sql: str,
+        second_sql: str,
+        cleanup_tables: Sequence[str],
+        *,
+        disable_mariadb_si: bool = False,
+        allow_mariadb_1020: bool = False,
+    ) -> None:
+        conn = _connect(Dialect.MYSQL, dsn)
+        s1 = _connect(Dialect.MYSQL, dsn)
+        s2 = _connect(Dialect.MYSQL, dsn)
+        monitor = _connect(Dialect.MYSQL, dsn)
+        manager = None
+        plan = None
+        try:
+            cur = conn.cursor()
+            for q in setup_sqls:
+                cur.execute(q)
+            conn.commit()
+            manager = MaterializedViewManager(conn, dialect=Dialect.MYSQL)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", EngineLimitationWarning)
+                plan = manager.register_view(
+                    view_sql,
+                    ignore_limitations=True,
+                    accept_limitations=FLOAT_OPT_IN,
+                )
+            conn.commit()
+            for s in (s1, s2):
+                c = s.cursor()
+                c.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                if disable_mariadb_si:
+                    c.execute("SET SESSION innodb_snapshot_isolation = OFF")
+                s.commit()
+            sid1 = _session_id(Dialect.MYSQL, s1)
+            sid2 = _session_id(Dialect.MYSQL, s2)
+
+            s1.cursor().execute(first_sql)
+            done = threading.Event()
+            errors: List[BaseException] = []
+
+            def run_second() -> None:
+                try:
+                    s2.cursor().execute(second_sql)
+                    s2.commit()
+                except BaseException as exc:
+                    errors.append(exc)
+                    s2.rollback()
+                finally:
+                    done.set()
+
+            th = threading.Thread(target=run_second, daemon=True)
+            th.start()
+            try:
+                _wait_until_lock_waiting(Dialect.MYSQL, monitor, sid2, done, blocker_sid=sid1)
+            finally:
+                s1.commit()
+                th.join(timeout=LOCK_WAIT_TIMEOUT_S)
+            self.assertFalse(th.is_alive(), f"{label}: second session did not finish")
+            if errors:
+                err = errors[0]
+                code = err.args[0] if getattr(err, "args", None) else None
+                if not (allow_mariadb_1020 and code == 1020):
+                    raise err
+            conn.commit()
+            cur.execute(f"SELECT * FROM {plan.view_name}")
+            actual = sorted(tuple(_exact(v) for v in row) for row in cur.fetchall())
+            pin_native_plan(cur, Dialect.MYSQL)
+            cur.execute(oracle_sql)
+            expected = sorted(tuple(_exact(v) for v in row) for row in cur.fetchall())
+            conn.commit()
+            self.assertEqual(actual, expected, f"mysql RC {label}: materialized view != native view")
+        finally:
+            for s in (s1, s2, monitor):
+                try:
+                    s.rollback()
+                    s.close()
+                except Exception:
+                    pass
+            try:
+                conn.rollback()
+                if manager is not None and plan is not None:
+                    try:
+                        manager.drop_view(plan.view_name)
+                    except Exception:
+                        pass
+                c_clean = conn.cursor()
+                for t in cleanup_tables:
+                    c_clean.execute(f"DROP TABLE IF EXISTS {t}")
+                conn.commit()
+            finally:
+                conn.close()
+
+    def test_native_mysql_rc_remaining_recomputed_aggregates(self) -> None:
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN not set; native MySQL/MariaDB test only")
+        probe_conn = _connect(Dialect.MYSQL, dsn)
+        try:
+            has_si = self._has_mariadb_snapshot_isolation_var(probe_conn)
+        finally:
+            probe_conn.close()
+
+        sfx = uuid.uuid4().hex[:8]
+        t1 = f"rcagg_t1_{sfx}"
+        t2 = f"rcagg_t2_{sfx}"
+        t3 = f"rcagg_t3_{sfx}"
+
+        # (label, opens_outer_read_view, setup_sqls, view_sql, oracle_sql, first_sql, second_sql, cleanup_tables)
+        cases: List[Tuple[str, bool, List[str], str, str, str, str, List[str]]] = [
+            (
+                "single AVG(DOUBLE) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt DOUBLE, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10.25),(2,'G1',20.75)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_sd AS SELECT grp, AVG(amt) AS a FROM {t1} GROUP BY grp;",
+                f"SELECT grp, AVG(amt) FROM {t1} GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100.5)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000.5 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "single AVG(DISTINCT BIGINT) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',10),(3,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_sdist AS SELECT grp, AVG(DISTINCT amt) AS a FROM {t1} GROUP BY grp;",
+                f"SELECT grp, AVG(DISTINCT amt) FROM {t1} GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "single AVG(DISTINCT BIGINT) ins/upd-subselect",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_sdistd AS SELECT grp, AVG(DISTINCT amt) AS a FROM {t1} GROUP BY grp;",
+                f"SELECT grp, AVG(DISTINCT amt) FROM {t1} GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"UPDATE {t1} SET amt = (SELECT 500 FROM {t3} WHERE id = 1) WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "single VAR_SAMP+STDDEV_POP(DOUBLE) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt DOUBLE, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',20),(3,'G1',30)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_sv AS SELECT grp, VAR_SAMP(amt) AS vs, STDDEV_POP(amt) AS sp FROM {t1} GROUP BY grp;",
+                f"SELECT grp, VAR_SAMP(amt), STDDEV_POP(amt) FROM {t1} GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "single MIN/MAX/BIT_AND/BIT_OR del/upd-subselect",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',1),(2,'G1',2),(3,'G1',5),(4,'G1',100),(5,'G1',200)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_smm AS SELECT grp, MIN(amt) AS mn, MAX(amt) AS mx, BIT_AND(amt) AS ba, BIT_OR(amt) AS bo FROM {t1} GROUP BY grp;",
+                f"SELECT grp, MIN(amt), MAX(amt), BIT_AND(amt), BIT_OR(amt) FROM {t1} GROUP BY grp",
+                f"DELETE FROM {t1} WHERE id = 1",
+                f"UPDATE {t1} SET amt = (SELECT 999 FROM {t3} WHERE id = 1) WHERE id = 2",
+                [t3, t1],
+            ),
+            (
+                "JOIN AVG(BIGINT) ins/ins",
+                False,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, KEY ix_fk (t1_id)) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1'),(2,'G1')",
+                    f"INSERT INTO {t2} VALUES (1,1,10),(2,2,20)",
+                ],
+                f"CREATE VIEW v_{t1}_ja AS SELECT a.grp, COUNT(*) AS c, AVG(b.amt) AS av FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp;",
+                f"SELECT a.grp, COUNT(*), AVG(b.amt) FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp",
+                f"INSERT INTO {t2} VALUES (101,1,100)",
+                f"INSERT INTO {t2} VALUES (201,2,1000)",
+                [t2, t1],
+            ),
+            (
+                "JOIN AVG+MIN/MAX del/upd-subselect",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, KEY ix_fk (t1_id)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1'),(2,'G1')",
+                    f"INSERT INTO {t2} VALUES (1,1,1),(2,2,2),(3,1,50)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_jam AS SELECT a.grp, AVG(b.amt) AS av, MIN(b.amt) AS mn, MAX(b.amt) AS mx FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp;",
+                f"SELECT a.grp, AVG(b.amt), MIN(b.amt), MAX(b.amt) FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp",
+                f"DELETE FROM {t2} WHERE id = 1",
+                f"UPDATE {t2} SET amt = (SELECT 999 FROM {t3} WHERE id = 1) WHERE id = 2",
+                [t3, t2, t1],
+            ),
+            (
+                "JOIN VAR_SAMP+STDDEV_POP(DOUBLE) ins/ins",
+                False,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt DOUBLE, KEY ix_fk (t1_id)) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1'),(2,'G1')",
+                    f"INSERT INTO {t2} VALUES (1,1,10),(2,2,20)",
+                ],
+                f"CREATE VIEW v_{t1}_jv AS SELECT a.grp, VAR_SAMP(b.amt) AS vs, STDDEV_POP(b.amt) AS sp FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp;",
+                f"SELECT a.grp, VAR_SAMP(b.amt), STDDEV_POP(b.amt) FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp",
+                f"INSERT INTO {t2} VALUES (101,1,100)",
+                f"INSERT INTO {t2} VALUES (201,2,1000)",
+                [t2, t1],
+            ),
+            (
+                "UNION ALL AVG(BIGINT) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10)",
+                    f"INSERT INTO {t2} VALUES (1,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_ua AS SELECT grp, COUNT(*) AS c, AVG(amt) AS av FROM (SELECT grp, amt FROM {t1} UNION ALL SELECT grp, amt FROM {t2}) u GROUP BY grp;",
+                f"SELECT grp, COUNT(*), AVG(amt) FROM (SELECT grp, amt FROM {t1} UNION ALL SELECT grp, amt FROM {t2}) u GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t2} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t2, t1],
+            ),
+            (
+                "UNION ALL VAR_SAMP(DOUBLE) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt DOUBLE, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt DOUBLE, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10)",
+                    f"INSERT INTO {t2} VALUES (1,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_uv AS SELECT grp, VAR_SAMP(amt) AS vs FROM (SELECT grp, amt FROM {t1} UNION ALL SELECT grp, amt FROM {t2}) u GROUP BY grp;",
+                f"SELECT grp, VAR_SAMP(amt) FROM (SELECT grp, amt FROM {t1} UNION ALL SELECT grp, amt FROM {t2}) u GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t2} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t2, t1],
+            ),
+            (
+                "UNION ALL MIN/MAX del/upd-subselect",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',1),(2,'G1',50)",
+                    f"INSERT INTO {t2} VALUES (1,'G1',2),(2,'G1',60)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_um AS SELECT grp, MIN(amt) AS mn, MAX(amt) AS mx FROM (SELECT grp, amt FROM {t1} UNION ALL SELECT grp, amt FROM {t2}) u GROUP BY grp;",
+                f"SELECT grp, MIN(amt), MAX(amt) FROM (SELECT grp, amt FROM {t1} UNION ALL SELECT grp, amt FROM {t2}) u GROUP BY grp",
+                f"DELETE FROM {t1} WHERE id = 1",
+                f"UPDATE {t2} SET amt = (SELECT 999 FROM {t3} WHERE id = 1) WHERE id = 1",
+                [t3, t2, t1],
+            ),
+            (
+                "Tier2 GROUP_CONCAT(ORDER BY id) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_t2gc AS SELECT grp, GROUP_CONCAT(amt ORDER BY id) AS gc FROM {t1} GROUP BY grp;",
+                f"SELECT grp, GROUP_CONCAT(amt ORDER BY id) FROM {t1} GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "Tier2 JOIN GROUP_CONCAT(ORDER BY id) parent-move/child-insert",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, KEY ix_fk (t1_id)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'EU')",
+                    f"INSERT INTO {t2} VALUES (1,1,10)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_t2j AS SELECT a.grp, GROUP_CONCAT(b.amt ORDER BY b.id) AS gc FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp;",
+                f"SELECT a.grp, GROUP_CONCAT(b.amt ORDER BY b.id) FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp",
+                f"UPDATE {t1} SET grp = 'US' WHERE id = 1",
+                f"INSERT INTO {t2} SELECT 2, 1, 20 FROM {t3} WHERE id = 1",
+                [t3, t2, t1],
+            ),
+            (
+                "Tier2 Window SUM OVER (PARTITION BY grp) INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_t2w AS SELECT id, grp, SUM(amt) OVER (PARTITION BY grp) AS ws FROM {t1};",
+                f"SELECT id, grp, SUM(amt) OVER (PARTITION BY grp) FROM {t1}",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "Tier3 FullRefresh GROUP_CONCAT INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_t3gc AS SELECT grp, GROUP_CONCAT(amt ORDER BY amt) AS gc FROM {t1} GROUP BY grp;",
+                f"SELECT grp, GROUP_CONCAT(amt ORDER BY amt) FROM {t1} GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+            (
+                "Tier3 CTE SUM INSERT..SELECT",
+                True,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, amt BIGINT, KEY ix_g (grp)) ENGINE=InnoDB",
+                    f"CREATE TABLE {t3} (id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1',10),(2,'G1',20)",
+                    f"INSERT INTO {t3} VALUES (1)",
+                ],
+                f"CREATE VIEW v_{t1}_t3cte AS WITH c AS (SELECT grp, amt FROM {t1} WHERE amt > 0) SELECT grp, SUM(amt) AS s FROM c GROUP BY grp;",
+                f"WITH c AS (SELECT grp, amt FROM {t1} WHERE amt > 0) SELECT grp, SUM(amt) FROM c GROUP BY grp",
+                f"INSERT INTO {t1} VALUES (101,'G1',100)",
+                f"INSERT INTO {t1} SELECT 201, 'G1', 1000 FROM {t3} WHERE id = 1",
+                [t3, t1],
+            ),
+        ]
+
+        for label, opens_outer_rv, setup_sqls, view_sql, oracle_sql, first_sql, second_sql, cleanup_tables in cases:
+            with self.subTest(case=label, mode="default"):
+                self._run_rc_case(
+                    dsn,
+                    label,
+                    setup_sqls,
+                    view_sql,
+                    oracle_sql,
+                    first_sql,
+                    second_sql,
+                    cleanup_tables,
+                    disable_mariadb_si=False,
+                    allow_mariadb_1020=(has_si and opens_outer_rv),
+                )
+            if has_si and opens_outer_rv:
+                with self.subTest(case=label, mode="mariadb_si_off"):
+                    self._run_rc_case(
+                        dsn,
+                        f"{label} [SI=OFF]",
+                        setup_sqls,
+                        view_sql,
+                        oracle_sql,
+                        first_sql,
+                        second_sql,
+                        cleanup_tables,
+                        disable_mariadb_si=True,
+                        allow_mariadb_1020=False,
+                    )
 
 
 if __name__ == "__main__":

@@ -169,7 +169,9 @@ from .sql_frontend import (
 #     every connection that can modify a maintained source table.
 # 33: Qualifier-aware _group_col_alias for multi-table same-name join keys, and
 #     explicit left-operand COLLATE BINARY wrapping on SQLite spelling refreshes.
-MATVIEW_GENERATOR_VERSION = "33"
+# 34: MySQL/MariaDB locking reads (LOCK IN SHARE MODE) on JOIN, UNION ALL,
+#     Tier 2 group-scoped, and Tier 3 full-refresh trigger recomputes.
+MATVIEW_GENERATOR_VERSION = "34"
 
 
 def _definition_digest(select_sql: str) -> str:
