@@ -13,7 +13,10 @@ the definitions of views, triggers, routines and events with sqlglot's
 tokenizer: a definition counts as a reader when any identifier token in it
 names one of the view's relations or functions (string literals and command
 arguments are scanned for embedded SQL, three levels deep), unless that
-identifier is qualified with a different schema. The scan is lexical, hence conservative (an identically
+identifier is qualified with a different schema, or is unqualified where
+unqualified names resolve elsewhere (objects of another MySQL/MariaDB
+database; PostgreSQL functions whose pinned search_path lacks the schema).
+Only objects the catalog records are skipped, by exact name and kind. The scan is lexical, hence conservative (an identically
 named column also counts), and fails closed: a definition that cannot be
 tokenized, is hidden from the current user, or is written in a procedural
 language other than SQL/PL/pgSQL makes the drop refuse.
@@ -30,9 +33,6 @@ from sqlglot import TokenType
 
 from .engines import Dialect, _sqlglot_dialect
 from .sql_frontend import quote_sql_identifier
-
-# Prefixes of objects matview generates (for this or any other catalog).
-GENERATED_PREFIXES: Tuple[str, ...] = ("__matview_", "__mv_")
 
 Execute = Callable[[Any, str, Sequence[Any]], Any]
 
@@ -141,14 +141,16 @@ def mentions(
     schema: str,
     rules: NameRules,
     declared_name: Optional[str] = None,
+    qualified_only: bool = False,
     _depth: int = 0,
 ) -> bool:
     """Whether any identifier in ``sql`` names one of ``targets`` (normalized with ``rules.stored``).
 
     An identifier qualified with a schema other than ``schema`` does not count,
-    nor does the first occurrence of ``declared_name`` (the name a ``CREATE``
-    statement declares). Raises sqlglot.errors.TokenError when ``sql`` cannot
-    be tokenized.
+    nor, with ``qualified_only`` (the definition's unqualified names resolve
+    in another schema), does an unqualified one, nor the first occurrence of
+    ``declared_name`` (the name a ``CREATE`` statement declares). Raises
+    sqlglot.errors.TokenError when ``sql`` cannot be tokenized.
     """
     tokens = sqlglot.tokenize(sql, read=_sqlglot_dialect(rules.dialect))
     own_schema = rules.stored(schema)
@@ -163,7 +165,7 @@ def mentions(
             # statements the SQL tokenizer reads as COMMAND + STRING): scan them too.
             if _depth < 3 and tok.text:
                 try:
-                    if mentions(tok.text, targets, schema, rules, None, _depth + 1):
+                    if mentions(tok.text, targets, schema, rules, None, qualified_only, _depth + 1):
                         return True
                 except sqlglot.errors.TokenError:
                     pass
@@ -176,13 +178,10 @@ def mentions(
             qualifier = rules.written(tokens[i - 2].text, tokens[i - 2].token_type == TokenType.IDENTIFIER)
             if qualifier != own_schema:
                 continue
+        elif qualified_only:
+            continue
         return True
     return False
-
-
-def is_generated(name: str, object_prefix: str) -> bool:
-    low = name.lower()
-    return low.startswith(GENERATED_PREFIXES) or bool(object_prefix) and low.startswith(object_prefix.lower())
 
 
 def registered_schema(cur: Any, execute: Execute, dialect: Dialect, catalog_table: str) -> str:
@@ -387,20 +386,31 @@ def _targets(plan: DropPlan, rules: NameRules) -> Set[str]:
     return {rules.stored(n) for n in [*plan.relations, *plan.functions]}
 
 
-def dependents_sqlite(
-    cur: Any, view: str, entry: Dict[str, Any], plan: DropPlan, registered: Set[str], object_prefix: str, rules: NameRules
-) -> List[str]:
+def _recorded(catalog: Dict[str, Dict[str, Any]], kind: str, rules: NameRules) -> Set[str]:
+    """Names of ``kind`` (view, trigger, function) that the catalog records, in its schema."""
+    names: Set[str] = set()
+    for view_name, entry in catalog.items():
+        if kind == "view":
+            names.add(view_name)
+        elif kind == "trigger":
+            names.update(entry["trigger_names"])
+        else:
+            names.update(str(fn).split("(", 1)[0] for fn in entry["function_names"])
+    return {rules.stored(n) for n in names}
+
+
+def dependents_sqlite(cur: Any, plan: DropPlan, catalog: Dict[str, Dict[str, Any]], rules: NameRules) -> List[str]:
     targets = _targets(plan, rules)
-    skip = {rules.stored(n) for n in [view, *registered, *entry["trigger_names"]]}
+    recorded = {"view": _recorded(catalog, "view", rules), "trigger": _recorded(catalog, "trigger", rules)}
     found: List[str] = []
     for schema in ("main", "temp"):
         master = "main.sqlite_master" if schema == "main" else "sqlite_temp_master"
         cur.execute(f"SELECT type, name, sql FROM {master} WHERE type IN ('view', 'trigger') ORDER BY type, name")
         for kind, name, sql in cur.fetchall():
-            name_s = str(name)
-            if schema == "main" and (rules.stored(name_s) in skip or is_generated(name_s, object_prefix)):
-                continue
-            label = f"{kind} {schema}.{name_s}"
+            kind_s, name_s = str(kind), str(name)
+            if schema == "main" and rules.stored(name_s) in recorded[kind_s]:
+                continue  # matview's own (this catalog records it)
+            label = f"{kind_s} {schema}.{name_s}"
             try:
                 if mentions(str(sql or ""), targets, "main", rules, declared_name=name_s):
                     found.append(label)
@@ -410,18 +420,10 @@ def dependents_sqlite(
 
 
 def dependents_mysql(
-    cur: Any,
-    execute: Execute,
-    schema: str,
-    view: str,
-    entry: Dict[str, Any],
-    plan: DropPlan,
-    registered: Set[str],
-    object_prefix: str,
-    rules: NameRules,
+    cur: Any, schema: str, plan: DropPlan, catalog: Dict[str, Dict[str, Any]], rules: NameRules
 ) -> List[str]:
     targets = _targets(plan, rules)
-    own = {rules.stored(n) for n in [view, *registered, *entry["trigger_names"]]}
+    recorded = {"view": _recorded(catalog, "view", rules), "trigger": _recorded(catalog, "trigger", rules)}
     system = "('mysql', 'sys', 'information_schema', 'performance_schema')"
     queries = [
         ("view", f"SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA NOT IN {system}"),
@@ -434,22 +436,44 @@ def dependents_mysql(
         cur.execute(sql + " ORDER BY 1, 2")
         for obj_schema, name, definition in cur.fetchall():
             obj_schema_s, name_s = str(obj_schema), str(name)
-            if rules.same(obj_schema_s, schema) and (rules.stored(name_s) in own or is_generated(name_s, object_prefix)):
-                continue
+            here = rules.same(obj_schema_s, schema)
+            if here and rules.stored(name_s) in recorded.get(kind, set()):
+                continue  # matview's own (this catalog records it)
             label = f"{kind} {obj_schema_s}.{name_s}"
             if not definition:
                 found.append(f"{label} (its definition is hidden from this user)")
                 continue
             try:
-                if mentions(str(definition), targets, schema, rules):
+                # Unqualified names in another database's objects resolve there.
+                if mentions(str(definition), targets, schema, rules, qualified_only=not here):
                     found.append(label)
             except sqlglot.errors.TokenError:
                 found.append(f"{label} (definition could not be analyzed)")
     return found
 
 
+def _search_path_excludes(config: Any, schema: str, rules: NameRules) -> bool:
+    """Whether a function's ``proconfig`` pins a search_path that does not contain ``schema``."""
+    for item in config or ():
+        key, sep, value = str(item).partition("=")
+        if not sep or key.strip().lower() != "search_path":
+            continue
+        try:
+            tokens = sqlglot.tokenize(value, read=_sqlglot_dialect(Dialect.POSTGRES))
+        except sqlglot.errors.TokenError:
+            return False
+        names = [
+            rules.written(t.text, t.token_type == TokenType.IDENTIFIER)
+            for t in tokens
+            if t.token_type != TokenType.COMMA
+        ]
+        # "$user" (the calling role's schema) might be ``schema``: not excluded.
+        return schema not in names and "$user" not in names
+    return False
+
+
 def dependents_postgres(
-    cur: Any, execute: Execute, schema: str, plan: DropPlan, object_prefix: str, rules: NameRules
+    cur: Any, execute: Execute, schema: str, plan: DropPlan, catalog: Dict[str, Dict[str, Any]], rules: NameRules
 ) -> List[str]:
     found: List[str] = []
     rel_oids, fn_oids, trg_oids = plan.pg_relation_oids, plan.pg_function_oids, plan.pg_trigger_oids
@@ -473,7 +497,7 @@ def dependents_postgres(
     # Procedural bodies are not tracked by pg_depend: scan them.
     execute(
         cur,
-        "SELECT n.nspname, p.proname, l.lanname, p.prosrc FROM pg_catalog.pg_proc p "
+        "SELECT n.nspname, p.proname, l.lanname, p.prosrc, p.proconfig FROM pg_catalog.pg_proc p "
         "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
         "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
         "WHERE l.lanname NOT IN ('c', 'internal') "
@@ -485,16 +509,17 @@ def dependents_postgres(
         (fn_oids,),
     )
     targets = _targets(plan, rules)
-    for ns, name, lang, src in cur.fetchall():
-        name_s = str(name)
-        if is_generated(name_s, object_prefix):
-            continue
-        label = f"function {ns}.{name_s}"
+    recorded_functions = _recorded(catalog, "function", rules)
+    for ns, name, lang, src, config in cur.fetchall():
+        ns_s, name_s = str(ns), str(name)
+        if ns_s == schema and name_s in recorded_functions:
+            continue  # matview's own (this catalog records it)
+        label = f"function {ns_s}.{name_s}"
         if str(lang) not in ("plpgsql", "sql"):
             found.append(f"{label} (written in {lang}, which cannot be analyzed)")
             continue
         try:
-            if mentions(str(src or ""), targets, schema, rules):
+            if mentions(str(src or ""), targets, schema, rules, qualified_only=_search_path_excludes(config, schema, rules)):
                 found.append(label)
         except sqlglot.errors.TokenError:
             found.append(f"{label} (definition could not be analyzed)")
