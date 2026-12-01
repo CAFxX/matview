@@ -201,7 +201,7 @@ jobs:
               -p 5432:5432 \
               "$IMAGE"
             for i in $(seq 1 60); do
-              if docker exec pg-srv pg_isready -U postgres -d matview_test; then
+              if docker exec pg-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
                 echo "$LABEL is ready!"
                 exit 0
               fi
@@ -294,7 +294,7 @@ jobs:
               -p 5432:5432 \
               "$IMAGE"
             for i in $(seq 1 60); do
-              if docker exec db-srv pg_isready -U postgres -d matview_test; then
+              if docker exec db-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
                 exit 0
               fi
               sleep 2
@@ -444,7 +444,7 @@ jobs:
               -p 5432:5432 \
               "$PG_IMAGE"
             for i in $(seq 1 60); do
-              if docker exec fuzz-srv pg_isready -U postgres -d matview_test; then
+              if docker exec fuzz-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
                 exit 0
               fi
               sleep 2

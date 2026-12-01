@@ -1309,6 +1309,30 @@ def _deferred_success_script(deferred: Dict[str, Any]) -> str:
     return run.split("<<'PY'\n", 1)[1].rsplit("PY", 1)[0]
 
 
+def pg_readiness_probe_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
+    """Every `docker exec ... pg_isready` readiness probe must use TCP
+    (`-h 127.0.0.1`). The postgres image's entrypoint first runs a temporary
+    server for initdb that listens only on the Unix socket; a socket probe
+    reports it ready, the tests then connect over TCP while it restarts and
+    fail with "server closed the connection unexpectedly" (ci-deferred run
+    46596018730, PostgreSQL 17 seed shard 0)."""
+    import shlex
+
+    errors: List[str] = []
+    for fname, wf in sorted(workflows.items()):
+        for jid, job in (wf.get("jobs") or {}).items():
+            for step in (job or {}).get("steps") or []:
+                for line in str(step.get("run", "")).splitlines():
+                    if "pg_isready" not in line or "docker" not in line:
+                        continue
+                    tokens = shlex.split(line.replace(";", " ; "))
+                    if "pg_isready" in tokens:
+                        args = tokens[tokens.index("pg_isready") + 1:]
+                        if "-h" not in args or args[args.index("-h") + 1:args.index("-h") + 2] != ["127.0.0.1"]:
+                            errors.append(f"{fname} {jid}: pg_isready probe must use TCP (-h 127.0.0.1): {line.strip()}")
+    return errors
+
+
 class TestWorkflowHygiene(unittest.TestCase):
     """Timeouts, CI coverage of every test file, and the deferred sweep's contract."""
 
@@ -1320,6 +1344,15 @@ class TestWorkflowHygiene(unittest.TestCase):
 
     def test_every_job_has_a_bounded_timeout(self) -> None:
         self.assertEqual(timeout_errors(self.workflows), [])
+
+    def test_postgres_readiness_is_probed_over_tcp(self) -> None:
+        self.assertEqual(pg_readiness_probe_errors(self.workflows), [])
+        import copy
+        wfs = copy.deepcopy(self.workflows)
+        for step in wfs["ci-deferred.yml"]["jobs"]["fuzz-stress"]["steps"]:
+            step["run"] = str(step.get("run", "")).replace("pg_isready -h 127.0.0.1 ", "pg_isready ")
+        errors = pg_readiness_probe_errors(wfs)
+        self.assertTrue(any("ci-deferred.yml fuzz-stress" in e for e in errors), errors)
 
     def test_timeout_validator_detects_missing_and_excessive_timeouts(self) -> None:
         import copy
