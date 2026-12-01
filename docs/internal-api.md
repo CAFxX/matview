@@ -66,7 +66,8 @@ SQLite file path, `postgresql://user:pass@host/db`, `mysql://...`,
 `mariadb://...`) or an existing DB-API connection; see
 [Transactions and drivers](../GUIDE.md#transactions-and-drivers) for which drivers work.
 Other public methods: `sync_views()` (declarative reconciliation of a set of
-definitions, optionally `prune_removed=True`), `drop_view()`, `diff_views()`,
+definitions, optionally `prune_removed=True`), `drop_view()`, `planned_drop()`,
+`diff_views()`,
 `check_schema_drift()`, `repair_view()`, `apply_schema_ddl()`,
 `backfill_incrementally()`, `bulk_changes()`, `get_catalog()` and the static
 `configure_sqlite_connection()`. To generate SQL without a connection, use
@@ -432,6 +433,14 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   requested views first. Replace it explicitly with `drop_view()` then
   `register_view()`; readers then see the view disappear and refill. A view
   whose backfill is incomplete can always be rebuilt.
+- `drop_view(name)` (the CLI `drop` command, see
+  [Dropping a view](../GUIDE.md#dropping-a-view)) drops what the catalog records
+  for one view and returns whether it was registered. `planned_drop(name)`
+  returns the same list of `DropObject` items (`kind`, `name`, `sql`), or `None` when
+  the view is not registered, and raises `UnsafeDropError` when the drop is
+  refused; `drop_view(name, expected_objects=planned)` raises `UnsafeDropError`
+  if the objects to drop changed since that list was reviewed (the CLI passes
+  the list it printed).
 - `apply_schema_ddl(ddl)` runs DDL and re-registers affected views. On
   MySQL/MariaDB it refuses (`UnsafeReplacementError`, naming the views, before
   executing anything) DDL that touches a source table of a registered view;
