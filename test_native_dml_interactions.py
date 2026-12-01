@@ -2036,6 +2036,66 @@ def _ddl_recreate(ctx: Ctx) -> None:
     _ddl_check(env, "xc", "DROP + CREATE of the source after repair")
 
 
+_NN_VIEWS = (
+    ViewDef("v_xn_s", "SELECT g, SUM(v) AS s, AVG(v) AS a, COUNT(*) AS c FROM xn GROUP BY g"),
+    ViewDef("v_xn_u", "SELECT g, SUM(v) AS s, AVG(v) AS a, COUNT(*) AS c FROM "
+            "(SELECT g, v FROM xn UNION ALL SELECT g, v FROM xnb) AS u GROUP BY g"),
+    # Without a COUNT(*) output the hidden row count is the reused counter.
+    ViewDef("v_xn_sn", "SELECT g, SUM(v) AS s FROM xn GROUP BY g"),
+    ViewDef("v_xn_un", "SELECT g, SUM(v) AS s FROM "
+            "(SELECT g, v FROM xn UNION ALL SELECT g, v FROM xnb) AS u GROUP BY g"),
+)
+
+
+@cell("ddl_drop_not_null_used_column", AREA_B,
+      "Out-of-band DROP NOT NULL of an aggregated column (ALTER COLUMN ... DROP NOT NULL / MODIFY ... NULL), then NULL writes",
+      "a NOT NULL argument lets SUM/AVG reuse the group row count as their non-NULL count, so NULL writes after the "
+      "DDL make those columns stale (SUM 0 instead of NULL, AVG over the wrong count; on PostgreSQL a view without "
+      "COUNT(*) also loses a group whose remaining rows are all NULL); check_schema_drift() reports "
+      "the view drifted (the signature covers nullability) and repair_view() (MySQL/MariaDB: drop_view() + "
+      "register_view()) restores exactness. SQLite cannot drop NOT NULL in place (that is ddl_drop_recreate_source)",
+      sqlite=NA, postgres=LIMITED, mysql=LIMITED, mariadb=LIMITED)
+def _ddl_drop_not_null(ctx: Ctx) -> None:
+    from matview import UnsafeReplacementError
+
+    cols = "id INT PRIMARY KEY, g INT NOT NULL, v BIGINT NOT NULL"
+    engine = ctx.pick(postgres="", mysql=" ENGINE=InnoDB")
+    env = ctx.fresh(
+        {ctx.family: [f"CREATE TABLE xn ({cols}){engine}", f"CREATE TABLE xnb ({cols}){engine}"]},
+        _NN_VIEWS,
+        ["INSERT INTO xn (id, g, v) VALUES (1, 1, 4), (2, 1, 6), (3, 2, 5)",
+         "INSERT INTO xnb (id, g, v) VALUES (1, 2, 7)"],
+    )
+    for vd in _NN_VIEWS:
+        assert not h._counter_columns(env, vd.name), vd.name
+    env.check("NOT NULL argument reusing the row count")
+    other = env.connect()
+    env.execute(ctx.pick(postgres="ALTER TABLE xn ALTER COLUMN v DROP NOT NULL",
+                         mysql="ALTER TABLE xn MODIFY v BIGINT NULL"), other)
+    other.commit()
+    env.execute("INSERT INTO xn (id, g, v) VALUES (4, 1, NULL), (5, 3, NULL), (8, 7, NULL), (9, 7, 5)")
+    env.execute("DELETE FROM xn WHERE id IN (3, 9)")
+    env.commit()
+    drift = env.manager.check_schema_drift()
+    env.commit()
+    for vd in _NN_VIEWS:
+        assert drift[vd.name] == "drifted", (vd.name, drift[vd.name])
+        if ctx.family == "mysql":
+            with pytest.raises(UnsafeReplacementError):
+                env.manager.repair_view(vd.name)
+            env.rollback()
+            env.manager.drop_view(vd.name)
+            env.register(vd)
+        else:
+            env.manager.repair_view(vd.name)
+        env.commit()
+    env.check("DROP NOT NULL and NULL writes after repair")
+    env.execute("INSERT INTO xn (id, g, v) VALUES (6, 1, NULL), (7, 3, 2)")
+    env.execute("DELETE FROM xn WHERE id IN (1, 2)")
+    env.commit()
+    env.check("NULL writes maintained after repair")
+
+
 # ---------------------------------------------------------------------------
 # C. Transactions
 # ---------------------------------------------------------------------------

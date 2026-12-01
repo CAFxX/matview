@@ -1455,11 +1455,29 @@ class PlannerMixin(MixinHost):
             return None
 
         sg_d = _sqlglot_dialect(self.dialect)
+
+        def _has_column_alias_list(node: Any) -> bool:
+            # `AS u(k, y, x)` / `WITH u(k, y, x)` renames the UNION columns
+            # positionally; the compiled maintenance names them by the first
+            # branch's aliases, so such a view is not decomposed here.
+            alias_node = node.args.get("alias") if isinstance(node, sqlglot_exp.Expr) else None
+            return isinstance(alias_node, sqlglot_exp.TableAlias) and bool(alias_node.columns)
+
+        # The UNION ALL source must be the only FROM item: the compiled
+        # maintenance and initial population aggregate the UNION alone, so a
+        # JOIN (or comma join) beside it would be silently dropped.
+        if q_ast.args.get("joins"):
+            return None
+        from_clause = q_ast.args.get("from_") or q_ast.args.get("from")
+        if not isinstance(from_clause, sqlglot_exp.From) or _has_column_alias_list(from_clause.this):
+            return None
         if v.has_cte:
             with_node = q_ast.args.get("with_") or q_ast.args.get("with")
             if not isinstance(with_node, sqlglot_exp.With) or bool(with_node.args.get("recursive")) or len(with_node.expressions) != 1:
                 return None
             cte_node = with_node.expressions[0]
+            if _has_column_alias_list(cte_node):
+                return None
             cte_name = cte_node.alias
             if len(v.joins) != 1 or v.joins[0].table_name.lower() != cte_name.lower():
                 return None
