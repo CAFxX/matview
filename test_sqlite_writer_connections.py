@@ -140,6 +140,117 @@ class WriterInitializerTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             MaterializedViewManager.configure_sqlite_connection(object())
 
+    _NORMALIZE_SCHEMA = """
+        CREATE TABLE norm_rows (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, value TEXT);
+        INSERT INTO norm_rows VALUES (1, 1, 'initial'), (2, 1, 'b'), (3, 2, NULL);
+    """
+    _NORMALIZE_TRIGGER = """
+        CREATE TRIGGER normalize_value
+        AFTER UPDATE OF value ON norm_rows
+        {guard}
+        BEGIN
+            UPDATE norm_rows SET value = trim(NEW.value) WHERE id = NEW.id;
+        END;
+    """
+
+    def test_guarded_self_updating_trigger_is_maintained_under_recursive_triggers(self) -> None:
+        """README pattern: a self-updating user trigger guarded by a null-safe
+        ``WHEN NEW.value IS NOT OLD.value`` terminates under the
+        ``recursive_triggers = ON`` setting matview requires, and every view
+        stays equal to the original query through the recursive updates."""
+        views = {
+            "norm_proj": "SELECT id, grp, value FROM norm_rows",
+            "norm_counts": "SELECT value, COUNT(*) AS n, SUM(grp) AS s FROM norm_rows GROUP BY value",
+            "norm_minmax": "SELECT grp, MIN(value) AS lo, MAX(value) AS hi, COUNT(value) AS c FROM norm_rows GROUP BY grp",
+        }
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            conn.executescript(self._NORMALIZE_SCHEMA)
+            # Created before registration: SQLite fires the newest trigger
+            # first, so matview's triggers maintain the outer row change before
+            # the user trigger's nested UPDATE runs (see the next test).
+            conn.executescript(self._NORMALIZE_TRIGGER.format(guard="WHEN NEW.value IS NOT OLD.value"))
+            manager = MaterializedViewManager(conn)
+            self.assertEqual(conn.execute("PRAGMA recursive_triggers;").fetchone()[0], 1)
+            for name, sql in views.items():
+                manager.register_view(f"CREATE VIEW {name} AS {sql}")
+
+            def check(step: str) -> None:
+                for name, sql in views.items():
+                    with self.subTest(step=step, view=name):
+                        self.assertEqual(
+                            sorted(conn.execute(f"SELECT * FROM {name}").fetchall(), key=repr),
+                            sorted(conn.execute(sql).fetchall(), key=repr),
+                        )
+
+            conn.execute("UPDATE norm_rows SET value = '  normalized  ' WHERE id = 1")
+            self.assertEqual(conn.execute("SELECT value FROM norm_rows WHERE id = 1").fetchone(), ("normalized",))
+            check("single-row normalization")
+            # NULL transitions both ways: IS NOT is null-safe, so the recursive
+            # invocation stops instead of being skipped (!= would yield NULL).
+            conn.execute("UPDATE norm_rows SET value = NULL WHERE id = 1")
+            conn.execute("UPDATE norm_rows SET value = ' x ' WHERE id = 3")
+            self.assertEqual(conn.execute("SELECT value FROM norm_rows ORDER BY id").fetchall(),
+                             [(None,), ("b",), ("x",)])
+            check("NULL transitions")
+            # Multi-row statement: every row recurses once, groups merge.
+            conn.execute("UPDATE norm_rows SET value = ' b' || substr('  ', 1, id)")
+            self.assertEqual({r[0] for r in conn.execute("SELECT value FROM norm_rows")}, {"b"})
+            check("multi-row merge")
+            # REPLACE (the reason recursive triggers are on) next to the user trigger.
+            conn.execute("REPLACE INTO norm_rows VALUES (2, 2, 'z')")
+            check("replace")
+            # A rolled-back recursive update restores views and base table.
+            conn.execute("BEGIN")
+            conn.execute("UPDATE norm_rows SET value = '  rolled  ' WHERE grp = 1")
+            check("inside transaction")
+            conn.execute("ROLLBACK")
+            check("after rollback")
+            self.assertEqual(set(manager.check_schema_drift().values()), {"ok"})
+        finally:
+            conn.close()
+
+    def test_self_updating_trigger_created_after_registration_needs_repair(self) -> None:
+        # The same guarded trigger created after registration fires before the
+        # maintenance triggers and the view keeps the pre-normalization value.
+        # check_schema_drift() reports it and repair_view() fixes the order.
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            conn.executescript(self._NORMALIZE_SCHEMA)
+            manager = MaterializedViewManager(conn)
+            manager.register_view("CREATE VIEW norm_proj AS SELECT id, value FROM norm_rows")
+            conn.executescript(self._NORMALIZE_TRIGGER.format(guard="WHEN NEW.value IS NOT OLD.value"))
+            self.assertEqual(manager.check_schema_drift(), {"norm_proj": "triggers_out_of_order"})
+            conn.execute("UPDATE norm_rows SET value = '  late  ' WHERE id = 1")
+            live = sorted(conn.execute("SELECT id, value FROM norm_rows").fetchall())
+            self.assertNotEqual(sorted(conn.execute("SELECT * FROM norm_proj").fetchall()), live)
+            self.assertEqual(manager.repair_view("norm_proj"), {"norm_proj": "rebuilt"})
+            self.assertEqual(manager.check_schema_drift(), {"norm_proj": "ok"})
+            conn.execute("UPDATE norm_rows SET value = '  again  ' WHERE id = 2")
+            self.assertEqual(sorted(conn.execute("SELECT * FROM norm_proj").fetchall()),
+                             sorted(conn.execute("SELECT id, value FROM norm_rows").fetchall()))
+        finally:
+            conn.close()
+
+    def test_unguarded_self_updating_trigger_fails_under_recursive_triggers(self) -> None:
+        # The limitation the README documents: SQLite's default (recursive
+        # triggers OFF) fires the unguarded trigger once; the setting matview
+        # requires makes it recurse to SQLITE_MAX_TRIGGER_DEPTH and fail.
+        for configured in (False, True):
+            with self.subTest(recursive_triggers=configured):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.execute(f"PRAGMA recursive_triggers = {'ON' if configured else 'OFF'}")
+                    conn.executescript(self._NORMALIZE_SCHEMA + self._NORMALIZE_TRIGGER.format(guard=""))
+                    if configured:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "too many levels of trigger recursion"):
+                            conn.execute("UPDATE norm_rows SET value = '  n  ' WHERE id = 1")
+                    else:
+                        conn.execute("UPDATE norm_rows SET value = '  n  ' WHERE id = 1")
+                        self.assertEqual(conn.execute("SELECT value FROM norm_rows WHERE id = 1").fetchone(), ("n",))
+                finally:
+                    conn.close()
+
     def test_manager_configures_its_own_connection_and_fails_closed(self) -> None:
         conn = sqlite3.connect(":memory:")
         try:
