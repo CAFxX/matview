@@ -159,6 +159,7 @@ class TableSchema:
     name: str
     columns: Dict[str, ColumnDef]
     fk_cascade_actions: Tuple[str, ...] = ()
+    fk_cascade_edges: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     has_foreign_keys: bool = False
     is_partitioned: bool = False
     has_on_conflict_replace: bool = False
@@ -166,6 +167,10 @@ class TableSchema:
     pk_columns: Tuple[str, ...] = ()
     without_rowid: bool = False
     strict: bool = False
+
+    @property
+    def fk_cascade_targets(self) -> Tuple[str, ...]:
+        return tuple(t for t, _ in self.fk_cascade_edges if t)
 
     def effective_pk_columns(self) -> Tuple[str, ...]:
         if self.pk_columns:

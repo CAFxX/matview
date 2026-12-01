@@ -37,6 +37,10 @@ class Strategy(str, Enum):
     SCOPED_REFRESH = "scoped refresh of the affected groups"
     ALGEBRAIC_DELTA = "algebraic delta (add/subtract)"
     GROUP_SCOPED_RECOMPUTE = "group-scoped recompute"
+    # SQLite: algebraic join deltas, except that the AFTER UPDATE/DELETE
+    # triggers of a source whose cascading FK actions reach another join
+    # source re-run the plan's population for the whole view.
+    CASCADE_PARENT_REBUILD = "rebuild on cascading parent UPDATE/DELETE"
 
 
 class DiagnosticSeverity(str, Enum):

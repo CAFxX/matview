@@ -502,7 +502,7 @@ a local server with the default 0 skips the cell.
 | `generated_virtual` | Views over a VIRTUAL generated column while its inputs change | exact | exact (18+) | exact | exact | PostgreSQL 18+ fixed here: statement triggers project non-virtual transition columns explicitly and compute VIRTUAL generated columns from their catalog generation expressions instead of reading them from the transition tables |
 | `pg_domains` | Source columns of domain types over BIGINT, VARCHAR(n), TEXT, TEXT with CHECK, TEXT COLLATE "C" and CHAR(n): grouped by, aggregated, projected (incl. domain CHECK violations) | n/a | exact | n/a | n/a | registration used to fail (backing column declared as type DOMAIN; for a domain over TEXT or CHAR(n) the reflected collation "default" and the lost CHAR length) and a domain group key was refused by the canonical group-key function; a domain over an array type still fails (array backing types) |
 | `fk_referential_actions` | FK ON DELETE SET NULL / SET DEFAULT / CASCADE and ON UPDATE CASCADE / SET NULL into a view's source | exact | exact | refused | refused | MySQL/MariaDB: InnoDB referential actions fire no triggers, so registration refuses (MYSQL_FK_CASCADE_NO_TRIGGER, also for SET NULL); InnoDB has no SET DEFAULT |
-| `fk_action_into_both_join_sources` | An FK action (ON UPDATE CASCADE / ON DELETE SET NULL of the join key) modifying both sources of a join view | **WRONG** | exact | n/a | n/a | PostgreSQL: Stage 3 statement bracket stages both parent and cascaded child deltas and reconciles once via inclusion-exclusion; SQLite runs the cascade before the parent row's maintenance trigger; MySQL/MariaDB refuse as in fk_referential_actions; TODO: Exact Maintenance When a User Trigger or FK Action Runs Before the Maintenance Trigger |
+| `fk_action_into_both_join_sources` | An FK action (ON UPDATE CASCADE / ON DELETE SET NULL of the join key) modifying both sources of a join view | exact | exact | n/a | n/a | PostgreSQL: Stage 3 statement bracket stages both parent and cascaded child deltas and reconciles once via inclusion-exclusion; SQLite: a Tier 1 join whose sources are coupled by cascading FK actions keeps its algebraic triggers except the cascade parent's AFTER UPDATE and/or AFTER DELETE triggers of the events whose FK actions reach the other source, which rebuild the view from the post-cascade state (strategy rebuild on cascading parent UPDATE/DELETE, SQLITE_FK_CASCADE_JOIN_FULL_REFRESH; O(view) per such parent row, every INSERT and child write stays O(1)); MySQL/MariaDB refuse as in fk_referential_actions |
 | `fk_cascade_added_after_registration` | A cascading FK added to a source table after the view was registered (out-of-band ALTER TABLE) | n/a | exact | limited | limited | MySQL/MariaDB: InnoDB cascaded deletes fire no triggers, so the view becomes stale, but check_schema_drift() reports invalid (re-evaluating MYSQL_FK_CASCADE_NO_TRIGGER), repair_view() and sync_views() refuse while the cascading FK exists, and dropping the cascading FK + repair_view() restores exactness; SQLite cannot add an FK to an existing table |
 | `fk_enforcement_off` | Writes with FK enforcement switched off (SET foreign_key_checks = 0 / PRAGMA foreign_keys = OFF) | exact | n/a | exact | exact | no referential action runs, so only the statement's own rows change; PostgreSQL has no such switch (see pg_session_replication_role) |
 | `mariadb_system_versioning` | System-versioned (temporal) source table: UPDATE/DELETE create history rows; DELETE HISTORY | n/a | n/a | n/a | exact | the view and its oracle read the current rows |
@@ -520,7 +520,7 @@ a local server with the default 0 skips the cell.
 | `two_phase_commit` | Two-phase commit: PREPARE TRANSACTION / COMMIT/ROLLBACK PREPARED; XA START ... XA COMMIT/ROLLBACK | n/a | exact | exact | exact | PostgreSQL needs max_prepared_transactions > 0 (enabled in PostgreSQL 15/18 CI, where the cell fails instead of skipping if it is 0; local servers with the default 0 skip this cell) |
 | `statement_fails_midway` | An upsert failing on its third row (CHECK) inside a multi-statement transaction, then more statements | exact | exact | exact | exact | twin; PostgreSQL continues after ROLLBACK TO SAVEPOINT, the others after the statement-level rollback |
 
-Counts per product (exact, limited, refused, WRONG, n/a): sqlite 34/7/1/2/21; postgres 40/2/2/0/21; mysql 31/3/5/0/26; mariadb 33/3/5/0/24.
+Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/1/1/21; postgres 40/2/2/0/21; mysql 31/3/5/0/26; mariadb 33/3/5/0/24.
 <!-- END GENERATED: dml-matrix -->
 
 Not covered by the matrix: MySQL/MariaDB replication appliers, running
@@ -1389,6 +1389,22 @@ views, each key value is mapped to a canonical text by a per-view function
   `utf8mb4_0900_*` collation (MySQL's default), `utf8mb4_general_ci`,
   `utf8mb4_bin`, or `latin1_*` (see TODO.md, "Group keys follow the grouped
   expression's collation", for the incremental follow-ups).
+- SQLite runs foreign-key referential actions (`ON UPDATE`/`ON DELETE` `CASCADE`,
+  `SET NULL`, `SET DEFAULT`) after the parent row changes but before the parent's
+  `AFTER` trigger, so a join delta computed there would see the already-cascaded
+  child rows. When such an FK path (direct, transitive, or self-referencing) links
+  two sources of a Tier 1 join view, the view stays Tier 1 except for the `AFTER
+  UPDATE` and/or `AFTER DELETE` triggers of the cascade-parent tables, which
+  rebuild the view from the current state (exact by construction; O(view) per
+  updated or deleted parent row). Only the events whose FK actions can reach the
+  other source rebuild: an `UPDATE` fires only `ON UPDATE` actions and a `DELETE`
+  only `ON DELETE` actions (a parent whose FKs are `ON DELETE` only rebuilds on
+  `DELETE` alone); every `INSERT`, the other event and every write to the other
+  tables stay O(1)-per-row deltas. This is announced as strategy `rebuild on
+  cascading parent UPDATE/DELETE`; a coupled Tier 2 self-join refreshes fully on
+  every write (`full refresh of the original query`). Both use the code
+  `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`; `NO ACTION`/`RESTRICT` FKs keep plain
+  incremental maintenance.
 - SQLite: `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP` (also with `DISTINCT`
   or `FILTER`) are **usually not correctly rounded**: over ordinary two-decimal
   data the stored double differs from the exact variance rounded once in the

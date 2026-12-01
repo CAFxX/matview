@@ -1664,9 +1664,12 @@ _FK_JOIN_SCHEMA = {
 @cell("fk_action_into_both_join_sources", AREA_B,
       "An FK action (ON UPDATE CASCADE / ON DELETE SET NULL of the join key) modifying both sources of a join view",
       "PostgreSQL: Stage 3 statement bracket stages both parent and cascaded child deltas and reconciles once "
-      "via inclusion-exclusion; SQLite runs the cascade before the parent row's maintenance trigger; MySQL/MariaDB "
-      "refuse as in fk_referential_actions",
-      todo=TRIGGER_ORDER_TODO, sqlite=WRONG, postgres=EXACT)
+      "via inclusion-exclusion; SQLite: a Tier 1 join whose sources are coupled by cascading FK actions keeps "
+      "its algebraic triggers except the cascade parent's AFTER UPDATE and/or AFTER DELETE triggers of the events "
+      "whose FK actions reach the other source, which rebuild the view from the post-cascade state (strategy "
+      "rebuild on cascading parent UPDATE/DELETE, SQLITE_FK_CASCADE_JOIN_FULL_REFRESH; O(view) per such parent "
+      "row, every INSERT and child write stays O(1)); MySQL/MariaDB refuse as in fk_referential_actions",
+      sqlite=EXACT, postgres=EXACT)
 def _fk_join(ctx: Ctx) -> None:
     rows = [r for r in _base_rows() if r[1] is not None]
     env = ctx.fresh(_FK_JOIN_SCHEMA, [V_J, V_PJ, V_AGG],
@@ -1676,6 +1679,13 @@ def _fk_join(ctx: Ctx) -> None:
     ctx.check("ON UPDATE CASCADE of the join key", env, end_tx=False)
     env.execute("DELETE FROM d WHERE g = 3")
     ctx.commit_check("ON DELETE SET NULL of the join key", env)
+    # Writes without a cascade around the cascaded state (SQLite: the
+    # algebraic triggers of the child and of a parent INSERT).
+    env.execute("INSERT INTO d (g, name) VALUES (7, 'n1')")
+    env.execute("INSERT INTO t (id, g, v, w, u) VALUES (101, 101, 5, 1, 1), (102, 7, 9, 2, 2)")
+    env.execute("UPDATE t SET g = 7 WHERE id = 1")
+    env.execute("DELETE FROM t WHERE id = 2")
+    ctx.commit_check("child and parent writes without a cascade", env)
 
 
 _FK_LATE_SCHEMA = {

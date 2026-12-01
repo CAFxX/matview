@@ -86,6 +86,21 @@ from .sql_frontend import (
 # Diagnostic code of the HAVING scalar-subquery-aggregate fallback.
 HAVING_SUBQUERY_AGGREGATE_FALLBACK = "HAVING_SUBQUERY_AGGREGATE_FALLBACK"
 COLLATION_KEY_FALLBACK = "COLLATION_KEY_FALLBACK"
+SQLITE_FK_CASCADE_JOIN_FULL_REFRESH = "SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"
+
+# SQLite FK referential actions (as recorded in TableSchema.fk_cascade_edges):
+# the parent event that fires each one and the event it applies to the child
+# rows. ON DELETE CASCADE deletes them; every other action updates them.
+_SQLITE_FK_EVENTS = ("UPDATE", "DELETE")
+_SQLITE_FK_ACTION_EFFECTS: Dict[str, Tuple[str, str]] = {
+    "ON DELETE CASCADE": ("DELETE", "DELETE"),
+    "ON DELETE SET NULL": ("DELETE", "UPDATE"),
+    "ON DELETE SET DEFAULT": ("DELETE", "UPDATE"),
+    "ON UPDATE CASCADE": ("UPDATE", "UPDATE"),
+    "ON UPDATE SET NULL": ("UPDATE", "UPDATE"),
+    "ON UPDATE SET DEFAULT": ("UPDATE", "UPDATE"),
+}
+
 # Diagnostic code of the full refresh of the original query (``atomic_query_sync``).
 FULL_REFRESH_FALLBACK = "FULL_REFRESH_FALLBACK"
 
@@ -1583,7 +1598,202 @@ class PlannerMixin(MixinHost):
         if self._key_collation_fallback_reason(strategy, mode):
             # Exact by construction; announced by _fallback_diagnostics.
             return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
+        if self._sqlite_fk_cascade_join_reason(strategy, mode) and not self._sqlite_fk_cascade_rebuild_supported(
+            strategy, mode
+        ):
+            # Exact by construction; announced by _fallback_diagnostics. (A
+            # Tier 1 join instead keeps its algebraic triggers and rebuilds in
+            # the cascade parents' AFTER UPDATE/DELETE triggers only.)
+            return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
         return strategy, mode
+
+    def _sqlite_fk_cascade_join_reason(
+        self, strategy: MaintenanceStrategy, mode: str
+    ) -> Optional[str]:
+        """Why SQLite FK referential actions make plain incremental join
+        maintenance of this view inexact (``None`` when they do not); see
+        ``_sqlite_fk_cascade_coupling``."""
+        coupling = self._sqlite_fk_cascade_coupling(strategy, mode)
+        return coupling[0] if coupling is not None else None
+
+    def _sqlite_fk_cascade_coupling(
+        self, strategy: MaintenanceStrategy, mode: str
+    ) -> Optional[Tuple[str, Tuple[str, ...], Tuple[Tuple[str, Tuple[str, ...]], ...]]]:
+        """On SQLite, foreign-key referential actions (``ON UPDATE/DELETE``
+        ``CASCADE``, ``SET NULL``, ``SET DEFAULT``) execute after the parent row
+        changes but before the parent table's ``AFTER`` trigger fires. When a
+        cascading FK path connects two join occurrences of an algebraic (Tier 1)
+        join view (directly or transitively through intermediate tables) -- or
+        a self-``INNER``/``CROSS`` join over a self-referencing cascading FK --
+        the parent's incremental join delta observes the post-cascade rows of
+        the other occurrence and double-counts or drops rows (while Tier 2
+        self-joins would silently emit full-refresh triggers).
+
+        The path search is event-aware: an ``UPDATE`` of a table fires only the
+        ``ON UPDATE`` actions of the FKs referencing it and a ``DELETE`` only
+        the ``ON DELETE`` actions; ``ON DELETE CASCADE`` deletes the child rows
+        (a ``DELETE`` of the child) and every other cascading action updates
+        them (an ``UPDATE`` of the child, whose own ``ON UPDATE`` actions may
+        fire in turn). An unrecognised action fires on both events and yields
+        both (fail closed).
+
+        Returns ``(reason, cascade_parents, rebuild_events)``: the
+        cascade-ancestor source tables (in join order) whose ``AFTER UPDATE``
+        and/or ``AFTER DELETE`` triggers can be wrong, and for each of them the
+        events (``UPDATE``/``DELETE``) that can cascade into another join
+        occurrence; ``None`` when no such coupling exists. Single-table views,
+        ``union_all_agg``/``setop`` (whose branches are always single-table),
+        ``LEFT``/``RIGHT``/``FULL`` outer joins (handled by Tier 2), joins over
+        unrelated FKs, and ``NO ACTION``/``RESTRICT`` FKs are unaffected.
+        """
+        if self.dialect != Dialect.SQLITE or len(self.view.joins) < 2:
+            return None
+        if strategy == MaintenanceStrategy.ALGEBRAIC_DELTA:
+            pass
+        elif (
+            strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA
+            and mode == "single"
+            and all(j.join_type.upper() in ("FROM", "INNER JOIN", "JOIN", "CROSS JOIN") for j in self.view.joins)
+            and len({j.table_name.lower() for j in self.view.joins}) < len(self.view.joins)
+        ):
+            pass
+        else:
+            return None
+
+        children_of: Dict[str, Dict[str, Tuple[str, ...]]] = {}
+        unknown_target_children: Dict[str, Tuple[str, ...]] = {}
+        for tbl_low, ts in self._schemas_lower.items():
+            if ts.fk_cascade_edges:
+                for parent_low, acts in ts.fk_cascade_edges:
+                    if parent_low:
+                        children_of.setdefault(parent_low, {})[tbl_low] = acts
+                    else:
+                        unknown_target_children[tbl_low] = acts
+            elif ts.fk_cascade_actions:
+                # Manually constructed TableSchema with fk_cascade_actions but
+                # no target table recorded: fail closed (its parent may be any
+                # table, so it counts as a child of every table).
+                unknown_target_children[tbl_low] = ts.fk_cascade_actions
+        if not children_of and not unknown_target_children:
+            return None
+
+        def _child_events(acts: Tuple[str, ...], event: str) -> Set[str]:
+            out: Set[str] = set()
+            for act in acts:
+                fired = _SQLITE_FK_ACTION_EFFECTS.get(act)
+                if fired is None:
+                    out.update(_SQLITE_FK_EVENTS)  # unrecognised: fail closed
+                elif fired[0] == event:
+                    out.add(fired[1])
+            return out
+
+        def _edges(cur_t: str) -> List[Tuple[str, Tuple[str, ...]]]:
+            edges = dict(unknown_target_children)
+            edges.update(children_of.get(cur_t, {}))
+            return sorted(edges.items())
+
+        joins = self.view.joins
+        coupled: List[str] = []
+        parents: List[str] = []
+        events_of: Dict[str, List[str]] = {}
+        seen_pairs: Set[Tuple[str, str]] = set()
+        for idx_p, j_p in enumerate(joins):
+            p_low = j_p.table_name.lower()
+            for start_ev in _SQLITE_FK_EVENTS:
+                # Shortest-path BFS over (table, event) states from (p_low,
+                # start_ev) along 1+ firing cascading FK edges; path_to[t] =
+                # the (child_low, edge_actions) hops of the first path to t.
+                path_to: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = {}
+                seen_states: Set[Tuple[str, str]] = set()
+                queue: List[Tuple[str, str, List[Tuple[str, Tuple[str, ...]]]]] = [(p_low, start_ev, [])]
+                q_i = 0
+                while q_i < len(queue):
+                    cur_t, cur_ev, cur_path = queue[q_i]
+                    q_i += 1
+                    for nxt_low, nxt_acts in _edges(cur_t):
+                        for nxt_ev in sorted(_child_events(nxt_acts, cur_ev)):
+                            if (nxt_low, nxt_ev) in seen_states:
+                                continue
+                            seen_states.add((nxt_low, nxt_ev))
+                            nxt_path = cur_path + [(nxt_low, nxt_acts)]
+                            path_to.setdefault(nxt_low, nxt_path)
+                            queue.append((nxt_low, nxt_ev, nxt_path))
+                for idx_c, j_c in enumerate(joins):
+                    if idx_c == idx_p:
+                        continue
+                    c_low = j_c.table_name.lower()
+                    if c_low not in path_to:
+                        continue
+                    if j_p.table_name not in parents:
+                        parents.append(j_p.table_name)
+                    p_events = events_of.setdefault(j_p.table_name, [])
+                    if start_ev not in p_events:
+                        p_events.append(start_ev)
+                    pair = (p_low, c_low)
+                    if pair in seen_pairs:
+                        continue
+                    seen_pairs.add(pair)
+                    parts = [j_p.table_name]
+                    for hop_t, hop_acts in path_to[c_low]:
+                        hop_ts = self._schemas_lower.get(hop_t)
+                        hop_name = hop_ts.name if hop_ts is not None else hop_t
+                        act_s = ", ".join(hop_acts) if hop_acts else "FK action"
+                        parts.append(f"{hop_name} ({act_s})")
+                    coupled.append(" -> ".join(parts))
+        if not coupled:
+            return None
+        reason = (
+            "SQLite runs foreign-key referential actions ("
+            + "; ".join(coupled)
+            + ") before the parent table's AFTER trigger, so incremental join deltas between "
+            "linked sources observe post-cascade rows and would double-count or miss changes"
+        )
+        rebuild_events = tuple(
+            (t, tuple(ev for ev in _SQLITE_FK_EVENTS if ev in events_of[t])) for t in parents
+        )
+        return reason, tuple(parents), rebuild_events
+
+    def _sqlite_fk_cascade_rebuild_supported(self, strategy: MaintenanceStrategy, mode: str) -> bool:
+        """Whether a cascade-coupled view keeps Tier 1 and rebuilds only in its
+        cascade parents' ``AFTER UPDATE``/``AFTER DELETE`` triggers.
+
+        SQLite runs a parent row change, then its FK actions (and the cascaded
+        rows' own triggers), then the parent's ``AFTER`` trigger, so rebuilding
+        there from the current state is exact by construction whatever the
+        child triggers did in between; parent ``INSERT``s never cascade and
+        child writes without a cascade are ordinary Tier 1 deltas. This needs
+        the plan's own population statements to be legal in a trigger body:
+        the Tier 1 join compiler populates with one ``INSERT ... SELECT`` over
+        the base tables (never a statement-level ``WITH``, which SQLite rejects
+        in triggers; checked again when the triggers are emitted). Every other
+        coupled shape (the Tier 2 self-join) falls back to a full refresh on
+        every write."""
+        return strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and mode == "join" and not self.view.has_cte
+
+    def _sqlite_fk_cascade_rebuild_tables(self) -> Tuple[str, ...]:
+        """Source tables of this plan whose SQLite ``AFTER UPDATE``/``AFTER
+        DELETE`` triggers rebuild the whole view (see
+        ``_sqlite_fk_cascade_rebuild_supported``); empty when none do."""
+        if self.dialect != Dialect.SQLITE or not self._sqlite_fk_cascade_rebuild_supported(
+            self.strategy, self._alg_mode
+        ):
+            return ()
+        coupling = self._sqlite_fk_cascade_coupling(self.strategy, self._alg_mode)
+        return coupling[1] if coupling is not None else ()
+
+    def _sqlite_fk_cascade_rebuild_events(self) -> Dict[str, Tuple[str, ...]]:
+        """For each source table (lower-cased) in
+        ``_sqlite_fk_cascade_rebuild_tables``, the events (``UPDATE``,
+        ``DELETE``) whose ``AFTER`` trigger rebuilds the view: those that can
+        cascade into another join occurrence (see
+        ``_sqlite_fk_cascade_coupling``). The other event keeps its algebraic
+        body."""
+        if self.dialect != Dialect.SQLITE or not self._sqlite_fk_cascade_rebuild_supported(
+            self.strategy, self._alg_mode
+        ):
+            return {}
+        coupling = self._sqlite_fk_cascade_coupling(self.strategy, self._alg_mode)
+        return {t.lower(): evs for t, evs in coupling[2]} if coupling is not None else {}
 
     def _natural_strategy_and_mode(self) -> Tuple[MaintenanceStrategy, str]:
         win_part_keys = self._extract_window_partition_keys()
@@ -2215,7 +2425,8 @@ class PlannerMixin(MixinHost):
             "union_all_agg": "algebraic aggregation over UNION ALL",
         }
         desc = mode_descriptions.get(self._alg_mode, "algebraic delta maintenance")
-        return (f"Tier 1 algebraic delta maintenance: {desc}.", None)
+        fk_diags = self._sqlite_fk_cascade_join_diagnostics(MaintenanceStrategy.ALGEBRAIC_DELTA)
+        return (f"Tier 1 algebraic delta maintenance: {desc}.", fk_diags[0].message if fk_diags else None)
 
     def _diagnose_tier2_fallback(self) -> Tuple[str, str]:
         if self._alg_mode == "window_partition":
@@ -2259,6 +2470,9 @@ class PlannerMixin(MixinHost):
         exact_fb = self._exact_full_refresh_fallback()
         if exact_fb is not None:
             return (sel, exact_fb.message())
+        fk_diags = self._sqlite_fk_cascade_join_diagnostics(MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+        if fk_diags:
+            return (sel, fk_diags[0].message)
         if self._routes_unrecognized_to_full_refresh():
             no_rule = self._unrecognized_aggregate_full_refresh_fallback()
             if no_rule is not None:
@@ -2793,7 +3007,11 @@ class PlannerMixin(MixinHost):
 
     def _fallback_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Announced fallbacks of this plan (see matview.diagnostics)."""
-        routed = self._exact_routing_diagnostics(strategy) + self._collation_fallback_diagnostics(strategy)
+        routed = (
+            self._exact_routing_diagnostics(strategy)
+            + self._collation_fallback_diagnostics(strategy)
+            + self._sqlite_fk_cascade_join_diagnostics(strategy)
+        )
         if strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC and not routed:
             # Every full refresh is announced; a routing or collation fallback
             # already names its specific reason (and is not repeated here).
@@ -2861,6 +3079,96 @@ class PlannerMixin(MixinHost):
                     "explicitly.",
                 ),
                 details={"maintenance_strategy": strategy.value, "natural_strategy": nat_strategy.value, "natural_mode": nat_mode},
+            ),
+        )
+
+    def _sqlite_fk_cascade_join_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """The exact fallback taken on SQLite when cascading FK actions couple
+        two join occurrences of an otherwise incremental view: a Tier 1 join
+        rebuilds only in its cascade parents' AFTER UPDATE/DELETE triggers,
+        any other coupled shape refreshes fully on every write."""
+        if self._exact_full_refresh_fallback() is not None:
+            return ()
+        remedy = (
+            "replace the cascading ON UPDATE/DELETE actions between the joined tables with NO ACTION/RESTRICT "
+            "and update or delete the child rows explicitly, so that every write is maintained incrementally"
+        )
+        if strategy == MaintenanceStrategy.ALGEBRAIC_DELTA:
+            parents = self._sqlite_fk_cascade_rebuild_tables()
+            reason = self._sqlite_fk_cascade_join_reason(self.strategy, self._alg_mode)
+            if not parents or not reason:
+                return ()
+            evs_low = self._sqlite_fk_cascade_rebuild_events()
+            rebuild_events = {t: list(evs_low.get(t.lower(), ())) for t in parents}
+            per_table = "; ".join(f"{' and '.join(rebuild_events[t])} on {t}" for t in parents)
+            names = ", ".join(parents)
+            reason = (
+                f"{reason}. Only {per_table} rebuild the view, in the AFTER triggers of those cascade parent "
+                "table(s), which SQLite runs after the cascaded rows and their triggers."
+            )
+            skip_notes: List[str] = []
+            for t in parents:
+                if "UPDATE" not in rebuild_events[t]:
+                    continue
+                t_ts = self._schemas_lower.get(t.lower())
+                ref_cols = self._referenced_columns_for_table(t)
+                if t_ts is not None and {c.lower() for c in ref_cols} >= {c.lower() for c in t_ts.columns}:
+                    skip_notes.append(
+                        f"an UPDATE of {t} rebuilds unless it leaves every column of {t} unchanged, since the "
+                        "query reads all of them (e.g. through * or COUNT(*))"
+                    )
+                else:
+                    skip_notes.append(
+                        f"an UPDATE of {t} leaving the columns the view reads from it ({', '.join(ref_cols)}) "
+                        "unchanged is skipped"
+                    )
+            skip_s = f" ({'; '.join(skip_notes)})" if skip_notes else ""
+            cost = (
+                f"O(size of the query result and its inputs) per rebuilding updated or deleted row of {names}"
+                f"{skip_s}; every other write (every INSERT, and the other UPDATE/DELETE writes) stays an "
+                "O(1)-per-row algebraic join delta."
+            )
+            nat_strategy, nat_mode = strategy, self._alg_mode
+            remedy += " (O(1)-per-row algebraic join deltas)."
+            diag_strategy = Strategy.CASCADE_PARENT_REBUILD
+        elif strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC:
+            nat_strategy, nat_mode = self._natural_strategy_and_mode()
+            if self._key_collation_fallback_reason(nat_strategy, nat_mode):
+                return ()
+            reason = self._sqlite_fk_cascade_join_reason(nat_strategy, nat_mode)
+            if not reason or self._sqlite_fk_cascade_rebuild_supported(nat_strategy, nat_mode):
+                return ()
+            reason = f"{reason}."
+            cost = (
+                "every write to a joined table re-runs the view query and replaces the stored result "
+                "(O(size of the query result and its inputs) per affected row on SQLite)."
+            )
+            parents = ()
+            remedy += "."
+            rebuild_events = {
+                j.table_name: ["INSERT", "UPDATE", "DELETE"]
+                for j in self.view.joins
+            }
+            diag_strategy = Strategy.FULL_REFRESH
+        else:
+            return ()
+        return (
+            Diagnostic(
+                code=SQLITE_FK_CASCADE_JOIN_FULL_REFRESH,
+                severity=DiagnosticSeverity.INFO,
+                view=self.logical_view_name,
+                strategy=diag_strategy,
+                columns=(),
+                expressions=(reason,),
+                message=exact_fallback_message(diag_strategy, reason, cost, remedy),
+                details={
+                    "maintenance_strategy": strategy.value,
+                    "natural_strategy": nat_strategy.value,
+                    "natural_mode": nat_mode,
+                    "rebuild_tables": list(parents),
+                    # {source table: events whose AFTER trigger rebuilds the view}
+                    "rebuild_events": rebuild_events,
+                },
             ),
         )
 
