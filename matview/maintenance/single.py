@@ -201,6 +201,41 @@ class Tier1SingleMixin(MixinHost):
             return {}
         return getattr(self, "_sqlite_acnt_cols", {})
 
+    def _sqlite_strict_integer_aggregate_arg(self, item: SelectItem) -> bool:
+        """Whether a bare aggregate argument is guaranteed INTEGER by its STRICT source.
+
+        SQLite STRICT tables reject every non-NULL value that cannot be losslessly
+        converted to the declared INT/INTEGER type. That makes the approximate-value
+        counter unnecessary for SUM/TOTAL/AVG over such a column. The separate
+        dirty-row guard remains necessary for integer overflow and REAL precision.
+        Do not extend this proof to expressions: even v + 1 can
+        overflow into REAL, nor to non-STRICT sources that accept other storage
+        classes, nor to generated columns, whose values STRICT does not check.
+        """
+        if (
+            self.dialect != Dialect.SQLITE
+            or self._alg_mode != "single"
+            or item.is_distinct
+            or not item.is_aggregate
+            or item.agg_func not in (AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG)
+        ):
+            return False
+        schema = self.primary_schema
+        if schema is None or not schema.strict or not item.arg_expr:
+            return False
+        col = self._lookup_col_def(item.arg_expr)
+        # STRICT does not type-check generated columns: an INTEGER column
+        # GENERATED AS (x * 0.1) stores REAL values.
+        return (
+            col is not None
+            and not col.generated
+            and col.data_type.strip().upper() in {"INT", "INTEGER"}
+        )
+
+    def _sqlite_dirty_needed(self) -> bool:
+        """Whether exact-fold guards can mark backing rows for native recomputation."""
+        return bool(self._sqlite_acnt_map() or getattr(self, "_sqlite_strict_int_aggregate_keys", ()))
+
     @staticmethod
     def _sqlite_is_approx_value_sql(val_e: str) -> str:
         return f"(CASE WHEN ({val_e}) IS NOT NULL AND typeof({val_e}) <> 'integer' THEN 1 ELSE 0 END)"
@@ -766,7 +801,7 @@ class Tier1SingleMixin(MixinHost):
         self,
         mv_table: str,
         acc_col: str,
-        acnt_col: str,
+        acnt_col: Optional[str],
         fold_expr: str,
         own_val: str,
         exact_conds: List[str],
@@ -780,9 +815,10 @@ class Tier1SingleMixin(MixinHost):
         row, so folding NEW onto it would count NEW twice.
         """
         q_acc = self._q(acc_col)
+        counter_guard = f"{mv_table}.{self._q(acnt_col)} = 0 AND " if acnt_col else ""
         cond = (
-            f"({mv_table}.{self._q(acnt_col)} = 0 "
-            f"AND typeof({own_val}) IN ('integer', 'null') "
+            f"({counter_guard}"
+            f"typeof({own_val}) IN ('integer', 'null') "
             # Integer accumulator (visible SUM, stored without affinity): the
             # fold is exact unless int64 arithmetic overflowed, which SQLite
             # turns into REAL; native SUM raises "integer overflow" instead, so
@@ -865,7 +901,8 @@ class Tier1SingleMixin(MixinHost):
         is merged)."""
         processed_only = record_prefix is not None
         acnt_map = self._sqlite_acnt_map()
-        if not acnt_map:
+        dirty_keys = set(acnt_map) | set(getattr(self, "_sqlite_strict_int_aggregate_keys", ()))
+        if not dirty_keys:
             return None
         assignments: List[str] = []
         seen: Set[str] = set()
@@ -875,7 +912,7 @@ class Tier1SingleMixin(MixinHost):
             if self._is_reader_derived_avg_item(item):
                 continue
             ekey = expr_key_fn(item)
-            if ekey not in acnt_map or item.agg_func not in (AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG):
+            if ekey not in dirty_keys or item.agg_func not in (AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG):
                 continue
             q_col = self._q(item.alias)
             if q_col in seen:
@@ -891,7 +928,7 @@ class Tier1SingleMixin(MixinHost):
         ekey_to_item = {expr_key_fn(it): it for it in self._working_select_items if it.is_aggregate}
         for ekey, sum_col in col_sum_map.items():
             q_col = self._q(sum_col)
-            if ekey not in acnt_map or q_col in seen:
+            if ekey not in dirty_keys or q_col in seen:
                 continue
             seen.add(q_col)
             eff = self._effective_agg_value_expr(ekey_to_item[ekey], record_prefix=None)
@@ -1220,6 +1257,7 @@ class Tier1SingleMixin(MixinHost):
                     col_defs_sql.append(f"{tcnt_col} {self._int_type()} NOT NULL DEFAULT 0")
 
         self._sqlite_acnt_cols = {}
+        self._sqlite_strict_int_aggregate_keys: Set[str] = set()
         if self._sqlite_exact_sum_enabled():
             for item in work_items:
                 if (
@@ -1228,12 +1266,17 @@ class Tier1SingleMixin(MixinHost):
                     and item.agg_func in (AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG)
                 ):
                     ekey = _expr_key(item)
+                    if self._sqlite_strict_integer_aggregate_arg(item):
+                        self._sqlite_strict_int_aggregate_keys.add(ekey)
+                        continue
                     if ekey not in self._sqlite_acnt_cols:
                         aux_idx += 1
                         acnt_col = f"__mv_acnt_{_sanitize_ident(item.alias)}_{aux_idx}"
                         self._sqlite_acnt_cols[ekey] = acnt_col
                         col_defs_sql.append(f"{acnt_col} {self._int_type()} NOT NULL DEFAULT 0")
-            if self._sqlite_acnt_cols:
+            if self._sqlite_dirty_needed():
+                # STRICT integer arguments need no approximate-value counter,
+                # but still need the exact-fold guard for overflow / REAL precision.
                 col_defs_sql.append(f"{self._SQLITE_DIRTY_COL} {self._int_type()} NOT NULL DEFAULT 0")
 
         pk_cols = self._tier1_pk_cols()
@@ -1313,7 +1356,7 @@ class Tier1SingleMixin(MixinHost):
             )
             index_ddls.extend(a_ddls)
             index_names.extend(a_names)
-        if self._sqlite_acnt_map():
+        if self._sqlite_dirty_needed():
             # Backfill chunks recompute every dirty group; a partial index keeps
             # that lookup proportional to the dirty groups, not the store size.
             dirty_idx = self._bounded_ident(
@@ -1977,17 +2020,23 @@ class Tier1SingleMixin(MixinHost):
                 f"ELSE {mv_table}.{qc} + {inc} END)"
             )
             ekey = expr_key_fn(item) if item is not None else col_to_ekey.get(qc)
-            if ekey is None or ekey not in acnt_map:
+            if ekey is None:
                 return folded
             if item is None:
                 item = ekey_to_item_m[ekey]
+            if ekey not in acnt_map and not self._sqlite_strict_integer_aggregate_arg(item):
+                return folded
             # Exact only while both sides are integer-only and below 2**52 when
             # stored with REAL affinity; otherwise recompute the whole group
             # natively (idempotent, so concurrent trigger recomputes and later
             # chunks converge to the native aggregate when the backfill ends).
-            q_acnt = self._q(acnt_map[ekey])
+            q_acnt = self._q(acnt_map[ekey]) if ekey in acnt_map else None
+            counter_guard = (
+                f"{mv_table}.{q_acnt} = 0 AND {_incoming(q_acnt)} = 0 AND "
+                if q_acnt is not None else ""
+            )
             cond = (
-                f"({mv_table}.{q_acnt} = 0 AND {_incoming(q_acnt)} = 0 AND "
+                f"({counter_guard}"
                 f"((typeof({mv_table}.{qc}) IN ('integer', 'null') AND typeof({inc}) IN ('integer', 'null') "
                 f"AND typeof({folded}) IN ('integer', 'null')) OR "
                 f"(typeof({mv_table}.{qc}) = 'real' AND "
@@ -2026,7 +2075,9 @@ class Tier1SingleMixin(MixinHost):
             if self._pgmy_native_recompute_item(item):
                 # Recomputed by the chunk's follow-up statement.
                 assignments.append(f"{c} = {mv_table}.{c}")
-            elif item.agg_func == AggFunc.TOTAL and ekey in acnt_map:
+            elif item.agg_func == AggFunc.TOTAL and (
+                ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item)
+            ):
                 assignments.append(f"{c} = {_merged_sum(c, item, total=True)}")
             elif item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL, AggFunc.TOTAL):
                 assignments.append(f"{c} = {mv_table}.{c} + {inc_c}")
@@ -2157,7 +2208,7 @@ class Tier1SingleMixin(MixinHost):
             if q_acnt_c not in updated:
                 assignments.append(f"{q_acnt_c} = {mv_table}.{q_acnt_c} + {_incoming(q_acnt_c)}")
                 updated.add(q_acnt_c)
-        if acnt_map:
+        if self._sqlite_dirty_needed():
             assignments.append(self._sqlite_dirty_fold_assignment(mv_table, merge_fold_conds))
 
         derived_aliases = {
@@ -2387,9 +2438,9 @@ class Tier1SingleMixin(MixinHost):
         def _plus_sum_expr(item: SelectItem, col_alias: str) -> str:
             raw = _plus_sum_expr_raw(item, col_alias)
             ekey = expr_key_fn(item)
-            if ekey in acnt_map:
+            if ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item):
                 return self._sqlite_guarded_fold(
-                    mv_table, col_alias, acnt_map[ekey], raw,
+                    mv_table, col_alias, acnt_map.get(ekey), raw,
                     self._effective_agg_value_expr(item, record_prefix=record_prefix), fold_conds,
                 )
             if self._sqlite_exact_sum_enabled() and item.is_distinct:
@@ -2570,9 +2621,9 @@ class Tier1SingleMixin(MixinHost):
                 else:
                     inc_val = f"(CASE WHEN ({val_e}) IS NULL THEN 0.0 ELSE 1.0 * ({val_e}) END)"
                 folded = f"{mv_table}.{col_alias} + {inc_val}"
-                if ekey in acnt_map:
+                if ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item):
                     folded = self._sqlite_guarded_fold(
-                        mv_table, item.alias, acnt_map[ekey], folded, val_e, fold_conds,
+                        mv_table, item.alias, acnt_map.get(ekey), folded, val_e, fold_conds,
                     )
                 elif self._sqlite_exact_sum_enabled() and item.is_distinct:
                     folded = self._build_native_group_recompute(
@@ -2736,17 +2787,18 @@ class Tier1SingleMixin(MixinHost):
             already_in_ins.add(q_acnt)
             update_assignments.append(f"{q_acnt} = {mv_table}.{q_acnt} + {approx_e}")
             updated_cols.add(q_acnt)
-        if acnt_map:
-            # A new group row holds one value: exact for an integer (or NULL),
-            # recomputed natively otherwise (e.g. SUM(-0.0) is 0.0 natively).
+        if self._sqlite_dirty_needed():
             q_dirty = self._q(self._SQLITE_DIRTY_COL)
-            approx_any = " OR ".join(
-                f"{self._sqlite_is_approx_value_sql(self._effective_agg_value_expr(ekey_to_item[k], record_prefix=record_prefix))} = 1"
-                for k in acnt_map
-            )
-            insert_cols.append(q_dirty)
-            insert_vals.append(f"(CASE WHEN {approx_any} THEN 1 ELSE 0 END)")
-            already_in_ins.add(q_dirty)
+            if acnt_map:
+                # A new group row holds one value: exact for an integer (or NULL),
+                # recomputed natively otherwise (e.g. SUM(-0.0) is 0.0 natively).
+                approx_any = " OR ".join(
+                    f"{self._sqlite_is_approx_value_sql(self._effective_agg_value_expr(ekey_to_item[k], record_prefix=record_prefix))} = 1"
+                    for k in acnt_map
+                )
+                insert_cols.append(q_dirty)
+                insert_vals.append(f"(CASE WHEN {approx_any} THEN 1 ELSE 0 END)")
+                already_in_ins.add(q_dirty)
             update_assignments.append(self._sqlite_dirty_fold_assignment(mv_table, fold_conds))
             updated_cols.add(q_dirty)
 
@@ -2847,9 +2899,9 @@ class Tier1SingleMixin(MixinHost):
         def _minus_sum_expr(item: SelectItem, col_alias: str, cnt_col: str) -> str:
             raw = _minus_sum_expr_raw(item, col_alias, cnt_col)
             ekey = expr_key_fn(item)
-            if ekey in acnt_map:
+            if ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item):
                 return self._sqlite_guarded_fold(
-                    mv_table, col_alias, acnt_map[ekey], raw,
+                    mv_table, col_alias, acnt_map.get(ekey), raw,
                     self._effective_agg_value_expr(item, record_prefix=record_prefix), fold_conds,
                 )
             if self._sqlite_exact_sum_enabled() and item.is_distinct:
@@ -2939,9 +2991,9 @@ class Tier1SingleMixin(MixinHost):
                 else:
                     dec_val = f"(CASE WHEN ({val_e}) IS NULL THEN 0.0 ELSE 1.0 * ({val_e}) END)"
                 folded = f"{mv_table}.{col_alias} - {dec_val}"
-                if ekey in acnt_map:
+                if ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item):
                     folded = self._sqlite_guarded_fold(
-                        mv_table, item.alias, acnt_map[ekey], folded, val_e, fold_conds,
+                        mv_table, item.alias, acnt_map.get(ekey), folded, val_e, fold_conds,
                     )
                 elif self._sqlite_exact_sum_enabled() and item.is_distinct:
                     folded = self._build_native_group_recompute(
@@ -3072,7 +3124,7 @@ class Tier1SingleMixin(MixinHost):
             )
             update_assignments.append(f"{q_acnt} = {mv_table}.{q_acnt} - {approx_e}")
             updated_cols.add(q_acnt)
-        if acnt_map:
+        if self._sqlite_dirty_needed():
             update_assignments.append(self._sqlite_dirty_fold_assignment(mv_table, fold_conds))
             updated_cols.add(self._q(self._SQLITE_DIRTY_COL))
 
@@ -3388,13 +3440,14 @@ class Tier1SingleMixin(MixinHost):
                     f"ELSE ({step1} + COALESCE(({new_v}), 0)) END)"
                 )
             ekey = expr_key_fn(item)
-            if ekey not in acnt_map:
+            if ekey not in acnt_map and not self._sqlite_strict_integer_aggregate_arg(item):
                 return raw_fold
-            q_acnt = self._q(acnt_map[ekey])
+            q_acnt = self._q(acnt_map[ekey]) if ekey in acnt_map else None
+            counter_guard = f"{mv_table}.{q_acnt} = 0 AND " if q_acnt is not None else ""
             if is_real_accum:
                 exact_c = (
-                    f"({mv_table}.{q_acnt} = 0 "
-                    f"AND typeof({old_v}) IN ('integer', 'null') "
+                    f"({counter_guard}"
+                    f"typeof({old_v}) IN ('integer', 'null') "
                     f"AND typeof({new_v}) IN ('integer', 'null') "
                     f"AND typeof({mv_table}.{q_col}) IN ('real', 'null') "
                     f"AND ABS(1.0 * COALESCE({mv_table}.{q_col}, 0)) "
@@ -3403,8 +3456,8 @@ class Tier1SingleMixin(MixinHost):
                 )
             else:
                 exact_c = (
-                    f"({mv_table}.{q_acnt} = 0 "
-                    f"AND typeof({old_v}) IN ('integer', 'null') "
+                    f"({counter_guard}"
+                    f"typeof({old_v}) IN ('integer', 'null') "
                     f"AND typeof({new_v}) IN ('integer', 'null') "
                     f"AND typeof({mv_table}.{q_col}) IN ('integer', 'null') "
                     f"AND typeof({step1}) IN ('integer', 'null') "
@@ -3449,11 +3502,12 @@ class Tier1SingleMixin(MixinHost):
                 old_f = f"(CASE WHEN ({old_v}) IS NULL THEN 0.0 ELSE 1.0 * ({old_v}) END)"
                 new_f = f"(CASE WHEN ({new_v}) IS NULL THEN 0.0 ELSE 1.0 * ({new_v}) END)"
                 raw_tot = f"({mv_table}.{q_col} - {old_f} + {new_f})"
-                if ekey in acnt_map:
-                    q_acnt = self._q(acnt_map[ekey])
+                if ekey in acnt_map or self._sqlite_strict_integer_aggregate_arg(item):
+                    q_acnt = self._q(acnt_map[ekey]) if ekey in acnt_map else None
+                    counter_guard = f"{mv_table}.{q_acnt} = 0 AND " if q_acnt is not None else ""
                     exact_c = (
-                        f"({mv_table}.{q_acnt} = 0 "
-                        f"AND typeof({old_v}) IN ('integer', 'null') "
+                        f"({counter_guard}"
+                        f"typeof({old_v}) IN ('integer', 'null') "
                         f"AND typeof({new_v}) IN ('integer', 'null') "
                         f"AND typeof({mv_table}.{q_col}) = 'real' "
                         f"AND ABS({mv_table}.{q_col}) + ABS(1.0 * COALESCE({old_v}, 0)) "
@@ -3501,7 +3555,7 @@ class Tier1SingleMixin(MixinHost):
                 self._effective_agg_value_expr(it, record_prefix="NEW")
             )
             cnt_assignments.append(f"{q_acnt} = {mv_table}.{q_acnt} - {old_a} + {new_a}")
-        if acnt_map:
+        if self._sqlite_dirty_needed():
             cnt_assignments.append(self._sqlite_dirty_fold_assignment(mv_table, same_fold_conds))
 
         # MySQL evaluates SET left-to-right: SUM expressions read mv.cnt before

@@ -148,7 +148,9 @@ from .sql_frontend import (
 #     column names, positional Tier 2/3 derived-table column bindings, exact
 #     array/json expression/window/CTE/collation typing, and ROW(...)::text
 #     ordering for non-btree offset-batch backfill columns.
-MATVIEW_GENERATOR_VERSION = "24"
+# 25: SQLite STRICT INT/INTEGER SUM/TOTAL/AVG omit redundant approximate-value
+#     counters while retaining exact-fold dirty recomputation for overflow/precision.
+MATVIEW_GENERATOR_VERSION = "25"
 
 
 def _definition_digest(select_sql: str) -> str:
