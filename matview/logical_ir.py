@@ -862,6 +862,18 @@ class LogicalIR:
         return replace(self, **changes)
 
 
+@dataclass
+class CompileUsage:
+    """What the SQL generated for one view uses, recorded by the code that emits
+    it. Shared (by reference) by every compiler derived from one
+    `CompilationContext` (`with_ir` / `with_updates`), so a statement built by a
+    derived compiler is recorded for the plan that includes it."""
+
+    # PostgreSQL: some statement calls the view's canonical-key-text function
+    # (`_pg_key_text_fn`), so the plan creates it.
+    pg_key_text_fn: bool = False
+
+
 @dataclass(frozen=True)
 class CompilationContext:
     """Immutable compilation context threaded between planner, rules, and codegen."""
@@ -891,6 +903,7 @@ class CompilationContext:
     sqlite_strict_backing: bool = False
     # SQLite: WITHOUT ROWID for narrow NOT NULL-keyed tables (default); False keeps every rowid.
     sqlite_without_rowid: bool = True
+    usage: CompileUsage = field(default_factory=CompileUsage, compare=False)
 
     def with_ir(self, **ir_changes: Any) -> "CompilationContext":
         return replace(self, ir=self.ir.with_updates(**ir_changes))

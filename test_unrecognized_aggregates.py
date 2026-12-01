@@ -966,6 +966,38 @@ class OfflineRoutingTests(unittest.TestCase):
             self.assertEqual(plan.strategy, expected, case.name)
             self.assertNotRegex(plan.reader_view_ddl, r"(?i)\b(?:PERCENTILE|JSONB?_AGG|MODE\(|REGR_|CORR\()", case.name)
 
+    def test_join_key_binding_follows_the_declared_column_types(self) -> None:
+        # `t JOIN d ON t.g = d.g` with d's primary key g: d is determined by the
+        # ORDER BY t.id only when the equality matches at most one d row per
+        # t.g value: integers on both sides, or (PostgreSQL) text/varchar
+        # without an explicit COLLATE. The types are read from the declared
+        # type text (typmods, MySQL UNSIGNED, COLLATE clauses).
+        cases = (
+            ("postgres", "INT", "INT", T2),
+            ("postgres", "VARCHAR(10)", "TEXT", T2),
+            ("postgres", "CHARACTER VARYING(10)", "VARCHAR", T2),
+            ("postgres", 'TEXT COLLATE "C"', "TEXT", T3),
+            ("postgres", "NUMERIC(5)", "NUMERIC(5)", T3),
+            ("postgres", "INT[]", "INT[]", T3),
+            ("mysql", "INT(11) UNSIGNED", "BIGINT", T2),
+            ("mysql", "VARCHAR(10)", "VARCHAR(10)", T3),
+        )
+        for dialect, key_t, ref_t, expected in cases:
+            agg = "GROUP_CONCAT(t.v ORDER BY t.id)" if dialect == "mysql" else "ARRAY_AGG(t.v ORDER BY t.id)"
+            schema = (
+                f"CREATE TABLE d (g {key_t} PRIMARY KEY, name TEXT NOT NULL);"
+                f"CREATE TABLE t (id INT PRIMARY KEY, g {ref_t} NOT NULL, v INT);"
+            )
+            with self.subTest(dialect=dialect, key_t=key_t, ref_t=ref_t), warnings.catch_warnings():
+                warnings.simplefilter("ignore", EngineLimitationWarning)
+                plan = generate_materialized_view(
+                    parse_table_schema(schema, dialect=dialect),
+                    f"CREATE VIEW mv AS SELECT d.name, {agg} AS a FROM t JOIN d ON t.g = d.g GROUP BY d.name",
+                    dialect=dialect,
+                    ignore_limitations=True,
+                )
+                self.assertEqual(plan.strategy, expected)
+
     def test_total_order_requires_every_primary_key_column(self) -> None:
         schema = "CREATE TABLE t2 (a INTEGER NOT NULL, b INTEGER NOT NULL, g INTEGER, v INTEGER, PRIMARY KEY (a, b));"
         for order, expected in (("a, b", T2), ("b, a", T2), ("a", T3), ("v", T3), ("v, a, b", T2)):

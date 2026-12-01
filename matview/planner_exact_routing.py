@@ -19,7 +19,6 @@ Each fallback is announced through ``matview.diagnostics``.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Set, Tuple
 
@@ -42,7 +41,8 @@ from .diagnostics import Diagnostic, DiagnosticSeverity, Strategy, exact_fallbac
 from .engines import AggFunc, Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .logical_ir import SelectItem
 from .native_functions import unclassified_calls
-from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast
+from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast, rendered_call_head
+from .sql_type_text import parse_type_text, strip_type_collation
 
 # Diagnostic codes (matview.diagnostics registry is open).
 UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE = "UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE"
@@ -353,23 +353,12 @@ class ExactAggregateRoutingMixin(MixinHost):
         if d_mine is None or d_other is None:
             return False
 
-        def base(t: str) -> str:
-            return re.sub(r"\s*\(.*?\)", "", t).strip().upper()
-
-        def is_int(t: str) -> bool:
-            b = base(t)
-            return bool(re.fullmatch(r"(?:TINY|SMALL|MEDIUM|BIG)?INT(?:EGER)?(?:\s+UNSIGNED)?|INT[248]|(?:SMALL|BIG)?SERIAL", b))
-
         if self.dialect == Dialect.SQLITE:
             return d_mine.is_rowid_alias
-        if is_int(d_mine.data_type) and is_int(d_other.data_type):
+        if _is_integer_type_text(d_mine.data_type, self.dialect) and _is_integer_type_text(d_other.data_type, self.dialect):
             return True
         if self.dialect == Dialect.POSTGRES:
-            pg_text = r"TEXT|VARCHAR|CHARACTER VARYING"
-            return all(
-                re.fullmatch(pg_text, base(d.data_type)) is not None and not re.search(r"\bCOLLATE\b", d.data_type, re.IGNORECASE)
-                for d in (d_mine, d_other)
-            )
+            return all(_is_pg_plain_text_type(d.data_type) for d in (d_mine, d_other))
         return False
 
     def _unordered_order_sensitive_aggregates(self, *, include_relaxed: bool = False) -> List[str]:
@@ -679,7 +668,7 @@ class ExactAggregateRoutingMixin(MixinHost):
             if isinstance(f, sqlglot_exp.Anonymous):
                 out.add(str(f.name).upper())
             else:
-                out.add(f.sql(dialect=sg_d).split("(", 1)[0].strip().upper())
+                out.add(rendered_call_head(f, sg_d))
                 out.add(str(f.key).upper())
         return out
 
@@ -1036,7 +1025,7 @@ class ExactAggregateRoutingMixin(MixinHost):
             # of the typed arguments; all typed arguments must resolve to the same
             # canonical type (e.g. COALESCE(NULL, json_agg(x), '[]'::json) -> JSON).
             def _norm_pg_t(dt_s: str) -> str:
-                s_c = re.sub(r"\s+COLLATE\s+.*$", "", dt_s, flags=re.IGNORECASE).strip().upper()
+                s_c = strip_type_collation(dt_s, Dialect.POSTGRES).strip().upper()
                 return {
                     "INT": "INTEGER",
                     "INT4": "INTEGER",
@@ -1076,7 +1065,7 @@ class ExactAggregateRoutingMixin(MixinHost):
                     res = resolved_args[0]
                     if self._pg_type_supports_collation(res):
                         coal_coll = self._infer_pg_expr_collation(node.sql(dialect="postgres"))
-                        base_no_coll = re.sub(r"\s+COLLATE\s+.*$", "", res, flags=re.IGNORECASE).strip()
+                        base_no_coll = strip_type_collation(res, Dialect.POSTGRES).strip()
                         res = f"{base_no_coll}{coal_coll}" if coal_coll else base_no_coll
                     return res
         if isinstance(node, sqlglot_exp.Case):
@@ -1115,8 +1104,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         if arg_t is not None and self.dialect == Dialect.POSTGRES:
             # A column's COLLATE clause is not part of the type name (an array
             # of it is declared "varchar[]", not 'varchar COLLATE "C"[]').
-            arg_t = re.sub(r"\s+COLLATE\s+.*$", "", arg_t, flags=re.IGNORECASE)
-            arg_t = _pg_drop_typmod(arg_t)
+            arg_t = _pg_drop_typmod(strip_type_collation(arg_t, Dialect.POSTGRES))
         return arg_t
 
     def _aggregate_call_storage_type(self, call: sqlglot_exp.Expr) -> Optional[str]:
@@ -1163,12 +1151,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         first = call.this if isinstance(call.this, sqlglot_exp.Expr) else (call.expressions[0] if call.expressions else None)
         if name == "ANY_VALUE":
             arg_t = self._arg_storage_type(first)
-            if (
-                self.dialect == Dialect.MYSQL
-                and arg_t is not None
-                and re.sub(r"\(\s*\d+\s*\)", "", arg_t).strip().upper()
-                in ("TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER")
-            ):
+            if self.dialect == Dialect.MYSQL and arg_t is not None and _is_mysql_signed_int_type_text(arg_t):
                 return "BIGINT"  # native: MySQL 8.4/9.x ANY_VALUE(int column) is BIGINT
             return arg_t
         if self.dialect == Dialect.MYSQL:
@@ -1215,30 +1198,64 @@ class ExactAggregateRoutingMixin(MixinHost):
         return None
 
 
+_INTEGER_TYPE_NAMES = frozenset({
+    "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "BIGINT",
+    "TINYINTEGER", "SMALLINTEGER", "MEDIUMINTEGER", "INTEGER", "BIGINTEGER",
+    "INT2", "INT4", "INT8", "SERIAL", "SMALLSERIAL", "BIGSERIAL",
+})
+_MYSQL_SIGNED_INT_TYPE_NAMES = frozenset({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER"})
+
+
+def _is_integer_type_text(type_text: str, dialect: Dialect) -> bool:
+    """An integer type (any width, any type modifier, MySQL ``UNSIGNED`` allowed),
+    not an array and without a collation."""
+    tt = parse_type_text(type_text, dialect)
+    if tt is None or tt.qualified or tt.array_dims or tt.collation is not None:
+        return False
+    words = tt.words
+    return words[0] in _INTEGER_TYPE_NAMES and (len(words) == 1 or words[1:] == ("UNSIGNED",))
+
+
+def _is_pg_plain_text_type(type_text: str) -> bool:
+    """PostgreSQL ``text``/``varchar``/``character varying`` (any length), not an
+    array and without an explicit COLLATE."""
+    tt = parse_type_text(type_text, Dialect.POSTGRES)
+    if tt is None or tt.qualified or tt.array_dims or tt.collation is not None:
+        return False
+    return tt.words in (("TEXT",), ("VARCHAR",), ("CHARACTER", "VARYING"))
+
+
+def _is_mysql_signed_int_type_text(type_text: str) -> bool:
+    """MySQL ``TINYINT``..``INT`` with at most a display width (signed, no ``ZEROFILL``)."""
+    tt = parse_type_text(type_text, Dialect.MYSQL)
+    if tt is None or tt.qualified or tt.modifiers or tt.array_dims or tt.collation is not None:
+        return False
+    if tt.params is not None and (len(tt.params) != 1 or not tt.params_are_ints):
+        return False
+    return tt.head_words in tuple((n,) for n in _MYSQL_SIGNED_INT_TYPE_NAMES)
+
+
 def _pg_drop_typmod(type_sql: str) -> str:
     """PostgreSQL polymorphic aggregates (ANY_VALUE, mode(), percentile_disc,
     ARRAY_AGG, ...) return their argument's type without its modifier
     (native: percentile_disc over numeric(10,2) is unconstrained numeric), so
     the backing column drops it too. Values keep their own scale/length.
     ``char(n)`` becomes ``bpchar`` (a bare ``char`` means ``char(1)``); a
-    ``bit(n)`` keeps its modifier (a bare ``bit`` means ``bit(1)``)."""
-    s = re.sub(r"\s+", " ", type_sql.strip())
-    m_arr = re.match(r"^(.*?)((?:\[\])+)$", s)
-    elem, dims = (m_arr.group(1).strip(), m_arr.group(2)) if m_arr else (s, "")
-    if re.match(r"INTERVAL(?![\w$])", elem, flags=re.IGNORECASE):
-        return "INTERVAL" + dims
-    m = re.fullmatch(
-        r"([A-Za-z_][A-Za-z0-9_ ]*?)\s*\([^)]*\)(\s+WITH(?:OUT)?\s+TIME\s+ZONE)?",
-        elem,
-        flags=re.IGNORECASE,
-    )
-    if not m:
+    ``bit(n)`` keeps its modifier (a bare ``bit`` means ``bit(1)``). Array
+    bounds are not part of a PostgreSQL type (``int[3]`` is ``int[]``)."""
+    tt = parse_type_text(type_sql, Dialect.POSTGRES)
+    if tt is None or tt.collation is not None:
         return type_sql
-    base = m.group(1).strip()
-    tz_tail = re.sub(r"\s+", " ", (m.group(2) or "")).upper()
-    up = base.upper()
+    dims = "[]" * tt.array_dims
+    if tt.head_words[0] == "INTERVAL":
+        return "INTERVAL" + dims
+    if tt.params is None or not tt.flat_params or not tt.plain_head:
+        return type_sql
+    if tt.modifiers not in ((), ("WITH", "TIME", "ZONE"), ("WITHOUT", "TIME", "ZONE")):
+        return type_sql
+    up = tt.name
     if up in ("BIT", "BIT VARYING", "VARBIT"):
         return type_sql
-    if up in ("CHAR", "CHARACTER", "BPCHAR"):
-        base = "BPCHAR"
+    base = "BPCHAR" if up in ("CHAR", "CHARACTER", "BPCHAR") else tt.head
+    tz_tail = "".join(" " + w for w in tt.modifiers)
     return f"{base}{tz_tail}{dims}"

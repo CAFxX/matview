@@ -75,6 +75,10 @@ class TestUserIndexInputForms(unittest.TestCase):
             "s DESC": "s",
             '"g" ASC NULLS LAST': "g",
             "g COLLATE NOCASE": "g",
+            # Regression: the regex strip stopped the collation name before its
+            # closing quote, leaving `t.g "`; the tokens drop the whole clause.
+            't.g COLLATE "C" DESC': "g",
+            '"x y" DESC NULLS FIRST': "x y",
         }
         for spec, expected in cases.items():
             with self.subTest(spec=spec):

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import re
 import warnings
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -50,6 +49,7 @@ from .logical_ir import (
     ViewIndexSpec,
     ViewSpec,
 )
+from .sql_type_text import parse_type_text, type_head_word
 from .sql_frontend import (
     _sqlite_type_affinity,
     _FN_TO_AGG_ENUM,
@@ -63,6 +63,7 @@ from .sql_frontend import (
     _has_subquery_ast,
     _is_pg_catalog_qualified,
     _is_simple_column_expr,
+    _is_single_identifier_lexeme,
     _is_word_or_ident_token,
     _parse_index_col_ast,
     _parse_select_item,
@@ -177,11 +178,7 @@ class PlannerMixin(MixinHost):
     def _detect_limitations(self) -> List[TransparencyLimitation]:
         lims: List[TransparencyLimitation] = []
         ref_tables = list(self.view.referenced_tables)
-        m_nd = re.search(
-            r"\b(?:RANDOM|RAND|UUID|GEN_RANDOM_UUID|NOW|CLOCK_TIMESTAMP|SYSDATE)\s*\(|\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b",
-            self.view.raw_select_sql,
-            flags=re.IGNORECASE,
-        )
+        m_nd = _first_nondeterministic_call(self.view.raw_select_sql, self.dialect)
         if m_nd:
             lims.append(
                 TransparencyLimitation(
@@ -190,7 +187,7 @@ class PlannerMixin(MixinHost):
                     dialect=self.dialect,
                     affected_object=self.logical_view_name,
                     description=(
-                        f"View query contains non-deterministic expression '{m_nd.group(0)}', which cannot "
+                        f"View query contains non-deterministic expression '{m_nd}', which cannot "
                         f"be maintained deterministically by incremental triggers."
                     ),
                     mitigation="Pass timestamps or random values as explicit columns on the base table.",
@@ -763,23 +760,17 @@ class PlannerMixin(MixinHost):
         inner_alias_low = inner_alias.lower()
         for it in inner_spec.select_items:
             raw_in = it.raw_expr.strip()
-            is_inner_star = raw_in == "*" or (
-                raw_in.endswith(".*")
-                and _unquote_ident(raw_in[:-2].strip(), dialect=self.dialect).lower() in (inner_base_low, inner_alias_low)
-            )
+            star_in = _star_qualifier(raw_in, self.dialect)
+            is_inner_star = star_in == "" or star_in in (inner_base_low, inner_alias_low)
             if is_inner_star:
                 ts = self._schemas_lower[inner_base_low]
                 for c_name in ts.columns:
                     inner_expanded.append((c_name, quote_sql_identifier(c_name, self.dialect, allow_qualified=False)))
-            elif raw_in.endswith(".*"):
+            elif star_in is not None:
                 return v
             else:
                 cleaned_e = _strip_inner_alias(raw_in).strip()
-                wrapped_e = (
-                    cleaned_e
-                    if re.match(r'^(?:[A-Za-z_][A-Za-z0-9_]*|"[^"]+"|`[^`]+`)$', cleaned_e)
-                    else f"({cleaned_e})"
-                )
+                wrapped_e = cleaned_e if _is_single_identifier_lexeme(cleaned_e) else f"({cleaned_e})"
                 inner_expanded.append((it.alias, wrapped_e))
 
         if alias_col_names:
@@ -860,15 +851,13 @@ class PlannerMixin(MixinHost):
         new_items: List[SelectItem] = []
         for it in v.select_items:
             raw_out = it.raw_expr.strip()
-            is_outer_star = raw_out == "*" or (
-                raw_out.endswith(".*")
-                and _unquote_ident(raw_out[:-2].strip(), dialect=self.dialect).lower() in outer_alias_set
-            )
+            star_out = _star_qualifier(raw_out, self.dialect)
+            is_outer_star = star_out == "" or (star_out is not None and star_out in outer_alias_set)
             if is_outer_star:
                 for cname, cexpr in inner_expanded:
                     q_al = quote_sql_identifier(cname, self.dialect, allow_qualified=False)
                     new_items.append(_parse_select_item(f"{cexpr} AS {q_al}", 0, dialect=self.dialect))
-            elif raw_out.endswith(".*"):
+            elif star_out is not None:
                 return v
             else:
                 sub_raw = _subst(it.raw_expr) or it.raw_expr
@@ -1115,12 +1104,14 @@ class PlannerMixin(MixinHost):
                 # Also strip table qualifiers on group columns in HAVING if they match group aliases
                 qual_group_map: Dict[Tuple[str, str], str] = {}
                 for g_it in v.select_items:
-                    if not g_it.is_aggregate and "." in g_it.raw_expr:
-                        g_parts = _split_top_level(g_it.raw_expr.strip(), ".", dialect=self.dialect)
-                        if len(g_parts) == 2:
-                            q_k = _strip_outer_ident_quotes(g_parts[0]).lower()
-                            c_k = _strip_outer_ident_quotes(g_parts[1]).lower()
-                            qual_group_map[(q_k, c_k)] = self._q(g_it.alias)
+                    if g_it.is_aggregate:
+                        continue
+                    try:
+                        g_node = parse_sql_ast(g_it.raw_expr, dialect=self.dialect)
+                    except sqlglot.errors.SqlglotError:
+                        continue
+                    if isinstance(g_node, sqlglot_exp.Column) and g_node.name and g_node.table and not g_node.args.get("db"):
+                        qual_group_map[(g_node.table.lower(), g_node.name.lower())] = self._q(g_it.alias)
                 if qual_group_map:
                     try:
                         rh_toks = _tokenize_sql(rh, read=sg_d)
@@ -1174,7 +1165,7 @@ class PlannerMixin(MixinHost):
         sg_dialect = _sqlglot_dialect(self.dialect)
         for g in self.view.group_by_cols:
             gs = g.strip()
-            if re.match(r"^\d+$", gs):
+            if _is_positional_ref(gs, self.dialect):
                 pos = int(gs) - 1
                 if 0 <= pos < len(self.view.select_items):
                     resolved.append(self.view.select_items[pos].raw_expr.strip())
@@ -1975,13 +1966,7 @@ class PlannerMixin(MixinHost):
             return simple_col
         if refs:
             return refs[0]
-        cleaned = re.sub(
-            r"\b(?:ASC|DESC|NULLS\s+FIRST|NULLS\s+LAST|COLLATE\s+[A-Za-z0-9_.\"'`]+)\b",
-            "",
-            col_spec,
-            flags=re.IGNORECASE,
-        ).strip()
-        return _unquote_ident(cleaned, dialect=self.dialect)
+        return _unquote_ident(_strip_key_ordering_and_collation(col_spec, self.dialect), dialect=self.dialect)
 
     def _validate_user_indexes(self) -> None:
         if not self.user_indexes:
@@ -2175,7 +2160,7 @@ class PlannerMixin(MixinHost):
                 alias = expr_to_alias.get(key) or expr_to_alias.get(node.name.lower())
                 if self.dialect == Dialect.MYSQL:
                     src = self._key_resolver_by_alias()(node)
-                    if src is not None and re.match(r"\s*(?:MEDIUM|LONG)(?:TEXT|BLOB)\b", src.data_type or "", re.I):
+                    if src is not None and type_head_word(src.data_type or "", Dialect.MYSQL) in _MYSQL_UNINDEXABLE_LOB_TYPES:
                         return  # MySQL cannot index it (error 1170)
                 if alias and alias.lower() not in excluded_low and alias.lower() not in seen_low:
                     seen_low.add(alias.lower())
@@ -2412,12 +2397,8 @@ class PlannerMixin(MixinHost):
             if idx_spec.where_clause and self.dialect in (Dialect.SQLITE, Dialect.POSTGRES):
                 w_mod = idx_spec.where_clause
                 if backing_map_lower:
-                    try:
-                        w_ast = _rewrite_index_ast_cols(parse_sql_ast(w_mod, dialect=self.dialect))
-                        w_mod = w_ast.sql(dialect=sg_d)
-                    except sqlglot.errors.SqlglotError:
-                        for u_col, b_expr in backing_col_map.items() if backing_col_map else ():
-                            w_mod = re.sub(rf"\b{re.escape(u_col)}\b", b_expr, w_mod, flags=re.IGNORECASE)
+                    # An unparseable predicate raises here, as build_create_index_sql would.
+                    w_mod = _rewrite_index_ast_cols(parse_sql_ast(w_mod, dialect=self.dialect)).sql(dialect=sg_d)
                 where_clause = w_mod
 
             ddls.append(
@@ -3478,13 +3459,12 @@ class PlannerMixin(MixinHost):
             )
         return notes
 
-    def _pg_plan_prologue(
-        self, raw_plan: MaterializedViewPlan, extra_sqls: Sequence[str]
-    ) -> Tuple[List[str], List[str]]:
+    def _pg_plan_prologue(self, raw_plan: MaterializedViewPlan) -> Tuple[List[str], List[str]]:
         """PostgreSQL objects every plan statement may depend on, run first in
         the trigger DDLs (after the structure, before population): the
         collation guard, and the canonical-key-text function when any
-        statement calls it. Returns ``(trigger_ddls, function_names)``."""
+        statement of this compile (including the incremental-backfill
+        queries) calls it. Returns ``(trigger_ddls, function_names)``."""
         trigger_ddls = list(raw_plan.trigger_ddls)
         function_names = list(raw_plan.function_names)
         if self.dialect != Dialect.POSTGRES:
@@ -3494,15 +3474,10 @@ class PlannerMixin(MixinHost):
         if guard:
             prologue.append(guard)
         fn = self._pg_key_text_fn()
-        statements = [
-            raw_plan.backing_table_ddl, raw_plan.reader_view_ddl or "",
-            *raw_plan.auxiliary_table_ddls, *raw_plan.index_ddls, *raw_plan.readonly_trigger_ddls,
-            *trigger_ddls, *raw_plan.initial_populate_sqls, *extra_sqls,
-        ]
-        fn_re = re.compile(rf"(?<![A-Za-z0-9_$]){re.escape(fn)}\(")
-        # The flag covers statements outside the plan's SQL lists (e.g. the
-        # incremental backfill spec's queries).
-        if getattr(self, "_pg_key_text_fn_used", False) or any(fn_re.search(s) for s in statements):
+        # Every statement that calls the function is built by
+        # `_canonical_group_pk_expr` (dialects/base.py), which records the use
+        # in the compile-wide `compile_usage`; no generated SQL is searched.
+        if self.compile_usage.pg_key_text_fn:
             prologue.append(self._pg_key_text_fn_ddl())
             function_names.append(f"{fn}(anyelement)")
         return prologue + trigger_ddls, function_names
@@ -3510,7 +3485,8 @@ class PlannerMixin(MixinHost):
     def _finalize_plan_backfill(self, raw_plan: MaterializedViewPlan) -> MaterializedViewPlan:
         full_sqls = list(raw_plan.initial_populate_sqls)
         inc_sqls = self._build_dialect_incremental_populate_sqls(raw_plan)
-        pg_trigger_ddls, pg_function_names = self._pg_plan_prologue(raw_plan, inc_sqls)
+        # After every statement is built: the prologue reads what they recorded in compile_usage.
+        pg_trigger_ddls, pg_function_names = self._pg_plan_prologue(raw_plan)
         active_sqls = inc_sqls if self.incremental_backfill else full_sqls
         rec_ddls, rec_meta, used_existing, existing_inv = self._analyze_base_table_indexes(raw_plan)
         diagnostics = self._build_compilation_diagnostics(
@@ -3702,13 +3678,131 @@ class PlannerMixin(MixinHost):
         )
 
 
-_PG_SAFE_INDEX_TYPE = re.compile(
-    r"(?:SMALLINT|INT2|INTEGER|INT|INT4|BIGINT|INT8|SMALLSERIAL|SERIAL|BIGSERIAL|SERIAL4|SERIAL8|"
-    r"REAL|FLOAT4|DOUBLE PRECISION|FLOAT8|FLOAT(?:\(\d+\))?|BOOLEAN|BOOL|DATE|"
-    r"TIME(?:\(\d+\))?(?: WITH(?:OUT)? TIME ZONE)?|TIMETZ|"
-    r"TIMESTAMP(?:\(\d+\))?(?: WITH(?:OUT)? TIME ZONE)?|TIMESTAMPTZ|INTERVAL(?:\(\d+\))?|"
-    r"UUID|MONEY|INET|CIDR|MACADDR|MACADDR8|OID)"
-)
+_NONDETERMINISTIC_CALL_NAMES = frozenset({"RANDOM", "RAND", "UUID", "GEN_RANDOM_UUID", "NOW", "CLOCK_TIMESTAMP", "SYSDATE"})
+_NONDETERMINISTIC_KEYWORDS = frozenset({"CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"})
+
+
+def _is_bare_word_token(tok: Any) -> bool:
+    return tok.token_type != SQLGlotTokenType.IDENTIFIER and _is_word_or_ident_token(tok)
+
+
+def _first_nondeterministic_call(sql: str, dialect: Dialect) -> Optional[str]:
+    """Source text of the first call of a non-deterministic built-in (``NOW(``,
+    ``random (``) or ``CURRENT_TIMESTAMP``/``CURRENT_DATE``/``CURRENT_TIME``
+    keyword in `sql`, or None. Words inside string literals, comments and
+    quoted identifiers are not calls."""
+    try:
+        toks = _tokenize_sql(sql, read=_sqlglot_dialect(dialect), commands=False)
+    except sqlglot.errors.SqlglotError:
+        return None
+    for idx, tok in enumerate(toks):
+        if not _is_bare_word_token(tok):
+            continue
+        word = tok.text.upper()
+        if word in _NONDETERMINISTIC_KEYWORDS:
+            return sql[tok.start : tok.end + 1]
+        if (
+            word in _NONDETERMINISTIC_CALL_NAMES
+            and idx + 1 < len(toks)
+            and toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN
+        ):
+            return sql[tok.start : toks[idx + 1].end + 1]
+    return None
+
+
+def _star_qualifier(select_expr: str, dialect: Dialect) -> Optional[str]:
+    """For a select-list star: ``""`` for ``*``, the lower-cased relation name
+    for ``t.*`` (and ``s.t.*``); None when `select_expr` is not a star."""
+    try:
+        node = parse_sql_ast(select_expr, dialect=dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if isinstance(node, sqlglot_exp.Star):
+        return ""
+    if isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star):
+        return node.table.lower()
+    return None
+
+
+def _is_positional_ref(expr: str, dialect: Dialect) -> bool:
+    """True when a GROUP BY term is a select-list position (an unsigned integer literal)."""
+    try:
+        toks = _tokenize_sql(expr, read=_sqlglot_dialect(dialect), commands=False)
+    except sqlglot.errors.SqlglotError:
+        return False
+    if len(toks) != 1 or toks[0].token_type != SQLGlotTokenType.NUMBER:
+        return False
+    lexeme = toks[0].text
+    return lexeme.isascii() and lexeme.isdigit()
+
+
+def _strip_key_ordering_and_collation(key_spec: str, dialect: Dialect) -> str:
+    """An index key spec without its ``ASC``/``DESC``, ``NULLS FIRST|LAST`` and
+    ``COLLATE <name>`` words: the rest of its source text, stripped."""
+    try:
+        toks = _tokenize_sql(key_spec, read=_sqlglot_dialect(dialect), commands=False)
+    except sqlglot.errors.SqlglotError:
+        return key_spec.strip()
+    n = len(toks)
+
+    def _word(k: int) -> str:
+        return toks[k].text.upper() if k < n and _is_bare_word_token(toks[k]) else ""
+
+    removed: List[Tuple[int, int]] = []  # half-open source spans
+    idx = 0
+    while idx < n:
+        w = _word(idx)
+        if w in ("ASC", "DESC"):
+            removed.append((toks[idx].start, toks[idx].end + 1))
+            idx += 1
+        elif w == "NULLS" and _word(idx + 1) in ("FIRST", "LAST"):
+            removed.append((toks[idx].start, toks[idx + 1].end + 1))
+            idx += 2
+        elif w == "COLLATE" and idx + 1 < n:
+            # The collation name: adjacent name, quoted-name, literal and dot tokens.
+            start = toks[idx].start
+            idx += 1
+            prev_end = toks[idx].end
+            idx += 1
+            while idx < n and toks[idx].start == prev_end + 1 and toks[idx].token_type in (
+                SQLGlotTokenType.DOT, SQLGlotTokenType.IDENTIFIER, SQLGlotTokenType.VAR, SQLGlotTokenType.STRING,
+            ):
+                prev_end = toks[idx].end
+                idx += 1
+            removed.append((start, prev_end + 1))
+        else:
+            idx += 1
+    pieces: List[str] = []
+    cursor = 0
+    for start, end in removed:
+        pieces.append(key_spec[cursor:start])
+        cursor = end
+    pieces.append(key_spec[cursor:])
+    return "".join(pieces).strip()
+
+
+_PG_FIXED_KEY_BYTES = {
+    **dict.fromkeys(("SMALLINT", "INT2", "SMALLSERIAL", "BOOL", "BOOLEAN"), 2),
+    **dict.fromkeys(
+        (
+            "INTEGER", "INT", "INT4", "BIGINT", "INT8", "SERIAL", "BIGSERIAL", "SERIAL4", "SERIAL8",
+            "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8", "FLOAT", "DATE", "TIME", "TIMETZ",
+            "TIMESTAMP", "TIMESTAMPTZ", "MONEY", "MACADDR", "OID",
+            "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+            "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
+        ),
+        8,
+    ),
+    **dict.fromkeys(("INTERVAL", "UUID", "MACADDR8"), 16),
+    **dict.fromkeys(("INET", "CIDR"), 24),
+}
+# Fixed-size types that take one precision modifier, and the trailing words they allow after it.
+_PG_PRECISION_TYPES = {
+    "FLOAT": ((),),
+    "INTERVAL": ((),),
+    "TIME": ((), ("WITH", "TIME", "ZONE"), ("WITHOUT", "TIME", "ZONE")),
+    "TIMESTAMP": ((), ("WITH", "TIME", "ZONE"), ("WITHOUT", "TIME", "ZONE")),
+}
 _PG_KEY_LIMIT_BYTES = 2600  # 2704-byte btree tuple limit minus header/alignment margin
 
 
@@ -3717,39 +3811,54 @@ def _pg_key_bytes(data_type: str) -> Optional[int]:
     type's values are unbounded or long (TEXT, BYTEA, JSONB, arrays, ...).
     Character types count 4 bytes per character (UTF-8) plus the varlena
     header; NUMERIC(p) counts its digit groups."""
-    t = re.sub(r"\s+", " ", data_type.strip().upper())
-    if not t:
+    tt = parse_type_text(data_type, Dialect.POSTGRES)
+    if tt is None or not tt.plain_head or tt.array_dims or tt.collation is not None:
         return None
-    if _PG_SAFE_INDEX_TYPE.fullmatch(t):
-        if re.match(r"(?:SMALLINT|INT2|SMALLSERIAL|BOOL)", t):
-            return 2
-        if re.match(r"(?:INTERVAL|UUID|MACADDR8)", t):
-            return 16
-        if re.match(r"(?:INET|CIDR)", t):
-            return 24
-        return 8
-    m = re.fullmatch(r"(?:NUMERIC|DECIMAL)\s*\(\s*(\d+)(?:\s*,\s*-?\d+)?\s*\)", t)
-    if m and int(m.group(1)) <= 300:
-        return (int(m.group(1)) + 3) // 4 * 2 + 8
-    m = re.fullmatch(r"(?:CHARACTER VARYING|VARCHAR|CHARACTER|CHAR|BPCHAR)\s*\(\s*(\d+)\s*\)", t)
-    if m and int(m.group(1)) <= 100:
-        return int(m.group(1)) * 4 + 4
+    name = tt.name
+    if tt.params is None:
+        return None if tt.modifiers else _PG_FIXED_KEY_BYTES.get(name)
+    if name in _PG_PRECISION_TYPES:
+        if tt.modifiers in _PG_PRECISION_TYPES[name] and len(tt.params) == 1 and tt.param_int(0) is not None:
+            return _PG_FIXED_KEY_BYTES[name]
+        return None
+    if tt.modifiers:
+        return None
+    if name in ("NUMERIC", "DECIMAL") and len(tt.params) in (1, 2):
+        p = tt.param_int(0)
+        if p is not None and p <= 300 and (len(tt.params) == 1 or tt.param_int(1, signed=True) is not None):
+            return (p + 3) // 4 * 2 + 8
+        return None
+    if name in ("CHARACTER VARYING", "VARCHAR", "CHARACTER", "CHAR", "BPCHAR") and len(tt.params) == 1:
+        n = tt.param_int(0)
+        if n is not None and n <= 100:
+            return n * 4 + 4
     return None
 
 
 _MYSQL_INT_BYTES = {"TINYINT": 1, "SMALLINT": 2, "MEDIUMINT": 3, "INT": 4, "INTEGER": 4, "BIGINT": 8}
 _MYSQL_KEY_LIMIT_BYTES = 3072  # InnoDB DYNAMIC/COMPRESSED row formats
+_MYSQL_SIGN_WORDS = frozenset({"UNSIGNED", "SIGNED", "ZEROFILL"})
+_MYSQL_UNINDEXABLE_LOB_TYPES = frozenset({"MEDIUMTEXT", "LONGTEXT", "MEDIUMBLOB", "LONGBLOB"})
+_MYSQL_COLLATED_TYPES = frozenset({
+    "CHAR", "VARCHAR", "CHARACTER", "NCHAR", "NVARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT",
+    "ENUM", "SET", "JSON",
+})
+_MYSQL_PREFIX_ONLY_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "GEOMETRY", "POINT"})
 
 
 def _mysql_key_bytes(data_type: str) -> Optional[int]:
     """Upper bound of a column's InnoDB key part in bytes (utf8mb4 assumed for
     character columns: 4 bytes per character), or None when not modelled."""
-    t = data_type.strip().upper()
-    base = re.sub(r"\s+(?:UNSIGNED|SIGNED|ZEROFILL)\b", "", t).strip()
-    m = re.fullmatch(r"([A-Z ]+?)\s*(?:\((\d+)(?:\s*,\s*(\d+))?\))?", base)
-    if not m:
+    tt = parse_type_text(data_type, Dialect.MYSQL)
+    if tt is None or not tt.plain_head or tt.array_dims or tt.collation is not None:
         return None
-    name, n = m.group(1).strip(), int(m.group(2)) if m.group(2) else None
+    if any(w not in _MYSQL_SIGN_WORDS for w in tt.modifiers):
+        return None
+    if tt.params is not None and (len(tt.params) > 2 or not tt.params_are_ints):
+        return None
+    words = [w for k, w in enumerate(tt.head_words) if k == 0 or w not in _MYSQL_SIGN_WORDS]
+    name = " ".join(words)
+    n = tt.param_int(0)
     if name in _MYSQL_INT_BYTES:
         return _MYSQL_INT_BYTES[name]
     if name in ("DECIMAL", "NUMERIC", "DEC", "FIXED"):
@@ -3781,7 +3890,6 @@ def _minmax_index_type_blocker(dialect: Dialect, arg_type: str, group_types: Seq
       limit.
     * SQLite: no row-size limit; every type qualifies.
     """
-    t = re.sub(r"\s+", " ", arg_type.strip().upper())
     if dialect == Dialect.SQLITE:
         return None
     if dialect == Dialect.POSTGRES:
@@ -3805,12 +3913,13 @@ def _minmax_index_type_blocker(dialect: Dialect, arg_type: str, group_types: Seq
                 f"(2704 bytes including the row header)"
             )
         return None
-    if re.match(r"(?:CHAR|VARCHAR|CHARACTER|NCHAR|NVARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|ENUM|SET|JSON)\b", t):
+    head_word = type_head_word(arg_type, Dialect.MYSQL)
+    if head_word in _MYSQL_COLLATED_TYPES:
         return (
             f"{arg_type} values compare under the column's collation (case- and trailing-space-insensitive "
             f"by default), so an index would change which of several equal values the live query returns"
         )
-    if re.match(r"(?:TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|GEOMETRY|POINT)\b", t):
+    if head_word in _MYSQL_PREFIX_ONLY_TYPES:
         return f"{arg_type} columns cannot be indexed without a prefix length"
     total = 0
     for ty in [arg_type, *group_types]:

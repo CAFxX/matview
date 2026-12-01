@@ -5748,7 +5748,7 @@ class DialectBaseMixin(MixinHost):
             # (NUMERIC 1.0 and 1.00, FLOAT8 0 and -0, ...) get the same text in
             # any session. The planner creates the function with the plan.
             fn = self._pg_key_text_fn()
-            self._pg_key_text_fn_used = True
+            self.compile_usage.pg_key_text_fn = True
             pg_parts = []
             for e in cleaned_exprs:
                 s = e.strip()

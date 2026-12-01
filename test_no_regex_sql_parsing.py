@@ -485,30 +485,7 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/native_functions.py', '_modelled_function_names', 're'): (1, SQL, ''),
     ('matview/native_functions.py', '_modelled_function_names', 'str'): (1, SQL, ''),
     # matview/planner.py
-    ('matview/planner.py', '<module>', 're'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._auto_backing_extra_index_cols._add_candidate', 're'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._build_all_index_ddls', 're'): (2, SQL, ''),
     ('matview/planner.py', 'PlannerMixin._build_all_index_ddls', 'str'): (1, NON_SQL, 'object-name prefix check on an index name, not SQL text'),
-    ('matview/planner.py', 'PlannerMixin._decompose_compound_aggregates_and_having', 'str'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._detect_limitations', 're'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._extract_index_col_base_ident', 're'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._pg_plan_prologue', 're'): (3, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._resolve_effective_group_by_exprs', 're'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._try_unwrap_simple_cte_or_derived_view', 're'): (1, SQL, ''),
-    ('matview/planner.py', 'PlannerMixin._try_unwrap_simple_cte_or_derived_view', 'str'): (4, SQL, ''),
-    ('matview/planner.py', '_minmax_index_type_blocker', 're'): (3, SQL, ''),
-    ('matview/planner.py', '_mysql_key_bytes', 're'): (2, SQL, ''),
-    ('matview/planner.py', '_pg_key_bytes', 're'): (7, SQL, ''),
-    # matview/planner_exact_routing.py
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._aggregate_call_storage_type', 're'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._arg_storage_type', 're'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._equality_binds_key', 're'): (2, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._equality_binds_key.base', 're'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._equality_binds_key.is_int', 're'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._item_function_names', 'str'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._routed_expr_storage_type', 're'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', 'ExactAggregateRoutingMixin._routed_expr_storage_type._norm_pg_t', 're'): (1, SQL, ''),
-    ('matview/planner_exact_routing.py', '_pg_drop_typmod', 're'): (5, SQL, ''),
 }
 
 
@@ -610,7 +587,7 @@ class NoRegexSqlParsingTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 445
+SQL_CEILING = 403
 NON_SQL_CEILING = 20
 
 

@@ -123,6 +123,10 @@ TYPE_CLASSES: List[Tuple[str, str, bool]] = [
     ("postgres", "TEXT", False), ("postgres", "VARCHAR", False), ("postgres", "VARCHAR(1000)", False),
     ("postgres", "BYTEA", False), ("postgres", "JSONB", False), ("postgres", "NUMERIC", False),
     ("postgres", "INTEGER[]", False),
+    # Type text with modifiers, multi-word names and clauses (split by sqlglot tokens).
+    ("postgres", "TIMESTAMP(3)", True), ("postgres", "CHARACTER VARYING(100)", True),
+    ("postgres", "NUMERIC(300, 2)", True), ("postgres", "NUMERIC(301)", False),
+    ("postgres", 'VARCHAR(10) COLLATE "C"', False),
     # PostgreSQL: the group columns count towards the 2704-byte row too.
     ("postgres6", "VARCHAR(100)", False),
     ("mysql", "INT", True), ("mysql", "BIGINT UNSIGNED", True), ("mysql", "DECIMAL(65, 30)", True),
@@ -130,6 +134,8 @@ TYPE_CLASSES: List[Tuple[str, str, bool]] = [
     ("mysql", "TIMESTAMP", True), ("mysql", "VARBINARY(255)", True),
     ("mysql", "VARCHAR(10)", False), ("mysql", "VARCHAR(1000)", False), ("mysql", "TEXT", False),
     ("mysql", "JSON", False), ("mysql", "BLOB", False), ("mysql", "VARBINARY(3100)", False),
+    ("mysql", "INT(11) UNSIGNED ZEROFILL", True), ("mysql", "CHARACTER VARYING(10)", False),
+    ("mysql", "MEDIUMTEXT", False), ("mysql", "LONGBLOB", False),
     ("sqlite", "TEXT", True), ("sqlite", "BLOB", True),
 ]
 

@@ -19,6 +19,7 @@ from .engines import (
 )
 from .logical_ir import (
     CompilationContext,
+    CompileUsage,
     LogicalIR,
     SelectItem,
     TableSchema,
@@ -380,6 +381,10 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
     @property
     def _alg_mode(self) -> str:
         return self._context.alg_mode
+
+    @property
+    def compile_usage(self) -> CompileUsage:
+        return self._context.usage
 
     @property
     def strategy(self) -> MaintenanceStrategy:

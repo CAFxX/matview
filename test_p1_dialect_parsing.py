@@ -283,5 +283,112 @@ class DialectAwareParsingTests(unittest.TestCase):
                 self.assertEqual(ast.sql("postgres"), f"SELECT {native}(a) FROM t")
 
 
+class NondeterministicExpressionDetectionTests(unittest.TestCase):
+    """NONDETERMINISTIC_EXPR is found with the sqlglot tokenizer: calls and the
+    CURRENT_* keywords count, words inside literals and quoted names do not."""
+
+    SCHEMA = 'CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, note TEXT, "current_date" TEXT);'
+
+    def _codes(self, view_sql: str, dialect: Dialect) -> list:
+        schemas = parse_table_schema(self.SCHEMA, dialect=dialect)
+        plan = generate_materialized_view(schemas, view_sql, dialect=dialect, ignore_limitations=True)
+        return [lim.code for lim in plan.limitations if lim.code == "NONDETERMINISTIC_EXPR"]
+
+    def test_function_names_inside_string_literals_and_quoted_columns_are_not_calls(self) -> None:
+        # Regression: the regex scan of the view text reported 'random(' inside
+        # a string literal (and a quoted column named current_date) as a
+        # non-deterministic expression, a BLOCKER that refused the view.
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(self._codes(
+                    "CREATE VIEW v AS SELECT g, COUNT(*) AS c FROM t WHERE note <> 'random() now()' GROUP BY g",
+                    dialect), [])
+                self.assertEqual(self._codes(
+                    'CREATE VIEW v AS SELECT g, COUNT(*) AS c FROM t WHERE "current_date" IS NOT NULL GROUP BY g',
+                    dialect), [])
+
+    def test_calls_and_current_keywords_are_still_reported(self) -> None:
+        for view_sql in (
+            "CREATE VIEW v AS SELECT g, COUNT(*) AS c FROM t WHERE note < random () GROUP BY g",
+            "CREATE VIEW v AS SELECT g, COUNT(*) AS c FROM t WHERE note < CURRENT_DATE GROUP BY g",
+            "CREATE VIEW v AS SELECT g, COUNT(*) AS c FROM t WHERE note < pg_catalog.now() GROUP BY g",
+        ):
+            with self.subTest(view_sql=view_sql):
+                self.assertEqual(self._codes(view_sql, Dialect.POSTGRES), ["NONDETERMINISTIC_EXPR"])
+
+class PlannerRewriteEquivalenceTests(unittest.TestCase):
+    """Metamorphic checks of planner rewrites that read select-list and GROUP BY
+    terms with sqlglot tokens/ASTs: equivalent spellings compile to the same plan."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INT NOT NULL, v INT);"
+
+    def _sig(self, view_sql: str, dialect: Dialect) -> tuple:
+        plan = generate_materialized_view(
+            parse_table_schema(self.SCHEMA, dialect=dialect), view_sql, dialect=dialect, ignore_limitations=True
+        )
+        return (plan.strategy, plan.backing_table_ddl, tuple(plan.trigger_ddls), plan.reader_view_ddl)
+
+    def test_group_by_position_compiles_like_the_expression(self) -> None:
+        # SQLite: PostgreSQL plans embed the original view text.
+        self.assertEqual(
+            self._sig("CREATE VIEW v AS SELECT g + 1 AS k, SUM(v) AS s FROM t GROUP BY 1", Dialect.SQLITE),
+            self._sig("CREATE VIEW v AS SELECT g + 1 AS k, SUM(v) AS s FROM t GROUP BY g + 1", Dialect.SQLITE),
+        )
+
+    def test_star_over_a_derived_table_unwraps_like_the_flat_query(self) -> None:
+        flat = self._sig("CREATE VIEW v AS SELECT g, v FROM t WHERE v > 0", Dialect.SQLITE)
+        for star in ("*", "sub.*", '"sub".*'):
+            with self.subTest(star=star):
+                self.assertEqual(
+                    self._sig(f"CREATE VIEW v AS SELECT {star} FROM (SELECT g, v FROM t WHERE v > 0) AS sub", Dialect.SQLITE),
+                    flat,
+                )
+
+class TokenizerThreadSafetyTests(unittest.TestCase):
+    """The command-free and type-word tokenizers are built per call: a sqlglot
+    tokenizer keeps its scan state on the instance, so a shared cached instance
+    interleaves the scans of concurrent threads."""
+
+    def test_concurrent_command_free_and_type_text_tokenizing(self) -> None:
+        import sys
+        import threading
+
+        from matview.sql_type_text import parse_type_text
+
+        parse = getattr(parse_type_text, "__wrapped__", parse_type_text)  # bypass the result cache
+        exprs = [f"REPLACE(c{i}, 'x{i}', 'y') + " + " + ".join(f"a{i}_{k}" for k in range(30)) for i in range(6)]
+        types = [f"NUMERIC({i + 10}, {i}) COLLATE \"c{i}\"" for i in range(6)]
+
+        def expr_sig(i: int) -> list:
+            return [(t.token_type, t.text, t.start, t.end) for t in _tokenize_sql(exprs[i], read="postgres", commands=False)]
+
+        def type_sig(i: int) -> tuple:
+            tt = parse(types[i], Dialect.POSTGRES)
+            return (tt.head, tt.param_int(0), tt.param_int(1), tt.collation, tt.without_collation)
+
+        expected = [(expr_sig(i), type_sig(i)) for i in range(6)]
+        failures: list = []
+
+        def work(i: int) -> None:
+            try:
+                for _ in range(15):
+                    if (expr_sig(i), type_sig(i)) != expected[i]:
+                        failures.append(i)
+                        return
+            except Exception as exc:  # a corrupted scan may also raise
+                failures.append((i, type(exc).__name__))
+
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=work, args=(i,)) for i in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            sys.setswitchinterval(old_interval)
+        self.assertEqual(failures, [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
