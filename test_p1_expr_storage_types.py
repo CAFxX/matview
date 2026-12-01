@@ -245,5 +245,117 @@ class TestPgPolymorphicAggregateArgumentTypes(unittest.TestCase):
         plan = generate_materialized_view(schemas, spec, dialect=Dialect.MYSQL, ignore_limitations=True)
         self.assertIn("p DECIMAL(20,4)", plan.backing_table_ddl)
 
+class TestTypeTextTokenClassification(unittest.TestCase):
+    """Type text is classified by the dialect tokenizer (no regexes): words inside
+    quoted identifiers and string literals are not type keywords, spacing and
+    newlines between tokens do not matter, and literals are measured as the
+    engine reads them. Each case failed with the former regex classification."""
+
+    @staticmethod
+    def _compiler(dialect: Dialect, version: str = ""):
+        from matview_sync import IncrementalViewCompiler
+
+        schemas = parse_table_schema("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL);", dialect=dialect)
+        spec = parse_view_definition("CREATE VIEW v AS SELECT id, g FROM t", dialect=dialect, known_tables={"t"})
+        return IncrementalViewCompiler(schemas, spec, dialect=version or dialect, ignore_limitations=True)
+
+    def test_mysql_sum_over_enum_is_classified_by_type_not_by_member_text(self) -> None:
+        # SUM(enum) is a DOUBLE sum on MySQL whatever the members; a member
+        # named 'int' used to make it an exact DECIMAL(65,0) sum.
+        view = "CREATE VIEW v AS SELECT g, SUM(e) AS s FROM t GROUP BY g"
+        msgs = []
+        for enum in ("ENUM('int','x')", "ENUM('a','b')"):
+            schemas = parse_table_schema(
+                f"CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, e {enum});", dialect=Dialect.MYSQL
+            )
+            with self.assertRaises(Exception) as ctx:
+                generate_materialized_view(schemas, view, dialect=Dialect.MYSQL, ignore_limitations=True)
+            msgs.append(str(ctx.exception))
+        self.assertIn("ORDER_SENSITIVE_AGGREGATE", msgs[0])
+        self.assertEqual(msgs[0], msgs[1])
+
+    def test_mysql_big_result_hint_ignores_group_by_inside_a_literal(self) -> None:
+        schemas = parse_table_schema("CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP);", dialect=Dialect.MYSQL)
+        for view in (
+            "CREATE VIEW v AS SELECT MAX(ts) AS m, 'group by' AS lbl FROM t",
+            "CREATE VIEW v AS SELECT MAX(ts) AS m FROM t",
+        ):
+            plan = generate_materialized_view(schemas, view, dialect=Dialect.MYSQL, ignore_limitations=True)
+            self.assertNotIn("SQL_BIG_RESULT", repr(vars(plan)), view)
+
+    def test_quoted_identifiers_are_not_type_keywords(self) -> None:
+        pg = self._compiler(Dialect.POSTGRES)
+        my = self._compiler(Dialect.MYSQL)
+        self.assertIsNone(pg._numeric_precision_scale_from_type('"my int"'))
+        self.assertIsNone(my._numeric_precision_scale_from_type("`int`"))
+        self.assertEqual(pg._numeric_precision_scale_from_type("pg_catalog.int4"), (10, 0))
+        # Whitespace inside a quoted name is part of the name.
+        self.assertNotEqual(
+            pg._pg_canonical_compare_type('"my  type"'), pg._pg_canonical_compare_type('"my type"')
+        )
+
+    def test_pg_quoted_builtin_type_names_keep_their_aggregate_result_types(self) -> None:
+        # A quoted all-lowercase name is the built-in type ("int4" is int4, in
+        # pg_catalog or on the search path); another schema's name is a user type.
+        def sum_col(col_type: str) -> str:
+            schemas = parse_table_schema(
+                f"CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, c {col_type});", dialect=Dialect.POSTGRES
+            )
+            plan = generate_materialized_view(
+                schemas, "CREATE VIEW v AS SELECT g, SUM(c) AS s, AVG(c) AS a FROM t GROUP BY g", dialect=Dialect.POSTGRES
+            )
+            return plan.backing_table_ddl
+
+        self.assertRegex(sum_col('pg_catalog."int4"'), r"\bs BIGINT\b")
+        self.assertRegex(sum_col('"int2"'), r"\bs BIGINT\b")
+        self.assertRegex(sum_col('pg_catalog."int8"'), r"\bs NUMERIC\b")
+        self.assertRegex(sum_col('pg_catalog."numeric"(10,2)'), r"\bs NUMERIC\b")
+        for user_type in ('"my int"', 'public."int4"', 'public.int4'):
+            with self.assertRaises(Exception, msg=user_type) as ctx:
+                sum_col(user_type)
+            self.assertIn("ORDER_SENSITIVE_AGGREGATE", str(ctx.exception))
+
+    def test_pg_collate_clause_shapes_are_split_consistently(self) -> None:
+        pg = self._compiler(Dialect.POSTGRES)
+        self.assertEqual(pg._pg_split_type_and_collation('text COLLATE"C"'), ("text", ' COLLATE"C"'))
+        self.assertEqual(pg._pg_split_type_and_collation('varchar(5)COLLATE "C"'), ("varchar(5)", ' COLLATE "C"'))
+        self.assertEqual(
+            pg._pg_split_type_and_collation('text COLLATE pg_catalog . "C"'), ("text", ' COLLATE pg_catalog . "C"')
+        )
+        # The trailing clause and a standalone clause normalise to the same key.
+        self.assertEqual(
+            pg._pg_canonical_compare_type('text COLLATE pg_catalog . "C"'), pg._pg_canonical_compare_type('text COLLATE "C"')
+        )
+        self.assertEqual(pg._minmax_result_type('varchar(5)COLLATE "C"'), 'TEXT COLLATE "C"')
+
+    def test_collate_without_whitespace_before_the_name(self) -> None:
+        pg = self._compiler(Dialect.POSTGRES)
+        self.assertTrue(pg._is_pg_pseudotype('record COLLATE"C"'))
+        self.assertEqual(pg._pg_string_result_type_from_name('bpchar(5) COLLATE"C"'), "BPCHAR")
+
+    def test_spacing_and_newlines_between_type_words(self) -> None:
+        pg = self._compiler(Dialect.POSTGRES)
+        my = self._compiler(Dialect.MYSQL, "mysql:8.4")
+        self.assertEqual(pg._pg_string_result_type_from_name("character  varying(5)"), "VARCHAR")
+        self.assertTrue(pg._pg_type_supports_collation("character\nvarying(5)[]"))
+        self.assertTrue(pg._is_pg_pseudotype("record[ ]"))
+        self.assertEqual(
+            my._mysql_window_minmax_string_type("char(5)\nCOLLATE utf8mb4_bin"), "VARCHAR(5)\nCOLLATE utf8mb4_bin"
+        )
+        self.assertEqual(my._mysql_widened_minmax_type("INT( 3 ) UNSIGNED"), "BIGINT UNSIGNED")
+        self.assertEqual(my._mysql_derived_minmax_type("tinyint( 3 )"), "BIGINT")
+        self.assertEqual(my._mysql_widened_minmax_type("INT(11)UNSIGNED"), "BIGINT UNSIGNED")
+        # A comment between tokens is whitespace.
+        self.assertEqual(
+            pg._pg_canonical_compare_type("numeric(10,2) /* c */"), pg._pg_canonical_compare_type("numeric(10,2)")
+        )
+
+    def test_mysql_enum_members_are_measured_after_escape_processing(self) -> None:
+        my = self._compiler(Dialect.MYSQL, "mysql:8.4")
+        self.assertEqual(my._mysql_window_minmax_string_type("ENUM('a\\'b','c')"), "VARCHAR(3)")
+        self.assertEqual(my._mysql_window_minmax_string_type("ENUM('a''b','c')"), "VARCHAR(3)")
+        self.assertEqual(my._mysql_window_minmax_string_type("SET('x','yy')"), "VARCHAR(4)")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
