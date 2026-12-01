@@ -28,6 +28,13 @@ These refine, and never weaken, the semantic-equivalence invariant above.
 
 Roadmap: the "Strategy ladder: replace refusals with fallbacks" initiative in `TODO.md`.
 
+## User documentation and product surface
+
+- **The command line is the product.** `python3 matview_sync.py` is what users run. The Python API (`MaterializedViewManager` and friends) is an internal detail with no compatibility promise (the project is unreleased); it is documented only in `docs/internal-api.md`. Every user operation must be available through the CLI (text and `--json`, safe defaults, a dry run where destructive); an operation that exists only in the Python API is a gap tracked in `TODO.md` ("CLI is the product surface"). A new user-facing feature ships with its CLI surface and with tests that drive it through the CLI; examples and docs show the CLI.
+- **README is user-facing only; details live in GUIDE.md / docs / TODO.md.** `README.md` is a short front page (hard cap in `test_readme_examples.py`): what matview is and when to use it, supported engines (generated from CI), install, a CLI quick start with executed output, the exactness guarantee and headline limitations, a strategy summary and links. `GUIDE.md` is the detailed, CLI-only user reference (guarantee, command-line reference, supported SQL and refusals, DML matrix, engine support and CI matrix, operations, known limitations). Internals, design rationale, CI and testing material go to `CONTRIBUTING.md` and `docs/`; open work and known gaps go to `TODO.md`.
+- Never put in the README: progress or "Review N" notes, PR or issue numbers, dates, TODO-like text, implementation internals, per-engine caveat lists, CI matrices beyond the one generated engine table, Python API examples. `test_readme_examples.py` enforces the size cap and these patterns. A PR that needs user-visible text adds it to `GUIDE.md` (and, only if it changes what a new user must know, one short line to the README).
+- Documentation states only what the code does at the current master: verify every claim and example by running it. Every example in these documents is executed or syntax-checked by `test_readme_examples.py` (convention in CONTRIBUTING.md, "Executable documentation"); prefer `run` blocks with checked output over `no-run`. Describe behaviour, not history: no changelog prose (the project is unreleased).
+
 ## Testing standards
 
 - Design tests from the documented behavior and supported SQL/engine contract, not from the implementation's current code paths. Avoid tautological tests that reproduce the implementation's assumptions.
@@ -44,6 +51,8 @@ Roadmap: the "Strategy ladder: replace refusals with fallbacks" initiative in `T
 ## Completion and review
 
 A feature is not done merely because its happy-path tests pass. Before marking it complete, verify its documented contract, relevant edge cases and interactions, failure behavior, and supported engine/version combinations. Record known exclusions explicitly. Review tests for independence, sensitivity, and false confidence as well as reviewing production code.
+
+Every review (own or independent) walks the review checklist in `CONTRIBUTING.md` ("Review checklist"), which includes: docs updated in the right place (README stays user-facing and short; details go to GUIDE.md / docs / TODO.md), a CLI surface and CLI-driven tests for user-facing features, and the test-duration impact stated.
 
 All pull requests in this repository are agent-generated; there is no separate author to defer to. The coordinating agent owns every PR it opens or adopts and every decision about it. Production changes (especially concurrency, locking, backfill and maintenance logic) require an independent adversarial review that is not anchored on the implementer's conclusions, and every finding must be fixed or recorded in `TODO.md` before merge. Decide policy questions against this document instead of parking them.
 

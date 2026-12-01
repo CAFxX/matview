@@ -1,8 +1,8 @@
 # Research: Asynchronous, Database-Resident Materialized-View Maintenance
 
-**Status:** exploratory research and prototype findings; no production implementation or API has been committed.  
+**Status:** exploratory research and prototype findings; no production implementation or API exists (the prototypes are not committed; nothing in `matview/` implements asynchronous maintenance). Open work: `TODO.md` item "Asynchronous, Bulk-Based, and Atomically-Updated Materialized Views".  
 **Primary requirement:** after setup, capture, scheduling, maintenance, recovery and publication must be self-contained in the database engine. No Python runtime, application-managed worker, external broker, CDC connector, cron job or external database service may be needed to keep a view maintained. Installation-time tooling may generate SQL and install native database modules.  
-**Relationship to existing behavior:** synchronous maintenance remains the default. Async maintenance is an explicit opt-in with an explicit staleness/consistency contract. The long-term architecture must not depend on Python-controlled \`bulk_changes()\`; that mechanism is not an async foundation and is expected to be removed as the database-resident paths mature.
+**Relationship to existing behavior:** synchronous maintenance remains the default. Async maintenance is an explicit opt-in with an explicit staleness/consistency contract. The long-term architecture must not depend on Python-controlled `bulk_changes()`; that mechanism is not an async foundation and is expected to be removed as the database-resident paths mature.
 
 ## 1. Central architectural principle
 
@@ -12,13 +12,13 @@ A single logical maintenance operation accepts a bounded work budget, claims pen
 
 Illustrative logical interface (names and signatures are not API decisions):
 
-\`\`\`text
+```text
 matview_maintain(view_name, work_budget) -> result
 matview_maintain_all(work_budget)       -> result
 matview_maintenance_status(view_name)   -> status
-\`\`\`
+```
 
-Possible result fields include \`work_units_processed\`, \`work_remaining\`, \`oldest_pending_age\`, \`last_success_at\`, \`last_error\`, \`published_generation\` and the strongest freshness frontier currently available.
+Possible result fields include `work_units_processed`, `work_remaining`, `oldest_pending_age`, `last_success_at`, `last_error`, `published_generation` and the strongest freshness frontier currently available.
 
 This separates four dimensions that must not be conflated:
 
@@ -31,13 +31,13 @@ The SQL program is generated at installation from the compiler's plan. It must b
 
 ## 2. SQLite: native UDF execution is feasible
 
-A minimal native C extension was compiled and exercised against SQLite **3.46.1**. Its UDF obtains the invoking connection with \`sqlite3_context_db_handle()\`, runs several SQL statements through that same connection, and is registered with \`SQLITE_DIRECTONLY\`.
+A minimal native C extension was compiled and exercised against SQLite **3.46.1**. Its UDF obtains the invoking connection with `sqlite3_context_db_handle()`, runs several SQL statements through that same connection, and is registered with `SQLITE_DIRECTONLY`.
 
 A second prototype exposes a generic runner:
 
-\`\`\`sql
+```sql
 SELECT matview_maintain('sales', 100);
-\`\`\`
+```
 
 The UDF reads an ordered per-view SQL program from a prototype table, obtains a SQLite write reservation before reading pending work, and runs a bounded number of steps on the originating connection.
 
@@ -46,11 +46,11 @@ The UDF reads an ordered per-view SQL program from a prototype table, obtains a 
 - Nested SQL execution against the invoking connection works.
 - DML issued by the UDF can update backing tables and fire ordinary SQL triggers.
 - A savepoint created inside the UDF can be released without committing an existing caller transaction.
-- An injected uniqueness violation after an earlier successful insert is rolled back in its entirety using \`ROLLBACK TO\` plus \`RELEASE\`, both in autocommit mode and inside a caller-owned transaction.
+- An injected uniqueness violation after an earlier successful insert is rolled back in its entirety using `ROLLBACK TO` plus `RELEASE`, both in autocommit mode and inside a caller-owned transaction.
 - The caller's transaction remains open after success or after the UDF's internal failure path.
 - Successful maintenance inside a caller-owned transaction is itself rolled back if the caller later rolls back the outer transaction.
-- \`SQLITE_DIRECTONLY\` rejects invocation through a stored view.
-- A competing connection holding a write transaction causes the UDF call to fail safely with \`database is locked\`.
+- `SQLITE_DIRECTONLY` rejects invocation through a stored view.
+- A competing connection holding a write transaction causes the UDF call to fail safely with `database is locked`.
 - The dirty-group test program correctly handles repeated changes to one group, OLD+NEW group moves, bounded batches, deleting the last row in a group, retry after injected failure, nested savepoints and malformed/missing programs.
 
 **A savepoint is essential.** Merely executing a list of nested SQL statements from a UDF is not enough: in autocommit mode, earlier nested statements can persist if a later statement fails. The runner must put the complete bounded operation inside one savepoint and roll it back on any error.
@@ -59,10 +59,10 @@ The UDF reads an ordered per-view SQL program from a prototype table, obtains a 
 
 1. SQLite does not persist UDF registrations in the database. The native extension must be loaded/registered on each connection that invokes it, or statically registered by the host. This is a connection integration requirement, not a separate maintenance worker.
 2. SQLite has no autonomous server scheduler. The UDF supplies **cooperative/manual in-database execution** when a host issues SQL. It cannot continue making progress with no process opening the database. Do not claim autonomous scheduling for SQLite.
-3. Invoke the side-effecting UDF as a standalone top-level command. Do not embed it in a view, trigger, source-table scan or arbitrary query expression. \`SQLITE_DIRECTONLY\` blocks schema-object invocation but does not prevent every unsafe top-level SQL construction.
-4. \`sqlite3_stmt_readonly()\` reports the outer \`SELECT\` as read-only even when the UDF indirectly modifies the database. Callers and adapters must treat this as a write operation.
-5. \`SQLITE_DIRECTONLY\` was added in SQLite 3.30.0. The async UDF feature should require SQLite >= 3.30 without necessarily raising the minimum SQLite version for synchronous maintenance.
-6. The UDF must be transaction-neutral: create a uniquely named savepoint, execute one bounded unit, release it on success, and roll back to it on failure. It must never issue top-level \`COMMIT\` or \`ROLLBACK\`.
+3. Invoke the side-effecting UDF as a standalone top-level command. Do not embed it in a view, trigger, source-table scan or arbitrary query expression. `SQLITE_DIRECTONLY` blocks schema-object invocation but does not prevent every unsafe top-level SQL construction.
+4. `sqlite3_stmt_readonly()` reports the outer `SELECT` as read-only even when the UDF indirectly modifies the database. Callers and adapters must treat this as a write operation.
+5. `SQLITE_DIRECTONLY` was added in SQLite 3.30.0. The async UDF feature should require SQLite >= 3.30 without necessarily raising the minimum SQLite version for synchronous maintenance.
+6. The UDF must be transaction-neutral: create a uniquely named savepoint, execute one bounded unit, release it on success, and roll back to it on failure. It must never issue top-level `COMMIT` or `ROLLBACK`.
 
 The regular SQLite commit hook is not a safe place to execute SQL on the connection whose commit invoked it: it is non-reentrant. The WAL hook runs after commit and after the write lock is released, but still runs inline in the source call and therefore adds maintenance work to source latency. Spawning a thread from the extension would reintroduce a host-process worker and is outside the design.
 
@@ -120,7 +120,7 @@ Instead of storing every event, source triggers fold changes into compact pendin
 
 An external CDC connector or consumer is excluded. A consumer that actually runs inside the database server can be evaluated as an optional engine-specific backend.
 
-- **PostgreSQL:** an in-server background worker could consume logical decoding using the server APIs or slot functions, then apply changes in database transactions. Logical decoding provides commit-ordered changes and omits rolled-back transactions, but slots can replay recent changes after a crash because durable position is checkpointed. The consumer needs idempotency/deduplication, WAL-retention monitoring, slot lifecycle and privileges; \`wal_level=logical\`, server extension installation and a per-database worker/supervisor add operational cost. Treat it as an advanced alternative, not the baseline.
+- **PostgreSQL:** an in-server background worker could consume logical decoding using the server APIs or slot functions, then apply changes in database transactions. Logical decoding provides commit-ordered changes and omits rolled-back transactions, but slots can replay recent changes after a crash because durable position is checkpointed. The consumer needs idempotency/deduplication, WAL-retention monitoring, slot lifecycle and privileges; `wal_level=logical`, server extension installation and a per-database worker/supervisor add operational cost. Treat it as an advanced alternative, not the baseline.
 - **MySQL/MariaDB:** the SQL Event Scheduler can invoke stored procedures but does not expose a general SQL interface for consuming the server binlog as a local change stream. A server plugin/native extension might be possible, but the required maintenance APIs and deployment burden need independent research. Do not assume external binlog consumers are acceptable.
 - **SQLite:** triggers and connection-local native hooks are the practical self-contained capture choices. The session extension/pre-update hook are possible investigation items, but are not a database-wide autonomous scheduler.
 
@@ -136,7 +136,7 @@ The common maintenance routine should select or execute a strategy that matches 
 4. **Adaptive choice:** when the capture representation supports alternatives, choose based on batch volume, distinct affected scopes, source cardinality and measured cost.
 
 For joins, the batch compiler must account for changes on both sides in the same batch. For example, a bilinear join requires the cross term:
-\`Δ(R ⋈ S) = ΔR ⋈ S₀ + R₀ ⋈ ΔS + ΔR ⋈ ΔS\`.
+`Δ(R ⋈ S) = ΔR ⋈ S₀ + R₀ ⋈ ΔS + ΔR ⋈ ΔS`.
 A per-row trigger loop is not an adequate substitute for a set-based batch compiler.
 
 The compiler should describe: accepted view shape/engine, capture requirements, affected work unit, maintenance algorithm, generated SQL/program steps, exactness guarantee, cost class, concurrency assumptions, and publication contract. Scheduler implementations should not contain query-specific logic.
@@ -154,18 +154,18 @@ Research background: [DBSP: Automatic Incremental View Maintenance for Rich Quer
 
 ### PostgreSQL
 
-A background worker is an in-server process, not an external application worker. It can connect to a database and execute SQL through SPI. The worker should own the outer transaction for each bounded batch; the SQL-callable maintenance function remains transaction-neutral. Startup registration commonly requires a server extension and \`shared_preload_libraries\`. A worker's database connection is database-specific, so multi-database installations need a supervisor or worker-per-database arrangement.
+A background worker is an in-server process, not an external application worker. It can connect to a database and execute SQL through SPI. The worker should own the outer transaction for each bounded batch; the SQL-callable maintenance function remains transaction-neutral. Startup registration commonly requires a server extension and `shared_preload_libraries`. A worker's database connection is database-specific, so multi-database installations need a supervisor or worker-per-database arrangement.
 
 ### MySQL and MariaDB
 
 Use **stored procedures**, not stored functions, for the generic executor. MySQL stored functions/triggers have material restrictions on dynamic SQL and side effects; stored procedures permit PREPARE/EXECUTE. But transaction ownership is delicate:
 
-- The core procedure must not issue \`START TRANSACTION\`, \`COMMIT\` or \`ROLLBACK\` when called by arbitrary application SQL.
-- \`START TRANSACTION\` inside a procedure can implicitly commit a transaction already owned by the caller.
+- The core procedure must not issue `START TRANSACTION`, `COMMIT` or `ROLLBACK` when called by arbitrary application SQL.
+- `START TRANSACTION` inside a procedure can implicitly commit a transaction already owned by the caller.
 - The procedure should operate within the supplied transaction and use a savepoint for local error handling.
 - A scheduler event executes on its own connection; its **wrapper** can own the outer bounded transaction, call the neutral core procedure, then commit or roll back.
 - Manual callers explicitly begin/commit their transaction.
-- MySQL and MariaDB differ in transaction-state introspection; do not make the shared procedure depend on a non-portable \`in_transaction\` variable.
+- MySQL and MariaDB differ in transaction-state introspection; do not make the shared procedure depend on a non-portable `in_transaction` variable.
 - Prepared statements cannot directly reference stored-program local variables/parameters. Prototype carefully scoped session variables versus installation-time generated static per-view procedures; test statement cleanup and session-state leakage.
 - Use a single database-resident coordinator event where practical, not one scheduler event per view. Prevent overlapping invocations with durable claims/locking.
 
@@ -201,7 +201,7 @@ SQLite's single-writer serialization can simplify a claim-and-delete queue: obta
 
 ## 8. Preliminary benchmark evidence (SQLite 3.46.1 only)
 
-Two local microbenchmarks compare alternative capture/fold choices. They are directional results, not a cross-engine cost model. Setup: file-backed SQLite in WAL mode, \`synchronous=NORMAL\`; insert workload is one \`INSERT INTO ... SELECT\` statement; medians over five trials.
+Two local microbenchmarks compare alternative capture/fold choices. They are directional results, not a cross-engine cost model. Setup: file-backed SQLite in WAL mode, `synchronous=NORMAL`; insert workload is one `INSERT INTO ... SELECT` statement; medians over five trials.
 
 ### 8.1 Capture-only: 50,000 inserted source rows
 

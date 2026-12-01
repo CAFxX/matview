@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Execute README.md's examples and check its links and CI matrix.
+"""Execute the user documentation's examples and check its links and CI matrix.
 
-README fenced-code convention (documented in README.md, "Executable
+The documents are README.md, GUIDE.md and CONTRIBUTING.md (``DOCS``). Their
+fenced-code convention (documented in CONTRIBUTING.md, "Executable
 documentation"):
 
 * Every ``python``, ``sh``, ``bash`` or ``console`` block must carry either
@@ -10,20 +11,24 @@ documentation"):
 * ``python run`` blocks are executed one by one, each in a fresh interpreter
   (``sys.executable``) with the repository root on ``PYTHONPATH``, in a
   temporary working directory. They must be self-contained.
-* ``sh run`` blocks are executed in document order by ``bash -euo pipefail`` in
-  one shared temporary working directory (state such as ``app.db`` carries over
-  between them). ``python3`` resolves to ``sys.executable``, the repository
-  root is on ``PYTHONPATH`` and ``matview_sync.py`` is linked into the working
-  directory, as if the commands ran from a checkout.
-* A ``sql file=NAME`` block is written to ``NAME`` in that shared directory
-  before the first ``sh run`` block executes.
+* ``sh run`` blocks of one document are executed in document order by
+  ``bash -euo pipefail`` in one shared temporary working directory (state such
+  as ``app.db`` carries over between them). ``python3`` resolves to
+  ``sys.executable``, the repository root is on ``PYTHONPATH`` and
+  ``matview_sync.py`` is linked into the working directory, as if the commands
+  ran from a checkout.
+* A ``sql file=NAME`` block is written to ``NAME`` in that document's shared
+  directory before the first ``sh run`` block executes.
 * A ``text output`` block directly after a ``run`` block holds that block's
   exact expected standard output (trailing whitespace on each line ignored).
 * ``no-run`` blocks are only syntax-checked (``compile()`` for Python,
   ``bash -n`` for shell).
 
-The README's CI matrix tables (between ``<!-- BEGIN GENERATED: ci-matrix -->``
-and ``<!-- END GENERATED: ci-matrix -->``) must equal the rendering of
+Links are checked in every document: internal anchors, relative file links
+(including the anchor when the target is one of ``DOCS``) and links to
+``TODO.md`` items by exact title. The CI matrix tables in GUIDE.md
+(between ``<!-- BEGIN GENERATED: ci-matrix -->`` and
+``<!-- END GENERATED: ci-matrix -->``) must equal the rendering of
 .github/workflows/ci.yml, ci-extended.yml and ci-deferred.yml produced here; run
 ``python3 test_readme_examples.py --print-matrix`` to regenerate them.
 """
@@ -33,6 +38,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,12 +49,33 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent
 README = ROOT / "README.md"
+GUIDE = ROOT / "GUIDE.md"
+CONTRIBUTING = ROOT / "CONTRIBUTING.md"
+INTERNAL_API = ROOT / "docs" / "internal-api.md"
+DOCS = (README, GUIDE, CONTRIBUTING, INTERNAL_API)
 TODO = ROOT / "TODO.md"
 WORKFLOWS = ROOT / ".github" / "workflows"
 EXEC_LANGS = {"python", "sh", "bash", "console"}
 SHELL_LANGS = {"sh", "bash", "console"}
 MATRIX_BEGIN = "<!-- BEGIN GENERATED: ci-matrix -->"
 MATRIX_END = "<!-- END GENERATED: ci-matrix -->"
+ENGINES_BEGIN = "<!-- BEGIN GENERATED: engines -->"
+ENGINES_END = "<!-- END GENERATED: engines -->"
+# README.md is the user-facing front page, not a reference: it has a hard size
+# cap, and the patterns below (progress notes, PR numbers, dates, the internal
+# Python API) belong in GUIDE.md, CONTRIBUTING.md, docs/ or TODO.md.
+README_MAX_LINES = 300
+# Flags of other tools that the documents mention (e.g. `pg_restore`).
+EXTERNAL_FLAGS = frozenset({"--disable-triggers"})
+README_BANNED = (
+    (r"\bReview\s+\d+\b", "a numbered review note"),
+    (r"\bPR\s*#\s*\d+", "a PR number"),
+    (r"\b(?:pull request|issue)\s+#\d+", "a PR or issue number"),
+    (r"\b20\d\d-\d\d-\d\d\b", "a date"),
+    (r"(?i)\b(?:progress note|work in progress|FIXME|XXX)\b|\bTODO:", "progress or TODO-like text"),
+    (r"(?i)\bStage\s+\d+\b", "an implementation-stage name"),
+    (r"MaterializedViewManager|register_view\(|\bimport matview\b|\bplan\.", "the internal Python API"),
+)
 EXAMPLE_TIMEOUT_S = 300
 
 
@@ -93,12 +120,17 @@ def parse_blocks(text: str) -> List[Block]:
             body.append(lines[i])
             i += 1
         if i >= len(lines):
-            raise ValueError(f"README.md:{start + 1}: unterminated code fence")
+            raise ValueError(f"line {start + 1}: unterminated code fence")
         words = info.split()
         lang = words[0].lower() if words else ""
         blocks.append(Block(lang, tuple(words[1:]), "\n".join(body) + "\n", start + 1))
         i += 1
     return blocks
+
+
+def _strip_prose_only(text: str) -> str:
+    """Text with Markdown link targets removed (they can contain `--` in anchors)."""
+    return re.sub(r"\]\([^)]*\)", "]", text)
 
 
 def _expected_output(blocks: Sequence[Block], idx: int) -> Optional[str]:
@@ -124,6 +156,22 @@ def _env(workdir: Path) -> Dict[str, str]:
         if not wrapper.exists():
             wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
             wrapper.chmod(0o755)
+    if shutil.which("sqlite3") is None:
+        # The examples write with the `sqlite3` shell; where it is not
+        # installed, a minimal stand-in on the Python module gives the same
+        # `sqlite3 DB "SQL"` behaviour (rows printed `|`-separated).
+        stand_in = shim / "sqlite3"
+        if not stand_in.exists():
+            stand_in.write_text(
+                f'#!{sys.executable}\nimport sqlite3, sys\n'
+                "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                "cur = c.cursor()\n"
+                "for stmt in [s for s in sys.argv[2].split(';') if s.strip()]:\n"
+                "    for row in cur.execute(stmt):\n"
+                "        print('|'.join('' if v is None else str(v) for v in row))\n",
+                encoding="utf-8",
+            )
+            stand_in.chmod(0o755)
     env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env.pop("POSTGRES_DSN", None)
@@ -367,104 +415,291 @@ def readme_matrix_section(text: str) -> str:
     return text[start:end].strip("\n")
 
 
+_SERVER_IMAGES = (
+    # (image name, product, label prefix) - most specific first
+    ("percona/percona-distribution-postgresql", "PostgreSQL", "Percona "),
+    ("percona/percona-server", "MySQL", "Percona "),
+    ("postgres", "PostgreSQL", ""),
+    ("mysql", "MySQL", ""),
+    ("mariadb", "MariaDB", ""),
+)
+
+
+def _version_key(v: str) -> Tuple[Any, ...]:
+    return tuple(int(x) if x.isdigit() else x for x in re.split(r"[.]", v))
+
+
+def _engine_cells(rows: Sequence[Tuple[str, str, str]]) -> Tuple[Dict[str, List[str]], List[str]]:
+    """Per product, the server versions (or SQLite builds) and the Python versions of workflow rows."""
+    products: Dict[str, List[str]] = {"SQLite": [], "PostgreSQL": [], "MySQL": [], "MariaDB": []}
+    pythons: List[str] = []
+    for _, py, db in rows:
+        if re.fullmatch(r"\d+\.\d+", py) and py not in pythons:
+            pythons.append(py)
+        images = re.findall(r"`([^`:]+):([^`]+)`", db)
+        if not images:
+            if "bundled with CPython" in db:
+                label = "Python `sqlite3`"
+            else:
+                label = db.removeprefix("SQLite via ")
+            if label not in products["SQLite"]:
+                products["SQLite"].append(label)
+            continue
+        for image, tag in images:
+            for name, product, prefix in _SERVER_IMAGES:
+                if image == name:
+                    if prefix + tag not in products[product]:
+                        products[product].append(prefix + tag)
+                    break
+            else:
+                raise AssertionError(f"unknown server image {image!r} in the CI workflows: extend _SERVER_IMAGES")
+    return products, pythons
+
+
+def render_engines() -> str:
+    gate, gate_py = _engine_cells(render_matrix_rows(load_workflow(WORKFLOWS / "ci.yml")))
+    nightly, nightly_py = _engine_cells(render_matrix_rows(load_workflow(WORKFLOWS / "ci-deferred.yml")))
+    lines = ["| Database | Tested on every pull request | Also tested nightly |", "| --- | --- | --- |"]
+    for product in ("SQLite", "PostgreSQL", "MySQL", "MariaDB"):
+        sort = (lambda xs: xs) if product == "SQLite" else (lambda xs: sorted(xs, key=lambda x: _version_key(x.split()[-1])))
+        extra = [v for v in nightly[product] if v not in gate[product]]
+        fmt = lambda v: v  # noqa: E731
+        lines.append(
+            f"| {product} | {', '.join(fmt(v) for v in sort(gate[product]))} | {', '.join(fmt(v) for v in sort(extra))} |"
+        )
+    pythons = sorted(set(gate_py) | set(nightly_py), key=_version_key)
+    lines += [
+        "",
+        f"Python versions: {', '.join(pythons)}. Server versions are the tags of the images CI runs, so each is the current patch release of that line; the SQLite version is whatever the Python build or driver bundles. Generated from the workflow files and checked by `test_readme_examples.py`: [CI matrix](GUIDE.md#ci-matrix).",
+    ]
+    return "\n".join(lines)
+
+
+def readme_engines_section(text: str) -> str:
+    start = text.index(ENGINES_BEGIN) + len(ENGINES_BEGIN)
+    end = text.index(ENGINES_END)
+    return text[start:end].strip("\n")
+
+
 # --------------------------------------------------------------------------
 # Tests
 # --------------------------------------------------------------------------
 
 
-class ReadmeBlocks(unittest.TestCase):
+class DocBlocks(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.text = README.read_text(encoding="utf-8")
-        cls.blocks = parse_blocks(cls.text)
+        cls.docs = {d.name: parse_blocks(d.read_text(encoding="utf-8")) for d in DOCS}
 
     def test_every_executable_block_is_marked(self) -> None:
-        for b in self.blocks:
-            if b.lang in EXEC_LANGS:
-                with self.subTest(line=b.line):
-                    marks = {"run", "no-run"} & set(b.attrs)
-                    self.assertEqual(len(marks), 1, f"README.md:{b.line}: ```{b.lang} block needs exactly one of run/no-run")
+        for doc, blocks in self.docs.items():
+            for b in blocks:
+                if b.lang in EXEC_LANGS:
+                    with self.subTest(doc=doc, line=b.line):
+                        marks = {"run", "no-run"} & set(b.attrs)
+                        self.assertEqual(len(marks), 1, f"{doc}:{b.line}: ```{b.lang} block needs exactly one of run/no-run")
 
     def test_output_blocks_follow_a_run_block(self) -> None:
-        for i, b in enumerate(self.blocks):
-            if b.lang == "text" and "output" in b.attrs:
-                with self.subTest(line=b.line):
-                    self.assertTrue(i > 0 and self.blocks[i - 1].runs, f"README.md:{b.line}: output block without a preceding run block")
+        for doc, blocks in self.docs.items():
+            for i, b in enumerate(blocks):
+                if b.lang == "text" and "output" in b.attrs:
+                    with self.subTest(doc=doc, line=b.line):
+                        self.assertTrue(i > 0 and blocks[i - 1].runs, f"{doc}:{b.line}: output block without a preceding run block")
 
     def test_there_are_runnable_examples(self) -> None:
-        self.assertGreaterEqual(sum(1 for b in self.blocks if b.lang == "python" and b.runs), 3)
-        self.assertGreaterEqual(sum(1 for b in self.blocks if b.lang in SHELL_LANGS and b.runs), 1)
+        everything = [b for blocks in self.docs.values() for b in blocks]
+        # The command line is the product: its examples are the primary check.
+        # The internal Python API keeps its own executed examples.
+        self.assertGreaterEqual(sum(1 for b in everything if b.lang in SHELL_LANGS and b.runs), 8)
+        self.assertGreaterEqual(sum(1 for b in self.docs[INTERNAL_API.name] if b.lang == "python" and b.runs), 1)
+        readme = self.docs[README.name]
+        self.assertGreaterEqual(sum(1 for b in readme if b.lang in SHELL_LANGS and b.runs), 5)
+        self.assertEqual([b.line for b in readme if b.lang == "python"], [], "README.md is CLI-first: no Python examples")
+        self.assertEqual(
+            [b.line for b in self.docs[GUIDE.name] if b.lang == "python"],
+            [],
+            "GUIDE.md documents the command line: Python examples belong in docs/internal-api.md",
+        )
 
     def test_python_examples(self) -> None:
-        for i, b in enumerate(self.blocks):
-            if b.lang != "python" or not b.runs:
-                continue
-            with self.subTest(line=b.line), tempfile.TemporaryDirectory() as tmp:
-                res = _run([sys.executable, "-"], Path(tmp), stdin=b.body)
-                self.assertEqual(res.returncode, 0, f"README.md:{b.line} failed:\n{res.stdout}\n{res.stderr}")
-                expected = _expected_output(self.blocks, i)
-                if expected is not None:
-                    self.assertEqual(_normalize(res.stdout), _normalize(expected), f"README.md:{b.line}: output differs")
+        for doc, blocks in self.docs.items():
+            for i, b in enumerate(blocks):
+                if b.lang != "python" or not b.runs:
+                    continue
+                with self.subTest(doc=doc, line=b.line), tempfile.TemporaryDirectory() as tmp:
+                    res = _run([sys.executable, "-"], Path(tmp), stdin=b.body)
+                    self.assertEqual(res.returncode, 0, f"{doc}:{b.line} failed:\n{res.stdout}\n{res.stderr}")
+                    expected = _expected_output(blocks, i)
+                    if expected is not None:
+                        self.assertEqual(_normalize(res.stdout), _normalize(expected), f"{doc}:{b.line}: output differs")
 
     def test_shell_examples(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            (work / "matview_sync.py").symlink_to(ROOT / "matview_sync.py")
-            for b in self.blocks:
-                name = b.attr_value("file")
-                if name is not None:
-                    self.assertNotIn("/", name)
-                    (work / name).write_text(b.body, encoding="utf-8")
-            for i, b in enumerate(self.blocks):
-                if b.lang not in SHELL_LANGS or not b.runs:
-                    continue
-                with self.subTest(line=b.line):
-                    res = _run(["bash", "-euo", "pipefail", "-c", b.body], work)
-                    self.assertEqual(res.returncode, 0, f"README.md:{b.line} failed:\n{res.stdout}\n{res.stderr}")
-                    expected = _expected_output(self.blocks, i)
-                    if expected is not None:
-                        self.assertEqual(_normalize(res.stdout), _normalize(expected), f"README.md:{b.line}: output differs")
+        for doc, blocks in self.docs.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "matview_sync.py").symlink_to(ROOT / "matview_sync.py")
+                for b in blocks:
+                    name = b.attr_value("file")
+                    if name is not None:
+                        self.assertNotIn("/", name)
+                        (work / name).write_text(b.body, encoding="utf-8")
+                for i, b in enumerate(blocks):
+                    if b.lang not in SHELL_LANGS or not b.runs:
+                        continue
+                    with self.subTest(doc=doc, line=b.line):
+                        res = _run(["bash", "-euo", "pipefail", "-c", b.body], work)
+                        self.assertEqual(res.returncode, 0, f"{doc}:{b.line} failed:\n{res.stdout}\n{res.stderr}")
+                        expected = _expected_output(blocks, i)
+                        if expected is not None:
+                            self.assertEqual(_normalize(res.stdout), _normalize(expected), f"{doc}:{b.line}: output differs")
 
     def test_no_run_blocks_are_syntactically_valid(self) -> None:
-        for b in self.blocks:
-            if b.runs or b.lang not in EXEC_LANGS:
-                continue
-            with self.subTest(line=b.line):
-                if b.lang == "python":
-                    compile(b.body, f"README.md:{b.line}", "exec")
-                else:
-                    res = subprocess.run(["bash", "-n"], input=b.body, capture_output=True, text=True)
-                    self.assertEqual(res.returncode, 0, f"README.md:{b.line}: {res.stderr}")
+        for doc, blocks in self.docs.items():
+            for b in blocks:
+                if b.runs or b.lang not in EXEC_LANGS:
+                    continue
+                with self.subTest(doc=doc, line=b.line):
+                    if b.lang == "python":
+                        compile(b.body, f"{doc}:{b.line}", "exec")
+                    else:
+                        res = subprocess.run(["bash", "-n"], input=b.body, capture_output=True, text=True)
+                        self.assertEqual(res.returncode, 0, f"{doc}:{b.line}: {res.stderr}")
 
 
-class ReadmeLinks(unittest.TestCase):
+class DocLinks(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.text = README.read_text(encoding="utf-8")
-        cls.links = markdown_links(cls.text)
+        cls.texts = {d.name: d.read_text(encoding="utf-8") for d in DOCS}
+        cls.anchors = {name: set(heading_anchors(text)) for name, text in cls.texts.items()}
+        cls.links = {name: markdown_links(text) for name, text in cls.texts.items()}
 
     def test_internal_anchors_exist(self) -> None:
-        anchors = set(heading_anchors(self.text))
-        for _, target in self.links:
-            if target.startswith("#"):
-                with self.subTest(target=target):
-                    self.assertIn(target[1:], anchors)
+        for doc, links in self.links.items():
+            for _, target in links:
+                if target.startswith("#"):
+                    with self.subTest(doc=doc, target=target):
+                        self.assertIn(target[1:], self.anchors[doc])
 
     def test_relative_file_links_exist(self) -> None:
-        for _, target in self.links:
-            if target.startswith(("#", "http://", "https://", "mailto:")):
-                continue
-            path = target.split("#", 1)[0]
-            with self.subTest(target=target):
-                self.assertTrue((ROOT / path).exists(), f"README links to missing {path}")
+        by_path = {d.resolve(): self.anchors[d.name] for d in DOCS}
+        for d in DOCS:
+            for _, target in self.links[d.name]:
+                if target.startswith(("#", "http://", "https://", "mailto:")):
+                    continue
+                path, _, anchor = target.partition("#")
+                resolved = (d.parent / path).resolve()
+                with self.subTest(doc=d.name, target=target):
+                    self.assertTrue(resolved.exists(), f"{d.name} links to missing {path}")
+                    if anchor and resolved in by_path:
+                        self.assertIn(anchor, by_path[resolved], f"{d.name} links to a missing anchor in {path}")
 
     def test_todo_links_name_existing_items(self) -> None:
         titles = todo_titles(TODO.read_text(encoding="utf-8"))
-        named = [label for label, target in self.links if target == "TODO.md" and label != "TODO.md" and not label.startswith("`")]
-        self.assertGreater(len(named), 0)
-        for label in named:
-            with self.subTest(label=label):
-                self.assertIn(label, titles, "README names a TODO.md item that does not exist (by exact title)")
+        named_total = 0
+        for doc, links in self.links.items():
+            named = [label for label, target in links if target == "TODO.md" and label != "TODO.md" and not label.startswith("`")]
+            named_total += len(named)
+            for label in named:
+                with self.subTest(doc=doc, label=label):
+                    self.assertIn(label, titles, f"{doc} names a TODO.md item that does not exist (by exact title)")
+        self.assertGreater(named_total, 0)
+
+
+class ReadmeScope(unittest.TestCase):
+    """README.md is the short user-facing front page; details live elsewhere.
+
+    Rule (AGENTS.md "Documentation"): reference material goes to GUIDE.md,
+    internals and design to CONTRIBUTING.md and docs/, open work to TODO.md.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = README.read_text(encoding="utf-8")
+
+    def test_readme_stays_short(self) -> None:
+        n = len(self.text.splitlines())
+        self.assertLessEqual(
+            n,
+            README_MAX_LINES,
+            f"README.md has {n} lines (cap {README_MAX_LINES}): move reference material to GUIDE.md, "
+            "internals to CONTRIBUTING.md or docs/, open work to TODO.md",
+        )
+
+    def test_readme_has_no_progress_notes_or_internals(self) -> None:
+        for pattern, what in README_BANNED:
+            for m in re.finditer(pattern, self.text):
+                line = self.text.count("\n", 0, m.start()) + 1
+                with self.subTest(pattern=pattern, line=line):
+                    self.fail(f"README.md:{line} contains {what} ({m.group(0)!r}); it belongs in GUIDE.md, CONTRIBUTING.md, docs/ or TODO.md")
+
+    def test_guide_has_no_progress_notes_either(self) -> None:
+        text = GUIDE.read_text(encoding="utf-8")
+        for pattern, what in README_BANNED[:4]:
+            for m in re.finditer(pattern, text):
+                line = text.count("\n", 0, m.start()) + 1
+                with self.subTest(pattern=pattern, line=line):
+                    self.fail(f"GUIDE.md:{line} contains {what} ({m.group(0)!r}): describe behaviour, not history")
+
+    def test_banned_patterns_detect_what_they_name(self) -> None:
+        samples = ["Review 12 progress", "see PR #314", "pull request #5", "as of 2026-11-24", "TODO: fix", "Stage 3 bracket", "manager = MaterializedViewManager(conn)", "plan.strategy"]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(any(re.search(pat, sample) for pat, _ in README_BANNED), sample)
+
+    def test_readme_links_the_reference_documents(self) -> None:
+        for target in ("GUIDE.md", "CONTRIBUTING.md", "docs/", "TODO.md"):
+            with self.subTest(target=target):
+                self.assertIn(f"]({target}", self.text)
+
+    def test_engine_table_matches_ci(self) -> None:
+        self.assertEqual(
+            readme_engines_section(self.text),
+            render_engines(),
+            "README.md engine table is stale; regenerate with: python3 test_readme_examples.py --print-engines",
+        )
+
+    def test_engine_renderer_reflects_workflow_changes(self) -> None:
+        rows = [("x", "3.12", "`postgres:99`"), ("y", "3.9", "SQLite via `apsw`")]
+        cells, pythons = _engine_cells(rows)
+        self.assertEqual(cells["PostgreSQL"], ["99"])
+        self.assertEqual(cells["SQLite"], ["`apsw`"])
+        self.assertEqual(pythons, ["3.12", "3.9"])
+        with self.assertRaises(AssertionError):
+            _engine_cells([("z", "3.12", "`unknownsql:1`")])
+
+
+class CliDocsAgree(unittest.TestCase):
+    """The documented command line is the real one (`--help` is the source of truth)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = _run([sys.executable, str(ROOT / "matview_sync.py"), "--help"], Path(tmp))
+        assert res.returncode == 0, res.stderr
+        cls.help_text = res.stdout
+        cls.flags = set(re.findall(r"--[a-z][a-z-]*", res.stdout)) - {"--help"}
+
+    def test_documented_flags_exist(self) -> None:
+        for doc in (README, GUIDE):
+            text = _strip_prose_only(doc.read_text(encoding="utf-8"))
+            for flag in sorted(set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", text)) - {"--help", "--no-run"} - EXTERNAL_FLAGS):
+                with self.subTest(doc=doc.name, flag=flag):
+                    self.assertIn(flag, self.flags, f"{doc.name} documents {flag}, which `matview_sync.py --help` does not list")
+
+    def test_every_flag_is_in_the_guide_option_reference(self) -> None:
+        text = GUIDE.read_text(encoding="utf-8")
+        start = text.index("### Options")
+        section = text[start : text.index("\n### ", start + 1)]
+        for flag in sorted(self.flags):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, section, f"GUIDE.md '### Options' does not document {flag}")
+
+    def test_documented_exit_codes_are_the_cli_constants(self) -> None:
+        cli = (ROOT / "matview" / "cli.py").read_text(encoding="utf-8")
+        guide = GUIDE.read_text(encoding="utf-8")
+        for name, code in re.findall(r"^(EXIT_[A-Z_]+) = (\d+)", cli, flags=re.MULTILINE):
+            with self.subTest(constant=name):
+                self.assertRegex(guide, rf"\| {code} \|", f"GUIDE.md exit-code table lacks {code} ({name})")
 
 
 class MakefileCoverage(unittest.TestCase):
@@ -505,11 +740,11 @@ class MakefileCoverage(unittest.TestCase):
 
 class ReadmeMatrix(unittest.TestCase):
     def test_matrix_matches_workflows(self) -> None:
-        text = README.read_text(encoding="utf-8")
+        text = GUIDE.read_text(encoding="utf-8")
         self.assertEqual(
             readme_matrix_section(text),
             render_matrix(),
-            "README CI matrix is stale; regenerate with: python3 test_readme_examples.py --print-matrix",
+            "GUIDE.md CI matrix is stale; regenerate with: python3 test_readme_examples.py --print-matrix",
         )
 
     def test_renderer_reflects_workflow_changes(self) -> None:
@@ -590,6 +825,11 @@ class ConventionParserSelfTest(unittest.TestCase):
 
 
 def main(argv: Sequence[str]) -> int:
+    if "--print-engines" in argv:
+        print(ENGINES_BEGIN)
+        print(render_engines())
+        print(ENGINES_END)
+        return 0
     if "--print-matrix" in argv:
         print(MATRIX_BEGIN)
         print(render_matrix())

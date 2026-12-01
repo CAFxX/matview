@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import unittest
 
 try:
@@ -790,12 +790,14 @@ def verify_ci_and_docs_consistency(repo_root: Optional[Path | str] = None) -> Li
         except Exception as exc:
             errors.append(f"Failed to parse ci-deferred.yml: {exc}")
 
-    # 3. Check README.md
-    readme_path = repo_root / "README.md"
-    if not readme_path.is_file():
-        errors.append(f"README.md not found: {readme_path}")
+    # 3. Check the documentation (README.md, GUIDE.md, CONTRIBUTING.md: the
+    # README links the other two, which hold the reference and test material).
+    doc_paths = [repo_root / name for name in ("README.md", "GUIDE.md", "CONTRIBUTING.md")]
+    missing_docs = [str(path) for path in doc_paths if not path.is_file()]
+    if missing_docs:
+        errors.append(f"documentation not found: {missing_docs}")
     else:
-        readme = readme_path.read_text(encoding="utf-8")
+        readme = "\n".join(path.read_text(encoding="utf-8") for path in doc_paths)
 
         # 3a. Clean user-facing view naming contract
         if "The generated view name is prefixed by default" in readme:
@@ -939,6 +941,13 @@ class TestStrengthReportMetrics(unittest.TestCase):
         self.assertIn("Test Strength & Honest Coverage Statistics", txt)
 
 
+def _copy_docs(dest: Path, edit: Callable[[str], str] = lambda text: text) -> None:
+    """Copy README.md, GUIDE.md and CONTRIBUTING.md into ``dest`` through ``edit``."""
+    for name in ("README.md", "GUIDE.md", "CONTRIBUTING.md"):
+        src = Path(__file__).resolve().parent / name
+        (dest / name).write_text(edit(src.read_text(encoding="utf-8")), encoding="utf-8")
+
+
 class TestCIAndDocsConsistency(unittest.TestCase):
     """Test semantic CI matrix structure and documentation consistency validation."""
 
@@ -958,9 +967,9 @@ class TestCIAndDocsConsistency(unittest.TestCase):
             (wf_dir / "ci.yml").write_text(ci_src.read_text(encoding="utf-8"))
             (wf_dir / "ci-deferred.yml").write_text(ci_def_src.read_text(encoding="utf-8"))
 
-            readme_src = Path(__file__).resolve().parent / "README.md"
-            bad_readme = readme_src.read_text(encoding="utf-8") + "\nThe generated view name is prefixed by default."
-            (tmppath / "README.md").write_text(bad_readme, encoding="utf-8")
+            _copy_docs(tmppath)
+            readme = tmppath / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8") + "\nThe generated view name is prefixed by default.", encoding="utf-8")
 
             errors = verify_ci_and_docs_consistency(tmppath)
             self.assertTrue(any("prefixed by default" in err for err in errors), f"Failed to detect bad prefix claim: {errors}")
@@ -976,9 +985,7 @@ class TestCIAndDocsConsistency(unittest.TestCase):
             (wf_dir / "ci.yml").write_text(ci_src.read_text(encoding="utf-8"))
             (wf_dir / "ci-deferred.yml").write_text(ci_def_src.read_text(encoding="utf-8"))
 
-            readme_src = Path(__file__).resolve().parent / "README.md"
-            bad_readme = readme_src.read_text(encoding="utf-8").replace("TranspiledConnectionAdapter", "OtherAdapter")
-            (tmppath / "README.md").write_text(bad_readme, encoding="utf-8")
+            _copy_docs(tmppath, lambda text: text.replace("TranspiledConnectionAdapter", "OtherAdapter"))
 
             errors = verify_ci_and_docs_consistency(tmppath)
             self.assertTrue(any("TranspiledConnectionAdapter" in err for err in errors), f"Failed to detect missing adapter: {errors}")

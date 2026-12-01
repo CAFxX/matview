@@ -188,9 +188,10 @@ jobs:
 
             // Keep this whitelist conservative: source, tests, workflows,
             // dependency/build configuration, generated artifacts, and
-            // executable examples all force the normal matrix. README.md is
-            // not whitelisted: its examples are executed by
-            // test_readme_examples.py.
+            // executable examples all force the normal matrix. README.md and
+            // GUIDE.md are not whitelisted: their examples and generated
+            // tables are executed and checked by test_readme_examples.py and
+            // test_native_dml_interactions.py.
             const documentationPaths = [
               /^AGENTS\.md$/i,
               /^TODO\.md$/i,

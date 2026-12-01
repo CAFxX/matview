@@ -20,7 +20,7 @@ Exit codes
               verified (missing interpreter, missing container runtime, a
               blocked ``sudo`` step, interpreter substitution, ``--only``).
 
-See ``--help`` and the "Local presubmit" section of README.md.
+See ``--help`` and the "Local presubmit" section of CONTRIBUTING.md.
 """
 
 from __future__ import annotations
