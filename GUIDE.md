@@ -1165,8 +1165,10 @@ transition tables, its only mechanism: one `AFTER INSERT`, `AFTER UPDATE` and
   keys the statement retracted.
 - Native recomputes (`MIN`/`MAX` and `BIT_AND`/`BIT_OR` after the extreme is
   retracted, `AVG` other than over integer columns, `VAR_*`/`STDDEV_*`,
-  `BIT_XOR`, distinct aggregates, group-scoped and full recomputes) run in a
-  statement after the lock statement (see [Concurrency notes](#concurrency-notes)).
+  distinct aggregates, group-scoped and full recomputes) run in a statement
+  after the lock statement (see [Concurrency notes](#concurrency-notes)).
+  `BIT_XOR` is folded algebraically from the signed transition rows; XOR is
+  its own inverse, so deletes do not require a group-scoped recompute.
 - Partitioned sources: the triggers are installed on the partitioned table and
   on every partition at every level, because a statement on a partition fires
   only that partition's statement triggers. A partition attached or created
