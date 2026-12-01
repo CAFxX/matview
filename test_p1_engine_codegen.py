@@ -4343,6 +4343,116 @@ class TestJoinNonNullAggregateCountReuse(unittest.TestCase):
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
             self.assertTrue(_counter_columns(plan, Dialect.POSTGRES))
 
+class TestMySqlReadCommittedJoinGuardCodegen(unittest.TestCase):
+    """Cross-source MySQL join maintenance must reject READ COMMITTED."""
+
+    def test_guard_is_emitted_only_for_mysql_join_views(self):
+        schemas = parse_table_schema(
+            "CREATE TABLE jt (id INT PRIMARY KEY, g VARCHAR(16) NOT NULL, amt INT NOT NULL);"
+            "CREATE TABLE jd (g VARCHAR(16) PRIMARY KEY, label VARCHAR(32) NOT NULL);"
+        )
+        view_sqls = (
+            "CREATE VIEW mv_join_guard AS "
+            "SELECT d.label, COUNT(*) AS cnt, SUM(t.amt) AS total "
+            "FROM jt t JOIN jd d ON d.g = t.g GROUP BY d.label;",
+            "CREATE VIEW mv_join_guard AS "
+            "SELECT d.label, COUNT(*) AS cnt "
+            "FROM jt t LEFT JOIN jd d ON d.g = t.g GROUP BY d.label;",
+            "CREATE VIEW mv_join_guard AS WITH q AS ("
+            "SELECT d.label, t.amt FROM jt t JOIN jd d ON d.g = t.g) "
+            "SELECT label, amt FROM q ORDER BY amt LIMIT 5;",
+        )
+        union_sql = (
+            "CREATE VIEW mv_join_guard AS SELECT id, g, amt FROM jt "
+            "UNION ALL SELECT 100 + 0, g, 0 FROM jd"
+        )
+        for version, expected_variable in (
+            ("mysql:5.7.44", "@@tx_isolation"),
+            ("mysql:8.4.0", "@@transaction_isolation"),
+            ("mysql:9.7.0", "@@transaction_isolation"),
+        ):
+            with self.subTest(version=version):
+                compatible_views = view_sqls[:2] if version == "mysql:5.7.44" else view_sqls
+                for view_sql in compatible_views:
+                    plan = generate_materialized_view(
+                        schemas, view_sql, dialect=Dialect.MYSQL, engine_version=version,
+                        ignore_limitations=True,
+                    )
+                    trigger_sql = "\n".join(plan.trigger_ddls)
+                    expected_strategy = (
+                        MaintenanceStrategy.ALGEBRAIC_DELTA,
+                        MaintenanceStrategy.GROUP_SCOPED_DELTA,
+                        MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+                    )[view_sqls.index(view_sql)]
+                    self.assertEqual(plan.strategy, expected_strategy)
+                    self.assertEqual(trigger_sql.count("SIGNAL SQLSTATE '45000'"), 6)
+                    self.assertEqual(trigger_sql.count(expected_variable), 6)
+                    self.assertIn("READ-COMMITTED", trigger_sql)
+        for view_sql in view_sqls:
+            maria = generate_materialized_view(
+                schemas, view_sql, dialect=Dialect.MYSQL, engine_version="mariadb:11.8",
+                ignore_limitations=True,
+            )
+            self.assertNotIn("SIGNAL SQLSTATE '45000'", "\n".join(maria.trigger_ddls))
+            pg = generate_materialized_view(
+                schemas, view_sql, dialect=Dialect.POSTGRES, engine_version="postgres:18",
+                ignore_limitations=True,
+            )
+            self.assertNotIn("SIGNAL SQLSTATE '45000'", "\n".join(pg.trigger_ddls))
+        mysql_union = generate_materialized_view(
+            schemas, union_sql, dialect=Dialect.MYSQL, engine_version="mysql:8.4",
+            ignore_limitations=True,
+        )
+        self.assertNotIn("SIGNAL SQLSTATE '45000'", "\n".join(mysql_union.trigger_ddls))
+        # Semi-joins and self-joins read another table occurrence without a JOIN.
+        for view_sql, triggers in (
+            ("CREATE VIEW mv_join_guard AS SELECT t.id, t.g FROM jt t "
+             "WHERE EXISTS (SELECT 1 FROM jd d WHERE d.g = t.g);", 6),
+            ("CREATE VIEW mv_join_guard AS SELECT t.id FROM jt t WHERE t.g IN (SELECT d.g FROM jd d);", 6),
+            ("CREATE VIEW mv_join_guard AS SELECT x.id FROM jt x "
+             "WHERE EXISTS (SELECT 1 FROM jt y WHERE y.g = x.g AND y.id <> x.id);", 3),
+        ):
+            with self.subTest(view=view_sql):
+                plan = generate_materialized_view(
+                    schemas, view_sql, dialect=Dialect.MYSQL, engine_version="mysql:8.4.0",
+                    ignore_limitations=True,
+                )
+                self.assertEqual("\n".join(plan.trigger_ddls).count("SIGNAL SQLSTATE '45000'"), triggers)
+
+    def test_multi_source_scope_detection(self):
+        """The guard's AST rule: one SELECT scope reading two or more table
+        occurrences; set-operation branches and a sole derived/CTE source are
+        judged separately (each measured natively on MySQL 8.4 under READ COMMITTED)."""
+        import sqlglot
+        from matview.dialects.emitters import _has_multi_source_scope
+
+        cases = {
+            "SELECT a.id FROM a JOIN b ON a.k = b.k": True,
+            "SELECT a.id FROM a, b WHERE a.k = b.k": True,
+            "SELECT x.id FROM a x JOIN a y ON x.k = y.k": True,
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)": True,
+            "SELECT id FROM a WHERE k IN (SELECT k FROM b)": True,
+            "SELECT id, (SELECT COUNT(*) FROM b) AS n FROM a": True,
+            "SELECT x.id FROM a x WHERE EXISTS (SELECT 1 FROM a y WHERE y.k = x.k)": True,
+            "WITH c AS (SELECT k FROM b) SELECT a.id FROM a JOIN c ON a.k = c.k": True,
+            "WITH c AS (SELECT b.k FROM b JOIN d ON b.k = d.k) SELECT k FROM c": True,
+            "SELECT * FROM (SELECT a.k FROM a JOIN b ON a.k = b.k) AS q": True,
+            "SELECT * FROM (SELECT k FROM a UNION ALL SELECT k FROM b) AS u WHERE EXISTS (SELECT 1 FROM c)": True,
+            "SELECT k FROM a UNION ALL SELECT a.k FROM a JOIN b ON a.k = b.k": True,
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT a.id FROM a, r": True,
+            "SELECT k FROM a UNION ALL SELECT k FROM b": False,
+            "SELECT k FROM a UNION SELECT k FROM b": False,
+            "SELECT k FROM a EXCEPT SELECT k FROM b": False,
+            "SELECT k FROM a INTERSECT SELECT k FROM b": False,
+            "SELECT COUNT(*) AS n FROM (SELECT k FROM a UNION ALL SELECT k FROM b) AS u": False,
+            "WITH c AS (SELECT k FROM b) SELECT k FROM a UNION ALL SELECT k FROM c": False,
+            "WITH c AS (SELECT k FROM b) SELECT k FROM c": False,
+            "SELECT g, COUNT(*) AS n FROM a GROUP BY g": False,
+        }
+        for sql, expected in cases.items():
+            with self.subTest(sql=sql):
+                self.assertEqual(_has_multi_source_scope(sqlglot.parse_one(sql, read="mysql"), {}), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

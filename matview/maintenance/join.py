@@ -1890,6 +1890,7 @@ class Tier1JoinMixin(MixinHost):
                 pg_au_body=pg_au_body,
                 pg_bracket=pg_brackets_by_idx.get(j_idx),
                 sqlite_rebuild_stmts=sqlite_rebuild_stmts,
+                mysql_statement_guard=self._mysql_cross_source_join_guard(),
             )
             trigger_ddls.extend(t_ddls)
             trig_names.extend(t_ns)

@@ -5572,6 +5572,252 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
         assert rows, "could not read MySQL/MariaDB session isolation level"
         return str(rows[0][1]).upper()
 
+    def test_native_mysql_read_committed_join_view_fails_closed(self) -> None:
+        """MySQL 8.4 must reject DML that could lose a cross-source join delta."""
+        dsn = self._mysql_dsn()
+        tag = f"mjrj_{uuid.uuid4().hex[:8]}"
+        jt, jd, view = f"jt_{tag}", f"jd_{tag}", f"v_join_{tag}"
+        admin = self._connect(dsn)
+        mgr: Optional[MaterializedViewManager] = None
+        try:
+            cur = admin.cursor()
+            cur.execute("SELECT VERSION()")
+            version = str(cur.fetchone()[0])
+            if "mariadb" in version.lower():
+                self.skipTest("MariaDB does not reproduce the MySQL 8.4 cross-source READ COMMITTED race")
+            cur.execute(
+                f"CREATE TABLE {jt} (id BIGINT PRIMARY KEY, g VARCHAR(16) NOT NULL, amt BIGINT NOT NULL) ENGINE=InnoDB"
+            )
+            cur.execute(
+                f"CREATE TABLE {jd} (g VARCHAR(16) PRIMARY KEY, label VARCHAR(32) NOT NULL) ENGINE=InnoDB"
+            )
+            cur.execute(f"INSERT INTO {jt} VALUES (1, 'g1', 10)")
+            cur.execute(f"INSERT INTO {jd} VALUES ('g1', 'L1')")
+            admin.commit()
+            mgr = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", EngineLimitationWarning)
+                mgr.register_view(
+                    f"CREATE VIEW {view} AS SELECT d.label, COUNT(*) AS cnt, SUM(t.amt) AS total "
+                    f"FROM {jt} t JOIN {jd} d ON d.g = t.g GROUP BY d.label",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
+            admin.commit()
+            cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            self.assertEqual(self._read_session_isolation(cur), "READ-COMMITTED")
+
+            for statement in (
+                f"INSERT INTO {jt} VALUES (2, 'g1', 20)",
+                f"UPDATE {jd} SET label = 'L2' WHERE g = 'g1'",
+                f"DELETE FROM {jt} WHERE id = 1",
+            ):
+                with self.subTest(statement=statement):
+                    with self.assertRaises(Exception) as caught:
+                        cur.execute(statement)
+                    self.assertEqual(getattr(caught.exception, "args", (None,))[0], 1644)
+                    self.assertIn("REPEATABLE READ or SERIALIZABLE", str(caught.exception))
+                    admin.rollback()
+
+            cur.execute(f"SELECT id, g, amt FROM {jt} ORDER BY id")
+            self.assertEqual(list(cur.fetchall()), [(1, "g1", 10)])
+            cur.execute(f"SELECT g, label FROM {jd}")
+            self.assertEqual(list(cur.fetchall()), [("g1", "L1")])
+            cur.execute(f"SELECT label, cnt, total FROM {view}")
+            self.assertEqual(list(cur.fetchall()), [("L1", 1, 10)])
+            cur.execute(
+                f"SELECT d.label, COUNT(*), SUM(t.amt) FROM {jt} t JOIN {jd} d ON d.g = t.g GROUP BY d.label"
+            )
+            self.assertEqual(list(cur.fetchall()), [("L1", 1, 10)])
+
+            # The guard must be isolation-specific: normal REPEATABLE READ
+            # maintenance continues to accept writes and stay exact.
+            cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cur.execute(f"INSERT INTO {jt} VALUES (2, 'g1', 20)")
+            admin.commit()
+            cur.execute(f"SELECT label, cnt, total FROM {view}")
+            self.assertEqual(list(cur.fetchall()), [("L1", 2, 30)])
+            admin.commit()
+        finally:
+            try:
+                admin.rollback()
+                if mgr is not None:
+                    try:
+                        mgr.drop_view(view)
+                    except Exception:
+                        admin.rollback()
+                cur = admin.cursor()
+                cur.execute(f"DROP TABLE IF EXISTS {jt}")
+                cur.execute(f"DROP TABLE IF EXISTS {jd}")
+                admin.commit()
+                cur.close()
+            except Exception:
+                pass
+            admin.close()
+
+    def test_native_mysql_read_committed_multi_source_shapes(self) -> None:
+        """MySQL rejects READ COMMITTED DML for every multi-source scope the
+        cross-source race affects (semi-join, IN subquery, self-join), and keeps
+        accepting it for single-source and per-branch UNION ALL views."""
+        dsn = self._mysql_dsn()
+        tag = f"mjrs_{uuid.uuid4().hex[:8]}"
+        a, b = f"a_{tag}", f"b_{tag}"
+        shapes = {
+            "exists": (f"SELECT x.id, x.k FROM {a} x WHERE EXISTS (SELECT 1 FROM {b} y WHERE y.k = x.k)", True),
+            "in_sub": (f"SELECT x.id, x.k FROM {a} x WHERE x.k IN (SELECT y.k FROM {b} y)", True),
+            "self_join": (f"SELECT x.id AS xid, y.id AS yid FROM {a} x JOIN {a} y ON x.k = y.k AND x.id <> y.id", True),
+            "union_all": (f"SELECT k FROM {a} UNION ALL SELECT k FROM {b}", False),
+            "single": (f"SELECT k, COUNT(*) AS c FROM {a} GROUP BY k", False),
+        }
+        admin = self._connect(dsn)
+        mgr: Optional[MaterializedViewManager] = None
+        try:
+            cur = admin.cursor()
+            cur.execute("SELECT VERSION()")
+            if "mariadb" in str(cur.fetchone()[0]).lower():
+                self.skipTest("MySQL-only guard (MariaDB: test_native_mysql_cross_source_concurrent_writers_stay_exact)")
+            for t in (a, b):
+                cur.execute(f"CREATE TABLE {t} (id BIGINT PRIMARY KEY, k BIGINT NOT NULL) ENGINE=InnoDB")
+            admin.commit()
+            mgr = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
+            for next_id, (name, (select, guarded)) in enumerate(shapes.items(), start=1):
+                with self.subTest(shape=name):
+                    view = f"v_{name}_{tag}"
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", EngineLimitationWarning)
+                        mgr.register_view(
+                            f"CREATE VIEW {view} AS {select}", accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",)
+                        )
+                    try:
+                        cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        if guarded:
+                            with self.assertRaises(Exception) as caught:
+                                cur.execute(f"INSERT INTO {a} VALUES ({next_id}, 7)")
+                            self.assertEqual(getattr(caught.exception, "args", (None,))[0], 1644)
+                            self.assertIn("REPEATABLE READ or SERIALIZABLE", str(caught.exception))
+                            admin.rollback()
+                        else:
+                            cur.execute(f"INSERT INTO {a} VALUES ({next_id}, 7)")
+                            cur.execute(f"INSERT INTO {b} VALUES ({next_id}, 7)")
+                            admin.commit()
+                        cur.execute(f"SELECT * FROM {view}")
+                        mv_rows = sorted(map(repr, cur.fetchall()))
+                        cur.execute(select)
+                        self.assertEqual(mv_rows, sorted(map(repr, cur.fetchall())))
+                    finally:
+                        admin.rollback()
+                        cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                        mgr.drop_view(view)
+        finally:
+            try:
+                admin.rollback()
+                cur = admin.cursor()
+                for t in (a, b):
+                    cur.execute(f"DROP TABLE IF EXISTS {t}")
+                admin.commit()
+            except Exception:
+                pass
+            admin.close()
+
+    def test_native_mysql_cross_source_concurrent_writers_stay_exact(self) -> None:
+        """Two independent sessions each insert one side of a matching pair while
+        the other is uncommitted (the second writer's trigger runs while the first
+        holds its row). REPEATABLE READ on MySQL and MariaDB, and READ COMMITTED
+        on MariaDB (which the MySQL-only guard leaves unguarded), keep join,
+        semi-join and self-join views equal to the live view."""
+        dsn = self._mysql_dsn()
+        tag = f"mjcc_{uuid.uuid4().hex[:8]}"
+        a, b = f"a_{tag}", f"b_{tag}"
+        shapes = {
+            "join": (f"SELECT x.id AS aid, y.id AS bid, x.k FROM {a} x JOIN {b} y ON x.k = y.k", b),
+            "exists": (f"SELECT x.id, x.k FROM {a} x WHERE EXISTS (SELECT 1 FROM {b} y WHERE y.k = x.k)", b),
+            "self_join": (f"SELECT x.id AS xid, y.id AS yid FROM {a} x JOIN {a} y ON x.k = y.k AND x.id <> y.id", a),
+        }
+        admin = self._connect(dsn)
+        mgr: Optional[MaterializedViewManager] = None
+        try:
+            cur = admin.cursor()
+            cur.execute("SELECT VERSION()")
+            mariadb = "mariadb" in str(cur.fetchone()[0]).lower()
+            levels = ["REPEATABLE READ"] + (["READ COMMITTED"] if mariadb else [])
+            for t in (a, b):
+                cur.execute(f"CREATE TABLE {t} (id BIGINT PRIMARY KEY, k BIGINT NOT NULL) ENGINE=InnoDB")
+            admin.commit()
+            mgr = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
+            next_id = 0
+            for name, (select, second_table) in shapes.items():
+                view = f"v_{name}_{tag}"
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", EngineLimitationWarning)
+                    mgr.register_view(f"CREATE VIEW {view} AS {select}", accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",))
+                try:
+                    for level in levels:
+                        for _ in range(2):  # empty partner range, then an existing neighbour
+                            next_id += 1
+                            with self.subTest(shape=name, isolation=level, pair=next_id):
+                                self._race_one_pair(dsn, level, a, second_table, next_id)
+                                admin.commit()
+                                cur.execute(f"SELECT * FROM {view}")
+                                mv_rows = sorted(map(repr, cur.fetchall()))
+                                cur.execute(select)
+                                self.assertEqual(mv_rows, sorted(map(repr, cur.fetchall())))
+                finally:
+                    mgr.drop_view(view)
+                for t in (a, b):
+                    cur.execute(f"DELETE FROM {t}")
+                admin.commit()
+        finally:
+            try:
+                admin.rollback()
+                cur = admin.cursor()
+                for t in (a, b):
+                    cur.execute(f"DROP TABLE IF EXISTS {t}")
+                admin.commit()
+            except Exception:
+                pass
+            admin.close()
+
+    def _race_one_pair(self, dsn: str, level: str, first: str, second: str, pair: int) -> None:
+        """Writer 1 inserts (pair, pair) into ``first`` and stays open; writer 2
+        inserts the matching row into ``second`` from another session; writer 1
+        commits once writer 2 finished or is observed waiting for a lock."""
+        w1, w2 = self._connect(dsn), self._connect(dsn)
+        errors: List[BaseException] = []
+        try:
+            for w in (w1, w2):
+                w.cursor().execute(f"SET SESSION TRANSACTION ISOLATION LEVEL {level}")
+            w1.cursor().execute(f"INSERT INTO {first} VALUES (%s, %s)", (pair, pair))
+
+            def writer2() -> None:
+                try:
+                    w2.cursor().execute(f"INSERT INTO {second} VALUES (%s, %s)", (pair + 100000, pair))
+                    w2.commit()
+                except BaseException as exc:  # reported below
+                    errors.append(exc)
+                    w2.rollback()
+
+            th = threading.Thread(target=writer2)
+            th.start()
+            probe = self._connect(dsn)
+            try:
+                pcur = probe.cursor()
+                deadline = time.monotonic() + 30
+                while th.is_alive() and time.monotonic() < deadline:
+                    pcur.execute("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'")
+                    if pcur.fetchone()[0]:
+                        break
+                    probe.commit()
+                    time.sleep(0.005)
+            finally:
+                probe.close()
+            w1.commit()
+            th.join(30)
+            self.assertFalse(th.is_alive(), "writer 2 did not finish")
+            retryable = [e for e in errors if self._is_retryable_mysql_lock_err(e)]
+            self.assertEqual([e for e in errors if e not in retryable], [])
+        finally:
+            w1.close()
+            w2.close()
+
     def test_native_mysql_read_committed_minmax_bitwise_no_stale_snapshot(self) -> None:
         """Deterministic 2-session READ COMMITTED interleaving: Session B inserts
         a new row into group g0 and holds the X-lock on mv(g0); Session A deletes
@@ -6070,6 +6316,7 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
         admin = self._connect(dsn)
         monitor = self._connect(dsn)
         mgr: Optional[MaterializedViewManager] = None
+        join_registered = False
         try:
             cur = admin.cursor()
             cur.execute("SELECT VERSION()")
@@ -6132,12 +6379,6 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                     f"CREATE VIEW {v_t3} AS SELECT g, COUNT(*) AS cnt, SUM(amt) AS tot FROM {tbl} GROUP BY g ORDER BY g LIMIT 100;",
                     accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
                 )
-                mgr.register_view(
-                    f"CREATE VIEW {v_join} AS "
-                    f"SELECT d.label, COUNT(*) AS cnt, SUM(t.amt) AS tot "
-                    f"FROM {tbl} t JOIN {dim} d ON d.g = t.g GROUP BY d.label;",
-                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
-                )
                 # UNIQUE NOT NULL table without PRIMARY KEY: repair_view() must not
                 # emit FORCE INDEX (PRIMARY) (Error 1176).
                 mgr.register_view(
@@ -6154,11 +6395,14 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                      f"SELECT g, MIN(amt), MAX(amt) FROM {tbl} GROUP BY g ORDER BY g"),
                     (v_t3, f"SELECT g, cnt, tot FROM {v_t3} ORDER BY g",
                      f"SELECT g, COUNT(*), SUM(amt) FROM {tbl} GROUP BY g ORDER BY g LIMIT 100"),
-                    (v_join, f"SELECT label, cnt, tot FROM {v_join} ORDER BY label",
-                     f"SELECT d.label, COUNT(*), SUM(t.amt) FROM {tbl} t JOIN {dim} d ON d.g = t.g GROUP BY d.label ORDER BY d.label"),
                     (v_uq, f"SELECT g, cnt, tot FROM {v_uq} ORDER BY g",
                      f"SELECT g, COUNT(*), SUM(amt) FROM {uq_tbl} GROUP BY g ORDER BY g"),
                 ]
+                if join_registered:
+                    checks.append(
+                        (v_join, f"SELECT label, cnt, tot FROM {v_join} ORDER BY label",
+                         f"SELECT d.label, COUNT(*), SUM(t.amt) FROM {tbl} t JOIN {dim} d ON d.g = t.g GROUP BY d.label ORDER BY d.label")
+                    )
                 for vn, mv_q, live_q in checks:
                     cur.execute(mv_q)
                     got = [tuple(r) for r in cur.fetchall()]
@@ -6168,6 +6412,19 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 admin.commit()
 
             for iso_idx, iso in enumerate(("READ COMMITTED", "SERIALIZABLE")):
+                if iso_idx == 1:
+                    # Join-view DML is intentionally fail-closed under READ COMMITTED.
+                    # Keep this repair/concurrent-writer matrix's join case under SERIALIZABLE.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", EngineLimitationWarning)
+                        mgr.register_view(
+                            f"CREATE VIEW {v_join} AS "
+                            f"SELECT d.label, COUNT(*) AS cnt, SUM(t.amt) AS tot "
+                            f"FROM {tbl} t JOIN {dim} d ON d.g = t.g GROUP BY d.label;",
+                            accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                        )
+                    admin.commit()
+                    join_registered = True
                 with self.subTest(isolation_level=iso):
                     # 1. Deterministic in-flight writer holding X-lock on a brand-new group
                     #    and updating a non-indexed column: repair_view(v_t3) must enter a
@@ -6353,7 +6610,12 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                             for committed in writer_committed:
                                 if not committed.wait(timeout=30.0):
                                     raise AssertionError("a stress writer never committed a transaction")
-                            for target_v in (v_alg, v_rec, v_t3, v_join, v_t3, v_rec):
+                            stress_views = (
+                                (v_alg, v_rec, v_t3, v_join, v_t3, v_rec)
+                                if join_registered
+                                else (v_alg, v_rec, v_t3, v_t3, v_rec, v_alg)
+                            )
+                            for target_v in stress_views:
                                 res = rm.repair_view(target_v)
                                 self.assertEqual(res, {target_v: "repaired"})
                                 repairs_done["count"] += 1
@@ -6400,7 +6662,7 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
             try:
                 admin.rollback()
                 if mgr is not None:
-                    for vn in (v_alg, v_rec, v_t3, v_join, v_uq):
+                    for vn in (v_alg, v_rec, v_t3, v_uq) + ((v_join,) if join_registered else ()):
                         try:
                             mgr.drop_view(vn)
                         except Exception:

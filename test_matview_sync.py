@@ -74,6 +74,7 @@ from matview_sync import (
     parse_view_index_spec,
 )
 import matview_sync as _matview_sync_module
+from matview.dialects.emitters import mysql_read_committed_guard_sql
 
 # Explicit per-code acceptance used by tests that install floating-point
 # SUM/AVG/VAR/STDDEV views on PostgreSQL/MySQL/MariaDB for a purpose other
@@ -2962,6 +2963,13 @@ class TranspiledConnectionAdapter:
                         cut = ends[-2]
                         tail = tail[:cut] + re.sub(r"^END\s+IF;", "", tail[cut:], count=1, flags=re.I)
                     body = body[:m_ign.start()] + tail
+                # The MySQL-only fail-closed join-view isolation guard has no
+                # SQLite analogue: this harness emulates the generated MySQL
+                # maintenance DML, not MySQL session isolation or SIGNAL.
+                for guard_major in (5, 8):
+                    guard = mysql_read_committed_guard_sql(guard_major)
+                    if body.lstrip().startswith(guard):
+                        body = body.lstrip()[len(guard):].strip()
                 b_clean = self._convert_mysql_dml_to_sqlite(body, main_pks)
                 when_cl = ""
                 m_outer = re.match(
@@ -3469,6 +3477,15 @@ def _run_unified_50_view_battery(
     )
     cur.execute("INSERT INTO order_tags VALUES (1, 'urgent', 2), (1, 'fragile', 5), (2, 'urgent', 3), (4, 'bulk', 10);")
 
+    # Offline-schema plans still need the live server's subdialect/version:
+    # a MariaDB compatibility run must not accidentally generate MySQL-8-only
+    # system-variable references just because the requested SQL dialect is MYSQL.
+    live_engine_version = None
+    if dialect == Dialect.MYSQL:
+        detected = detect_engine_version(conn)
+        if detected.dialect == Dialect.MYSQL:
+            live_engine_version = detected
+
     plans = []
     views_installed = 0
     checks_run = 0
@@ -3476,12 +3493,17 @@ def _run_unified_50_view_battery(
     limitation_override_views = 0
     for v_idx, (v_name, v_sel) in enumerate(view_specs):
         schema_source: Any = conn if (v_idx % 2 == 1) else schema
+        compile_options: Dict[str, Any] = {
+            "dialect": dialect,
+            "incremental_backfill": inc_mode,
+            "batch_size": 2,
+        }
+        if live_engine_version is not None:
+            compile_options["engine_version"] = live_engine_version
         p, used_override, limitation_codes = _compile_plan_for_test(
             schema_source,
             f"CREATE VIEW {v_name} AS {v_sel};",
-            dialect=dialect,
-            incremental_backfill=inc_mode,
-            batch_size=2,
+            **compile_options,
         )
         if used_override:
             limitation_override_views += 1
