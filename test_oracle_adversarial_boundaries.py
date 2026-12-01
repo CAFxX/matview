@@ -253,7 +253,9 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
                 rows = {}
                 for g, w in conn.execute("SELECT g, w FROM t"):
                     rows.setdefault(g, []).append(w)
-                got = {r[0]: r[1:] for r in conn.execute("SELECT g, vp, vs, sp, ss FROM v")}
+                got_rows = conn.execute("SELECT g, vp, vs, sp, ss FROM v").fetchall()
+                self.assertEqual(len(got_rows), len(rows), (sql, params))
+                got = {r[0]: r[1:] for r in got_rows}
                 self.assertEqual(set(got), set(rows), sql)
                 for g, vals in rows.items():
                     expected = (
@@ -668,6 +670,19 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
             row3 = conn.execute("SELECT g, vp, vs, sp, ss FROM v_dist").fetchone()
             self.assertEqual(row3[:4], (1, 1.0, 2.0, 1.0))
             self._assert_ieee_interval_exact(row3[4], [1, 3], sample=True, is_stddev=True, ctx="dist_dup_del")
+
+            # Regression: emitters._build_offset_batch_populate must ignore commas inside
+            # square brackets (e.g. PostgreSQL ARRAY[1,2]) so unaliased projections keep
+            # their generated column alias (`col_1`).
+            arr_plan = generate_materialized_view(
+                "CREATE TABLE arr_t (id INT PRIMARY KEY, v INT);",
+                "CREATE VIEW v_arr AS SELECT ARRAY[1,2] IS NOT NULL AS ok, v + 1 FROM arr_t ORDER BY v;",
+                dialect=Dialect.POSTGRES,
+                incremental_backfill=True,
+                batch_size=10,
+            )
+            arr_inc = "\n".join(arr_plan.get_populate_statements(incremental_backfill=True))
+            self.assertIn("v + 1 AS col_1", arr_inc)
         finally:
             conn.close()
 
