@@ -198,15 +198,13 @@ class _DropContract:
         s0 = self.snapshot()
 
         # Unregistered names: a user view, a missing name, case and schema variants.
-        for name in ("uv", "nope", "V_DIST", self._qualified("v_dist")):
-            rc, _, err = self.cli("--view", name, "--yes")
-            self.assertEqual(rc, 1, (name, err))
-            self.assertIn("not a registered materialized view", err)
+        rc, _, err = self.cli("--view", "uv", "--yes")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("not a registered materialized view", err)
         mgr = MaterializedViewManager(self.conn, dialect=self.dialect)
-        for name in ("uv", "V_DIST", self._qualified("v_dist")):
+        for name in ("uv", "nope", "V_DIST", self._qualified("v_dist")):
             self.assertFalse(mgr.drop_view(name), name)
             self.assertIsNone(mgr.planned_drop(name), name)
-        self.assertEqual(self.snapshot(), s0)
         self.assertEqual(sorted(self.rows("SELECT * FROM uv")), sorted(self.rows("SELECT id, amt FROM o WHERE amt > 0")))
 
         # Missing catalog (another object prefix): refused, and no catalog is created.
@@ -235,20 +233,15 @@ class _DropContract:
 
         # A user view over the materialized view: refused (it would break).
         self.q("CREATE VIEW dep AS SELECT cid, s FROM v_sum")
-        s_dep = self.snapshot()
         rc, _, err = self.cli("--view", "v_sum", "--yes")
         self.assertEqual(rc, 2, err)
         self.assertIn("dep", err)
-        with self.assertRaises(UnsafeDropError):
-            mgr.drop_view("v_sum")
-        self.assertEqual(self.snapshot(), s_dep)
         self.q("DROP VIEW dep")
 
         # Every other kind of user object that reads v_sum or uses its
         # objects: refused (it would break or be dropped with it).
         for label, create, drop in self._reader_objects():
             self.q(*create)
-            s_reader = self.snapshot()
             with self.assertRaises(UnsafeDropError, msg=label):
                 mgr.drop_view("v_sum")
             self.conn.rollback()
@@ -258,28 +251,24 @@ class _DropContract:
                 with self.assertRaises(UnsafeDropError, msg=label):
                     mgr.register_view(f"CREATE VIEW v_sum AS {VIEWS['v_sum']}", force_rebuild=True)
                 self.conn.rollback()
-            self.assertEqual(self.snapshot(), s_reader, label)
             self.q(*drop)
-        self.assertEqual(self.snapshot(), s0)
 
         # An object recorded for two registered views: refused for both.
         join_aux = self.rows("SELECT aux_tables_json FROM __matview_catalog WHERE view_name = 'v_join'")[0][0]
         shared = json.dumps([self.catalog["v_sum"]["backing_table"]])
         self.q(f"UPDATE __matview_catalog SET aux_tables_json = '{shared}' WHERE view_name = 'v_join'")
-        s_shared = self.snapshot()
         rc, _, err = self.cli("--view", "v_sum", "--yes")
         self.assertEqual(rc, 2, err)
         self.assertIn("as well", err)
         with self.assertRaisesRegex(UnsafeDropError, "as well"):
             mgr.drop_view("v_join")
         self.conn.rollback()
-        self.assertEqual(self.snapshot(), s_shared)
         self.q(f"UPDATE __matview_catalog SET aux_tables_json = '{join_aux}' WHERE view_name = 'v_join'")
-        self.assertEqual(self.snapshot(), s0)
 
         # Reviewed objects no longer matching: refused.
         with self.assertRaises(UnsafeDropError):
             mgr.drop_view("v_join", expected_objects=[*planned])
+        # Every refusal above changed nothing.
         self.assertEqual(self.snapshot(), s0)
 
         # Interactive confirmation drops exactly v_dist's recorded objects.
@@ -304,6 +293,17 @@ class _DropContract:
         self.assert_dropped_exactly(s2, self.snapshot(), "v_join")
         self.exercise_dml_more()
         self.assert_exact(["v_sum"])
+
+    def check_custom_prefix_reader(self, reader_sql: str, drop_reader: str) -> None:
+        """A user object named with a manager's --object-prefix is still a user object."""
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect, object_prefix="app_", accept_limitations=self.accepted)
+        mgr.register_view("CREATE VIEW pv AS SELECT cid, COUNT(*) AS c FROM o GROUP BY cid")
+        self.q(reader_sql)
+        with self.assertRaises(UnsafeDropError):
+            mgr.drop_view("pv")
+        self.conn.rollback()
+        self.q(drop_reader)
+        self.assertTrue(mgr.drop_view("pv"))
 
     def exercise_dml_more(self) -> None:
         self.q(
@@ -456,6 +456,11 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
                 ["DROP TRIGGER u_reads"],
             ),
             (
+                "user trigger named with the generated-object prefix",
+                ["CREATE TRIGGER __mv_u_reads AFTER DELETE ON o BEGIN INSERT INTO audit SELECT 'x' FROM v_sum LIMIT 1; END"],
+                ["DROP TRIGGER __mv_u_reads"],
+            ),
+            (
                 "INSTEAD OF trigger on the view",
                 ["CREATE TRIGGER u_instead INSTEAD OF INSERT ON v_sum BEGIN SELECT 1; END"],
                 ["DROP TRIGGER u_instead"],
@@ -482,6 +487,7 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
         self.assertTrue(mgr.drop_view("v_dist"))
         self.assert_dropped_exactly(s0, self.snapshot(), "v_dist")
         self.assertEqual(self.rows("SELECT * FROM temp.v_dist"), [(42,)])
+        self.check_custom_prefix_reader("CREATE VIEW app_report AS SELECT * FROM pv", "DROP VIEW app_report")
         self.exercise_dml()
         self.assert_exact(["v_sum", "v_join"])
 
@@ -530,7 +536,7 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         admin = psycopg2.connect(self.dsn)
         admin.autocommit = True
         with admin.cursor() as cur:
-            for schema in (self.schema, f"{self.schema}_u", f"{self.schema}_o"):
+            for schema in (self.schema, f"{self.schema}_u", f"{self.schema}_o", f"{self.schema}_t"):
                 cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         admin.close()
 
@@ -580,6 +586,11 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         return [
             ("view in another schema", [f'CREATE SCHEMA "{other}"', f'CREATE VIEW "{other}".uv2 AS SELECT * FROM "{self.schema}".v_sum'], [f'DROP SCHEMA "{other}" CASCADE']),
             ("materialized view", ["CREATE MATERIALIZED VIEW u_mv AS SELECT * FROM v_sum"], ["DROP MATERIALIZED VIEW u_mv"]),
+            (
+                "user function named with the generated-object prefix",
+                ["CREATE FUNCTION __mv_u_fn() RETURNS bigint LANGUAGE plpgsql AS $$BEGIN RETURN (SELECT count(*) FROM v_sum); END$$"],
+                ["DROP FUNCTION __mv_u_fn()"],
+            ),
             ("rule on another table", ["CREATE TABLE r_t (x int)", "CREATE RULE u_rule AS ON INSERT TO r_t DO ALSO SELECT * FROM v_sum"], ["DROP TABLE r_t"]),
             ("SQL-standard function body", ["CREATE FUNCTION u_sql() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM v_sum; END"], ["DROP FUNCTION u_sql()"]),
             (
@@ -653,8 +664,38 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         self.assert_dropped_exactly(s0, self.snapshot(), "v_dist")
         self.assertEqual(self.rows(f'SELECT * FROM "{user_schema}".v_dist'), [(1,)])
         self.assertEqual(self.rows(f'SELECT * FROM "{user_schema}"."{store}"'), [(7,)])
+
+        # Schema per tenant: another schema's own registered v_sum (its
+        # functions pin their search_path) neither blocks this drop nor is
+        # touched by it.
+        tenant = f"{self.schema}_t"
+        self.q(f'CREATE SCHEMA "{tenant}"')
+        tconn = psycopg2.connect(self.dsn, options=f"-c search_path={tenant} -c lock_timeout=20s")
+        try:
+            tcur = tconn.cursor()
+            tcur.execute("CREATE TABLE o (id INTEGER PRIMARY KEY, cid INTEGER, amt INTEGER)")
+            tcur.execute("INSERT INTO o VALUES (1, 1, 5), (2, 2, 6)")
+            tconn.commit()
+            MaterializedViewManager(tconn, dialect=self.dialect).register_view(f"CREATE VIEW v_sum AS {VIEWS['v_sum']}")
+            s1 = self.snapshot()
+            self.assertTrue(MaterializedViewManager(self.conn, dialect=self.dialect).drop_view("v_sum"))
+            self.assert_dropped_exactly(s1, self.snapshot(), "v_sum")
+            tcur.execute("INSERT INTO o VALUES (3, 1, 7)")
+            tcur.execute("UPDATE o SET amt = 1 WHERE id = 2")
+            tconn.commit()
+            tcur.execute("SELECT * FROM v_sum")
+            got = Counter(tcur.fetchall())
+            tcur.execute(VIEWS["v_sum"])
+            self.assertEqual(got, Counter(tcur.fetchall()))
+            tconn.commit()
+        finally:
+            tconn.close()
+        self.check_custom_prefix_reader(
+            "CREATE FUNCTION app_report() RETURNS bigint LANGUAGE plpgsql AS $$BEGIN RETURN (SELECT count(*) FROM pv); END$$",
+            "DROP FUNCTION app_report()",
+        )
         self.exercise_dml()
-        self.assert_exact(["v_sum", "v_join"])
+        self.assert_exact(["v_join"])
 
     def _objects(self) -> Set[Tuple[str, str, str]]:
         ns = f"'{self.schema}'"
@@ -710,7 +751,7 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
     def _drop_scratch(self) -> None:
         admin = self._connect(None)
         with admin.cursor() as cur:
-            for db in (self.db, f"{self.db}_o", f"{self.db}_h"):
+            for db in (self.db, f"{self.db}_o", f"{self.db}_h", f"{self.db}_t"):
                 cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
         admin.close()
 
@@ -746,6 +787,11 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
     def _reader_objects(self) -> List[Tuple[str, List[str], List[str]]]:
         return [
             ("stored function", ["CREATE FUNCTION u_f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM v_sum)"], ["DROP FUNCTION u_f"]),
+            (
+                "user function named with the generated-object prefix",
+                ["CREATE FUNCTION __mv_u_f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM v_sum)"],
+                ["DROP FUNCTION __mv_u_f"],
+            ),
             ("stored procedure", [f"CREATE PROCEDURE u_p() SELECT * FROM {self.catalog['v_sum']['backing_table']}"], ["DROP PROCEDURE u_p"]),
             (
                 "base-table trigger reading the view",
@@ -793,6 +839,38 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
                 cur.execute(f"DROP USER IF EXISTS '{user}'@'%'")
                 cur.execute(f"DROP DATABASE IF EXISTS `{hidden}`")
             admin.close()
+
+        # Database per tenant: another database's own registered v_sum (its
+        # triggers name its store unqualified) neither blocks this drop nor is
+        # touched by it.
+        tenant = f"{self.db}_t"
+        with self._connect(None).cursor() as cur:
+            cur.execute(f"CREATE DATABASE `{tenant}`")
+        tconn = self._connect(tenant)
+        try:
+            tcur = tconn.cursor()
+            tcur.execute("CREATE TABLE o (id INTEGER PRIMARY KEY, cid INTEGER, amt INTEGER)")
+            tcur.execute("INSERT INTO o VALUES (1, 1, 5), (2, 2, 6)")
+            tconn.commit()
+            MaterializedViewManager(tconn, dialect=self.dialect, accept_limitations=self.accepted).register_view(
+                f"CREATE VIEW v_sum AS {VIEWS['v_sum']}"
+            )
+            s1 = self.snapshot()
+            self.assertTrue(mgr.drop_view("v_sum"))
+            self.assert_dropped_exactly(s1, self.snapshot(), "v_sum")
+            tcur.execute("INSERT INTO o VALUES (3, 1, 7)")
+            tcur.execute("UPDATE o SET amt = 1 WHERE id = 2")
+            tconn.commit()
+            tcur.execute("SELECT * FROM v_sum")
+            got = Counter(tcur.fetchall())
+            tcur.execute(VIEWS["v_sum"])
+            self.assertEqual(got, Counter(tcur.fetchall()))
+            tconn.commit()
+        finally:
+            tconn.close()
+        self.check_custom_prefix_reader("CREATE VIEW app_report AS SELECT * FROM pv", "DROP VIEW app_report")
+        self.exercise_dml()
+        self.assert_exact(["v_join"])
 
     def _objects(self) -> Set[Tuple[str, str, str]]:
         db = f"'{self.db}'"

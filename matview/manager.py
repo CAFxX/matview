@@ -1557,17 +1557,12 @@ class MaterializedViewManager:
             rules = view_drop.NameRules(Dialect.POSTGRES)
             plan = view_drop.plan_postgres(cur, self._execute_param, schema, resolved_name, entry)
         if check_dependents:
-            registered = set(catalog) - {resolved_name}
             if self.dialect == Dialect.SQLITE:
-                dependents = view_drop.dependents_sqlite(
-                    cur, resolved_name, entry, plan, registered, self.object_prefix, rules
-                )
+                dependents = view_drop.dependents_sqlite(cur, plan, catalog, rules)
             elif self.dialect == Dialect.MYSQL:
-                dependents = view_drop.dependents_mysql(
-                    cur, self._execute_param, schema, resolved_name, entry, plan, registered, self.object_prefix, rules
-                )
+                dependents = view_drop.dependents_mysql(cur, schema, plan, catalog, rules)
             else:
-                dependents = view_drop.dependents_postgres(cur, self._execute_param, schema, plan, self.object_prefix, rules)
+                dependents = view_drop.dependents_postgres(cur, self._execute_param, schema, plan, catalog, rules)
             if dependents:
                 raise UnsafeDropError(
                     f"Refusing to drop materialized view '{resolved_name}': "
