@@ -876,6 +876,8 @@ class DialectEmitMixin(MixinHost):
         t_ai_name = self._bounded_ident(f"{p}trg_", stem, "_ai")
         t_ad_name = self._bounded_ident(f"{p}trg_", stem, "_ad")
         t_au_name = self._bounded_ident(f"{p}trg_", stem, "_au")
+        t_bi_name = self._bounded_ident(f"{p}trg_", stem, "_bi")
+        t_bu_name = self._bounded_ident(f"{p}trg_", stem, "_bu")
         q_base_t = self._q(base_t)
         ref_cols = self._referenced_columns_for_table(base_t)
         t_schema = self._schemas_lower.get(base_t.lower())
@@ -960,6 +962,31 @@ class DialectEmitMixin(MixinHost):
                     flags=re.IGNORECASE | re.DOTALL,
                 )
 
+            # Every application writer must enable recursive_triggers. With it
+            # OFF, SQLite's REPLACE conflict algorithm (INSERT OR REPLACE,
+            # REPLACE, UPDATE OR REPLACE, or a plain INSERT/UPDATE hitting a
+            # constraint declared ON CONFLICT REPLACE) deletes conflicting rows
+            # without firing their DELETE triggers. A trigger cannot observe
+            # the statement's conflict algorithm, so INSERT and UPDATE from an
+            # unconfigured connection are rejected. DELETE is not guarded: it
+            # never invokes REPLACE, and recursive_triggers=OFF only suppresses
+            # a trigger already running higher on the same trigger stack
+            # (matview triggers write only matview tables), so a DELETE from an
+            # unconfigured connection is maintained exactly; any nested
+            # INSERT/UPDATE it causes on a source table hits that table's guard.
+            guard_triggers = [
+                render_procedural_sql(
+                    "trigger_sqlite_before_guard",
+                    trg_name=guard_name,
+                    event=event,
+                    q_base_t=q_base_t,
+                )
+                for guard_name, event in (
+                    (t_bi_name, "INSERT"),
+                    (t_bu_name, "UPDATE"),
+                )
+            ]
+            guard_names = [t_bi_name, t_bu_name]
             lean_ins_stmts = [_to_sqlite_values_upsert(s) for s in ins_stmts]
             trig_ins = render_procedural_sql(
                 "trigger_sqlite_after_insert",
@@ -1052,8 +1079,8 @@ class DialectEmitMixin(MixinHost):
                     when_clause=same_when,
                     body="\n    ".join(sqlite_same_group_stmts),
                 )
-                t_names = [t_ai_name, t_ad_name, t_au_name, t_aus_name]
-                return [trig_ins, trig_del, trig_upd, trig_upd_same], t_names, []
+                t_names = guard_names + [t_ai_name, t_ad_name, t_au_name, t_aus_name]
+                return guard_triggers + [trig_ins, trig_del, trig_upd, trig_upd_same], t_names, []
             trig_upd = render_procedural_sql(
                 "trigger_sqlite_after_update",
                 trg_name=t_au_name,
@@ -1062,8 +1089,8 @@ class DialectEmitMixin(MixinHost):
                 when_clause=changed_guard,
                 body="\n    ".join(upd_stmts),
             )
-            t_names = [t_ai_name, t_ad_name, t_au_name]
-            return [trig_ins, trig_del, trig_upd], t_names, []
+            t_names = guard_names + [t_ai_name, t_ad_name, t_au_name]
+            return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
 
         elif self.dialect == Dialect.MYSQL:
             ins_block = "\n        ".join(ins_stmts)

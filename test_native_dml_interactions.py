@@ -584,15 +584,36 @@ def _sqlite_replace(ctx: Ctx) -> None:
 
 @cell("sqlite_replace_unconfigured_writer", AREA_A,
       "INSERT OR REPLACE / REPLACE through a writer connection with recursive_triggers OFF (SQLite default)",
-      "the replaced rows' DELETE triggers do not fire, so the view keeps them (documented under SQLite writer "
-      "connections; nothing detects it)",
-      todo="Close Unsafe DML Paths That Bypass Trigger-Based Maintenance", sqlite=WRONG)
+      "BEFORE INSERT/UPDATE guards reject INSERT/UPDATE on an unconfigured connection (a trigger cannot "
+      "see the REPLACE conflict algorithm); DELETE stays allowed and exact",
+      todo="Close Unsafe DML Paths That Bypass Trigger-Based Maintenance", sqlite=REFUSED)
 def _sqlite_replace_unconfigured(ctx: Ctx) -> None:
     w = ctx.env.raw_sqlite(configure=False)
     assert w.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
-    w.execute("INSERT OR REPLACE INTO t (id, g, v, w, u) VALUES (1, 4, 5, 1, 20)")
+    before = h._relation(w.cursor(), "SELECT * FROM t")
+    statements = (
+        "INSERT INTO t (id, g, v, w, u) VALUES (700, 4, 5, 1, 7000)",
+        "INSERT OR REPLACE INTO t (id, g, v, w, u) VALUES (1, 4, 5, 1, 20)",
+        "REPLACE INTO t (id, g, v, w, u) VALUES (1, 4, 5, 1, 20)",
+        "UPDATE OR REPLACE t SET u = 20 WHERE id = 1",
+        "UPDATE t SET v = v + 1 WHERE id = 1",
+    )
+    for stmt in statements:
+        ctx.fails(stmt, conn=w, match="configure_sqlite_connection")
+        ctx.check(f"rejected unconfigured write: {stmt}", conn=w)
+        assert h._relation(w.cursor(), "SELECT * FROM t") == before
+    # DELETE never uses the REPLACE conflict algorithm: it is not guarded and
+    # is maintained exactly even with recursive_triggers OFF.
+    w.execute("DELETE FROM t WHERE id IN (1, 2)")
+    assert h._relation(w.cursor(), "SELECT * FROM t") != before
     w.commit()
-    ctx.check("REPLACE on an unconfigured connection")
+    ctx.check("DELETE on an unconfigured connection", conn=w)
+    # The same connection becomes a valid writer once it applies the documented
+    # connection setting; the guard does not change ordinary DML semantics.
+    w.execute("PRAGMA recursive_triggers = ON")
+    w.execute("INSERT OR REPLACE INTO t (id, g, v, w, u) VALUES (700, 4, 5, 1, 20)")
+    w.commit()
+    ctx.check("REPLACE after configuring the writer connection", conn=w)
 
 
 @cell("sqlite_table_on_conflict_replace", AREA_A,
@@ -1174,7 +1195,8 @@ def _after_updates_aggregated(ctx: Ctx) -> None:
 @cell("sqlite_recursive_user_trigger", AREA_B,
       "A user trigger that re-fires itself (unguarded self-UPDATE)",
       "configure_sqlite_connection() turns recursive_triggers ON, so such a trigger recurses until SQLite's depth "
-      "limit and the statement fails (it ran once with the SQLite default); the view stays exact either way; "
+      "limit and the statement fails; an unconfigured connection (SQLite default OFF) is rejected by the "
+      "writer guard; the view stays exact either way; "
       "PostgreSQL user triggers recurse regardless (guard with pg_trigger_depth())",
       sqlite=LIMITED)
 def _sqlite_recursion(ctx: Ctx) -> None:
@@ -1187,7 +1209,7 @@ def _sqlite_recursion(ctx: Ctx) -> None:
     ctx.check("recursion limit on the configured connection", end_tx=False)
     env.rollback()
     w = env.raw_sqlite(configure=False)
-    w.execute("UPDATE t SET v = v + 1 WHERE id IN (3, 4)")
+    ctx.fails("UPDATE t SET v = v + 1 WHERE id IN (3, 4)", conn=w, match="configure_sqlite_connection")
     ctx.check("same UPDATE on a connection with recursive_triggers OFF", conn=w, end_tx=False)
     w.commit()
     ctx.check("committed")

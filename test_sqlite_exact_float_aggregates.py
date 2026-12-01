@@ -26,6 +26,7 @@ import unittest
 from typing import Any, List, Optional, Sequence, Tuple
 
 from matview import install_materialized_view_sqlite
+from matview.manager import MaterializedViewManager
 
 
 def _same_value(a: Any, b: Any) -> bool:
@@ -401,7 +402,7 @@ class TestIntegerFastPathAndBackfill(ExactAssertions):
                 c1.executescript(schema)
                 for i in range(1, 25):
                     c1.execute("INSERT INTO t VALUES (?,?,?)", (i, rng.choice("ab"), _random_value(rng)))
-                c2 = sqlite3.connect(path, isolation_level=None, timeout=10)
+                c2 = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(path, isolation_level=None, timeout=10))
                 next_id = [100]
 
                 def writer(_batches: int, _done: int) -> None:
@@ -826,7 +827,7 @@ class TestBinary64IntegerLimit(ExactAssertions):
             c1 = sqlite3.connect(path, isolation_level=None)
             c1.executescript(schema)
             c1.executemany("INSERT INTO t VALUES (?, ?, ?)", [(i, "ab"[i % 2], TWO53 if i % 3 == 0 else 1) for i in range(1, 13)])
-            c2 = sqlite3.connect(path, isolation_level=None, timeout=10)
+            c2 = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(path, isolation_level=None, timeout=10))
             nxt = [100]
 
             def writer(_b: int, _d: int) -> None:

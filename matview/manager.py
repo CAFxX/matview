@@ -165,7 +165,9 @@ from .sql_frontend import (
 #     zero folded, DATETIME/TIME at precision 6, TIMESTAMP as its epoch); MySQL
 #     FLOAT/DOUBLE keys refresh their shown +0/-0 from surviving members.
 # 31: SQLite VAR_*/STDDEV_* are correctly rounded (exact rational multi-limb evaluation).
-MATVIEW_GENERATOR_VERSION = "31"
+# 32: SQLite database-side writer guards requiring recursive_triggers=ON on
+#     every connection that can modify a maintained source table.
+MATVIEW_GENERATOR_VERSION = "32"
 
 
 def _definition_digest(select_sql: str) -> str:

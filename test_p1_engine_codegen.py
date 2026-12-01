@@ -3530,6 +3530,8 @@ def _sqlite_rebuilding_triggers(schema_ddl: str, plan: Any) -> Set[Tuple[str, st
         for tbl_name, trg_sql in rows:
             toks = SQLite().tokenize(trg_sql)
             words = [t.text.upper() for t in toks]
+            if "BEFORE" in words[: words.index("ON")]:
+                continue  # the writer guards (BEFORE INSERT/UPDATE) never rebuild
             i_when = words.index("AFTER") if "AFTER" in words else words.index("INSTEAD") + 1
             event = words[i_when + 1]
             i_begin = next(i for i, t in enumerate(toks) if t.token_type == TokenType.BEGIN or words[i] == "BEGIN")
@@ -3907,7 +3909,19 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                         "UPDATE nodes SET id = 11 WHERE id = 1",
                         "DELETE FROM nodes WHERE id = 11",
                     ):
-                        conn.execute(sql)
+                        # With recursive_triggers OFF the writer guard refuses every
+                        # INSERT/UPDATE on a source table, including the child
+                        # UPDATEs an FK action (ON UPDATE CASCADE, ON DELETE SET
+                        # NULL/SET DEFAULT) performs; pure ON DELETE CASCADE
+                        # chains stay allowed and exact.
+                        refused = rec_triggers == 0 and (
+                            sql.startswith("UPDATE") or sql == "DELETE FROM d WHERE g = 3"
+                        )
+                        if refused:
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+                                conn.execute(sql)
+                        else:
+                            conn.execute(sql)
                         _assert_all_exact(f"in-tx {sql}")
                         conn.commit()
                         _assert_all_exact(f"committed {sql}")
@@ -4629,6 +4643,32 @@ class TestMySqlReadCommittedJoinGuardCodegen(unittest.TestCase):
         for sql, expected in cases.items():
             with self.subTest(sql=sql):
                 self.assertEqual(_has_multi_source_scope(sqlglot.parse_one(sql, read="mysql"), {}), expected)
+
+
+class TestSQLiteWriterConnectionGuards(unittest.TestCase):
+    def test_source_table_gets_recursive_trigger_guards(self) -> None:
+        schemas = parse_table_schema(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)"
+        )
+        plan = generate_materialized_view(
+            schemas,
+            "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
+            dialect=Dialect.SQLITE,
+        )
+        guards = [
+            ddl for ddl in plan.trigger_ddls
+            if "BEFORE " in ddl.upper() and "pragma_recursive_triggers" in ddl.lower()
+        ]
+        self.assertEqual(len(guards), 2)
+        for event in ("INSERT", "UPDATE"):
+            matching = [ddl for ddl in guards if f"BEFORE {event} ON" in ddl.upper()]
+            self.assertEqual(len(matching), 1, event)
+            self.assertIn("RAISE(ABORT", matching[0])
+            self.assertIn("configure_sqlite_connection", matching[0])
+        # DELETE never takes the REPLACE path, so it is not refused.
+        self.assertFalse(any("BEFORE DELETE ON" in ddl.upper() for ddl in plan.trigger_ddls))
+        for suffix in ("_bi", "_bu"):
+            self.assertTrue(any(name.endswith(suffix) for name in plan.trigger_names), suffix)
 
 
 if __name__ == "__main__":

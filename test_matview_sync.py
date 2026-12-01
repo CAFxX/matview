@@ -5580,7 +5580,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             self.assertGreaterEqual(len(w_nd), 1)
 
         # RIGHT JOIN and FULL OUTER JOIN lowering + live execution verification
-        conn = sqlite3.connect(":memory:")
+        conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
         conn.executescript(schema)
         conn.executescript(
             """
