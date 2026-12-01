@@ -63,12 +63,12 @@ Register the view in a database (`--schema` creates the tables first; leave it o
 python3 matview_sync.py --db app.db --schema schema.sql --view views.sql --apply > /dev/null
 ```
 
-Write to the source table and read the view with any client. It is always current:
+Write to the source table and read the view with any client (on SQLite, every writing connection sets `PRAGMA recursive_triggers = ON`, and `PRAGMA trusted_schema = ON` where it is off by default, as the `sqlite3` shell does, as below). It is always current:
 
 ```sh run
-sqlite3 app.db "INSERT INTO orders VALUES (1, 10, 100, 'paid'), (2, 10, 50, 'paid'), (3, 20, 70, 'open')"
+sqlite3 app.db "PRAGMA trusted_schema = ON; PRAGMA recursive_triggers = ON; INSERT INTO orders VALUES (1, 10, 100, 'paid'), (2, 10, 50, 'paid'), (3, 20, 70, 'open')"
 sqlite3 app.db "SELECT * FROM customer_sales ORDER BY customer_id"
-sqlite3 app.db "UPDATE orders SET status = 'paid' WHERE id = 3; DELETE FROM orders WHERE id = 2"
+sqlite3 app.db "PRAGMA trusted_schema = ON; PRAGMA recursive_triggers = ON; UPDATE orders SET status = 'paid' WHERE id = 3; DELETE FROM orders WHERE id = 2"
 sqlite3 app.db "SELECT * FROM customer_sales ORDER BY customer_id"
 ```
 
@@ -155,7 +155,7 @@ Falling back to a costlier strategy is never silent: it is announced when you re
 ## What to know before relying on it
 
 - **Known gaps.** The materialized result is checked against the original view by differential tests, but open divergences remain; they are listed in [Known limitations](GUIDE.md#known-limitations) with their [TODO.md](TODO.md) entries. A successful registration is not a proof that your workload is covered.
-- **Triggers must fire.** Writes that bypass triggers are not maintained. On SQLite, every connection that writes source tables must run `PRAGMA recursive_triggers = ON`; MySQL and MariaDB do not fire triggers for `TRUNCATE`, so views there are refused until you accept `MYSQL_NO_TRUNCATE_TRIGGER` and use `DELETE FROM` instead.
+- **Triggers must fire.** Writes that bypass triggers are not maintained. On SQLite, every connection that writes source tables must run `PRAGMA recursive_triggers = ON` (an `INSERT` or `UPDATE` from a connection without it is refused); MySQL and MariaDB do not fire triggers for `TRUNCATE`, so views there are refused until you accept `MYSQL_NO_TRUNCATE_TRIGGER` and use `DELETE FROM` instead.
 - **Floating-point aggregates** (`SUM`, `AVG`, ... over `FLOAT`/`DOUBLE`/`REAL`) depend on the engine's row order. On PostgreSQL, MySQL and MariaDB they are refused unless you accept `ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`; use an exact type instead. See [Floating-point aggregates](GUIDE.md#floating-point-aggregates).
 - **Write cost.** Non-incremental strategies make writes proportional to a group or to the whole source data. Read the diagnostics and benchmark your write load.
 - **Concurrency.** Depending on the engine, isolation level and query shape, writers may deadlock or fail to serialize and must be retried: [Concurrency notes](GUIDE.md#concurrency-notes).
