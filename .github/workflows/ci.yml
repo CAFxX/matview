@@ -391,6 +391,9 @@ jobs:
       - name: Execute README examples and check its links and CI matrix
         run: python3 test_readme_examples.py
 
+      - name: Check the generated SQL construct showcase and run its examples
+        run: python3 test_sql_construct_showcase.py
+
       - name: Test matview diff CLI command & compilation plan diagnostics
         run: python3 test_cli_diff.py
 
