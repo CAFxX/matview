@@ -943,6 +943,40 @@ pragma (no CLI; [docs/internal-api.md](docs/internal-api.md#sqlite-writer-connec
 PRAGMA recursive_triggers = ON;   -- on every connection that writes source tables
 ```
 
+Because recursive triggers are enabled, a user trigger that updates its own
+source table fires again for its own UPDATE. Under SQLite's default it would
+fire once; with the setting on, an unguarded self-update recurses until SQLite's
+trigger depth limit and the statement fails with `too many levels of trigger
+recursion`. This is a limitation of the required setting, not something matview
+makes safe. Guard self-updates with a null-safe change predicate such as
+`WHEN NEW.value IS NOT OLD.value` (not `!=`, which is NULL, not true, when
+either side is NULL), so the recursive invocation is a no-op once the value is
+normalized. Such a trigger also writes a source table, so it must fire after
+the maintenance triggers: create it before registering the view, or run
+`--check-drift` afterwards (it reports `triggers_out_of_order`) and `--repair`
+(see `user_after_trigger_updates_aggregated_column` in the [DML
+matrix](#dml-and-trigger-interaction-support)).
+
+```sh run
+sqlite3 :memory: "
+PRAGMA recursive_triggers = ON;
+CREATE TABLE source_rows (id INTEGER PRIMARY KEY, value TEXT);
+INSERT INTO source_rows VALUES (1, 'initial');
+CREATE TRIGGER normalize_value
+AFTER UPDATE OF value ON source_rows
+WHEN NEW.value IS NOT OLD.value
+BEGIN
+    UPDATE source_rows SET value = trim(NEW.value) WHERE id = NEW.id;
+END;
+UPDATE source_rows SET value = '  normalized  ' WHERE id = 1;
+SELECT value FROM source_rows;
+"
+```
+
+```text output
+normalized
+```
+
 ### SQLite STRICT tables
 
 `STRICT` source tables (SQLite 3.37+) are supported and **recommended** for
