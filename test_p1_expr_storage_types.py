@@ -82,7 +82,8 @@ class TestExprStorageTypeInference(unittest.TestCase):
                 self.assertIn("CHOSEN_TAG BLOB", ddl)
                 self.assertIn("CHOSEN_REAL BLOB", ddl)
             else:
-                self.assertIn("CHOSEN_INT BIGINT", ddl)
+                # CASE over two INT columns returns INT natively on MySQL and MariaDB.
+                self.assertIn("CHOSEN_INT INT,", ddl)
                 self.assertNotIn("CHOSEN_INT VARCHAR", ddl)
                 self.assertNotIn("CHOSEN_INT TEXT", ddl)
                 self.assertNotIn("CHOSEN_REAL BIGINT", ddl)
