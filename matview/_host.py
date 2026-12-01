@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from .dialects.pg_statement import PgAggregateSpec, PgDeltaSource, PgStatementBracket
     from .diagnostics import Diagnostic
     from .planner_exact_routing import ExactRoutingFallback
-    from .logical_ir import ColumnDef, MaterializedViewPlan, SelectItem, TableSchema, ViewIndexSpec, ViewSpec
+    from .logical_ir import ColumnDef, CompileUsage, MaterializedViewPlan, SelectItem, TableSchema, ViewIndexSpec, ViewSpec
 
 
 class MixinHost:
@@ -89,6 +89,8 @@ class MixinHost:
         def batch_size(self) -> int: ...
         @property
         def db_view_name(self) -> str: ...
+        @property
+        def compile_usage(self) -> CompileUsage: ...
         @property
         def dialect(self) -> Dialect: ...
         @property

@@ -168,11 +168,39 @@ def _dollar_quote_spans(sql: str, sg_read: str) -> List[Tuple[int, int]]:
     ]
 
 
+_COMMAND_FREE_TOKENIZER_CLASSES: Dict[str, Any] = {}
+
+
+def _command_free_tokenize(sql: str, sg_read: str) -> List[Any]:
+    """`sqlglot.tokenize` with the dialect's tokenizer minus its command keywords,
+    which otherwise turn the rest of a fragment that starts with one (``REPLACE(``,
+    ``SET``, ``EXECUTE``) into a single string token.
+
+    Only the class is cached: a sqlglot tokenizer keeps its scan state on the
+    instance, so a shared instance is not thread-safe.
+    """
+    tokenizer_cls = _COMMAND_FREE_TOKENIZER_CLASSES.get(sg_read)
+    if tokenizer_cls is None:
+        base = sqlglot.Dialect.get_or_raise(sg_read).tokenizer_class
+
+        class _CommandFreeTokenizer(base):
+            COMMANDS: Set[Any] = set()
+
+        tokenizer_cls = _CommandFreeTokenizer
+        _COMMAND_FREE_TOKENIZER_CLASSES[sg_read] = tokenizer_cls
+    return tokenizer_cls(dialect=sg_read).tokenize(sql)
+
+
 def _tokenize_sql(
     sql: str,
     read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite",
+    *,
+    commands: bool = True,
 ) -> List[Any]:
     """Tokenize SQL while preserving dollar-quoted strings and dialect quoting rules.
+
+    With ``commands=False`` a leading command keyword (``REPLACE``, ``SET``, ...)
+    is an ordinary token: use it for expression fragments.
 
     Dollar-quoted literals (``$tag$...$tag$``, PostgreSQL function bodies and DO
     blocks) can reach any dialect's tokenizer, so they are located with a
@@ -182,8 +210,12 @@ def _tokenize_sql(
     text is its full source slice (delimiters included), with source offsets.
     """
     sg_read = _sqlglot_dialect(read)
+
+    def _tokenize(text: str) -> List[Any]:
+        return sqlglot.tokenize(text, read=sg_read) if commands else _command_free_tokenize(text, sg_read)
+
     try:
-        tokens: Optional[List[Any]] = sqlglot.tokenize(sql, read=sg_read)
+        tokens: Optional[List[Any]] = _tokenize(sql)
     except sqlglot.errors.TokenError:
         tokens = None
     if tokens is not None and not any(
@@ -193,14 +225,14 @@ def _tokenize_sql(
         return tokens
     spans = _dollar_quote_spans(sql, sg_read)
     if not spans:
-        return tokens if tokens is not None else sqlglot.tokenize(sql, read=sg_read)
+        return tokens if tokens is not None else _tokenize(sql)
 
     out: List[Any] = []
 
     def _append_segment(start: int, end: int) -> None:
         if start >= end:
             return
-        for token in sqlglot.tokenize(sql[start:end], read=sg_read):
+        for token in _tokenize(sql[start:end]):
             out.append(
                 _TokenSpan(
                     token.token_type,
@@ -627,6 +659,22 @@ def _is_single_identifier_lexeme(text: str) -> bool:
         return bool(tok.text)
     # A bare word: not a literal, and its text is the whole source lexeme.
     return _is_word_or_ident_token(tok) and len(tok.text) == len(text) and _is_plain_ascii_identifier(tok.text)
+
+
+def rendered_call_head(node: sqlglot_exp.Expr, dialect: str) -> str:
+    """Upper-cased source text before the first `(` token of `node` rendered in
+    `dialect` (``RANDOM`` for ``exp.Rand`` on PostgreSQL), or the whole
+    rendering when it has none. A `(` inside a string literal or quoted
+    identifier is not a call parenthesis."""
+    rendered = node.sql(dialect=dialect)
+    try:
+        toks = _tokenize_sql(rendered, read=dialect, commands=False)
+    except sqlglot.errors.SqlglotError:
+        toks = []
+    for tok in toks:
+        if tok.token_type == SQLGlotTokenType.L_PAREN:
+            return rendered[: tok.start].strip().upper()
+    return rendered.strip().upper()
 
 
 def _strip_mysql_functional_key_parens(spec: str) -> str:
