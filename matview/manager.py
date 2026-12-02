@@ -1517,10 +1517,11 @@ class MaterializedViewManager:
         self._execute_param(cur, f"DO RELEASE_LOCK({self._MYSQL_DROP_LOCK})", (self.catalog_table,))
 
     @staticmethod
-    def _recorded_object_names(view_name: str, entry: Dict[str, Any]) -> Set[str]:
+    def _recorded_object_names(view_name: str, entry: Dict[str, Any], rules: view_drop.NameRules) -> Set[str]:
+        """The objects a catalog entry records, as the engine itself compares their names."""
         names = {view_name, entry["backing_table"], *entry["aux_tables"], *entry["trigger_names"]}
         names.update(str(fn).split("(", 1)[0] for fn in entry["function_names"])
-        return {str(n).lower() for n in names if n}
+        return {rules.stored(str(n)) for n in names if n}
 
     def _drop_plan(
         self,
@@ -1535,26 +1536,32 @@ class MaterializedViewManager:
         Raises UnsafeDropError if the drop could drop or break objects the
         view does not own (dependent objects only with ``check_dependents``).
         """
-        own = self._recorded_object_names(resolved_name, entry)
+        schema = view_drop.registered_schema(cur, self._execute_param, self.dialect, self.catalog_table)
+        if self.dialect == Dialect.SQLITE:
+            rules = view_drop.NameRules(Dialect.SQLITE)
+        elif self.dialect == Dialect.MYSQL:
+            rules = view_drop.NameRules(Dialect.MYSQL, view_drop.mysql_names_case_sensitive(cur))
+        else:
+            rules = view_drop.NameRules(Dialect.POSTGRES)
+        # Shared objects: the same object under the engine's own name
+        # resolution (PostgreSQL: exact; SQLite: case-insensitive; MySQL/MariaDB:
+        # per lower_case_table_names), never merely similar-looking names.
+        own = self._recorded_object_names(resolved_name, entry, rules)
         for other_name, other in catalog.items():
             if other_name == resolved_name:
                 continue
-            shared = own & self._recorded_object_names(other_name, other)
+            shared = own & self._recorded_object_names(other_name, other, rules)
             if shared:
                 raise UnsafeDropError(
                     f"Refusing to drop materialized view '{resolved_name}': the catalog records "
                     f"{', '.join(sorted(shared))} for registered view '{other_name}' as well, so "
                     f"dropping it would break that view. Nothing was changed."
                 )
-        schema = view_drop.registered_schema(cur, self._execute_param, self.dialect, self.catalog_table)
         if self.dialect == Dialect.SQLITE:
-            rules = view_drop.NameRules(Dialect.SQLITE)
             plan = view_drop.plan_sqlite(cur, resolved_name, entry, rules)
         elif self.dialect == Dialect.MYSQL:
-            rules = view_drop.NameRules(Dialect.MYSQL, view_drop.mysql_names_case_sensitive(cur))
             plan = view_drop.plan_mysql(cur, self._execute_param, schema, resolved_name, entry, rules)
         else:
-            rules = view_drop.NameRules(Dialect.POSTGRES)
             plan = view_drop.plan_postgres(cur, self._execute_param, schema, resolved_name, entry)
         if check_dependents:
             if self.dialect == Dialect.SQLITE:

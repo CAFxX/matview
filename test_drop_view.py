@@ -305,6 +305,43 @@ class _DropContract:
         self.q(drop_reader)
         self.assertTrue(mgr.drop_view("pv"))
 
+    def _quote(self, name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+
+    def _special_names(self) -> List[str]:
+        """Names that differ only by spaces and quoting (and, where the engine is case-sensitive, by case)."""
+        return ["sales summary", "sales_summary", "sales-summary", 'sales"summary']
+
+    def test_names_differing_by_case_spaces_and_quoting(self) -> None:
+        """Distinct objects are never shared: dropping one of such views leaves the others exact."""
+        select = "SELECT cid, SUM(amt) AS s FROM o GROUP BY cid"
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
+        names = self._special_names()
+        for n in names:
+            mgr.register_view(f"CREATE VIEW {self._quote(n)} AS {select}")
+
+        def assert_exact_names(view_names: Sequence[str]) -> None:
+            want = Counter(tuple((type(v).__name__, v) for v in r) for r in self.rows(select))
+            for n in view_names:
+                got = Counter(tuple((type(v).__name__, v) for v in r) for r in self.rows(f"SELECT * FROM {self._quote(n)}"))
+                self.assertEqual(got, want, f"{n!r} diverged from its original SELECT")
+
+        assert_exact_names(names)
+        remaining = list(names)
+        for i, victim in enumerate(names[:3]):
+            before = self.snapshot()
+            self.assertTrue(mgr.drop_view(victim), victim)
+            remaining.remove(victim)
+            self.assertNotIn(victim, mgr.get_catalog())
+            self.assertLess(self.snapshot()[0], before[0], f"dropping {victim!r} removed nothing")
+            self.q(
+                f"INSERT INTO o VALUES ({100 + i}, {1 + i}, {7 + i}), ({200 + i}, 1, NULL)",
+                f"UPDATE o SET amt = amt + 1 WHERE id = {2 + i}",
+                f"DELETE FROM o WHERE id = {100 + i - 1}",
+            )
+            assert_exact_names(remaining)
+        self.assertTrue(set(remaining) <= set(mgr.get_catalog()))
+
     def exercise_dml_more(self) -> None:
         self.q(
             "INSERT INTO o VALUES (9, 2, 4), (10, 4, NULL)",
@@ -560,6 +597,9 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
             "CREATE TRIGGER user_audit AFTER INSERT ON o FOR EACH ROW EXECUTE FUNCTION user_audit_fn()",
         )
 
+    def _special_names(self) -> List[str]:
+        return ["sales summary", "Sales Summary", "sales_summary", "sales-summary", 'sales"summary']
+
     def _session_id(self, conn: Any) -> int:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_backend_pid()")
@@ -782,6 +822,9 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
 
     def _create_user_objects(self) -> None:
         self.q("CREATE TRIGGER user_audit AFTER INSERT ON o FOR EACH ROW INSERT INTO audit VALUES ('ins')")
+
+    def _quote(self, name: str) -> str:
+        return "`" + name.replace("`", "``") + "`"
 
     def _session_id(self, conn: Any) -> int:
         with conn.cursor() as cur:
