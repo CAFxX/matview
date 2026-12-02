@@ -1663,7 +1663,7 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
             ),
             (
                 "JOIN MIN/MAX open-snapshot del/del",
-                False,
+                True,
                 [
                     f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
                     f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, KEY ix_fk (t1_id)) ENGINE=InnoDB",
