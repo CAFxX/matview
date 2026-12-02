@@ -149,7 +149,7 @@ class TestManagerCursorSafety(unittest.TestCase):
         self.tracked_conn.close()
 
     def test_ensure_catalog_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+        MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.tracked_conn.assert_zero_leaked("Catalog ensure should close its cursor")
         self.assertGreater(len(self.tracked_conn.closed_cursors), 0)
 
@@ -577,7 +577,7 @@ class TestNativeEngineManagerSafety(unittest.TestCase):
             self.assertEqual(drift.get(view_name), "ok")
             tracked.assert_zero_leaked("Native MySQL check_schema_drift must not leak cursors")
 
-            repair = manager.repair_view(view_name)
+            manager.repair_view(view_name)
             tracked.assert_zero_leaked("Native MySQL repair_view must not leak cursors")
 
             manager.drop_view(view_name)
@@ -685,7 +685,7 @@ class TestNativeEngineManagerSafety(unittest.TestCase):
             self.assertEqual(drift.get(view_name), "ok")
             tracked.assert_zero_leaked("Native PostgreSQL check_schema_drift must not leak cursors")
 
-            repair = manager.repair_view(view_name)
+            manager.repair_view(view_name)
             tracked.assert_zero_leaked("Native PostgreSQL repair_view must not leak cursors")
 
             manager.drop_view(view_name)

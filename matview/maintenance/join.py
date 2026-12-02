@@ -984,9 +984,6 @@ class Tier1JoinMixin(MixinHost):
             f"{mv_table}.{a}" for a in ordered_minus
         ]
 
-        aliased_delta_select = ", ".join(
-            f"{ex} AS {col}" for col, ex in zip(q_target_cols, select_exprs)
-        )
         having_non_empty = "" if grp_exprs else "\nHAVING COUNT(*) > 0"
 
         # PostgreSQL statement-level maintenance: the signed delta of the

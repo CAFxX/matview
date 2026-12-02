@@ -15,17 +15,3 @@ select = [
     "F821",  # undefined name
     "F841",  # local variable assigned but never used
 ]
-
-[lint.per-file-ignores]
-# Recorded baseline (TODO.md "Ruff baseline"): each entry is a finding that
-# needs a reviewed fix, not a blanket exemption. Delete the line when fixed.
-"matview/maintenance/join.py" = ["F841"]
-"matview/maintenance/union_all_agg.py" = ["F841"]
-"matview/maintenance/zset.py" = ["F841"]
-"matview/planner.py" = ["F811"]
-"test_oracle_adversarial_boundaries.py" = ["F811"]
-"test_p0_bulk_changes_isolation.py" = ["F841"]
-"test_p0_pk_swap_and_collation.py" = ["F841"]
-"test_p1_engine_codegen.py" = ["F811", "F841"]
-"test_p1_manager_safety.py" = ["F841"]
-"test_pgmy_exact_float_aggregates.py" = ["F841"]

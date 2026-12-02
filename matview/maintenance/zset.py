@@ -1325,7 +1325,6 @@ class Tier1ZSetMixin(MixinHost):
         q_base_t = self._q(base_t)
         user_columns = [it.alias for it in self.view.select_items]
         pk_type = self._canonical_group_pk_type()
-        from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
 
         pk_names = [c.name for c in self.primary_schema.columns.values() if c.primary_key]
         mv_pk_cols, hidden_pk_defs, uses_native_pk = self._projection_pk_mapping()

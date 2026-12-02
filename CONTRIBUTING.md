@@ -99,8 +99,11 @@ green run is not proof of a green GitHub run; `--help` and the stamp's
 `make lint` runs `ruff check .` with the bug-class rule set in `.ruff.toml`
 (undefined names, redefinitions, unused locals, syntax errors; style rules are
 off on purpose). It covers the root `test_*.py` files, which `pyright` does not
-(`pyrightconfig.json`). Known findings are recorded in `TODO.md` ("Ruff
-baseline") and listed as per-file ignores; it is not a CI gate yet.
+(`pyrightconfig.json`), and has no known findings or per-file ignores. The `lint`
+job of `.github/workflows/ci.yml` runs it together with actionlint, yamllint
+(`.yamllint.yml`) and gitleaks (`.gitleaks.toml`), all pinned, in about 3 s
+and in parallel with the matrix; it is not a required check yet (`TODO.md`,
+"Make the `lint` CI job required").
 
 ## Alternatives evaluated (2026-12)
 
@@ -128,7 +131,7 @@ baseline") and listed as per-file ignores; it is not a CI gate yet.
 - MegaLinter (v10.2.0, python flavour) was measured and not adopted: a
   6.6 GB image for about 11 s of linting. The same useful checks (curated ruff
   rules, actionlint, yamllint, gitleaks) run in about 3 s as plain tools; see
-  `TODO.md` ("Ruff baseline") for the CI plan.
+  `TODO.md` for the CI plan.
 
 ## How the tests establish correctness
 

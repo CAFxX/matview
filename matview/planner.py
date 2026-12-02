@@ -3309,8 +3309,6 @@ class PlannerMixin(MixinHost):
         (with optional COLLATE / ASC / DESC / NULLS FIRST|LAST) and None for
         expression keys.
         """
-        from .sql_frontend import _parse_index_col_ast
-
         s = col_spec.strip()
         if not s:
             return None, [], None
