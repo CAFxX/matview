@@ -1866,12 +1866,30 @@ class DialectBaseMixin(MixinHost):
                         if encl_is_setop and _chain_has_outer_lock_or_into(encl_close + 1, encl_d):
                             continue
                 tbl_sql = sql[toks[tbl_start].start : toks[tbl_end_idx].end + 1]
-                rep = (
-                    f"(SELECT * FROM {tbl_sql} LOCK IN SHARE MODE)"
-                    if (preceded_setop or followed_setop)
-                    else f"SELECT * FROM {tbl_sql} LOCK IN SHARE MODE"
-                )
-                edits.append((tk.start, toks[tbl_end_idx].end + 1, 0, rep))
+                if preceded_setop or followed_setop:
+                    edits.append(
+                        (tk.start, toks[tbl_end_idx].end + 1, 0, f"(SELECT * FROM {tbl_sql} LOCK IN SHARE MODE)")
+                    )
+                    continue
+                # A standalone (or parenthesized) ``TABLE t ORDER BY ... LIMIT ...``: the
+                # locking clause must follow the trailing ORDER BY/LIMIT/OFFSET tail, so
+                # rewrite only ``TABLE t`` and insert the lock after that tail (edits of
+                # nested scopes inside the tail stay independent).
+                tail_end = toks[tbl_end_idx].end + 1
+                k_t = tbl_end_idx + 1
+                while (
+                    k_t < n
+                    and depths[k_t] >= d
+                    and toks[k_t].token_type not in (SQLGlotTokenType.SEMICOLON, *setop_types)
+                ):
+                    if depths[k_t] == d and _is_locking_or_into_at(k_t):
+                        break
+                    tail_end = toks[k_t].end + 1
+                    k_t += 1
+                if k_t < n and depths[k_t] == d and _is_locking_or_into_at(k_t):
+                    continue
+                edits.append((tk.start, toks[tbl_end_idx].end + 1, 0, f"SELECT * FROM {tbl_sql}"))
+                edits.append((tail_end, tail_end, 1, " LOCK IN SHARE MODE"))
                 continue
 
             if tk.token_type != SQLGlotTokenType.SELECT:
