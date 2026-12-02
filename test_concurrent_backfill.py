@@ -6717,6 +6717,9 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
         sg_tbl = f"sg_{tag}"
         v_sg = f"v_sg_{tag}"
         v_sd = f"v_sd_{tag}"
+        vc_ord = f"vco_{tag}"
+        vc_cust = f"vcc_{tag}"
+        v_vc = f"v_vc_{tag}"
         admin = self._connect(dsn)
         monitor = self._connect(dsn)
         mgr: Optional[MaterializedViewManager] = None
@@ -6748,6 +6751,14 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 f"CREATE TABLE {u2_ord} (id INT PRIMARY KEY, cust_id INT NOT NULL, amt INT NOT NULL, INDEX(cust_id)) ENGINE=InnoDB"
             )
             cur.execute(f"CREATE TABLE {wt_tbl} (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB")
+            # Fact/dimension pair grouped by a VARCHAR dimension column in the
+            # server's default (case-insensitive) collation: the ladder-2 study's
+            # orders/customers shape, whose dimension-side triggers also emit the
+            # group-representative refresh statement.
+            cur.execute(f"CREATE TABLE {vc_cust} (id INT PRIMARY KEY, grp VARCHAR(10) NOT NULL) ENGINE=InnoDB")
+            cur.execute(
+                f"CREATE TABLE {vc_ord} (id INT PRIMARY KEY, cust_id INT NOT NULL, amt INT NOT NULL, INDEX(cust_id)) ENGINE=InnoDB"
+            )
             cur.execute(
                 f"CREATE TABLE {sg_tbl} (id INT PRIMARY KEY, g INT NOT NULL, amt INT NOT NULL, INDEX(g)) ENGINE=InnoDB"
             )
@@ -6789,6 +6800,11 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 # Non-join guards: single-table triggers touch the backing table only
                 # through single-table UPDATE/DELETE and INSERT ... ON DUPLICATE KEY
                 # UPDATE, which do not hit the cached-trigger const-table corruption.
+                p_vc = mgr.register_view(
+                    f"CREATE VIEW {v_vc} AS SELECT c.grp, COUNT(*) AS cnt, SUM(o.amt) AS s "
+                    f"FROM {vc_ord} o JOIN {vc_cust} c ON c.id = o.cust_id GROUP BY c.grp;",
+                    accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
+                )
                 p_sg = mgr.register_view(
                     f"CREATE VIEW {v_sg} AS SELECT g, COUNT(*) AS cnt, SUM(amt) AS s FROM {sg_tbl} GROUP BY g;",
                     accept_limitations=("MYSQL_NO_TRUNCATE_TRIGGER",),
@@ -6809,6 +6825,8 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 cur.execute(f"DELETE FROM {u2_cust}")
                 cur.execute(f"DELETE FROM {wt_tbl}")
                 cur.execute(f"DELETE FROM {sg_tbl}")
+                cur.execute(f"DELETE FROM {vc_ord}")
+                cur.execute(f"DELETE FROM {vc_cust}")
                 cur.execute(f"INSERT INTO {t1} VALUES (1, 1, 10), (2, 2, 20)")
                 cur.execute(f"INSERT INTO {t2} VALUES (1, 1, 1, 2), (2, 2, 2, 3)")
                 cur.execute(f"INSERT INTO {t3} VALUES (1, 1, 1, 10), (2, 2, 2, 20)")
@@ -6818,6 +6836,8 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 cur.execute(f"INSERT INTO {u2_ord} VALUES (1, 1, 100), (2, 2, 200)")
                 cur.executemany(f"INSERT INTO {wt_tbl} VALUES (%s, 0)", [(i,) for i in range(1, 21)])
                 cur.execute(f"INSERT INTO {sg_tbl} VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)")
+                cur.execute(f"INSERT INTO {vc_cust} VALUES (1, 'R1'), (2, 'R2'), (3, 'R3')")
+                cur.execute(f"INSERT INTO {vc_ord} VALUES (1, 1, 100), (2, 1, 150), (3, 2, 200), (4, 3, 300)")
                 admin.commit()
 
             def _run_abort_retry_case(
@@ -7020,91 +7040,160 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                 f"SELECT DISTINCT g FROM {sg_tbl} ORDER BY g",
             )
 
-            # Deterministic 1213 deadlock retry on the SAME connection:
-            # Give c2 strictly higher InnoDB transaction weight (20 modified rows in
-            # wt_tbl) before c2 X-locks p_j3's backing row (grp=1) and requests t3(id=2),
-            # so InnoDB deterministically picks c1 as the 1213 deadlock victim inside
-            # t3's AFTER UPDATE trigger minus_stmt. Then unconditionally assert c1
-            # got errno 1213 and retry UPDATE t3 on the same c1 connection.
-            _seed_all()
-            c1 = self._connect(dsn)
-            c2 = self._connect(dsn)
-            try:
-                c1_sid = _session_id(Dialect.MYSQL, c1)
-                c2_sid = _session_id(Dialect.MYSQL, c2)
-                cur1 = c1.cursor()
-                cur2 = c2.cursor()
-                cur1.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                cur2.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                c1.commit()
-                c2.commit()
-                cur1.execute(f"SELECT id FROM {t3} WHERE id = 2 FOR UPDATE")
-                cur2.execute(f"UPDATE {wt_tbl} SET v = v + 1")
-                cur2.execute(f"UPDATE {p_j3.backing_table_name} SET cnt = cnt + 1 - 1 WHERE grp = 1")
-                dl_res: Dict[str, Any] = {}
-                c1_done = threading.Event()
+            vc_mv = f"SELECT grp, cnt, s FROM {v_vc} ORDER BY grp"
+            vc_live = (
+                f"SELECT c.grp, COUNT(*), SUM(o.amt) FROM {vc_ord} o JOIN {vc_cust} c "
+                f"ON c.id = o.cust_id GROUP BY c.grp ORDER BY c.grp"
+            )
+            vc_lock_r1 = f"UPDATE {p_vc.backing_table_name} SET cnt = cnt WHERE grp = 'R1'"
+            # Dimension-side group-key move (the ladder-2 study's P0 shape).
+            _run_abort_retry_case(
+                "2tbl_varchar_dim_UPDATE_grp", vc_lock_r1, f"UPDATE {vc_cust} SET grp = 'R2' WHERE id = 1", vc_mv, vc_live
+            )
+            # Dimension-side move into a group that does not exist yet.
+            _run_abort_retry_case(
+                "2tbl_varchar_dim_UPDATE_grp_new", vc_lock_r1, f"UPDATE {vc_cust} SET grp = 'R9' WHERE id = 1", vc_mv, vc_live
+            )
+            _run_abort_retry_case(
+                "2tbl_varchar_dim_DELETE", vc_lock_r1, f"DELETE FROM {vc_cust} WHERE id = 1", vc_mv, vc_live
+            )
+            # Fact-side join-key update moving a row between dimension groups.
+            _run_abort_retry_case(
+                "2tbl_varchar_fact_UPDATE_join_key", vc_lock_r1, f"UPDATE {vc_ord} SET cust_id = 2 WHERE id = 1", vc_mv, vc_live
+            )
 
-                def _run_c1() -> None:
-                    try:
-                        cur1.execute(f"UPDATE {t3} SET k2 = 2 WHERE id = 1")
-                        c1.commit()
-                        dl_res["c1"] = "ok"
-                    except Exception as exc:
-                        c1.rollback()
-                        dl_res["c1"] = exc
-                    finally:
-                        c1_done.set()
-
-                th1 = threading.Thread(target=_run_c1)
-                th1.start()
-                try:
-                    _wait_until_lock_waiting(
-                        Dialect.MYSQL, monitor, c1_sid, c1_done, blocker_sid=c2_sid
+            def _run_deadlock_retry_case(
+                label: str,
+                c1_lock_sql: str,
+                c2_store_lock_sql: str,
+                c2_conflict_sql: str,
+                retry_sql: str,
+                mv_sql: str,
+                live_sql: str,
+            ) -> None:
+                with self.subTest(case=label, abort="deadlock"):
+                    _run_deadlock_retry_case_body(
+                        label, c1_lock_sql, c2_store_lock_sql, c2_conflict_sql, retry_sql, mv_sql, live_sql
                     )
-                except Exception:
-                    try:
-                        c2.rollback()
-                    except Exception:
-                        pass
-                    th1.join(timeout=10.0)
-                    raise
+
+            def _run_deadlock_retry_case_body(
+                label: str,
+                c1_lock_sql: str,
+                c2_store_lock_sql: str,
+                c2_conflict_sql: str,
+                retry_sql: str,
+                mv_sql: str,
+                live_sql: str,
+            ) -> None:
+                """Deterministic 1213 deadlock victim retried on the SAME connection.
+
+                c1 locks a base row (`c1_lock_sql`). c2 gets strictly higher InnoDB
+                transaction weight (20 modified rows in wt_tbl), then X-locks the
+                backing row c1's trigger needs (`c2_store_lock_sql`). c1 runs
+                `retry_sql`, whose trigger blocks on that backing row; c2 then requests
+                c1's base row (`c2_conflict_sql`), so InnoDB deterministically picks c1
+                as the 1213 victim inside its trigger. c1 retries `retry_sql` on the
+                same connection (same cached trigger plan) and the view is compared
+                with the live query."""
+                _seed_all()
+                c1 = self._connect(dsn)
+                c2 = self._connect(dsn)
                 try:
-                    cur2.execute(f"SELECT id FROM {t3} WHERE id = 2 FOR UPDATE")
-                    c2.rollback()
-                    dl_res["c2"] = "ok"
-                except Exception as exc:
-                    c2.rollback()
-                    dl_res["c2"] = exc
-                th1.join(timeout=10.0)
-                if th1.is_alive():
-                    self.fail("1213 deadlock worker thread did not exit within timeout")
-                c1_err = dl_res.get("c1")
-                self.assertIsInstance(c1_err, Exception, f"c1 must be the 1213 victim: {dl_res!r}")
-                assert isinstance(c1_err, Exception)
-                self.assertEqual(
-                    getattr(c1_err, "args", (None,))[0],
-                    1213,
-                    f"expected InnoDB 1213 deadlock on c1, got {c1_err!r}",
-                )
-                # Standard retry on the deadlocked c1 connection (same cached trigger).
-                cur1.execute(f"UPDATE {t3} SET k2 = 2 WHERE id = 1")
-                c1.commit()
-                cur1.close()
-                cur2.close()
-            finally:
-                for c_obj in (c1, c2):
+                    c1_sid = _session_id(Dialect.MYSQL, c1)
+                    c2_sid = _session_id(Dialect.MYSQL, c2)
+                    cur1 = c1.cursor()
+                    cur2 = c2.cursor()
+                    cur1.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    cur2.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    c1.commit()
+                    c2.commit()
+                    cur1.execute(c1_lock_sql)
+                    cur2.execute(f"UPDATE {wt_tbl} SET v = v + 1")
+                    cur2.execute(c2_store_lock_sql)
+                    dl_res: Dict[str, Any] = {}
+                    c1_done = threading.Event()
+
+                    def _run_c1() -> None:
+                        try:
+                            cur1.execute(retry_sql)
+                            c1.commit()
+                            dl_res["c1"] = "ok"
+                        except Exception as exc:
+                            c1.rollback()
+                            dl_res["c1"] = exc
+                        finally:
+                            c1_done.set()
+
+                    th1 = threading.Thread(target=_run_c1)
+                    th1.start()
                     try:
-                        c_obj.rollback()
-                        c_obj.close()
+                        _wait_until_lock_waiting(Dialect.MYSQL, monitor, c1_sid, c1_done, blocker_sid=c2_sid)
                     except Exception:
-                        pass
-            admin.rollback()
-            cur.execute(j3_mv)
-            mv_dl = [tuple(r) for r in cur.fetchall()]
-            cur.execute(j3_live)
-            live_dl = [tuple(r) for r in cur.fetchall()]
-            admin.commit()
-            self.assertEqual(mv_dl, live_dl, f"1213 deadlock retry mismatch: {mv_dl!r} != {live_dl!r}")
+                        try:
+                            c2.rollback()
+                        except Exception:
+                            pass
+                        th1.join(timeout=10.0)
+                        raise
+                    try:
+                        cur2.execute(c2_conflict_sql)
+                        c2.rollback()
+                        dl_res["c2"] = "ok"
+                    except Exception as exc:
+                        c2.rollback()
+                        dl_res["c2"] = exc
+                    th1.join(timeout=10.0)
+                    if th1.is_alive():
+                        self.fail(f"{label}: 1213 deadlock worker thread did not exit within timeout")
+                    c1_err = dl_res.get("c1")
+                    self.assertIsInstance(c1_err, Exception, f"{label}: c1 must be the 1213 victim: {dl_res!r}")
+                    assert isinstance(c1_err, Exception)
+                    self.assertEqual(
+                        getattr(c1_err, "args", (None,))[0],
+                        1213,
+                        f"{label}: expected InnoDB 1213 deadlock on c1, got {c1_err!r}",
+                    )
+                    # Standard retry on the deadlocked c1 connection (same cached trigger).
+                    cur1.execute(retry_sql)
+                    c1.commit()
+                    cur1.close()
+                    cur2.close()
+                finally:
+                    for c_obj in (c1, c2):
+                        try:
+                            c_obj.rollback()
+                            c_obj.close()
+                        except Exception:
+                            pass
+                admin.rollback()
+                cur.execute(mv_sql)
+                mv_dl = [tuple(r) for r in cur.fetchall()]
+                cur.execute(live_sql)
+                live_dl = [tuple(r) for r in cur.fetchall()]
+                admin.commit()
+                self.assertEqual(mv_dl, live_dl, f"{label} ({ver_str}): 1213 deadlock retry mismatch: {mv_dl!r} != {live_dl!r}")
+
+            _run_deadlock_retry_case(
+                "3tbl_UPDATE_deadlock",
+                f"SELECT id FROM {t3} WHERE id = 2 FOR UPDATE",
+                f"UPDATE {p_j3.backing_table_name} SET cnt = cnt + 1 - 1 WHERE grp = 1",
+                f"SELECT id FROM {t3} WHERE id = 2 FOR UPDATE",
+                f"UPDATE {t3} SET k2 = 2 WHERE id = 1",
+                j3_mv,
+                j3_live,
+            )
+            # The ladder-2 study's P0: two writers moving customers between regions
+            # deadlock; the victim's retry on the same connection skipped the minus
+            # step and double-counted the moved orders.
+            _run_deadlock_retry_case(
+                "2tbl_varchar_dim_UPDATE_grp_deadlock",
+                f"SELECT id FROM {vc_cust} WHERE id = 3 FOR UPDATE",
+                f"UPDATE {p_vc.backing_table_name} SET cnt = cnt + 1 - 1 WHERE grp = 'R1'",
+                f"SELECT id FROM {vc_cust} WHERE id = 3 FOR UPDATE",
+                f"UPDATE {vc_cust} SET grp = 'R2' WHERE id = 1",
+                vc_mv,
+                vc_live,
+            )
 
             # Verify EXPLAIN plans keep O(1) PRIMARY access (never ALL full table scan)
             # on both MySQL (`<=>`) and MariaDB (`=`) across const, multi-group eq_ref,
