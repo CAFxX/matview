@@ -25,6 +25,7 @@ the native tests.
 from __future__ import annotations
 
 import os
+import random
 import re
 import threading
 import time
@@ -179,6 +180,177 @@ class AvgMaintenanceShapeTests(unittest.TestCase):
                 )
 
 
+# ---------------------------------------------------------------------------
+# Generated-shape guard for the MySQL/MariaDB locking-read rewriter
+# ---------------------------------------------------------------------------
+
+
+def _mysql_locking_rewriter() -> Any:
+    """A MySQL compiler whose ``_mysql_apply_locking_read`` is under test."""
+    from matview.compiler import IncrementalViewCompiler
+    from matview.sql_frontend import parse_view_definition
+
+    schema = parse_table_schema(
+        "CREATE TABLE t1 (id INT PRIMARY KEY, grp VARCHAR(16), amt INT);"
+        "CREATE TABLE t2 (id INT PRIMARY KEY, grp VARCHAR(16), amt INT);",
+        dialect=Dialect.MYSQL,
+    )
+    vs = parse_view_definition("CREATE VIEW v AS SELECT grp, SUM(amt) AS s FROM t1 GROUP BY grp;", dialect=Dialect.MYSQL)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", EngineLimitationWarning)
+        return IncrementalViewCompiler(
+            schema, vs, dialect=Dialect.MYSQL, watermark_catalog_table="__matview_catalog", ignore_limitations=True
+        )
+
+
+class _LockShapeGenerator:
+    """Seeded grammar of MySQL SELECT statements over ``t1``/``t2``.
+
+    Productions: table, backquoted table, derived table, comma/INNER/LEFT join,
+    ``DUAL`` and ``DUAL JOIN``, CTE; scalar / ``EXISTS`` / ``NOT EXISTS`` / ``IN``
+    subqueries to depth 2 (select list and ``WHERE``); aggregates with ``GROUP BY``
+    and ``HAVING``; ``ORDER BY ... LIMIT``; two- and three-arm ``UNION [ALL]`` with
+    parenthesized arms, trailing ``ORDER BY ... LIMIT`` and a derived-table wrapper;
+    string literals and comments that contain keywords. Not covered: ``TABLE`` arms,
+    window clauses, recursive CTEs, ``JSON_TABLE`` and ``INTO`` (hand-written cases).
+    """
+
+    def __init__(self, rng: "random.Random") -> None:
+        self.r = rng
+        self.n = 0
+
+    def _pick(self, *a: str) -> str:
+        return self.r.choice(a)
+
+    def _tbl(self) -> str:
+        return self._pick("t1", "t2", "t1", "`t2`")
+
+    def _alias(self) -> str:
+        self.n += 1
+        return f"q{self.n}"
+
+    def _scalar(self, cols: List[str], depth: int) -> str:
+        k = self._pick("col", "col", "lit", "str", "sub", "case", "fn")
+        if k == "col" and cols:
+            return self.r.choice(cols)
+        if k == "lit":
+            return str(self.r.randint(0, 5))
+        if k == "str":
+            return self._pick("'select from t1'", "'a'' FROM t2 UNION'", "'x\\' lock in share mode'", "'-- c'", "'/* c */'")
+        if k == "sub" and depth > 0:
+            return f"({self.select(depth - 1, one_col=True)})"
+        if k == "case" and cols:
+            return f"CASE WHEN {self.r.choice(cols)} > 1 THEN 1 ELSE 0 END"
+        if k == "fn" and cols:
+            return f"COALESCE({self.r.choice(cols)}, 0)"
+        return self.r.choice(cols) if cols else "1"
+
+    def _pred(self, cols: List[str], depth: int) -> str:
+        k = self._pick("cmp", "cmp", "exists", "in", "notexists", "and")
+        c = self.r.choice(cols) if cols else "1"
+        if k == "exists" and depth > 0:
+            return f"EXISTS ({self.select(depth - 1, one_col=True)})"
+        if k == "notexists" and depth > 0:
+            return f"NOT EXISTS ({self.select(depth - 1, one_col=True)})"
+        if k == "in" and depth > 0:
+            return f"{c} IN ({self.select(depth - 1, one_col=True)})"
+        if k == "and":
+            return f"({c} >= 0 AND {c} < 4)"
+        return f"{c} > {self.r.randint(0, 3)}"
+
+    def _from(self, depth: int) -> Tuple[str, List[str]]:
+        k = self._pick("t", "t", "t", "derived", "join", "dual", "dualjoin", "comma")
+        cols = ["id", "grp", "amt"]
+        if k == "derived" and depth > 0:
+            return f"(SELECT id, grp, amt FROM {self._tbl()} WHERE amt > 0) AS {self._alias()}", cols
+        if k == "join":
+            a, b = self._alias(), self._alias()
+            return (
+                f"{self._tbl()} AS {a} {self._pick('JOIN', 'LEFT JOIN')} {self._tbl()} AS {b} ON {a}.id = {b}.id",
+                [f"{a}.id", f"{a}.grp", f"{b}.amt"],
+            )
+        if k == "comma":
+            a, b = self._alias(), self._alias()
+            return f"{self._tbl()} AS {a}, {self._tbl()} AS {b}", [f"{a}.id", f"{b}.grp", f"{b}.amt"]
+        if k == "dual":
+            return "DUAL", []
+        a = self._alias()
+        if k == "dualjoin":
+            return f"DUAL JOIN {self._tbl()} AS {a} ON 1 = 1", [f"{a}.id", f"{a}.grp", f"{a}.amt"]
+        return f"{self._tbl()} AS {a}", [f"{a}.id", f"{a}.grp", f"{a}.amt"]
+
+    def select(self, depth: int, one_col: bool = False) -> str:
+        ctes = ""
+        if depth > 0 and self.r.random() < 0.12:
+            cn = f"cte{self.n}"
+            self.n += 1
+            ctes = f"WITH {cn} AS (SELECT id, grp, amt FROM {self._tbl()} WHERE id >= 0) "
+            frm, cols = f"{cn} AS c{self.n}", [f"c{self.n}.id", f"c{self.n}.grp", f"c{self.n}.amt"]
+        else:
+            frm, cols = self._from(depth)
+        agg = bool(cols) and self.r.random() < 0.35 and (not one_col or self.r.random() < 0.3)
+        gb = ""
+        if agg and not one_col:
+            gcol = self.r.choice(cols)
+            sel = f"{gcol} AS g, SUM({self.r.choice(cols)}) AS s"
+            gb = f" GROUP BY {gcol}" + (f" HAVING SUM({self.r.choice(cols)}) > 1" if self.r.random() < 0.3 else "")
+        elif agg:
+            sel = f"MAX({self.r.choice(cols)})"
+        elif one_col:
+            sel = self._scalar(cols, depth)
+        else:
+            sel = ", ".join(f"{self._scalar(cols, depth)} AS c{i}" for i in range(2))
+        wh = f" WHERE {self._pred(cols, depth)}" if cols and self.r.random() < 0.5 else ""
+        tail = " ORDER BY 1, 2 LIMIT 3" if (not agg and not one_col and self.r.random() < 0.15) else ""
+        cm = self._pick("", "", "", " /* SELECT x FROM t1 */", " -- trailing\n")
+        return f"{ctes}SELECT{cm} {sel} FROM {frm}{wh}{gb}{tail}"
+
+    def _setop(self) -> str:
+        arms = []
+        for _ in range(self.r.randint(2, 3)):
+            arm = f"SELECT {self._pick('id', 'amt')} AS c0, {self._pick('grp', 'id')} AS c1 FROM {self._tbl()}"
+            if self.r.random() < 0.3:
+                arm += f" WHERE amt > {self.r.randint(0, 3)}"
+            arms.append(f"({arm})" if self.r.random() < 0.3 else arm)
+        out = f" {self._pick('UNION ALL', 'UNION', 'UNION ALL')} ".join(arms)
+        return out + (" ORDER BY 1, 2 LIMIT 5" if self.r.random() < 0.4 else "")
+
+    def top(self) -> str:
+        k = self._pick("sel", "sel", "setop", "wrap")
+        if k == "setop":
+            return self._setop()
+        if k == "wrap":
+            return f"SELECT * FROM ({self._setop()}) AS w{self.n} WHERE 1 = 1"
+        return self.select(2)
+
+
+def _unlocked_or_misplaced_scopes(locked_sql: str) -> List[str]:
+    """Independent oracle: parse the rewritten statement with sqlglot and report
+    every SELECT scope that reads a base table (directly in FROM/JOIN) without its
+    own locking clause, every scope with no FROM (or only ``DUAL``) that has one,
+    and every scope with more than one."""
+    import sqlglot
+    from sqlglot import exp
+
+    tree = sqlglot.parse_one(locked_sql, read="mysql")
+    ctes = {c.alias.lower() for c in tree.find_all(exp.CTE)}
+    problems: List[str] = []
+    for sel in tree.find_all(exp.Select):
+        frm = sel.args.get("from_") or sel.args.get("from")
+        srcs = ([frm.this] if frm else []) + [j.this for j in sel.args.get("joins", [])]
+        real = [x for x in srcs if isinstance(x, exp.Table) and x.name.upper() != "DUAL" and x.name.lower() not in ctes]
+        derived = [x for x in srcs if isinstance(x, exp.Subquery) or (isinstance(x, exp.Table) and x.name.lower() in ctes)]
+        locks = sel.args.get("locks") or []
+        text = sel.sql(dialect="mysql")[:100]
+        if real and not locks:
+            problems.append(f"unlocked: {text}")
+        if not real and not derived and locks:
+            problems.append(f"lock without a table read: {text}")
+        if len(locks) > 1:
+            problems.append(f"duplicate lock: {text}")
+    return problems
+
+
 class MySQLRecomputeLockingReadTests(unittest.TestCase):
     """Offline structural guards for MySQL/MariaDB trigger locking reads.
 
@@ -323,6 +495,22 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
             comp_my._mysql_apply_locking_read("SELECT id, amt FROM t1 UNION ALL TABLE t2"),
             "(SELECT id, amt FROM t1 LOCK IN SHARE MODE) UNION ALL (SELECT * FROM t2 LOCK IN SHARE MODE)",
         )
+        # A standalone or parenthesized TABLE arm keeps its ORDER BY/LIMIT tail: the lock goes last.
+        for table_sql, locked_sql in (
+            ("TABLE t1 ORDER BY id LIMIT 2", "SELECT * FROM t1 ORDER BY id LIMIT 2 LOCK IN SHARE MODE"),
+            (
+                "(TABLE t1 ORDER BY id LIMIT 2) UNION ALL (SELECT id, grp, amt FROM t2 LIMIT 1)",
+                "(SELECT * FROM t1 ORDER BY id LIMIT 2 LOCK IN SHARE MODE) UNION ALL "
+                "(SELECT id, grp, amt FROM t2 LIMIT 1 LOCK IN SHARE MODE)",
+            ),
+            ("TABLE t1 UNION ALL TABLE t2 ORDER BY id",
+             "(SELECT * FROM t1 LOCK IN SHARE MODE) UNION ALL (SELECT * FROM t2 LOCK IN SHARE MODE) ORDER BY id"),
+        ):
+            self.assertEqual(comp_my._mysql_apply_locking_read(table_sql), locked_sql)
+        self.assertEqual(
+            comp_my._mysql_apply_locking_read("TABLE t1 ORDER BY id LIMIT 2 FOR UPDATE"),
+            "TABLE t1 ORDER BY id LIMIT 2 FOR UPDATE",
+        )
         # Schema-qualified watermark catalog table must still be skipped
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", EngineLimitationWarning)
@@ -341,6 +529,92 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
             comp_my._mysql_apply_locking_read(bs_sql),
             f"{bs_sql} LOCK IN SHARE MODE",
         )
+
+    GENERATED_SEEDS = range(300)
+
+    def test_mysql_apply_locking_read_generated_shapes_have_one_lock_per_table_scope(self) -> None:
+        comp = _mysql_locking_rewriter()
+        for seed in self.GENERATED_SEEDS:
+            sql = _LockShapeGenerator(random.Random(seed)).top()
+            with self.subTest(seed=seed):
+                locked = comp._mysql_apply_locking_read(sql)
+                self.assertEqual(_unlocked_or_misplaced_scopes(locked), [], f"{sql}\n=> {locked}")
+                self.assertEqual(comp._mysql_apply_locking_read(locked), locked, "not idempotent")
+
+    def test_mysql_trigger_base_table_reads_are_locking_for_recompute_shapes(self) -> None:
+        """Structural audit (sqlglot AST, not text): in every trigger of single-source
+        recomputed, UNION ALL, Tier 2 and Tier 3 views, each SELECT scope that reads a
+        base table in its FROM/JOIN carries a locking clause. Join views are excluded:
+        their partner-row delta reads are tracked separately (PR #331)."""
+        import sqlglot
+        from sqlglot import exp
+        from sqlglot.tokens import TokenType
+
+        ddl = (
+            "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, d DOUBLE, k BIGINT, KEY ix_g (grp));"
+            "CREATE TABLE t2 (id BIGINT PRIMARY KEY, grp VARCHAR(16), amt BIGINT, d DOUBLE, KEY ix_g (grp));"
+            "CREATE TABLE t3 (id BIGINT PRIMARY KEY, t1_id BIGINT, w BIGINT, KEY ix_fk (t1_id));"
+        )
+        views = {
+            "min_max": "SELECT grp, MIN(amt) a, MAX(amt) b FROM t1 GROUP BY grp",
+            "bit": "SELECT grp, BIT_AND(amt) a, BIT_OR(amt) b, BIT_XOR(amt) c FROM t1 GROUP BY grp",
+            "var": "SELECT grp, VAR_SAMP(d) a, STDDEV_POP(d) b FROM t1 GROUP BY grp",
+            "avg_d": "SELECT grp, AVG(d) a FROM t1 GROUP BY grp",
+            "distinct_agg": "SELECT grp, SUM(DISTINCT amt) a, COUNT(DISTINCT amt) b FROM t1 GROUP BY grp",
+            "group_concat": "SELECT grp, GROUP_CONCAT(amt ORDER BY id) g FROM t1 GROUP BY grp",
+            "window": "SELECT id, grp, SUM(amt) OVER (PARTITION BY grp) w, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) rn FROM t1",
+            "window_global": "SELECT id, RANK() OVER (ORDER BY amt) r FROM t1",
+            "subquery_where": "SELECT grp, SUM(amt) s FROM t1 WHERE id IN (SELECT t1_id FROM t3) GROUP BY grp",
+            "exists_where": "SELECT grp, COUNT(*) c FROM t1 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.t1_id = t1.id) GROUP BY grp",
+            "scalar_subquery": "SELECT id, amt, (SELECT MAX(w) FROM t3 WHERE t3.t1_id = t1.id) mw FROM t1",
+            "union_all_agg": "SELECT grp, MIN(amt) a, AVG(d) b FROM (SELECT grp, amt, d FROM t1 UNION ALL SELECT grp, amt, d FROM t2) u GROUP BY grp",
+            "union_distinct": "SELECT grp FROM t1 UNION SELECT grp FROM t2",
+            "cte": "WITH x AS (SELECT grp, amt FROM t1) SELECT grp, SUM(amt) s FROM x GROUP BY grp",
+            "order_limit": "SELECT grp, amt FROM t1 ORDER BY amt DESC LIMIT 3",
+            "collated_key": "SELECT grp COLLATE utf8mb4_0900_ai_ci g, COUNT(*) c, MIN(amt) m FROM t1 GROUP BY grp COLLATE utf8mb4_0900_ai_ci",
+        }
+        flow_heads = ("IF", "ELSEIF", "ELSE")
+        for name, view_sql in views.items():
+            with self.subTest(view=name):
+                plan = self._compile(ddl, f"CREATE VIEW v AS {view_sql};")
+                audited = 0
+                for trigger in plan.trigger_ddls:
+                    # Split the trigger body into statements on top-level ';' (token level),
+                    # dropping the IF ... THEN control-flow prefix of each statement.
+                    toks = sqlglot.dialects.mysql.MySQL.Tokenizer().tokenize(trigger)
+                    body = next((i for i, t in enumerate(toks) if t.text.upper() == "BEGIN"), -1)
+                    chunks: List[List[Any]] = [[]]
+                    depth = 0
+                    for t in toks[body + 1 :]:
+                        if t.token_type == TokenType.SEMICOLON and depth == 0:
+                            chunks.append([])
+                            continue
+                        depth += (t.token_type == TokenType.L_PAREN) - (t.token_type == TokenType.R_PAREN)
+                        chunks[-1].append(t)
+                    for chunk in chunks:
+                        while chunk and chunk[0].text.upper() in flow_heads:
+                            d = 0
+                            cut = 0
+                            for k, t in enumerate(chunk):
+                                d += (t.token_type == TokenType.L_PAREN) - (t.token_type == TokenType.R_PAREN)
+                                if d == 0 and (t.text.upper() == "THEN" or (k == 0 and t.text.upper() == "ELSE")):
+                                    cut = k + 1
+                                    break
+                            if not cut:
+                                break
+                            chunk = chunk[cut:]
+                        if not chunk or chunk[0].text.upper() == "END":
+                            continue
+                        stmt = sqlglot.parse_one(trigger[chunk[0].start : chunk[-1].end + 1], read="mysql")
+                        for sel in stmt.find_all(exp.Select):
+                            frm = sel.args.get("from_") or sel.args.get("from")
+                            srcs = ([frm.this] if frm else []) + [j.this for j in sel.args.get("joins", [])]
+                            base = [x.name for x in srcs if isinstance(x, exp.Table) and x.name in ("t1", "t2", "t3")]
+                            if not base:
+                                continue
+                            audited += 1
+                            self.assertTrue(sel.args.get("locks"), f"{name}: unlocked base read {sel.sql(dialect='mysql')[:140]}")
+                self.assertGreater(audited, 0, f"{name}: the audit found no base-table read to check")
 
     def test_mysql_join_union_tier2_tier3_triggers_use_locking_reads(self) -> None:
         join_ddl = (
@@ -1217,6 +1491,52 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
                 c_clean = conn.cursor()
                 for t in cleanup_tables:
                     c_clean.execute(f"DROP TABLE IF EXISTS {t}")
+                conn.commit()
+            finally:
+                conn.close()
+
+    def test_native_locking_rewriter_generated_shapes_execute_and_agree(self) -> None:
+        """Every generated shape, rewritten by ``_mysql_apply_locking_read``, must be
+        accepted by the native server under READ COMMITTED and return the same rows as
+        the original statement (the AST oracle of the offline test cannot see a
+        syntactically misplaced locking clause)."""
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN not set; native MySQL/MariaDB test only")
+        comp = _mysql_locking_rewriter()
+        db = f"rv_lockshape_{uuid.uuid4().hex[:8]}"
+        conn = _connect(Dialect.MYSQL, dsn)
+        try:
+            cur = conn.cursor()
+            cur.execute(f"CREATE DATABASE {db}")
+            cur.execute(f"USE {db}")
+            for t in ("t1", "t2"):
+                cur.execute(f"CREATE TABLE {t} (id INT PRIMARY KEY, grp VARCHAR(16), amt INT) ENGINE=InnoDB")
+            cur.execute("INSERT INTO t1 VALUES (1,'a',1),(2,'b',2),(3,'a',3),(4,NULL,NULL)")
+            cur.execute("INSERT INTO t2 VALUES (1,'a',2),(2,'c',1),(3,'b',3),(5,NULL,4)")
+            conn.commit()
+            cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            checked = 0
+            for seed in range(80):
+                sql = _LockShapeGenerator(random.Random(seed)).top()
+                try:
+                    cur.execute(sql)
+                    expected = sorted(map(repr, cur.fetchall()))
+                except Exception:
+                    conn.rollback()
+                    continue  # the grammar can produce a statement the server itself rejects
+                conn.rollback()
+                locked = comp._mysql_apply_locking_read(sql)
+                with self.subTest(seed=seed):
+                    cur.execute(locked)
+                    self.assertEqual(sorted(map(repr, cur.fetchall())), expected, f"{sql}\n=> {locked}")
+                conn.rollback()
+                checked += 1
+            self.assertGreater(checked, 50)
+        finally:
+            try:
+                conn.rollback()
+                conn.cursor().execute(f"DROP DATABASE IF EXISTS {db}")
                 conn.commit()
             finally:
                 conn.close()
