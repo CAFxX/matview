@@ -1543,12 +1543,21 @@ class MaterializedViewManager:
             rules = view_drop.NameRules(Dialect.MYSQL, view_drop.mysql_names_case_sensitive(cur))
         else:
             rules = view_drop.NameRules(Dialect.POSTGRES)
+        # From here on, the names the engine actually gave the objects (the
+        # generated DDL leaves simple identifiers unquoted, which PostgreSQL
+        # folds to lower case); the catalog key is kept for the catalog row.
+        view = view_drop.created_name(resolved_name, self.dialect)
+        entry = view_drop.effective_entry(entry, self.dialect)
+        catalog = {
+            view_drop.created_name(k, self.dialect): view_drop.effective_entry(e, self.dialect)
+            for k, e in catalog.items()
+        }
         # Shared objects: the same object under the engine's own name
         # resolution (PostgreSQL: exact; SQLite: case-insensitive; MySQL/MariaDB:
         # per lower_case_table_names), never merely similar-looking names.
-        own = self._recorded_object_names(resolved_name, entry, rules)
+        own = self._recorded_object_names(view, entry, rules)
         for other_name, other in catalog.items():
-            if other_name == resolved_name:
+            if other_name == view:
                 continue
             shared = own & self._recorded_object_names(other_name, other, rules)
             if shared:
@@ -1558,11 +1567,11 @@ class MaterializedViewManager:
                     f"dropping it would break that view. Nothing was changed."
                 )
         if self.dialect == Dialect.SQLITE:
-            plan = view_drop.plan_sqlite(cur, resolved_name, entry, rules)
+            plan = view_drop.plan_sqlite(cur, view, entry, rules)
         elif self.dialect == Dialect.MYSQL:
-            plan = view_drop.plan_mysql(cur, self._execute_param, schema, resolved_name, entry, rules)
+            plan = view_drop.plan_mysql(cur, self._execute_param, schema, view, entry, rules)
         else:
-            plan = view_drop.plan_postgres(cur, self._execute_param, schema, resolved_name, entry)
+            plan = view_drop.plan_postgres(cur, self._execute_param, schema, view, entry)
         if check_dependents:
             if self.dialect == Dialect.SQLITE:
                 dependents = view_drop.dependents_sqlite(cur, plan, catalog, rules)

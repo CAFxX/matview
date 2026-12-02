@@ -97,6 +97,31 @@ def _drop_sql(
     return node.sql(dialect=_sqlglot_dialect(dialect)) + ";"
 
 
+def created_name(name: str, dialect: Dialect) -> str:
+    """The name the engine gives the object matview generated for the recorded ``name``.
+
+    Generated DDL leaves simple identifiers unquoted (and quotes the rest), and
+    PostgreSQL folds unquoted identifiers to lower case, so a view recorded as
+    ``SalesSummary`` is the relation ``salessummary`` there.
+    """
+    if dialect == Dialect.POSTGRES and quote_sql_identifier(name, dialect, allow_qualified=False) == name:
+        return name.lower()
+    return name
+
+
+def effective_entry(entry: Dict[str, Any], dialect: Dialect) -> Dict[str, Any]:
+    """``entry`` with every recorded object name mapped through ``created_name``."""
+    out = dict(entry)
+    out["backing_table"] = created_name(entry["backing_table"], dialect)
+    for key in ("aux_tables", "trigger_names"):
+        out[key] = [created_name(n, dialect) for n in entry[key]]
+    out["function_names"] = [
+        created_name(str(fn).partition("(")[0], dialect) + (("(" + str(fn).partition("(")[2]) if "(" in str(fn) else "")
+        for fn in entry["function_names"]
+    ]
+    return out
+
+
 class NameRules:
     """How the engine compares identifiers (as written in SQL) with stored names."""
 
@@ -459,7 +484,7 @@ def _function_signatures(function_names: Sequence[Any]) -> Set[Tuple[str, str]]:
     out: Set[Tuple[str, str]] = set()
     for fn in function_names:
         name, _, args = str(fn).partition("(")
-        out.add((name, "".join(args.rstrip(")").split())))
+        out.add((created_name(name, Dialect.POSTGRES), "".join(args.rstrip(")").split())))
     return out
 
 
