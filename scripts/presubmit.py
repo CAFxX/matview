@@ -617,8 +617,61 @@ def step_test_file(step: Step) -> Optional[str]:
     if step.kind != "run" or not step.run:
         return None
     # Keep the directory (e.g. scripts/test_presubmit.py) so the file can be read.
-    m = re.search(r"(?:python3?|pytest)\b[^\n]*?(?<![\w./-])((?:[\w.-]+/)*test_\w+\.py)\b", step.run)
+    m = _TEST_FILE_RE.search(step.run)
     return m.group(1) if m else None
+
+
+_TEST_FILE_RE = re.compile(r"(?:python3?|pytest)\b[^\n]*?(?<![\w./-])((?:[\w.-]+/)*test_\w+\.py)\b")
+
+
+def parse_ci_parallel(run: str) -> Optional[Tuple[List[str], List[Tuple[str, str]]]]:
+    """Split a ``scripts/ci_parallel.py`` step into (other words, [(flag, command)]).
+
+    ``flag`` is ``--task`` or ``--serial``; every other word (the script, ``--jobs``,
+    ...) is kept, in order, in the first element. Returns None for any other step.
+    The step is read the way bash reads it (line continuations, quotes, comments).
+    """
+    if "scripts/ci_parallel.py" not in run:
+        return None
+    try:
+        words = shlex.split(run.replace("\\\n", " "), comments=True)
+    except ValueError:
+        return None
+    rest: List[str] = []
+    tasks: List[Tuple[str, str]] = []
+    it = iter(words)
+    for w in it:
+        if w in ("--task", "--serial"):
+            tasks.append((w, next(it, "")))
+        else:
+            rest.append(w)
+    return rest, tasks
+
+
+def step_test_files(step: Step) -> List[str]:
+    """Every test file a step runs: the first one of a plain step, one per task of a ci_parallel step."""
+    if step.kind != "run" or not step.run:
+        return []
+    parsed = parse_ci_parallel(step.run)
+    if parsed is None:
+        tf = step_test_file(step)
+        return [tf] if tf else []
+    return [m.group(1) for _, cmd in parsed[1] if (m := _TEST_FILE_RE.search(cmd))]
+
+
+def filter_ci_parallel(run: str, keep: Callable[[str], bool]) -> Optional[str]:
+    """Rebuild a ci_parallel step with only the tasks whose command satisfies ``keep``.
+
+    Returns None when no task remains. Tasks without a test file are always kept
+    by the caller's ``keep``; the runner's own options are preserved.
+    """
+    parsed = parse_ci_parallel(run)
+    assert parsed is not None
+    rest, tasks = parsed
+    kept = [(f, c) for f, c in tasks if keep(c)]
+    if not kept:
+        return None
+    return shlex.join(rest + [w for f, c in kept for w in (f, c)])
 
 
 # --------------------------------------------------------------------------
@@ -1125,16 +1178,30 @@ class Executor:
                                   allow_sudo=self.opts.allow_sudo)
         script_path = job_dir / f"{step.index:02d}.sh"
         script_path.write_text(script)
-        reps = 1
-        tf = step_test_file(step)
-        if self.opts.repeat > 1 and tf and (workspace / tf).is_file():
-            if re.search(self.opts.repeat_match, (workspace / tf).read_text(errors="replace")):
-                reps = self.opts.repeat
+        def repeatable(test_file: Optional[str]) -> bool:
+            return bool(test_file and (workspace / test_file).is_file() and re.search(
+                self.opts.repeat_match, (workspace / test_file).read_text(errors="replace")))
+
+        # --repeat reruns a step whose test file matches repeat_match. A ci_parallel
+        # pool is run once as written, then only its matching tasks are rerun.
+        scripts = [script_path]
+        if self.opts.repeat > 1 and step.run and parse_ci_parallel(step.run) is not None:
+            sub = filter_ci_parallel(step.run, lambda cmd: repeatable(
+                (m.group(1) if (m := _TEST_FILE_RE.search(cmd)) else None)))
+            if sub is not None:
+                sub_path = job_dir / f"{step.index:02d}-repeat.sh"
+                sub_path.write_text(transform_script(
+                    sub, cplan, runtime=runtime, host=self.opts.host, bind=self.opts.bind,
+                    allow_sudo=self.opts.allow_sudo))
+                scripts += [sub_path] * (self.opts.repeat - 1)
+        elif self.opts.repeat > 1 and repeatable(step_test_file(step)):
+            scripts = [script_path] * self.opts.repeat
+        reps = len(scripts)
         attempts: List[int] = []
         timeout = self.opts.step_timeout
         marker = Path(senv["PRESUBMIT_SUDO_MARKER"])
-        for _ in range(reps):
-            rc = self.runner.run(["bash", "-e", str(script_path)], env=senv, cwd=str(workspace), log_path=log,
+        for run_script in scripts:
+            rc = self.runner.run(["bash", "-e", str(run_script)], env=senv, cwd=str(workspace), log_path=log,
                                  timeout=timeout)
             attempts.append(rc)
             if marker.exists():
@@ -1457,8 +1524,8 @@ def _fast_plan(ex: Executor, repo: Path, jobs: List[Job], files: Sequence[str], 
             ex.opts.substitute_python = sys.executable
         notes.append(f"no local python for {[j.python_version for j in sqlite_rows]}; "
                      f"fast tier substitutes {ex.opts.substitute_python}")
-    test_steps = {s.index: step_test_file(s) for s in chosen.steps}
-    test_files = sorted({t for t in test_steps.values() if t})
+    test_steps = {s.index: step_test_files(s) for s in chosen.steps}
+    test_files = sorted({t for ts in test_steps.values() for t in ts})
     for core in FAST_CORE_TESTS:
         if core not in test_files:
             raise PlanError(f"fast-tier core test {core} is no longer a step of the sqlite job")
@@ -1478,7 +1545,17 @@ def _fast_plan(ex: Executor, repo: Path, jobs: List[Job], files: Sequence[str], 
     modules = [p for p in listing.split("\0") if p.endswith(".py") and "/" not in p]
     affected, why = affected_tests(test_files, files, classifier, read_source, modules)
     run_tests = affected | set(FAST_CORE_TESTS)
-    sel = {s.index for s in chosen.steps if test_steps[s.index] is None or test_steps[s.index] in run_tests}
+    sel = {s.index for s in chosen.steps if not test_steps[s.index] or any(t in run_tests for t in test_steps[s.index])}
+
+    def narrow(step: Step) -> Step:
+        """A ci_parallel step keeps only the tasks of affected test files (others always stay)."""
+        if step.index not in sel or step.run is None or parse_ci_parallel(step.run) is None:
+            return step
+        run = filter_ci_parallel(
+            step.run, lambda cmd: (m := _TEST_FILE_RE.search(cmd)) is None or m.group(1) in run_tests)
+        return dataclasses.replace(step, run=run if run is not None else step.run)
+
+    chosen = dataclasses.replace(chosen, steps=[narrow(s) for s in chosen.steps])
     # Synthetic preflight (fast tier only): byte-compile every tracked Python
     # file and import each local module that some test file references.
     all_py = [p for p in listing.split("\0") if p.endswith(".py")]

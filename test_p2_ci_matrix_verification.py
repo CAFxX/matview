@@ -1708,6 +1708,95 @@ class TestMatviewSyncSharding(unittest.TestCase):
                 parse_suite_selection(bad)
 
 
+def mutation_shard_errors(workflow: Dict[str, Any]) -> List[str]:
+    """Every job that runs mutation_testing.py runs the whole catalogue exactly once.
+
+    Either one unsharded call (optionally ``--jobs N``) or ``--shard i/n`` calls
+    for one n that cover i = 0..n-1 exactly once; ``NAME`` selections, ``--list``
+    and mixing sharded with unsharded calls are errors in the gate.
+    """
+    errors: List[str] = []
+    for jid, job in (workflow.get("jobs") or {}).items():
+        calls: List[str] = []
+        for step in job.get("steps") or []:
+            calls += re.findall(r"mutation_testing\.py((?: [^\s\"\\]+)*)", str(step.get("run") or ""))
+        if not calls:
+            continue
+        shards: List[tuple] = []
+        plain = 0
+        for call in calls:
+            m = re.search(r"--shard (\d+)/(\d+)", call)
+            if m:
+                shards.append((int(m.group(1)), int(m.group(2))))
+                rest = call.replace(m.group(0), "")
+            else:
+                plain += 1
+                rest = call
+            if re.sub(r"--jobs \d+", "", rest).strip():
+                errors.append(f"{jid}: unexpected mutation_testing.py arguments {call!r}")
+        if shards and plain:
+            errors.append(f"{jid}: mutation_testing.py runs both sharded and unsharded")
+        if not shards and plain != 1:
+            errors.append(f"{jid}: unsharded mutation_testing.py runs {plain} times (must be exactly once)")
+        if shards:
+            counts = {n for _, n in shards}
+            if len(counts) != 1:
+                errors.append(f"{jid}: mutation shards with several shard counts {sorted(counts)}")
+            else:
+                n = counts.pop()
+                if sorted(i for i, _ in shards) != list(range(n)):
+                    errors.append(f"{jid}: mutation shards of /{n} are {sorted(i for i, _ in shards)}, not 0..{n - 1}")
+    return errors
+
+
+class TestMutationSharding(unittest.TestCase):
+    """CI runs the curated mutants as parallel shards: no mutant lost or doubled."""
+
+    def test_ci_runs_every_mutant_exactly_once(self) -> None:
+        wf = _all_workflows()["ci.yml"]
+        self.assertEqual(mutation_shard_errors(wf), [])
+        runs = [str(st.get("run") or "") for st in wf["jobs"]["sqlite"]["steps"]]
+        self.assertTrue(any("mutation_testing.py" in r for r in runs), "the sqlite job must run mutation_testing.py")
+
+    def test_shard_check_detects_missing_doubled_and_mixed_shards(self) -> None:
+        def wf(*runs: str) -> Dict[str, Any]:
+            return {"jobs": {"j": {"steps": [{"run": r} for r in runs]}}}
+
+        ok = wf('x --task "python3 mutation_testing.py --shard 0/2" --task "python3 mutation_testing.py --shard 1/2"')
+        self.assertEqual(mutation_shard_errors(ok), [])
+        self.assertEqual(mutation_shard_errors(wf("python3 mutation_testing.py --jobs 4")), [])
+        self.assertTrue(any("not 0..1" in e for e in mutation_shard_errors(
+            wf('x --task "python3 mutation_testing.py --shard 0/2"'))))
+        self.assertTrue(any("not 0..1" in e for e in mutation_shard_errors(
+            wf('x --task "python3 mutation_testing.py --shard 0/2" --task "python3 mutation_testing.py --shard 0/2"'))))
+        self.assertTrue(any("several shard counts" in e for e in mutation_shard_errors(
+            wf('x --task "python3 mutation_testing.py --shard 0/2" --task "python3 mutation_testing.py --shard 1/3"'))))
+        self.assertTrue(any("both sharded and unsharded" in e for e in mutation_shard_errors(
+            wf("python3 mutation_testing.py", "python3 mutation_testing.py --shard 0/1"))))
+        self.assertTrue(any("must be exactly once" in e for e in mutation_shard_errors(
+            wf("python3 mutation_testing.py", "python3 mutation_testing.py"))))
+        self.assertTrue(any("unexpected" in e for e in mutation_shard_errors(
+            wf("python3 mutation_testing.py some-mutant-name"))))
+
+    def test_shards_partition_the_catalogue_and_keep_targets_together(self) -> None:
+        import mutation_testing as mt
+
+        names = sorted(m.name for m in mt.MUTANTS)
+        for n in (1, 2, 4, 5, 8):
+            shards = [mt.shard_of(mt.MUTANTS, i, n) for i in range(n)]
+            self.assertEqual(sorted(m.name for sh in shards for m in sh), names, f"{n} shards")
+            owner = {}
+            for i, sh in enumerate(shards):
+                for m in sh:
+                    self.assertEqual(owner.setdefault(m.target_test, i), i, "a target's mutants split across shards")
+            sizes = [len(sh) for sh in shards]
+            self.assertLessEqual(max(sizes) - min(sizes), 12, f"{n} shards are unbalanced: {sizes}")
+        for bad in ("2/2", "1", "a/b", "-1/2", "0/0"):
+            with self.assertRaises(Exception):
+                mt._parse_shard(bad)
+        self.assertEqual(mt._parse_shard("1/3"), (1, 3))
+
+
 class TestCiParallelRunner(unittest.TestCase):
     """scripts/ci_parallel.py: failures propagate, tasks are never retried, setup retries are bounded."""
 
@@ -1720,7 +1809,10 @@ class TestCiParallelRunner(unittest.TestCase):
 
     def _main(self, *args: str) -> Tuple[int, str]:
         buf = io.StringIO()
-        env = {k: v for k, v in os.environ.items() if k not in ("POSTGRES_DSN", "MYSQL_DSN", "GITHUB_ACTIONS")}
+        # Hermetic: this test module itself runs as a task of a ci_parallel pool in CI,
+        # which sets MATVIEW_FUZZ_MANIFEST; the runner under test must derive its own.
+        hidden = ("POSTGRES_DSN", "MYSQL_DSN", "GITHUB_ACTIONS", "MATVIEW_FUZZ_MANIFEST")
+        env = {k: v for k, v in os.environ.items() if k not in hidden}
         with patch.dict(os.environ, env, clear=True), patch("sys.stdout", buf):
             rc = self.cp.main(list(args))
         return rc, buf.getvalue()

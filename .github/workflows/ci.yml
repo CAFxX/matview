@@ -110,7 +110,12 @@ name: CI — Multi-Engine Materialized View Tests
 # on the job's server (created and dropped by the runner; the step DSN names
 # only the server), its own TMPDIR and its own fuzz manifest. Modules that use
 # threads, lock waits, server-wide caches or timing assertions run --serial,
-# alone, after the parallel phase. The runner never retries a task; it retries
+# alone, after the parallel phase. The sqlite job (both Python cells) runs one
+# pool of every independent test module, the five test_matview_sync.py shards and
+# six mutation_testing.py --shard i/6 tasks (shards partition the curated mutants,
+# each target test's baseline runs once); its modules with threads or timing
+# assertions stay separate steps after the pool, and test_presubmit.py,
+# pyright and the runtime-boundary/regex guards stay separate steps. The runner never retries a task; it retries
 # only its own database create/drop on transient errors. The mysql and
 # mysql-compat jobs stay serial until their server memory is bounded: one
 # full-suite fuzz batch spikes MySQL/MariaDB memory by ~4 GB and the server's
@@ -272,18 +277,68 @@ jobs:
       - name: Guard against regex SQL parsing (ratchet allowlist)
         run: python3 test_no_regex_sql_parsing.py
 
-      - name: Run full test suite (SQLite + cross-dialect transpiled suites) in parallel shards
+      - name: Run the full test suite, curated mutation sensitivity and the offline test modules in parallel (one TMPDIR per task)
         env:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
           python3 scripts/ci_parallel.py --jobs 4 \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 mutation_testing.py --shard 0/6" \
+            --task "python3 mutation_testing.py --shard 1/6" \
+            --task "python3 mutation_testing.py --shard 2/6" \
+            --task "python3 mutation_testing.py --shard 3/6" \
+            --task "python3 mutation_testing.py --shard 4/6" \
+            --task "python3 mutation_testing.py --shard 5/6" \
             --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
-      - name: Verify curated mutation sensitivity
-        run: python3 mutation_testing.py
+            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_sqlite_exact_float_aggregates.py" \
+            --task "python3 test_native_result_types.py" \
+            --task "python3 test_p1_static_typing_gate.py" \
+            --task "python3 test_native_statistical_aggregates.py" \
+            --task "python3 test_readme_examples.py" \
+            --task "python3 test_sqlite_distinct_filtered_aggregates.py" \
+            --task "python3 test_p1_engine_codegen.py" \
+            --task "python3 test_pgmy_exact_float_aggregates.py" \
+            --task "python3 test_group_key_collation.py" \
+            --task "python3 test_oracle_adversarial_boundaries.py" \
+            --task "pytest -v test_p1_hypothesis_stateful.py" \
+            --task "python3 test_p1_manager_safety.py" \
+            --task "pytest -v -rxXs test_native_dml_interactions.py" \
+            --task "python3 test_sqlite_strict_sources.py" \
+            --task "python3 test_strength_reporting.py" \
+            --task "python3 test_unrecognized_aggregates.py" \
+            --task "python3 test_sql_layout.py" \
+            --task "python3 test_p1_sqlglot_builders.py" \
+            --task "python3 test_p1_modular_package.py" \
+            --task "python3 test_p0_backfill_watermark_safety.py" \
+            --task "python3 test_query_ast_fuzzer.py" \
+            --task "python3 test_p2_window_partition_scoping.py" \
+            --task "python3 test_minmax_group_arg_index.py" \
+            --task "python3 test_query_ast_materialization.py" \
+            --task "python3 test_sql_construct_showcase.py" \
+            --task "python3 test_sqlite_writer_connections.py" \
+            --task "python3 test_p1_sqlalchemy_integration.py" \
+            --task "python3 test_cli_diff.py" \
+            --task "python3 test_p1_pg_transition_vectorization.py" \
+            --task "python3 test_p2_index_intelligence.py" \
+            --task "python3 test_sqlite_strict_diagnostics.py" \
+            --task "python3 test_p1_quote_identifiers.py" \
+            --task "python3 test_p1_expr_storage_types.py" \
+            --task "python3 test_p0_pk_swap_and_collation.py" \
+            --task "python3 test_p0_compiler_alias_aux_pk_safety.py" \
+            --task "python3 test_sqlite_strict_integer_aggregates.py" \
+            --task "python3 test_oracle_mutation_sensitivity.py" \
+            --task "python3 test_native_function_classification.py" \
+            --task "python3 test_p1_dialect_parsing.py" \
+            --task "python3 test_p1_jinja2_templates.py" \
+            --task "python3 test_p1_user_view_indexes.py" \
+            --task "python3 test_sqlite_table_shapes.py" \
+            --task "python3 test_p1_packaging_version.py" \
+            --task "python3 test_docker_test_env.py" \
+            --task "python3 -m unittest -v test_schema_graph_minimizer"
+
       - name: Archive fuzz campaign manifest
         if: always()
         uses: actions/upload-artifact@v4
@@ -296,26 +351,11 @@ jobs:
       - name: Test independent-session backfill concurrency
         run: python3 test_concurrent_backfill.py
 
-      - name: Test PostgreSQL result-type plan guards (offline)
-        run: python3 test_native_result_types.py
-
-      - name: Test VAR/STDDEV result representation plan guards (offline)
-        run: python3 test_native_statistical_aggregates.py
-
       - name: Test AVG maintenance exactness and concurrency contract
         run: python3 test_avg_concurrent_maintenance.py
 
       - name: Differentially test native bulk statements (SQLite)
         run: pytest -v -rxXs test_native_bulk_statements.py
-
-      - name: Differentially test the DML and trigger interaction matrix (SQLite)
-        run: pytest -v -rxXs test_native_dml_interactions.py
-
-      - name: Test differential-oracle mutation sensitivity
-        run: python3 test_oracle_mutation_sensitivity.py
-
-      - name: Test SQLite writer-connection initializer (REPLACE maintenance)
-        run: python3 test_sqlite_writer_connections.py
 
       - name: Test atomic MV replacement (SQLite)
         run: python3 test_registration_replacement.py
@@ -326,137 +366,17 @@ jobs:
       - name: Test fail-closed bulk_changes transaction ownership (SQLite)
         run: python3 test_bulk_changes_safety.py
 
-      - name: Test recursive SELECT AST generator
-        run: python3 test_query_ast_fuzzer.py
-
-      - name: Differentially test generated SELECT materialized views
-        run: python3 test_query_ast_materialization.py
-
-      - name: Test schema graph counterexample shrinking
-        run: python3 -m unittest -v test_schema_graph_minimizer
-
-      - name: Report test strength and honest coverage statistics
-        run: python3 test_strength_reporting.py
-
-      - name: Test differential oracle adversarial boundaries
-        run: python3 test_oracle_adversarial_boundaries.py
-
-      - name: Test STRICT-aware SQLite diagnostics, introspection and drift (skips below SQLite 3.37)
-        run: python3 test_sqlite_strict_diagnostics.py
-
-      - name: Test exact SQLite SUM/TOTAL/AVG maintenance (no tolerance)
-        run: python3 test_sqlite_exact_float_aggregates.py
-
-      - name: Test SQLite STRICT integer aggregate counter elision and exact fallback
-        run: python3 test_sqlite_strict_integer_aggregates.py
-
-      - name: Differentially test STRICT SQLite source tables (skips below SQLite 3.37)
-        run: python3 test_sqlite_strict_sources.py
-
-      - name: Test group keys follow the column collation (SQLite NOCASE/RTRIM/BINARY)
-        run: python3 test_group_key_collation.py
-
-      - name: Test SQLite table shapes (WITHOUT ROWID rule, opt-in STRICT backing)
-        run: python3 test_sqlite_table_shapes.py
-
-      - name: Test SQLite DISTINCT/FILTER VAR/STDDEV/BIT/BOOL against the original view (no tolerance)
-        run: python3 test_sqlite_distinct_filtered_aggregates.py
-
-      - name: Test PostgreSQL/MySQL order-sensitive aggregate SQL-shape guards (offline)
-        run: python3 test_pgmy_exact_float_aggregates.py
-
-      - name: Test MIN/MAX (group, arg) index recommendation (SQLite + offline)
-        run: python3 test_minmax_group_arg_index.py
-
-      - name: Test exact routing of aggregates without an algebraic rule (SQLite + offline)
-        run: python3 test_unrecognized_aggregates.py
-
-      - name: Test catalog classification of user-defined functions (SQLite)
-        run: python3 test_native_function_classification.py
-
       - name: Test bulk_changes atomic shadow swap and trigger isolation
         run: python3 test_p0_bulk_changes_isolation.py
 
-      - name: Test PK swap data loss prevention and MySQL collation safety
-        run: python3 test_p0_pk_swap_and_collation.py
-
-      - name: Test backfill watermark safety and trigger coverage
-        run: python3 test_p0_backfill_watermark_safety.py
-
-      - name: Test compiler alias, aux type, and PK NULL safety
-        run: python3 test_p0_compiler_alias_aux_pk_safety.py
-
-      - name: Test dialect-aware SQLGlot AST parsing
-        run: python3 test_p1_dialect_parsing.py
-
-      - name: Verify Docker test environment and configuration
-        run: python3 test_docker_test_env.py
-
-      - name: Execute README examples and check its links and CI matrix
-        run: python3 test_readme_examples.py
-
-      - name: Check the generated SQL construct showcase and run its examples
-        run: python3 test_sql_construct_showcase.py
-
-      - name: Check that the SQL layout only changes whitespace
-        run: python3 test_sql_layout.py
-
-      - name: Test matview diff CLI command & compilation plan diagnostics
-        run: python3 test_cli_diff.py
-
       - name: Test guarded materialized-view drop (API and CLI)
         run: python3 test_drop_view.py
-
-      - name: Test standardized engine version parsing with packaging
-        run: python3 test_p1_packaging_version.py
-
-      - name: Test manager cursor leak and rollback safety
-        run: python3 test_p1_manager_safety.py
-
-      - name: Test engine and version-specific optimal codegen
-        run: python3 test_p1_engine_codegen.py
-
-      - name: Test stateful property-based fuzzing and shrinking (Hypothesis + pytest)
-        run: pytest -v test_p1_hypothesis_stateful.py
-
-      - name: Test quoting SQL reserved keyword identifiers across DDL and triggers
-        run: python3 test_p1_quote_identifiers.py
-
-      - name: Test PostgreSQL statement transition-table vectorization
-        run: python3 test_p1_pg_transition_vectorization.py
-
-      - name: Test dialect-aware AST expression storage type inference
-        run: python3 test_p1_expr_storage_types.py
-
-      - name: Test sqlglot.exp AST SQL builder helpers
-        run: python3 test_p1_sqlglot_builders.py
-
-      - name: Test Jinja2 procedural trigger and backfill templates
-        run: python3 test_p1_jinja2_templates.py
-
-      - name: Test SQLAlchemy unified connectivity and schema introspection
-        run: python3 test_p1_sqlalchemy_integration.py
-
-      - name: Test modular matview package and immutable IR compilation
-        run: python3 test_p1_modular_package.py
 
       - name: Verify CI matrix definitions and engine verification
         run: python3 test_p2_ci_matrix_verification.py
 
       - name: Test the local presubmit gate derived from this workflow
         run: python3 scripts/test_presubmit.py
-
-      - name: Test the pyright gate configuration, mixin contract, and fault detection
-        run: python3 test_p1_static_typing_gate.py
-
-      - name: Test user-declared view indexes (CREATE INDEX and indexes=)
-        run: python3 test_p1_user_view_indexes.py
-
-      - name: Test P2 base index introspection, recommendations, and auto-indexes
-        run: python3 test_p2_index_intelligence.py
-
-      - name: Test P2 partition-scoped Tier 2 window maintenance
-        run: python3 test_p2_window_partition_scoping.py
 
   # One representative build per distinct SQLite-compatible implementation.
   sqlite-compat:
