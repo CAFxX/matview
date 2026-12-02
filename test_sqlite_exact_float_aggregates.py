@@ -13,6 +13,13 @@ depends on values that were added and later removed (1e16 + 1.5 - 1e16 == 2.0),
 so it is not equivalent to the native aggregate. Regression origin: CI fuzz
 seed 1586782166 scenario 3 (BIGINT column holding REAL 0.6 after an UPDATE;
 SUM 7.000000000000007 vs 7 after deleting the REAL rows).
+
+Every source table here is non-STRICT, so no SUM/AVG/TOTAL argument is provably
+INTEGER and each view is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED; the
+provability boundary is asserted in test_sqlite_strict_sources.py and
+test_float_refresh_fail_closed.py). This module tests the maintenance itself, so
+every install opts in explicitly with FLOAT_REASSOCIATION_ALLOWED (the strategy
+it always tested) and still compares exactly against the live view.
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ import unittest
 from typing import Any, List, Optional, Sequence, Tuple
 
 from matview import install_materialized_view_sqlite
+from matview.diagnostics import DiagnosedRefusal
 from matview.manager import MaterializedViewManager
 
 
@@ -47,9 +55,13 @@ def _same_rows(mv: Sequence[Sequence[Any]], live: Sequence[Sequence[Any]]) -> bo
     return all(len(x) == len(y) and all(_same_value(p, q) for p, q in zip(x, y)) for x, y in zip(a, b))
 
 
+OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
+
+
 def _install(conn: sqlite3.Connection, name: str, select_sql: str, schema: str, **kw: Any) -> None:
     # The manager refuses to commit caller-owned work: commit the fixture rows first.
     conn.commit()
+    kw["accept_limitations"] = tuple(dict.fromkeys(tuple(kw.get("accept_limitations") or ()) + OPT_IN))
     install_materialized_view_sqlite(conn, f"CREATE VIEW {name} AS {select_sql};", schema_sql=schema, **kw)
 
 
@@ -451,7 +463,10 @@ class TestIntegerOverflow(ExactAssertions):
         view = "SELECT g, SUM(x) AS s, AVG(x) AS a, COUNT(*) AS n FROM t GROUP BY g"
         conn = sqlite3.connect(":memory:", isolation_level=None)
         conn.execute(schema)
-        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        # Not provably INTEGER (non-STRICT BIGINT can hold REAL): refused by default.
+        with self.assertRaises(DiagnosedRefusal):
+            install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema, accept_limitations=OPT_IN)
         conn.execute("INSERT INTO t VALUES (1, 1, ?), (2, 2, 7)", (2**62,))
         self.assertEqual(self.assertSameOutcome(conn, "v", view)[0], "rows")
         conn.execute("INSERT INTO t VALUES (3, 1, ?)", (2**62,))  # must not raise
@@ -498,7 +513,7 @@ class TestIntegerOverflow(ExactAssertions):
         view = "SELECT SUM(x) AS s, TOTAL(x) AS tt FROM t"
         conn = sqlite3.connect(":memory:", isolation_level=None)
         conn.execute(schema)
-        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema, accept_limitations=OPT_IN)
         conn.execute("INSERT INTO t VALUES (1, ?)", (M64 - 3,))
         before = self.assertSameOutcome(conn, "v", view)
         conn.execute("BEGIN")
@@ -523,7 +538,7 @@ class TestIntegerOverflow(ExactAssertions):
             setup.execute("PRAGMA journal_mode=WAL")
             setup.execute(schema)
             setup.execute("INSERT INTO t VALUES (1, 1, ?)", (M64,))
-            install_materialized_view_sqlite(setup, f"CREATE VIEW v AS {view};", schema_sql=schema)
+            install_materialized_view_sqlite(setup, f"CREATE VIEW v AS {view};", schema_sql=schema, accept_limitations=OPT_IN)
             reader = sqlite3.connect(path, isolation_level=None)
             writer = MaterializedViewManager.configure_sqlite_connection(
                 sqlite3.connect(path, isolation_level=None, timeout=10))
@@ -1071,8 +1086,12 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
         "v_join": "SELECT p.g AS g, SUM(o.x) AS s FROM o JOIN p ON o.pid = p.pid GROUP BY p.g",
     }
 
-    def _old_install(self) -> Tuple[sqlite3.Connection, dict]:
+    def _old_install(self, opted_in: bool = True) -> Tuple[sqlite3.Connection, dict]:
+        """`opted_in`: the catalog records FLOAT_REASSOCIATION_ALLOWED for each view (the views SUM REAL
+        columns of non-STRICT tables, refused without it), as an install made with the opt-in would."""
         import json
+
+        from matview.manager import _definition_digest, _stored_select_sql
 
         with open(self.FIXTURE, encoding="utf-8") as fh:
             fx = json.load(fh)
@@ -1089,6 +1108,13 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
             f"INSERT INTO __matview_catalog ({', '.join(fx['catalog_cols'])}) VALUES ({', '.join('?' for _ in fx['catalog_cols'])})",
             [tuple(r) for r in fx["catalog"]],
         )
+        if opted_in:
+            for name, view_sql in conn.execute("SELECT view_name, view_sql FROM __matview_catalog").fetchall():
+                accepted = {"definition": _definition_digest(_stored_select_sql(view_sql)), "codes": list(OPT_IN)}
+                conn.execute(
+                    "UPDATE __matview_catalog SET accepted_limitations_json = ? WHERE view_name = ?",
+                    (json.dumps(accepted), name),
+                )
         conn.commit()
         return conn, fx
 
@@ -1108,7 +1134,7 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
         self._drift(conn)
         # The old triggers really drift (sanity check of the fixture).
         self.assertEqual(conn.execute("SELECT s FROM v_single").fetchone()[0], 2)
-        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=OPT_IN)
         self.assertEqual(mgr.repair_view(), {"v_single": "rebuilt", "v_join": "rebuilt"})
         for name, view in self.VIEWS.items():
             self.assertViewExact(conn, name, view, f"{name} after repair")
@@ -1124,7 +1150,7 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
         from matview import Dialect
 
         conn, _ = self._old_install()
-        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=OPT_IN)
         for name, view in self.VIEWS.items():
             mgr.register_view(f"CREATE VIEW {name} AS {view};")
         cols = [r[1] for r in conn.execute("PRAGMA table_info(__matview_store_v_single)")]
@@ -1137,9 +1163,15 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
         from matview.manager import MaterializedViewManager
         from matview import Dialect
 
+        # Without a stored opt-in the definitions no longer compile (refused by default), whatever the
+        # manager's own accept_limitations: reported invalid, not silently relaxed.
+        conn, _ = self._old_install(opted_in=False)
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=OPT_IN)
+        self.assertEqual(mgr.check_schema_drift(), {"v_single": "invalid", "v_join": "invalid"})
+        conn.close()
         conn, _ = self._old_install()
         self._drift(conn)
-        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=OPT_IN)
         self.assertEqual(mgr.check_schema_drift(), {"v_single": "drifted", "v_join": "drifted"})
         result = mgr.sync_views([f"CREATE VIEW {name} AS {view};" for name, view in self.VIEWS.items()])
         self.assertEqual(result, {"v_single": "updated", "v_join": "updated"})
@@ -1172,7 +1204,7 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
             plan = real_generate(*args, **kwargs)
             return patch_plan(plan) if patch_plan else plan
 
-        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=OPT_IN)
         with mock.patch.object(manager_mod, "generate_materialized_view", generate), mock.patch.object(
             manager_mod, "MATVIEW_GENERATOR_VERSION", generator_version or manager_mod.MATVIEW_GENERATOR_VERSION
         ):
@@ -1218,7 +1250,8 @@ class TestPerformanceSurface(unittest.TestCase):
         conn = sqlite3.connect(":memory:")
         conn.executescript("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, x REAL);")
         plan = generate_materialized_view(
-            introspect_sqlite_schemas(conn), "CREATE VIEW v AS SELECT g, SUM(x) AS s FROM t GROUP BY g;", dialect="sqlite"
+            introspect_sqlite_schemas(conn), "CREATE VIEW v AS SELECT g, SUM(x) AS s FROM t GROUP BY g;", dialect="sqlite",
+            accept_limitations=OPT_IN,
         )
         self.assertIn("CREATE INDEX __matview_base_idx_t__g ON t (g);", plan.recommended_base_indexes)
         notes = plan.diagnostics.details["performance_notes"]
@@ -1515,9 +1548,16 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
         conn.create_function("boom", 1, boom)
         conn.execute("INSERT INTO t VALUES (1, 1), (2, 2)")
         conn.commit()
-        mgr = MaterializedViewManager(conn)
+        view = "CREATE VIEW v_ovf AS SELECT g, SUM(x) AS s FROM (SELECT boom(x) AS g, x FROM t) GROUP BY g;"
+        # SUM over a non-STRICT column can see REAL values: refused by default
+        # (before any population); the population failure is tested under the opt-in.
+        from matview.diagnostics import DiagnosedRefusal
+
+        with self.assertRaises(DiagnosedRefusal):
+            MaterializedViewManager(conn).register_view(view)
+        mgr = MaterializedViewManager(conn, accept_limitations=OPT_IN)
         with self.assertRaisesRegex(sqlite3.OperationalError, "user-defined function raised exception"):
-            mgr.register_view("CREATE VIEW v_ovf AS SELECT g, SUM(x) AS s FROM (SELECT boom(x) AS g, x FROM t) GROUP BY g;")
+            mgr.register_view(view)
         objs = conn.execute(
             "SELECT type, name FROM sqlite_master "
             "WHERE name LIKE '%v_ovf%' OR name LIKE '__matview_trg_%' OR name LIKE '__matview_store_%'"

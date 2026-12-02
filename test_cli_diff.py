@@ -36,6 +36,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from typing import Dict
 
 import matview_sync as mv
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     Dialect,
     EngineLimitationError,
@@ -77,7 +78,17 @@ class TestPlanDiagnostics(unittest.TestCase):
             "SELECT customer_id, COUNT(*) AS cnt, SUM(amount) AS total_amt "
             "FROM orders GROUP BY customer_id;"
         )
-        plan = generate_materialized_view(self.schemas, view_sql, dialect=Dialect.SQLITE)
+        # SUM over a non-STRICT INT column is not provably INTEGER on SQLite:
+        # refused by default (ignore_limitations does not lift it).
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                generate_materialized_view(
+                    self.schemas, view_sql, dialect=Dialect.SQLITE, ignore_limitations=ignore,
+                )
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        plan = generate_materialized_view(
+            self.schemas, view_sql, dialect=Dialect.SQLITE, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+        )
         diag = plan.diagnostics
         self.assertIsNotNone(diag)
         self.assertIsInstance(diag, PlanDiagnostics)
@@ -98,7 +109,9 @@ class TestPlanDiagnostics(unittest.TestCase):
             "FROM customers c INNER JOIN orders o ON c.id = o.customer_id "
             "GROUP BY c.region;"
         )
-        plan = generate_materialized_view(self.schemas, view_sql, dialect=Dialect.SQLITE)
+        plan = generate_materialized_view(
+            self.schemas, view_sql, dialect=Dialect.SQLITE, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+        )
         diag = plan.diagnostics
         self.assertEqual(diag.strategy, "algebraic_delta")
         self.assertEqual(diag.tier, 1)
@@ -209,7 +222,9 @@ class TestPlanDiagnostics(unittest.TestCase):
             ") "
             "SELECT customer_id, region FROM complex_cte;"
         )
-        plan = generate_materialized_view(self.schemas, view_sql, dialect=Dialect.SQLITE)
+        plan = generate_materialized_view(
+            self.schemas, view_sql, dialect=Dialect.SQLITE, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+        )
         diag = plan.diagnostics
         self.assertEqual(diag.strategy, "atomic_query_sync")
         self.assertEqual(diag.tier, 3)
@@ -288,7 +303,10 @@ class TestMaterializedViewManagerDiff(unittest.TestCase):
         self.conn = sqlite3.connect(self.tmp.name)
         self.conn.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount INT);")
         self.conn.commit()
-        self.mgr = MaterializedViewManager(self.conn, dialect=Dialect.SQLITE)
+        # SUM(amount) views (non-STRICT INT) need the explicit SQLite opt-in.
+        self.mgr = MaterializedViewManager(
+            self.conn, dialect=Dialect.SQLITE, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+        )
 
     def tearDown(self) -> None:
         try:
@@ -480,9 +498,18 @@ class TestCLIDiffCommand(unittest.TestCase):
         cli_main(["--db", self.tmp.name, "--view", v_sql1, "--apply"])
 
         v_sql2 = "CREATE VIEW v_cli AS SELECT customer_id, COUNT(*) AS c, SUM(amount) AS s FROM orders GROUP BY customer_id;"
+        # Without the opt-in the SUM(amount) view is refused (exit code 2).
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            rc_refused = cli_main(["diff", "--db", self.tmp.name, "--view", v_sql2])
+        self.assertEqual(rc_refused, 2)
+        self.assertIn("ERROR: [FLOAT_PLAN_DEPENDENT_REFUSED] view v_cli: View 'v_cli' refused: SUM(amount)", err.getvalue())
+        self.assertIn("--accept-limitation FLOAT_REASSOCIATION_ALLOWED", err.getvalue())
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = cli_main(["diff", "--db", self.tmp.name, "--view", v_sql2])
+            rc = cli_main([
+                "diff", "--db", self.tmp.name, "--view", v_sql2,
+                "--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED",
+            ])
         self.assertEqual(rc, 0)
         out = buf.getvalue()
         self.assertIn("[REPLACE] v_cli", out)
@@ -704,16 +731,25 @@ class TestCLICompileLimitationContract(unittest.TestCase):
                     self.assertIn(code, str(lims[0].message))
 
     def test_unsupported_statistics_are_rejected_even_with_override(self) -> None:
-        for dialect, view, extras in (
-            ("sqlite", "CREATE VIEW v AS SELECT grp, VARIANCE(val) AS v FROM t GROUP BY grp;", ([], ["--ignore-limitations"])),
-            ("postgres:15", "CREATE VIEW v AS SELECT grp, STD(val) AS s FROM t GROUP BY grp;", ([], ["--ignore-limitations"])),
+        stat_unsupported = r"VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP"
+        mariadb_refusal = r"on MariaDB, whose result the materialized view cannot reproduce exactly"
+        for dialect, view, extras, expected in (
+            ("sqlite", "CREATE VIEW v AS SELECT grp, VARIANCE(val) AS v FROM t GROUP BY grp;", ([], ["--ignore-limitations"]),
+             stat_unsupported),
+            ("postgres:15", "CREATE VIEW v AS SELECT grp, STD(val) AS s FROM t GROUP BY grp;", ([], ["--ignore-limitations"]),
+             stat_unsupported),
             # MariaDB statistics it cannot reproduce exactly: the override (needed
             # for every MySQL-family view) must not get past the refusal.
+            # The override alone hits the default float refusal (either refusal
+            # is acceptable as long as the view is refused).
             ("mariadb:10.11", "CREATE VIEW v AS SELECT grp, VAR_SAMP(val) * 2 AS v2 FROM t GROUP BY grp;",
-             (["--ignore-limitations"],
-              # Past the order-sensitivity opt-in too: MariaDB's own refusal must hold.
-              ["--ignore-limitations", "--accept-limitation", "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",
-               "--accept-limitation", "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX"])),
+             (["--ignore-limitations"],), rf"{mariadb_refusal}|FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"),
+            ("mariadb:10.11", "CREATE VIEW v AS SELECT grp, VAR_SAMP(val) * 2 AS v2 FROM t GROUP BY grp;",
+             # Past either float opt-in too: MariaDB's own refusal must hold.
+             (["--ignore-limitations", "--accept-limitation", "FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"],
+              ["--ignore-limitations", "--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED",
+               "--accept-limitation", "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX"]),
+             mariadb_refusal),
         ):
             for extra in extras:
                 with self.subTest(dialect=dialect, extra=extra):
@@ -722,9 +758,10 @@ class TestCLICompileLimitationContract(unittest.TestCase):
                     )
                     self.assertEqual(rc, 2)
                     self.assertEqual(out, "")
-                    self.assertRegex(
-                        err, r"VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP|cannot reproduce exactly|ORDER_SENSITIVE_AGGREGATE"
-                    )
+                    self.assertRegex(err, expected)
+                    # Never a limitation refusal standing in for the
+                    # statistics refusal.
+                    self.assertNotIn("ORDER_SENSITIVE_AGGREGATE", err)
 
 
 if __name__ == "__main__":

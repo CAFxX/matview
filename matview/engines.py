@@ -692,7 +692,11 @@ class TransparencyLimitation:
 # ``--accept-limitation CODE``) overrides them; the global
 # ``ignore_limitations`` does not.
 PER_CODE_OPT_IN_LIMITATIONS = frozenset({
-    "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",
+    "FLOAT_REASSOCIATION_ALLOWED",
+    # Order-sensitive float aggregates by a full refresh of the original query:
+    # equal to a read of the live view at refresh time (a later plan change can
+    # change the live view without a write).
+    "FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED",
     # Element order of string/array/JSON aggregates without a total ORDER BY
     # (accepting it keeps the group-scoped recompute, announced as relaxed).
     "AGGREGATE_ORDER_NOT_REPRODUCIBLE",

@@ -45,8 +45,13 @@ from decimal import Decimal, getcontext
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from matview import MaterializedViewManager
-from matview.diagnostics import MatviewDiagnosticWarning, Strategy as DiagnosticStrategy
+from matview import EngineLimitationWarning, MaterializedViewManager
+from matview.diagnostics import (
+    FLOAT_PLAN_DEPENDENT_REFUSED,
+    DiagnosedRefusal,
+    MatviewDiagnosticWarning,
+    Strategy as DiagnosticStrategy,
+)
 from matview_sync import Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError
 
 def _connect() -> Any:
@@ -78,6 +83,11 @@ CREATE TABLE t (
 );
 CREATE TABLE tc (id INTEGER PRIMARY KEY, g TEXT, x REAL);
 """
+
+# VAR_*/STDDEV_* (any argument) and SUM/AVG/TOTAL over a non-STRICT column are refused by default
+# (FLOAT_PLAN_DEPENDENT_REFUSED, asserted in test_default_refuses_float_plan_dependent_aggregates).
+# The maintenance tests here opt in explicitly to the strategy they always tested and stay exact.
+OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
 
 
 def _same_value(a: Any, b: Any) -> bool:
@@ -372,13 +382,21 @@ class _Env:
         self.diagnostics: List[Any] = []
 
     def register(self) -> None:
-        """Register every view; the announced diagnostics are collected, not printed."""
+        """Register every view; the announced diagnostics are collected, not printed. The only other
+        warning allowed is the announcement of the explicit float opt-in (EngineLimitationWarning)."""
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             for name, select_sql in self.views.items():
-                self.plans[name] = self.mgr.register_view(f"CREATE VIEW {name} AS {select_sql};")
+                self.plans[name] = self.mgr.register_view(f"CREATE VIEW {name} AS {select_sql};", accept_limitations=OPT_IN)
         self.diagnostics = [w.message.diagnostic for w in caught if isinstance(w.message, MatviewDiagnosticWarning)]
-        other = [w for w in caught if not isinstance(w.message, MatviewDiagnosticWarning)]
+        other = [
+            w for w in caught
+            if not isinstance(w.message, MatviewDiagnosticWarning)
+            and not (
+                isinstance(w.message, EngineLimitationWarning)
+                and "with accept_limitations: [FLOAT_REASSOCIATION_ALLOWED]" in str(w.message)
+            )
+        ]
         assert not other, [str(w.message) for w in other]
 
     def close(self) -> None:
@@ -435,7 +453,10 @@ class TestSumOverflowOnTheDriverUnderTest(unittest.TestCase):
 
         conn.execute(schema)
         conn.commit()
-        MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};")
+        # Not provably INTEGER (non-STRICT column): refused by default, then opted in.
+        with self.assertRaises(DiagnosedRefusal):
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};", ignore_limitations=True)
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};", accept_limitations=OPT_IN)
         m64 = 2**63 - 1
         for sql, expected in (
             (f"INSERT INTO t VALUES (1, 1, {m64}), (2, 2, 7)", "rows"),
@@ -686,7 +707,7 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", MatviewDiagnosticWarning)
                 for name, sel in views.items():
-                    mgr.register_view(f"CREATE VIEW {name} AS {sel};")
+                    mgr.register_view(f"CREATE VIEW {name} AS {sel};", accept_limitations=OPT_IN)
 
             def check(step: str) -> None:
                 for name, sel in views.items():
@@ -725,9 +746,12 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
                 "SELECT id, VAR_POP(x) OVER (PARTITION BY g) AS r FROM oa",
                 "SELECT id, BIT_XOR(x) OVER (PARTITION BY g) AS r FROM oa",
             ]
+            # (with the float opt-in, so the refusal is the OLD/NEW or window one, not the float one)
             for sel in refused:
-                with self.assertRaises(UnsupportedMaterializedViewError, msg=sel):
-                    mgr.register_view(f"CREATE VIEW v_refused AS {sel};")
+                with self.assertRaises(UnsupportedMaterializedViewError, msg=sel) as ctx:
+                    mgr.register_view(f"CREATE VIEW v_refused AS {sel};", accept_limitations=OPT_IN)
+                self.assertNotEqual(getattr(ctx.exception, "diagnostic", None) and ctx.exception.diagnostic.code,
+                                    FLOAT_PLAN_DEPENDENT_REFUSED, sel)
             # A base table literally named old/new (any case, any quoting) is refused too.
             for tname in ('"old"', "New", '"NEW"', "`old`"):
                 mv.execute(f"CREATE TABLE {tname} (id INTEGER PRIMARY KEY, g INTEGER, x INTEGER)")
@@ -738,7 +762,7 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
                     f"SELECT a.g, COUNT(*) AS c FROM oa AS a JOIN {tname} AS o ON o.id = a.id GROUP BY a.g",
                 ):
                     with self.assertRaises(UnsupportedMaterializedViewError, msg=sel):
-                        mgr.register_view(f"CREATE VIEW v_refused AS {sel};")
+                        mgr.register_view(f"CREATE VIEW v_refused AS {sel};", accept_limitations=OPT_IN)
                 mv.execute(f"DROP TABLE {tname}")
                 mv.commit()
         finally:
@@ -792,7 +816,9 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     for name, select_sql in views.items():
-                        env.mgr.register_view(f"CREATE VIEW {name} AS {select_sql};", incremental_backfill=True)
+                        env.mgr.register_view(
+                            f"CREATE VIEW {name} AS {select_sql};", incremental_backfill=True, accept_limitations=OPT_IN
+                        )
                 env.check(self, "after backfill")
                 env.apply([("INSERT INTO tc VALUES (20, 'a', 2.5)", ()), ("DELETE FROM tc WHERE id = 1", ())])
                 env.check(self, "after DML")
@@ -822,7 +848,16 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             "mv_corr_whr": "correlated) scalar subquery",
             "mv_nested_from": "derived table",
         }
-        codes: Dict[str, str] = {}
+        # Every view but these three aggregates VAR/STDDEV or SUM over the non-STRICT REAL x, so it
+        # registered only under the explicit float opt-in and carries its limitation; a float view on
+        # the full-refresh path announces FLOAT_RELAXED_REFRESH instead of FULL_REFRESH_FALLBACK.
+        float_free = {"mv_nested_from", "mv_t1_bit_bool", "mv_t1_glob_filt"}
+        for name, plan in self.env.plans.items():
+            self.assertEqual(
+                "FLOAT_REASSOCIATION_ALLOWED" in {lim.code for lim in plan.limitations}, name not in float_free, name
+            )
+        codes: Dict[str, str] = {n: "FLOAT_RELAXED_REFRESH" for n in tier3 if n not in float_free}
+        relaxed_full_lead = "relaxed result allowed: using strategy full refresh of the original query. "
         # Cheaper is fine (the set may shrink); a new Tier 3 fallback must fail.
         got = {n for n, p in self.env.plans.items() if p.strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC}
         self.assertLessEqual(got, set(tier3), "new Tier 3 (atomic_query_sync) fallback")
@@ -835,10 +870,14 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             self.assertEqual([d.code for d in diags], [codes.get(name, "FULL_REFRESH_FALLBACK")], name)
             self.assertEqual(diags[0].view, name)
             self.assertEqual(diags[0].strategy, DiagnosticStrategy.FULL_REFRESH, name)
+            self.assertIn("Cost:", diags[0].message, name)
+            if name in codes:
+                self.assertTrue(diags[0].message.startswith(relaxed_full_lead), diags[0].message)
+                self.assertIn("FLOAT_REASSOCIATION_ALLOWED", diags[0].message, name)
+                continue
             self.assertTrue(diags[0].message.startswith(lead), diags[0].message)
             self.assertIn(reason, diags[0].message, name)
             self.assertIn("To change it:", diags[0].message, name)
-            self.assertIn("Cost:", diags[0].message, name)
         # Emitted at registration as Python warnings carrying the Diagnostic, once per fallback view.
         full = [(d.view, d.code) for d in self.env.diagnostics if d.strategy == DiagnosticStrategy.FULL_REFRESH]
         self.assertEqual(sorted(full), sorted((n, codes.get(n, "FULL_REFRESH_FALLBACK")) for n in got))
@@ -847,6 +886,9 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
                 continue
             self.assertEqual(d.strategy, DiagnosticStrategy.GROUP_SCOPED_RECOMPUTE, d.view)
             self.assertEqual(self.env.plans[d.view].strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA, d.view)
+            if d.code == "FLOAT_RELAXED_MAINTENANCE":
+                self.assertTrue(d.message.startswith("relaxed result allowed: using strategy "), d.message)
+                continue
             self.assertTrue(d.message.startswith("exact result required: falling back to strategy "), d.message)
         # Every Tier 2 grouped DISTINCT view is announced consistently with
         # DISTINCT_AGGREGATE_GROUP_RECOMPUTE (never misnamed UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE,
@@ -857,8 +899,14 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             self.assertEqual(plan.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA, name)
             self.assertEqual(
                 [d.code for d in plan.strategy_diagnostics],
-                ["DISTINCT_AGGREGATE_GROUP_RECOMPUTE"],
+                ["DISTINCT_AGGREGATE_GROUP_RECOMPUTE", "FLOAT_RELAXED_MAINTENANCE"],
                 f"{name}: {plan.strategy_diagnostics!r}",
+            )
+            relaxed = plan.strategy_diagnostics[1]
+            self.assertEqual(relaxed.strategy, DiagnosticStrategy.GROUP_SCOPED_RECOMPUTE, name)
+            self.assertTrue(
+                relaxed.message.startswith("relaxed result allowed: using strategy group-scoped recompute. "),
+                relaxed.message,
             )
             diag = plan.strategy_diagnostics[0]
             self.assertEqual(diag.strategy, DiagnosticStrategy.GROUP_SCOPED_RECOMPUTE, name)
@@ -896,13 +944,42 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
                 ("BIT_XOR(DISTINCT b)", "STDDEV_SAMP(DISTINCT x)", "VAR_POP(DISTINCT x)"),
             ),
         ]
+        # VAR/STDDEV (any argument) and SUM over the non-STRICT REAL x are refused by default, even with
+        # ignore_limitations=True; under the explicit opt-in they keep the same strategy and add the
+        # FLOAT_RELAXED_MAINTENANCE announcement. BIT/BOOL/MIN/COUNT need no opt-in.
+        float_free = {
+            "SELECT g, BIT_AND(DISTINCT b) AS r FROM t GROUP BY g",
+            "SELECT g, BIT_OR(DISTINCT b) AS r FROM t GROUP BY g",
+            "SELECT g, BIT_XOR(DISTINCT b) AS r FROM t GROUP BY g",
+            "SELECT g, BOOL_AND(DISTINCT flag) AS r FROM t GROUP BY g",
+            "SELECT g, BOOL_OR(DISTINCT flag) AS r FROM t GROUP BY g",
+            "SELECT g, MIN(DISTINCT x) AS r FROM t GROUP BY g",
+            "SELECT g, COUNT(DISTINCT x) FILTER (WHERE active = 1) AS r FROM t GROUP BY g",
+            "SELECT d.g, COUNT(DISTINCT t.x) AS r FROM d JOIN t ON d.g = t.g GROUP BY d.g",
+            "SELECT g, COUNT(DISTINCT x) AS c FROM t GROUP BY g",
+        }
+
+        def compile_sqlite(sel: str) -> Any:
+            view = f"CREATE VIEW v AS {sel};"
+            if sel in float_free:
+                return generate_materialized_view(SCHEMA, view, dialect=Dialect.SQLITE)
+            for ignore in (False, True):
+                with self.assertRaises(DiagnosedRefusal) as ctx:
+                    generate_materialized_view(SCHEMA, view, dialect=Dialect.SQLITE, ignore_limitations=ignore)
+                self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, (sel, ignore))
+            return generate_materialized_view(SCHEMA, view, dialect=Dialect.SQLITE, accept_limitations=OPT_IN)
+
         for sel, exp_exprs in sqlite_cases:
             with self.subTest(dialect="sqlite", sel=sel):
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", MatviewDiagnosticWarning)
-                    plan = generate_materialized_view(SCHEMA, f"CREATE VIEW v AS {sel};", dialect=Dialect.SQLITE)
+                    warnings.simplefilter("ignore", EngineLimitationWarning)
+                    plan = compile_sqlite(sel)
                 self.assertEqual(plan.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
-                self.assertEqual([d.code for d in plan.strategy_diagnostics], ["DISTINCT_AGGREGATE_GROUP_RECOMPUTE"])
+                self.assertEqual(
+                    [d.code for d in plan.strategy_diagnostics],
+                    ["DISTINCT_AGGREGATE_GROUP_RECOMPUTE"] + ([] if sel in float_free else ["FLOAT_RELAXED_MAINTENANCE"]),
+                )
                 self.assertEqual(plan.strategy_diagnostics[0].expressions, exp_exprs)
                 self.assertIsNotNone(plan.diagnostics)
                 assert plan.diagnostics is not None
@@ -918,9 +995,16 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             "SELECT g, SUM(DISTINCT x) AS s FROM t GROUP BY g",
         ):
             with self.subTest(dialect="sqlite_tier1", sel=sel):
-                plan = generate_materialized_view(SCHEMA, f"CREATE VIEW v AS {sel};", dialect=Dialect.SQLITE)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", EngineLimitationWarning)
+                    plan = compile_sqlite(sel)
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
-                self.assertEqual(plan.strategy_diagnostics, ())
+                # No fallback diagnostic; SUM over the non-STRICT REAL x only carries the announcement of
+                # the explicit float opt-in used by compile_sqlite.
+                self.assertEqual(
+                    [d.code for d in plan.strategy_diagnostics],
+                    [] if sel in float_free else ["FLOAT_RELAXED_MAINTENANCE"],
+                )
 
         # PostgreSQL & MySQL grouped DISTINCT non-algebraic shapes also announce DISTINCT_AGGREGATE_GROUP_RECOMPUTE.
         pg_schema = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, b INT, active INT);"

@@ -11,6 +11,13 @@ checked against both, so a STRICT-only divergence cannot hide.
 
 STRICT additionally *rejects* wrong-typed values (a statement error that aborts the
 user's DML): the rejection must leave the view equal to the live view too.
+
+SUM/AVG/TOTAL are accepted by default only over a provably INTEGER argument: a bare
+INT/INTEGER column of a STRICT table, an integer literal or CAST(... AS INTEGER).
+Any other argument (a non-STRICT column of any declared type, INTEGER included; a
+REAL/ANY column) is refused by default with FLOAT_PLAN_DEPENDENT_REFUSED, which
+ignore_limitations does not lift. Refused views are registered with the explicit
+FLOAT_REASSOCIATION_ALLOWED opt-in and still compared exactly against the live view.
 """
 
 from __future__ import annotations
@@ -21,7 +28,9 @@ import unittest
 from collections import Counter
 from typing import Any, List, Sequence, Tuple
 
-from matview import Dialect, MaterializedViewManager
+from matview import Dialect, MaterializedViewManager, generate_materialized_view
+from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, DiagnosedRefusal
+from matview.sql_frontend import parse_table_schema
 
 STRICT_OK = sqlite3.sqlite_version_info >= (3, 37, 0)
 
@@ -61,6 +70,14 @@ VIEWS: List[Tuple[str, str]] = [
     ("expr", "SELECT id, CASE WHEN v IS NULL THEN 'n' WHEN v > 15 THEN 'big' ELSE 'small' END AS k, COALESCE(v, -1) AS cv, typeof(x) AS tx, x, f * 2 AS f2 FROM t"),
     ("composite", "SELECT a, COUNT(*) AS c, SUM(n) AS s FROM u GROUP BY a"),
 ]
+
+OPT_IN = ["FLOAT_REASSOCIATION_ALLOWED"]
+# Views refused by default per source variant (derived from the contract, not from the planner):
+# STRICT: SUM(f)/TOTAL(f) over REAL; plain: additionally every SUM/AVG over the INTEGER-declared v, t.v, n.
+DEFAULT_REFUSED = {
+    True: {"agg", "agg_total"},
+    False: {"agg", "agg_total", "join_agg", "window", "composite"},
+}
 
 # (label, statements, expect_error)
 DML: List[Tuple[str, Sequence[str], bool]] = [
@@ -108,8 +125,16 @@ class SqliteStrictSourceTests(unittest.TestCase):
             conn.commit()
             mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, sqlite_strict_backing=strict_backing)
             plans = {}
+            refused = set()
             for name, select in VIEWS:
-                plans[name] = mgr.register_view(f"CREATE VIEW sv_{name} AS {select};")
+                ddl = f"CREATE VIEW sv_{name} AS {select};"
+                try:
+                    plans[name] = mgr.register_view(ddl)
+                except DiagnosedRefusal as exc:
+                    self.assertEqual(exc.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, name)
+                    refused.add(name)
+                    plans[name] = mgr.register_view(ddl, accept_limitations=OPT_IN)
+            self.assertEqual(refused, DEFAULT_REFUSED[strict], f"strict={strict}")
             lives = dict(VIEWS)
 
             def check(stage: str) -> None:
@@ -192,7 +217,11 @@ class SqliteStrictSourceTests(unittest.TestCase):
                 conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, f REAL, v INTEGER, x BLOB, b BLOB)")
                 conn.commit()
                 mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, sqlite_strict_backing=strict_backing)
-                plans = {n: mgr.register_view(f"CREATE VIEW ill_{n} AS {sel};") for n, sel in views.items()}
+                # plain source: no argument is provably INTEGER, so every view opts in explicitly
+                plans = {
+                    n: mgr.register_view(f"CREATE VIEW ill_{n} AS {sel};", accept_limitations=OPT_IN)
+                    for n, sel in views.items()
+                }
                 for stmt in dml:
                     conn.execute(stmt)  # must not raise
                     conn.commit()
@@ -203,6 +232,40 @@ class SqliteStrictSourceTests(unittest.TestCase):
                         )
             finally:
                 conn.close()
+
+    @unittest.skipUnless(STRICT_OK, "STRICT tables need SQLite >= 3.37")
+    def test_provably_integer_boundary_compile_only(self) -> None:
+        """Default verdict of SUM/AVG/TOTAL (plain, DISTINCT, window) per argument; compile-only, no DB."""
+        ddl = (
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, g TEXT, i INTEGER, n INT, r REAL, a ANY) STRICT;"
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, g TEXT, i INTEGER, n INT, r REAL, m NUMERIC, bi BIGINT, dc DECIMAL(10,2));"
+        )
+        schemas = parse_table_schema(ddl, dialect=Dialect.SQLITE)
+        accepted = ["s.i", "s.n", "7", "CAST(s.r AS INTEGER)", "CAST(p.r AS INTEGER)", "CAST(p.m AS INTEGER)"]
+        refused = ["s.r", "s.a", "p.i", "p.n", "p.r", "p.m", "p.bi", "p.dc", "1.5", "CAST(s.i AS REAL)", "s.i * 1.0"]
+        shapes = [
+            "SELECT g, {f}({e}) AS x FROM {t} GROUP BY g",
+            "SELECT g, {f}(DISTINCT {e}) AS x FROM {t} GROUP BY g",
+            "SELECT id, {f}({e}) OVER (PARTITION BY g) AS x FROM {t}",
+        ]
+        # every argument through SUM; the function x shape matrix on one argument per side of the boundary
+        cases = [(e, "SUM", shapes[0]) for e in accepted[1:] + refused[1:]]
+        cases += [(e, f, sh) for e in ("s.i", "s.r") for f in ("SUM", "AVG", "TOTAL") for sh in shapes]
+        for e, f, shape in cases:
+            t = "p" if "p." in e else "s"
+            view = "CREATE VIEW v AS " + shape.format(f=f, e=e, t=t) + ";"
+            with self.subTest(view=view):
+                if e in accepted:
+                    generate_materialized_view(schemas, view, dialect="sqlite")
+                    continue
+                with self.assertRaises(DiagnosedRefusal) as ctx:
+                    generate_materialized_view(schemas, view, dialect="sqlite")
+                self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
+                if shape is shapes[0] and f == "SUM":
+                    with self.assertRaises(DiagnosedRefusal):
+                        generate_materialized_view(schemas, view, dialect="sqlite", ignore_limitations=True)
+                    plan = generate_materialized_view(schemas, view, dialect="sqlite", accept_limitations=OPT_IN)
+                    self.assertIn("FLOAT_REASSOCIATION_ALLOWED", {lim.code for lim in plan.limitations})
 
     def test_strict_detected_from_ddl_and_live_connection(self) -> None:
         from matview.sql_frontend import parse_table_schema

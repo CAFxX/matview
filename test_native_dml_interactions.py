@@ -1482,6 +1482,9 @@ def _view_as_source(ctx: Ctx) -> None:
     plan = env.manager.register_view(
         "CREATE VIEW v_over_view AS SELECT g, COUNT(*) AS c, SUM(v) AS s FROM au_src GROUP BY g;",
         ignore_limitations=True,
+        # SQLite: SUM of a non-STRICT column is refused by default (asserted in
+        # test_native_bulk_statements); opt in explicitly, compared exactly below.
+        accept_limitations=h.SQLITE_FLOAT_OPT_IN if ctx.family == "sqlite" else None,
     )
     assert plan.strategy.value == "algebraic_delta", plan.strategy
     assert "v_over_view" in env.manager.get_catalog()

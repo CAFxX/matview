@@ -39,7 +39,12 @@ class SqliteTableShapeTests(unittest.TestCase):
     def test_without_rowid_rule(self) -> None:
         schemas = parse_table_schema(SCHEMA, dialect=Dialect.SQLITE)
         for i, (select, expect_wor, reason) in enumerate(CASES):
-            plan = generate_materialized_view(schemas, f"CREATE VIEW sh{i} AS {select};", dialect=Dialect.SQLITE)
+            # SUM(v) over a non-STRICT column is refused by default (asserted in test_sqlite_strict_sources.py);
+            # this test pins the table shape, so it opts in explicitly (a no-op for the other cases)
+            plan = generate_materialized_view(
+                schemas, f"CREATE VIEW sh{i} AS {select};", dialect=Dialect.SQLITE,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+            )
             ddl = plan.backing_table_ddl
             notes = [n for n in plan.diagnostics.details["performance_notes"] if n.startswith("sqlite_table_shape")]
             if expect_wor:

@@ -9,6 +9,8 @@ import sqlite3
 import sys
 
 import pytest
+
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     Dialect,
     MaterializedViewManager,
@@ -122,7 +124,13 @@ def test_tier1_aggregate_reserved_keywords_end_to_end():
     )
 
     manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-    plan = manager.register_view(view_sql)
+    # SUM/AVG over REAL are plan-dependent on SQLite: refused by default
+    # (ignore_limitations does not lift it); the explicit opt-in is required.
+    for ignore in (False, True):
+        with pytest.raises(DiagnosedRefusal) as exc:
+            manager.register_view(view_sql, ignore_limitations=ignore)
+        assert exc.value.diagnostic.code == "FLOAT_PLAN_DEPENDENT_REFUSED"
+    plan = manager.register_view(view_sql, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"])
     assert plan is not None
 
     conn.execute('INSERT INTO "user" ("key", "group", "order", "where") VALUES (1, \'admin\', 10.5, 1);')
@@ -223,7 +231,7 @@ def test_tier1_join_reserved_keywords_end_to_end():
     )
 
     manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-    plan = manager.register_view(view_sql)
+    plan = manager.register_view(view_sql, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"])
     assert plan is not None
 
     conn.execute('INSERT INTO "group" ("where", "from") VALUES (1, \'North\'), (2, \'South\');')

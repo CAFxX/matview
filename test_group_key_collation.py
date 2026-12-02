@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from matview import MaterializedViewManager, key_collation
+from matview.diagnostics import DiagnosedRefusal, MatviewDiagnosticWarning
 from matview_sync import Dialect, MaintenanceStrategy
 
 # (declared column collation, spellings of one logical key, a different key)
@@ -54,6 +55,12 @@ def _fold(key: Any, coll: str) -> Any:
     return key
 
 
+# On SQLite, SUM/AVG over a column of a non-STRICT table is not provably
+# INTEGER and is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED): these
+# collation tests opt in per code and keep comparing exactly.
+SQLITE_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
+
+
 class _Pair:
     """The materialized database and the mirror holding only base tables."""
 
@@ -68,7 +75,7 @@ class _Pair:
     def register(self, name: str, select_sql: str) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            self.mgr.register_view(f"CREATE VIEW {name} AS {select_sql};")
+            self.mgr.register_view(f"CREATE VIEW {name} AS {select_sql};", accept_limitations=SQLITE_ACCEPT)
 
     def run(self, stmts: Sequence[Tuple[str, Sequence[Any]]], commit: bool = True) -> None:
         for sql, params in stmts:
@@ -107,6 +114,16 @@ _SHAPE_VIEWS = {
 
 
 class TestSqliteGroupKeyCollation(unittest.TestCase):
+    def test_non_strict_sum_is_refused_by_default(self) -> None:
+        pair = _Pair(_SHAPE_SCHEMA)
+        try:
+            for ignore in (False, True):
+                with self.assertRaises(DiagnosedRefusal) as ctx:
+                    pair.mgr.register_view(f"CREATE VIEW ua AS {_SHAPE_VIEWS['ua']};", ignore_limitations=ignore)
+                self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        finally:
+            pair.close()
+
     def _check(
         self,
         pair: _Pair,
@@ -383,7 +400,7 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
                 for name, sel in self._DISTINCT_VIEWS.items():
                     with warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")
-                        pair.mgr.register_view(f"CREATE VIEW {name} AS {sel};")
+                        pair.mgr.register_view(f"CREATE VIEW {name} AS {sel};", accept_limitations=SQLITE_ACCEPT)
                     if any("COLLATION_KEY_FALLBACK" in str(w.message) for w in caught):
                         failures.append(f"{name} unexpectedly fell back to a full refresh")
                 rng = random.Random(seed)
@@ -549,7 +566,7 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
             for name, sel in views.items():
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
-                    pair.mgr.register_view(f"CREATE VIEW {name} AS {sel};")
+                    pair.mgr.register_view(f"CREATE VIEW {name} AS {sel};", accept_limitations=SQLITE_ACCEPT)
                 msgs = [str(w.message) for w in caught if "COLLATION_KEY_FALLBACK" in str(w.message)]
                 self.assertEqual(len(msgs), 1, f"{name}: {msgs}")
                 self.assertIn("exact result required: falling back to strategy full refresh of the original query.", msgs[0])
@@ -594,7 +611,7 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
             for name, sel in views.items():
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
-                    pair.mgr.register_view(f"CREATE VIEW {name} AS {sel};")
+                    pair.mgr.register_view(f"CREATE VIEW {name} AS {sel};", accept_limitations=SQLITE_ACCEPT)
                 self.assertEqual([w for w in caught if "COLLATION_KEY_FALLBACK" in str(w.message)], [], name)
             rng = random.Random(23)
             spell = ["a", "A", "b", "B", "a ", "ab", None]
@@ -634,7 +651,7 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
             sel = "SELECT g, COUNT(*) AS c, SUM(x) AS s FROM t GROUP BY g"
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                mgr.register_view(f"CREATE VIEW v AS {sel};")
+                mgr.register_view(f"CREATE VIEW v AS {sel};", accept_limitations=SQLITE_ACCEPT)
             msgs = [str(w.message) for w in caught if "COLLATION_KEY_FALLBACK" in str(w.message)]
             self.assertEqual(len(msgs), 1, msgs)
             self.assertIn("UFOLD", msgs[0])
@@ -668,12 +685,18 @@ class TestPlanOffline(unittest.TestCase):
     }
 
     @staticmethod
-    def _plan(engine: str, schema: str, view: str) -> Any:
+    def _plan(engine: str, schema: str, view: str, accept_limitations: Sequence[str] = ()) -> Any:
         from matview_sync import generate_materialized_view
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return generate_materialized_view(schema, f"CREATE VIEW v AS {view};", dialect=engine, ignore_limitations=True)
+            return generate_materialized_view(
+                schema,
+                f"CREATE VIEW v AS {view};",
+                dialect=engine,
+                ignore_limitations=True,
+                accept_limitations=accept_limitations,
+            )
 
     def test_incremental_where_the_key_is_derivable(self) -> None:
         incremental = (
@@ -738,7 +761,8 @@ class TestPlanOffline(unittest.TestCase):
                 if engine == "sqlite" and ("CONCAT" in view or "utf8mb4" in view):
                     continue
                 with self.subTest(engine=engine, view=view):
-                    spec = self._plan(engine, schema, view).incremental_backfill_spec
+                    accept = SQLITE_ACCEPT if engine == "sqlite" else ()
+                    spec = self._plan(engine, schema, view, accept).incremental_backfill_spec
                     self.assertIsNotNone(spec)
                     for tmpl in spec.chunk_sql_templates:  # type: ignore[union-attr]
                         if spec.mode != "group_key_batch":  # type: ignore[union-attr]
@@ -982,7 +1006,10 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
                 warnings.simplefilter("always")
                 for name in shapes:
                     mgr.register_view(f"CREATE VIEW gk_v_{name} AS {_NATIVE_SHAPES[name][0]};")
-            diag = {str(w.message).split("view ")[1].split(":")[0] for w in caught if "COLLATION_KEY_FALLBACK" in str(w.message)}
+            diag = {
+                w.message.diagnostic.view for w in caught
+                if isinstance(w.message, MatviewDiagnosticWarning) and w.message.diagnostic.code == "COLLATION_KEY_FALLBACK"
+            }
             tag = coll or "server default"
             if fallbacks is None:  # server default collation: the rule is proven by the premise test
                 cur.execute("SELECT @@collation_database")

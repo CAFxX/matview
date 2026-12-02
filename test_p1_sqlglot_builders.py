@@ -182,7 +182,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
             mgr.apply_schema_ddl(schema)
             conn.execute("INSERT INTO sales VALUES (1, 'EU', 10), (2, 'US', 20);")
             conn.commit()
-            live_plan = mgr.register_view(view_sql)
+            live_plan = mgr.register_view(view_sql, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"])
             self.assertEqual(
                 conn.execute(f"SELECT region, cnt, total FROM {live_plan.view_name} ORDER BY region;").fetchall(),
                 [("EU", 1, 10), ("US", 1, 20)],
@@ -225,6 +225,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                     f"CREATE VIEW {qvn} AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM {q}order items{q} GROUP BY g;",
                     dialect=dial,
                     ignore_limitations=True,
+                    accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                 )
                 self.assertRegex(plan.backing_table_name, r"^[A-Za-z_][A-Za-z0-9_]*$", (dial, vn))
                 self.assertLessEqual(len(plan.backing_table_name), 62)
@@ -271,7 +272,8 @@ class TestSqlglotExpBuilders(unittest.TestCase):
             for vn in sq_names:
                 qvn = '"' + vn.replace('"', '""') + '"'
                 mgr.register_view(
-                    f'CREATE VIEW {qvn} AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM "order items" GROUP BY g;'
+                    f'CREATE VIEW {qvn} AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM "order items" GROUP BY g;',
+                    accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                 )
             conn.execute('INSERT INTO "order items" VALUES (4, 2, 15);')
             conn.execute('UPDATE "order items" SET v = 30 WHERE id = 1;')
@@ -343,6 +345,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                     view_script,
                     dialect=dialect,
                     ignore_limitations=True,
+                    accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                     incremental_backfill=True,
                 )
             except Exception as exc:
@@ -387,6 +390,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                 ],
                 dialect=dialect,
                 ignore_limitations=True,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
             jtrigs = "\n".join(jplan.trigger_ddls)
             self.assertIn(f"{q}my.orders{q}", jtrigs)
@@ -415,6 +419,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                         indexes=[bad_idx],
                         dialect=dialect,
                         ignore_limitations=True,
+                        accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                     )
 
         # Genuine schema-qualified table names still preserve schema.table when allow_qualified=True.
@@ -446,7 +451,8 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                 [(i, i % 3, f"K{i % 4}", i * 10, i * 2, i + 1) for i in range(1, 21)],
             )
             conn.commit()
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            # Every SUM/AVG below is over a non-STRICT INT column: opt in explicitly.
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"])
             vsql = (
                 'CREATE VIEW "v.1\'s summary" AS '
                 'SELECT "grp.id", "a-b", "desc", "nulls last", '
@@ -458,7 +464,10 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                 'CREATE INDEX "idx net.1" ON "v.1\'s summary" ("net.q" DESC) WHERE "net.q" > 0;\n'
                 'CREATE INDEX "idx expr.1" ON "v.1\'s summary" (LOWER("a-b") DESC) WHERE "tot.q" > 0;'
             )
-            plan_live = mgr.register_view(vsql, populate=False, incremental_backfill=True)
+            plan_live = mgr.register_view(
+                vsql, populate=False, incremental_backfill=True,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+            )
             try:
                 batches = mgr.backfill_incrementally(plan_live, batch_size=5)
             except sqlite3.OperationalError as exc:
@@ -528,7 +537,9 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                     f"CREATE INDEX {q}{long_idx}{q} ON {q}v.cmp{q} ({q}tot.v{q});\n"
                     f"CREATE INDEX {q}idx_bin_expr{q} ON {q}v.cmp{q} ((({q}grp.id{q} + 1) + ({q}tot.v{q} + 2)));\n"
                 )
-                p_c = generate_materialized_view(sch_c, v_c, dialect=dialect, ignore_limitations=True)
+                p_c = generate_materialized_view(
+                    sch_c, v_c, dialect=dialect, ignore_limitations=True, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+                )
                 bare_ddl = next(d for d in p_c.index_ddls if "idx_bare_cmp" in d)
                 self.assertIn(f"{q}tot.v{q} + 1", bare_ddl, (dialect, bare_ddl))
                 self.assertNotIn(f"({q}net.v{q})", bare_ddl, (dialect, bare_ddl))
@@ -564,6 +575,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
                 'CREATE VIEW "v.avg" AS SELECT "grp.id", AVG("q") AS "avg.q" FROM "my.t" GROUP BY "grp.id";\n'
                 'CREATE INDEX "idx_avg" ON "v.avg" ("avg.q" ASC NULLS LAST);',
                 dialect=Dialect.SQLITE,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
             self.assertIn('"avg.q"', p_avg.backing_table_ddl)
 

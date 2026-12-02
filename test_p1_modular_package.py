@@ -125,7 +125,8 @@ class TestModularPackageArchitecture(unittest.TestCase):
         for vspec in (dist_v, uall_v):
             for dialect in (ms.Dialect.SQLITE, ms.Dialect.POSTGRES, ms.Dialect.MYSQL):
                 comp = ms.IncrementalViewCompiler(
-                    schemas, vspec, dialect=dialect, ignore_limitations=True
+                    schemas, vspec, dialect=dialect, ignore_limitations=True,
+                    accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                 )
                 ctx_before = comp.context
                 ir_before = comp.ir
@@ -220,13 +221,16 @@ for name in matview.__all__:
         # MySQL has no AFTER TRUNCATE trigger, so every MySQL view needs the
         # global --ignore-limitations (MYSQL_NO_TRUNCATE_TRIGGER); the CLI and
         # the API must then emit the same limitation warning.
+        # SUM(amount) over a non-STRICT SQLite column is refused by default
+        # (FLOAT_PLAN_DEPENDENT_REFUSED); the SQLite case opts in through both
+        # the API accept_limitations and the CLI --accept-limitation.
         cases = (
-            ("sqlite:3.46.0", False, False, False),
-            ("postgres:18.0", True, False, False),
-            ("mysql:8.4.0", False, True, True),
+            ("sqlite:3.46.0", False, False, False, ("FLOAT_REASSOCIATION_ALLOWED",)),
+            ("postgres:18.0", True, False, False, ()),
+            ("mysql:8.4.0", False, True, True, ()),
         )
         saw_notes = False
-        for engine_spec, incremental, no_populate, ignore_limitations in cases:
+        for engine_spec, incremental, no_populate, ignore_limitations, accepted in cases:
             with self.subTest(
                 engine=engine_spec,
                 incremental_backfill=incremental,
@@ -246,6 +250,7 @@ for name in matview.__all__:
                         incremental_backfill=incremental,
                         batch_size=7,
                         ignore_limitations=ignore_limitations,
+                        accept_limitations=list(accepted),
                     )
                 expected_sql = api_plan.render_sql_script(
                     include_populate=not no_populate,
@@ -271,6 +276,8 @@ for name in matview.__all__:
                     argv.append("--no-populate")
                 if ignore_limitations:
                     argv.append("--ignore-limitations")
+                for code in accepted:
+                    argv.extend(["--accept-limitation", code])
 
                 stdout = io.StringIO()
                 stderr = io.StringIO()
@@ -281,22 +288,48 @@ for name in matview.__all__:
 
                 self.assertEqual(exit_code, 0, stderr.getvalue())
                 # The CLI announces each NOTE-severity recommendation of the plan on
-                # stderr as "NOTE <diagnostic>", in plan order, and nothing else.
+                # stderr as "NOTE [code] view <view>: <message>" (README), in plan
+                # order, and nothing else.
                 # Derive the expectation from the API plan's own diagnostics so new
                 # recommendations do not need a hard-coded list here.
                 api_notes = [
                     d for d in api_plan.strategy_diagnostics if d.severity == DiagnosticSeverity.NOTE
                 ]
                 saw_notes = saw_notes or bool(api_notes)
-                self.assertEqual(stderr.getvalue(), "".join(f"NOTE {d}\n" for d in api_notes))
+                self.assertEqual(
+                    stderr.getvalue(),
+                    "".join(f"NOTE [{d.code}] view {d.view}: {d.message}\n" for d in api_notes),
+                )
                 self.assertEqual(
                     [(w.category, str(w.message)) for w in cli_warnings],
                     [(w.category, str(w.message)) for w in api_warnings],
                 )
-                self.assertEqual(bool(api_warnings), ignore_limitations)
-                # CLI output is print(plan.render_sql_script(...)), so include
-                # exactly the one newline added by print().
-                self.assertEqual(stdout.getvalue(), expected_sql + "\n")
+                self.assertEqual(bool(api_warnings), ignore_limitations or bool(accepted))
+                if accepted:
+                    # The opt-in is announced: an accept_limitations warning plus
+                    # the relaxed-mode diagnostic, and the plan records both.
+                    self.assertEqual(
+                        [w.category for w in api_warnings],
+                        [ms.EngineLimitationWarning, ms.MatviewDiagnosticWarning],
+                    )
+                    self.assertEqual([lim.code for lim in api_plan.limitations], list(accepted))
+                    self.assertIn(
+                        "FLOAT_RELAXED_MAINTENANCE", [d.code for d in api_plan.strategy_diagnostics]
+                    )
+                # CLI output is the plan's non-NOTE strategy diagnostics as SQL
+                # comments (the opt-in's relaxed-mode announcement), then
+                # print(plan.render_sql_script(...)) with exactly one newline.
+                api_comments = "".join(
+                    f"-- {d}\n" for d in api_plan.strategy_diagnostics
+                    if d.severity != DiagnosticSeverity.NOTE
+                )
+                self.assertEqual(bool(api_comments), bool(accepted))
+                if accepted:
+                    self.assertTrue(
+                        api_comments.startswith("-- [FLOAT_RELAXED_MAINTENANCE] view order_totals: "
+                                                "relaxed result allowed: using strategy "), api_comments
+                    )
+                self.assertEqual(stdout.getvalue(), api_comments + expected_sql + "\n")
         # Keep the stderr comparison non-vacuous: at least one case (today the
         # non-STRICT SQLite source) must exercise the NOTE announcement path.
         self.assertTrue(saw_notes, "no case produced a NOTE recommendation")
@@ -395,10 +428,16 @@ class TestDeepImmutability(unittest.TestCase):
             cast(Any, ir.uall_grp_alias_map)["new"] = "x"
 
     def test_materialized_view_plan_freezes_public_sequences_and_nested_recommendations(self) -> None:
+        from matview.diagnostics import DiagnosedRefusal
+
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER)"
+        view = "CREATE VIEW v AS SELECT g, SUM(v) AS total FROM t GROUP BY g"
+        # SUM over a column of a non-STRICT table may accumulate REAL values: refused by default.
+        with self.assertRaises(DiagnosedRefusal) as refused:
+            ms.generate_materialized_view(schema, view, dialect=ms.Dialect.SQLITE, ignore_limitations=True)
+        self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
         plan = ms.generate_materialized_view(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER)",
-            "CREATE VIEW v AS SELECT g, SUM(v) AS total FROM t GROUP BY g",
-            dialect=ms.Dialect.SQLITE,
+            schema, view, dialect=ms.Dialect.SQLITE, accept_limitations=("FLOAT_REASSOCIATION_ALLOWED",)
         )
         self.assertIsInstance(plan.trigger_ddls, tuple)
         with self.assertRaises(AttributeError):

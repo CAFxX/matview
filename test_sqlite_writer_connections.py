@@ -21,6 +21,7 @@ import unittest
 from typing import Any, Optional
 
 from matview_sync import MaterializedViewManager
+from matview.diagnostics import DiagnosedRefusal
 
 SCHEMA = """
     CREATE TABLE source_rows (
@@ -235,8 +236,17 @@ class WriterInitializerTests(unittest.TestCase):
             conn.executescript(self._NORMALIZE_TRIGGER.format(guard="WHEN NEW.value IS NOT OLD.value"))
             manager = MaterializedViewManager(conn)
             self.assertEqual(conn.execute("PRAGMA recursive_triggers;").fetchone()[0], 1)
+            # SUM over a column of a non-STRICT table may accumulate REAL values:
+            # the live result is plan-dependent, so the default is a refusal
+            # (not lifted by ignore_limitations) and the test opts in per code.
+            with self.assertRaises(DiagnosedRefusal) as refused:
+                manager.register_view(f"CREATE VIEW norm_counts AS {views['norm_counts']}", ignore_limitations=True)
+            self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
             for name, sql in views.items():
-                manager.register_view(f"CREATE VIEW {name} AS {sql}")
+                manager.register_view(
+                    f"CREATE VIEW {name} AS {sql}",
+                    accept_limitations=("FLOAT_REASSOCIATION_ALLOWED",) if name == "norm_counts" else (),
+                )
 
             def check(step: str) -> None:
                 for name, sql in views.items():

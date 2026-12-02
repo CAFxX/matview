@@ -12,6 +12,7 @@ import unittest
 import sqlalchemy as sa
 
 import matview_sync as ms
+from matview.diagnostics import DiagnosedRefusal
 
 
 def _engine_url_for_dialect(dsn: str, dialect: ms.Dialect):
@@ -149,7 +150,16 @@ class TestTier2WindowPartitionScoping(unittest.TestCase):
             )
 
             mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.SQLITE)
-            p1 = mgr.register_view(f"CREATE VIEW mv_scores_win AS {v1_select};")
+            # Windowed SUM over a non-STRICT INTEGER column is plan-dependent on
+            # SQLite: refused by default, even with ignore_limitations.
+            for ignore in (False, True):
+                with self.assertRaises(DiagnosedRefusal) as ctx:
+                    mgr.register_view(f"CREATE VIEW mv_scores_win AS {v1_select};", ignore_limitations=ignore)
+                self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+            p1 = mgr.register_view(
+                f"CREATE VIEW mv_scores_win AS {v1_select};",
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+            )
             p2 = mgr.register_view(f"CREATE VIEW mv_members_win AS {v2_select};")
             self.assertEqual(p1.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
             self.assertEqual(p2.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
@@ -312,7 +322,12 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
                 conn.execute(s)
             conn.commit()
             mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.SQLITE)
-            plan = mgr.register_view(f"CREATE VIEW mv_oj AS {view_sql};")
+            # Some matrix views SUM non-STRICT columns (refused by default on
+            # SQLite): opt in explicitly; results stay compared exactly.
+            plan = mgr.register_view(
+                f"CREATE VIEW mv_oj AS {view_sql};",
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+            )
             self.assertEqual(
                 plan.strategy,
                 ms.MaintenanceStrategy.GROUP_SCOPED_DELTA,

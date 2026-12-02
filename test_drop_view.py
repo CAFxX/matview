@@ -463,6 +463,20 @@ class _RaceContract:
 
 class SQLiteDropTest(_DropContract, unittest.TestCase):
     dialect = Dialect.SQLITE
+    # SUM(amt) over a column of a non-STRICT table may accumulate REAL values,
+    # which the default refuses (see test_sum_over_non_strict_column_is_refused_by_default):
+    # the drop scenarios opt in to the pre-existing maintenance strategy and
+    # still compare exactly.
+    accepted = ("FLOAT_REASSOCIATION_ALLOWED",)
+
+    def test_sum_over_non_strict_column_is_refused_by_default(self) -> None:
+        from matview.diagnostics import DiagnosedRefusal
+
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect)
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as refused:
+                mgr.register_view(f"CREATE VIEW v_sum_default AS {VIEWS['v_sum']}", ignore_limitations=ignore)
+            self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
 
     def _create_scratch(self) -> None:
         fd, self.path = tempfile.mkstemp(suffix=".db")

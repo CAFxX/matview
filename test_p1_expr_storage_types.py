@@ -8,6 +8,7 @@ import sqlite3
 import unittest
 from decimal import Decimal
 
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     Dialect,
     MaterializedViewManager,
@@ -268,10 +269,10 @@ class TestTypeTextTokenClassification(unittest.TestCase):
             schemas = parse_table_schema(
                 f"CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, e {enum});", dialect=Dialect.MYSQL
             )
-            with self.assertRaises(Exception) as ctx:
+            with self.assertRaises(DiagnosedRefusal) as ctx:
                 generate_materialized_view(schemas, view, dialect=Dialect.MYSQL, ignore_limitations=True)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
             msgs.append(str(ctx.exception))
-        self.assertIn("ORDER_SENSITIVE_AGGREGATE", msgs[0])
         self.assertEqual(msgs[0], msgs[1])
 
     def test_mysql_big_result_hint_ignores_group_by_inside_a_literal(self) -> None:
@@ -311,9 +312,9 @@ class TestTypeTextTokenClassification(unittest.TestCase):
         self.assertRegex(sum_col('pg_catalog."int8"'), r"\bs NUMERIC\b")
         self.assertRegex(sum_col('pg_catalog."numeric"(10,2)'), r"\bs NUMERIC\b")
         for user_type in ('"my int"', 'public."int4"', 'public.int4'):
-            with self.assertRaises(Exception, msg=user_type) as ctx:
+            with self.assertRaises(DiagnosedRefusal, msg=user_type) as ctx:
                 sum_col(user_type)
-            self.assertIn("ORDER_SENSITIVE_AGGREGATE", str(ctx.exception))
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED", user_type)
 
     def test_pg_collate_clause_shapes_are_split_consistently(self) -> None:
         pg = self._compiler(Dialect.POSTGRES)

@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 import sqlglot
 from sqlglot import exp
 
-from test_matview_sync import FLOAT_OPT_IN, pin_native_plan
+from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN, pin_native_plan
 from matview_sync import (
     Dialect,
     EngineVersion,
@@ -34,7 +34,7 @@ from matview_sync import (
     parse_engine_version,
     parse_table_schema,
 )
-from matview.diagnostics import Strategy
+from matview.diagnostics import DiagnosedRefusal, Strategy
 
 
 def _pg_distinct_aux_ddls(ddls: list[str]) -> list[str]:
@@ -88,7 +88,9 @@ class TestPostgresVarianceNullifGuards(unittest.TestCase):
         self.assertIn("NULLIF((c - 1), 0)", my_var)
 
         # 4. SQLite safe guards
-        compiler_sqlite = IncrementalViewCompiler(schemas, plan.view_spec, dialect=Dialect.SQLITE)
+        compiler_sqlite = IncrementalViewCompiler(
+            schemas, plan.view_spec, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN
+        )
         sq_var = compiler_sqlite._variance_formula_sql("c", "s", "s2", is_sample=True, is_stddev=False)
         self.assertIn("NULLIF((c - 1), 0)", sq_var)
 
@@ -110,7 +112,7 @@ class TestPostgresVarianceNullifGuards(unittest.TestCase):
         )
 
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        manager.register_view(view_sql, populate=True)
+        manager.register_view(view_sql, populate=True, accept_limitations=SQLITE_FLOAT_OPT_IN)
 
         # 1. N = 0 rows: query view, must return empty (no groups)
         rows = conn.execute("SELECT * FROM mv_stats;").fetchall()
@@ -525,7 +527,7 @@ class TestSQLiteWithoutRowidAndReturning(unittest.TestCase):
             "SELECT order_id, item_id, SUM(price) AS total "
             "FROM order_items GROUP BY order_id, item_id;"
         )
-        plan = generate_materialized_view(schemas, view_sql, dialect=Dialect.SQLITE)
+        plan = generate_materialized_view(schemas, view_sql, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.assertIn("WITHOUT ROWID", plan.backing_table_ddl)
 
         # 2. Distinct aux table with composite PK also emits WITHOUT ROWID
@@ -534,7 +536,7 @@ class TestSQLiteWithoutRowidAndReturning(unittest.TestCase):
             "SELECT order_id, COUNT(DISTINCT item_id) AS d_items "
             "FROM order_items GROUP BY order_id;"
         )
-        plan_dist = generate_materialized_view(schemas, view_dist_sql, dialect=Dialect.SQLITE)
+        plan_dist = generate_materialized_view(schemas, view_dist_sql, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.assertTrue(len(plan_dist.auxiliary_table_ddls) > 0)
         probe_ddls = [d for d in plan_dist.auxiliary_table_ddls if "probe_key" in d]
         # The writer-probe table is keyed by `INTEGER PRIMARY KEY` (already its rowid, see below).
@@ -552,7 +554,7 @@ class TestSQLiteWithoutRowidAndReturning(unittest.TestCase):
         schema_sql = "CREATE TABLE users (id INTEGER PRIMARY KEY, dept TEXT, score REAL);"
         schemas = parse_table_schema(schema_sql)
         view_sql = "CREATE VIEW mv_users AS SELECT dept, SUM(score) AS total FROM users GROUP BY dept;"
-        plan = generate_materialized_view(schemas, view_sql, dialect=Dialect.SQLITE)
+        plan = generate_materialized_view(schemas, view_sql, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.assertIn("WITHOUT ROWID", plan.backing_table_ddl)  # __mv_pk TEXT NOT NULL PRIMARY KEY
         glob = generate_materialized_view(
             schemas, "CREATE VIEW mv_glob AS SELECT COUNT(*) AS n FROM users;", dialect=Dialect.SQLITE
@@ -577,7 +579,7 @@ class TestSQLiteWithoutRowidAndReturning(unittest.TestCase):
             "FROM sales GROUP BY store_id, dept_id;"
         )
 
-        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         plan = manager.register_view(view_sql, populate=True)
 
         # Verify backing table in sqlite_master has WITHOUT ROWID
@@ -1645,6 +1647,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
                 all_trigs = "\n".join(plan.trigger_ddls)
                 self.assertIsNone(unrestricted_del_re.search(all_trigs), all_trigs)
@@ -1668,6 +1671,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "FROM t JOIN d_str ON t.g = d_str.code GROUP BY d_str.label;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
                 all_str = "\n".join(plan_str.trigger_ddls)
                 self.assertIsNone(unrestricted_del_re.search(all_str), all_str)
@@ -1684,6 +1688,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "GROUP BY d.name, t.w;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
                 all_p3 = "\n".join(p3.trigger_ddls)
                 self.assertIsNone(unrestricted_del_re.search(all_p3), all_p3)
@@ -1701,6 +1706,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "FROM t GROUP BY g;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
                 self.assertNotIn("\n    a ", p_agg.backing_table_ddl)
                 self.assertNotIn("__mv_cnt_", p_agg.backing_table_ddl)
@@ -1724,6 +1730,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "FROM t GROUP BY g HAVING AVG(v) > 5;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
                 self.assertNotIn("__mv_elem_", p_comp.backing_table_ddl)
                 self.assertIn("AS a2", p_comp.reader_view_ddl)
@@ -1736,6 +1743,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "CREATE VIEW v_proj AS SELECT id, g, v FROM t;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
                 ai_proj = next(d for d in p_proj.trigger_ddls if "__t_ai" in d)
                 self.assertIn("VALUES (", ai_proj)
@@ -1757,7 +1765,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                 "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL);"
                 "INSERT INTO d VALUES (1, 'A', 10);"
             )
-            mgr = MaterializedViewManager(con, dialect="sqlite")
+            mgr = MaterializedViewManager(con, dialect="sqlite", accept_limitations=SQLITE_FLOAT_OPT_IN)
             plan_live = mgr.register_view(
                 "CREATE VIEW mv_j_eqp AS SELECT d.name, COUNT(*) AS c "
                 "FROM t JOIN d ON t.g = d.g GROUP BY d.name;"
@@ -2948,10 +2956,14 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             ("mariadb:12.3", False),
             ("sqlite", False),
         ):
+            # SUM over INT columns is exact on MySQL/MariaDB; on SQLite the columns
+            # are non-STRICT (possibly REAL), refused by default: opt in explicitly.
+            accept = SQLITE_FLOAT_OPT_IN if engine == "sqlite" else ()
             for label, vsql in views:
                 with self.subTest(engine=engine, shape=label):
                     plan = generate_materialized_view(
-                        schema, vsql, dialect=engine, ignore_limitations=True
+                        schema, vsql, dialect=engine, ignore_limitations=True,
+                        accept_limitations=accept,
                     )
                     all_trigs = "\n".join(plan.trigger_ddls)
                     self.assertIn("__mv_delta", all_trigs)
@@ -2971,6 +2983,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     "FROM t1 a JOIN t3 c ON a.k1 = c.id GROUP BY c.grp;",
                     dialect=engine,
                     ignore_limitations=True,
+                    accept_limitations=accept,
                 )
                 a_au = next(d for d in plan_u2.trigger_ddls if "__t1_au" in d)
                 self.assertNotIn("__mv_delta", a_au)
@@ -3274,14 +3287,16 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
                     with self.assertRaisesRegex(UnsupportedMaterializedViewError, r"var_pop\(v\).*stats_var_pop"):
                         MaterializedViewManager(
                             conn, **({"dialect": Dialect.SQLITE} if not pin else pin)
-                        ).register_view(view, ignore_limitations=ignore)
+                        ).register_view(view, ignore_limitations=ignore, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     with self.assertRaises(UnsupportedMaterializedViewError):
                         generate_materialized_view(
                             conn, view, ignore_limitations=ignore, accept_limitations=FLOAT_OPT_IN, **pin
                         )
         # The conforming functions of the test harness / a correct UDF are accepted.
         conn = self._connect(True)
-        MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(view)
+        MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
+            view, accept_limitations=SQLITE_FLOAT_OPT_IN
+        )
 
     def test_every_spelling_and_shape_is_refused_and_unflagged_names_are_not(self) -> None:
         from matview_sync import UnsupportedMaterializedViewError
@@ -3313,11 +3328,11 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         )
         generate_materialized_view(
             schemas, "CREATE VIEW v AS SELECT g, STDDEV_POP(v) AS s, SUM(v) AS t FROM t GROUP BY g",
-            dialect=Dialect.SQLITE, engine_version=only_pop,
+            dialect=Dialect.SQLITE, engine_version=only_pop, accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         generate_materialized_view(
             schemas, "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
-            dialect=Dialect.SQLITE, engine_version=all_flagged,
+            dialect=Dialect.SQLITE, engine_version=all_flagged, accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
 
     def test_probe_checks_every_result_aspect(self) -> None:
@@ -3423,10 +3438,12 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
                 parse_table_schema(self.SCHEMA), "CREATE VIEW v AS SELECT g, VAR_POP(v) AS s FROM t GROUP BY g",
                 dialect=Dialect.SQLITE,
                 engine_version=detect_version_for(foreign),
+                accept_limitations=SQLITE_FLOAT_OPT_IN,
             )
         generate_materialized_view(
             parse_table_schema(self.SCHEMA), "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
             dialect=Dialect.SQLITE, engine_version=detect_version_for(foreign),
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
 
     def test_message_names_only_the_functions_the_view_uses(self) -> None:
@@ -3435,7 +3452,8 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         conn = self._connect(False)
         with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
             generate_materialized_view(
-                conn, "CREATE VIEW v AS SELECT g, var_pop(v) AS s FROM t GROUP BY g", ignore_limitations=True
+                conn, "CREATE VIEW v AS SELECT g, var_pop(v) AS s FROM t GROUP BY g", ignore_limitations=True,
+                accept_limitations=SQLITE_FLOAT_OPT_IN,
             )
         message = str(ctx.exception)
         self.assertIn("defines var_pop ", message)
@@ -3905,25 +3923,31 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
         # of the events whose FK actions reach another source rebuild
         # (SQLITE_FK_CASCADE_JOIN_FULL_REFRESH); an UPDATE fires only ON
         # UPDATE actions and a DELETE only ON DELETE actions.
+        # SUM over a column of a non-STRICT table may accumulate REAL values,
+        # so those views are refused by default (FLOAT_PLAN_DEPENDENT_REFUSED,
+        # asserted below) and opt in to FLOAT_REASSOCIATION_ALLOWED here, which
+        # adds exactly one FLOAT_RELAXED_MAINTENANCE diagnostic after the
+        # cascade one; COUNT-only views are unaffected by the opt-in.
         both = ["UPDATE", "DELETE"]
-        for v_sql, parent, events in (
-            ("CREATE VIEW v_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;", "d", both),
-            ("CREATE VIEW v_cross AS SELECT d.name, COUNT(*) AS c FROM t CROSS JOIN d GROUP BY d.name;", "d", both),
-            ("CREATE VIEW v_3way AS SELECT x.tag, COUNT(*) AS c FROM t JOIN d ON t.g = d.g JOIN x ON t.xid = x.xid GROUP BY x.tag;", "d", both),
+        relaxed = ["FLOAT_RELAXED_MAINTENANCE"]
+        for v_sql, parent, events, float_codes in (
+            ("CREATE VIEW v_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;", "d", both, relaxed),
+            ("CREATE VIEW v_cross AS SELECT d.name, COUNT(*) AS c FROM t CROSS JOIN d GROUP BY d.name;", "d", both, []),
+            ("CREATE VIEW v_3way AS SELECT x.tag, COUNT(*) AS c FROM t JOIN d ON t.g = d.g JOIN x ON t.xid = x.xid GROUP BY x.tag;", "d", both, []),
             # t -> "my parent" has only ON DELETE SET DEFAULT.
-            ('CREATE VIEW v_qp AS SELECT p.label, COUNT(*) AS c FROM t JOIN "my parent" p ON t.mp = p.id GROUP BY p.label;', "my parent", ["DELETE"]),
+            ('CREATE VIEW v_qp AS SELECT p.label, COUNT(*) AS c FROM t JOIN "my parent" p ON t.mp = p.id GROUP BY p.label;', "my parent", ["DELETE"], []),
             # Transitive 2-hop cascade d -> mid -> leaf with mid absent from the
             # view: a d UPDATE updates mid (whose leaf FK is ON DELETE only),
             # so only DELETE reaches leaf.
-            ("CREATE VIEW v_trans AS SELECT d.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN d ON leaf.lid = d.g GROUP BY d.name;", "d", ["DELETE"]),
+            ("CREATE VIEW v_trans AS SELECT d.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN d ON leaf.lid = d.g GROUP BY d.name;", "d", ["DELETE"], relaxed),
             # NOT DEFERRABLE + ON CONFLICT REPLACE table joined to parent (ON UPDATE only).
-            ("CREATE VIEW v_nd AS SELECT d.name, COUNT(*) AS c FROM nd JOIN d ON nd.g = d.g GROUP BY d.name;", "d", ["UPDATE"]),
+            ("CREATE VIEW v_nd AS SELECT d.name, COUNT(*) AS c FROM nd JOIN d ON nd.g = d.g GROUP BY d.name;", "d", ["UPDATE"], []),
         ):
-            plan = generate_materialized_view(schemas, v_sql, dialect=Dialect.SQLITE)
+            plan = generate_materialized_view(schemas, v_sql, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, v_sql)
             self.assertEqual(
                 [d.code for d in plan.strategy_diagnostics],
-                ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"],
+                ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", *float_codes],
                 v_sql,
             )
             diag = plan.strategy_diagnostics[0]
@@ -3960,6 +3984,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             schemas,
             "CREATE VIEW v_cols AS SELECT d.name, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
             dialect=Dialect.SQLITE,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertIn(
             "an UPDATE of d leaving the columns the view reads from it (g, name) unchanged is skipped",
@@ -3972,9 +3997,13 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             schemas,
             "CREATE VIEW v_self_agg AS SELECT b.name AS parent_name, COUNT(*) AS c, SUM(a.v) AS s FROM nodes a JOIN nodes b ON a.pid = b.id GROUP BY b.name;",
             dialect=Dialect.SQLITE,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(p_self.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
-        self.assertEqual([d.code for d in p_self.strategy_diagnostics], ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"])
+        self.assertEqual(
+            [d.code for d in p_self.strategy_diagnostics],
+            ["SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", "FLOAT_RELAXED_REFRESH"],
+        )
         self.assertEqual(p_self.strategy_diagnostics[0].strategy, Strategy.FULL_REFRESH)
         self.assertEqual(
             p_self.strategy_diagnostics[0].to_dict()["details"]["rebuild_events"], {"nodes": ["INSERT", "UPDATE", "DELETE"]}
@@ -3989,6 +4018,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             schemas,
             "CREATE VIEW v_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
             dialect=Dialect.SQLITE,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         msg_vj = p_vj.strategy_diagnostics[0].message
         self.assertIn("d -> t (ON DELETE SET NULL, ON UPDATE CASCADE)", msg_vj)
@@ -3999,6 +4029,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             schemas,
             "CREATE VIEW v_trans AS SELECT d.name, COUNT(*) AS c, SUM(leaf.v) AS s FROM leaf JOIN d ON leaf.lid = d.g GROUP BY d.name;",
             dialect=Dialect.SQLITE,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertIn(
             "d -> mid (ON DELETE CASCADE, ON UPDATE CASCADE) -> leaf (ON DELETE CASCADE)",
@@ -4024,8 +4055,21 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             ("CREATE VIEW v_self_other AS SELECT x.tag, COUNT(*) AS c FROM nodes JOIN x ON nodes.id = x.xid GROUP BY x.tag;", Dialect.SQLITE),
             ("CREATE VIEW v_pg_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;", Dialect.POSTGRES),
         ):
-            plan = generate_materialized_view(schemas, v_sql, dialect=dial)
+            plan = generate_materialized_view(
+                schemas, v_sql, dialect=dial,
+                accept_limitations=SQLITE_FLOAT_OPT_IN if dial is Dialect.SQLITE else (),
+            )
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, (dial, v_sql))
+
+        # Default (no opt-in): SUM over a non-STRICT SQLite column is refused,
+        # for the cascade join and the plain single-table view alike.
+        for v_sql in (
+            "CREATE VIEW v_j AS SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
+            "CREATE VIEW v_agg AS SELECT g, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY g;",
+        ):
+            with self.assertRaises(DiagnosedRefusal, msg=v_sql) as ctx:
+                generate_materialized_view(schemas, v_sql, dialect=Dialect.SQLITE)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED", v_sql)
 
         # Manually constructed TableSchema with fk_cascade_actions but no
         # fk_cascade_edges fails closed on SQLite joins.
@@ -4171,7 +4215,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                         """
                     )
                     conn.commit()
-                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     views = {
                         "v_j": "SELECT d.name, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name",
                         "v_pj": "SELECT t.id, d.name, t.v FROM t JOIN d ON t.g = d.g",
@@ -4185,7 +4229,9 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                     }
                     plans = {}
                     for vn, q in views.items():
-                        plans[vn] = mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+                        # SUM over non-STRICT columns: opt in (refused by default;
+                        # asserted in test_sqlite_fk_cascade_targets_and_routing_contracts).
+                        plans[vn] = mgr.register_view(f"CREATE VIEW {vn} AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
                     # MaterializedViewManager configures recursive_triggers = ON; restore
                     # and verify the setting under test so rec_triggers=0 is genuinely exercised.
                     conn.execute(f"PRAGMA recursive_triggers = {rec_triggers};")
@@ -4286,11 +4332,18 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                 ),
             }
             for vn, q in views.items():
-                plan = mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+                # SUM over non-STRICT columns: opt in (refused by default); the
+                # opt-in adds one FLOAT_RELAXED_MAINTENANCE diagnostic to the
+                # SUM views (rv_mixed reads only COUNT/MIN/MAX).
+                plan = mgr.register_view(f"CREATE VIEW {vn} AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
                 self.assertEqual(
-                    [(d.code, d.to_dict()["details"]["rebuild_tables"]) for d in plan.strategy_diagnostics],
-                    [("SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", ["d"])],
+                    [
+                        (d.code, d.to_dict()["details"].get("rebuild_tables"))
+                        for d in plan.strategy_diagnostics
+                    ],
+                    [("SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", ["d"])]
+                    + ([("FLOAT_RELAXED_MAINTENANCE", None)] if "SUM(" in q else []),
                     vn,
                 )
             # INSERT OR REPLACE deletes through the DELETE trigger only with
@@ -4417,7 +4470,11 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             conn.executescript(ddl)
             conn.commit()
             mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-            plans = {vn: mgr.register_view(f"CREATE VIEW {vn} AS {q};") for vn, (q, _events) in views.items()}
+            # Every view sums a non-STRICT column: opt in (refused by default).
+            plans = {
+                vn: mgr.register_view(f"CREATE VIEW {vn} AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
+                for vn, (q, _events) in views.items()
+            }
             conn.commit()
 
             def _rows(sql: str) -> list:
@@ -4492,9 +4549,12 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             for vn, (q, events) in views.items():
                 plan = plans[vn]
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, vn)
+                # Every view sums a column: the float opt-in adds its announcement
+                # after the routing diagnostic (present only when events is not None).
                 self.assertEqual(
-                    [d.to_dict()["details"]["rebuild_events"] for d in plan.strategy_diagnostics],
-                    [events] if events is not None else [],
+                    [(d.code, d.to_dict()["details"].get("rebuild_events")) for d in plan.strategy_diagnostics],
+                    ([("SQLITE_FK_CASCADE_JOIN_FULL_REFRESH", events)] if events is not None else [])
+                    + [("FLOAT_RELAXED_MAINTENANCE", None)],
                     vn,
                 )
                 self.assertEqual(
@@ -4527,8 +4587,10 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             conn.commit()
             mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
             q = "SELECT p.name, COUNT(*) AS n, SUM(c.v) AS s FROM c JOIN p ON c.pid = p.id GROUP BY p.name"
-            plan = mgr.register_view(f"CREATE VIEW v3 AS {q};")
-            self.assertEqual(list(plan.strategy_diagnostics), [])
+            # SUM over a non-STRICT column: opt in (refused by default); no
+            # cascade diagnostic yet, only the opt-in's relaxed one.
+            plan = mgr.register_view(f"CREATE VIEW v3 AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
+            self.assertEqual([d.code for d in plan.strategy_diagnostics], ["FLOAT_RELAXED_MAINTENANCE"])
 
             def _assert_exact(where: str) -> None:
                 self.assertEqual(sorted(conn.execute("SELECT * FROM v3")), sorted(conn.execute(q)), where)
@@ -4586,8 +4648,9 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             conn.commit()
             mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
             q = 'SELECT t.g, SUM(t."not deferrable x") AS s FROM t GROUP BY t.g'
-            mgr.register_view(f"CREATE VIEW v1 AS {q};")
-            mgr.register_view(f"CREATE VIEW v1x AS {q};", schema_sql=ddl)
+            # SUM over a non-STRICT column: opt in (refused by default).
+            mgr.register_view(f"CREATE VIEW v1 AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
+            mgr.register_view(f"CREATE VIEW v1x AS {q};", schema_sql=ddl, accept_limitations=SQLITE_FLOAT_OPT_IN)
             conn.execute("INSERT INTO t VALUES (1, 9, 0, 1)")  # ON CONFLICT REPLACE
             for vn in ("v1", "v1x"):
                 self.assertEqual(sorted(conn.execute(f"SELECT * FROM {vn}"), key=repr), sorted(conn.execute(q), key=repr), vn)
@@ -4627,7 +4690,10 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
             conn.executescript(ddl)
             conn.commit()
             mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-            plan = mgr.register_view(f"CREATE VIEW v AS {q};")
+            # SUM over a non-STRICT column is refused by default (asserted in
+            # test_preconditions_tier1_and_exact_after_population): opt in, so
+            # that the expected failures are the known divergences, not a refusal.
+            plan = mgr.register_view(f"CREATE VIEW v AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
             if not apply_dml:
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, case)
                 self.assertEqual(sorted(conn.execute("SELECT * FROM v")), sorted(conn.execute(q)), case)
@@ -4641,6 +4707,15 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
     def test_preconditions_tier1_and_exact_after_population(self) -> None:
         for case in self.CASES:
             self._run(case, apply_dml=False)
+        ddl, q, _dml = self.CASES["same_name_keys"]
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(ddl)
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(f"CREATE VIEW v AS {q};")
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        finally:
+            conn.close()
 
     def test_join_group_keys_with_same_column_name_on_two_tables(self) -> None:
         # Original 3-table repro (nullable keys) + additional DML transitions.
@@ -4779,7 +4854,7 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                 try:
                     conn.executescript(ddl)
                     conn.commit()
-                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan = mgr.register_view(f"CREATE VIEW v AS {q};")
                     if require_tier1:
                         self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, label)
@@ -4834,6 +4909,7 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                     f"GROUP BY {sch_prefix}.gp.name, {sch_prefix}.pm.name;",
                     dialect=dial,
                     ignore_limitations=True,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if dial == Dialect.SQLITE else (),
                 )
                 self.assertEqual(plan_3p.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
                 self.assertIn("PRIMARY KEY (name, pn)", plan_3p.backing_table_ddl)
@@ -4855,7 +4931,7 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                 try:
                     conn.executescript(ddl)
                     conn.commit()
-                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan = mgr.register_view(f"CREATE VIEW v AS {q};")
                     self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
                     conn.execute(dml)
@@ -4958,7 +5034,7 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                 try:
                     conn.executescript(c_ddl)
                     conn.commit()
-                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan = mgr.register_view(f"CREATE VIEW v AS {c_q};")
                     self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, label)
                     for c_dml in c_dmls:
@@ -4981,6 +5057,11 @@ def _counter_columns(plan, dialect: Dialect) -> list:
     return [c.name for c in ddl.find_all(sqlglot.exp.ColumnDef) if c.name.startswith("__mv_cnt_")]
 
 
+def _sqlite_float_accept(dialect) -> tuple:
+    """Explicit float opt-in for SQLite only (PostgreSQL/MySQL integer SUM is exact)."""
+    return SQLITE_FLOAT_OPT_IN if dialect == Dialect.SQLITE else ()
+
+
 class TestUnionAllNonNullCounterReuse(unittest.TestCase):
     def _plan(self, nullable_second_branch: bool, dialect: Dialect):
         nullability = "" if nullable_second_branch else " NOT NULL"
@@ -4996,8 +5077,25 @@ class TestUnionAllNonNullCounterReuse(unittest.TestCase):
             "GROUP BY k"
         )
         return generate_materialized_view(
-            schemas, view_sql, dialect=dialect, ignore_limitations=True
+            schemas, view_sql, dialect=dialect, ignore_limitations=True, accept_limitations=_sqlite_float_accept(dialect)
         )
+
+    def test_sqlite_sum_over_non_strict_column_is_refused_by_default(self):
+        # SUM over non-STRICT INT columns may accumulate REAL values (refused, also
+        # under ignore_limitations); PostgreSQL/MySQL integer SUM is exact and needs no opt-in.
+        schemas = parse_table_schema(
+            "CREATE TABLE branch_a (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);"
+            " CREATE TABLE branch_b (id INT PRIMARY KEY, k INT NOT NULL, x INT NOT NULL);",
+            dialect=Dialect.SQLITE,
+        )
+        view_sql = (
+            "CREATE VIEW v AS SELECT k, COUNT(*) AS n, SUM(u.x) AS s "
+            "FROM (SELECT k, x FROM branch_a UNION ALL SELECT k, x FROM branch_b) AS u GROUP BY k"
+        )
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as refused:
+                generate_materialized_view(schemas, view_sql, dialect=Dialect.SQLITE, ignore_limitations=ignore)
+            self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
 
     def test_not_null_argument_reuses_count_star_for_every_branch_and_dialect(self):
         for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
@@ -5025,7 +5123,8 @@ class TestUnionAllNonNullCounterReuse(unittest.TestCase):
                     "GROUP BY k"
                 )
                 plan = generate_materialized_view(
-                    schemas, view_sql, dialect=dialect, ignore_limitations=True
+                    schemas, view_sql, dialect=dialect, ignore_limitations=True,
+                    accept_limitations=_sqlite_float_accept(dialect),
                 )
                 self.assertTrue(_counter_columns(plan, dialect))
 
@@ -5044,7 +5143,8 @@ class TestUnionAllNonNullCounterReuse(unittest.TestCase):
                     "GROUP BY k"
                 )
                 plan = generate_materialized_view(
-                    schemas, view_sql, dialect=dialect, ignore_limitations=True
+                    schemas, view_sql, dialect=dialect, ignore_limitations=True,
+                    accept_limitations=_sqlite_float_accept(dialect),
                 )
                 self.assertTrue(_counter_columns(plan, dialect))
 
@@ -5075,7 +5175,9 @@ class TestUnionAllNonNullCounterReuse(unittest.TestCase):
             "CREATE VIEW v AS SELECT k, COUNT(*) AS c, SUM(u.x) AS s FROM "
             f"(SELECT k, x, y FROM branch_a UNION ALL {second_branch_select}) AS u GROUP BY k"
         )
-        return generate_materialized_view(schemas, view_sql, dialect=dialect, ignore_limitations=True)
+        return generate_materialized_view(
+            schemas, view_sql, dialect=dialect, ignore_limitations=True, accept_limitations=_sqlite_float_accept(dialect)
+        )
 
     def test_union_columns_are_matched_by_position_not_by_branch_alias(self):
         # u.x is the second column: branch_b contributes nullable n there even
@@ -5277,6 +5379,7 @@ class TestSQLiteWriterConnectionGuards(unittest.TestCase):
             schemas,
             "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
             dialect=Dialect.SQLITE,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         # The guards never read a pragma table-valued function: SQLite refuses
         # it inside a trigger on a connection with trusted_schema OFF.
@@ -5442,7 +5545,7 @@ class TestSqliteJoinGroupKeysDifferential(unittest.TestCase):
                     for stmt, params in ins:
                         conn.execute(stmt, params)
                     conn.commit()
-                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
                         mgr.register_view(f"CREATE VIEW v AS {query};")

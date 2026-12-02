@@ -88,7 +88,7 @@ SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 3;
 ```
 
 ```sh run
-python3 matview_sync.py diff --db app.db --view top.sql | sed -n 1,7p
+python3 matview_sync.py diff --db app.db --view top.sql | sed -n '1,3p;5,8p'
 python3 matview_sync.py diff --db app.db --view views.sql --json | grep -o '"strategy": "[a-z_]*"' | sed -n 1p
 ```
 
@@ -156,7 +156,7 @@ Falling back to a costlier strategy is never silent: it is announced when you re
 
 - **Known gaps.** The materialized result is checked against the original view by differential tests, but open divergences remain; they are listed in [Known limitations](GUIDE.md#known-limitations) with their [TODO.md](TODO.md) entries. A successful registration is not a proof that your workload is covered.
 - **Triggers must fire.** Writes that bypass triggers are not maintained. On SQLite, every connection that writes source tables must run `PRAGMA recursive_triggers = ON` (an `INSERT` or `UPDATE` from a connection without it is refused); MySQL and MariaDB do not fire triggers for `TRUNCATE`, so views there are refused until you accept `MYSQL_NO_TRUNCATE_TRIGGER` and use `DELETE FROM` instead.
-- **Floating-point aggregates** (`SUM`, `AVG`, ... over `FLOAT`/`DOUBLE`/`REAL`) depend on the engine's row order. On PostgreSQL, MySQL and MariaDB they are refused unless you accept `ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`; use an exact type instead. See [Floating-point aggregates](GUIDE.md#floating-point-aggregates).
+- **Floating-point aggregates** (`SUM`, `AVG`, ... over `FLOAT`/`DOUBLE`/`REAL`) depend on the engine's row order. They are refused on every engine unless you accept `FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED` or `FLOAT_REASSOCIATION_ALLOWED`; the refusal suggests an exact `CAST` instead. See [Floating-point aggregates](GUIDE.md#floating-point-aggregates).
 - **Write cost.** Non-incremental strategies make writes proportional to a group or to the whole source data. Read the diagnostics and benchmark your write load.
 - **Concurrency.** Depending on the engine, isolation level and query shape, writers may deadlock or fail to serialize and must be retried: [Concurrency notes](GUIDE.md#concurrency-notes).
 - **Schema changes** made outside matview need `--check-drift` and `--repair`: [Replacement, schema changes and repair](GUIDE.md#replacement-schema-changes-and-repair).

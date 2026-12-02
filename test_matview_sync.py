@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 import warnings
 
 from matview_sync import (
+    UnsupportedMaterializedViewError,
     BackfillInterruptedError,
     UnsafeReplacementError,
     DEFAULT_OBJECT_PREFIX,
@@ -76,13 +77,19 @@ from matview_sync import (
 )
 import matview_sync as _matview_sync_module
 from matview.dialects.emitters import mysql_read_committed_guard_sql
+from matview.diagnostics import DiagnosedRefusal
 
 # Explicit per-code acceptance used by tests that install floating-point
 # SUM/AVG/VAR/STDDEV views on PostgreSQL/MySQL/MariaDB for a purpose other
 # than float exactness. Views compiled with it have their order-sensitive
 # columns excluded from value comparison (see _ORDER_SENSITIVE_OPT_IN_VIEWS).
+# SQLite counterpart: the explicit opt-in that keeps the SQLite maintenance
+# these tests exercise (non-provably-INTEGER SUM/AVG/TOTAL, VAR/STDDEV are
+# refused by default). Opted-in SQLite views stay compared exactly.
+SQLITE_FLOAT_OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
+
 FLOAT_OPT_IN = (
-    "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",
+    "FLOAT_REASSOCIATION_ALLOWED",
     "ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE",
     "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX",
 )
@@ -111,14 +118,18 @@ def pin_native_plan(cur: Any, dialect: Any) -> None:
 
 
 def _record_opt_in(plans: Any) -> Any:
-    """Note views whose plan carries ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE
+    """Note views whose plan carries FLOAT_REASSOCIATION_ALLOWED
     (they could only compile with the explicit acceptance)."""
     seq = plans if isinstance(plans, (list, tuple)) else [plans]
     for plan in seq:
         for sub in (getattr(plan, "sub_plans", None) or [plan]):
             # View names repeat across suites and engines: the latest
-            # compilation of a name decides.
-            if any(l.code == "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE" for l in sub.limitations):
+            # compilation of a name decides. SQLite keeps master's native
+            # group recompute and has no auto-analyze: its opted-in views
+            # stay compared exactly (as in _compile_plan_for_test).
+            if sub.dialect != Dialect.SQLITE and any(
+                l.code == "FLOAT_REASSOCIATION_ALLOWED" for l in sub.limitations
+            ):
                 _ORDER_SENSITIVE_OPT_IN_VIEWS.add(sub.view_name.lower())
             else:
                 _ORDER_SENSITIVE_OPT_IN_VIEWS.discard(sub.view_name.lower())
@@ -226,7 +237,7 @@ class NumericTolerance:
 @dataclass(frozen=True)
 class ValueNotCompared(NumericTolerance):
     """Column policy for best-effort columns of views installed under an
-    explicit per-code opt-in (ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE):
+    explicit per-code opt-in (FLOAT_REASSOCIATION_ALLOWED):
     the library does not claim their float values equal the original view,
     so when both values are floats only NULL-ness and the float type are
     compared -- never the value under some error budget. Non-float values in
@@ -349,7 +360,7 @@ def _values_equal(a: Any, b: Any, tol: float | NumericTolerance) -> bool:
 # columns have no budget on any engine (SQLite folds only provably exact
 # integer sums and recomputes everything else natively). On PostgreSQL/MySQL/
 # MariaDB floating-point SUM/AVG/VAR/STDDEV are refused by default
-# (ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE: the original view's value
+# (FLOAT_REASSOCIATION_ALLOWED: the original view's value
 # depends on its plan); views the battery installs under the explicit per-code
 # opt-in have exactly those columns excluded from value comparison
 # (ValueNotCompared: NULL-ness and type only), never compared under a budget.
@@ -360,7 +371,7 @@ def _values_equal(a: Any, b: Any, tol: float | NumericTolerance) -> bool:
 # with zero numerical tolerance.
 _SQLITE_STATISTICAL_TOLERANCE = NumericTolerance()
 # Views installed only under the per-code opt-in for
-# ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE: their order-sensitive aggregate
+# FLOAT_REASSOCIATION_ALLOWED: their order-sensitive aggregate
 # columns are excluded from value comparison by name (VALUE_NOT_COMPARED).
 _ORDER_SENSITIVE_OPT_IN_VIEWS: Set[str] = set()
 _ORDER_SENSITIVE_FUNCTIONS = frozenset({
@@ -3523,10 +3534,28 @@ def _compile_plan_for_test(
                 )
         with warnings.catch_warnings(record=True) as emitted:
             warnings.simplefilter("always", EngineLimitationWarning)
-            plan = generate_materialized_view(
-                schema_source, view_ddl, ignore_limitations=True,
-                accept_limitations=per_code, **options
-            )
+            try:
+                plan = generate_materialized_view(
+                    schema_source, view_ddl, ignore_limitations=True,
+                    accept_limitations=per_code, **options
+                )
+            except UnsupportedMaterializedViewError as refusal:
+                # Documented, non-bypassable MariaDB statistics refusal of the
+                # exact full refresh (fixed-decimal VAR/STDDEV results cannot
+                # be reproduced from a stored double): the relaxed incremental
+                # mode is the maintenance this view is offered, as before the
+                # refresh default. Anything else propagates.
+                float_default = getattr(getattr(refusal, "diagnostic", None), "code", "") == "FLOAT_PLAN_DEPENDENT_REFUSED"
+                if "on MariaDB" not in str(refusal) and "table instances" not in str(refusal) and not float_default:
+                    raise
+                del emitted[:]
+                plan = generate_materialized_view(
+                    schema_source, view_ddl, ignore_limitations=True,
+                    accept_limitations=sorted(set(per_code) | set(FLOAT_OPT_IN)), **options
+                )
+                expected_codes = set(expected_codes) | (
+                    {lim.code for lim in plan.limitations} & set(FLOAT_OPT_IN)
+                )
         limitation_warnings = [
             warning for warning in emitted
             if issubclass(warning.category, EngineLimitationWarning)
@@ -3551,11 +3580,43 @@ def _compile_plan_for_test(
                 "Override warning omitted limitation codes: "
                 + ", ".join(sorted(missing_warning_codes))
             )
-        if "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE" in expected_codes:
+        if "FLOAT_REASSOCIATION_ALLOWED" in expected_codes:
             if "BEST-EFFORT" not in warning_text:
                 raise AssertionError("Opt-in warning does not state the best-effort contract")
             _ORDER_SENSITIVE_OPT_IN_VIEWS.add(plan.view_name.lower())
         return plan, True, tuple(sorted(expected_codes))
+    except UnsupportedMaterializedViewError as refusal:
+        # Order-sensitive floating-point aggregates are refused by default (their
+        # live result is plan-dependent: FLOAT_PLAN_DEPENDENT_REFUSED), and
+        # MySQL/MariaDB also refuse a floating-point sum over a multi-table query
+        # under the refresh opt-in; the reassociation opt-in is the maintenance
+        # the differential runs (its float columns are excluded by name).
+        diag = getattr(refusal, "diagnostic", None)
+        if diag is not None and diag.code == "FLOAT_PLAN_DEPENDENT_REFUSED":
+            try:
+                generate_materialized_view(schema_source, view_ddl, ignore_limitations=True, **options)
+            except UnsupportedMaterializedViewError:
+                pass
+            else:
+                raise AssertionError("ignore_limitations alone lifted the plan-dependent float refusal") from refusal
+            if not any(r.get("kind") == "accept_limitation" for r in diag.remedies):
+                raise AssertionError("the float refusal names no opt-in remedy") from refusal
+        elif "table instances" not in str(refusal):
+            raise
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always", EngineLimitationWarning)
+            plan = generate_materialized_view(
+                schema_source, view_ddl, ignore_limitations=True,
+                accept_limitations=sorted(FLOAT_OPT_IN), **options
+            )
+        relaxed_codes = {lim.code for lim in plan.limitations} & set(FLOAT_OPT_IN)
+        if "FLOAT_REASSOCIATION_ALLOWED" not in relaxed_codes:
+            raise AssertionError(f"relaxed plan lacks FLOAT_REASSOCIATION_ALLOWED: {sorted(relaxed_codes)}") from refusal
+        if options.get("dialect") not in (Dialect.SQLITE, "sqlite"):
+            # SQLite keeps master's native group recompute and has no
+            # auto-analyze: its opted-in views stay compared exactly.
+            _ORDER_SENSITIVE_OPT_IN_VIEWS.add(plan.view_name.lower())
+        return plan, True, tuple(sorted(relaxed_codes))
 
 
 # Views installed together on one live MySQL/MariaDB database (run_batch and
@@ -5460,8 +5521,20 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             INSERT INTO items VALUES (1, 'book', 15.0), (2, 'book', 25.0), (3, 'game', 60.0);
             """
         )
-        plan = mgr.register_view(
-            "CREATE VIEW item_summary AS SELECT category, COUNT(*) AS cnt, SUM(price) AS total FROM items GROUP BY category;"
+        item_summary_ddl = "CREATE VIEW item_summary AS SELECT category, COUNT(*) AS cnt, SUM(price) AS total FROM items GROUP BY category;"
+        # Default: SUM over a REAL column is plan-dependent and refused, also
+        # under ignore_limitations; nothing is installed by the refusal.
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as refused:
+                mgr.register_view(item_summary_ddl, ignore_limitations=ignore)
+            self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+            self.assertTrue(refused.exception.diagnostic.remedies)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%item_summary%'").fetchone()[0], 0
+        )
+        plan = mgr.register_view(item_summary_ddl, accept_limitations=SQLITE_FLOAT_OPT_IN)
+        self.assertEqual(
+            [lim.code for lim in plan.limitations], ["FLOAT_REASSOCIATION_ALLOWED"]
         )
         self.assertEqual(plan.view_name, "item_summary")
         self.assertFalse(plan.view_name.startswith("__matview_"))
@@ -5498,6 +5571,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             incremental_backfill=True,
             batch_size=2,
             on_progress=lambda b, d: progress_calls.append((b, d)),
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(p1.incremental_backfill_spec.mode, "pk_range_fold")
         self.assertGreaterEqual(len(progress_calls), 2)
@@ -5512,6 +5586,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             "CREATE VIEW v_pk_fold AS SELECT svc, COUNT(*) AS cnt, SUM(latency) AS s_lat FROM logs GROUP BY svc;",
             dialect="sqlite",
             incremental_backfill=False,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         p_inc = generate_materialized_view(
             "CREATE TABLE logs (id INTEGER PRIMARY KEY, svc TEXT, latency INTEGER);",
@@ -5519,6 +5594,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             dialect="sqlite",
             incremental_backfill=True,
             batch_size=2,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertNotEqual(p_full.all_statements(), p_inc.all_statements())
         self.assertTrue(any("__mv_batches" in s for s in p_inc.get_populate_statements()))
@@ -5528,6 +5604,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             "CREATE VIEW v_grp_batch AS SELECT svc, COUNT(DISTINCT latency) AS dl, SUM(latency) AS s_lat FROM logs GROUP BY svc;",
             incremental_backfill=True,
             batch_size=1,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(p2.incremental_backfill_spec.mode, "group_key_batch")
         self.assertEqual(
@@ -5567,7 +5644,8 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             [
                 "CREATE VIEW v_dept AS SELECT dept, COUNT(*) AS cnt, SUM(price) AS sum_p FROM products GROUP BY dept;",
                 "CREATE VIEW v_expensive AS SELECT id, dept, price FROM products WHERE price >= 100.0;",
-            ]
+            ],
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(status1, {"v_dept": "created", "v_expensive": "created"})
 
@@ -5577,6 +5655,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 "CREATE VIEW v_expensive AS SELECT id, dept, price FROM products WHERE price >= 150.0;",
             ],
             prune_removed=False,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(status2["v_dept"], "unchanged")
         self.assertEqual(status2["v_expensive"], "updated")
@@ -5584,6 +5663,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         status3 = mgr.sync_views(
             ["CREATE VIEW v_dept AS SELECT dept, COUNT(*) AS cnt, SUM(price) AS sum_p FROM products GROUP BY dept;"],
             prune_removed=True,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(status3["v_expensive"], "dropped")
 
@@ -5852,7 +5932,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
 
         # 5. CLI `--db <sqlite_file>` without `--schema` (pulls schema from existing SQLite file)
         import io
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stderr, redirect_stdout
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "existing.db")
             sq_c = sqlite3.connect(db_path)
@@ -5861,12 +5941,28 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             sq_c.commit()
             sq_c.close()
 
+            zone_view = "CREATE VIEW v_zone_temp AS SELECT zone, COUNT(*) AS n, AVG(temp) AS avg_t FROM cli_sensors GROUP BY zone;"
+            # Default: AVG over a REAL column is refused (plan-dependent float
+            # result) and nothing is applied.
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(io.StringIO()) as err:
+                rc = cli_main(["--db", db_path, "--view", zone_view, "--apply"])
+            self.assertEqual(rc, 2)
+            cli_out = buf.getvalue() + err.getvalue()
+            self.assertIn("View 'v_zone_temp' refused: AVG(temp)", cli_out)
+            self.assertIn("--accept-limitation FLOAT_REASSOCIATION_ALLOWED", cli_out)
+            sq_c2 = sqlite3.connect(db_path)
+            self.assertEqual(
+                sq_c2.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%v_zone_temp%'").fetchone()[0], 0
+            )
+            sq_c2.close()
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = cli_main(
                     [
                         "--db", db_path,
-                        "--view", "CREATE VIEW v_zone_temp AS SELECT zone, COUNT(*) AS n, AVG(temp) AS avg_t FROM cli_sensors GROUP BY zone;",
+                        "--view", zone_view,
+                        "--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED",
                         "--apply",
                     ]
                 )
@@ -5918,7 +6014,8 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         # Corpus 1: pure-SQLite bitwise expressions in group_key_batch
         c1 = corpus["corpus_01_sqlite_bitwise_distinct_and_delete_recompute"]
         p1 = generate_materialized_view(
-            c1["schema"], c1["views"][0][1], dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=2
+            c1["schema"], c1["views"][0][1], dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=2,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertEqual(p1.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
         self.assertIn(">> 0) & 1", "\n".join(p1.initial_populate_sqls))
@@ -6331,7 +6428,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertNotIn("FOR EACH ROW", "\n".join(p_pg11.trigger_ddls))
 
         # SQLite 3.20 (before 3.24 UPSERT) automatically selects GROUP_SCOPED_DELTA instead of ALGEBRAIC_DELTA
-        p_sq320 = generate_materialized_view(schema, view_sql, engine_version="sqlite:3.20.0")
+        p_sq320 = generate_materialized_view(schema, view_sql, engine_version="sqlite:3.20.0", accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.assertEqual(p_sq320.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
         self.assertNotIn("ON CONFLICT", "\n".join(p_sq320.trigger_ddls))
 
@@ -6377,15 +6474,24 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             "--engine-version", "postgres:17.2",
             "--ignore-limitations",
         ])
-        # SUM over DOUBLE PRECISION: --ignore-limitations alone does not
-        # accept ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE.
-        self.assertNotEqual(rc_ev, 0)
+        # SUM over DOUBLE PRECISION: refused by default (exit 2), even with
+        # --ignore-limitations; --accept-limitation FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED
+        # selects the full refresh and FLOAT_REASSOCIATION_ALLOWED the relaxed mode.
+        self.assertEqual(rc_ev, 2)
         rc_ev = cli_main([
             "--schema", schema,
             "--view", view_sql,
             "--engine-version", "postgres:17.2",
             "--ignore-limitations",
-            "--accept-limitation", "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",
+            "--accept-limitation", "FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED",
+        ])
+        self.assertEqual(rc_ev, 0)
+        rc_ev = cli_main([
+            "--schema", schema,
+            "--view", view_sql,
+            "--engine-version", "postgres:17.2",
+            "--ignore-limitations",
+            "--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED",
         ])
         self.assertEqual(rc_ev, 0)
         rc_maria = cli_main([
@@ -6393,7 +6499,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             "--view", view_sql,
             "--dialect", "mariadb:11.4",
             "--ignore-limitations",
-            "--accept-limitation", "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",
+            "--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED",
             "--accept-limitation", "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX",
         ])
         self.assertEqual(rc_maria, 0)
@@ -6555,6 +6661,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             """,
             incremental_backfill=True,
             batch_size=2,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         self.assertIn("__mv_m2_", plan_w.backing_table_ddl)
         r_g1_init = conn_w.execute("SELECT n, vp, vs, sp, ss FROM sensor_stats WHERE grp = 'g1'").fetchone()
@@ -6611,6 +6718,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             incremental_backfill=True,
             batch_size=3,
             on_progress=_concurrent_dml_during_backfill,
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         cat_wm = mgr_wm.get_catalog()[plan_wm.view_name]
         self.assertEqual(cat_wm["backfill_active"], 0)
@@ -7219,7 +7327,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertIn("stddev_decimal NUMERIC", postgres.backing_table_ddl)
         self.assertIn("variance_approximate DOUBLE PRECISION", postgres.backing_table_ddl)
 
-        sqlite = generate_materialized_view(schema, view, dialect="sqlite")
+        sqlite = generate_materialized_view(schema, view, dialect="sqlite", accept_limitations=SQLITE_FLOAT_OPT_IN)
         # SQLite SUM is INTEGER or REAL depending on the stored values, not on
         # the declared column type: the backing column has no affinity (BLOB)
         # so an integral REAL sum is not converted to INTEGER (or vice versa).
@@ -7235,7 +7343,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertIn("variance_decimal REAL", sqlite.backing_table_ddl)
         self.assertIn("stddev_decimal REAL", sqlite.backing_table_ddl)
         self.assertIn("variance_approximate REAL", sqlite.backing_table_ddl)
-        sqlite_idx = generate_materialized_view(schema, indexed_avg_view, dialect="sqlite")
+        sqlite_idx = generate_materialized_view(schema, indexed_avg_view, dialect="sqlite", accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.assertIn("avg_integer REAL", sqlite_idx.backing_table_ddl)
         self.assertIn("avg_decimal REAL", sqlite_idx.backing_table_ddl)
 
@@ -7472,15 +7580,28 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         JOIN measurements AS m ON m.category_id = c.id
         GROUP BY c.label;
         """
-        # Approximate join aggregates are rejected by default (accumulation
-        # order of a join is plan-dependent); the opt-in still recomputes them.
-        with self.assertRaisesRegex(EngineLimitationError, "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"):
-            generate_materialized_view(join_schema, join_view, dialect="postgres")
-        # The global override does not accept per-code limitations; join
-        # aggregates are additionally not recomputed race-free.
+        # Approximate join aggregates are refused by default (even with
+        # ignore_limitations); the refresh opt-in maintains them by a full
+        # refresh of the original query; the relaxed mode needs both per-code
+        # acceptances (join aggregates are not recomputed race-free).
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal):
+                generate_materialized_view(join_schema, join_view, dialect="postgres", ignore_limitations=ignore)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assertEqual(
+                generate_materialized_view(
+                    join_schema, join_view, dialect="postgres",
+                    accept_limitations=["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"],
+                ).strategy,
+                MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+            )
         with self.assertRaisesRegex(EngineLimitationError, "ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE"):
-            generate_materialized_view(join_schema, join_view, dialect="postgres", ignore_limitations=True)
-        with self.assertWarnsRegex(EngineLimitationWarning, "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"):
+            generate_materialized_view(
+                join_schema, join_view, dialect="postgres", ignore_limitations=True,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+            )
+        with self.assertWarnsRegex(EngineLimitationWarning, "FLOAT_REASSOCIATION_ALLOWED"):
             joined = generate_materialized_view(
                 join_schema, join_view, dialect="postgres", ignore_limitations=True, accept_limitations=FLOAT_OPT_IN
             )
@@ -7594,7 +7715,8 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             manager = MaterializedViewManager(conn, dialect="sqlite")
             manager.apply_schema_ddl(schema)
             plan = manager.register_view(
-                view_sql, incremental_backfill=True, batch_size=2
+                view_sql, incremental_backfill=True, batch_size=2,
+                accept_limitations=SQLITE_FLOAT_OPT_IN,
             )
 
             live_sql = (
@@ -7829,6 +7951,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 incremental_backfill=True,
                 batch_size=2,
                 on_progress=update_inclusive_cursor,
+                accept_limitations=SQLITE_FLOAT_OPT_IN,
             )
             actual = conn.execute(
                 "SELECT bucket, n, total FROM watermark_totals ORDER BY bucket"
@@ -7877,7 +8000,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             try:
                 manager = MaterializedViewManager(conn, dialect="sqlite")
                 manager.apply_schema_ddl(schema)
-                plan = manager.register_view(f"CREATE VIEW commuting_summary AS {live_sql};")
+                plan = manager.register_view(f"CREATE VIEW commuting_summary AS {live_sql};", accept_limitations=SQLITE_FLOAT_OPT_IN)
                 self.assertTrue(plan.auxiliary_table_names)
 
                 def reader() -> List[Tuple[Any, ...]]:
@@ -7949,7 +8072,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         try:
             manager = MaterializedViewManager(conn, dialect="sqlite")
             manager.apply_schema_ddl(schema)
-            plan = manager.register_view(view_sql)
+            plan = manager.register_view(view_sql, accept_limitations=SQLITE_FLOAT_OPT_IN)
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
 
             def assert_matches_live(label: str) -> List[Tuple[Any, ...]]:
