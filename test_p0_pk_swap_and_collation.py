@@ -128,7 +128,9 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         # 2. Initial populate of backing table
         for pop in plan.initial_populate_sqls:
             con.execute(pop)
-        # 3. Install triggers
+        # 3. Install the plan's auxiliary tables (the SQLite writer probe) and triggers
+        for aux in plan.auxiliary_table_ddls:
+            con.execute(aux)
         for trg in plan.trigger_ddls:
             con.execute(trg)
 
@@ -165,6 +167,8 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         con.execute("INSERT INTO nodes (id, val) VALUES (1, 'A'), (2, 'B'), (3, 'C');")
         for pop in plan.initial_populate_sqls:
             con.execute(pop)
+        for aux in plan.auxiliary_table_ddls:
+            con.execute(aux)
         for trg in plan.trigger_ddls:
             con.execute(trg)
 
@@ -192,6 +196,8 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         con.execute("INSERT INTO tasks (id, val) VALUES (1, 'keep'), (2, 'keep');")
         for pop in plan.initial_populate_sqls:
             con.execute(pop)
+        for aux in plan.auxiliary_table_ddls:
+            con.execute(aux)
         for trg in plan.trigger_ddls:
             con.execute(trg)
 
@@ -241,6 +247,8 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         con.execute("INSERT INTO inventory (tenant_id, item_id, qty) VALUES (10, 1, 100), (10, 2, 200);")
         for pop in plan.initial_populate_sqls:
             con.execute(pop)
+        for aux in plan.auxiliary_table_ddls:
+            con.execute(aux)
         for trg in plan.trigger_ddls:
             con.execute(trg)
 
