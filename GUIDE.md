@@ -1047,17 +1047,17 @@ guarantee trigger ordering, and a later-created user `BEFORE` trigger that
 executes `RAISE(IGNORE)` can prevent a matview guard from running. Avoid such
 trigger patterns; see the trigger interaction limitations above. Prefer
 `INSERT ... ON CONFLICT (...) DO UPDATE` where update semantics are intended.
-The guards read the pragma through SQLite's `pragma_recursive_triggers` table-valued
-function, which SQLite refuses to run from a trigger on a connection whose
-`PRAGMA trusted_schema` is OFF (the default of the `sqlite3` shell; Python's
-`sqlite3` module has it ON): such a writer fails with `unsafe use of virtual
-table "pragma_recursive_triggers"` until it also runs `PRAGMA trusted_schema =
-ON`. The Python API has a helper that sets and verifies the recursive-triggers
-pragma (no CLI; [docs/internal-api.md](docs/internal-api.md#sqlite-writer-connections)).
+The guards detect the setting with a recursion probe, not by reading the pragma,
+so they work whatever `PRAGMA trusted_schema` is (the `sqlite3` shell default is
+OFF, Python's `sqlite3` module's is ON): no extra pragma is needed. Each
+registered view owns one always-empty probe table (listed among its auxiliary
+tables and dropped with it) and one probe trigger; a guard costs about one
+extra statement per written row and stores nothing. The Python API has a helper
+that sets and verifies the recursive-triggers pragma (no CLI;
+[docs/internal-api.md](docs/internal-api.md#sqlite-writer-connections)).
 
 ```sql
 PRAGMA recursive_triggers = ON;   -- on every connection that writes source tables
-PRAGMA trusted_schema = ON;       -- only where it is off by default (the sqlite3 shell)
 ```
 
 Because recursive triggers are enabled, a user trigger that updates its own

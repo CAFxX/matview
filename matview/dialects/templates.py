@@ -148,10 +148,17 @@ END;""",
 BEFORE {{ event }} ON {{ q_base_t }}
 FOR EACH ROW
 BEGIN
-    SELECT CASE
-        WHEN COALESCE((SELECT recursive_triggers FROM pragma_recursive_triggers), 0) = 0
-        THEN RAISE(ABORT, 'matview: configure every SQLite writer connection with MaterializedViewManager.configure_sqlite_connection()')
-    END;
+    INSERT INTO {{ q_probe_t }} (probe_key) VALUES (0);
+END;""",
+    "trigger_sqlite_recursion_probe": """CREATE TRIGGER {{ trg_name }}
+BEFORE INSERT ON {{ q_probe_t }}
+FOR EACH ROW
+WHEN NEW.probe_key IN (0, 1)
+BEGIN
+    INSERT INTO {{ q_probe_t }} (probe_key) SELECT 1 WHERE NEW.probe_key = 0;
+    SELECT RAISE(ABORT, {{ message_literal }})
+    WHERE NEW.probe_key = 0 AND EXISTS (SELECT 1 FROM {{ q_probe_t }} WHERE probe_key = 1);
+    SELECT RAISE(IGNORE);
 END;""",
     "trigger_sqlite_after_insert": """CREATE TRIGGER {{ trg_name }}
 AFTER INSERT ON {{ q_base_t }}

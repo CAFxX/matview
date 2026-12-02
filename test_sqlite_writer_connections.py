@@ -13,7 +13,9 @@ independent writer connection.
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from typing import Any, Optional
@@ -355,6 +357,182 @@ class WriterInitializerTests(unittest.TestCase):
                 MaterializedViewManager(fake, dialect="sqlite")
         finally:
             fake._raw.close()
+
+
+CONFIGURED_WRITES = (
+    "INSERT INTO source_rows VALUES (2, 'code-2', 'tag-2', 'new');",
+    "UPDATE source_rows SET bucket = 'mid' WHERE id = 2;",
+    # REPLACE removes row 1 through its unique_code conflict.
+    "INSERT OR REPLACE INTO source_rows VALUES (3, 'code-1', 'tag-3', 'rep');",
+    "INSERT INTO source_rows VALUES (3, 'x', 'tag-9', 'up') ON CONFLICT (id) DO UPDATE SET bucket = excluded.bucket;",
+    "INSERT INTO source_rows SELECT id + 10, unique_code || 'z', unique_tag || 'z', bucket FROM source_rows;",
+    "DELETE FROM source_rows WHERE id = 2;",
+)
+REFUSED_WRITES = (
+    "INSERT INTO source_rows VALUES (2, 'code-2', 'tag-2', 'new');",
+    "UPDATE source_rows SET bucket = 'mid' WHERE id = 1;",
+    "INSERT OR REPLACE INTO source_rows VALUES (1, 'code-2', 'tag-2', 'rep');",
+    "REPLACE INTO source_rows VALUES (2, 'code-1', 'tag-2', 'rep');",
+)
+
+
+class WriterGuardTrustedSchemaTests(unittest.TestCase):
+    """The writer guards must work with ``PRAGMA trusted_schema`` both OFF (the
+    ``sqlite3`` shell default; SQLite then refuses virtual tables such as
+    ``pragma_recursive_triggers`` inside triggers) and ON (Python's default).
+    A configured writer (recursive_triggers ON) must never fail, whatever
+    trusted_schema is; an unconfigured one must always be refused."""
+
+    def setUp(self) -> None:
+        fd, self.path = tempfile.mkstemp(prefix="matview-trusted-", suffix=".sqlite")
+        os.close(fd)
+        self.addCleanup(os.unlink, self.path)
+        self._install()
+
+    def _install(self) -> None:
+        """(Re)create the source table and both registered views from scratch."""
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            if os.path.exists(self.path + suffix):
+                os.unlink(self.path + suffix)
+        setup = sqlite3.connect(self.path)
+        try:
+            setup.executescript(SCHEMA)
+            setup.commit()
+            manager = MaterializedViewManager(setup)
+            manager.register_view(VIEW_SQL)
+            manager.register_view(COUNTS_SQL)
+        finally:
+            setup.close()
+
+    def _writer(self, trusted: bool, recursive: bool) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path)
+        self.addCleanup(conn.close)
+        conn.execute(f"PRAGMA trusted_schema = {'ON' if trusted else 'OFF'};")
+        conn.execute(f"PRAGMA recursive_triggers = {'ON' if recursive else 'OFF'};")
+        self.assertEqual(conn.execute("PRAGMA trusted_schema;").fetchone()[0], int(trusted))
+        self.assertEqual(conn.execute("PRAGMA recursive_triggers;").fetchone()[0], int(recursive))
+        return conn
+
+    def _assert_views_match_live(self, conn: sqlite3.Connection) -> None:
+        self.assertEqual(
+            conn.execute("SELECT * FROM source_rows_materialized EXCEPT SELECT * FROM source_rows;").fetchall(), []
+        )
+        self.assertEqual(
+            conn.execute("SELECT * FROM source_rows EXCEPT SELECT * FROM source_rows_materialized;").fetchall(), []
+        )
+        self.assertEqual(
+            sorted(conn.execute("SELECT bucket, n FROM source_bucket_counts;").fetchall()),
+            sorted(conn.execute("SELECT bucket, COUNT(*) FROM source_rows GROUP BY bucket;").fetchall()),
+        )
+
+    def _probe_tables(self, conn: sqlite3.Connection) -> list:
+        return [
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%wp\\_%' ESCAPE '\\';")
+        ]
+
+    def test_configured_writer_never_fails_and_stays_exact(self) -> None:
+        for trusted in (False, True):
+            with self.subTest(trusted_schema=trusted):
+                self._install()
+                conn = self._writer(trusted, recursive=True)
+                for stmt in CONFIGURED_WRITES:
+                    conn.execute(stmt)
+                    conn.commit()
+                    self._assert_views_match_live(conn)
+                probes = self._probe_tables(conn)
+                self.assertEqual(len(probes), 2)  # one per registered view
+                for table in probes:  # nothing is ever stored in a probe table
+                    self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table};").fetchone()[0], 0)
+
+    def test_unconfigured_writer_is_always_refused_without_changes(self) -> None:
+        for trusted in (False, True):
+            with self.subTest(trusted_schema=trusted):
+                self._install()
+                conn = self._writer(trusted, recursive=False)
+                before = conn.execute("SELECT * FROM source_rows ORDER BY id;").fetchall()
+                for stmt in REFUSED_WRITES:
+                    with self.assertRaises(sqlite3.IntegrityError) as ctx:
+                        conn.execute(stmt)
+                    self.assertIn("configure_sqlite_connection", str(ctx.exception), stmt)
+                    self.assertNotIn("unsafe use of virtual table", str(ctx.exception), stmt)
+                conn.rollback()
+                self.assertEqual(conn.execute("SELECT * FROM source_rows ORDER BY id;").fetchall(), before)
+                for table in self._probe_tables(conn):  # the aborted probe row was rolled back
+                    self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table};").fetchone()[0], 0)
+                self._assert_views_match_live(conn)
+
+    def test_unconfigured_writer_delete_stays_allowed_for_both_settings(self) -> None:
+        for trusted in (False, True):
+            with self.subTest(trusted_schema=trusted):
+                self._install()
+                conn = self._writer(trusted, recursive=False)
+                conn.execute("DELETE FROM source_rows WHERE id = 1;")
+                conn.commit()
+                self._assert_views_match_live(conn)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_rows;").fetchone()[0], 0)
+                conn.execute("DELETE FROM source_rows;")
+                conn.commit()
+                self._assert_views_match_live(conn)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_rows_materialized;").fetchone()[0], 0)
+                conn.executescript("PRAGMA recursive_triggers = ON; INSERT INTO source_rows VALUES (1, 'code-1', 'tag-1', 'old');")
+                conn.commit()
+
+    def test_probe_objects_follow_the_view_lifecycle(self) -> None:
+        conn = self._writer(trusted=False, recursive=True)
+        manager = MaterializedViewManager(conn)
+
+        def objects() -> list:
+            return sorted(
+                conn.execute(
+                    "SELECT type, name FROM sqlite_master WHERE name LIKE '%\\_wp\\_%' ESCAPE '\\' OR name LIKE '%\\_bp' ESCAPE '\\';"
+                ).fetchall()
+            )
+
+        installed = objects()
+        self.assertEqual(sorted(t for t, _ in installed), ["table", "table", "trigger", "trigger"])
+        manager.repair_view("source_rows_materialized")
+        self.assertEqual(objects(), installed)
+        conn.execute("INSERT INTO source_rows VALUES (7, 'code-7', 'tag-7', 'rep');")
+        conn.commit()
+        self._assert_views_match_live(conn)
+        self.assertTrue(manager.drop_view("source_rows_materialized"))
+        self.assertTrue(manager.drop_view("source_bucket_counts"))
+        self.assertEqual(objects(), [])
+        # With no view left, source writes are no longer guarded or maintained.
+        conn.execute("INSERT INTO source_rows VALUES (8, 'code-8', 'tag-8', 'rep');")
+        conn.commit()
+
+    @unittest.skipUnless(shutil.which("sqlite3"), "the sqlite3 shell is not installed")
+    def test_sqlite3_shell_writer_with_its_default_trusted_schema(self) -> None:
+        # The real shell, with whatever trusted_schema default it was built
+        # with and no extra pragma besides the documented one.
+        def shell(script: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["sqlite3", self.path], input=script, capture_output=True, text=True, timeout=60, check=False
+            )
+
+        configured = shell(
+            "PRAGMA recursive_triggers = ON;\n"
+            "INSERT INTO source_rows VALUES (2, 'code-2', 'tag-2', 'new');\n"
+            "INSERT OR REPLACE INTO source_rows VALUES (3, 'code-1', 'tag-3', 'rep');\n"
+            "UPDATE source_rows SET bucket = 'mid' WHERE id = 2;\n"
+        )
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        self.assertNotIn("unsafe use of virtual table", configured.stderr)
+        conn = sqlite3.connect(self.path)
+        self.addCleanup(conn.close)
+        self._assert_views_match_live(conn)
+        self.assertEqual(
+            sorted(conn.execute("SELECT id, bucket FROM source_rows;").fetchall()), [(2, "mid"), (3, "rep")]
+        )
+        unconfigured = shell(
+            "PRAGMA recursive_triggers = OFF;\n"
+            "INSERT OR REPLACE INTO source_rows VALUES (3, 'code-9', 'tag-9', 'bad');\n"
+        )
+        self.assertNotEqual(unconfigured.returncode, 0)
+        self.assertIn("configure_sqlite_connection", unconfigured.stderr)
+        self.assertNotIn("unsafe use of virtual table", unconfigured.stderr)
+        self._assert_views_match_live(conn)
 
 
 if __name__ == "__main__":
