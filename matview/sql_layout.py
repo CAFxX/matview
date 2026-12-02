@@ -107,7 +107,12 @@ def _tokenize(sql: str, dialect: Any) -> List[_Tok]:
             toks.append(_Tok(text, "", True, comment=True, ends_line=line, start=prev_end + 1, end=t.start - 1))
         text = _canonical(sql[t.start : t.end + 1])
         word = text.upper() if all(_is_bare_word(p) for p in text.split()) else ""
-        toks.append(_Tok(text, word, bool(gap), command=t.token_type == TokenType.COMMAND, start=t.start, end=t.end))
+        # The layout always puts a space after a comma, so treat one as present:
+        # that keeps the layout of its own output unchanged (idempotent).
+        after_comma = bool(toks) and toks[-1].text == "," and not toks[-1].comment
+        toks.append(
+            _Tok(text, word, bool(gap) or after_comma, command=t.token_type == TokenType.COMMAND, start=t.start, end=t.end)
+        )
         prev_end = t.end
     tail = sql[prev_end + 1 :]
     if tail.strip():
@@ -366,6 +371,8 @@ def _render(doc: Doc, width: int) -> str:
                     stack.append((ind, False, ("fillnext", items, k + 1, line_ind)))
                 stack.append((line_ind, False, item))
                 stack.append((line_ind, True, sep))
+    while out and not out[-1].strip():
+        out.pop()  # a final line comment's newline is not part of the text
     return "".join(out)
 
 
@@ -467,7 +474,7 @@ def _split_leaves(leaves: Sequence[_Leaf], word: str) -> List[List[_Leaf]]:
     for k, leaf in enumerate(leaves):
         if leaf.word == "BETWEEN":
             between = True
-        if leaf.word == word and parts[-1] and k + 1 < len(leaves):
+        if leaf.word == word and leaf.gap and parts[-1] and k + 1 < len(leaves):
             if word == "AND" and between:
                 between = False
             else:
@@ -547,7 +554,7 @@ def _case_doc(case: _Node, inner: Sequence[_Node], end: _Node) -> Doc:
             depth += 1
         elif w == "END":
             depth -= 1
-        elif depth == 0 and w in ("WHEN", "ELSE"):
+        elif depth == 0 and w in ("WHEN", "ELSE") and node.gap:
             marks.append(j)
     if not marks:
         return [_tx(case), " ", _expr(inner), " ", _tx(end)]
@@ -639,7 +646,8 @@ def _clause_head(nodes: Sequence[_Node], i: int, first: bool) -> Optional[Tuple[
     if w in ("UNION", "INTERSECT", "EXCEPT", "MINUS"):
         return "bare", 2 if nxt in ("ALL", "DISTINCT") else 1
     if w == "VALUES":
-        return "values", 1
+        # ``VALUES (...)`` is a clause; a glued ``values(a)`` is a function call.
+        return ("values", 1) if i + 1 < len(nodes) and nodes[i + 1].gap else None
     if w == "SET":
         return "list", 1
     if w == "RETURNING":
@@ -679,7 +687,7 @@ def _clauses(nodes: Sequence[_Node]) -> List[_Clause]:
     i = 0
     in_upsert = False
     while i < len(nodes):
-        found = _clause_head(nodes, i, first=(i == 0))
+        found = _clause_head(nodes, i, first=(i == 0)) if i == 0 or nodes[i].gap else None
         if found and in_upsert and found[0] == "list" and nodes[i].word == "SET":
             found = None
         if found:
@@ -731,8 +739,8 @@ def _expr_comma_free(nodes: Sequence[_Node]) -> Doc:
     run of words and brackets, with comma-separated items kept together."""
     parts = _split_commas(nodes)
     if len(parts) == 1:
-        return _expr(nodes)
-    return ("fill", [[_expr(p), "," if k + 1 < len(parts) else ""] for k, p in enumerate(parts)])
+        return _operand(_leaves(nodes))
+    return ("fill", [[_operand(_leaves(p)), "," if k + 1 < len(parts) else ""] for k, p in enumerate(parts)])
 
 
 def _statement(nodes: Sequence[_Node], nested: bool) -> Doc:
@@ -821,8 +829,7 @@ def _trigger(nodes: Sequence[_Node]) -> Optional[Doc]:
         out += [_HARD, _tx(nodes[begin])]
         stmts: List[Doc] = []
         for part, semi in _split_statements(body):
-            if part:
-                stmts += [_HARD, _statement(part, nested=False), ";" if semi else ""]
+            stmts += [_HARD, _statement(part, nested=False) if part else "", ";" if semi else ""]
         out.append(_nest(stmts))
         out += [_HARD, _tx(nodes[last])]
     return out
@@ -887,6 +894,42 @@ def layout_sql(
     text does not tokenize, has unbalanced brackets, or (a defect guard) when the
     laid-out text would not have the same token signature as the input."""
     toks = _tokenize(sql, dialect)
+    _reject_unsafe_input(toks)
+    try:
+        text = _layout(sql, toks, dialect, width)
+    except RecursionError as exc:
+        raise SqlLayoutError("SQL is nested too deeply to lay out") from exc
+    if sql_signature(text, dialect) != sql_signature(sql, dialect):
+        raise SqlLayoutError("layout changed the token stream (this is a bug)")
+    return text
+
+
+def _reject_unsafe_input(toks: Sequence[_Tok]) -> None:
+    """Refuse input whose whitespace is significant or ambiguous: client commands
+    (psql backslash commands, ``DELIMITER``), ``COPY ... FROM STDIN`` data and a
+    glued ``--``."""
+    stmt: List[_Tok] = []
+    prev: Optional[_Tok] = None
+    for t in [*toks, _Tok(";", "", False)]:
+        if t.comment:
+            prev = None
+            continue
+        if prev is not None and prev.text == "-" and t.text == "-" and not t.gap:
+            # MySQL starts a comment at "--" followed by a blank, so a re-flow
+            # that moves the next token to a new line could comment it out.
+            raise SqlLayoutError("glued '--' is ambiguous across dialects; not laid out")
+        prev = t
+        if t.text != ";":
+            stmt.append(t)
+            continue
+        if stmt and (stmt[0].text.startswith("\\") or stmt[0].word == "DELIMITER"):
+            raise SqlLayoutError("client-side command; not laid out")
+        if stmt and stmt[0].word == "COPY" and any(x.word == "STDIN" for x in stmt):
+            raise SqlLayoutError("COPY ... FROM STDIN carries data; not laid out")
+        stmt = []
+
+
+def _layout(sql: str, toks: List[_Tok], dialect: Any, width: int) -> str:
     blocks: List[Doc] = []
     for stmt, semi in _top_statements(toks):
         leading: List[Doc] = []
@@ -910,7 +953,4 @@ def layout_sql(
         if k:
             out.append(_BLANK)
         out.append(b)
-    text = _render(out, width)
-    if sql_signature(text, dialect) != sql_signature(sql, dialect):
-        raise SqlLayoutError("layout changed the token stream (this is a bug)")
-    return text
+    return _render(out, width)
