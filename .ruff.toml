@@ -1,0 +1,31 @@
+# Bug-class lint gate (`make lint`). Deliberately narrow: pyright covers the
+# type-level checks of matview/ and scripts/; this adds what it does not see
+# (the root test_*.py files are outside pyrightconfig.json) and a few
+# pyflakes bug classes. Style rules (E/W/I, F401) are NOT enabled: the code
+# base is not formatter-managed, and F401 flags intentional re-exports.
+target-version = "py311"
+extend-exclude = ["fixtures", "reviews"]
+
+[lint]
+select = [
+    "E9",    # syntax / IO errors
+    "F63",   # invalid comparisons / assert-on-tuple
+    "F7",    # misplaced break/continue/return/yield
+    "F811",  # redefinition of an unused name
+    "F821",  # undefined name
+    "F841",  # local variable assigned but never used
+]
+
+[lint.per-file-ignores]
+# Recorded baseline (TODO.md "Ruff baseline"): each entry is a finding that
+# needs a reviewed fix, not a blanket exemption. Delete the line when fixed.
+"matview/maintenance/join.py" = ["F841"]
+"matview/maintenance/union_all_agg.py" = ["F841"]
+"matview/maintenance/zset.py" = ["F841"]
+"matview/planner.py" = ["F811"]
+"test_oracle_adversarial_boundaries.py" = ["F811"]
+"test_p0_bulk_changes_isolation.py" = ["F841"]
+"test_p0_pk_swap_and_collation.py" = ["F841"]
+"test_p1_engine_codegen.py" = ["F811", "F841"]
+"test_p1_manager_safety.py" = ["F841"]
+"test_pgmy_exact_float_aggregates.py" = ["F841"]

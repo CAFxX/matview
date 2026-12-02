@@ -1,6 +1,6 @@
 # Makefile for materialized view tests and Docker integration test environment
 
-.PHONY: all test test-regressions docker-up docker-down docker-test presubmit presubmit-full presubmit-check install-hooks test-presubmit help
+.PHONY: all test test-regressions docker-up docker-down docker-test presubmit presubmit-full presubmit-check lint install-hooks test-presubmit help
 
 PYTHON ?= python3
 COMPOSE ?= docker compose
@@ -118,6 +118,10 @@ presubmit-full:
 presubmit-check:
 	$(PYTHON) scripts/presubmit.py --check-stamp
 
+# Bug-class lint (.ruff.toml); needs `pip install -r requirements-dev.txt`.
+lint:
+	ruff check .
+
 install-hooks:
 	git config core.hooksPath .githooks
 
@@ -132,5 +136,6 @@ help:
 	@echo "  docker-down  Stop and remove all containers, volumes, and networks"
 	@echo "  presubmit    Fast local pre-push checks (not a CI-equivalence claim)"
 	@echo "  presubmit-full  Run every PR-gate CI job locally; stamps HEAD tree when fully green"
+	@echo "  lint         Bug-class ruff checks (.ruff.toml); not a CI gate yet"
 	@echo "  install-hooks   Use .githooks/pre-push (requires a valid stamp before pushing)"
 	@echo "  docker-test  Start containers, wait for readiness, run verify_engine_matrix.py and test suites across all engines, and tear down cleanly"

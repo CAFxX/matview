@@ -14,7 +14,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent
