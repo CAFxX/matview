@@ -23,6 +23,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import threading
 import time
 import sqlite3
@@ -308,6 +309,9 @@ class _DropContract:
     def _quote(self, name: str) -> str:
         return '"' + name.replace('"', '""') + '"'
 
+    def _read_name(self, name: str) -> str:
+        return name
+
     def _special_names(self) -> List[str]:
         """Names that differ only by spaces and quoting (and, where the engine is case-sensitive, by case)."""
         return ["sales summary", "sales_summary", "sales-summary", 'sales"summary']
@@ -323,7 +327,7 @@ class _DropContract:
         def assert_exact_names(view_names: Sequence[str]) -> None:
             want = Counter(tuple((type(v).__name__, v) for v in r) for r in self.rows(select))
             for n in view_names:
-                got = Counter(tuple((type(v).__name__, v) for v in r) for r in self.rows(f"SELECT * FROM {self._quote(n)}"))
+                got = Counter(tuple((type(v).__name__, v) for v in r) for r in self.rows(f"SELECT * FROM {self._quote(self._read_name(n))}"))
                 self.assertEqual(got, want, f"{n!r} diverged from its original SELECT")
 
         assert_exact_names(names)
@@ -598,7 +602,11 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         )
 
     def _special_names(self) -> List[str]:
-        return ["sales summary", "Sales Summary", "sales_summary", "sales-summary", 'sales"summary']
+        # "SalesSummary" is a simple identifier: the generated objects are unquoted, so PostgreSQL folds them.
+        return ["sales summary", "Sales Summary", "sales_summary", "SalesSummary", "sales-summary", 'sales"summary']
+
+    def _read_name(self, name: str) -> str:
+        return name.lower() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else name
 
     def _session_id(self, conn: Any) -> int:
         with conn.cursor() as cur:
