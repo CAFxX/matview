@@ -477,7 +477,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.head_and_body', 're'): (3, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.reaches_source', 're'): (2, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager.diff_views', 're'): (8, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager.drop_view', 're'): (2, SQL, ''),
     ('matview/manager.py', '_definition_digest', 're'): (1, SQL, ''),
     ('matview/manager.py', '_stored_select_sql', 're'): (2, SQL, ''),
     # matview/native_functions.py
@@ -642,7 +641,7 @@ class NoRegexSqlParsingTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 509
+SQL_CEILING = 507
 NON_SQL_CEILING = 20
 
 
