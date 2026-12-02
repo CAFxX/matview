@@ -21,7 +21,7 @@ Use it when a read-heavy aggregate or join view is too slow to evaluate on every
 Python versions: 3.11, 3.12, 3.13, 3.14, 3.15. Server versions are the tags of the images CI runs, so each is the current patch release of that line; the SQLite version is whatever the Python build or driver bundles. Generated from the workflow files and checked by `test_readme_examples.py`: [CI matrix](GUIDE.md#ci-matrix).
 <!-- END GENERATED: engines -->
 
-Everything else (other forks, TimescaleDB, NewSQL engines) is untested or unsupported: see [Engine support](GUIDE.md#engine-support).
+Everything else (other forks, TimescaleDB, NewSQL engines) is untested or unsupported: see [Engine support](GUIDE.md#engine-support-and-test-levels).
 
 ## Install
 
@@ -150,16 +150,16 @@ Each view is maintained by the cheapest strategy that keeps the result exact:
 - `group_scoped_delta`: recompute only the affected group or window partition with the original query.
 - `atomic_query_sync`: re-run the whole original query (for example `ORDER BY ... LIMIT`, subqueries, windows without `PARTITION BY`).
 
-Falling back to a costlier strategy is never silent: it is announced when you register the view, in `diff` and in `--json`. Relaxed results (for example best-effort floating-point sums) are available only by naming a code with `--accept-limitation`. See [How it works](GUIDE.md#how-it-works) and [Supported SQL and refusals](GUIDE.md#supported-sql-and-refusals).
+Falling back to a costlier strategy is never silent: it is announced when you register the view, in `diff` and in `--json`. Relaxed results (for example best-effort floating-point sums) are available only by naming a code with `--accept-limitation`. See [How it works](GUIDE.md#maintenance-strategies-and-tiers) and [Supported SQL and refusals](GUIDE.md#supported-sql).
 
 ## What to know before relying on it
 
 - **Known gaps.** The materialized result is checked against the original view by differential tests, but open divergences remain; they are listed in [Known limitations](GUIDE.md#known-limitations) with their [TODO.md](TODO.md) entries. A successful registration is not a proof that your workload is covered.
 - **Triggers must fire.** Writes that bypass triggers are not maintained. On SQLite, every connection that writes source tables must run `PRAGMA recursive_triggers = ON`; MySQL and MariaDB do not fire triggers for `TRUNCATE`, so views there are refused until you accept `MYSQL_NO_TRUNCATE_TRIGGER` and use `DELETE FROM` instead.
-- **Floating-point aggregates** (`SUM`, `AVG`, ... over `FLOAT`/`DOUBLE`/`REAL`) depend on the engine's row order. On PostgreSQL, MySQL and MariaDB they are refused unless you accept `ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`; use an exact type instead. See [Floating-point aggregates](GUIDE.md#floating-point-aggregates).
+- **Floating-point aggregates** (`SUM`, `AVG`, ... over `FLOAT`/`DOUBLE`/`REAL`) depend on the engine's row order. On PostgreSQL, MySQL and MariaDB they are refused unless you accept `ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`; use an exact type instead. See [Floating-point aggregates](GUIDE.md#floating-point-aggregates-on-postgresql-and-mysqlmariadb).
 - **Write cost.** Non-incremental strategies make writes proportional to a group or to the whole source data. Read the diagnostics and benchmark your write load.
-- **Concurrency.** Depending on the engine, isolation level and query shape, writers may deadlock or fail to serialize and must be retried: [Concurrency notes](GUIDE.md#concurrency-notes).
-- **Schema changes** made outside matview need `--check-drift` and `--repair`: [Replacement, schema changes and repair](GUIDE.md#replacement-schema-changes-and-repair).
+- **Concurrency.** Depending on the engine, isolation level and query shape, writers may deadlock or fail to serialize and must be retried: [Concurrency and isolation](GUIDE.md#concurrency-and-isolation).
+- **Schema changes** made outside matview need `--check-drift` and `--repair`: [Replacing a view and changing schemas](GUIDE.md#replacing-a-view-and-changing-schemas).
 
 ## Where to go next
 

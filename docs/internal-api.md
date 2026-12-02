@@ -81,7 +81,7 @@ manager-owned transaction.
 
 On PostgreSQL it suspends nothing: the statement-level triggers maintain every
 view once per statement during the block, which is faster than suspending and
-repopulating (see [PostgreSQL maintenance](../GUIDE.md#postgresql-maintenance)). Only the
+repopulating (see [PostgreSQL](../GUIDE.md#postgresql)). Only the
 transaction contract below applies; `use_shadow_swap` and `drop_triggers` are
 refused with `ValueError` before any SQL, and `view_names` is only checked for
 unknown names.
@@ -217,7 +217,7 @@ block is rolled back.
 On PostgreSQL with the default session bypass (`drop_triggers=False`),
 concurrent writers that commit during the refresh can be missed because the
 refresh does not lock source tables (see
-[Concurrency notes](../GUIDE.md#concurrency-notes)). Other known limitations:
+[Concurrency and isolation](../GUIDE.md#concurrency-and-isolation)). Other known limitations:
 
 - On MariaDB with `innodb_snapshot_isolation` (on by default in 12.3), a
   block that only reads with a consistent snapshot can make the refresh fail
@@ -461,7 +461,7 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   `diff_views()` / `matview diff` shows what a registration would change.
 - `repair_view(name=None)` (`--repair`) repopulates (or rebuilds after drift)
   each view in its own transaction; there is no all-view atomicity (see
-  [Concurrency notes](../GUIDE.md#concurrency-notes) for locking and isolation details).
+  [Concurrency and isolation](../GUIDE.md#concurrency-and-isolation) for locking and isolation details).
 
 ## SQLite writer connections
 
