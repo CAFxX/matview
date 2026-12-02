@@ -16,23 +16,37 @@ showcased view is exact on a live SQLite database.
    ``trigger_names`` and DDL, which checks the name/DDL pairing the renderer
    relies on, and the strategy on this SQLite build must be the one the page
    shows.
+4. The SQL printed on the page is laid out for reading (``matview.layout_sql``),
+   so it is checked three ways: its tokens and its parsed AST equal the
+   generator's (a layout can only change whitespace); the example is installed
+   with the page's own text (schema, view, reader view and every trigger), and
+   that is what steps 2 and 3 exercise; and the page is readable (no long
+   lines, indents in whole indent steps).
 """
 
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 import sys
 import unittest
 import warnings
 from pathlib import Path
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import sql_showcase  # noqa: E402
-from matview import install_materialized_view_sqlite  # noqa: E402
+from matview import INDENT_STEP, install_materialized_view_sqlite  # noqa: E402
+from test_sql_layout import assert_same_meaning  # noqa: E402
+
+# The hard limit on any line of the page; the SQL is laid out to
+# ``sql_showcase.SQL_WIDTH`` and only an unbreakable token can exceed that.
+PAGE_MAX_COLUMNS = 100
+DOCUMENTED_SQL_WIDTH = 88  # promised by the page header
 
 # Per example: rows present before installation, then the statements applied
 # one at a time (each committed) after installation.
@@ -202,6 +216,49 @@ WORKLOADS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
 }
 
 
+@dataclass
+class PageExample:
+    """The SQL blocks of one example, exactly as printed on the page."""
+
+    title: str
+    schema: str = ""
+    view: str = ""
+    reader: str = ""
+    triggers: Dict[str, str] = field(default_factory=dict)
+
+
+def _page_examples(page: str) -> List[PageExample]:
+    """Split the page into its examples and their ```sql fences."""
+    out: List[PageExample] = []
+    label = ""
+    lines = page.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.fullmatch(r"## \d+\. (.*)", line)
+        if m:
+            out.append(PageExample(m.group(1)))
+        elif line.startswith("**") and line.endswith("**"):
+            label = line
+        elif line == "```sql":
+            j = lines.index("```", i + 1)
+            body = "\n".join(lines[i + 1 : j])
+            cur = out[-1]
+            if label == "**Source tables**":
+                cur.schema = body
+            elif label == "**View**":
+                cur.view = body
+            elif label == "**Generated reader view**":
+                cur.reader = body
+            else:
+                name = re.fullmatch(r"\*\*Generated trigger `(.*)`\*\*", label)
+                assert name, label
+                cur.triggers[name.group(1)] = body
+            i = j
+        i += 1
+    return out
+
+
 def _same_value(a: Any, b: Any) -> bool:
     if type(a) is not type(b):
         return False
@@ -252,6 +309,61 @@ class ShowcaseIsGenerated(unittest.TestCase):
         self.assertEqual(set(names), set(WORKLOADS))
 
 
+class ShowcaseIsReadable(unittest.TestCase):
+    page = sql_showcase.DOC_PATH.read_text(encoding="utf-8")
+
+    def test_no_long_lines_and_whole_indent_steps(self) -> None:
+        in_sql = False
+        checked = 0
+        for n, line in enumerate(self.page.split("\n"), start=1):
+            self.assertLessEqual(len(line), PAGE_MAX_COLUMNS, f"line {n} is {len(line)} columns: {line[:60]}...")
+            self.assertEqual(line, line.rstrip(), f"line {n} has trailing whitespace")
+            self.assertNotIn("\t", line, f"line {n} has a tab")
+            if line.startswith("```"):
+                in_sql = line == "```sql"
+                continue
+            if in_sql and line.strip():
+                indent = len(line) - len(line.lstrip(" "))
+                self.assertEqual(indent % INDENT_STEP, 0, f"line {n}: indent {indent} is not a multiple of {INDENT_STEP}")
+                checked += 1
+        self.assertGreater(checked, 500)
+
+    def test_sql_blocks_fit_the_documented_width(self) -> None:
+        """The page header promises at most 88 columns; every SQL block keeps it."""
+        self.assertIn("at most 88 columns", self.page)
+        blocks = 0
+        for example in _page_examples(self.page):
+            for body in [example.schema, example.view, example.reader, *example.triggers.values()]:
+                self.assertTrue(body.strip())
+                self.assertTrue(all(len(line) <= DOCUMENTED_SQL_WIDTH for line in body.split("\n")), body[:80])
+                blocks += 1
+        self.assertGreater(blocks, 50)
+
+
+class ShowcaseLayoutKeepsMeaning(unittest.TestCase):
+    """The page's SQL is the generator's SQL with different whitespace: same
+    tokens, same parsed AST (trigger bodies compared statement by statement)."""
+
+    def test_page_blocks_mean_what_the_generator_emitted(self) -> None:
+        page = _page_examples(sql_showcase.DOC_PATH.read_text(encoding="utf-8"))
+        self.assertEqual([p.title for p in page], [e.title for e in sql_showcase.EXAMPLES])
+        blocks = 0
+        for shown, example in zip(page, sql_showcase.EXAMPLES):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = sql_showcase.plan_for(example)
+            generated = dict(sql_showcase.maintenance_triggers(plan))
+            with self.subTest(example=example.name):
+                assert_same_meaning(self, example.schema_sql, shown.schema, "sqlite")
+                assert_same_meaning(self, example.view_sql, shown.view, "sqlite")
+                assert_same_meaning(self, plan.reader_view_ddl, shown.reader, "sqlite")
+                self.assertEqual(set(shown.triggers), set(example.shown_triggers))
+                for name, text in shown.triggers.items():
+                    assert_same_meaning(self, generated[name], text, "sqlite")
+                blocks += 3 + len(shown.triggers)
+        self.assertGreater(blocks, 50)
+
+
 class ShowcaseExamplesAreExact(unittest.TestCase):
     def _assert_exact(self, conn: sqlite3.Connection, name: str, select_sql: str, step: str) -> None:
         mv = conn.execute(f"SELECT * FROM {name}").fetchall()
@@ -261,22 +373,43 @@ class ShowcaseExamplesAreExact(unittest.TestCase):
             f"{name} after {step}\n  MV   {sorted(mv, key=_key)}\n  LIVE {sorted(live, key=_key)}",
         )
 
+    def _reinstall_from_page(self, conn: sqlite3.Connection, example: Any, plan: Any, shown: PageExample) -> None:
+        """Replace the reader view and every maintenance trigger by the SQL as
+        printed on the page (or, for triggers the page does not print, as laid
+        out by the same function), so the checks below run that exact text."""
+        conn.execute(f'DROP VIEW "{example.name}"')
+        conn.execute(shown.reader)
+        expected = {example.name: shown.reader}
+        for name, ddl in sql_showcase.maintenance_triggers(plan):
+            text = shown.triggers.get(name) or sql_showcase.layout(ddl)
+            conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute(text)
+            expected[name] = text
+        conn.commit()
+        for name, text in expected.items():
+            row = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()
+            self.assertEqual(row[0], text.rstrip().removesuffix(";"), name)
+        self.assertTrue(set(shown.triggers) <= set(expected))
+
     def test_examples_match_the_original_view(self) -> None:
+        pages = {p.title: p for p in _page_examples(sql_showcase.DOC_PATH.read_text(encoding="utf-8"))}
         for example in sql_showcase.EXAMPLES:
             with self.subTest(view=example.name):
                 seed, changes = WORKLOADS[example.name]
+                shown = pages[example.title]
                 conn = sqlite3.connect(":memory:")
                 try:
-                    conn.executescript(example.schema_sql)
+                    conn.executescript(shown.schema)
                     for stmt in seed:
                         conn.execute(stmt)
                     conn.commit()
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
-                        plan = install_materialized_view_sqlite(conn, example.view_sql)
+                        plan = install_materialized_view_sqlite(conn, shown.view)
                         documented = sql_showcase.plan_for(example)
                     self.assertEqual(plan.strategy, documented.strategy)
                     self._assert_installed_triggers(conn, plan)
+                    self._reinstall_from_page(conn, example, plan, shown)
                     self._assert_exact(conn, example.name, example.select_sql, "initial population")
                     for stmt in changes:
                         conn.execute(stmt)

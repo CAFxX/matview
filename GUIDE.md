@@ -324,6 +324,7 @@ hold several `CREATE VIEW` statements, and `CREATE INDEX` statements on a view
 | `--object-prefix P` | Prefix of the objects matview creates (default `__matview_`). |
 | `--index SPEC` | Extra index on the materialized view (repeatable). |
 | `--no-populate` | Install without the initial population. |
+| `--format-sql` | Print the install script laid out for reading: one clause per line, indented, within 88 columns where tokens allow. Only whitespace changes (the layout checks that the token stream is identical and otherwise prints the script as generated); dollar-quoted procedural bodies are kept as generated. The default output is unchanged. |
 | `--incremental-backfill`, `--batch-size N` | Populate in chunks of N source rows (default 500); see [Initial population and backfill](#initial-population-and-backfill). |
 | `--strict` | Refuse a view that cannot be maintained by `algebraic_delta`. |
 | `--ignore-limitations` | Proceed past engine limitations (with a warning), except the per-code opt-ins below. |
