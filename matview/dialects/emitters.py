@@ -853,7 +853,7 @@ class DialectEmitMixin(MixinHost):
             "trigger_sqlite_recursion_probe",
             trg_name=trigger,
             q_probe_t=self._q(table),
-            message_literal="'matview: configure every SQLite writer connection with MaterializedViewManager.configure_sqlite_connection()'",
+            message_literal="'matview: configure every SQLite writer connection with configure_sqlite_connection()'",
         )
         return table, table_ddl, trigger, trigger_ddl
 

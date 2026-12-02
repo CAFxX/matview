@@ -563,6 +563,7 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
             self.assertFalse(has_numbered_param_2(stmt), stmt[:500])
 
         conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA recursive_triggers = ON")  # the SQLite writer guard requires it
         try:
             conn.execute(ddl)
             conn.execute(plan.backing_table_ddl)
@@ -655,6 +656,8 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
                 conn.execute(idx_ddl)
             for stmt in dist_plan.initial_populate_sqls:
                 conn.execute(stmt)
+            for aux_ddl in dist_plan.auxiliary_table_ddls:  # includes the SQLite writer-probe table
+                conn.execute(aux_ddl)
             for trg in dist_plan.trigger_ddls:
                 conn.execute(trg)
             if dist_plan.reader_view_ddl:
