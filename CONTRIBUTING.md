@@ -222,7 +222,7 @@ baseline") and listed as per-file ignores; it is not a CI gate yet.
   they are disabled, the reporting job fails instead, with the full report in
   its job summary, so a failure is never silent.
 - Every CI job has a `timeout-minutes` limit: 25 minutes for PR-gate jobs (the
-  `mysql-compat` MariaDB jobs have 40), 60 for the deferred sweep jobs, 20 for a
+  `mysql-compat` MariaDB jobs and, temporarily, the `sqlite` jobs have 40), 60 for the deferred sweep jobs, 20 for a
   scale-3 fuzz shard, 120 for the extended fuzz jobs, 5-10 for bookkeeping jobs.
   The standing target is at most 15 minutes per job: shard or parallelize a
   slow job (with isolation) instead of raising its limit.

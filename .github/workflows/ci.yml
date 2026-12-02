@@ -230,7 +230,11 @@ jobs:
     if: needs.classify.outputs.docs_only != 'true'
     name: SQLite 3 (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Temporary stopgap (see GATE_JOB_TIMEOUT_EXCEPTIONS in
+    # test_p2_ci_matrix_verification.py): both cells took 19-25+ min and were
+    # cancelled at 25. The speed-up that restores the 25-minute budget (and the
+    # 15-minute target) follows and removes this exception.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

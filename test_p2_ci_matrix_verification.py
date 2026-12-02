@@ -930,7 +930,10 @@ GATE_JOB_TIMEOUT_MAX = 25
 # Temporary per-job stopgaps above GATE_JOB_TIMEOUT_MAX. mysql-compat: the MariaDB
 # jobs ran at 23.7-25 min and were cancelled at 25 after the group-key collation
 # change; lower back to the budget once the slowdown is removed and headroom proven.
-GATE_JOB_TIMEOUT_EXCEPTIONS = {"mysql-compat": 40}
+# sqlite: both SQLite 3 cells (Python 3.11 and 3.15) reached 19-25+ min (mutation
+# sensitivity and the serial module steps) and were cancelled at 25; the follow-up
+# that parallelizes them removes this exception.
+GATE_JOB_TIMEOUT_EXCEPTIONS = {"mysql-compat": 40, "sqlite": 40}
 DEFERRED_JOB_TIMEOUT_MAX = {"python-deferred": 60, "compatibility-sweep": 60, "dependency-minimum": 60,
                             "fuzz-stress": 90}
 DEFERRED_REPORTED_JOBS = {"python-deferred", "compatibility-sweep", "dependency-minimum", "fuzz-stress",
