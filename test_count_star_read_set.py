@@ -60,6 +60,22 @@ READ_SETS = [
     ("SELECT COUNT(*) FROM (a JOIN b USING (k)) JOIN c USING (z)", {"k", "z"}),
     ("WITH c AS (SELECT 1 FROM a JOIN b USING (k)) SELECT COUNT(*) FROM c", {"k"}),
     ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM a JOIN b USING (k))", {"k"}),
+    # The USING names may be spelled as string literals or quoted, in any case.
+    ("SELECT COUNT(*) FROM a JOIN b USING ('c')", {"c"}),
+    ('SELECT COUNT(*) FROM a JOIN b USING ("c")', {"c"}),
+    ("SELECT COUNT(*) FROM a JOIN b USING (K, 'J')", {"k", "j"}),
+    ("SELECT COUNT(*) FROM a LEFT JOIN b USING ('Mixed')", {"mixed"}),
+    # An order-sensitive aggregate without a total order depends on the scan order
+    # (PK, indexes): every column is read.
+    ("SELECT a, COUNT(*), GROUP_CONCAT(b) FROM t GROUP BY a", None),
+    ("SELECT a, COUNT(*), JSON_GROUP_ARRAY(b) FROM t GROUP BY a", None),
+    ("SELECT COUNT(*), GROUP_CONCAT(b, ',') FROM t", None),
+    ("SELECT COUNT(*) FROM t HAVING GROUP_CONCAT(b) > ''", None),
+    ("SELECT COUNT(*), (SELECT GROUP_CONCAT(b) FROM u) FROM t", None),
+    # Order-dependent windows and row limits likewise.
+    ("SELECT ROW_NUMBER() OVER (PARTITION BY g ORDER BY v), COUNT(*) FROM t", None),
+    ("SELECT COUNT(*) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", None),
+    ("SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY g LIMIT 1", None),
     ("SELECT COUNT(*) FROM a NATURAL JOIN b", None),
     ("SELECT COUNT(*) FROM a NATURAL LEFT JOIN b", None),
     ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM a NATURAL JOIN b)", None),
@@ -72,7 +88,7 @@ READ_SETS = [
 
 @pytest.mark.parametrize("sql,expected", READ_SETS, ids=[s for s, _ in READ_SETS])
 def test_view_read_column_names(sql: str, expected: Optional[Set[str]]) -> None:
-    assert view_read_column_names(parse_sql_ast(sql, dialect=Dialect.SQLITE)) == expected
+    assert view_read_column_names(parse_sql_ast(sql, dialect=Dialect.SQLITE), Dialect.SQLITE) == expected
 
 
 # Constructs the AST does not spell as Column nodes read columns too.
@@ -84,12 +100,21 @@ READ_SETS_OTHER = [
     (Dialect.POSTGRES, "SELECT COUNT(*) FROM a PIVOT(SUM(x) FOR k IN (1, 2))", None),
     (Dialect.MYSQL, "SELECT COUNT(*) FROM a NATURAL RIGHT JOIN b", None),
     (Dialect.MYSQL, "SELECT COUNT(*) FROM a USE INDEX (ix)", set()),
+    (Dialect.MYSQL, "SELECT COUNT(*) FROM a JOIN b USING (`C`)", {"c"}),
+    (Dialect.MYSQL, "SELECT COUNT(*) FROM a JOIN b USING ('c')", {"c"}),
+    (Dialect.MYSQL, "SELECT a, COUNT(*), GROUP_CONCAT(b SEPARATOR ';') FROM t GROUP BY a", None),
+    (Dialect.MYSQL, "SELECT a, COUNT(*), JSON_ARRAYAGG(b) FROM t GROUP BY a", None),
+    (Dialect.POSTGRES, "SELECT a, COUNT(*), STRING_AGG(b, ',') FROM t GROUP BY a", None),
+    (Dialect.POSTGRES, "SELECT a, COUNT(*), ARRAY_AGG(b) FROM t GROUP BY a", None),
+    (Dialect.POSTGRES, 'SELECT COUNT(*) FROM a JOIN b USING ("C")', {"c"}),
+    # Order-insensitive aggregates keep their precise read set.
+    (Dialect.POSTGRES, "SELECT a, COUNT(*), SUM(b), MIN(c), MAX(c), BOOL_AND(d) FROM t GROUP BY a", {"a", "b", "c", "d"}),
 ]
 
 
 @pytest.mark.parametrize("dialect,sql,expected", READ_SETS_OTHER, ids=[s for _, s, _ in READ_SETS_OTHER])
 def test_view_read_column_names_other_constructs(dialect: Dialect, sql: str, expected: Optional[Set[str]]) -> None:
-    assert view_read_column_names(parse_sql_ast(sql, dialect=dialect)) == expected
+    assert view_read_column_names(parse_sql_ast(sql, dialect=dialect), dialect) == expected
 
 
 # --------------------------------------------------------------------------
@@ -139,6 +164,7 @@ VIEWS = [
     ViewDef("c_natural", "SELECT COUNT(*) AS c FROM p NATURAL JOIN q", join=True),
     ViewDef("c_natural_left", "SELECT COUNT(*) AS c FROM p NATURAL LEFT JOIN q", join=True),
     ViewDef("c_left_using", "SELECT COUNT(*) AS c FROM t LEFT JOIN u USING (g)", join=True),
+    ViewDef("c_using_case", "SELECT COUNT(*) AS c FROM t JOIN u USING (G)", join=True),
     ViewDef("c_using_g", "SELECT t.w, COUNT(*) AS c FROM t JOIN u USING (g) GROUP BY t.w", join=True),
 ]
 
@@ -151,6 +177,14 @@ SEED_T = [
 
 def _lit(v: Any) -> str:
     return "NULL" if v is None else (f"'{v}'" if isinstance(v, str) else str(v))
+
+
+# USING spelled as a string literal, in backticks or double-quoted (engine-specific).
+USING_SPELLINGS = {
+    "sqlite": ["'g'", "`g`", '"g"', "'G'"],
+    "mysql": ["`g`", "`G`"],
+    "postgres": ['"g"'],
+}
 
 
 @pytest.fixture(scope="module", params=h._params())
@@ -168,6 +202,10 @@ def env(request: pytest.FixtureRequest):
     cur.execute(f"INSERT INTO p (id, k, z) VALUES {pq}")
     cur.execute("INSERT INTO q (id, k, z) VALUES " + ", ".join(f"({i}, {i % 4}, {i % 2})" for i in range(2, 14)))
     e.conn.commit()
+    for i, spelling in enumerate(USING_SPELLINGS[target.family]):
+        vd = ViewDef(f"c_using_sp{i}", f"SELECT COUNT(*) AS c FROM t JOIN u USING ({spelling})", join=True)
+        e.views.append(vd)
+        e.register(vd)
     e.check("initial population")
     yield e
     e.close()
@@ -226,6 +264,56 @@ def test_count_star_views_match_live_view(env: Env) -> None:
         env.execute(sql)
     env.rollback()
     env.check("rollback")
+
+
+# Order-sensitive aggregates (no total input order) depend on the scan order -- the
+# PK, a covering index -- so every column of the table counts as read.
+ORD_SCHEMA = {
+    "sqlite": [SCHEMA["sqlite"][1], "CREATE INDEX ix_g_pad_v ON t (g, pad, v)"],
+    "mysql": [SCHEMA["mysql"][1], "CREATE INDEX ix_g_pad_v ON t (g, pad, v)"],
+}
+ORD_VIEWS = {
+    "sqlite": [
+        ViewDef("o_gc", "SELECT g, COUNT(*) AS c, GROUP_CONCAT(v) AS s FROM t GROUP BY g"),
+        ViewDef("o_json", "SELECT g, COUNT(*) AS c, JSON_GROUP_ARRAY(v) AS s FROM t GROUP BY g"),
+    ],
+    "mysql": [
+        # (CAST: the MV and the live view report different driver type codes for a bare
+        # GROUP_CONCAT, an unrelated, pre-existing difference.)
+        ViewDef("o_gc", "SELECT g, COUNT(*) AS c, CAST(GROUP_CONCAT(v) AS CHAR(200)) AS s FROM t GROUP BY g"),
+        ViewDef("o_json", "SELECT g, COUNT(*) AS c, JSON_ARRAYAGG(v) AS s FROM t GROUP BY g"),
+    ],
+}
+ORD_SEQUENCE = [
+    "UPDATE t SET v = 2 WHERE id % 2 = 1",
+    "UPDATE t SET id = id + 100 WHERE id % 4 = 0",
+    "UPDATE t SET pad = CASE WHEN pad = 'init' THEN 'a' ELSE 'init' END",
+    "UPDATE t SET id = id + 100 WHERE id IN (1, 4)",
+    "UPDATE t SET pad = 'z' WHERE id % 3 = 0",
+    "UPDATE t SET w = 9",
+]
+
+
+@pytest.fixture(scope="module", params=h._params(("mysql", "sqlite")))
+def ord_env(request: pytest.FixtureRequest):
+    target: Target = request.param
+    e = Env(target, views=[], schema_sql=ORD_SCHEMA[target.family], seed=False)
+    cur = e.conn.cursor()
+    values = ", ".join("(" + ", ".join(_lit(x) for x in r) + ")" for r in SEED_T)
+    cur.execute(f"INSERT INTO t (id, g, v, w, pad) VALUES {values}")
+    e.conn.commit()
+    for vd in ORD_VIEWS[target.family]:
+        e.views.append(vd)
+        e.register(vd, accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"])
+    e.check("initial population")
+    yield e
+    e.close()
+
+
+def test_order_sensitive_count_star_views_match_live_view(ord_env: Env) -> None:
+    for sql in ORD_SEQUENCE:
+        ord_env.execute(sql)
+        ord_env.check(sql)
 
 
 def _writes(env: Env, sql: str) -> int:

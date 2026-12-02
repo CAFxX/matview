@@ -320,30 +320,40 @@ def parse_sql_ast(sql: str, dialect: Dialect = Dialect.SQLITE) -> sqlglot_exp.Ex
     return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
 
 
-def view_read_column_names(q_ast: sqlglot_exp.Expr) -> Optional[Set[str]]:
+def view_read_column_names(q_ast: sqlglot_exp.Expr, dialect: Dialect = Dialect.SQLITE) -> Optional[Set[str]]:
     """Lowercase names of the columns a view query reads, or ``None`` when it
     reads every column of its sources.
 
     Conservative: when in doubt the answer is ``None`` (every column) or a
     superset. A star reads every column, except the ``*`` of ``COUNT(*)``,
     which counts rows and reads none. Reads the AST does not spell as ``Column``
-    nodes are counted too: ``JOIN ... USING (k)`` names ``k`` (matched by name on
-    every table), a ``NATURAL`` join reads every column of both sides, a
-    ``PIVOT``/``UNPIVOT`` and a whole-row reference (a relation's name or alias
-    used as a value) read every column, and any other identifier outside the
-    positions that merely name or alias a relation, a window or an index counts
-    as a column name. Columns are matched by name only, so a column of one table
+    nodes are counted too: ``JOIN ... USING (k)`` names ``k`` (an identifier or a
+    string literal, matched by name on every table), a ``NATURAL`` join reads
+    every column of both sides, a ``PIVOT``/``UNPIVOT`` and a whole-row reference
+    (a relation's name or alias used as a value) read every column, and any other
+    identifier outside the positions that merely name or alias a relation, a
+    window or an index counts as a column name. Constructs whose result depends
+    on the order the engine reads the rows (an order-sensitive aggregate or
+    window function, a window ROWS frame, LIMIT/OFFSET/FETCH, DISTINCT ON) can
+    change with any column (primary key and index scan order), so they read
+    every column. Columns are matched by name only, so a column of one table
     also marks the same-named column of another (a safe over-approximation).
     """
     if any(not isinstance(st.parent, sqlglot_exp.Count) for st in q_ast.find_all(sqlglot_exp.Star)):
         return None
     if q_ast.find(sqlglot_exp.Pivot) is not None:
         return None
-    if any(str(j.args.get("method") or "").upper() == "NATURAL" for j in q_ast.find_all(sqlglot_exp.Join)):
+    if _depends_on_row_read_order(q_ast, dialect):
+        return None
+    joins = list(q_ast.find_all(sqlglot_exp.Join))
+    if any(str(j.args.get("method") or "").upper() == "NATURAL" for j in joins):
         return None
     relations = {t.alias_or_name.lower() for t in q_ast.find_all(sqlglot_exp.Table)}
     relations.update(ta.name.lower() for ta in q_ast.find_all(sqlglot_exp.TableAlias))
     names: Set[str] = set()
+    for j in joins:
+        # USING names are identifiers, or string literals (SQLite).
+        names.update(u.name.lower() for u in j.args.get("using") or [] if isinstance(u, sqlglot_exp.Expr))
     for col in q_ast.find_all(sqlglot_exp.Column):
         name = col.name.lower()
         if not col.table and name in relations:
@@ -362,6 +372,33 @@ def view_read_column_names(q_ast: sqlglot_exp.Expr) -> Optional[Set[str]]:
         if not isinstance(ident.parent, inert_parents)
     )
     return names
+
+
+def _depends_on_row_read_order(q_ast: sqlglot_exp.Expr, dialect: Dialect) -> bool:
+    """Whether some result of the query can depend on the order the engine reads
+    the rows of its sources (a conservative test; see ``view_read_column_names``)."""
+    from .aggregate_semantics import aggregate_calls, is_order_sensitive
+
+    if q_ast.find(sqlglot_exp.Limit, sqlglot_exp.Offset, sqlglot_exp.Fetch) is not None:
+        return True
+    if any(d.args.get("on") for d in q_ast.find_all(sqlglot_exp.Distinct)):
+        return True
+    for win in q_ast.find_all(sqlglot_exp.Window):
+        spec = win.args.get("spec")
+        fn = win.this
+        if (isinstance(spec, sqlglot_exp.WindowSpec) and str(spec.args.get("kind") or "").upper() == "ROWS") or (
+            isinstance(fn, sqlglot_exp.Expr) and is_order_sensitive(fn)
+        ):
+            return True
+    sg_dialect = _sqlglot_dialect(dialect)
+    for select in q_ast.find_all(sqlglot_exp.Select):
+        parts = [*select.expressions, select.args.get("having"), select.args.get("qualify"), select.args.get("order")]
+        for part in parts:
+            if isinstance(part, sqlglot_exp.Expr) and any(
+                is_order_sensitive(call) for call in aggregate_calls(part, frozenset(), sg_dialect)
+            ):
+                return True
+    return False
 
 
 def tokenize_sql(

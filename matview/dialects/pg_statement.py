@@ -474,7 +474,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         ref_cols: List[str]
         try:
             q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-            cols_in_ast = view_read_column_names(q_ast)
+            cols_in_ast = view_read_column_names(q_ast, self.dialect)
             if cols_in_ast is None:
                 ref_cols = list(ts.columns.keys())
             else:

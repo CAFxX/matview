@@ -7238,7 +7238,7 @@ class DialectBaseMixin(MixinHost):
             return []
         try:
             q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-            cols_in_ast = view_read_column_names(q_ast)
+            cols_in_ast = view_read_column_names(q_ast, self.dialect)
             if cols_in_ast is None:
                 return list(ts.columns.keys())
             found = [c for c in ts.columns if c.lower() in cols_in_ast]
