@@ -730,8 +730,10 @@ MUTANTS = (
     Mutant(
         name="window-filter-skips-float-refusal",
         source_path="matview/planner.py",
-        original="            if isinstance(fn, sqlglot_exp.Filter) and fn.this is not None:\n                fn = fn.this",
-        replacement="            if False and isinstance(fn, sqlglot_exp.Filter) and fn.this is not None:\n                fn = fn.this",
+        # The scope-resolver audit (_float_audit_nodes) is the classification
+        # that decides the float refusal; the legacy window list only adds.
+        original="                if isinstance(fn, sqlglot_exp.Filter):\n                    fn = fn.this",
+        replacement="                if False and isinstance(fn, sqlglot_exp.Filter):\n                    fn = fn.this",
         target_test=(
             "test_native_result_types.ExactWindowExpressionTypesTests."
             "test_exact_window_expression_types_and_fail_closed_offline"

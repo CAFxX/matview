@@ -20,6 +20,7 @@ import sqlite3
 import unittest
 
 import matview_sync as ms
+from matview.diagnostics import DiagnosedRefusal
 
 SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER);"
 VIEW = "CREATE VIEW mv AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM t GROUP BY g"
@@ -30,12 +31,16 @@ def _plan(tc: unittest.TestCase, dialect: str, view_sql: str = VIEW, **kw):
     # MySQL refuses the view without an explicit override (no AFTER TRUNCATE
     # trigger); that limitation is unrelated to index handling, and the
     # override's documented warning is asserted rather than suppressed.
+    # SUM(v) over a non-STRICT INTEGER column is plan-dependent on SQLite and
+    # refused by default (asserted in test_sqlite_default_refuses_sum); the
+    # index tests opt in explicitly.
     warned = (
         tc.assertWarns(ms.EngineLimitationWarning) if dialect == "mysql" else contextlib.nullcontext()
     )
     with warned:
         return ms.generate_materialized_view(
-            SCHEMA, view_sql, dialect=dialect, ignore_limitations=(dialect == "mysql"), **kw
+            SCHEMA, view_sql, dialect=dialect, ignore_limitations=(dialect == "mysql"),
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"], **kw
         )
 
 
@@ -68,7 +73,8 @@ class TestUserIndexInputForms(unittest.TestCase):
 
     def test_extract_index_col_base_ident_strips_ordering_and_quoting(self) -> None:
         comp = ms.IncrementalViewCompiler(
-            ms.parse_table_schema(SCHEMA), ms.parse_view_definition(VIEW, known_tables={"t"})
+            ms.parse_table_schema(SCHEMA), ms.parse_view_definition(VIEW, known_tables={"t"}),
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
         )
         cases = {
             "g": "g",
@@ -83,6 +89,12 @@ class TestUserIndexInputForms(unittest.TestCase):
         for spec, expected in cases.items():
             with self.subTest(spec=spec):
                 self.assertEqual(comp._extract_index_col_base_ident(spec), expected)
+
+    def test_sqlite_default_refuses_sum(self) -> None:
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                ms.generate_materialized_view(SCHEMA, VIEW, dialect="sqlite", ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
 
     def test_index_on_unknown_column_is_rejected_not_crashed(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -101,6 +113,7 @@ class TestUserIndexesOnLiveSQLite(unittest.TestCase):
         mgr.register_view(
             VIEW + "; CREATE UNIQUE INDEX ix_g ON mv (g); CREATE INDEX ix_s ON mv (s DESC) WHERE s > 0;",
             populate=True,
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
         )
         idx = dict(conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = '__matview_store_mv'"

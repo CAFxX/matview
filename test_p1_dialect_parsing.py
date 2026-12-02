@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import unittest
 
+from matview.diagnostics import DiagnosedRefusal
+
 from matview_sync import (
     Dialect,
     EngineSubdialect,
@@ -289,10 +291,19 @@ class DialectAwareParsingTests(unittest.TestCase):
         SELECT COUNT(*) AS total_accounts, TOTAL(balance) AS sum_balance
         FROM [t_accounts];
         """
+        # TOTAL(REAL) is plan-dependent on SQLite: refused by default, even
+        # with ignore_limitations; the explicit opt-in keeps maintenance.
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                generate_materialized_view(
+                    schemas, view_sql, dialect=Dialect.SQLITE, ignore_limitations=ignore,
+                )
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
         plan = generate_materialized_view(
             schemas,
             view_sql,
             dialect=Dialect.SQLITE,
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
         )
         self.assertIsInstance(plan, MaterializedViewPlan)
         self.assertEqual(plan.dialect, Dialect.SQLITE)
@@ -391,9 +402,27 @@ class PlannerRewriteEquivalenceTests(unittest.TestCase):
 
     def _sig(self, view_sql: str, dialect: Dialect) -> tuple:
         plan = generate_materialized_view(
-            parse_table_schema(self.SCHEMA, dialect=dialect), view_sql, dialect=dialect, ignore_limitations=True
+            parse_table_schema(self.SCHEMA, dialect=dialect),
+            view_sql,
+            dialect=dialect,
+            ignore_limitations=True,
+            # SUM(v) over a non-STRICT INT column may accumulate REAL values: the
+            # default refusal is asserted below; the rewrite-equivalence checks
+            # compile the pre-existing maintenance strategy.
+            accept_limitations=("FLOAT_REASSOCIATION_ALLOWED",),
         )
         return (plan.strategy, plan.backing_table_ddl, tuple(plan.trigger_ddls), plan.reader_view_ddl)
+
+    def test_sum_over_non_strict_column_is_refused_by_default(self) -> None:
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as refused:
+                generate_materialized_view(
+                    parse_table_schema(self.SCHEMA, dialect=Dialect.SQLITE),
+                    "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
+                    dialect=Dialect.SQLITE,
+                    ignore_limitations=ignore,
+                )
+            self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
 
     def test_group_by_position_compiles_like_the_expression(self) -> None:
         # SQLite: PostgreSQL plans embed the original view text.

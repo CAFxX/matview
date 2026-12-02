@@ -21,6 +21,7 @@ import unittest
 import jinja2
 
 import matview_sync as ms
+from matview.diagnostics import DiagnosedRefusal
 
 
 class TestJinja2ProceduralTemplates(unittest.TestCase):
@@ -81,8 +82,16 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
                 "CREATE VIEW v_grp AS SELECT cat, COUNT(*) AS cnt, SUM(val) AS total FROM items WHERE val >= 50 GROUP BY cat",
                 dialect="sqlite",
             )
+            # SUM over a non-STRICT INTEGER column is not provably integer on
+            # SQLite: refused by default; the explicit opt-in keeps the plan.
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                ms.IncrementalViewCompiler(
+                    sq_ts, v_grp_vs, dialect="sqlite", incremental_backfill=True, batch_size=3
+                ).compile()
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
             plan = ms.IncrementalViewCompiler(
-                sq_ts, v_grp_vs, dialect="sqlite", incremental_backfill=True, batch_size=3
+                sq_ts, v_grp_vs, dialect="sqlite", incremental_backfill=True, batch_size=3,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             ).compile()
             pop_sql = "\n".join(plan.initial_populate_sqls)
             self.assertIn("WITH RECURSIVE __mv_bounds AS", pop_sql)
@@ -239,6 +248,7 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
                 "CREATE VIEW v_live AS SELECT cat, COUNT(*) AS cnt, SUM(val) AS s FROM items WHERE val > 0 GROUP BY cat",
                 schema_sql="CREATE TABLE items (id INTEGER PRIMARY KEY, cat TEXT, val INTEGER, note TEXT)",
                 populate=True,
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
             upd_trig = [d for d in t_plan.trigger_ddls if "AFTER UPDATE" in d][0]
             self.assertIn("AFTER UPDATE OF id, cat, val, note ON items", upd_trig)

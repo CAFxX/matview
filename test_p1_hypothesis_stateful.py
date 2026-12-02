@@ -47,6 +47,11 @@ from test_matview_sync import (
     _verify_external_db_mv,
 )
 
+# The views SUM/AVG non-STRICT SQLite columns, which are refused by default
+# (FLOAT_PLAN_DEPENDENT_REFUSED); this maintenance fuzzer opts in explicitly
+# and still compares every value exactly against the live view.
+_FLOAT_OPT_IN = ["FLOAT_REASSOCIATION_ALLOWED"]
+
 # Shared deterministic settings for stateful fuzzing
 _STATEFUL_SETTINGS = settings(
     max_examples=12,
@@ -72,7 +77,7 @@ def _get_matview_template() -> sqlite3.Connection:
     if _MATVIEW_TEMPLATE is None:
         conn = sqlite3.connect(":memory:")
         _register_sqlite_compat_udfs(conn, Dialect.SQLITE)
-        mgr = mv.MaterializedViewManager(conn)
+        mgr = mv.MaterializedViewManager(conn, accept_limitations=_FLOAT_OPT_IN)
         mgr.apply_schema_ddl("""
             CREATE TABLE items (
                 id INTEGER PRIMARY KEY,
@@ -107,7 +112,7 @@ def _get_join_template() -> sqlite3.Connection:
     if _JOIN_TEMPLATE is None:
         conn = sqlite3.connect(":memory:")
         _register_sqlite_compat_udfs(conn, Dialect.SQLITE)
-        mgr = mv.MaterializedViewManager(conn)
+        mgr = mv.MaterializedViewManager(conn, accept_limitations=_FLOAT_OPT_IN)
         mgr.apply_schema_ddl("""
             CREATE TABLE departments (
                 dept_id INTEGER PRIMARY KEY,
@@ -161,7 +166,7 @@ def _get_shrink_template() -> sqlite3.Connection:
     if _SHRINK_TEMPLATE is None:
         conn = sqlite3.connect(":memory:")
         _register_sqlite_compat_udfs(conn, Dialect.SQLITE)
-        mgr = mv.MaterializedViewManager(conn)
+        mgr = mv.MaterializedViewManager(conn, accept_limitations=_FLOAT_OPT_IN)
         mgr.apply_schema_ddl("CREATE TABLE shrink_items (id INT PRIMARY KEY, cat TEXT, val INT);")
         mgr.register_view("CREATE VIEW v_shrink AS SELECT cat, SUM(val) AS s, COUNT(*) AS c FROM shrink_items GROUP BY cat;")
         _SHRINK_TEMPLATE = conn
@@ -185,7 +190,7 @@ class MatviewStatefulMachine(hs.RuleBasedStateMachine):
         self.conn = sqlite3.connect(":memory:")
         _get_matview_template().backup(self.conn)
         _register_sqlite_compat_udfs(self.conn, Dialect.SQLITE)
-        self.mgr = mv.MaterializedViewManager(self.conn)
+        self.mgr = mv.MaterializedViewManager(self.conn, accept_limitations=_FLOAT_OPT_IN)
         self.cur = self.conn.cursor()
         self.catalog = self.mgr.get_catalog()
         self.views = [
@@ -423,7 +428,7 @@ class MultiTableJoinStatefulMachine(hs.RuleBasedStateMachine):
         self.conn = sqlite3.connect(":memory:")
         _get_join_template().backup(self.conn)
         _register_sqlite_compat_udfs(self.conn, Dialect.SQLITE)
-        self.mgr = mv.MaterializedViewManager(self.conn)
+        self.mgr = mv.MaterializedViewManager(self.conn, accept_limitations=_FLOAT_OPT_IN)
         self.cur = self.conn.cursor()
         self.catalog = self.mgr.get_catalog()
         self.views = [

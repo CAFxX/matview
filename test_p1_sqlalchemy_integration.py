@@ -76,6 +76,7 @@ class TestSqlAlchemyConnectivityAndIntrospection(unittest.TestCase):
                     incremental_backfill=True,
                     batch_size=1,
                     ignore_limitations=True,
+                    accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                 )
                 with mgr_url.bulk_changes():
                     c2 = mgr_url.conn.cursor()

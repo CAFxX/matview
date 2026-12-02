@@ -43,6 +43,7 @@ from matview_sync import (
     MaterializedViewPlan,
     UnsafeReplacementError,
 )
+from matview.diagnostics import DiagnosedRefusal
 
 V1 = "CREATE VIEW replaced_totals AS SELECT bucket, COUNT(*) AS n, SUM(amt) AS total FROM replaced_rows GROUP BY bucket;"
 V2 = "CREATE VIEW replaced_totals AS SELECT bucket, COUNT(*) AS n, SUM(amt) AS total FROM replaced_rows WHERE amt >= 20 GROUP BY bucket;"
@@ -126,6 +127,9 @@ class _ReplacementScenarios:
     """Engine-independent scenarios; subclasses provide the fixture."""
 
     dialect: Dialect
+    # SUM(amt) is not provably exact on every engine (SQLite: amt is a column
+    # of a non-STRICT table): engines that refuse it by default opt in per code.
+    accept: Optional[List[str]] = None
 
     # -- fixture interface -------------------------------------------------
     def connect(self) -> Any:
@@ -176,30 +180,30 @@ class _ReplacementScenarios:
     def run_population_failure(self, sync: bool) -> None:
         conn = self.conn
         manager = self.manager(conn)
-        manager.register_view(V1)
+        manager.register_view(V1, accept_limitations=self.accept)
         before = self.published_state(manager)
         with _inject_population_failure() as inj:
             with self.assertRaises(_PopulationFailure):
                 if sync:
-                    manager.sync_views([V2])
+                    manager.sync_views([V2], accept_limitations=self.accept)
                 else:
-                    manager.register_view(V2, force_rebuild=True)
+                    manager.register_view(V2, force_rebuild=True, accept_limitations=self.accept)
         self.assertTrue(inj.reached)
         self.assert_old_generation_intact(manager, before)
         # The connection is usable and a later replacement succeeds.
-        status = manager.sync_views([V2])
+        status = manager.sync_views([V2], accept_limitations=self.accept)
         self.assertEqual(status, {"replaced_totals": "updated"})
         self.assertEqual(self.query(self.observer, READ), self.query(self.observer, LIVE_V2))
 
     def run_teardown_failure(self) -> None:
         manager = self.manager(self.conn)
-        manager.register_view(V1)
+        manager.register_view(V1, accept_limitations=self.accept)
         before = self.published_state(manager)
         proxy = _FailingCatalogDeleteConnection(self.conn, manager.catalog_table)
         manager.conn = proxy
         try:
             with self.assertRaisesRegex(RuntimeError, "injected failure after reader/backing drop"):
-                manager.register_view(V2, force_rebuild=True)
+                manager.register_view(V2, force_rebuild=True, accept_limitations=self.accept)
         finally:
             manager.conn = self.conn
         self.assertTrue(proxy.injected, "fault injection did not reach the catalog cleanup")
@@ -209,7 +213,7 @@ class _ReplacementScenarios:
 
     def run_independent_reader_never_sees_missing_view(self) -> None:
         manager = self.manager(self.conn)
-        manager.register_view(V1)
+        manager.register_view(V1, accept_limitations=self.accept)
         old_rows = self.query(self.observer, READ)
         outcome: List[Any] = []
 
@@ -219,7 +223,7 @@ class _ReplacementScenarios:
             outcome.append(self.read_during_replacement())
 
         with _inject_population_failure(hook=read_now, fail=False):
-            manager.register_view(V2, force_rebuild=True)
+            manager.register_view(V2, force_rebuild=True, accept_limitations=self.accept)
         self.assertEqual(len(outcome), 1)
         self.check_read_during_replacement(outcome[0], old_rows)
         self.assertEqual(self.query(self.observer, READ), self.query(self.observer, LIVE_V2))
@@ -234,6 +238,7 @@ class _ReplacementScenarios:
 
 class SqliteReplacementTests(_ReplacementScenarios, unittest.TestCase):
     dialect = Dialect.SQLITE
+    accept = ["FLOAT_REASSOCIATION_ALLOWED"]
 
     def setUp(self) -> None:
         fd, self.path = tempfile.mkstemp(prefix="matview-replace-", suffix=".sqlite")
@@ -277,6 +282,16 @@ class SqliteReplacementTests(_ReplacementScenarios, unittest.TestCase):
         # WAL: the reader sees the last committed state, i.e. the old view.
         self.assertEqual(outcome, ("rows", old_rows))
 
+    def test_non_strict_sum_is_refused_by_default(self) -> None:
+        # SUM over a column of a non-STRICT table is not provably INTEGER:
+        # refused by default (even with ignore_limitations), nothing installed.
+        manager = self.manager(self.conn)
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                manager.register_view(V1, ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        self.assertNotIn("replaced_totals", manager.get_catalog())
+
     def test_population_failure_restores_prior_view(self) -> None:
         self.run_population_failure(sync=False)
 
@@ -311,18 +326,18 @@ class SqliteReplacementTests(_ReplacementScenarios, unittest.TestCase):
 
     def test_incremental_replacement_of_published_view_is_refused(self) -> None:
         manager = self.manager(self.conn)
-        manager.register_view(V1)
-        self.run_refusal(lambda m: m.register_view(V2, force_rebuild=True, incremental_backfill=True), manager)
-        self.run_refusal(lambda m: m.sync_views([V2], incremental_backfill=True), manager)
+        manager.register_view(V1, accept_limitations=self.accept)
+        self.run_refusal(lambda m: m.register_view(V2, force_rebuild=True, incremental_backfill=True, accept_limitations=self.accept), manager)
+        self.run_refusal(lambda m: m.sync_views([V2], incremental_backfill=True, accept_limitations=self.accept), manager)
 
     def test_sync_views_refuses_before_applying_any_view(self) -> None:
         manager = self.manager(self.conn)
-        manager.register_view(V1)
+        manager.register_view(V1, accept_limitations=self.accept)
         other = "CREATE VIEW other_totals AS SELECT bucket, COUNT(*) AS n FROM replaced_rows GROUP BY bucket;"
         statements: List[str] = []
         self.conn.set_trace_callback(statements.append)
         try:
-            self.run_refusal(lambda m: m.sync_views([other, V2], incremental_backfill=True), manager)
+            self.run_refusal(lambda m: m.sync_views([other, V2], incremental_backfill=True, accept_limitations=self.accept), manager)
         finally:
             self.conn.set_trace_callback(None)
         writes = [s for s in statements if s.lstrip().upper().startswith(("CREATE", "DROP", "INSERT", "DELETE", "UPDATE", "BEGIN"))]
@@ -337,11 +352,14 @@ class SqliteReplacementTests(_ReplacementScenarios, unittest.TestCase):
         from matview_sync import TransactionOwnershipError
 
         manager = self.manager(self.conn)
-        manager.register_view(V1)
+        manager.register_view(V1, accept_limitations=self.accept)
         before = self.published_state(manager)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = main(["--db", self.path, "--view", V2, "--apply", "--incremental-backfill"])
+            code = main(
+                ["--db", self.path, "--view", V2, "--apply", "--incremental-backfill",
+                 "--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED"]
+            )
         self.assertEqual(code, EXIT_UNSAFE_REPLACEMENT)
         self.assertIn("Refusing to replace materialized view", err.getvalue())
         self.assertIn("drop_view", err.getvalue())
@@ -372,10 +390,12 @@ class SqliteReplacementTests(_ReplacementScenarios, unittest.TestCase):
                 raise KeyboardInterrupt("injected interruption between batches")
 
         with self.assertRaises(KeyboardInterrupt):
-            manager.register_view(V1, incremental_backfill=True, batch_size=1, on_progress=interrupt)
+            manager.register_view(
+                V1, incremental_backfill=True, batch_size=1, on_progress=interrupt, accept_limitations=self.accept
+            )
         entry = manager.get_catalog()["replaced_totals"]
         self.assertTrue(manager._is_backfill_incomplete(entry), entry)
-        manager.register_view(V2, force_rebuild=True, incremental_backfill=True, batch_size=1)
+        manager.register_view(V2, force_rebuild=True, incremental_backfill=True, batch_size=1, accept_limitations=self.accept)
         self.assertEqual(self.query(self.observer, READ), self.query(self.observer, LIVE_V2))
 
 
@@ -518,7 +538,7 @@ class NativePostgresReplacementTests(_ReplacementScenarios, unittest.TestCase):
             # SUM over a function result is not provably exact: per-code opt-in.
             manager.register_view(
                 V1.replace("SUM(amt)", "SUM(maybe_fail(amt))"), force_rebuild=True,
-                accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"],
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
         self.execute(self.conn, "UPDATE fail_switch SET on_ = FALSE")
         self.assert_old_generation_intact(manager, before)

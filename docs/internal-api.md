@@ -21,7 +21,7 @@ conn.executescript("""
         customer_id INTEGER NOT NULL,
         amount      INTEGER NOT NULL,
         status      TEXT NOT NULL
-    );
+    ) STRICT;
     INSERT INTO orders VALUES (1, 10, 100, 'paid'), (2, 10, 50, 'paid'), (3, 20, 70, 'open');
 """)
 
@@ -127,7 +127,7 @@ import sqlite3
 from matview import MaterializedViewManager, TransactionOwnershipError
 
 conn = sqlite3.connect(":memory:")
-conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, amount INTEGER NOT NULL)")
+conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, amount INTEGER NOT NULL) STRICT")
 manager = MaterializedViewManager(conn)
 manager.register_view("CREATE VIEW totals AS SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id")
 
@@ -160,7 +160,7 @@ import sqlite3
 from matview import MaterializedViewManager
 
 conn = sqlite3.connect(":memory:")
-conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, amount INTEGER NOT NULL)")
+conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, amount INTEGER NOT NULL) STRICT")
 manager = MaterializedViewManager(conn)
 manager.register_view("""CREATE VIEW customer_totals AS
     SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id""")
@@ -264,7 +264,7 @@ import warnings
 from matview import EngineLimitationError, generate_materialized_view, parse_table_schema
 
 schemas = parse_table_schema(
-    "CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, n INTEGER NOT NULL)"
+    "CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, n INTEGER NOT NULL) STRICT"
 )
 view = "CREATE VIEW kind_totals AS SELECT kind, SUM(n) AS total FROM events GROUP BY kind"
 
@@ -377,7 +377,7 @@ import sqlite3
 from matview import MaterializedViewManager, BackfillInterruptedError
 
 conn = sqlite3.connect(":memory:")
-conn.execute("CREATE TABLE readings (id INTEGER PRIMARY KEY, sensor INTEGER NOT NULL, value INTEGER NOT NULL)")
+conn.execute("CREATE TABLE readings (id INTEGER PRIMARY KEY, sensor INTEGER NOT NULL, value INTEGER NOT NULL) STRICT")
 conn.executemany("INSERT INTO readings VALUES (?, ?, ?)", [(i, i % 3, i) for i in range(1, 101)])
 conn.commit()
 manager = MaterializedViewManager(conn)

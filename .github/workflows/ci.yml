@@ -301,6 +301,7 @@ jobs:
             --task "python3 test_sqlite_distinct_filtered_aggregates.py" \
             --task "python3 test_p1_engine_codegen.py" \
             --task "python3 test_pgmy_exact_float_aggregates.py" \
+            --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_group_key_collation.py" \
             --task "python3 test_oracle_adversarial_boundaries.py" \
             --task "pytest -v test_p1_hypothesis_stateful.py" \
@@ -525,6 +526,7 @@ jobs:
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_native_statistical_aggregates.py" \
+            --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_p1_manager_safety.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_native_result_types.py" \
@@ -663,6 +665,7 @@ jobs:
             --task "python3 test_matview_sync.py --suites 1" \
             --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_native_statistical_aggregates.py" \
+            --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
@@ -806,6 +809,7 @@ jobs:
             --task "python3 test_matview_sync.py --suites 1" \
             --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_native_statistical_aggregates.py" \
+            --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \

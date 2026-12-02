@@ -9,6 +9,7 @@ import unittest
 from collections import Counter
 from typing import Any, Tuple
 
+from matview.diagnostics import DiagnosedRefusal
 from matview import Dialect, MaterializedViewManager
 
 
@@ -174,8 +175,13 @@ class SqliteStrictIntegerAggregateTests(unittest.TestCase):
                     conn.execute(ddl)
                     conn.execute("INSERT INTO t VALUES (1, 'a', 2)")
                     conn.commit()
-                    plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
-                        f"CREATE VIEW guarded_agg AS {select}"
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    # Not provably INTEGER: refused by default (plan-dependent float
+                    # sum), maintained under the explicit opt-in.
+                    with self.assertRaises(DiagnosedRefusal):
+                        mgr.register_view(f"CREATE VIEW guarded_agg AS {select}", ignore_limitations=True)
+                    plan = mgr.register_view(
+                        f"CREATE VIEW guarded_agg AS {select}", accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"]
                     )
                     self.assertIn("__mv_acnt_", plan.backing_table_ddl)
                     self.assertIn("__mv_fold_dirty", plan.backing_table_ddl)
@@ -197,8 +203,12 @@ class SqliteStrictIntegerAggregateTests(unittest.TestCase):
             )
             conn.commit()
             select = "SELECT g, SUM(v) AS s, TOTAL(v) AS t, AVG(v) AS a FROM t GROUP BY g"
-            plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
-                f"CREATE VIEW strict_generated AS {select}"
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            # A generated column is not provably INTEGER: refused by default.
+            with self.assertRaises(DiagnosedRefusal):
+                mgr.register_view(f"CREATE VIEW strict_generated AS {select}", ignore_limitations=True)
+            plan = mgr.register_view(
+                f"CREATE VIEW strict_generated AS {select}", accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"]
             )
             self.assertIn("__mv_acnt_", plan.backing_table_ddl)
             for row in ((1, "a", -1.0), (2, "a", 7.0), (3, "a", -70.0)):

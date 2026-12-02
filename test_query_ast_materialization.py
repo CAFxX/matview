@@ -12,6 +12,7 @@ import uuid
 import warnings
 from typing import Any, Optional, Sequence
 
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     DEFAULT_OBJECT_PREFIX,
     Dialect,
@@ -122,6 +123,7 @@ class QueryASTMaterializedViewTests(unittest.TestCase):
         """Native SQLite differential execution for recursive query AST materialization."""
         supported = 0
         explicitly_limited = 0
+        refused_by_default = 0
         dml_transitions = 0
         observed_features: set[str] = set()
         ast_signatures: set[tuple[Any, ...]] = set()
@@ -152,7 +154,22 @@ class QueryASTMaterializedViewTests(unittest.TestCase):
                     manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
 
                     try:
-                        plan = manager.register_view(view_sql, ignore_limitations=False)
+                        try:
+                            plan = manager.register_view(view_sql, ignore_limitations=False)
+                        except DiagnosedRefusal as refusal:
+                            # Default contract: a plan-dependent float aggregate
+                            # (SUM/AVG/TOTAL not provably INTEGER, VAR/STDDEV) is
+                            # refused; the per-code opt-in keeps the previous
+                            # maintenance, still compared exactly below.
+                            self.assertEqual(
+                                refusal.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED", str(refusal)
+                            )
+                            refused_by_default += 1
+                            plan = manager.register_view(
+                                view_sql,
+                                ignore_limitations=False,
+                                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+                            )
                     except EngineLimitationError as exc:
                         codes = {lim.code for lim in exc.limitations}
                         self.assertTrue(
@@ -201,6 +218,7 @@ class QueryASTMaterializedViewTests(unittest.TestCase):
         self.assertTrue(ast_signatures)
         print(
             f"[NATIVE ENGINE: SQLITE] supported={supported}, explicitly_limited={explicitly_limited}, "
+            f"float_refused_by_default={refused_by_default}, "
             f"ast_signatures={len(ast_signatures)}, dml_transitions={dml_transitions}, "
             f"features={','.join(sorted(observed_features))}"
         )

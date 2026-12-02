@@ -26,6 +26,7 @@ import threading
 import unittest
 import warnings
 
+from matview.diagnostics import DiagnosedRefusal
 from matview.manager import MATVIEW_GENERATOR_VERSION
 from matview_sync import (
     BackfillInterruptedError,
@@ -36,6 +37,11 @@ from matview_sync import (
     generate_materialized_view,
 )
 from test_matview_sync import _register_sqlite_compat_udfs
+
+# On SQLite, SUM over a column of a non-STRICT table (INTEGER included) is not
+# provably INTEGER and is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED):
+# the watermark/backfill tests below opt in per code and keep comparing exactly.
+SQLITE_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
 
 
 class BackfillWatermarkSafetyTests(unittest.TestCase):
@@ -74,6 +80,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         plan = manager.register_view(
             "CREATE VIEW v_totals AS SELECT category, COUNT(*) AS c, SUM(val) AS s FROM t_src GROUP BY category;",
             populate=False,
+            accept_limitations=SQLITE_ACCEPT,
         )
 
         # Inject failure into the per-batch watermark advance to simulate database/catalog corruption or lock
@@ -126,6 +133,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         plan = manager.register_view(
             "CREATE VIEW v_totals2 AS SELECT category, COUNT(*) AS c, SUM(val) AS s FROM t_src2 GROUP BY category;",
             populate=False,
+            accept_limitations=SQLITE_ACCEPT,
         )
 
         original_update = manager._advance_backfill_watermark
@@ -203,6 +211,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
             "CREATE VIEW v_join AS SELECT l.ref_val, SUM(r.amt) AS total "
             "FROM j_left l JOIN j_right r ON l.id = r.left_id GROUP BY l.ref_val;",
             populate=False,
+            accept_limitations=SQLITE_ACCEPT,
         )
         self.assertFalse(plan_join.has_watermark_triggers)
         with self.assertRaises(UnsupportedMaterializedViewError):
@@ -517,7 +526,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
                 self.conn.commit()
 
                 manager = MaterializedViewManager(self.conn)
-                plan = manager.register_view(f"CREATE VIEW {vname} AS {select_sql};", populate=False)
+                plan = manager.register_view(f"CREATE VIEW {vname} AS {select_sql};", populate=False, accept_limitations=SQLITE_ACCEPT)
                 worker_errors: list[BaseException] = []
 
                 def on_progress(batch_idx: int, _rows_done: int) -> None:
@@ -598,7 +607,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
         manager = MaterializedViewManager(self.conn)
         agg_sql = "SELECT grp, SUM(val) AS s FROM kv_text_pk GROUP BY grp"
-        plan_agg = manager.register_view(f"CREATE VIEW v_kv_rowid AS {agg_sql};", populate=False)
+        plan_agg = manager.register_view(f"CREATE VIEW v_kv_rowid AS {agg_sql};", populate=False, accept_limitations=SQLITE_ACCEPT)
 
         def _make_on_progress(moves: tuple[str, ...]):
             worker_errors: list[BaseException] = []
@@ -757,6 +766,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         p_wor_txt = manager.register_view(
             "CREATE VIEW v_wor_txt AS SELECT grp, SUM(val) AS s FROM t_wor_txt GROUP BY grp;",
             populate=True,
+            accept_limitations=SQLITE_ACCEPT,
         )
         self.assertFalse(p_wor_txt.has_watermark_triggers)
         assert p_wor_txt.incremental_backfill_spec is not None
@@ -774,6 +784,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
             populate=True,
             incremental_backfill=True,
             batch_size=2,
+            accept_limitations=SQLITE_ACCEPT,
         )
         self.assertFalse(p_wor_ns.has_watermark_triggers)
         assert p_wor_ns.incremental_backfill_spec is not None
@@ -784,6 +795,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         )
 
         # 3. WITHOUT ROWID, STRICT + INTEGER PK: uses `id` and survives mid-backfill unreferenced PK UPDATE
+        # (STRICT INTEGER `val` is provably INTEGER: SUM compiles without any opt-in.)
         p_wor_s = manager.register_view(
             "CREATE VIEW v_wor_strict AS SELECT grp, SUM(val) AS s FROM t_wor_strict GROUP BY grp;",
             populate=False,
@@ -831,6 +843,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         p_lower = manager.register_view(
             "CREATE VIEW v_lower_int AS SELECT grp, SUM(val) AS s FROM t_lower_int GROUP BY grp;",
             populate=False,
+            accept_limitations=SQLITE_ACCEPT,
         )
         self.assertTrue(p_lower.has_watermark_triggers)
         assert p_lower.incremental_backfill_spec is not None
@@ -848,6 +861,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
                 populate=True,
                 incremental_backfill=True,
                 batch_size=2,
+                accept_limitations=SQLITE_ACCEPT,
             )
             assert p_desc.incremental_backfill_spec is not None
             self.assertEqual(p_desc.incremental_backfill_spec.pk_column, "rowid")
@@ -862,6 +876,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
             populate=True,
             incremental_backfill=True,
             batch_size=2,
+            accept_limitations=SQLITE_ACCEPT,
         )
         assert p_ns_nn.incremental_backfill_spec is not None
         self.assertEqual(p_ns_nn.incremental_backfill_spec.pk_column, "rowid")
@@ -874,6 +889,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         p_sh1 = manager.register_view(
             "CREATE VIEW v_shadow1 AS SELECT grp, SUM(val) AS s FROM t_shadow_rowid GROUP BY grp;",
             populate=False,
+            accept_limitations=SQLITE_ACCEPT,
         )
         self.assertTrue(p_sh1.has_watermark_triggers)
         assert p_sh1.incremental_backfill_spec is not None
@@ -920,6 +936,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         p_sh_all = manager.register_view(
             "CREATE VIEW v_shadow_all AS SELECT grp, SUM(val) AS s FROM t_shadow_all GROUP BY grp;",
             populate=True,
+            accept_limitations=SQLITE_ACCEPT,
         )
         self.assertFalse(p_sh_all.has_watermark_triggers)
         assert p_sh_all.incremental_backfill_spec is not None
@@ -935,6 +952,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
             populate=True,
             incremental_backfill=True,
             batch_size=2,
+            accept_limitations=SQLITE_ACCEPT,
         )
         assert p_null_pk.incremental_backfill_spec is not None
         self.assertEqual(p_null_pk.incremental_backfill_spec.pk_column, "rowid")
@@ -983,7 +1001,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         self.conn.commit()
         manager = MaterializedViewManager(self.conn)
         view_sql = "CREATE VIEW v_inc_reg AS SELECT grp, SUM(val) AS s FROM t_inc_reg GROUP BY grp;"
-        plan = manager.register_view(view_sql, populate=True, incremental_backfill=True, batch_size=3)
+        plan = manager.register_view(view_sql, populate=True, incremental_backfill=True, batch_size=3, accept_limitations=SQLITE_ACCEPT)
         self.assertEqual(
             self.conn.execute("SELECT grp, s FROM v_inc_reg ORDER BY grp;").fetchall(),
             self.conn.execute("SELECT grp, SUM(val) FROM t_inc_reg GROUP BY grp ORDER BY grp;").fetchall(),
@@ -1025,7 +1043,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
         manager = MaterializedViewManager(self.conn)
         agg_sql = "CREATE VIEW v_gate_agg AS SELECT grp, COUNT(*) AS c, SUM(val) AS s FROM t_gate GROUP BY grp;"
         proj_sql = "CREATE VIEW v_gate_proj AS SELECT id, grp, val FROM t_gate WHERE val >= 15;"
-        plan_agg = manager.register_view(agg_sql, populate=False)
+        plan_agg = manager.register_view(agg_sql, populate=False, accept_limitations=SQLITE_ACCEPT)
         plan_proj = manager.register_view(proj_sql, populate=False)
 
         for p in (plan_agg, plan_proj):
@@ -1107,7 +1125,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
         manager = MaterializedViewManager(self.conn)
         view_sql = "CREATE VIEW v_done AS SELECT grp, COUNT(*) AS c, SUM(val) AS s FROM t_done GROUP BY grp;"
-        plan = manager.register_view(view_sql, populate=True, incremental_backfill=False)
+        plan = manager.register_view(view_sql, populate=True, incremental_backfill=False, accept_limitations=SQLITE_ACCEPT)
         entry = manager.get_catalog()[plan.view_name]
         self.assertIsNotNone(entry["backfill_cursor_pk"])
         self.assertIsNotNone(entry["backfill_max_pk"])
@@ -1166,6 +1184,7 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
                     populate=True,
                     incremental_backfill=True,
                     batch_size=1,
+                    accept_limitations=SQLITE_ACCEPT,
                 )
         finally:
             manager._claim_non_snapshot_pk_range = orig_claim  # type: ignore[method-assign]
@@ -1357,6 +1376,18 @@ class BackfillWatermarkCodegenTests(unittest.TestCase):
                 assert plan.incremental_backfill_spec is not None
                 self.assertNotEqual(plan.incremental_backfill_spec.mode, "pk_range_fold")
 
+    def test_sqlite_non_strict_sum_is_refused_by_default(self) -> None:
+        """The watermark-gated SQLite SUM views above opt in: by default a SUM over a
+        column of a non-STRICT table is refused, ignore_limitations notwithstanding."""
+        ddl = "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(16) NOT NULL, val INT NOT NULL);"
+        view_sql = "CREATE VIEW v_wm AS SELECT grp, SUM(val) AS s FROM items GROUP BY grp;"
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                generate_materialized_view(
+                    ddl, view_sql, dialect=Dialect.SQLITE, watermark_catalog_table="__matview_catalog", ignore_limitations=ignore
+                )
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+
     def test_watermark_codegen_emits_null_cursor_gate_and_pg_share_lock(self) -> None:
         """All three dialects must gate on backfill_cursor_pk IS NULL across aggregate and
         projection views; PostgreSQL adds FOR SHARE to coordinate skipped rows with chunk
@@ -1386,6 +1417,7 @@ class BackfillWatermarkCodegenTests(unittest.TestCase):
                             engine_version=ver,
                             watermark_catalog_table="__matview_catalog",
                             ignore_limitations=True,
+                            accept_limitations=SQLITE_ACCEPT if dialect == Dialect.SQLITE else (),
                         )
                     joined = "\n".join(plan.trigger_ddls)
                     self.assertIn("backfill_cursor_pk IS NULL OR (", joined)

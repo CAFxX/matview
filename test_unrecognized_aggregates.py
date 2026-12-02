@@ -52,6 +52,8 @@ import uuid
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from matview.diagnostics import DiagnosedRefusal
+
 from matview_sync import (
     Dialect,
     EngineLimitationWarning,
@@ -551,7 +553,9 @@ class PostgresUnrecognizedAggregateTests(unittest.TestCase):
         cur.execute(f"CREATE AGGREGATE {fx.udf}(integer) (SFUNC = int4pl, STYPE = integer)")
         self.conn.commit()
         mgr = MaterializedViewManager(self.conn)
-        _drive(self, fx, mgr.register_view)
+        # REGR_*/CORR/COVAR_* over float8 are refused by default (plan-dependent):
+        # the differential runs them under the full-refresh opt-in.
+        _drive(self, fx, lambda ddl: mgr.register_view(ddl, accept_limitations=["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]))
 
     def test_join_key_collation(self) -> None:
         _join_key_check(self, "postgres", self.conn, MaterializedViewManager(self.conn).register_view)
@@ -941,12 +945,13 @@ class OfflineRoutingTests(unittest.TestCase):
 
     SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, h INTEGER NOT NULL, v INTEGER, x DOUBLE PRECISION, s VARCHAR(8) NOT NULL, d NUMERIC(10, 2));"
 
-    def _plan(self, dialect: str, select: str) -> Any:
+    def _plan(self, dialect: str, select: str, accept: Sequence[str] = ()) -> Any:
         schema = self.SCHEMA if dialect == "postgres" else self.SCHEMA.replace("DOUBLE PRECISION", "DOUBLE")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", EngineLimitationWarning)
             return generate_materialized_view(
-                parse_table_schema(schema, dialect=dialect), f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                parse_table_schema(schema, dialect=dialect), f"CREATE VIEW mv AS {select}", dialect=dialect,
+                ignore_limitations=True, accept_limitations=tuple(accept),
             )
 
     def test_reader_never_references_base_columns(self) -> None:
@@ -958,7 +963,11 @@ class OfflineRoutingTests(unittest.TestCase):
                 continue
             if not re.search(r"(?i)PERCENTILE|JSONB?_AGG|MODE\(|REGR_|CORR\(", case.select_sql):
                 continue  # the shapes of the original failure (the rest: native tests)
-            plan = self._plan("postgres", case.select_sql.format(t="t"))
+            # REGR_*/CORR over float8 are refused by default (plan-dependent):
+            # the reader shape is checked under the full-refresh opt-in.
+            float8_stat = any(f in case.select_sql.upper() for f in ("REGR_", "CORR(", "COVAR_"))
+            plan = self._plan("postgres", case.select_sql.format(t="t"),
+                              accept=("FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED",) if float8_stat else ())
             # Offline there is no catalog: a call of a function sqlglot does
             # not model (INT4RANGE) may be a shadowing user function, so the
             # view gets the exact full refresh (online, pg_proc says scalar).
@@ -1197,7 +1206,7 @@ class OfflineRoutingTests(unittest.TestCase):
             sch = parse_table_schema(self.SCHEMA if dialect == "postgres" else self.SCHEMA.replace("DOUBLE PRECISION", "DOUBLE"), dialect=dialect)
             float_only = generate_materialized_view(
                 sch, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True,
-                accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"],
+                accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
             self.assertEqual(float_only.strategy, T3, ("the float code must not relax element order", select))
             with warnings.catch_warnings(record=True) as caught:
@@ -1326,19 +1335,21 @@ class OfflineRoutingTests(unittest.TestCase):
             assert m is not None
             self.assertEqual(m.group(1).strip().upper(), typ, expr)
 
-    def test_float_accumulators_default_to_exact_full_refresh(self) -> None:
-        # regr_*/corr/covar_* over DOUBLE PRECISION accumulate in float8 in
-        # input order. Under default settings (no ignore/accept) they are
-        # maintained by re-running the original query (exact like a later
-        # read of the live view), not refused: no limitation code is raised.
-        for expr in ("REGR_SLOPE(x, v)", "CORR(x, v)", "COVAR_SAMP(x, v)"):
-            plan = generate_materialized_view(
-                parse_table_schema(self.SCHEMA, dialect="postgres"),
-                f"CREATE VIEW mv AS SELECT g, {expr} AS a FROM t GROUP BY g",
-                dialect="postgres",
-            )
+    def test_float8_statistics_are_refused_by_default(self) -> None:
+        # regr_*/corr/covar_* accumulate in float8 in plan order whatever the
+        # argument type: refused by default like SUM/VAR over floats (their
+        # live result is plan-dependent); the full-refresh opt-in installs them.
+        for expr in ("REGR_SLOPE(x, v)", "CORR(x, v)", "COVAR_SAMP(x, v)", "CORR(id, id)"):
+            view = f"CREATE VIEW mv AS SELECT g, {expr} AS a FROM t GROUP BY g"
+            schema = parse_table_schema(self.SCHEMA, dialect="postgres")
+            with self.assertRaises(DiagnosedRefusal, msg=expr):
+                generate_materialized_view(schema, view, dialect="postgres", ignore_limitations=True)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(schema, view, dialect="postgres",
+                                                  accept_limitations=["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"])
             self.assertEqual(plan.strategy, T3, expr)
-            self.assertEqual([lim.code for lim in plan.limitations], [], expr)
+            self.assertEqual([lim.code for lim in plan.limitations], ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"], expr)
 
     def test_udf_aggregate_without_server_needs_a_cast(self) -> None:
         # Offline (no server to ask for the result type) a compound over a

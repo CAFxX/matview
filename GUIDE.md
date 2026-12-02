@@ -135,8 +135,8 @@ follow).
   (`ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH`) unless
   `--accept-limitation AGGREGATE_ORDER_NOT_REPRODUCIBLE` accepts the scoped
   recompute's element order (`relaxed result allowed: using strategy
-  group-scoped recompute`; separate from the floating-point code
-  `ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`).
+  group-scoped recompute`; separate from the floating-point codes
+  `FLOAT_REASSOCIATION_ALLOWED` and `FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED`).
 
 Some tier-1 aggregates still read the source table for the affected group:
 `MIN`/`MAX`/`BIT_AND`/`BIT_OR` when a value is removed, and on SQLite
@@ -383,7 +383,7 @@ print(d["views"]["customer_sales"]["diagnostics"]["strategy"])
 ```
 
 ```text output
-['summary', 'views']
+['diagnostics', 'summary', 'views']
 ['counts', 'has_changes', 'total_views']
 ['action', 'current_signature_hash', 'current_strategy', 'diagnostics', 'has_changes', 'pending_changes', 'pending_ddls', 'signature_hash', 'status', 'strategy', 'strategy_diagnostics', 'summary', 'view_name']
 algebraic_delta
@@ -510,7 +510,8 @@ them, one code at a time, and `--ignore-limitations` never does:
 
 | Code | Accepting it means |
 | --- | --- |
-| `ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE` | A floating-point aggregate on PostgreSQL, MySQL or MariaDB is maintained best-effort: a recompute in a fixed scan order, equal to the live view only when it evaluates in that order. See [Floating-point aggregates](#floating-point-aggregates). |
+| `FLOAT_REASSOCIATION_ALLOWED` | A floating-point aggregate (refused by default on every engine, `FLOAT_PLAN_DEPENDENT_REFUSED`) is maintained best-effort: a recompute in a fixed scan order, equal to the live view only when it evaluates in that order. See [Floating-point aggregates](#floating-point-aggregates). |
+| `FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED` | Such an aggregate is maintained by a full refresh of the original query: equal to a read of the live view at refresh time, until a plan change without a write. See [Floating-point aggregates](#floating-point-aggregates). |
 | `AGGREGATE_ORDER_NOT_REPRODUCIBLE` | The element order of a string/array/JSON aggregate without a total `ORDER BY` follows the group recompute, not necessarily the live view's plan. |
 | `ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE` | An order-sensitive recompute that cannot be made race-free is installed anyway. |
 | `MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX` | A per-group recompute on MySQL/MariaDB without an index on the `GROUP BY` columns (concurrent writers can deadlock). |
@@ -1410,7 +1411,32 @@ views, each key value is mapped to a canonical text by a per-view function
 
 ### Floating-point aggregates
 
-- SQLite: `SUM`, `TOTAL` and `AVG` are maintained exactly. A group is folded
+- Default on every engine: a `SUM`/`AVG`/`TOTAL`/`VAR_*`/`STDDEV_*` (plain,
+  `DISTINCT` or window; PostgreSQL also `CORR`/`COVAR_*`/`REGR_*`) whose value
+  is floating point is **refused** (`FLOAT_PLAN_DEPENDENT_REFUSED`, exit code 2).
+  The live view's own result depends on the order its plan reads the rows, and
+  the plan can change with no write: `ANALYZE` or auto-analyze, planner
+  settings, a parallel read (measured: PostgreSQL 15/18 HashAggregate vs sorted
+  GroupAggregate after `ANALYZE`; SQLite 3.46 `ANALYZE` changed a group `SUM`
+  from `5.3999999999999995` to `5.4`; MySQL 8.4 and MariaDB 11.8 summed one
+  group as `3.1` or `3.4000000000000004` depending on the index used). The
+  refusal lists computed remedies (also in `--json` as `refusal.remedies`):
+  the two opt-ins below, a `CAST` rewrite of each offending call
+  (`SUM(CAST(x AS DECIMAL))` on PostgreSQL, `DECIMAL(M,D)` on MySQL/MariaDB,
+  `SUM(CAST(x AS INTEGER))` or the scaled `(SUM(CAST(ROUND((x) * 100) AS
+  INTEGER)) / 100.0)` on SQLite), with the whole rewritten view; a `CAST`
+  changes the column's type and rounds or truncates values, so it is your
+  choice. On SQLite, where every column of a non-`STRICT` table can hold a
+  REAL, only a bare non-generated `INTEGER` column of a `STRICT` table, an
+  integer literal or `CAST(... AS INTEGER)` is accepted; declaring the column
+  `STRICT INTEGER` is the schema-level remedy.
+- `--accept-limitation FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED`: full refresh of
+  the original query at every write (`relaxed result allowed: using strategy
+  full refresh of the original query`): equal to a read of the live view at
+  refresh time, until a plan change without a write.
+- `--accept-limitation FLOAT_REASSOCIATION_ALLOWED`: the incremental
+  maintenance described below (best effort).
+- SQLite, under `FLOAT_REASSOCIATION_ALLOWED`: `SUM`, `TOTAL` and `AVG` are maintained exactly. A group is folded
   incrementally only while it holds integers and the fold is provably identical
   to SQLite's own result; otherwise the affected group is recomputed from the
   source table with the view's own aggregate. A group holding any non-INTEGER
@@ -1503,7 +1529,7 @@ views, each key value is mapped to a canonical text by a per-view function
   (`REAL`/`DOUBLE`/`FLOAT`, or any argument not provably integer/fixed-point)
   and MySQL/MariaDB `VAR_*`/`STDDEV_*` (computed in `DOUBLE` for every argument
   type) are **refused by default in every shape**
-  (`ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`). Their result depends on the
+  (`FLOAT_PLAN_DEPENDENT_REFUSED`, above). Their result depends on the
   order in which the original view's plan reads the rows, and that order is not
   a function of the data. Measured natively with the rows 1.5, 1e16, -1e16:
 
@@ -1516,7 +1542,7 @@ views, each key value is mapped to a canonical text by a per-view function
   Window `SUM`/`AVG` (`OVER (...)`), joins, `UNION ALL` and `DISTINCT` mixes
   are refused the same way.
 
-- Opt-in (`--accept-limitation ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`,
+- Opt-in (`--accept-limitation FLOAT_REASSOCIATION_ALLOWED`,
   plus the other codes the refusal names): **best effort**, never exact in
   general. Per engine:
 
@@ -1589,23 +1615,25 @@ CREATE INDEX ix_sensor ON readings (sensor);
 ```sh run
 GROUPED="CREATE VIEW per_sensor AS SELECT sensor, SUM(value) AS total FROM readings GROUP BY sensor"
 OVERALL="CREATE VIEW overall AS SELECT COUNT(*) AS n, SUM(value) AS total FROM readings"
-# Print the limitation codes a refusal names, or "installed".
-codes() { out=$(python3 matview_sync.py "$@" 2>&1 >/dev/null || true); c=$(printf '%s\n' "$out" | grep -o '^  - \[[A-Z_]*\]' | tr -d ' -' | paste -sd, - || true); echo "${c:-installed}"; }
+# Print the codes a refusal names, or "installed".
+codes() { out=$(python3 matview_sync.py "$@" 2>&1 >/dev/null || true); c=$(printf '%s\n' "$out" | grep -oE '^  - \[[A-Z_]+\]|\[[A-Z_]+_REFUSED\]' | tr -d ' -' | paste -sd, - || true); echo "${c:-installed}"; }
 echo "PostgreSQL, grouped:    $(codes --dialect postgres --schema float_pg.sql --view "$GROUPED")"
 echo "PostgreSQL, ungrouped:  $(codes --dialect postgres --schema float_pg.sql --view "$OVERALL")"
 echo "PostgreSQL, --ignore-limitations: $(codes --dialect postgres --schema float_pg.sql --view "$OVERALL" --ignore-limitations)"
-echo "PostgreSQL, accepted:   $(codes --dialect postgres --schema float_pg.sql --view "$OVERALL" --accept-limitation ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE)"
-echo "MySQL, no index:        $(codes --dialect mysql --schema float_mysql.sql --view "$GROUPED" --ignore-limitations)"
-echo "MySQL, group index:     $(codes --dialect mysql --schema float_mysql_indexed.sql --view "$GROUPED" --ignore-limitations)"
+echo "PostgreSQL, accepted:   $(codes --dialect postgres --schema float_pg.sql --view "$OVERALL" --accept-limitation FLOAT_REASSOCIATION_ALLOWED)"
+echo "MySQL, default:         $(codes --dialect mysql --schema float_mysql.sql --view "$GROUPED" --ignore-limitations)"
+echo "MySQL, no index:        $(codes --dialect mysql --schema float_mysql.sql --view "$GROUPED" --ignore-limitations --accept-limitation FLOAT_REASSOCIATION_ALLOWED)"
+echo "MySQL, group index:     $(codes --dialect mysql --schema float_mysql_indexed.sql --view "$GROUPED" --ignore-limitations --accept-limitation FLOAT_REASSOCIATION_ALLOWED)"
 ```
 
 ```text output
-PostgreSQL, grouped:    [ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE]
-PostgreSQL, ungrouped:  [ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE]
-PostgreSQL, --ignore-limitations: [ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE]
+PostgreSQL, grouped:    [FLOAT_PLAN_DEPENDENT_REFUSED]
+PostgreSQL, ungrouped:  [FLOAT_PLAN_DEPENDENT_REFUSED]
+PostgreSQL, --ignore-limitations: [FLOAT_PLAN_DEPENDENT_REFUSED]
 PostgreSQL, accepted:   installed
-MySQL, no index:        [ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE],[MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX]
-MySQL, group index:     [ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE]
+MySQL, default:         [FLOAT_PLAN_DEPENDENT_REFUSED]
+MySQL, no index:        [MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX]
+MySQL, group index:     installed
 ```
 
 ## Known limitations

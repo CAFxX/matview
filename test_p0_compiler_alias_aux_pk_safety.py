@@ -8,6 +8,7 @@ import sqlite3
 import unittest
 from typing import List
 
+from matview.diagnostics import DiagnosedRefusal
 from test_matview_sync import FLOAT_OPT_IN
 from matview_sync import (
     Dialect,
@@ -28,6 +29,12 @@ def _assert_matches_live(
         key=lambda r: tuple("" if x is None else repr(x) for x in r),
     )
     tc.assertEqual(actual, expected)
+
+
+# On SQLite, SUM/AVG over a column of a non-STRICT table (INTEGER included) is
+# not provably INTEGER and is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED):
+# the SQLite registrations below opt in per code and keep comparing exactly.
+SQLITE_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
 
 
 class TestCompilerAliasAuxPkSafety(unittest.TestCase):
@@ -53,7 +60,11 @@ class TestCompilerAliasAuxPkSafety(unittest.TestCase):
             'SELECT grp, COUNT(val) AS "order", SUM(val) AS "group", '
             'AVG(val) AS "select" FROM t GROUP BY grp'
         )
-        plan = mgr.register_view(f"CREATE VIEW mv_kw AS {live_sql};", populate=False)
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                mgr.register_view(f"CREATE VIEW mv_kw AS {live_sql};", populate=False, ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        plan = mgr.register_view(f"CREATE VIEW mv_kw AS {live_sql};", populate=False, accept_limitations=SQLITE_ACCEPT)
         for stmt in [*plan.initial_populate_sql, *plan.incremental_backfill_spec.chunk_sql_templates]:
             m = re.search(r"INSERT INTO\s+\S+\s*\(([^)]+)\)", stmt, re.IGNORECASE)
             if m:
@@ -115,7 +126,7 @@ class TestCompilerAliasAuxPkSafety(unittest.TestCase):
             'SELECT p.cat AS cat, COUNT(c1.amt) AS "order", SUM(c1.amt) AS "group" '
             "FROM p INNER JOIN c1 ON c1.p_id = p.id GROUP BY p.cat"
         )
-        mgr.register_view(f"CREATE VIEW mv_join_kw AS {join_live};", populate=True)
+        mgr.register_view(f"CREATE VIEW mv_join_kw AS {join_live};", populate=True, accept_limitations=SQLITE_ACCEPT)
         _assert_matches_live(self, conn, "mv_join_kw", join_live)
         conn.execute("INSERT INTO c1 VALUES (4, 2, 15);")
         conn.execute("DELETE FROM c1 WHERE id = 1;")
@@ -127,7 +138,7 @@ class TestCompilerAliasAuxPkSafety(unittest.TestCase):
             "SELECT p_id, amt FROM c1 UNION ALL SELECT p_id, amt FROM c2"
             ") AS u GROUP BY p_id"
         )
-        mgr.register_view(f"CREATE VIEW mv_uall_kw AS {uall_live};", populate=True)
+        mgr.register_view(f"CREATE VIEW mv_uall_kw AS {uall_live};", populate=True, accept_limitations=SQLITE_ACCEPT)
         _assert_matches_live(self, conn, "mv_uall_kw", uall_live)
         conn.execute("INSERT INTO c2 VALUES (3, 1, 100);")
         conn.execute("DELETE FROM c1 WHERE id = 2;")
@@ -183,7 +194,7 @@ class TestCompilerAliasAuxPkSafety(unittest.TestCase):
             "SELECT (grp + 1) AS g1, COUNT(DISTINCT (val + 10)) AS dc_int, "
             "SUM(DISTINCT (score * 1.5)) AS ds_float FROM events GROUP BY (grp + 1)"
         )
-        mgr.register_view(f"CREATE VIEW mv_dist_expr AS {live_sql};", populate=True)
+        mgr.register_view(f"CREATE VIEW mv_dist_expr AS {live_sql};", populate=True, accept_limitations=SQLITE_ACCEPT)
         _assert_matches_live(self, conn, "mv_dist_expr", live_sql)
         conn.execute("INSERT INTO events VALUES (4, 1, 10, 2.0);")
         conn.execute("DELETE FROM events WHERE id = 1;")

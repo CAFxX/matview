@@ -36,7 +36,10 @@ from matview_sync import (
     UnsupportedMaterializedViewError,
     generate_materialized_view,
 )
+from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, FLOAT_RELAXED_REFRESH, DiagnosedRefusal
 from test_matview_sync import FLOAT_OPT_IN
+
+REFRESH_OPT_IN = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
 from test_native_statistical_aggregates import (
     _catalog_types,
     _connect,
@@ -45,6 +48,26 @@ from test_native_statistical_aggregates import (
     _metadata_mismatches,
     _native_engines,
 )
+
+
+def _assert_float_refused_or_refreshed(test: unittest.TestCase, schema: str, select: str, dialect: str,
+                                      **kw: Any) -> None:
+    """A floating-point order-sensitive aggregate (never misclassified as
+    exact) is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED, also with
+    ignore_limitations), and maintained by the full refresh of the original
+    query only under the per-code FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED opt-in,
+    announced by a FLOAT_RELAXED_REFRESH diagnostic."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", MatviewDiagnosticWarning)
+        warnings.simplefilter("ignore", EngineLimitationWarning)
+        with test.assertRaises(DiagnosedRefusal, msg=select) as ctx:
+            generate_materialized_view(schema, f"CREATE VIEW v AS {select};", dialect=dialect,
+                                       **{**kw, "ignore_limitations": True})
+        test.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, select)
+        plan = generate_materialized_view(schema, f"CREATE VIEW v AS {select};", dialect=dialect,
+                                          accept_limitations=REFRESH_OPT_IN, **kw)
+    test.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, select)
+    test.assertIn(FLOAT_RELAXED_REFRESH, [d.code for d in plan.strategy_diagnostics], select)
 
 _TABLE = (
     "CREATE TABLE {t} (id INT PRIMARY KEY, g INT NOT NULL, i INT, s SMALLINT, b BIGINT, "
@@ -261,7 +284,7 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
                 self.assertEqual(m.group(1).strip(), expected_type)
 
         # Bare FLOAT4, f4 + f4, and NULLIF(f4, f8) keep REAL under opt-in;
-        # NULLIF(i, f4), NULLIF(i, f8), and FLOOR/CEIL/ROUND/TRUNC/SIGN(int) are DOUBLE PRECISION and refused by default.
+        # NULLIF(i, f4), NULLIF(i, f8), and FLOOR/CEIL/ROUND/TRUNC/SIGN(int) are DOUBLE PRECISION: refused by default, full refresh under the refresh opt-in.
         for opt_select, opt_type in (
             ("SELECT g, SUM(f4) AS r FROM ik GROUP BY g", "REAL"),
             ("SELECT g, SUM(f4 + f4) AS r FROM ik GROUP BY g", "REAL"),
@@ -270,8 +293,7 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
             ("SELECT g, SUM(FLOOR(i)) AS r FROM ik GROUP BY g", "DOUBLE PRECISION"),
         ):
             with self.subTest(dialect="postgres_float", select=opt_select):
-                with self.assertRaises(EngineLimitationError):
-                    generate_materialized_view(pg_schema, f"CREATE VIEW v AS {opt_select};", dialect="postgres:18")
+                _assert_float_refused_or_refreshed(self, pg_schema, opt_select, "postgres:18")
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", EngineLimitationWarning)
                     plan_fl = generate_materialized_view(
@@ -289,8 +311,7 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
             "SELECT g, SUM(SIGN(i)) AS r FROM ik GROUP BY g",
         ):
             with self.subTest(dialect="postgres_refused", select=pg_refused):
-                with self.assertRaises(EngineLimitationError):
-                    generate_materialized_view(pg_schema, f"CREATE VIEW v AS {pg_refused};", dialect="postgres:18")
+                _assert_float_refused_or_refreshed(self, pg_schema, pg_refused, "postgres:18")
 
         mysql_schema = (
             "CREATE TABLE ik (id INT PRIMARY KEY, g INT, i INT, s SMALLINT, b BIGINT, "
@@ -347,7 +368,7 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
         self.assertIn(") AS r", avg_unindexed.reader_view_ddl)
         self.assertIn("DECIMAL(14, 4)", avg_indexed.backing_table_ddl)
 
-        # Float branch inside CASE/IF and DOUBLE UNSIGNED must fail closed (never misclassified as exact).
+        # Float branch inside CASE/IF and DOUBLE UNSIGNED must be classified as approximate (never misclassified as exact): refused by default, full refresh under the refresh opt-in.
         for approx_select in (
             "SELECT g, SUM(CASE WHEN i > 0 THEN f ELSE NULL END) AS r FROM ik GROUP BY g",
             "SELECT g, SUM(IF(i > 0, f, 0)) AS r FROM ik GROUP BY g",
@@ -356,13 +377,9 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
             "SELECT g, AVG(du) AS r FROM ik GROUP BY g",
         ):
             with self.subTest(dialect="mysql_refused", select=approx_select):
-                with self.assertRaises(EngineLimitationError):
-                    generate_materialized_view(
-                        mysql_schema,
-                        f"CREATE VIEW v AS {approx_select};",
-                        dialect="mysql:8.4",
-                        ignore_limitations=True,
-                    )
+                _assert_float_refused_or_refreshed(
+                    self, mysql_schema, approx_select, "mysql:8.4", ignore_limitations=True
+                )
 
 
 class MySQLPlannedResultTypeTests(unittest.TestCase):
@@ -700,15 +717,28 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
                     f"CREATE TABLE ft_t (id INT PRIMARY KEY, v VARCHAR(100) NOT NULL, "
                     f"f DOUBLE NOT NULL, {idx_def}) ENGINE=InnoDB;"
                 )
+                # SUM over DOUBLE is refused by default (asserted below); opt in
+                # to FLOAT_REASSOCIATION_ALLOWED only, so that the group-index
+                # limitation under test is still the one raised.
                 with self.assertRaises(EngineLimitationError) as ctx:
                     generate_materialized_view(
                         ft_schema,
                         "CREATE VIEW v_ft AS SELECT v, SUM(f) AS s FROM ft_t GROUP BY v;",
                         dialect="mysql:8.4",
-                        accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"],
+                        accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                         ignore_limitations=True,
                     )
                 self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", str(ctx.exception))
+                # Default (no float opt-in): refused, and ignore_limitations does not lift it.
+                with self.assertRaises(DiagnosedRefusal) as ref_ctx:
+                    generate_materialized_view(
+                        ft_schema,
+                        "CREATE VIEW v_ft AS SELECT v, SUM(f) AS s FROM ft_t GROUP BY v;",
+                        dialect="mysql:8.4",
+                        accept_limitations=[],
+                        ignore_limitations=True,
+                    )
+                self.assertEqual(ref_ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
 
         # 5. String-literal case in generated-column expressions is preserved when
         #    canonicalizing, and INVISIBLE indexes on generated columns do not trigger
@@ -1576,13 +1606,33 @@ class ScalarSubqueryAggregateFallbackTests(unittest.TestCase):
                         f"CREATE VIEW v AS {view};", dialect=engine, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
                     )
                 lead = "exact result required: falling back to strategy group-scoped recompute. "
-                msgs = [str(w.message) for w in caught if issubclass(w.category, MatviewDiagnosticWarning)]
-                self.assertEqual(len(msgs), 1, msgs)
-                self.assertIn(lead, msgs[0])
-                self.assertEqual([d.code for d in plan.strategy_diagnostics], ["HAVING_SUBQUERY_AGGREGATE_FALLBACK"])
+                msgs = [w.message.diagnostic.message for w in caught if issubclass(w.category, MatviewDiagnosticWarning)]
+                # SQLite: SUM(i) of a non-STRICT INT column is not provably
+                # INTEGER, so the FLOAT_OPT_IN view is also announced as relaxed.
+                relaxed = engine == "sqlite"
+                self.assertEqual(len(msgs), 2 if relaxed else 1, msgs)
+                fallback = [m for m in msgs if m.startswith(lead)]
+                self.assertEqual(len(fallback), 1, msgs)
+                if relaxed:
+                    self.assertEqual(
+                        [m for m in msgs if m.startswith("relaxed result allowed: using strategy group-scoped recompute. ")],
+                        [m for m in msgs if m not in fallback], msgs,
+                    )
+                self.assertEqual(
+                    [d.code for d in plan.strategy_diagnostics],
+                    ["HAVING_SUBQUERY_AGGREGATE_FALLBACK", *(["FLOAT_RELAXED_MAINTENANCE"] if relaxed else [])],
+                )
                 self.assertTrue(plan.strategy_diagnostics[0].message.startswith(lead))
                 self.assertIn("To change it:", plan.strategy_diagnostics[0].message)
-                self.assertEqual("deadlock" in msgs[0], not engine.startswith(("sqlite", "postgres")))
+                self.assertEqual("deadlock" in fallback[0], not engine.startswith(("sqlite", "postgres")))
+        # The SQLite default (no opt-in) refuses the same view, also with
+        # ignore_limitations=True.
+        with self.assertRaises(DiagnosedRefusal) as ctx:
+            generate_materialized_view(
+                schema.replace("DOUBLE PRECISION", "DOUBLE"), f"CREATE VIEW v AS {view};",
+                dialect="sqlite", ignore_limitations=True,
+            )
+        self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             generate_materialized_view(schema, "CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING COUNT(*) > 1;",
@@ -1995,22 +2045,26 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         self.assertRegex(p_uagg.backing_table_ddl, r"\bbx BIGINT\b")
         self.assertRegex(p_uagg.backing_table_ddl, r"\bmnx1 BIGINT\b")
 
-        # Float branch in UNION ALL agg must trigger ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE by default,
-        # and widen SUM/AVG/VAR_POP to DOUBLE PRECISION when explicitly accepted.
-        float_uagg_sql = (
-            "CREATE VIEW v_uf AS WITH u AS (SELECT k, x FROM a UNION ALL SELECT k, f FROM b) "
-            "SELECT k, SUM(x) AS sx, AVG(x) AS ax, VAR_POP(x) AS vp FROM u GROUP BY k;"
+        # A float branch in a UNION ALL agg makes SUM/AVG/VAR_POP floating point
+        # (DOUBLE PRECISION): refused by default, the full refresh under the
+        # refresh opt-in, and the
+        # relaxed incremental mode under the explicit per-code opt-in.
+        float_uagg_body = (
+            "WITH u AS (SELECT k, x FROM a UNION ALL SELECT k, f FROM b) "
+            "SELECT k, SUM(x) AS sx, AVG(x) AS ax, VAR_POP(x) AS vp FROM u GROUP BY k"
         )
-        with self.assertRaises(EngineLimitationError):
-            generate_materialized_view(pg_schema, float_uagg_sql, dialect="postgres:18")
+        float_uagg_sql = f"CREATE VIEW v_uf AS {float_uagg_body};"
+        _assert_float_refused_or_refreshed(self, pg_schema, float_uagg_body, "postgres:18")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", EngineLimitationWarning)
+            warnings.simplefilter("ignore", MatviewDiagnosticWarning)
             p_uf = generate_materialized_view(
                 pg_schema,
                 float_uagg_sql,
                 dialect="postgres:18",
-                accept_limitations=("ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",),
+                accept_limitations=FLOAT_OPT_IN,
             )
+        self.assertNotEqual(p_uf.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
         self.assertRegex(p_uf.backing_table_ddl, r"\bsx DOUBLE PRECISION\b")
         self.assertRegex(p_uf.backing_table_ddl, r"\bax DOUBLE PRECISION\b")
         self.assertRegex(p_uf.backing_table_ddl, r"\bvp DOUBLE PRECISION\b")
@@ -2131,13 +2185,10 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
                 dialect="postgres:18",
             )
 
-        # pg_catalog.<agg>(...) OVER (...) on DOUBLE must still raise EngineLimitationError.
-        with self.assertRaises(EngineLimitationError):
-            generate_materialized_view(
-                pg_schema,
-                "CREATE VIEW v_win_pgcat AS SELECT id, pg_catalog.sum(f) OVER (PARTITION BY g) AS s FROM t;",
-                dialect="postgres:18",
-            )
+        # pg_catalog.<agg>(...) OVER (...) on DOUBLE is still classified as floating point.
+        _assert_float_refused_or_refreshed(
+            self, pg_schema, "SELECT id, pg_catalog.sum(f) OVER (PARTITION BY g) AS s FROM t", "postgres:18"
+        )
 
         # Non-decomposed Tier 3 pg_catalog.<agg>(...) preserves exact result types.
         p_t3_pgcat = generate_materialized_view(
@@ -3725,8 +3776,16 @@ class ExactWindowExpressionTypesTests(unittest.TestCase):
                     "FROM t GROUP BY g",
                 ),
             ]
+            # SUM over a non-STRICT INTEGER column (which can hold REAL, as
+            # exercised below) is refused by default, also with
+            # ignore_limitations; this test exercises maintenance, so it opts
+            # in explicitly and still compares exactly with the live view.
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                mgr.register_view(f"CREATE VIEW {views[0][0]} AS {views[0][1]};", ignore_limitations=True)
+            self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
+            conn.rollback()
             for vn, q in views:
-                mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+                mgr.register_view(f"CREATE VIEW {vn} AS {q};", accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"])
 
             def _check(step: str) -> None:
                 for vn, q in views:
@@ -3917,10 +3976,10 @@ class ExactWindowExpressionTypesTests(unittest.TestCase):
             "FROM (SELECT id, g, i AS x FROM t UNION ALL SELECT id, g, f FROM t) sub",
         ):
             with self.subTest(refused_pg=q):
-                with self.assertRaises(EngineLimitationError):
+                with self.assertRaises(DiagnosedRefusal):
                     generate_materialized_view(pg_schema, f"CREATE VIEW v AS {q};", dialect="postgres:18")
             with self.subTest(refused_my=q):
-                with self.assertRaises(EngineLimitationError):
+                with self.assertRaises(DiagnosedRefusal):
                     generate_materialized_view(
                         my_schema,
                         f"CREATE VIEW v AS {q};",
@@ -3936,7 +3995,7 @@ class ExactWindowExpressionTypesTests(unittest.TestCase):
             ("mysql:8.4", "WITH c AS (SELECT id, g, s || 'x' AS flag FROM t) SELECT id, SUM(flag) OVER (PARTITION BY g) AS w FROM c"),
         ):
             with self.subTest(refused_dialect=my_dialect, select=my_refused):
-                with self.assertRaises(EngineLimitationError):
+                with self.assertRaises(DiagnosedRefusal):
                     generate_materialized_view(
                         my_schema,
                         f"CREATE VIEW v AS {my_refused};",

@@ -22,6 +22,7 @@ import sys
 import unittest
 from typing import Any, List, Optional, Sequence, Tuple
 
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     parse_table_schema,
     Dialect,
@@ -49,6 +50,9 @@ from test_matview_sync import (
 # (exact on every engine). These tests verify the NumericTolerance mechanism
 # itself with an explicit SUM-like budget, as a caller could still supply one.
 _SUM_LIKE_BUDGET = NumericTolerance(absolute=1e-12, relative=4.5e-16, max_ulps=8)
+# SQLite SUM/AVG/TOTAL not provably INTEGER (and VAR/STDDEV) are refused by
+# default (FLOAT_PLAN_DEPENDENT_REFUSED): maintenance tests opt in per code.
+SQLITE_FLOAT_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
 
 
 class NoLiveStatisticsExclusionTests(unittest.TestCase):
@@ -64,9 +68,17 @@ class NoLiveStatisticsExclusionTests(unittest.TestCase):
         from test_matview_sync import NO_LIVE_STATISTICAL_AGGREGATE, NoLiveView, _live_reference_select
 
         schema = parse_table_schema("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, w INTEGER)")
-        stat = generate_materialized_view(schema, "CREATE VIEW v AS SELECT g, VAR_POP(w) AS vp FROM t GROUP BY g")
-        sd = generate_materialized_view(schema, "CREATE VIEW v2 AS SELECT g, STDDEV_SAMP(w) AS sd FROM t GROUP BY g")
-        plain = generate_materialized_view(schema, "CREATE VIEW v3 AS SELECT g, SUM(w) AS s FROM t GROUP BY g")
+        # Non-STRICT SQLite: these aggregates are refused by default; opt in.
+        accept = ["FLOAT_REASSOCIATION_ALLOWED"]
+        stat = generate_materialized_view(
+            schema, "CREATE VIEW v AS SELECT g, VAR_POP(w) AS vp FROM t GROUP BY g", accept_limitations=accept
+        )
+        sd = generate_materialized_view(
+            schema, "CREATE VIEW v2 AS SELECT g, STDDEV_SAMP(w) AS sd FROM t GROUP BY g", accept_limitations=accept
+        )
+        plain = generate_materialized_view(
+            schema, "CREATE VIEW v3 AS SELECT g, SUM(w) AS s FROM t GROUP BY g", accept_limitations=accept
+        )
         with mock.patch.dict(os.environ, {"SQLITE_COMPAT_ENGINE": "libsql"}):
             for plan in (stat, sd):
                 ref = _live_reference_select(plan, plan.view_spec.raw_select_sql, Dialect.SQLITE)
@@ -220,7 +232,7 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
             conn.commit()
             from matview_sync import MaterializedViewManager
 
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_ACCEPT)
             plan = mgr.register_view(
                 "CREATE VIEW v AS SELECT g, VAR_POP(w) AS vp, VAR_SAMP(w) AS vs, STDDEV_POP(w) AS sp, "
                 "STDDEV_SAMP(w) AS ss FROM t GROUP BY g;"
@@ -342,7 +354,7 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
                     rid += 1
             conn.commit()
 
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_ACCEPT)
             mgr.register_view(
                 "CREATE VIEW v_t1 AS SELECT st, VAR_POP(a) AS vp, VAR_SAMP(a) AS vs, "
                 "STDDEV_POP(e) AS sp, STDDEV_SAMP(e) AS ss FROM t GROUP BY st;",
@@ -499,7 +511,7 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
                     c2.execute("DELETE FROM t WHERE id = 3;")
                     c2.commit()
 
-            mgr = MaterializedViewManager(c1, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(c1, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_ACCEPT)
             mgr.register_view(
                 "CREATE VIEW v AS SELECT g, COUNT(*) AS n, SUM(x) AS s, "
                 "VAR_POP(x) AS vp, VAR_SAMP(x) AS vs, "
@@ -543,8 +555,16 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
             "CREATE VIEW v_big AS SELECT g, COUNT(*) AS n, "
             "VAR_POP(x) AS vp, STDDEV_POP(x) AS sp FROM big_t GROUP BY g;"
         )
+        # VAR/STDDEV over a column of a non-STRICT table is refused by default
+        # (not lifted by ignore_limitations); the scenario opts in explicitly.
+        from matview.diagnostics import DiagnosedRefusal
+
+        with self.assertRaises(DiagnosedRefusal) as refused:
+            generate_materialized_view(ddl, view_sql, dialect=Dialect.SQLITE, ignore_limitations=True)
+        self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
         plan = generate_materialized_view(
-            ddl, view_sql, dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=500
+            ddl, view_sql, dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=500,
+            accept_limitations=SQLITE_FLOAT_ACCEPT,
         )
         inc_sqls = plan.get_populate_statements(incremental_backfill=True)
         self.assertTrue(inc_sqls)
@@ -604,7 +624,8 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
                 "FROM lit_t WHERE note = '<= ?2' GROUP BY g;"
             )
             lit_plan = generate_materialized_view(
-                lit_ddl, lit_view, dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=2
+                lit_ddl, lit_view, dialect=Dialect.SQLITE, incremental_backfill=True, batch_size=2,
+                accept_limitations=SQLITE_FLOAT_ACCEPT,
             )
             lit_inc = lit_plan.get_populate_statements(incremental_backfill=True)
             self.assertTrue(
@@ -648,7 +669,9 @@ class SqliteStatisticsExactReferenceTests(unittest.TestCase):
                 "STDDEV_POP(DISTINCT x) AS sp, STDDEV_SAMP(DISTINCT x) AS ss "
                 "FROM dist_t GROUP BY g;"
             )
-            dist_plan = generate_materialized_view(dist_ddl, dist_view, dialect=Dialect.SQLITE)
+            dist_plan = generate_materialized_view(
+                dist_ddl, dist_view, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_ACCEPT
+            )
             conn.execute(dist_ddl)
             conn.execute("INSERT INTO dist_t VALUES (1, 1, 1), (2, 1, 1), (3, 1, 3)")
             conn.execute(dist_plan.backing_table_ddl)
@@ -936,7 +959,14 @@ class FloatingPointCancellationTests(unittest.TestCase):
                 "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt "
                 "FROM cancel_src GROUP BY grp;"
             )
-            plan = install_materialized_view_sqlite(conn, view_sql)
+            # SUM/AVG over REAL: refused by default (even with
+            # ignore_limitations); the per-code opt-in keeps the maintenance,
+            # still compared exactly against the live view below.
+            for ignore in (False, True):
+                with self.assertRaises(DiagnosedRefusal) as ctx:
+                    install_materialized_view_sqlite(conn, view_sql, ignore_limitations=ignore)
+                self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+            plan = install_materialized_view_sqlite(conn, view_sql, accept_limitations=SQLITE_FLOAT_ACCEPT)
             self.assertIsNotNone(plan)
 
             # Insert huge offsetting numbers plus a modest offset:
@@ -982,7 +1012,7 @@ class FloatingPointCancellationTests(unittest.TestCase):
                 "SELECT grp, COUNT(*) AS n, AVG(val) AS mean_val "
                 "FROM avg_cancel_src GROUP BY grp;"
             )
-            install_materialized_view_sqlite(conn, view_sql)
+            install_materialized_view_sqlite(conn, view_sql, accept_limitations=SQLITE_FLOAT_ACCEPT)
 
             # Insert alternating positive and negative large values:
             rows = [
@@ -1307,7 +1337,7 @@ class SubnormalAndTinyMagnitudeTests(unittest.TestCase):
                 "SELECT tag, COUNT(*) AS cnt, SUM(val) AS sum_val, AVG(val) AS avg_val "
                 "FROM tiny_src GROUP BY tag;"
             )
-            install_materialized_view_sqlite(conn, view_sql)
+            install_materialized_view_sqlite(conn, view_sql, accept_limitations=SQLITE_FLOAT_ACCEPT)
 
             conn.execute("INSERT INTO tiny_src VALUES (1, 'T', 1e-300);")
             conn.execute("INSERT INTO tiny_src VALUES (2, 'T', 2e-300);")
@@ -1506,7 +1536,12 @@ class LargeAggregatesAndCrossDialectPrecisionTests(unittest.TestCase):
         # the stored values, and an affinity would convert one into the other.
         # Stage 4 derives unindexed AVG columns in the reader view and stores
         # them as REAL when indexed.
-        sqlite_plan = generate_materialized_view(schema, view, dialect="sqlite")
+        # Non-STRICT SQLite SUM/AVG are refused by default; the opt-in keeps
+        # the previous plan, whose DDL types are checked here.
+        with self.assertRaises(DiagnosedRefusal) as ctx:
+            generate_materialized_view(schema, view, dialect="sqlite")
+        self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        sqlite_plan = generate_materialized_view(schema, view, dialect="sqlite", accept_limitations=SQLITE_FLOAT_ACCEPT)
         self.assertIn("sum_int BLOB", sqlite_plan.backing_table_ddl)
         self.assertIn("sum_big BLOB", sqlite_plan.backing_table_ddl)
         self.assertNotIn("avg_big ", sqlite_plan.backing_table_ddl)
@@ -1522,6 +1557,7 @@ class LargeAggregatesAndCrossDialectPrecisionTests(unittest.TestCase):
             view,
             dialect="sqlite",
             indexes=["avg_big", "avg_dec", "avg_real"],
+            accept_limitations=SQLITE_FLOAT_ACCEPT,
         )
         self.assertIn("avg_big REAL", sqlite_indexed.backing_table_ddl)
         self.assertIn("avg_dec REAL", sqlite_indexed.backing_table_ddl)

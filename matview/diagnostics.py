@@ -25,6 +25,7 @@ from enum import Enum
 from typing import Any, Dict, Iterable, Sequence, Tuple
 
 from ._immutable import deep_freeze as _deep_freeze, deep_thaw as _deep_thaw
+from .engines import UnsupportedMaterializedViewError
 
 _LOG = logging.getLogger("matview")
 
@@ -45,6 +46,11 @@ class Strategy(str, Enum):
     # triggers of a source whose cascading FK actions reach another join
     # source re-run the plan's population for the whole view.
     CASCADE_PARENT_REBUILD = "rebuild on cascading parent UPDATE/DELETE"
+    # Relaxed single-table float aggregates: plan.strategy algebraic_delta,
+    # the order-sensitive columns natively recomputed per group after the lock.
+    ALGEBRAIC_DELTA_NATIVE_RECOMPUTE = "algebraic delta with post-lock native group recompute"
+    # No strategy satisfies the requested guarantee: registration is refused.
+    REFUSED = "none (registration refused)"
 
 
 class DiagnosticSeverity(str, Enum):
@@ -54,7 +60,12 @@ class DiagnosticSeverity(str, Enum):
 
 
 # Diagnostic codes (open registry).
-FLOAT_EXACT_REFRESH = "FLOAT_EXACT_REFRESH"
+# Relaxed opt-in FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED: full refresh, equal to a
+# read of the live view at refresh time.
+FLOAT_RELAXED_REFRESH = "FLOAT_RELAXED_REFRESH"
+# Default: an order-sensitive floating-point aggregate is refused (its live
+# result is plan-dependent); the diagnostic carries computed remedies.
+FLOAT_PLAN_DEPENDENT_REFUSED = "FLOAT_PLAN_DEPENDENT_REFUSED"
 FLOAT_RELAXED_MAINTENANCE = "FLOAT_RELAXED_MAINTENANCE"
 SQLITE_STRICT_RECOMMENDED = "SQLITE_STRICT_RECOMMENDED"
 MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT = "MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT"
@@ -78,11 +89,17 @@ class Diagnostic:
     expressions: Tuple[str, ...]
     message: str
     details: Mapping[str, Any] = field(default_factory=dict)
+    # Concrete, view-specific ways to get the view accepted, each a mapping with
+    # ``kind`` ``accept_limitation`` (``code``), ``rewrite`` (``target``,
+    # ``replacement``, ``view_sql``: the whole rewritten SELECT, ``note``) or
+    # ``schema_change``.
+    remedies: Tuple[Mapping[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "columns", tuple(self.columns))
         object.__setattr__(self, "expressions", tuple(self.expressions))
         object.__setattr__(self, "details", _deep_freeze(self.details))
+        object.__setattr__(self, "remedies", tuple(_deep_freeze(dict(r)) for r in self.remedies))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -94,10 +111,32 @@ class Diagnostic:
             "expressions": list(self.expressions),
             "message": self.message,
             "details": _deep_thaw(self.details),
+            "remedies": [_deep_thaw(r) for r in self.remedies],
         }
 
     def __str__(self) -> str:
         return f"[{self.code}] view {self.view}: {self.message}"
+
+
+def format_remedies(remedies: Sequence[Mapping[str, str]]) -> str:
+    """Human-readable list of remedies (the error message and the CLI text)."""
+    lines = []
+    for i, r in enumerate(remedies, start=1):
+        if r.get("kind") == "accept_limitation":
+            lines.append(f"  {i}. accept the relaxed result: accept_limitations=['{r['code']}'] / --accept-limitation {r['code']} ({r.get('note', '')})")
+        elif r.get("kind") == "schema_change":
+            lines.append(f"  {i}. for {r['target']}: {r['replacement']} ({r.get('note', '')})")
+        else:
+            lines.append(f"  {i}. rewrite {r['target']} as {r['replacement']} ({r.get('note', '')})")
+    return "\n".join(lines)
+
+
+class DiagnosedRefusal(UnsupportedMaterializedViewError):
+    """A refusal that carries its ``Diagnostic`` (with computed ``remedies``)."""
+
+    def __init__(self, diagnostic: Diagnostic) -> None:
+        super().__init__(f"{diagnostic}\nRemedies:\n{format_remedies(diagnostic.remedies)}")
+        self.diagnostic = diagnostic
 
 
 class MatviewDiagnosticWarning(UserWarning):

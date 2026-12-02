@@ -28,7 +28,23 @@ from matview_sync import (
     TransactionOwnershipError,
     UnsafeReplacementError,
 )
+from matview.diagnostics import DiagnosedRefusal
 from test_matview_sync import FLOAT_OPT_IN, _register_sqlite_compat_udfs, pin_native_plan
+
+# Explicit SQLite opt-in keeping the previous incremental maintenance.
+SQLITE_FLOAT_OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
+
+
+def _float_opt_in(engine: "Dialect | str") -> tuple:
+    """Explicit opt-in for the SUM/AVG views these backfill tests maintain.
+
+    On SQLite, SUM/AVG of a column of a non-STRICT table is refused by default
+    (FLOAT_PLAN_DEPENDENT_REFUSED, asserted in
+    IndependentSessionBackfillTests.test_sqlite_sum_is_refused_by_default_without_opt_in); these
+    tests exercise backfill/maintenance, so they opt in to the strategy they
+    always tested and keep comparing exactly with the live view. The
+    PostgreSQL/MySQL tables here use exact integer columns (no opt-in)."""
+    return SQLITE_FLOAT_OPT_IN if Dialect(engine) == Dialect.SQLITE else ()
 
 # Bound for replaying an application writer transaction chosen as an engine
 # deadlock/serialization victim. Exhausting it fails the test.
@@ -58,6 +74,25 @@ def _is_transient_lock_error(engine: Dialect, exc: BaseException) -> bool:
 
 
 class IndependentSessionBackfillTests(unittest.TestCase):
+    def test_sqlite_sum_is_refused_by_default_without_opt_in(self) -> None:
+        # The default these tests opt out of (see _float_opt_in): compile only.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, g TEXT NOT NULL, amt INTEGER NOT NULL)")
+            manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            for ignore in (False, True):
+                with self.subTest(ignore_limitations=ignore):
+                    with self.assertRaises(DiagnosedRefusal) as ctx:
+                        manager.register_view(
+                            "CREATE VIEW v AS SELECT g, SUM(amt) AS s FROM ledger GROUP BY g;",
+                            ignore_limitations=ignore, incremental_backfill=True,
+                        )
+                    self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+                    conn.rollback()
+            self.assertEqual(manager.get_catalog(), {})
+        finally:
+            conn.close()
+
     def test_registration_blocks_independent_writer_until_initial_population_commits(self) -> None:
         fd, db_path = tempfile.mkstemp(prefix="matview-registration-race-", suffix=".sqlite")
         os.close(fd)
@@ -129,7 +164,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             if writer_finished.wait(timeout=0.5):
                 committed_during_install.append(True)
 
-        manager = MaterializedViewManager(conn)
+        manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
         try:
             conn.set_trace_callback(trace_registration)
             plan = manager.register_view(
@@ -247,7 +282,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
                 raise worker_errors[0]
 
         try:
-            manager = MaterializedViewManager(conn)
+            manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
             plan = manager.register_view(
                 "CREATE VIEW ledger_totals AS "
                 "SELECT bucket, COUNT(*) AS c, SUM(amt) AS s "
@@ -301,7 +336,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             return 0
 
         conn.create_function("__mv_test_fault", 2, fault)
-        manager = MaterializedViewManager(conn)
+        manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
         plan = manager.register_view(
             "CREATE VIEW fr_totals AS SELECT bucket, COUNT(*) AS c, SUM(amt) AS s FROM fr GROUP BY bucket;",
             populate=False,
@@ -420,7 +455,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             [(i, f"b{i % 3}", i * 10) for i in range(1, 10)],
         )
         conn.commit()
-        manager = MaterializedViewManager(conn)
+        manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
         cases = (
             (
                 "CREATE VIEW snapshot_grouped AS "
@@ -574,7 +609,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             [(i, f"b{i % 3}", i * 10) for i in range(1, 10)],
         )
         conn.commit()
-        manager = MaterializedViewManager(conn)
+        manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
         cases = (
             (
                 "CREATE VIEW rollback_grouped AS "
@@ -661,7 +696,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
         )
         conn.commit()
 
-        manager = MaterializedViewManager(conn)
+        manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
         plan = manager.register_view(
             "CREATE VIEW concurrent_totals AS "
             "SELECT bucket, COUNT(*) AS row_count, COUNT(amount) AS valued_count, "
@@ -811,7 +846,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             )
             conn.commit()
 
-            manager = MaterializedViewManager(conn, dialect=engine)
+            manager = MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine))
 
             def write_from_independent_session() -> None:
                 second = None
@@ -923,10 +958,10 @@ class IndependentSessionBackfillTests(unittest.TestCase):
                 {
                     "MYSQL_NO_TRUNCATE_TRIGGER",
                     "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX",
-                    "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE",
+                    "FLOAT_REASSOCIATION_ALLOWED",
                 }
                 if engine == Dialect.MYSQL
-                else {"ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"}
+                else {"FLOAT_REASSOCIATION_ALLOWED"}
             )
             self.assertEqual(
                 {lim.code for lim in plan.limitations},
@@ -1002,7 +1037,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
                 f"){engine_suffix};"
             )
             conn.commit()
-            manager = MaterializedViewManager(conn, dialect=engine)
+            manager = MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine))
             # MySQL cannot intercept TRUNCATE, so the manager correctly
             # classifies general transparency as limited. This stress case
             # deliberately exercises only INSERT/UPDATE/DELETE and therefore
@@ -1247,7 +1282,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
         w1.start()
         w2.start()
         try:
-            manager = MaterializedViewManager(conn)
+            manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
             plan = manager.register_view(
                 "CREATE VIEW ledger_concurrent_totals AS "
                 "SELECT bucket, COUNT(*) AS c, SUM(amt) AS s, AVG(amt) AS avg_amt "
@@ -1445,7 +1480,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             w1.start()
             w2.start()
 
-            manager = MaterializedViewManager(conn, dialect=engine)
+            manager = MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine))
             with warnings.catch_warnings(record=True) as emitted:
                 warnings.simplefilter("always", EngineLimitationWarning)
                 plan = manager.register_view(
@@ -1598,7 +1633,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
                 reader_cursor.execute(f'SET search_path TO "{schema_name}";')
                 reader.commit()
 
-            manager = MaterializedViewManager(writer, dialect=engine)
+            manager = MaterializedViewManager(writer, dialect=engine, accept_limitations=_float_opt_in(engine))
             view_sql = (
                 f"CREATE VIEW {view_name} AS "
                 f"SELECT grp, COUNT(*) AS row_count, SUM(amount) AS total "
@@ -1748,7 +1783,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
         conn.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, g TEXT, amt INTEGER)")
         conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(i, f"G{i % 3}", i) for i in range(1, 21)])
         conn.commit()
-        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         plan = manager.register_view(view_sql, populate=False, ignore_limitations=True)
         return conn, manager, plan
 
@@ -1855,7 +1890,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
             conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, amt INTEGER)")
             conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(i, f"G{i % 3}", i) for i in range(1, 21)])
             conn.commit()
-            manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             plan = manager.register_view(
                 "CREATE VIEW va AS SELECT g, COUNT(*) AS c, SUM(amt) AS s FROM t GROUP BY g;\n"
                 "CREATE VIEW vb AS SELECT g, COUNT(*) AS c FROM t GROUP BY g;",
@@ -1911,7 +1946,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
         conn, manager, plan = self._setup(path=path)
         conn2 = sqlite3.connect(path, timeout=5)
         try:
-            manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE)
+            manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             plan2 = manager2.register_view(V_GROUPED, populate=False, ignore_limitations=True)
             outcomes = []
 
@@ -1940,7 +1975,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
         conn, manager, plan = self._setup(path=path)
         conn2 = sqlite3.connect(path, timeout=5)
         try:
-            manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE)
+            manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             plan2 = manager2.register_view(V_GROUPED, populate=False, ignore_limitations=True)
             original = manager._refuse_unless_backfill_unclaimed
             raced = []
@@ -1978,7 +2013,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                 conn, manager, plan = self._setup(path=path)
                 conn2 = sqlite3.connect(path, timeout=5)
                 try:
-                    manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE)
+                    manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan2 = manager2.register_view(V_GROUPED, populate=False, ignore_limitations=True)
                     original = manager._refuse_unless_backfill_unclaimed
 
@@ -2059,7 +2094,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
         conn, manager, plan = self._setup(path=path)
         conn2 = sqlite3.connect(path, timeout=5)
         try:
-            manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE)
+            manager2 = MaterializedViewManager(conn2, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             repaired = []
 
             def progress(batch: int, _d: int) -> None:
@@ -2090,7 +2125,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                 try:
                     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, amt INTEGER)")
                     conn.commit()
-                    manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan = manager.register_view(view_sql, populate=False, ignore_limitations=True)
                     self.assertEqual(manager.backfill_incrementally(plan, batch_size=5), 0)
                     conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(i, f"G{i % 3}", i) for i in range(1, 8)])
@@ -2153,7 +2188,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
             cur.execute(f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, g VARCHAR(8){_key_collation(engine)} NOT NULL, amt BIGINT NOT NULL)")
             cur.executemany(f"INSERT INTO {table} VALUES (%s, %s, %s)", [(i, f"G{i % 3}", i) for i in range(1, 21)])
             conn.commit()
-            manager = MaterializedViewManager(conn, dialect=engine)
+            manager = MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine))
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", EngineLimitationWarning)
                 for name in (v1, v2):
@@ -2173,7 +2208,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
             # tries to claim it. The claim waits for the catalog row lock
             # (NOWAIT cannot tell a claim from a writer's shared lock) and is
             # refused once the first backfill commits; it never folds.
-            other_manager = MaterializedViewManager(other, dialect=engine)
+            other_manager = MaterializedViewManager(other, dialect=engine, accept_limitations=_float_opt_in(engine))
             outcome: list = []
             waited: list = []
 
@@ -2212,12 +2247,12 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
             if engine == Dialect.MYSQL and plans:
                 try:
                     conn.rollback()
-                    MaterializedViewManager(conn, dialect=engine).drop_view(plans[1].view_name)
+                    MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine)).drop_view(plans[1].view_name)
                 except Exception:
                     pass
             IndependentSessionBackfillTests._cleanup_native_fixture(
                 conn, engine, schema, table,
-                MaterializedViewManager(conn, dialect=engine) if plans else None,
+                MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine)) if plans else None,
                 plans[0] if plans else None,
             )
 
@@ -2260,7 +2295,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                         s.cursor().execute(f'SET search_path TO "{schema}"')
                         s.commit()
                     sessions.append(s)
-                    m = MaterializedViewManager(s, dialect=engine)
+                    m = MaterializedViewManager(s, dialect=engine, accept_limitations=_float_opt_in(engine))
                     managers.append(m)
                     plans.append(m.register_view(view_sql, populate=False, ignore_limitations=True))
             original = managers[0]._refuse_unless_backfill_unclaimed
@@ -2299,7 +2334,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                     pass
             IndependentSessionBackfillTests._cleanup_native_fixture(
                 conn, engine, schema, table,
-                MaterializedViewManager(conn, dialect=engine) if plans else None,
+                MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine)) if plans else None,
                 plans[0] if plans else None,
             )
 
@@ -2342,7 +2377,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                         s.cursor().execute(f'SET search_path TO "{schema}"')
                         s.commit()
                     sessions.append(s)
-                    m = MaterializedViewManager(s, dialect=engine)
+                    m = MaterializedViewManager(s, dialect=engine, accept_limitations=_float_opt_in(engine))
                     managers.append(m)
                     plans.append(m.register_view(view_sql, populate=False, ignore_limitations=True))
             barrier = threading.Barrier(2)
@@ -2378,7 +2413,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                     pass
             IndependentSessionBackfillTests._cleanup_native_fixture(
                 conn, engine, schema, table,
-                MaterializedViewManager(conn, dialect=engine) if plans else None,
+                MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine)) if plans else None,
                 plans[0] if plans else None,
             )
 
@@ -2491,8 +2526,8 @@ class BackfillTakeoverOwnershipTests(unittest.TestCase):
                 [(i, f"G{i % 3}", i) for i in range(1, self.ROWS + 1)],
             )
             admin.commit()
-            ma = MaterializedViewManager(connect(), dialect=dialect)
-            mb = MaterializedViewManager(connect(), dialect=dialect)
+            ma = MaterializedViewManager(connect(), dialect=dialect, accept_limitations=_float_opt_in(dialect))
+            mb = MaterializedViewManager(connect(), dialect=dialect, accept_limitations=_float_opt_in(dialect))
             if not repair:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", EngineLimitationWarning)
@@ -2556,7 +2591,7 @@ class BackfillTakeoverOwnershipTests(unittest.TestCase):
             self.assertTrue(a_paused.wait(60), "A did not reach its pause point")
             self.assertNotIn("a", res, f"A ended before its pause point: {res.get('a')!r}")
             if repair:
-                catalog = MaterializedViewManager(connect(), dialect=dialect).get_catalog()
+                catalog = MaterializedViewManager(connect(), dialect=dialect, accept_limitations=_float_opt_in(dialect)).get_catalog()
                 a_name = registered_name = next(n for n in catalog if n.endswith(view))
                 self.assertEqual(mb.repair_view(a_name), {a_name: "repaired"})
                 a_go.set()
@@ -2603,7 +2638,7 @@ class BackfillTakeoverOwnershipTests(unittest.TestCase):
             else:
                 IndependentSessionBackfillTests._cleanup_native_fixture(
                     admin, engine, schema, table,
-                    MaterializedViewManager(admin, dialect=engine) if registered_name else None,
+                    MaterializedViewManager(admin, dialect=engine, accept_limitations=_float_opt_in(engine)) if registered_name else None,
                     types.SimpleNamespace(view_name=registered_name) if registered_name else None,
                 )
 
@@ -2616,7 +2651,7 @@ class BackfillTakeoverOwnershipTests(unittest.TestCase):
         expected = rows()
         admin.commit()
         self.assertEqual(actual, expected)
-        checker = MaterializedViewManager(admin, dialect=dialect)
+        checker = MaterializedViewManager(admin, dialect=dialect, accept_limitations=_float_opt_in(dialect))
         entry = checker.get_catalog()[view_name]
         self.assertEqual(
             (entry["backfill_cursor_pk"], entry["backfill_max_pk"], entry["backfill_active"]), watermark
@@ -2708,7 +2743,7 @@ class CatalogUpgradeTests(unittest.TestCase):
                 manager = None
                 try:
                     cur = admin.cursor()
-                    manager = MaterializedViewManager(connect(), dialect=dialect, object_prefix=prefix)
+                    manager = MaterializedViewManager(connect(), dialect=dialect, object_prefix=prefix, accept_limitations=_float_opt_in(dialect))
                     view_sql = f"CREATE VIEW {view} AS SELECT g, COUNT(*) AS c, SUM(amt) AS s FROM {table} GROUP BY g;"
                     native = f"SELECT g, COUNT(*), SUM(amt) FROM {table} GROUP BY g ORDER BY g"
                     with warnings.catch_warnings():
@@ -2752,7 +2787,7 @@ class CatalogUpgradeTests(unittest.TestCase):
             with self.subTest(engine=engine.value):
                 connect, admin, dialect, ph, prefix, table, view, cleanup = self._fixture(engine, dsn)
                 try:
-                    MaterializedViewManager(connect(), dialect=dialect, object_prefix=prefix)
+                    MaterializedViewManager(connect(), dialect=dialect, object_prefix=prefix, accept_limitations=_float_opt_in(dialect))
                     holder = connect()
                     hcur = holder.cursor()
                     hcur.execute(f"SELECT COUNT(*) FROM {prefix}catalog")
@@ -2761,7 +2796,7 @@ class CatalogUpgradeTests(unittest.TestCase):
 
                     def construct() -> None:
                         try:
-                            MaterializedViewManager(connect(), dialect=dialect, object_prefix=prefix)
+                            MaterializedViewManager(connect(), dialect=dialect, object_prefix=prefix, accept_limitations=_float_opt_in(dialect))
                             done.append("ok")
                         except BaseException as exc:  # inspected below
                             done.append(exc)
@@ -2828,7 +2863,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
             f"INSERT INTO {fx['table']} VALUES (%s, %s, %s)", [(i, f"G{i % 4}", i) for i in range(1, rows + 1)]
         )
         conn.commit()
-        fx["manager"] = MaterializedViewManager(conn, dialect=engine)
+        fx["manager"] = MaterializedViewManager(conn, dialect=engine, accept_limitations=_float_opt_in(engine))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", EngineLimitationWarning)
             fx["plan"] = fx["manager"].register_view(
@@ -2865,7 +2900,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
                 pass
         IndependentSessionBackfillTests._cleanup_native_fixture(
             fx["conn"], engine, fx["schema"], fx["table"],
-            MaterializedViewManager(fx["conn"], dialect=engine), fx["plan"],
+            MaterializedViewManager(fx["conn"], dialect=engine, accept_limitations=_float_opt_in(engine)), fx["plan"],
         )
 
     def _for_each_engine(self, body):
@@ -2996,7 +3031,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
     def test_repair_view_racing_a_live_backfill(self) -> None:
         def body(engine, dsn, fx):
             other = self._session(engine, dsn, fx)
-            other_manager = MaterializedViewManager(other, dialect=engine)
+            other_manager = MaterializedViewManager(other, dialect=engine, accept_limitations=_float_opt_in(engine))
             done = []
 
             def repair_and_write() -> None:
@@ -3039,7 +3074,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
             monitor = self._session(engine, dsn, fx)
             repair_sid = _session_id(engine, other)
             backfill_sid = _session_id(engine, fx["conn"])
-            other_manager = MaterializedViewManager(other, dialect=engine)
+            other_manager = MaterializedViewManager(other, dialect=engine, accept_limitations=_float_opt_in(engine))
             outcome = {}
 
             def repair() -> None:
@@ -3112,7 +3147,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
             else:
                 rc.execute("SET lock_timeout = '200ms'")
             repairer.commit()
-            rm = MaterializedViewManager(repairer, dialect=engine)
+            rm = MaterializedViewManager(repairer, dialect=engine, accept_limitations=_float_opt_in(engine))
             rm._BACKFILL_TRANSIENT_RETRIES = 2
             sleeps = []
             rm._backfill_sleep = sleeps.append
@@ -4854,7 +4889,7 @@ class FailClosedBackfillConcurrencyTests(unittest.TestCase):
             [(i, f"G{i % 3}", i * 10) for i in range(1, 11)],
         )
         conn.commit()
-        manager = MaterializedViewManager(conn)
+        manager = MaterializedViewManager(conn, accept_limitations=SQLITE_FLOAT_OPT_IN)
         orig_claim = manager._claim_non_snapshot_pk_range
         writer_ran = []
         writer_errors: list[BaseException] = []

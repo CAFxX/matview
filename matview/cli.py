@@ -51,7 +51,16 @@ def _announce_recommendations(plan: Any, as_json: bool) -> None:
         print(json.dumps({"recommendations": [d.to_dict() for d in notes]}, indent=2, sort_keys=True), file=sys.stderr)
     else:
         for d in notes:
-            print(f"NOTE {d}", file=sys.stderr)
+            print(f"NOTE [{d.code}] view {d.view}: {d.message}", file=sys.stderr)
+
+
+def _print_strategy_diagnostics(plan: Any) -> None:
+    """Strategy diagnostics on stdout, as SQL comments ahead of the script
+    (the Python warning goes to stderr as well)."""
+    for d in getattr(plan, "strategy_diagnostics", None) or []:
+        if d.severity != DiagnosticSeverity.NOTE:  # NOTEs are announced on stderr (_announce_recommendations)
+            print(f"-- {d}")
+
 
 
 def _describe_drop(objects: Sequence[DropObject]) -> List[str]:
@@ -229,8 +238,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         metavar="CODE",
         help="Accept one limitation code explicitly (repeatable). Required for codes that "
-        "weaken the result contract, e.g. ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE "
-        "(best-effort floating-point aggregates on PostgreSQL/MySQL/MariaDB) and "
+        "weaken the result contract, e.g. FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED / "
+        "FLOAT_REASSOCIATION_ALLOWED (floating-point aggregates, refused by default on every engine) and "
         "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX; --ignore-limitations does not cover them.",
     )
     parser.add_argument(
@@ -494,6 +503,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     indexes=args.indexes,
                     strict=args.strict,
                 )
+                _print_strategy_diagnostics(plan)
                 _announce_recommendations(plan, args.json)
                 _print_script(plan, args)
                 return 0
@@ -547,6 +557,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sqlite_without_rowid=not args.no_sqlite_without_rowid,
             engine_version=detected_ev,
         )
+        _print_strategy_diagnostics(plan)
         _announce_recommendations(plan, args.json)
         _print_script(plan, args)
         return 0
@@ -568,6 +579,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        diagnostic = getattr(exc, "diagnostic", None)
+        if diagnostic is not None and args.json:
+            # A refusal with computed remedies (DiagnosedRefusal): structured on stderr.
+            print(json.dumps({"refusal": diagnostic.to_dict()}, indent=2, sort_keys=True), file=sys.stderr)
         return 2
 
 

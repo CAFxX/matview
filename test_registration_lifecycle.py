@@ -40,9 +40,13 @@ from matview_sync import (
     TransactionOwnershipError,
 )
 from matview.connectivity import dbapi_transaction_state
+from matview.diagnostics import DiagnosedRefusal
 
 VIEW_SQL = "CREATE VIEW owned_totals AS SELECT bucket, COUNT(*) AS n, SUM(amt) AS total FROM owned_rows GROUP BY bucket;"
 LIVE_SQL = "SELECT bucket, COUNT(*), SUM(amt) FROM owned_rows GROUP BY bucket ORDER BY bucket"
+# On SQLite, SUM over a column of a non-STRICT table is not provably INTEGER and
+# is refused by default: the SQLite ownership tests opt in explicitly.
+SQLITE_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
 
 
 class _SqliteFile:
@@ -97,17 +101,29 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         conn.rollback()
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM owned_rows WHERE id = 10;").fetchone()[0], 0)
 
+    def test_non_strict_sum_is_refused_by_default(self) -> None:
+        conn = self.db.connect()
+        self.addCleanup(conn.close)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        objects_before = self._objects()
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                manager.register_view(VIEW_SQL, ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(self._objects(), objects_before)
+
     def test_lifecycle_operations_refuse_caller_transaction_before_any_sql(self) -> None:
         conn = self.db.connect()
         self.addCleanup(conn.close)
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        plan = manager.register_view(VIEW_SQL)
+        plan = manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
         self.assertFalse(conn.in_transaction)
         changed_sql = VIEW_SQL.replace("GROUP BY", "WHERE amt > 0 GROUP BY")
         operations: List[tuple[str, Callable[[], Any]]] = [
-            ("register_view", lambda: manager.register_view(VIEW_SQL)),
-            ("register_view(force_rebuild)", lambda: manager.register_view(VIEW_SQL, force_rebuild=True)),
-            ("sync_views", lambda: manager.sync_views([changed_sql])),
+            ("register_view", lambda: manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)),
+            ("register_view(force_rebuild)", lambda: manager.register_view(VIEW_SQL, force_rebuild=True, accept_limitations=SQLITE_ACCEPT)),
+            ("sync_views", lambda: manager.sync_views([changed_sql], accept_limitations=SQLITE_ACCEPT)),
             ("drop_view", lambda: manager.drop_view(plan.view_name)),
             ("apply_schema_ddl", lambda: manager.apply_schema_ddl("CREATE TABLE other_rows (id INTEGER PRIMARY KEY);")),
             ("repair_view", lambda: manager.repair_view(plan.view_name)),
@@ -143,7 +159,7 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         conn = self.db.connect()
         self.addCleanup(conn.close)
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        manager.register_view(VIEW_SQL)
+        manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
         conn.execute("INSERT INTO owned_rows VALUES (30, 'a', 1);")
         for label, operation in (
             ("get_catalog", manager.get_catalog),
@@ -232,7 +248,7 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         conn = self.db.connect(isolation_level=None)
         self.addCleanup(conn.close)
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        plan = manager.register_view(VIEW_SQL)
+        plan = manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
         self.assertFalse(conn.in_transaction)
         conn.execute("INSERT INTO owned_rows VALUES (60, 'b', 3);")
         self.assertEqual(
@@ -277,7 +293,7 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         conn = self.db.connect()
         self.addCleanup(conn.close)
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        plan = manager.register_view(VIEW_SQL)
+        plan = manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
 
         def deny_drop_table(action: int, *args: Any) -> int:
             return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_DROP_TABLE else sqlite3.SQLITE_OK
@@ -296,7 +312,7 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         conn = self.db.connect()
         self.addCleanup(conn.close)
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        plan = manager.register_view(VIEW_SQL)
+        plan = manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
         proxy = _FailOnCatalogDelete(conn, manager.catalog_table)
         manager.conn = proxy
         try:
@@ -331,7 +347,7 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
         manager.conn = CommitIsNoOp(conn)
         with self.assertRaisesRegex(RuntimeError, "committing did not end the transaction"):
-            manager.register_view(VIEW_SQL)
+            manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
         self.assertFalse(conn.in_transaction)
         self.assertNotIn("owned_totals", [n for _, n in self._objects()], "uncommitted registration persisted")
 
@@ -343,7 +359,7 @@ class SqliteTransactionOwnershipTests(unittest.TestCase):
         raw = apsw.Connection(self.db.path)
         self.addCleanup(raw.close)
         manager = MaterializedViewManager(raw, dialect=Dialect.SQLITE)
-        plan = manager.register_view(VIEW_SQL)
+        plan = manager.register_view(VIEW_SQL, accept_limitations=SQLITE_ACCEPT)
         self.assertFalse(raw.in_transaction)
         # Visible to (and not blocking) an independent connection.
         self.assertEqual(

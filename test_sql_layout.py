@@ -427,6 +427,9 @@ class FormatSqlFlag(unittest.TestCase):
 
     SCHEMA = "CREATE TABLE o (id INTEGER PRIMARY KEY, c INTEGER, status TEXT, amount INTEGER);"
     VIEW = "CREATE VIEW v AS SELECT c, COUNT(*) AS n, SUM(amount) AS s FROM o WHERE status = 'paid' GROUP BY c"
+    # SUM over a non-STRICT SQLite column may see floats, which the default refuses (plan-dependent result);
+    # this test is about the script layout, so it opts in to the incremental script explicitly.
+    ACCEPT = ("--accept-limitation", "FLOAT_REASSOCIATION_ALLOWED")
 
     def run_cli(self, dialect: str, *extra: str) -> str:
         from matview import main
@@ -434,7 +437,7 @@ class FormatSqlFlag(unittest.TestCase):
         out = io.StringIO()
         with warnings.catch_warnings(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             warnings.simplefilter("ignore")
-            code = main(["--schema", self.SCHEMA, "--view", self.VIEW, "--dialect", dialect, *extra])
+            code = main(["--schema", self.SCHEMA, "--view", self.VIEW, "--dialect", dialect, *self.ACCEPT, *extra])
         self.assertEqual(code, 0)
         return out.getvalue()
 
@@ -466,7 +469,9 @@ class FormatSqlFlag(unittest.TestCase):
         with warnings.catch_warnings(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             warnings.simplefilter("ignore")
             with mock.patch.object(cli_module, "layout_sql", refuse):
-                code = cli_module.main(["--schema", self.SCHEMA, "--view", self.VIEW, "--dialect", "sqlite", "--format-sql"])
+                code = cli_module.main(
+                    ["--schema", self.SCHEMA, "--view", self.VIEW, "--dialect", "sqlite", *self.ACCEPT, "--format-sql"]
+                )
         self.assertEqual(code, 0)
         self.assertEqual(out.getvalue(), raw)
         self.assertIn("NOTE: --format-sql could not lay the script out (refused for the test)", err.getvalue())

@@ -25,7 +25,8 @@ import unittest
 from typing import Any, List, Optional, Set, Tuple
 from unittest.mock import MagicMock
 
-from test_matview_sync import FLOAT_OPT_IN
+from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     DEFAULT_OBJECT_PREFIX,
     Dialect,
@@ -148,20 +149,33 @@ class TestManagerCursorSafety(unittest.TestCase):
         self.tracked_conn.close()
 
     def test_ensure_catalog_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.tracked_conn.assert_zero_leaked("Catalog ensure should close its cursor")
         self.assertGreater(len(self.tracked_conn.closed_cursors), 0)
 
     def test_fetch_schema_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.tracked_conn.reset_tracking()
         schemas = manager.fetch_schema()
         self.assertIn("sales", schemas)
         self.tracked_conn.assert_zero_leaked("fetch_schema should close all introspection cursors")
         self.assertGreater(len(self.tracked_conn.closed_cursors), 0)
 
-    def test_register_view_and_idempotence_zero_leaks(self) -> None:
+    def test_default_float_refusal_zero_leaks(self) -> None:
+        # SUM over the REAL column is refused by default on SQLite (even with
+        # ignore_limitations), before anything is installed and without leaks.
         manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        self.tracked_conn.reset_tracking()
+        view_sql = "CREATE VIEW mv_dept_sales AS SELECT dept, SUM(amt) as tot FROM sales GROUP BY dept;"
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                manager.register_view(view_sql, populate=True, ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+            self.tracked_conn.assert_zero_leaked("a refused register_view must close all cursors")
+        self.assertNotIn("mv_dept_sales", manager.get_catalog())
+
+    def test_register_view_and_idempotence_zero_leaks(self) -> None:
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.tracked_conn.reset_tracking()
 
         view_sql = "CREATE VIEW mv_dept_sales AS SELECT dept, SUM(amt) as tot FROM sales GROUP BY dept;"
@@ -182,7 +196,7 @@ class TestManagerCursorSafety(unittest.TestCase):
         self.tracked_conn.assert_zero_leaked("Forced rebuild register_view must close all cursors")
 
     def test_get_catalog_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         view_sql = "CREATE VIEW mv_dept_sales AS SELECT dept, SUM(amt) as tot FROM sales GROUP BY dept;"
         manager.register_view(view_sql)
 
@@ -213,7 +227,7 @@ class TestManagerCursorSafety(unittest.TestCase):
                 conn.close()
 
     def test_check_schema_drift_and_repair_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         view_sql = "CREATE VIEW mv_drift_test AS SELECT dept, SUM(amt) as tot FROM sales GROUP BY dept;"
         manager.register_view(view_sql)
 
@@ -244,7 +258,7 @@ class TestManagerCursorSafety(unittest.TestCase):
         self.tracked_conn.assert_zero_leaked("repair_view (rebuilt path) must close cursor")
 
     def test_apply_schema_ddl_and_drop_view_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         view_sql = "CREATE VIEW mv_ddl_test AS SELECT dept, SUM(amt) as tot FROM sales GROUP BY dept;"
         manager.register_view(view_sql)
 
@@ -266,7 +280,7 @@ class TestManagerCursorSafety(unittest.TestCase):
 
     def test_injected_failure_during_register_zero_leaks(self) -> None:
         """Inject failure during statement execution in register_view to verify no cursor leak on error."""
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.tracked_conn.reset_tracking()
 
         def failing_cursor_fn(conn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -289,7 +303,7 @@ class TestManagerCursorSafety(unittest.TestCase):
             self.tracked_conn.cursor_factory = None
 
     def test_injected_failure_during_apply_schema_ddl_zero_leaks(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         self.tracked_conn.reset_tracking()
 
         with self.assertRaises(sqlite3.OperationalError):
@@ -298,7 +312,7 @@ class TestManagerCursorSafety(unittest.TestCase):
 
     def test_driver_without_close_method_safely_handled(self) -> None:
         """Verify _cursor helper handles drivers or mock cursors where close is not callable or None."""
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
 
         class NoCloseCursor:
             def execute(self, *args: Any, **kwargs: Any) -> None:
@@ -326,7 +340,7 @@ class TestManagerCursorSafety(unittest.TestCase):
             self.assertIsInstance(cur, NonCallableCloseCursor)
 
     def test_diff_views_zero_leaks_and_dropped_object_detection(self) -> None:
-        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE)
+        manager = MaterializedViewManager(self.tracked_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
         view_sql = "CREATE VIEW mv_diff_test AS SELECT dept, SUM(amt) AS tot FROM sales GROUP BY dept;"
         plan = manager.register_view(view_sql)
         self.tracked_conn.reset_tracking()
@@ -845,7 +859,7 @@ class TestFkCascadeDriftAndFailClosedIntrospection(unittest.TestCase):
             sq_conn.execute("INSERT INTO p VALUES (1), (2);")
             sq_conn.execute("INSERT INTO c VALUES (1, 10, 5, 1), (2, 10, 7, 2);")
             sq_conn.commit()
-            mgr = MaterializedViewManager(sq_conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(sq_conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             mgr.register_view("CREATE VIEW v_c AS SELECT g, COUNT(*) AS cnt, SUM(v) AS s FROM c GROUP BY g;")
             self.assertEqual(mgr.check_schema_drift(), {"v_c": "ok"})
 
@@ -1285,7 +1299,7 @@ class TestPlainViewAsSource(unittest.TestCase):
             conn.execute("CREATE VIEW pv_src AS SELECT id, g, v FROM t WHERE g IS NOT NULL;")
             conn.commit()
 
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             mv_sql = "CREATE VIEW mv_over_pv AS SELECT g, COUNT(*) AS c, SUM(v) AS s FROM pv_src GROUP BY g;"
             plan = mgr.register_view(mv_sql)
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
@@ -1356,7 +1370,7 @@ class TestPlainViewAsSource(unittest.TestCase):
             conn.execute('CREATE VIEW "v\'s src" AS SELECT id, g, v FROM t WHERE v > 5;')
             conn.commit()
 
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             mvs = [
                 ("mv_chain", "SELECT g, SUM(v3) AS s FROM v2 GROUP BY g", "SELECT g, SUM(v3) FROM v2 GROUP BY g ORDER BY g"),
                 ("mv_cols", "SELECT k, SUM(amt) AS s FROM v_cols GROUP BY k", "SELECT k, SUM(amt) FROM v_cols GROUP BY k ORDER BY k"),
@@ -1431,7 +1445,7 @@ class TestPlainViewAsSource(unittest.TestCase):
             conn.execute("CREATE VIEW pv AS SELECT g, v FROM t WHERE g = 'A';")
             conn.commit()
 
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             mgr.register_view(
                 "CREATE VIEW mv_shadow AS WITH pv AS (SELECT g, v FROM t WHERE g = 'B') SELECT g, SUM(v) AS s FROM pv GROUP BY g;"
             )
@@ -1465,6 +1479,8 @@ class TestPlainViewAsSource(unittest.TestCase):
                 "CREATE VIEW mv_sales AS SELECT region, SUM(amount) AS total FROM settled_orders GROUP BY region;",
                 dialect=d,
                 ignore_limitations=(d == Dialect.MYSQL),
+                # SQLite: non-STRICT BIGINT is not provably INTEGER (refused by default).
+                accept_limitations=SQLITE_FLOAT_OPT_IN if d == Dialect.SQLITE else (),
             )
             self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, d)
             self.assertEqual(plan.view_spec.referenced_tables, ("orders",), d)
@@ -1616,7 +1632,7 @@ class TestPlainViewAsSource(unittest.TestCase):
             conn.execute("CREATE VIEW pv_switch AS SELECT id, g, v FROM t;")
             conn.commit()
 
-            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
             views = [
                 ("mv_lit", "SELECT g, SUM(v) AS s FROM pv_lit GROUP BY g", "SELECT g, SUM(v) FROM pv_lit GROUP BY g ORDER BY g"),
                 ("mv_subq", "SELECT g, SUM(v) AS s FROM pv_subq GROUP BY g", "SELECT g, SUM(v) FROM pv_subq GROUP BY g ORDER BY g"),
@@ -2272,7 +2288,7 @@ class TestMultiEngineGeneratorUpgradeDrift(unittest.TestCase):
 
                 # 4. sync_views() leaves v_single unchanged and rebuilds remaining
                 #    drifted views cleanly; on PG also verify a view installed with
-                #    accept_limitations=['ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE']
+                #    accept_limitations=['FLOAT_REASSOCIATION_ALLOWED']
                 #    rebuilds via upgrade_mgr (accept_limitations=None) preserving consent.
                 sync_views_sqls = [sql_single, sql_join, sql_left]
                 expected_sync = {v_single: "unchanged", v_join: "updated", v_left: "updated"}
@@ -2282,7 +2298,7 @@ class TestMultiEngineGeneratorUpgradeDrift(unittest.TestCase):
                         tracked,
                         dialect=dialect,
                         object_prefix=object_prefix,
-                        accept_limitations=["ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE"],
+                        accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
                     )
                     with mock.patch.object(
                         manager_mod, "MATVIEW_GENERATOR_VERSION", "previous-generator"
@@ -2292,7 +2308,7 @@ class TestMultiEngineGeneratorUpgradeDrift(unittest.TestCase):
                             pg_opt_mgr.register_view(sql_lim)
                     self.assertTrue(
                         any(
-                            "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE" in str(w.message)
+                            "FLOAT_REASSOCIATION_ALLOWED" in str(w.message)
                             for w in caught_pg_lim
                         ),
                         "expected EngineLimitationWarning on PG float-SUM install",
@@ -2309,7 +2325,7 @@ class TestMultiEngineGeneratorUpgradeDrift(unittest.TestCase):
                 if dialect == Dialect.POSTGRES:
                     self.assertTrue(
                         any(
-                            "ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE" in str(w.message)
+                            "FLOAT_REASSOCIATION_ALLOWED" in str(w.message)
                             for w in caught_sync
                         ),
                         "expected stored PG limitation warning during sync_views() rebuild",
@@ -2640,6 +2656,9 @@ class TestMultiEngineGeneratorUpgradeDrift(unittest.TestCase):
                 Dialect.SQLITE,
                 prefix="sq_upg_",
                 object_prefix="__mv_squpg_",
+                # SUM(qty) over a non-STRICT INT column is refused by default on
+                # SQLite; the upgrade manager must honor this stored consent.
+                initial_accept=list(SQLITE_FLOAT_OPT_IN),
             )
         finally:
             conn.close()

@@ -57,6 +57,7 @@ from unittest import mock
 from urllib.parse import urlparse
 
 import matview.manager as manager_module
+from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     BackfillInterruptedError,
     BulkChangesConnectionError,
@@ -137,6 +138,15 @@ def _quiet_register(manager: MaterializedViewManager, sql: str, **kwargs: Any) -
 # SQLite (offline, file-backed, independent connections)
 # ---------------------------------------------------------------------------
 
+# On SQLite, SUM over a column of a non-STRICT table is not provably INTEGER and
+# is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED): the SQLite tests opt in
+# explicitly and keep comparing exactly against the live view.
+SQLITE_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
+
+
+def _sqlite_register(manager: MaterializedViewManager, sql: str, **kwargs: Any) -> Any:
+    return _quiet_register(manager, sql, accept_limitations=SQLITE_ACCEPT, **kwargs)
+
 
 class _SqliteDb:
     def __init__(
@@ -203,9 +213,17 @@ class _SqliteBase(unittest.TestCase):
 
 
 class SqliteBulkChangesTests(_SqliteBase):
+    def test_non_strict_sum_is_refused_by_default(self) -> None:
+        manager = self._manager()
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                _quiet_register(manager, VIEW_SQL, ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        self.assertNotIn("bulk_totals", manager.get_catalog())
+
     def test_success_is_exact_committed_and_leaves_connection_idle(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         triggers = self._triggers()
         for step, kwargs in enumerate(({}, {"use_shadow_swap": True}, {"drop_triggers": True})):
             with self.subTest(**kwargs):
@@ -227,7 +245,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_unreadable_catalog_is_refused(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         triggers = self._triggers()
         self.observer.execute(f"ALTER TABLE {manager.catalog_table} RENAME TO hidden_catalog;")
         self.observer.commit()
@@ -239,7 +257,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_caller_transaction_is_refused_before_any_sql(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         triggers = self._triggers()
         conn = manager.conn
         conn.execute(f"INSERT INTO {TABLE} VALUES (20, 'c', 7);")
@@ -262,7 +280,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_unknown_transaction_state_is_refused(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         real = manager.conn
 
         class HidesTransactionState:
@@ -285,7 +303,7 @@ class SqliteBulkChangesTests(_SqliteBase):
             with self.subTest(**kwargs):
                 manager = self._manager()
                 if not manager.get_catalog():
-                    _quiet_register(manager, VIEW_SQL)
+                    _sqlite_register(manager, VIEW_SQL)
                 rows, triggers = self._rows(), self._triggers()
                 with self.assertRaisesRegex(ValueError, "body failed"):
                     with manager.bulk_changes(**kwargs):
@@ -298,7 +316,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_base_exception_in_body_rolls_back(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         rows, triggers = self._rows(), self._triggers()
         with self.assertRaises(KeyboardInterrupt):
             with manager.bulk_changes():
@@ -318,7 +336,7 @@ class SqliteBulkChangesTests(_SqliteBase):
                     with self.subTest(position=position, body_fails=body_fails, **kwargs):
                         manager = self._manager()
                         if not manager.get_catalog():
-                            _quiet_register(manager, VIEW_SQL)
+                            _sqlite_register(manager, VIEW_SQL)
                         rows, triggers = self._rows(), self._triggers()
                         with self.assertRaises(Exception) as ctx:
                             with _inject_failing_trigger_ddl(position):
@@ -341,11 +359,11 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_lifecycle_operations_inside_the_block_are_refused(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         with manager.bulk_changes():
             manager.conn.execute(f"INSERT INTO {TABLE} VALUES (90, 'a', 1);")
             for label, operation in (
-                ("register_view", lambda: manager.register_view(OTHER_VIEW_SQL)),
+                ("register_view", lambda: manager.register_view(OTHER_VIEW_SQL, accept_limitations=SQLITE_ACCEPT)),
                 ("repair_view", lambda: manager.repair_view("bulk_totals")),
                 ("drop_view", lambda: manager.drop_view("bulk_totals")),
             ):
@@ -359,7 +377,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_unknown_view_name_is_refused_before_any_change(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         triggers = self._triggers()
         with self.assertRaises(KeyError):
             with manager.bulk_changes(view_names=["bulk_totals", "no_such_view"]):
@@ -369,8 +387,8 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_view_subset_keeps_other_views_maintained(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
-        _quiet_register(manager, OTHER_VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
+        _sqlite_register(manager, OTHER_VIEW_SQL)
         with manager.bulk_changes(view_names=["bulk_totals"]):
             manager.conn.execute(f"INSERT INTO {TABLE} VALUES (50, 'b', 99);")
         self._assert_exact()
@@ -383,7 +401,7 @@ class SqliteBulkChangesTests(_SqliteBase):
             with self.subTest(**kwargs):
                 manager = self._manager()
                 if not manager.get_catalog():
-                    _quiet_register(manager, VIEW_SQL)
+                    _sqlite_register(manager, VIEW_SQL)
                 triggers = self._triggers()
                 with self.assertRaises(BulkChangesTransactionError):
                     with manager.bulk_changes(**kwargs):
@@ -406,7 +424,7 @@ class SqliteBulkChangesTests(_SqliteBase):
         are named, flagged by the drift check and sync_views, and repaired by
         repair_view() (they used to look 'ok' with no triggers)."""
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         triggers = self._triggers()
         with self.assertRaises(BulkChangesRecoveryError) as ctx:
             with _inject_failing_trigger_ddl():
@@ -417,7 +435,7 @@ class SqliteBulkChangesTests(_SqliteBase):
         self.assertFalse(manager.conn.in_transaction)
         self.assertIn(65, [r[0] for r in self._rows()])
         self.assertEqual(manager.check_schema_drift(), {"bulk_totals": "triggers_missing"})
-        self.assertEqual(manager.sync_views([VIEW_SQL]), {"bulk_totals": "triggers_missing"})
+        self.assertEqual(manager.sync_views([VIEW_SQL], accept_limitations=SQLITE_ACCEPT), {"bulk_totals": "triggers_missing"})
         self.assertEqual(manager.repair_view("bulk_totals"), {"bulk_totals": "rebuilt"})
         self.assertEqual([t[0] for t in self._triggers()], [t[0] for t in triggers])
         self.assertEqual(manager.check_schema_drift(), {"bulk_totals": "ok"})
@@ -432,7 +450,7 @@ class SqliteBulkChangesTests(_SqliteBase):
         conn = db.connect()
         self.addCleanup(conn.close)
         manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        _quiet_register(manager, f"CREATE VIEW bs_filter AS {SHAPES['bs_filter']};")
+        _sqlite_register(manager, f"CREATE VIEW bs_filter AS {SHAPES['bs_filter']};")
 
         def no_swap_in_recovery(*_args: Any, **_kwargs: Any) -> None:
             raise AssertionError("the recovery refresh used the caller's shadow-swap mode")
@@ -455,7 +473,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_failed_rollback_invalidates_connection_and_manager(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         real = manager.conn
         triggers = self._triggers()
 
@@ -502,7 +520,7 @@ class SqliteBulkChangesTests(_SqliteBase):
 
     def test_cursor_is_closed_on_every_exit(self) -> None:
         manager = self._manager()
-        _quiet_register(manager, VIEW_SQL)
+        _sqlite_register(manager, VIEW_SQL)
         real = manager.conn
         opened: List[Any] = []
 
@@ -580,7 +598,7 @@ class SqliteBulkShapeTests(_SqliteBase):
                 conn.commit()
                 manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
                 for name, sql in SHAPES.items():
-                    _quiet_register(manager, f"CREATE VIEW {name} AS {sql};")
+                    _sqlite_register(manager, f"CREATE VIEW {name} AS {sql};")
                 with manager.bulk_changes(**kwargs):
                     for stmt in _shape_body(200):
                         conn.execute(stmt)
@@ -624,7 +642,7 @@ class SqliteBulkBackfillWatermarkTests(_SqliteBase):
                 backfiller = self._manager()
                 for name in list(backfiller.get_catalog()):
                     backfiller.drop_view(name)
-                plan = _quiet_register(backfiller, VIEW_SQL, populate=False)
+                plan = _sqlite_register(backfiller, VIEW_SQL, populate=False)
                 bulk_manager = self._manager()
                 ran = []
 
@@ -651,7 +669,7 @@ class SqliteBulkBackfillWatermarkTests(_SqliteBase):
                 manager = self._manager()
                 for name in list(manager.get_catalog()):
                     manager.drop_view(name)
-                plan = _quiet_register(manager, VIEW_SQL, populate=False)
+                plan = _sqlite_register(manager, VIEW_SQL, populate=False)
 
                 def interrupt(batch_idx: int, _done: int) -> None:
                     if batch_idx == 2:

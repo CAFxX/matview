@@ -7,6 +7,10 @@
   changes no guarantee). STRICT sources get no note.
 * STRICT-ness comes from `PRAGMA table_list` and is part of the registered
   signature: a table rebuilt in the other shape is reported as drift.
+* SUM/AVG over a column of a non-STRICT table (even one declared INTEGER) is not
+  provably integer, so it is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED, not
+  lifted by ignore_limitations); the same column of a STRICT table is accepted.
+  The note is asserted on the views that opt in with FLOAT_REASSOCIATION_ALLOWED.
 """
 
 from __future__ import annotations
@@ -19,10 +23,18 @@ from typing import Any, Dict, List
 
 from matview import Dialect, MaterializedViewManager
 from matview.connectivity import introspect_sqlite_schemas
-from matview.diagnostics import SQLITE_STRICT_RECOMMENDED, DiagnosticSeverity, NOTE_LEAD
+from matview.diagnostics import (
+    FLOAT_PLAN_DEPENDENT_REFUSED,
+    SQLITE_STRICT_RECOMMENDED,
+    DiagnosedRefusal,
+    DiagnosticSeverity,
+    NOTE_LEAD,
+)
 
 STRICT_OK = sqlite3.sqlite_version_info >= (3, 37, 0)
 AGG_VIEW = "CREATE VIEW sv AS SELECT g, SUM(q) AS s, AVG(q) AS a, COUNT(*) AS c FROM o GROUP BY g;"
+# SUM/AVG over a non-STRICT column is refused by default; these tests opt in explicitly.
+OPT_IN = ["FLOAT_REASSOCIATION_ALLOWED"]
 
 
 def _conn(strict: bool, extra: str = "") -> sqlite3.Connection:
@@ -43,9 +55,17 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
         for strict in (False, True):
             conn = _conn(strict)
             try:
+                mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                if not strict:
+                    # q INTEGER of a non-STRICT table is not provably integer: refused by default, even with
+                    # ignore_limitations=True; the same declaration in a STRICT table registers by default.
+                    for ignore in (False, True):
+                        with self.assertRaises(DiagnosedRefusal) as ctx:
+                            mgr.register_view(AGG_VIEW, ignore_limitations=ignore)
+                        self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, ignore)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
-                    plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(AGG_VIEW)
+                    plan = mgr.register_view(AGG_VIEW, accept_limitations=None if strict else OPT_IN)
                 self.assertEqual([w for w in caught if "STRICT" in str(w.message)], [], "a recommendation must not warn")
                 notes = _notes(plan)
                 if strict:
@@ -80,7 +100,9 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
         for select, expected in cases.items():
             conn = _conn(False)
             try:
-                plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(f"CREATE VIEW dv AS {select};")
+                plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
+                    f"CREATE VIEW dv AS {select};", accept_limitations=OPT_IN
+                )
                 self.assertEqual(len(_notes(plan)), expected, select)
             finally:
                 conn.close()
@@ -125,7 +147,9 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
         for select in silent:
             conn = _conn(False)
             try:
-                plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(f"CREATE VIEW sl AS {select};")
+                plan = MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
+                    f"CREATE VIEW sl AS {select};", accept_limitations=OPT_IN
+                )
                 self.assertEqual(_notes(plan), [], select)
             finally:
                 conn.close()
@@ -144,10 +168,20 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
                 fh.write("CREATE TABLE o (id INTEGER PRIMARY KEY, g TEXT, q INTEGER);")
             with open(views, "w") as fh:
                 fh.write("CREATE VIEW sv AS SELECT g, SUM(q) AS s FROM o GROUP BY g;")
+            base = ["--schema", schema, "--view", views, "--dialect", "sqlite"]
             for as_json in (False, True):
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = main(["--schema", schema, "--view", views, "--dialect", "sqlite"] + (["--json"] if as_json else []))
+                    rc = main(base + (["--json"] if as_json else []))
+                self.assertNotEqual(rc, 0, "SUM over a non-STRICT column must be refused by default")
+                if as_json:
+                    self.assertIn(FLOAT_PLAN_DEPENDENT_REFUSED, err.getvalue())
+                else:
+                    self.assertIn("refused", err.getvalue())
+                    self.assertIn(OPT_IN[0], err.getvalue())
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = main(base + ["--accept-limitation", OPT_IN[0]] + (["--json"] if as_json else []))
                 self.assertEqual(rc, 0)
                 self.assertNotIn(SQLITE_STRICT_RECOMMENDED, out.getvalue())
                 if as_json:
@@ -170,7 +204,8 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
             conn = _conn(not to_strict)
             try:
                 mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-                mgr.register_view(AGG_VIEW)
+                # STRICT source: provably integer, registered by default; plain source: explicit opt-in
+                mgr.register_view(AGG_VIEW, accept_limitations=OPT_IN if to_strict else None)
                 self.assertEqual(mgr.check_schema_drift(), {"sv": "ok"})
                 # the 12-step rebuild into the other shape (foreign keys off, as SQLite documents)
                 tail = " STRICT" if to_strict else ""
@@ -180,8 +215,19 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
                 conn.execute("DROP TABLE o")
                 conn.execute("ALTER TABLE o2 RENAME TO o")
                 conn.commit()
-                self.assertEqual(mgr.check_schema_drift()["sv"], "drifted", f"to_strict={to_strict}")
-                mgr.repair_view("sv")
+                drift = mgr.check_schema_drift()
+                if to_strict:
+                    self.assertEqual(drift["sv"], "drifted")
+                    mgr.repair_view("sv")
+                else:
+                    # STRICT -> plain: SUM(q) lost its provably-integer argument, so the stored definition no
+                    # longer compiles under the default (no opt-in is stored: the plan needed none) and repair
+                    # is refused; re-registering with the explicit opt-in restores it
+                    self.assertEqual(drift["sv"], "invalid")
+                    with self.assertRaises(DiagnosedRefusal) as ctx:
+                        mgr.repair_view("sv")
+                    self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
+                    mgr.register_view(AGG_VIEW, accept_limitations=OPT_IN)
                 self.assertEqual(mgr.check_schema_drift(), {"sv": "ok"})
                 self.assertEqual(
                     sorted(conn.execute("SELECT * FROM sv").fetchall()), sorted(conn.execute(
@@ -194,7 +240,8 @@ class SqliteStrictDiagnosticsTests(unittest.TestCase):
         conn = _conn(False)
         try:
             report = MaterializedViewManager(conn, dialect=Dialect.SQLITE).diff_views(
-                [AGG_VIEW], schema_sql="CREATE TABLE o (id INTEGER PRIMARY KEY, g TEXT, q INTEGER, p REAL);"
+                [AGG_VIEW], schema_sql="CREATE TABLE o (id INTEGER PRIMARY KEY, g TEXT, q INTEGER, p REAL);",
+                accept_limitations=OPT_IN,
             )
             text = report.render_text()
             self.assertIn("Recommendations (1):", text)

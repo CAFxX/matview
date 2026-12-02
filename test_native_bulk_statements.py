@@ -75,6 +75,10 @@ import sqlglot
 
 from test_matview_sync import FLOAT_OPT_IN
 
+# Explicit SQLite opt-in that keeps the previous incremental maintenance of
+# SUM/AVG over non-provably-INTEGER arguments (see Env.register).
+SQLITE_FLOAT_OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
+
 from matview import (
     Dialect,
     EngineLimitationError,
@@ -82,6 +86,7 @@ from matview import (
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
 )
+from matview.diagnostics import DiagnosedRefusal
 
 LOCK_WAIT_TIMEOUT_S = 30.0
 
@@ -405,6 +410,14 @@ class Env:
         # Floating-point order-sensitive aggregates need an explicit per-code
         # acceptance (accept_limitations); those codes are asserted too.
         ignore = (self.family == "mysql") if ignore_limitations is None else ignore_limitations
+        if self.family == "sqlite":
+            # SQLite SUM/AVG/TOTAL of a non-provably-INTEGER argument (every
+            # column of these non-STRICT tables) is refused by default
+            # (FLOAT_PLAN_DEPENDENT_REFUSED, asserted in
+            # test_sqlite_float_plan_dependent_default_refusal). This harness
+            # tests maintenance, so it opts in explicitly to the strategy it
+            # always tested and still compares exactly with the live view.
+            accept_limitations = sorted({*(accept_limitations or ()), *SQLITE_FLOAT_OPT_IN})
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             plan = self.manager.register_view(
@@ -862,6 +875,26 @@ def test_mysql_truncate_is_a_documented_divergence(make_env, target: Target) -> 
     env.execute("TRUNCATE t")
     with pytest.raises(ViewMismatch):
         env.check("TRUNCATE t (acknowledged limitation)")
+
+
+@pytest.mark.parametrize("target", _params(("sqlite",)))
+def test_sqlite_float_plan_dependent_default_refusal(make_env, target: Target) -> None:
+    """SUM/AVG of a non-STRICT INTEGER column is not provably INTEGER: refused
+    by default (also with ignore_limitations=True); the explicit opt-in that
+    Env.register uses carries the limitation and the relaxed diagnostic."""
+    env = make_env(target, views=[], seed=False)
+    sql = f"CREATE VIEW v_agg AS {VIEWS[0].select};"
+    for ignore in (False, True):
+        with pytest.raises(DiagnosedRefusal) as ei:
+            env.manager.register_view(sql, ignore_limitations=ignore)
+        assert ei.value.diagnostic.code == "FLOAT_PLAN_DEPENDENT_REFUSED", ei.value.diagnostic
+        assert ei.value.diagnostic.remedies, ei.value.diagnostic
+        env.rollback()
+    plan = env.register(VIEWS[0])
+    assert sorted({lim.code for lim in plan.limitations}) == ["FLOAT_REASSOCIATION_ALLOWED"]
+    # The non-STRICT INTEGER column also gets the STRICT recommendation.
+    assert [d.code for d in plan.strategy_diagnostics] == [
+        "SQLITE_STRICT_RECOMMENDED", "FLOAT_RELAXED_MAINTENANCE"], plan.strategy_diagnostics
 
 
 # ---------------------------------------------------------------------------
@@ -2293,7 +2326,8 @@ def test_stage4_sqlite_join_delete_index_and_cost_budget(target: Target) -> None
         # 2. Lean single-table agg view cost relative to trigger floor.
         mgr = MaterializedViewManager(con, dialect="sqlite")
         agg_plan = mgr.register_view(
-            "CREATE VIEW mv_s4_agg AS SELECT g, SUM(v) AS s, COUNT(*) AS c, AVG(v) AS a FROM t GROUP BY g;"
+            "CREATE VIEW mv_s4_agg AS SELECT g, SUM(v) AS s, COUNT(*) AS c, AVG(v) AS a FROM t GROUP BY g;",
+            accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         con.commit()
         t0 = time.perf_counter()

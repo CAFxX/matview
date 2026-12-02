@@ -12,6 +12,7 @@ import sqlglot
 from sqlglot import exp
 
 import matview_sync as ms
+from matview.diagnostics import DiagnosedRefusal
 
 
 def _primary_key_columns(ddl: object) -> list:
@@ -184,7 +185,15 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         INNER JOIN depts d ON e.dept_id = d.id
         GROUP BY d.name;
         """
-        plan_unindexed = ms.generate_materialized_view(base_schema, view_sql, dialect=ms.Dialect.SQLITE)
+        # SUM over a column of a non-STRICT table may accumulate REAL values:
+        # refused by default, so the scenarios opt in to the maintained strategy.
+        with self.assertRaises(DiagnosedRefusal) as refused:
+            ms.generate_materialized_view(base_schema, view_sql, dialect=ms.Dialect.SQLITE, ignore_limitations=True)
+        self.assertEqual(refused.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+        plan_unindexed = ms.generate_materialized_view(
+            base_schema, view_sql, dialect=ms.Dialect.SQLITE,
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+        )
         # depts.id is already PK (leveraged); emps.dept_id is unindexed (join key,
         # recommended). SQLite SUM over a join is recomputed per group from the
         # base tables, so the group key depts.name is recommended as well.
@@ -212,7 +221,10 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
 
         # Recompiling with existing index eliminates recommendation and records leverage
         indexed_schema = base_schema + "\nCREATE INDEX idx_emps_dept ON emps (dept_id);\nCREATE INDEX idx_depts_name ON depts (name);"
-        plan_indexed = ms.generate_materialized_view(indexed_schema, view_sql, dialect=ms.Dialect.SQLITE)
+        plan_indexed = ms.generate_materialized_view(
+            indexed_schema, view_sql, dialect=ms.Dialect.SQLITE,
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+        )
         self.assertEqual(tuple(plan_indexed.recommended_base_indexes), ())
         used_idx_names = {
             name

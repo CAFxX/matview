@@ -23,6 +23,12 @@ from matview_sync import (
     parse_engine_version,
     parse_table_schema,
 )
+from matview.diagnostics import DiagnosedRefusal
+
+# On SQLite, SUM over a column of a non-STRICT table (INT included) is not
+# provably INTEGER and is refused by default (FLOAT_PLAN_DEPENDENT_REFUSED):
+# these isolation tests opt in per code.
+SQLITE_ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
 
 
 
@@ -33,6 +39,14 @@ def _data_aux_tables(aux_tables: list) -> list:
 
 class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
     """Test suite for bulk_changes() shadow swap isolation, aux table safety, and trigger safety."""
+
+    def test_sqlite_non_strict_sum_is_refused_by_default(self) -> None:
+        schema = "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT);"
+        view = "CREATE VIEW v_total_bal AS SELECT SUM(balance) AS total FROM accounts;"
+        for ignore in (False, True):
+            with self.assertRaises(DiagnosedRefusal) as ctx:
+                generate_materialized_view(schema, view, dialect=Dialect.SQLITE, ignore_limitations=ignore)
+            self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
 
     # -------------------------------------------------------------------------
     # Finding #4: Live auxiliary table preservation during shadow swap
@@ -51,7 +65,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.conn.commit()
 
             v_sql = "CREATE VIEW v_cat_agg AS SELECT cat, COUNT(DISTINCT val) AS dv, SUM(val) AS total FROM items GROUP BY cat;"
-            mgr.register_view(v_sql)
+            mgr.register_view(v_sql, accept_limitations=SQLITE_ACCEPT)
 
             catalog = mgr.get_catalog()
             self.assertIn("v_cat_agg", catalog)
@@ -262,7 +276,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.conn.commit()
 
             v_sql = "CREATE VIEW v_sensor_summary AS SELECT sensor, COUNT(DISTINCT reading) AS dr, SUM(reading) AS total FROM metrics GROUP BY sensor;"
-            mgr.register_view(v_sql)
+            mgr.register_view(v_sql, accept_limitations=SQLITE_ACCEPT)
 
             # Concurrent reader on independent connection and thread
             reader_errors = []
@@ -333,7 +347,8 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.conn.execute("INSERT INTO accounts VALUES (1, 100);")
             mgr.conn.commit()
             mgr.register_view(
-                "CREATE VIEW v_total_bal AS SELECT SUM(balance) AS total FROM accounts;"
+                "CREATE VIEW v_total_bal AS SELECT SUM(balance) AS total FROM accounts;",
+                accept_limitations=SQLITE_ACCEPT,
             )
             trigger_names = list(mgr.get_catalog()["v_total_bal"]["trigger_names"])
             self.assertTrue(trigger_names)
@@ -398,7 +413,9 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.apply_schema_ddl(schema, auto_sync_views=False)
             mgr.conn.execute("INSERT INTO accounts VALUES (1, 100);")
             mgr.conn.commit()
-            mgr.register_view("CREATE VIEW v_total_bal AS SELECT SUM(balance) AS total FROM accounts;")
+            mgr.register_view(
+                "CREATE VIEW v_total_bal AS SELECT SUM(balance) AS total FROM accounts;", accept_limitations=SQLITE_ACCEPT
+            )
 
             writer_blocked = False
 
@@ -453,7 +470,9 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.apply_schema_ddl(schema, auto_sync_views=False)
             mgr.conn.execute("INSERT INTO audit_log VALUES (1, 'init', 10);")
 
-            mgr.register_view("CREATE VIEW v_audit_sum AS SELECT SUM(code) AS sum_code FROM audit_log;")
+            mgr.register_view(
+                "CREATE VIEW v_audit_sum AS SELECT SUM(code) AS sum_code FROM audit_log;", accept_limitations=SQLITE_ACCEPT
+            )
             self.assertEqual(mgr.conn.execute("SELECT sum_code FROM v_audit_sum;").fetchone()[0], 10)
 
             # Test A: In-place bulk_changes abort on autocommit connection
