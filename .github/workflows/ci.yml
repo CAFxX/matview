@@ -850,6 +850,66 @@ jobs:
           sudo dmesg | grep -iE "out of memory|killed process" | tail -5 || true
           docker logs --tail 120 mysql-compat-srv
 
+  # Bug-class lint, run in parallel with the matrix (no `needs`: it never delays
+  # or is delayed by another job). NOT part of `CI success` and not a required
+  # check yet: the gate is aggregated below. Plain pinned tools, no container
+  # image (measured about 3 s of linting): ruff with the narrow rule set of
+  # .ruff.toml (`make lint`), actionlint (with shellcheck, preinstalled on the
+  # runner) on the workflows, yamllint (.yamllint.yml) and gitleaks
+  # (.gitleaks.toml) on the working tree. Each step runs even if an earlier one
+  # failed so a red job lists every finding. Bump a version here together with
+  # its checksum; test_p2_ci_matrix_verification.py checks that they are pinned.
+  lint:
+    name: Lint (ruff, actionlint, yamllint, gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RUFF_VERSION: "0.17.6"
+      YAMLLINT_VERSION: "1.38.0"
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned lint tools
+        run: |
+          python3 -m pip install "ruff==${RUFF_VERSION}" "yamllint==${YAMLLINT_VERSION}"
+          mkdir -p "$RUNNER_TEMP/lint-bin"
+          fetch() {  # url sha256 tool
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$3.tar.gz" "$1"
+            echo "$2  $RUNNER_TEMP/$3.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/$3.tar.gz" -C "$RUNNER_TEMP/lint-bin" "$3"
+          }
+          fetch "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" "$ACTIONLINT_SHA256" actionlint
+          fetch "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" "$GITLEAKS_SHA256" gitleaks
+          echo "$RUNNER_TEMP/lint-bin" >> "$GITHUB_PATH"
+
+      - name: ruff (bug-class rules, .ruff.toml)
+        if: ${{ !cancelled() }}
+        run: ruff check --output-format=github .
+
+      - name: actionlint (workflows)
+        if: ${{ !cancelled() }}
+        # SC2034 is ignored: the readiness loops are `for i in $(seq ...)` and
+        # never use `i`.
+        run: actionlint -ignore SC2034
+
+      - name: yamllint (.yamllint.yml)
+        if: ${{ !cancelled() }}
+        run: yamllint -c .yamllint.yml --format github .github docker-compose.yml
+
+      - name: gitleaks (working tree)
+        if: ${{ !cancelled() }}
+        run: gitleaks dir . --no-banner --redact -c .gitleaks.toml
+
   # Stable branch-protection check. Only the required PR gate is aggregated;
   # scheduled/deferred compatibility jobs live in the separate workflow.
   ci-success:
