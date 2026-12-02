@@ -1513,6 +1513,85 @@ class TestWorkflowHygiene(unittest.TestCase):
         self.assertEqual(run("schedule", CI_DEFERRED_WEEKLY_CRON, dict(ok, **{"fuzz-stress": "failure"})), 1)
 
 
+def lint_job_errors(workflow: Dict[str, Any], requirements_dev: str) -> List[str]:
+    """Contract of the non-required ``lint`` job: parallel, pinned plain tools, not gating."""
+    errors: List[str] = []
+    job = workflow["jobs"].get("lint")
+    if job is None:
+        return ["ci.yml has no `lint` job"]
+    if job.get("needs"):
+        errors.append("lint must have no `needs`: it runs in parallel with the matrix")
+    if "if" in job:
+        errors.append("lint must run on every event (no job-level `if`)")
+    if "lint" in workflow["jobs"]["ci-success"].get("needs", []):
+        errors.append("lint must not be in `CI success` needs while it is non-required")
+    if "lint" in (workflow["jobs"]["ci-success"]["steps"][0].get("run") or ""):
+        errors.append("lint must not be listed in the CI success required_jobs")
+    if "container" in job or "services" in job:
+        errors.append("lint must use plain tools, not a container image")
+    env = job.get("env", {})
+    for key in ("RUFF_VERSION", "YAMLLINT_VERSION", "ACTIONLINT_VERSION", "GITLEAKS_VERSION"):
+        if not re.fullmatch(r"\d+\.\d+\.\d+", str(env.get(key, ""))):
+            errors.append(f"{key} must be an exact x.y.z version")
+    for key in ("ACTIONLINT_SHA256", "GITLEAKS_SHA256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", str(env.get(key, ""))):
+            errors.append(f"{key} must be a sha256 checksum")
+    m = re.search(r"(?m)^ruff>=([\d.]+),<([\d.]+)$", requirements_dev)
+    if not m:
+        errors.append("requirements-dev.txt must pin ruff with an upper bound")
+    else:
+        v = tuple(int(x) for x in str(env.get("RUFF_VERSION", "0.0.0")).split("."))
+        lo = tuple(int(x) for x in m.group(1).split("."))
+        hi = tuple(int(x) for x in m.group(2).split("."))
+        if not lo <= v < hi:
+            errors.append("RUFF_VERSION is outside the requirements-dev.txt ruff range")
+    steps = job.get("steps", [])
+    runs = [str(st.get("run", "")) for st in steps]
+    for needle in ("ruff check", "actionlint", "yamllint", "gitleaks dir"):
+        idx = [i for i, r in enumerate(runs) if needle in r and "install" not in str(steps[i].get("name", "")).lower()]
+        if len(idx) != 1:
+            errors.append(f"lint must run `{needle}` in exactly one step")
+        elif steps[idx[0]].get("if") != "${{ !cancelled() }}":
+            errors.append(f"the `{needle}` step must run even if an earlier lint step failed")
+    return errors
+
+
+class TestLintJob(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.wf = _all_workflows()["ci.yml"]
+        cls.req = (REPO_ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+
+    def test_lint_job_contract_holds(self) -> None:
+        self.assertEqual(lint_job_errors(self.wf, self.req), [])
+
+    def test_config_files_exist(self) -> None:
+        for name in (".ruff.toml", ".yamllint.yml", ".gitleaks.toml"):
+            self.assertTrue((REPO_ROOT / name).is_file(), name)
+
+    def test_validator_detects_regressions(self) -> None:
+        import copy
+
+        def mutate(fn) -> List[str]:
+            wf = copy.deepcopy(self.wf)
+            fn(wf["jobs"]["lint"], wf)
+            return lint_job_errors(wf, self.req)
+
+        self.assertTrue(mutate(lambda j, w: j.update(needs=["classify"])))
+        self.assertTrue(mutate(lambda j, w: w["jobs"]["ci-success"]["needs"].append("lint")))
+        self.assertTrue(mutate(lambda j, w: j["env"].update(RUFF_VERSION="0.17")))
+        self.assertTrue(mutate(lambda j, w: j["env"].update(GITLEAKS_SHA256="deadbeef")))
+        self.assertTrue(mutate(lambda j, w: j.update(container="oxsecurity/megalinter:v10")))
+        self.assertTrue(mutate(lambda j, w: j["env"].update(RUFF_VERSION="0.99.0")))
+        self.assertTrue(lint_job_errors({"jobs": {"ci-success": {"needs": []}}}, self.req))
+
+        def drop_if(j, w):
+            for st in j["steps"]:
+                st.pop("if", None)
+
+        self.assertTrue(mutate(drop_if))
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "node is required to execute scripts/ci_failure_issue.js")
 class TestCiFailureIssueScript(unittest.TestCase):
     """Executes scripts/ci_failure_issue.js against a fake GitHub client (dedupe, labels, reports)."""
