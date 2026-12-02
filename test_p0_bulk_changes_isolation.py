@@ -25,6 +25,12 @@ from matview_sync import (
 )
 
 
+
+def _data_aux_tables(aux_tables: list) -> list:
+    """The auxiliary tables that hold maintained data: the always-empty SQLite
+    writer-probe table (``<prefix>wp_<view>``) is excluded."""
+    return [a for a in aux_tables if not a.startswith("__matview_wp_")]
+
 class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
     """Test suite for bulk_changes() shadow swap isolation, aux table safety, and trigger safety."""
 
@@ -49,7 +55,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
 
             catalog = mgr.get_catalog()
             self.assertIn("v_cat_agg", catalog)
-            aux_tables = catalog["v_cat_agg"]["aux_tables"]
+            aux_tables = _data_aux_tables(catalog["v_cat_agg"]["aux_tables"])
             self.assertTrue(len(aux_tables) > 0, "View with COUNT(DISTINCT) must have auxiliary table(s)")
             backing_tbl = catalog["v_cat_agg"]["backing_table"]
 
@@ -120,7 +126,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.register_view(v_sql)
 
             catalog = mgr.get_catalog()
-            aux_tables = catalog["v_distinct_items"]["aux_tables"]
+            aux_tables = _data_aux_tables(catalog["v_distinct_items"]["aux_tables"])
             backing_tbl = catalog["v_distinct_items"]["backing_table"]
 
             orig_backing_rows = sorted(mgr.conn.execute(f"SELECT * FROM {backing_tbl};").fetchall())
@@ -189,7 +195,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.register_view(v_sql)
 
             catalog = mgr.get_catalog()
-            aux_tables = catalog["v_brand_tags"]["aux_tables"]
+            aux_tables = _data_aux_tables(catalog["v_brand_tags"]["aux_tables"])
             self.assertTrue(len(aux_tables) > 0)
 
             with mgr.bulk_changes(use_shadow_swap=True):
@@ -215,6 +221,17 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             mgr.conn.commit()
             b1_dt = mgr.conn.execute("SELECT dt FROM v_brand_tags WHERE brand = 'B1';").fetchone()[0]
             self.assertEqual(b1_dt, 4)
+
+            # The writer-probe table and trigger survived the swap and still refuse
+            # an unconfigured writer (and leave the maintained data untouched).
+            objs = {r[0] for r in mgr.conn.execute("SELECT name FROM sqlite_master;").fetchall()}
+            self.assertTrue(any(n.startswith("__matview_wp_") for n in objs), objs)
+            self.assertTrue(any(n.endswith("_bp") for n in objs), objs)
+            mgr.conn.execute("PRAGMA recursive_triggers = OFF;")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+                mgr.conn.execute("INSERT INTO products VALUES (8, 'B1', 'T5');")
+            mgr.conn.rollback()
+            self.assertEqual(mgr.conn.execute("SELECT dt FROM v_brand_tags WHERE brand = 'B1';").fetchone()[0], 4)
             mgr.conn.close()
 
     # -------------------------------------------------------------------------
