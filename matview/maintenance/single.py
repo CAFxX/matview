@@ -608,19 +608,7 @@ class Tier1SingleMixin(MixinHost):
         alg_mode = getattr(self, "_alg_mode", "single")
         if alg_mode not in ("single", "distinct", "union_all_agg"):
             return []
-        spelled_grp_aliases: Set[str] = set()
-        for g_raw in self._effective_group_by_exprs:
-            if self._key_spelling_sensitive(self._key_class_for_key(g_raw)):
-                spelled_grp_aliases.add(self._group_col_alias(g_raw).lower())
-                g_no_coll = re.sub(
-                    r'\s+COLLATE\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\S+)\s*$',
-                    "",
-                    g_raw.strip(),
-                    flags=re.IGNORECASE,
-                ).strip()
-                if g_no_coll and g_no_coll != g_raw.strip():
-                    spelled_grp_aliases.add(self._group_col_alias(g_no_coll).lower())
-                    spelled_grp_aliases.add(_unquote_ident(g_no_coll, dialect=self.dialect).lower())
+        spelled_grp_aliases = self._spelled_group_aliases(self._effective_group_by_exprs)
         sensitive: List[SelectItem] = []
         seen_cols: Set[str] = set()
         for item in self._working_select_items:

@@ -5108,6 +5108,22 @@ class DialectBaseMixin(MixinHost):
                 inner = m.group("inner")
         return inner, coll
 
+    def _spelled_group_aliases(self, grp_exprs: Sequence[str]) -> Set[str]:
+        """Lower-cased output aliases/names under which a spelling-sensitive GROUP BY
+        key may be projected: the key as written, its projected group alias and the
+        key without its explicit trailing ``COLLATE`` (so a view that spells the
+        collation in ``GROUP BY`` only still gets its displayed spelling refreshed)."""
+        out: Set[str] = set()
+        for g_raw in grp_exprs:
+            if not self._key_spelling_sensitive(self._key_class_for_key(g_raw)):
+                continue
+            out.add(self._group_col_alias(g_raw).lower())
+            g_no_coll = self._group_key_collation(g_raw)[0].strip()
+            if g_no_coll and g_no_coll != g_raw.strip():
+                out.add(self._group_col_alias(g_no_coll).lower())
+                out.add(_unquote_ident(g_no_coll, dialect=self.dialect).lower())
+        return out
+
     def _key_collation_refusal(self, cls: key_collation.KeyClass) -> Optional[str]:
         """Why a classified key cannot be keyed exactly, or None when it can."""
         if cls.kind == key_collation.KeyKind.UNKNOWN:

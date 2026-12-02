@@ -8,8 +8,10 @@ Comprehensive tests for Engine & Version-Specific Optimal Code Generation:
 
 import math
 import os
+import random
 import sqlite3
 import unittest
+import warnings
 from dataclasses import replace
 
 import sqlglot
@@ -4297,7 +4299,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             conn.close()
 
 
-class TestSqliteJoinGroupKeyKnownDefects(unittest.TestCase):
+class TestSqliteJoinGroupKeys(unittest.TestCase):
     """Regressions for multi-table join group keys with identical column names
     across joined tables (`_group_col_alias` qualifier awareness) and SQLite
     case-insensitive / RTRIM join & single-table group-key spelling refresh
@@ -4998,6 +5000,167 @@ class TestSQLiteWriterConnectionGuards(unittest.TestCase):
         self.assertFalse(any("BEFORE DELETE ON" in ddl.upper() for ddl in plan.trigger_ddls))
         for suffix in ("_bi", "_bu", "_bp"):
             self.assertTrue(any(name.endswith(suffix) for name in plan.trigger_names), suffix)
+
+
+class TestSqliteJoinGroupKeysDifferential(unittest.TestCase):
+    """Seeded randomized differential test (original view = oracle) for SQLite
+    group keys over joins, self-joins and single tables: same-named key columns
+    on several tables, swapped/quoted/parenthesized qualifiers, per-column and
+    explicit ``COLLATE`` (NOCASE/RTRIM/BINARY) keys, projected or not, then random
+    INSERT/UPDATE/DELETE (including key and foreign-key updates).
+
+    Rows must be equal exactly, except that under a collation-folded key the
+    engine shows an arbitrary member's spelling (documented contract): there a
+    row may differ from the live view only in the spelling of a key column, and
+    every displayed spelling must still be held by some current base row.
+    Grammar: 3 families (join of 3 tables, self-join, single table), 1-2 group
+    keys of 7 spellings each, 4 aggregate sets, 10 DML kinds; not exhaustive."""
+
+    # The eight seeds below diverged from the live view before the fix (found in a
+    # 400-seed sweep); range(16) keeps a small fresh sample. A 400-seed sweep of the
+    # fixed code (26 s) and a 500-seed APSW sweep found no divergence.
+    SEEDS = (190, 202, 235, 288, 303, 326, 382, 399, *range(16))
+    VALS = ("a", "A", "a ", "b", "ab", None)
+
+    def _gen(self, rng: random.Random) -> Tuple[str, list, str, list, Tuple[str, ...]]:
+        v = self.VALS
+        coll = lambda: rng.choice(("", "", " COLLATE NOCASE", " COLLATE RTRIM"))  # noqa: E731
+        fam = rng.choice(("join", "join", "join", "join", "self", "single"))
+        kinds = ("{c}", "{c}", "({c})", "{c} COLLATE NOCASE", "{c} COLLATE RTRIM", "{c} COLLATE BINARY")
+        q = lambda ident: rng.choice((ident, f'"{ident}"'))  # noqa: E731
+        if fam == "single":
+            ddl = f"CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT{coll()}, b TEXT{coll()}, v INTEGER);"
+            ka = rng.choice(kinds).format(c=q("a"))
+            kb = rng.choice(kinds).format(c=q("b"))
+            gks = [ka] if rng.random() < 0.5 else [ka, kb]
+            sel = [f"{ka} AS x"] + ([f"{kb} AS y"] if len(gks) == 2 else [])
+            query = f"SELECT {', '.join(sel)}, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY {', '.join(gks)}"
+            ins = [("INSERT INTO t VALUES (?,?,?,?)", (i, rng.choice(v), rng.choice(v), rng.choice((1, 2, None)))) for i in range(1, 6)]
+            dml = []
+            for n in range(10, 16):
+                dml.append(
+                    rng.choice(
+                        (
+                            ("UPDATE t SET a=? WHERE id=?", (rng.choice(v), rng.randint(1, 8))),
+                            ("UPDATE t SET b=? WHERE id=?", (rng.choice(v), rng.randint(1, 8))),
+                            ("INSERT INTO t VALUES (?,?,?,?)", (n, rng.choice(v), rng.choice(v), 4)),
+                            ("DELETE FROM t WHERE id=?", (rng.randint(1, 8),)),
+                        )
+                    )
+                )
+            return ddl, ins, query, dml, ("t",)
+        if fam == "self":
+            ddl = f"CREATE TABLE n (id INTEGER PRIMARY KEY, name TEXT{coll()}, par INTEGER);"
+            ka = rng.choice(kinds).format(c=f"{q('a')}.{q('name')}")
+            kb = rng.choice(kinds).format(c=f"{q('b')}.{q('name')}")
+            query = f"SELECT {ka} AS an, {kb} AS bn, COUNT(*) AS c FROM n AS a JOIN n AS b ON a.par = b.id GROUP BY {ka}, {kb}"
+            ins = [("INSERT INTO n VALUES (?,?,?)", (i, rng.choice(v), rng.randint(1, 5))) for i in range(1, 6)]
+            dml = []
+            for n in range(10, 16):
+                dml.append(
+                    rng.choice(
+                        (
+                            ("UPDATE n SET name=? WHERE id=?", (rng.choice(v), rng.randint(1, 8))),
+                            ("UPDATE n SET par=? WHERE id=?", (rng.randint(1, 5), rng.randint(1, 8))),
+                            ("INSERT INTO n VALUES (?,?,?)", (n, rng.choice(v), rng.randint(1, 5))),
+                            ("DELETE FROM n WHERE id=?", (rng.randint(1, 8),)),
+                        )
+                    )
+                )
+            return ddl, ins, query, dml, ("n",)
+        nn = rng.choice(("", " NOT NULL"))
+        nv = [x for x in v if x is not None] if nn else list(v)
+        ddl = (
+            f"CREATE TABLE gp (id INTEGER PRIMARY KEY, name TEXT{nn}{coll()});"
+            f"CREATE TABLE pm (id INTEGER PRIMARY KEY, name TEXT{nn}{coll()});"
+            "CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, gid INTEGER NOT NULL, v INTEGER);"
+        )
+        alias_a, alias_b, from_a, from_b = rng.choice(
+            (
+                ("gp", "pm", "gp", "pm"),
+                ("x", "y", "gp AS x", "pm AS y"),
+                ("x", "y", "gp AS x", "pm AS y"),
+                ("pm", "gp", "gp AS pm", "pm AS gp"),
+            )
+        )
+        ka = rng.choice(kinds).format(c=f"{q(alias_a)}.{q('name')}")
+        kb = rng.choice(kinds).format(c=f"{q(alias_b)}.{q('name')}")
+        gks = [ka, kb] if rng.random() < 0.5 else [kb, ka]
+        sel = rng.choice(([f"{ka} AS ka", f"{kb} AS kb"], [f"{ka} AS ka"], [f"{kb} AS kb"]))
+        sel = sel if rng.random() < 0.5 else sel[:1]
+        aggs = rng.choice((["SUM(ch.v) AS s", "COUNT(*) AS c"], ["COUNT(*) AS c"], ["MIN(ch.v) AS mn", "MAX(ch.v) AS mx"]))
+        query = (
+            f"SELECT {', '.join(sel + aggs)} FROM ch JOIN {from_b} ON ch.pid = {alias_b}.id "
+            f"JOIN {from_a} ON ch.gid = {alias_a}.id GROUP BY {', '.join(gks)}"
+        )
+        ins = [(f"INSERT INTO {t} VALUES (?, ?)", (i, rng.choice(nv))) for t in ("gp", "pm") for i in (1, 2, 3)]
+        ins += [("INSERT INTO ch VALUES (?,?,?,?)", (i, rng.randint(1, 3), rng.randint(1, 3), rng.choice((1, 2, None)))) for i in range(1, 5)]
+        dml = []
+        for n in range(10, 17):
+            dml.append(
+                rng.choice(
+                    (
+                        ("UPDATE gp SET name=? WHERE id=?", (rng.choice(nv), rng.randint(1, 3))),
+                        ("UPDATE pm SET name=? WHERE id=?", (rng.choice(nv), rng.randint(1, 3))),
+                        ("UPDATE ch SET pid=?, gid=? WHERE id=?", (rng.randint(1, 3), rng.randint(1, 3), rng.randint(1, 6))),
+                        ("UPDATE ch SET v=? WHERE id=?", (rng.choice((5, None)), rng.randint(1, 6))),
+                        ("INSERT INTO ch VALUES (?,?,?,?)", (n, rng.randint(1, 3), rng.randint(1, 3), 7)),
+                        ("DELETE FROM ch WHERE id=?", (rng.randint(1, 6),)),
+                        ("DELETE FROM gp WHERE id=?", (rng.randint(1, 3),)),
+                        ("INSERT INTO pm VALUES (?,?)", (n, rng.choice(nv))),
+                    )
+                )
+            )
+        return ddl, ins, query, dml, ("gp", "pm")
+
+    @staticmethod
+    def _norm(rows: Any) -> list:
+        return sorted(([(type(x).__name__, x) for x in r] for r in rows), key=repr)
+
+    def _check(self, conn: sqlite3.Connection, query: str, text_tables: Tuple[str, ...], tag: Any) -> None:
+        got = self._norm(conn.execute("SELECT * FROM v"))
+        want = self._norm(conn.execute(query))
+        if sorted(map(repr, got)) == sorted(map(repr, want)):
+            return
+        fold = lambda rows: sorted(  # noqa: E731
+            repr([(t, x.lower().rstrip(" ") if isinstance(x, str) else x) for t, x in r]) for r in rows
+        )
+        self.assertEqual(fold(got), fold(want), f"{tag}: not even equal up to spelling: {query}")
+        held = set()
+        for t in text_tables:
+            cols = [c[1] for c in conn.execute(f"PRAGMA table_info({t})") if (c[2] or "").upper() == "TEXT"]
+            for c in cols:
+                held.update(r[0] for r in conn.execute(f'SELECT "{c}" FROM {t}'))
+        for r in got:
+            for t, x in r:
+                if t == "str":
+                    self.assertIn(x, held, f"{tag}: displayed spelling {x!r} is held by no base row: {query}")
+
+    def test_seeded_differential_against_the_original_view(self) -> None:
+        for seed in self.SEEDS:
+            ddl, ins, query, dml, text_tables = self._gen(random.Random(seed))
+            with self.subTest(seed=seed, query=query):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(ddl)
+                    for stmt, params in ins:
+                        conn.execute(stmt, params)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW v AS {query};")
+                    self._check(conn, query, text_tables, "initial")
+                    for stmt, params in dml:
+                        try:
+                            conn.execute(stmt, params)
+                            conn.commit()
+                        except sqlite3.IntegrityError:
+                            conn.rollback()
+                            continue
+                        self._check(conn, query, text_tables, (stmt, params))
+                finally:
+                    conn.close()
 
 
 if __name__ == "__main__":

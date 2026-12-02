@@ -1788,20 +1788,11 @@ class Tier1JoinMixin(MixinHost):
             # SQLite/MySQL/MariaDB: a collation-sensitive text key shows a spelling some
             # member row has. After the OLD row left, a group whose stored spelling no
             # member has anymore takes a survivor's (all such columns from one row).
-            spelled_grp_aliases: Set[str] = set()
-            if grp_exprs and self.dialect in (Dialect.SQLITE, Dialect.MYSQL):
-                for g_raw in grp_exprs:
-                    if self._key_spelling_sensitive(self._key_class_for_key(g_raw)):
-                        spelled_grp_aliases.add(self._group_col_alias(g_raw).lower())
-                        g_no_coll = re.sub(
-                            r'\s+COLLATE\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\S+)\s*$',
-                            "",
-                            g_raw.strip(),
-                            flags=re.IGNORECASE,
-                        ).strip()
-                        if g_no_coll and g_no_coll != g_raw.strip():
-                            spelled_grp_aliases.add(self._group_col_alias(g_no_coll).lower())
-                            spelled_grp_aliases.add(_unquote_ident(g_no_coll, dialect=self.dialect).lower())
+            spelled_grp_aliases: Set[str] = (
+                self._spelled_group_aliases(grp_exprs)
+                if grp_exprs and self.dialect in (Dialect.SQLITE, Dialect.MYSQL)
+                else set()
+            )
             spelled_items = [
                 it
                 for it in work_items
