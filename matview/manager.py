@@ -169,7 +169,7 @@ from .sql_frontend import (
 #     every connection that can modify a maintained source table.
 # 33: Qualifier-aware _group_col_alias for multi-table same-name join keys, and
 #     explicit left-operand COLLATE BINARY wrapping on SQLite spelling refreshes.
-MATVIEW_GENERATOR_VERSION = "32"
+MATVIEW_GENERATOR_VERSION = "33"
 
 
 def _definition_digest(select_sql: str) -> str:
