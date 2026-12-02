@@ -1493,6 +1493,9 @@ MUTANTS = (
         target_test=(
             "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
             "test_chunked_backfill_concurrent_delete_does_not_corrupt_sqlite_statistics"
+        ),
+    ),
+    Mutant(
         name="join-group-col-alias-ignores-qualifier",
         source_path="matview/dialects/base.py",
         original="        if len(self.view.joins) <= 1 and self._is_simple_col_ref(g_expr):",
