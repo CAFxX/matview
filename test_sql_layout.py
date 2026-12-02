@@ -59,6 +59,11 @@ def token_signature(sql: str, dialect: str) -> List[str]:
     return out
 
 
+def token_types(sql: str, dialect: str) -> List[str]:
+    """Token types, so a re-tokenization that agrees on text but not on meaning shows."""
+    return [t.token_type.name for t in SqlglotDialect.get_or_raise(dialect).tokenize(sql)]
+
+
 def statement_asts(sql: str, dialect: str) -> List[exp.Expression]:
     """ASTs of every statement; the body statements of ``CREATE TRIGGER``.
 
@@ -254,6 +259,54 @@ END;
         sql = "SELECT 'a\n\n  b' AS x FROM t"
         self.assertEqual(layout_sql(sql, "sqlite").count("\n\n  b"), 1)
 
+    def test_empty_statement_in_a_trigger_body_keeps_its_semicolon(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            for body in ("select 1;; end", "; end"):
+                sql = f"create trigger x after insert on t for each row begin {body}"
+                with self.subTest(dialect=dialect, sql=sql):
+                    out = layout_sql(sql, dialect)
+                    self.assertEqual(token_signature(out, dialect), token_signature(sql, dialect))
+
+    def test_glued_tokens_are_never_separated(self) -> None:
+        """MySQL reads ``--and`` as ``-``, ``-``, ``and`` (a comment needs a blank
+        after the dashes); a layout must not move ``and`` to a new line."""
+        sql = "select 1 from t where a=1--and b=2"
+        with self.assertRaises(SqlLayoutError):  # refused up front, not by the self-check
+            layout_sql(sql, "mysql")
+        self.assertEqual(layout_sql("select 1 from t where a = 1 - -1 and b = 2", "mysql").count("- -1"), 1)
+        out = layout_sql("insert into t(a) values (1) on duplicate key update a = values(a), b = values(b) + 1", "mysql")
+        self.assertIn("a = values(a), b = values(b) + 1", out)
+
+    def test_client_commands_and_copy_data_are_refused(self) -> None:
+        for dialect, sql in (
+            ("postgres", "\\set x 1\nselect :x"),
+            ("postgres", "copy t from stdin;\n1\t2\n\\.\nselect 1"),
+            ("mysql", "DELIMITER //\nselect 1//"),
+        ):
+            with self.subTest(sql=sql), self.assertRaises(SqlLayoutError):
+                layout_sql(sql, dialect)
+
+    def test_pathologically_deep_nesting_is_a_layout_error(self) -> None:
+        with self.assertRaises(SqlLayoutError):
+            layout_sql("select " + "(" * 3000 + "1" + ")" * 3000, "sqlite")
+
+    def test_trailing_comment_is_kept_verbatim_without_trailing_blanks(self) -> None:
+        sql = "select 1 -- a  b\n   -- c"
+        out = layout_sql(sql, "sqlite")
+        self.assertIn("-- a  b\n   -- c", out)
+        self.assertEqual(out, out.rstrip())
+
+    def test_self_check_rejects_a_layout_that_changes_tokens(self) -> None:
+        """The runtime guard fires when the printer corrupts the text."""
+        from unittest import mock
+
+        import matview.sql_layout as layout_module
+
+        real = layout_module._render
+        with mock.patch.object(layout_module, "_render", lambda doc, width: real(doc, width).replace("FROM", "FORM")):
+            with self.assertRaises(SqlLayoutError):
+                layout_sql("SELECT a FROM t", "sqlite")
+
     def test_unbalanced_or_untokenizable_sql_is_rejected(self) -> None:
         for bad in ("SELECT (1", "SELECT 1)", "SELECT 'unterminated"):
             with self.subTest(sql=bad), self.assertRaises(SqlLayoutError):
@@ -328,6 +381,7 @@ class LayoutPreservesTokensOnArbitraryInput(unittest.TestCase):
         "ALL", "GROUP BY", "ORDER BY", "WITH", "AS", "IS", "NULL", "IN", "BEGIN", "CREATE", "TRIGGER",
         "AFTER", "FOR", "EACH", "ROW", "DELETE", "t", "u", "a", "b", "NEW.a", "OLD.b", "1", "2.5", "'s'",
         "'it''s'", '"q"', "=", "<>", "<", ">", "+", "-", "*", "||", ",", ";", ".", "x'00'",
+        "--x", "#x", "/*!1*/", "::", "->>", "@>", ":=", "-1", "f(a)",
     )
 
     def _random_sql(self, rng: random.Random, depth: int = 0) -> str:
@@ -342,19 +396,30 @@ class LayoutPreservesTokensOnArbitraryInput(unittest.TestCase):
                 parts.append("/* blk */")
             else:
                 parts.append(rng.choice(self.VOCAB))
-        sep = rng.choice((" ", "  ", "\n", " \n "))
+        sep = rng.choice((" ", "  ", "\n", " \n ", "", ""))  # "" glues tokens together
         return sep.join(parts)
 
     def test_random_token_soup(self) -> None:
         rng = random.Random(20260402)
+        refused = 0
         for n in range(450):
             sql = self._random_sql(rng)
             dialect = rng.choice(("sqlite", "sqlite", "postgres", "mysql"))
             with self.subTest(case=n, dialect=dialect, sql=sql):
                 width = rng.choice((20, 40, 88))
-                out = layout_sql(sql, dialect, width=width)
+                try:
+                    out = layout_sql(sql, dialect, width=width)
+                except SqlLayoutError as exc:
+                    # Gluing tokens can make the input itself invalid (a comment
+                    # that swallows a bracket, a malformed number); that is a
+                    # clean refusal. The self-check firing is a defect.
+                    self.assertNotIn("this is a bug", str(exc))
+                    refused += 1
+                    continue
                 self.assertEqual(token_signature(out, dialect), token_signature(sql, dialect))
+                self.assertEqual(token_types(out, dialect), token_types(sql, dialect))
                 self.assertEqual(layout_sql(out, dialect, width=width), out)
+        self.assertLess(refused, 450 // 3, "most random inputs must be laid out")
 
 
 class FormatSqlFlag(unittest.TestCase):
@@ -385,6 +450,26 @@ class FormatSqlFlag(unittest.TestCase):
                     code = [ln for ln in pretty.splitlines() if not ln.startswith("--")]
                     self.assertLessEqual(max(len(ln) for ln in code), 100)
                     self.assertIn("\nBEGIN\n    ", pretty)
+
+    def test_flag_falls_back_to_the_raw_script_with_a_note(self) -> None:
+        from unittest import mock
+
+        import matview.cli as cli_module
+
+        raw = self.run_cli("sqlite")
+        err = io.StringIO()
+        out = io.StringIO()
+
+        def refuse(*_a: object, **_k: object) -> str:
+            raise SqlLayoutError("refused for the test")
+
+        with warnings.catch_warnings(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            warnings.simplefilter("ignore")
+            with mock.patch.object(cli_module, "layout_sql", refuse):
+                code = cli_module.main(["--schema", self.SCHEMA, "--view", self.VIEW, "--dialect", "sqlite", "--format-sql"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), raw)
+        self.assertIn("NOTE: --format-sql could not lay the script out (refused for the test)", err.getvalue())
 
     def test_default_output_is_not_laid_out(self) -> None:
         raw = self.run_cli("sqlite")
