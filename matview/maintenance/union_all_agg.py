@@ -61,24 +61,8 @@ class Tier1UnionAllAggMixin(MixinHost):
         Compiles an aggregation query over a `UNION ALL` CTE or derived subquery into Tier 1 O(1)
         per-branch algebraic delta triggers.
         """
-        view_name = self.view.view_name
-        mv_table = self._backing_table_name()
-        work_items = list(self._working_select_items)
         grp_exprs = list(self._effective_group_by_exprs)
-        inner_u_sql = self._union_all_inner_sql
-        u_alias = self._union_all_sub_alias
         branch_specs = self._union_all_branch_specs
-
-        count_star_alias: Optional[str] = None
-        for item in work_items:
-            if (
-                item.is_aggregate
-                and item.agg_func == AggFunc.COUNT_STAR
-                and not item.filter_where
-            ):
-                count_star_alias = item.alias
-                break
-        row_count_col = self._q(count_star_alias) if count_star_alias else "__mv_row_count"
 
         # Check if all group_by columns are NOT NULL across every UNION ALL branch
         uall_has_nullable = False

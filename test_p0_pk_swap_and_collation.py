@@ -442,7 +442,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
 
             mgr = MaterializedViewManager(con, dialect=Dialect.SQLITE)
             plan_all = mgr.register_view("CREATE VIEW items_mv AS SELECT id, val FROM items;")
-            plan_filt = mgr.register_view(
+            mgr.register_view(
                 "CREATE VIEW items_nonnull_mv AS SELECT id, val FROM items WHERE val IS NOT NULL;"
             )
             self.assertIn("__mv_row_count", plan_all.backing_table_ddl)
@@ -576,7 +576,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             # Verify get_populate_statements(incremental_backfill=True) SQL executes
             # cleanly for both pk_range_fold (SQLite recursive batch CTE) and offset_batch
             # (nullable-PK UNION ALL) with zero embedded ON CONFLICT syntax errors.
-            p_ibc = mgr.register_view(
+            mgr.register_view(
                 "CREATE VIEW ibc_mv AS SELECT a, b FROM ibc;",
                 incremental_backfill=True,
                 batch_size=2,

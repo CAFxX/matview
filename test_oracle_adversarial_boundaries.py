@@ -43,7 +43,6 @@ from test_matview_sync import (
     _query_column_tolerances,
     _AGGREGATE_NUMERIC_TOLERANCES,
     _statement_keeps_table_definitions,
-    Dialect,
 )
 
 # The differential oracle no longer applies any budget to SUM/TOTAL/AVG

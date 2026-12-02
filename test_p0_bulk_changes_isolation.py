@@ -151,7 +151,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             self.assertTrue(all(len(rows) > 0 for rows in orig_aux_rows.values()))
 
             # Simulate an error while populating shadow tables (e.g. out of disk or query failure)
-            real_get_pop = mgr.get_catalog()["v_distinct_items"]
+            mgr.get_catalog()["v_distinct_items"]  # the view must still be registered (KeyError otherwise)
 
             def failing_populate(incremental_backfill=False):
                 raise RuntimeError("simulated disk full during shadow populate")

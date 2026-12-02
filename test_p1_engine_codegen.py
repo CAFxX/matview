@@ -899,7 +899,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             )
             conn.commit()
 
-            p_proj = mgr.register_view(
+            mgr.register_view(
                 f"CREATE VIEW {mv_proj} AS SELECT id, dept, amount FROM {base_tbl};",
                 populate=True,
                 incremental_backfill=True,
@@ -1455,7 +1455,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
 
     def test_postgres_18_virtual_generated_columns_parsing_codegen_and_fail_closed(self) -> None:
         from matview.engines import UnsupportedMaterializedViewError
-        from matview.logical_ir import ColumnDef, TableSchema
+        from matview.logical_ir import ColumnDef
 
         ddl = (
             'CREATE TABLE gv ('
@@ -4073,7 +4073,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
 
         # Manually constructed TableSchema with fk_cascade_actions but no
         # fk_cascade_edges fails closed on SQLite joins.
-        from matview.logical_ir import ColumnDef, TableSchema
+        from matview.logical_ir import ColumnDef
 
         manual_schemas = {
             "d": TableSchema("d", {"g": ColumnDef("g", "INTEGER", not_null=True, primary_key=True, is_rowid_alias=True), "name": ColumnDef("name", "TEXT", not_null=True)}, pk_columns=("g",)),
