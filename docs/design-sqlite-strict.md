@@ -7,8 +7,8 @@ and 3 (WITHOUT ROWID by default, opt-in STRICT backing,
 (`test_sqlite_strict_sources.py`, `test_sqlite_table_shapes.py`). Decision 4
 (minimal columns) and the remaining STRICT-enabled guard removals are open;
 see the `TODO.md` section "SQLite STRICT, rowid and minimal-columns
-initiative". User-facing behavior is documented in `GUIDE.md` ("SQLite STRICT
-tables", "SQLite STRICT diagnostics").
+initiative". User-facing behavior is documented in `GUIDE.md` ("Engine notes", "SQLite": "STRICT tables",
+"STRICT diagnostics").
 
 Directive: support and recommend STRICT source tables, make diagnostics and code
 generation STRICT-aware, drop rowids and columns matview does not need.
@@ -17,7 +17,7 @@ The project is unreleased: no migration or compatibility work anywhere below.
 ## Decisions
 
 1. **Source tables.** STRICT sources are supported and
-   recommended (`GUIDE.md`, "SQLite STRICT tables"). Exactness never depends on
+   recommended (`GUIDE.md`, "STRICT tables" under "SQLite"). Exactness never depends on
    STRICT: plain tables stay supported with the existing affinity-safe
    strategies. STRICT only lets the planner *drop* guards. Implemented:
    NOT NULL integer PK on a STRICT table is a trusted watermark column (already

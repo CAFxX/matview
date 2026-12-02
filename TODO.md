@@ -726,10 +726,10 @@ The existing differential-testing harness is useful, but its current headline co
 
 ## SQLite STRICT, rowid and minimal-columns initiative
 
-- [x] **Support and recommend STRICT source tables** (GUIDE.md "SQLite STRICT tables", `docs/design-sqlite-strict.md`, `test_sqlite_strict_sources.py`, STRICT scenarios in the SQLite fuzzer).
+- [x] **Support and recommend STRICT source tables** (GUIDE.md "STRICT tables" under "SQLite", `docs/design-sqlite-strict.md`, `test_sqlite_strict_sources.py`, STRICT scenarios in the SQLite fuzzer).
 - [ ] **STRICT-aware diagnostics and drift** (note per non-STRICT source with the affected columns, STRICT -> plain drift is `invalid`, `PRAGMA table_list` introspection).
 - [x] **WITHOUT ROWID / STRICT backing and aux tables** (rule + measurements in README; STRICT backing is opt-in `sqlite_strict_backing` / `--sqlite-strict-backing`; provable-column rule in `_sqlite_strict_columns`). Open: STRICT for tables with copied typed columns needs per-column provenance (a copy of a STRICT base column is provable); join/set-op COUNT outputs are not registered as provable integers yet.
-- [ ] **Audit every matview-owned column, index and implicit key on all engines** (hidden keys, counters, accumulators, InnoDB DB_ROW_ID, extra PG indexes; GUIDE.md "columns we add and why").
+- [ ] **Audit every matview-owned column, index and implicit key on all engines** (hidden keys, counters, accumulators, InnoDB DB_ROW_ID, extra PG indexes; GUIDE.md "Columns and tables matview adds, and why").
 - [ ] **Tier-1 efficiency from STRICT sources**, each only when provably exact (standing goal: no view needs tier 3, few tier 2, bulk writes tier 1 with <= 1 write per row, no no-op rewrites):
   - Done: omit the hidden approximate-value counter for SQLite SUM/TOTAL/AVG over a bare STRICT INT/INTEGER argument. Retain __mv_fold_dirty and its partial index: integer SUM folds can overflow int64, while TOTAL/AVG's REAL accumulators need the existing 2**52 exactness guard. The guards mark a group dirty and recompute it with SQLite's native aggregate; non-STRICT, REAL, expression, DISTINCT, and multi-source cases keep their existing paths.
   - Audit the unchanged-row guards and comparison/collation guards for `typeof()`/affinity companions that a STRICT column type makes redundant (only where a guard is actually emitted today; none identified yet).
@@ -940,7 +940,6 @@ Open doubts from the README/GUIDE/CONTRIBUTING audit (verify each, then fix the 
 - [ ] **Reconcile TODO.md Bulk-Maintenance Stage Entries and STRICT Diagnostics Status**:
   - The "Bulk maintenance stage 3" and "stage 4" items appear twice (checked at lines near 291/296 and unchecked near 318/328), and stage 1 is unchecked although the harness landed.
   - "STRICT-aware diagnostics and drift" is unchecked although the code and `test_sqlite_strict_diagnostics.py` pass.
-  - Several items cite sections that no longer exist under that name ("columns we add and why" is now `GUIDE.md` "Columns and tables matview adds, and why"); fix the citations.
 - [ ] **Run the Executable Documentation in Docs-Only PRs**:
   - The `classify` step in `.github/workflows/ci.yml` treats `docs/internal-api.md` as docs-only, but `test_readme_examples.py` executes its Python examples, so a docs-only PR can skip them. Either run the docs test for every docs change or keep the executed documents out of the docs-only whitelist.
 - [ ] **Fix Stale CI and Makefile Comments**:
@@ -948,6 +947,20 @@ Open doubts from the README/GUIDE/CONTRIBUTING audit (verify each, then fix the 
 - [ ] **Verify `docs/research-ivm-strategies.md` Inventory and Prune `reviews/`**:
   - The inventory matrix is a snapshot of an old commit and its prototypes live outside the repository; re-verify or mark it as a historical snapshot.
   - The root `reviews/` directory (five old review files) looks stale; decide whether to keep it under `docs/` or delete it.
+- [ ] **Fix Code and Messages Found Wrong or Misleading by the GUIDE.md Rewrite Audit**:
+  - The SQLite performance note `sqlite_sum_total_avg_native_recompute_on_real` and the base-index recommendation `sqlite_native_sum_avg_group_recompute` are emitted for every single-table SQLite `SUM`/`TOTAL`/`AVG` view, including a `STRICT` `INTEGER NOT NULL` argument that can never be recomputed for a non-integer value (`planner.py` `_performance_notes`). Make them STRICT-aware; the GUIDE example no longer shows the note.
+  - `--apply` prints the recommendation notes (`NOTE [SQLITE_STRICT_RECOMMENDED] ...`) only for a `--view` file holding one view: the merged plan of several views has no `strategy_diagnostics` (`manager.py`, `cli.py` `_announce_recommendations`).
+  - Fallbacks without a diagnostic code (tier 2 `LEFT JOIN`, window functions with `PARTITION BY`) are not announced as a `MatviewDiagnosticWarning` at registration, only shown by `diff`; AGENTS.md says no fallback is silent.
+  - CLI messages still name the Python API: the `UNCLASSIFIED_FUNCTION_FULL_REFRESH` remedy (`MaterializedViewManager`), the `MYSQL_NO_TRUNCATE_TRIGGER` mitigation (`manager.bulk_changes()`), the performance note (`sqlite_without_rowid=False`), the remedies naming `recommended_base_indexes` and `accept_limitations`; and the `--repair` help text says "Atomically" while repair has no all-view atomicity.
+  - `--schema FILE --apply` runs its DDL statement by statement with no transaction (earlier statements stay committed on failure) and a failing statement is an uncaught traceback (exit 1); a failed or interrupted backfill and `--apply` of a `--no-populate` view (`BackfillInterruptedError`) are tracebacks with exit 1 rather than a message with a documented exit code.
+  - On MySQL, `COALESCE(GROUP_CONCAT(...), 'x')` and the equivalent `CASE` are typed `VARCHAR(191)` while a bare `GROUP_CONCAT` is `TEXT`; GUIDE.md now states the aggregate-typed rule for PostgreSQL only.
+  - `OPAQUE_AGGREGATE_FULL_REFRESH` is reachable only with a live connection that classified the function.
+- [ ] **Reconcile Stale TODO.md Statuses with GUIDE.md**:
+  - "Fix Pre-Existing SQLite Divergences Found by the Exact SUM/TOTAL/AVG Differential" still has an open parent checkbox although every sub-item is done.
+  - An open P0 entry says PostgreSQL `READ COMMITTED` full-recompute (`atomic_query_sync`) views can double rows under concurrent writers, while the code serializes those writers on one per-view lock row and GUIDE.md says so; one of the two is stale.
+  - "Canonical Group Keys on MySQL/MariaDB and SQLite" still lists collation-equal keys, which the closed "Group keys follow the grouped expression's collation" item fixed.
+  - The `READ COMMITTED` exclusion about an initially empty keyless tier 3 backing store (GUIDE.md "Concurrency and isolation") has no TODO.md entry of its own.
+- [ ] **Verify the Live-Server Claims of GUIDE.md**: the audit had no PostgreSQL, MySQL or MariaDB server. These statements rest on code, tests or recorded measurements only and are marked as such where they appear: deadlock rates and lock behaviour under each isolation level, the `bench_bulk.py` WITHOUT ROWID timings, the `work_mem` timing, the SQLite VAR/STDDEV group counts, the parsed-trigger memory figures, `pg_restore` resetting trigger modes, MariaDB `VAR_*`/`STDDEV_*` refusal shapes beyond the group-index one, plan-dependent PostgreSQL full-refresh results, the PostgreSQL recompute "after the lock statement" for `MIN`/`MAX` (the generated recompute is in-statement), and the SQLSTATEs raised at registration. Also reconcile the SQLite `VAR_*`/`STDDEV_*` error budget of the differential tests (GUIDE.md no longer documents it) with the no-tolerance rule of AGENTS.md.
 - [ ] **Decide on the Unused `FLOAT_EXACT_REFRESH` and `FLOAT_RELAXED_MAINTENANCE` Diagnostic Codes**:
   - `matview/diagnostics.py` defines both codes but nothing emits them on master; the floating-point strategy work that uses them is open, and `GUIDE.md` documents only what master emits (`ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`). Update the guide when that work lands.
 

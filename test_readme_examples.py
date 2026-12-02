@@ -48,6 +48,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import guide_diagnostics_catalog as guide_catalog  # noqa: E402  (verified examples of the diagnostics catalog)
+import render_guide_tables as guide_tables  # noqa: E402  (derives the generated tables of GUIDE.md)
+
 README = ROOT / "README.md"
 GUIDE = ROOT / "GUIDE.md"
 CONTRIBUTING = ROOT / "CONTRIBUTING.md"
@@ -700,6 +704,116 @@ class CliDocsAgree(unittest.TestCase):
         for name, code in re.findall(r"^(EXIT_[A-Z_]+) = (\d+)", cli, flags=re.MULTILINE):
             with self.subTest(constant=name):
                 self.assertRegex(guide, rf"\| {code} \|", f"GUIDE.md exit-code table lacks {code} ({name})")
+
+
+class GuideGeneratedTables(unittest.TestCase):
+    """Tables of GUIDE.md that are derived from the code cannot go stale.
+
+    ``scripts/render_guide_tables.py`` renders them (CLI options from ``--help``,
+    exit codes from ``matview/cli.py``, the tier names from the strategy enums,
+    the per-feature strategy by compiling a representative view for each engine
+    through the real CLI code path, the table of contents from the headings).
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = GUIDE.read_text(encoding="utf-8")
+        cls.blocks = {name: guide_tables.guide_block(cls.text, name) for name in guide_tables.RENDERERS}
+
+    def test_generated_blocks_match_the_code(self) -> None:
+        for name, render in guide_tables.RENDERERS.items():
+            with self.subTest(block=name):
+                self.assertIsNotNone(self.blocks[name], f"GUIDE.md lacks the generated block {name}")
+                self.assertEqual(
+                    self.blocks[name],
+                    render().rstrip("\n"),
+                    f"GUIDE.md block {name} is stale; regenerate with: python3 scripts/render_guide_tables.py --write",
+                )
+
+    def test_every_option_of_help_is_in_the_generated_table(self) -> None:
+        listed = {sig.split()[0] for sig, _ in guide_tables.cli_options()}
+        self.assertEqual(listed, set(re.findall(r"--[a-z][a-z-]*", guide_tables._help_text())) - {"--help"})
+
+    def test_feature_cells_react_to_the_compiler(self) -> None:
+        # Sensitivity: the renderer must tell the three tiers, a refusal and an
+        # unsupported shape apart, otherwise a stale table could pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            (cwd / "schema.sql").write_text(guide_tables.SCHEMA, encoding="utf-8")
+            cell = lambda sql, spec="sqlite:3.46": guide_tables.compile_cell(sql, spec, cwd)  # noqa: E731
+            self.assertEqual(cell("SELECT g, COUNT(*) AS n FROM t GROUP BY g"), "tier 1")
+            self.assertEqual(cell("SELECT id, SUM(x) OVER (PARTITION BY g) AS v FROM t"), "tier 2")
+            self.assertEqual(cell("SELECT id, x FROM t ORDER BY x LIMIT 5"), "tier 3")
+            self.assertEqual(cell("SELECT id, RANDOM() AS r FROM t"), "refused (`NONDETERMINISTIC_EXPR`)")
+            self.assertEqual(cell("SELECT g, SUM(f) AS v FROM t GROUP BY g", "postgres:17"), "refused (`ORDER_SENSITIVE_AGGREGATE_NOT_REPRODUCIBLE`)")
+            self.assertEqual(cell("SELECT 1 FROM nowhere"), "not supported")
+
+
+class GuideStructure(unittest.TestCase):
+    """The guide is organized: unique headings, a complete table of contents, one home per code."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = GUIDE.read_text(encoding="utf-8")
+        cls.headings = guide_tables.guide_headings(cls.text)
+
+    def test_headings_are_unique(self) -> None:
+        titles = [guide_tables.slug(title) for _, title in self.headings]
+        dupes = sorted({x for x in titles if titles.count(x) > 1})
+        self.assertEqual(dupes, [], f"GUIDE.md headings must be unique, so that every fact has one home: {dupes}")
+
+    def test_heading_levels_nest_and_stop_at_four(self) -> None:
+        self.assertEqual(self.headings[0][0], 1)
+        self.assertEqual(sum(1 for lvl, _ in self.headings if lvl == 1), 1)
+        previous = 1
+        for level, title in self.headings:
+            with self.subTest(heading=title):
+                self.assertLessEqual(level, 4)
+                self.assertLessEqual(level, previous + 1, f"heading {title!r} skips a level")
+            previous = level
+
+    def test_table_of_contents_lists_every_section(self) -> None:
+        toc = guide_tables.guide_block(self.text, "toc") or ""
+        for level, title in self.headings:
+            if level in (2, 3):
+                with self.subTest(heading=title):
+                    self.assertIn(f"[{title}](#{guide_tables.slug(title)})", toc)
+
+    def test_no_leftover_placeholders(self) -> None:
+        self.assertNotIn("@@", self.text)
+
+    def test_per_code_opt_in_table_is_the_engine_set(self) -> None:
+        from matview.engines import PER_CODE_OPT_IN_LIMITATIONS
+
+        start = self.text.index("### Per-code opt-ins that weaken the guarantee")
+        section = self.text[start : self.text.index("\n### ", start + 1)]
+        in_table = set(re.findall(r"^\| `([A-Z_]+)` \|", section, flags=re.MULTILINE))
+        self.assertEqual(in_table, set(PER_CODE_OPT_IN_LIMITATIONS))
+
+    def test_codes_named_in_the_guide_exist_and_every_code_is_catalogued(self) -> None:
+        emitted = set(guide_tables.emitted_codes())
+        catalog = guide_tables.guide_block(self.text, "diagnostics") or ""
+        catalogued = set(re.findall(r"^\| `([A-Z][A-Z0-9_]+)` \|", catalog, flags=re.MULTILINE))
+        self.assertEqual(catalogued, emitted, "the diagnostics catalog must list exactly the codes the compiler can emit")
+        body = re.sub(r"<!-- BEGIN GENERATED: dml-matrix -->.*?<!-- END GENERATED: dml-matrix -->", "", self.text, flags=re.S)
+        code_like = re.compile(r"FALLBACK|REFRESH|RECOMPUTE|REPRODUCIBLE|NO_TRIGGER|NO_TRUNCATE|NO_WINDOW|NO_STATEMENT|NONDETERMINISTIC|REQUIRES_GROUP|RECOMMENDED|PLAN_DEPENDENT|_MAINTENANCE")
+        for token in sorted(set(re.findall(r"`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)`", body))):
+            if code_like.search(token):
+                with self.subTest(code=token):
+                    self.assertIn(token, emitted, f"GUIDE.md names {token}, which the compiler does not emit")
+
+    def test_drift_statuses_are_the_ones_the_code_reports(self) -> None:
+        start = self.text.index("### Checking drift and repairing")
+        section = self.text[start : self.text.index("\n### ", start + 1)]
+        statuses = re.findall(r"^\| `([a-z_]+)` \|", section, flags=re.MULTILINE)
+        self.assertGreaterEqual(len(statuses), 10)
+        source = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "matview").rglob("*.py"))
+        for status in statuses:
+            with self.subTest(status=status):
+                self.assertRegex(source, rf"[\"']{status}[\"']", f"no code path reports the drift status {status}")
+
+    def test_diagnostics_catalog_examples_are_verified(self) -> None:
+        self.assertEqual(guide_catalog.verify(), [], "a catalog entry no longer emits its code")
 
 
 class MakefileCoverage(unittest.TestCase):

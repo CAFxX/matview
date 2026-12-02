@@ -57,7 +57,7 @@ offered at all, it is a separate, documented opt-in.
   It then repopulates the views from their sources in the same transaction. It
   helps only Python callers that use the manager's connection. On PostgreSQL
   the refresh races with concurrent writers (see `GUIDE.md`, "Concurrency
-  notes").
+  and isolation").
 
 ## Measurements
 
@@ -427,7 +427,7 @@ cannot remove it.
 On PostgreSQL it becomes unnecessary: statement-level maintenance is faster
 than the suspend-and-refresh path (PG 18 `agg`: 0.33–0.75 s against
 0.59–1.64 s), and that path carries the refresh-versus-concurrent-writer races
-listed in `GUIDE.md` ("Concurrency notes"). On PostgreSQL the context manager keeps its
+listed in `GUIDE.md` ("Concurrency and isolation"). On PostgreSQL the context manager keeps its
 transaction-ownership contract but no longer suspends or refreshes anything.
 
 On SQLite, MySQL and MariaDB it remains an optional, Python-only optimisation

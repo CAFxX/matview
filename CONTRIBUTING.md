@@ -215,6 +215,18 @@ workflows (`python3 test_readme_examples.py --print-matrix` regenerates them).
 The DML and trigger interaction matrix in `GUIDE.md` is generated and checked
 by `test_native_dml_interactions.py`.
 
+Every table of `GUIDE.md` that can be derived from the code is generated, so it
+cannot go stale: `scripts/render_guide_tables.py` renders the table of contents,
+the command-line options (from `--help`), the exit codes, the strategy tiers,
+the per-feature strategy of each engine (each row compiles a representative view
+through the real command line) and the diagnostics catalog (every entry in
+`scripts/guide_diagnostics_catalog.py` is compiled and must emit its code).
+`python3 scripts/render_guide_tables.py --write` rewrites the blocks after a
+change; the test fails when a block differs from the rendering. The test also
+requires unique headings, a complete table of contents, and that every
+diagnostic or limitation code the compiler can emit is in the catalog (add the
+entry, with an example that emits it, when you add a code).
+
 ## Documentation rules
 
 - `README.md` is user-facing only and short: what matview is and how to start.
