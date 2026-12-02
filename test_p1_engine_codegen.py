@@ -534,8 +534,14 @@ class TestSQLiteWithoutRowidAndReturning(unittest.TestCase):
         )
         plan_dist = generate_materialized_view(schemas, view_dist_sql, dialect=Dialect.SQLITE)
         self.assertTrue(len(plan_dist.auxiliary_table_ddls) > 0)
+        probe_ddls = [d for d in plan_dist.auxiliary_table_ddls if "probe_key" in d]
+        # The writer-probe table is keyed by `INTEGER PRIMARY KEY` (already its rowid, see below).
+        self.assertEqual(len(probe_ddls), 1)
+        self.assertIn("probe_key INTEGER PRIMARY KEY", probe_ddls[0])
+        self.assertNotIn("WITHOUT ROWID", probe_ddls[0])
         for aux_ddl in plan_dist.auxiliary_table_ddls:
-            self.assertIn("WITHOUT ROWID", aux_ddl)
+            if aux_ddl not in probe_ddls:
+                self.assertIn("WITHOUT ROWID", aux_ddl)
 
     def test_sqlite_single_pk_backing_tables_emit_without_rowid(self):
         """Single-column NOT NULL non-rowid-alias PK stores are WITHOUT ROWID (one b-tree per row instead of two);
@@ -4655,19 +4661,23 @@ class TestSQLiteWriterConnectionGuards(unittest.TestCase):
             "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
             dialect=Dialect.SQLITE,
         )
+        # The guards never read a pragma table-valued function: SQLite refuses
+        # it inside a trigger on a connection with trusted_schema OFF.
+        self.assertFalse(any("pragma_" in ddl.lower() for ddl in plan.trigger_ddls))
         guards = [
             ddl for ddl in plan.trigger_ddls
-            if "BEFORE " in ddl.upper() and "pragma_recursive_triggers" in ddl.lower()
+            if "BEFORE " in ddl.upper() and " ON T" in ddl.upper() and "FOR EACH ROW" in ddl.upper()
         ]
         self.assertEqual(len(guards), 2)
         for event in ("INSERT", "UPDATE"):
             matching = [ddl for ddl in guards if f"BEFORE {event} ON" in ddl.upper()]
             self.assertEqual(len(matching), 1, event)
-            self.assertIn("RAISE(ABORT", matching[0])
-            self.assertIn("configure_sqlite_connection", matching[0])
+        probes = [ddl for ddl in plan.trigger_ddls if "RAISE(ABORT" in ddl and "RAISE(IGNORE)" in ddl]
+        self.assertEqual(len(probes), 1)
+        self.assertIn("configure_sqlite_connection", probes[0])
         # DELETE never takes the REPLACE path, so it is not refused.
         self.assertFalse(any("BEFORE DELETE ON" in ddl.upper() for ddl in plan.trigger_ddls))
-        for suffix in ("_bi", "_bu"):
+        for suffix in ("_bi", "_bu", "_bp"):
             self.assertTrue(any(name.endswith(suffix) for name in plan.trigger_names), suffix)
 
 

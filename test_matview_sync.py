@@ -7593,7 +7593,10 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 # DISTINCT support is maintained in a reference-counted
                 # auxiliary table. Every retained key must have a positive
                 # count and must correspond exactly to one live (group, tag).
+                # (the always-empty SQLite writer-probe table is not DISTINCT support)
                 for aux_name in plan.auxiliary_table_names:
+                    if aux_name.startswith("__matview_wp_"):
+                        continue
                     aux_rows = conn.execute(
                         f"SELECT grp, __val, __ref_cnt FROM {aux_name}"
                     ).fetchall()
@@ -7833,6 +7836,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 aux = sorted(
                     tuple(r)
                     for a in plan.auxiliary_table_names
+                    if not a.startswith("__matview_wp_")  # the SQLite writer-probe table
                     for r in conn.execute(f"SELECT grp, __val, __ref_cnt FROM {a}")
                 )
                 return reader(), aux

@@ -3512,22 +3512,35 @@ class PlannerMixin(MixinHost):
                 },
             )
         emit_diagnostics(strategy_diagnostics)
+        aux_table_names = list(raw_plan.auxiliary_table_names)
+        aux_table_ddls = list(raw_plan.auxiliary_table_ddls)
+        final_trigger_ddls = list(pg_trigger_ddls)
+        final_trigger_names = list(raw_plan.trigger_names)
+        if self.dialect == Dialect.SQLITE:
+            # The writer guards of the source tables insert into this probe
+            # table; it and its trigger belong to the view like any other
+            # auxiliary object (created, rebuilt-empty and dropped with it).
+            probe_t, probe_ddl, probe_trg, probe_trg_ddl = self._sqlite_writer_probe_statements()
+            aux_table_names.append(probe_t)
+            aux_table_ddls.append(probe_ddl)
+            final_trigger_ddls.append(probe_trg_ddl)
+            final_trigger_names.append(probe_trg)
         return MaterializedViewPlan(
             dialect=raw_plan.dialect,
             strategy=raw_plan.strategy,
             view_spec=raw_plan.view_spec,
             backing_table_name=raw_plan.backing_table_name,
             backing_table_ddl=raw_plan.backing_table_ddl,
-            auxiliary_table_ddls=raw_plan.auxiliary_table_ddls,
+            auxiliary_table_ddls=aux_table_ddls,
             index_ddls=raw_plan.index_ddls,
             initial_populate_sqls=active_sqls,
-            trigger_ddls=pg_trigger_ddls,
+            trigger_ddls=final_trigger_ddls,
             readonly_trigger_ddls=raw_plan.readonly_trigger_ddls,
             user_columns=raw_plan.user_columns,
             reader_view_ddl=raw_plan.reader_view_ddl,
             incremental_backfill_spec=raw_plan.incremental_backfill_spec,
-            auxiliary_table_names=raw_plan.auxiliary_table_names,
-            trigger_names=raw_plan.trigger_names,
+            auxiliary_table_names=aux_table_names,
+            trigger_names=final_trigger_names,
             function_names=pg_function_names,
             limitations=raw_plan.limitations,
             object_prefix=raw_plan.object_prefix,

@@ -63,12 +63,12 @@ Register the view in a database (`--schema` creates the tables first; leave it o
 python3 matview_sync.py --db app.db --schema schema.sql --view views.sql --apply > /dev/null
 ```
 
-Write to the source table and read the view with any client (on SQLite, every writing connection sets `PRAGMA recursive_triggers = ON`, and `PRAGMA trusted_schema = ON` where it is off by default, as the `sqlite3` shell does, as below). It is always current:
+Write to the source table and read the view with any client (on SQLite, every writing connection sets `PRAGMA recursive_triggers = ON`, as below). It is always current:
 
 ```sh run
-sqlite3 app.db "PRAGMA trusted_schema = ON; PRAGMA recursive_triggers = ON; INSERT INTO orders VALUES (1, 10, 100, 'paid'), (2, 10, 50, 'paid'), (3, 20, 70, 'open')"
+sqlite3 app.db "PRAGMA recursive_triggers = ON; INSERT INTO orders VALUES (1, 10, 100, 'paid'), (2, 10, 50, 'paid'), (3, 20, 70, 'open')"
 sqlite3 app.db "SELECT * FROM customer_sales ORDER BY customer_id"
-sqlite3 app.db "PRAGMA trusted_schema = ON; PRAGMA recursive_triggers = ON; UPDATE orders SET status = 'paid' WHERE id = 3; DELETE FROM orders WHERE id = 2"
+sqlite3 app.db "PRAGMA recursive_triggers = ON; UPDATE orders SET status = 'paid' WHERE id = 3; DELETE FROM orders WHERE id = 2"
 sqlite3 app.db "SELECT * FROM customer_sales ORDER BY customer_id"
 ```
 

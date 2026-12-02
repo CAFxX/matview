@@ -823,6 +823,40 @@ class DialectEmitMixin(MixinHost):
             return None
         return mysql_read_committed_guard_sql(self.engine_version.major)
 
+    def _sqlite_writer_probe_table(self) -> str:
+        """Name of the view's always-empty SQLite writer-probe table."""
+        p = self.object_prefix if self.object_prefix else "__matview_"
+        return self._bounded_ident(f"{p}wp_", self.logical_view_name, "")
+
+    def _sqlite_writer_probe_statements(self) -> Tuple[str, str, str, str]:
+        """``(table, table DDL, trigger name, trigger DDL)`` of the SQLite
+        writer probe that the source-table ``BEFORE INSERT/UPDATE`` guards use
+        to refuse a connection with ``recursive_triggers`` OFF.
+
+        The probe reads no pragma: ``pragma_recursive_triggers`` is a virtual
+        table that SQLite refuses inside a trigger on a connection with
+        ``trusted_schema`` OFF (the ``sqlite3`` shell default). Instead a guard
+        inserts the sentinel row 0 into the (always empty) probe table. Its
+        ``BEFORE INSERT`` trigger inserts the sentinel row 1, which fires the
+        same trigger again only when recursive_triggers is ON (SQLite never
+        re-enters a trigger already on the stack otherwise); the nested firing
+        and the outer one both end in ``RAISE(IGNORE)``, so with the setting ON
+        nothing is ever stored and no write happens. With it OFF row 1 is
+        stored, the outer firing sees it and aborts the statement (which rolls
+        row 1 back). Neither a virtual table nor a function is involved.
+        """
+        p = self.object_prefix if self.object_prefix else "__matview_"
+        table = self._sqlite_writer_probe_table()
+        trigger = self._bounded_ident(f"{p}trg_", self.logical_view_name, "_bp")
+        table_ddl = f"CREATE TABLE {self._q(table)} (probe_key INTEGER PRIMARY KEY);"
+        trigger_ddl = render_procedural_sql(
+            "trigger_sqlite_recursion_probe",
+            trg_name=trigger,
+            q_probe_t=self._q(table),
+            message_literal="'matview: configure every SQLite writer connection with MaterializedViewManager.configure_sqlite_connection()'",
+        )
+        return table, table_ddl, trigger, trigger_ddl
+
     def _emit_dialect_triggers_for_table(
         self,
         view_name: str,
@@ -974,12 +1008,21 @@ class DialectEmitMixin(MixinHost):
             # (matview triggers write only matview tables), so a DELETE from an
             # unconfigured connection is maintained exactly; any nested
             # INSERT/UPDATE it causes on a source table hits that table's guard.
+            #
+            # The guards detect the setting with a recursion probe instead of
+            # reading ``pragma_recursive_triggers`` (see
+            # ``_sqlite_writer_probe_statements``): SQLite refuses that
+            # table-valued function inside a trigger on a connection whose
+            # ``trusted_schema`` is OFF (the ``sqlite3`` shell default), which
+            # would fail every write of even a correctly configured writer.
+            probe_t = self._q(self._sqlite_writer_probe_table())
             guard_triggers = [
                 render_procedural_sql(
                     "trigger_sqlite_before_guard",
                     trg_name=guard_name,
                     event=event,
                     q_base_t=q_base_t,
+                    q_probe_t=probe_t,
                 )
                 for guard_name, event in (
                     (t_bi_name, "INSERT"),
