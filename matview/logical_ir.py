@@ -43,6 +43,9 @@ class ColumnDef:
     # ``COLLATE utf8mb4_0900_ai_ci``, ...), upper-cased; None when none is declared
     # (the engine's default applies: BINARY on SQLite).
     collation: Optional[str] = None
+    # PostgreSQL 12+: True when the column (or any domain/array/range/multirange/
+    # composite field inside its type) uses a nondeterministic collation.
+    nondeterministic_collation: bool = False
 
     @property
     def effective_collation(self) -> Optional[str]:

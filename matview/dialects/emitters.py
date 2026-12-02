@@ -453,9 +453,13 @@ class DialectEmitMixin(MixinHost):
         if raw_plan.strategy == MaintenanceStrategy.ALGEBRAIC_DELTA:
             if self._alg_mode in ("single", "join", "union_all_agg"):
                 main_pk_cols = self._tier1_pk_cols()
+            elif self._alg_mode == "distinct":
+                dist_pks = getattr(self, "_distinct_pk_cols", ())
+                main_pk_cols = list(dist_pks) if dist_pks else self._tier1_pk_cols()
             elif self._alg_mode == "setop":
+                nnd_pks = getattr(self, "_pg_setop_nnd_pk_cols", ())
                 setop_pks = getattr(self, "_setop_pk_cols", ())
-                main_pk_cols = list(setop_pks) if setop_pks else ["__mv_pk"]
+                main_pk_cols = list(nnd_pks) if nnd_pks else (list(setop_pks) if setop_pks else ["__mv_pk"])
             elif self._alg_mode == "projection":
                 main_pk_cols = self._projection_pk_cols()
 
@@ -596,6 +600,11 @@ class DialectEmitMixin(MixinHost):
                         matched_clause = f"WHEN MATCHED THEN\n            UPDATE SET {', '.join(f'{self._q(c)} = __mv_src.{self._q(c)}' for c in non_pk_cols)}"
                     else:
                         matched_clause = "WHEN MATCHED THEN DO NOTHING"
+                    use_nnd_merge = (
+                        self._pg_use_native_nnd_key()
+                        or bool(getattr(self, "_pg_setop_uses_nnd", False))
+                        or bool(getattr(self, "_distinct_uses_pg_nnd", False))
+                    )
                     inc_stmts.append(
                         render_procedural_sql(
                             "backfill_offset_pg",
@@ -605,7 +614,17 @@ class DialectEmitMixin(MixinHost):
                             q_cols_csv=", ".join(q_cols),
                             aliased_inner=aliased_inner,
                             ord_tail=ord_tail,
-                            merge_on_csv=" AND ".join(f"__mv_dst.{self._q(c)} = __mv_src.{self._q(c)}" for c in tbl_pks),
+                            merge_on_csv=" AND ".join(
+                                (
+                                    self._pg_nnd_key_eq(
+                                        f"__mv_dst.{self._q(c)}",
+                                        self._pg_cast_if_array_expr(f"__mv_src.{self._q(c)}", c),
+                                    )
+                                    if use_nnd_merge
+                                    else f"__mv_dst.{self._q(c)} = __mv_src.{self._q(c)}"
+                                )
+                                for c in tbl_pks
+                            ),
                             matched_clause=matched_clause,
                             merge_vals_csv=", ".join(f"__mv_src.{self._q(c)}" for c in cols),
                         )

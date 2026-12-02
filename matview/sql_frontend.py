@@ -833,6 +833,314 @@ def _unquote_ident(
     return s
 
 
+PgQualifiedName = Tuple[Optional[str], str]
+
+_PG_NON_NAME_TOKENS = frozenset({
+    SQLGlotTokenType.L_PAREN, SQLGlotTokenType.R_PAREN, SQLGlotTokenType.L_BRACKET,
+    SQLGlotTokenType.R_BRACKET, SQLGlotTokenType.COMMA, SQLGlotTokenType.SEMICOLON,
+    SQLGlotTokenType.DOT, SQLGlotTokenType.EQ, SQLGlotTokenType.STRING,
+    SQLGlotTokenType.NUMBER, SQLGlotTokenType.COLLATE,
+})
+
+
+def _pg_tokens(sql: str) -> List[Any]:
+    try:
+        return list(_tokenize_sql(sql, read="postgres"))
+    except sqlglot.errors.SqlglotError:
+        return []
+
+
+def _pg_tok_is_name(tok: Any) -> bool:
+    return tok.token_type not in _PG_NON_NAME_TOKENS
+
+
+def _pg_tok_ident(tok: Any) -> str:
+    """Case-folded PostgreSQL identifier text (quoted identifiers keep their case)."""
+    return tok.text if tok.token_type == SQLGlotTokenType.IDENTIFIER else tok.text.lower()
+
+
+def _pg_qualified_name_at(toks: Sequence[Any], i: int) -> Tuple[Optional[PgQualifiedName], int]:
+    """``[schema.]name`` starting at token ``i``: ``((schema, name), next_i)``."""
+    parts: List[str] = []
+    while i < len(toks) and _pg_tok_is_name(toks[i]):
+        parts.append(_pg_tok_ident(toks[i]))
+        i += 1
+        if i < len(toks) and toks[i].token_type == SQLGlotTokenType.DOT:
+            i += 1
+            continue
+        break
+    if not parts:
+        return None, i
+    return ((parts[-2] if len(parts) >= 2 else None), parts[-1]), i
+
+
+def pg_collation_ref(raw_coll: str) -> Optional[PgQualifiedName]:
+    """The collation named by ``raw_coll`` (``ci``, ``"s"."Ci"``, ``COLLATE ci``)."""
+    toks = _pg_tokens(raw_coll or "")
+    i = 1 if toks and toks[0].token_type == SQLGlotTokenType.COLLATE else 0
+    name, j = _pg_qualified_name_at(toks, i)
+    return name if name is not None and j == len(toks) else None
+
+
+@dataclass(frozen=True)
+class PgTypeRef:
+    """A PostgreSQL column/cast type, read with the sqlglot tokenizer.
+
+    ``words`` is the upper-cased base type without schema, type modifiers or
+    array brackets (``TIMESTAMP WITH TIME ZONE``, ``NUMERIC``); ``name`` is
+    the (schema, name) of a single-word, possibly qualified, type name;
+    ``collation`` is the trailing ``COLLATE`` clause."""
+
+    words: str
+    name: Optional[PgQualifiedName]
+    collation: Optional[PgQualifiedName]
+
+
+def pg_type_ref(type_sql: str) -> Optional[PgTypeRef]:
+    return _pg_type_ref_from_tokens(_pg_tokens(type_sql or ""))
+
+
+def _pg_type_ref_from_tokens(toks: Sequence[Any]) -> Optional[PgTypeRef]:
+    if not toks:
+        return None
+    depth = 0
+    words: List[str] = []
+    name: Optional[PgQualifiedName] = None
+    collation: Optional[PgQualifiedName] = None
+    i = 0
+    while i < len(toks):
+        tt = toks[i].token_type
+        if tt in (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET):
+            depth += 1
+        elif tt in (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET):
+            depth -= 1
+        elif depth == 0 and tt == SQLGlotTokenType.COLLATE:
+            collation, _ = _pg_qualified_name_at(toks, i + 1)
+            break
+        elif depth == 0 and _pg_tok_is_name(toks[i]):
+            qn, j = _pg_qualified_name_at(toks, i)
+            if qn is not None:
+                if not words:
+                    name = qn
+                else:
+                    name = None
+                words.append(qn[1].upper() if qn[0] in (None, "pg_catalog") else f"{qn[0].upper()}.{qn[1].upper()}")
+                i = j
+                continue
+        i += 1
+    if not words:
+        return None
+    return PgTypeRef(words=" ".join(words), name=name, collation=collation)
+
+
+def _pg_parse_bool(raw: str) -> Optional[bool]:
+    """PostgreSQL ``parse_bool``: unique prefixes of true/false/yes/no, on/off, 1/0."""
+    v = raw.strip().lower()
+    if not v:
+        return None
+    if "true".startswith(v) or "yes".startswith(v) or v in ("on", "1"):
+        return True
+    if "false".startswith(v) or "no".startswith(v) or v in ("off", "of", "0"):
+        return False
+    return None
+
+
+def _pg_statement_tokens(schema_sql: str, _depth: int = 0) -> List[List[Any]]:
+    """Statements of PostgreSQL DDL as token lists. psql meta-command lines
+    (``\\connect``, ``\\restrict key``: no terminating semicolon) are dropped,
+    and the bodies of ``DO $$ ... $$`` blocks are read as statements too (the
+    common ``CREATE DOMAIN`` / ``CREATE TYPE`` idempotence idiom); inside a
+    block, a statement starts at its first ``CREATE``."""
+    lines = (schema_sql or "").split("\n")
+    cleaned = "\n".join("" if ln.lstrip().startswith("\\") else ln for ln in lines)
+    stmts: List[List[Any]] = [[]]
+    for tok in _pg_tokens(cleaned):
+        if tok.token_type == SQLGlotTokenType.SEMICOLON:
+            stmts.append([])
+        else:
+            stmts[-1].append(tok)
+    out: List[List[Any]] = []
+    for st in stmts:
+        if not st:
+            continue
+        out.append(st)
+        if _depth < 3 and st[0].text.upper() == "DO":
+            for tok in st:
+                if tok.token_type == SQLGlotTokenType.HEREDOC_STRING:
+                    text = tok.text
+                    tag_end = text.find("$", 1)
+                    if text.startswith("$") and tag_end > 0:
+                        tag = text[: tag_end + 1]
+                        body = text[len(tag):-len(tag)] if text.endswith(tag) and len(text) >= 2 * len(tag) else ""
+                        for inner in _pg_statement_tokens(body, _depth + 1):
+                            starts = [i for i, t in enumerate(inner) if t.token_type == SQLGlotTokenType.CREATE]
+                            if starts:
+                                out.append(inner[starts[0]:])
+    return out
+
+
+def _pg_paren_items(toks: Sequence[Any], i: int) -> Tuple[List[List[Any]], int]:
+    """Comma-separated items of the parenthesized list opening at token ``i``."""
+    items: List[List[Any]] = [[]]
+    depth = 0
+    while i < len(toks):
+        tt = toks[i].token_type
+        if tt in (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET):
+            depth += 1
+            if depth == 1:
+                i += 1
+                continue
+        elif tt in (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET):
+            depth -= 1
+            if depth == 0:
+                return [it for it in items if it], i + 1
+        elif tt == SQLGlotTokenType.COMMA and depth == 1:
+            items.append([])
+            i += 1
+            continue
+        if depth >= 1:
+            items[-1].append(toks[i])
+        i += 1
+    return [it for it in items if it], i
+
+
+def _pg_option_value(item: Sequence[Any]) -> Tuple[str, List[Any]]:
+    """``key = value`` (or a bare ``key``) of a CREATE COLLATION / RANGE option."""
+    key = item[0].text.lower() if item else ""
+    rest = list(item[1:])
+    if rest and rest[0].token_type == SQLGlotTokenType.EQ:
+        rest = rest[1:]
+    return key, rest
+
+
+def pg_offline_nondet_collations(schema_sql: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+    """Nondeterministic collations and the named types that carry one, from
+    offline PostgreSQL DDL, read with the sqlglot tokenizer.
+
+    Returns ``(collations, types)`` as ``schema.name`` plus the bare ``name``
+    for unqualified or ``public`` objects. Handles ``CREATE COLLATION ...
+    (deterministic = <bool>)`` and ``CREATE COLLATION ... FROM <collation>``,
+    domains (with or without ``AS``; an explicit ``COLLATE`` overrides the base
+    type's), composite types, and range types (``collation =``, or a subtype
+    that carries one) with their explicit or default multirange name."""
+    stmts = _pg_statement_tokens(schema_sql)
+    colls: Set[str] = set()
+    types: Set[str] = set()
+
+    def _names(qn: PgQualifiedName) -> List[str]:
+        ns, nm = qn
+        if ns is None:
+            # Created in the first search_path schema, normally public.
+            return [nm, f"public.{nm}"]
+        return [f"{ns}.{nm}", nm] if ns == "public" else [f"{ns}.{nm}"]
+
+    def _in(qn: Optional[PgQualifiedName], known: Set[str]) -> bool:
+        if qn is None:
+            return False
+        ns, nm = qn
+        return (f"{ns}.{nm}" if ns is not None else nm) in known
+
+    def _type_is_nondet(type_toks: Sequence[Any]) -> bool:
+        ref = _pg_type_ref_from_tokens(type_toks)
+        if ref is None:
+            return False
+        if ref.collation is not None:
+            return _in(ref.collation, colls)
+        return _in(ref.name, types)
+
+    parsed: List[Tuple[str, PgQualifiedName, Any]] = []
+    for st in stmts:
+        if len(st) < 3 or st[0].token_type != SQLGlotTokenType.CREATE:
+            continue
+        kind = st[1].text.upper()
+        i = 2
+        if kind == "COLLATION":
+            if [t.text.upper() for t in st[i:i + 3]] == ["IF", "NOT", "EXISTS"]:
+                i += 3
+            qn, i = _pg_qualified_name_at(st, i)
+            if qn is None or i >= len(st):
+                continue
+            if st[i].token_type == SQLGlotTokenType.FROM:
+                src, _ = _pg_qualified_name_at(st, i + 1)
+                parsed.append(("collation_from", qn, src))
+            elif st[i].token_type == SQLGlotTokenType.L_PAREN:
+                items, _ = _pg_paren_items(st, i)
+                det = True
+                for item in items:
+                    key, val = _pg_option_value(item)
+                    if key == "deterministic":
+                        b = _pg_parse_bool(val[0].text) if val else True
+                        det = True if b is None else b
+                if not det:
+                    for n in _names(qn):
+                        colls.add(n)
+        elif kind == "DOMAIN":
+            qn, i = _pg_qualified_name_at(st, i)
+            if qn is None:
+                continue
+            if i < len(st) and st[i].text.upper() == "AS":
+                i += 1
+            end = i
+            stop = {"DEFAULT", "CONSTRAINT", "NOT", "NULL", "CHECK"}
+            while end < len(st) and st[end].text.upper() not in stop:
+                end += 1
+            parsed.append(("domain", qn, st[i:end]))
+        elif kind == "TYPE":
+            qn, i = _pg_qualified_name_at(st, i)
+            if qn is None or i >= len(st) or st[i].text.upper() != "AS":
+                continue
+            i += 1
+            if i < len(st) and st[i].text.upper() == "RANGE":
+                items, _ = _pg_paren_items(st, i + 1)
+                opts = {key: val for key, val in (_pg_option_value(it) for it in items)}
+                parsed.append(("range", qn, opts))
+            elif i < len(st) and st[i].token_type == SQLGlotTokenType.L_PAREN:
+                items, _ = _pg_paren_items(st, i)
+                parsed.append(("composite", qn, [it[1:] for it in items if len(it) >= 2]))
+
+    # Fixed point: domains, composites and ranges may nest one another, and a
+    # collation may be copied FROM another one.
+    changed = True
+    while changed:
+        changed = False
+        for kind, qn, payload in parsed:
+            target = colls if kind == "collation_from" else types
+            if _in(qn, target):
+                continue
+            if kind == "collation_from":
+                nd = _in(payload, colls)
+            elif kind == "domain":
+                nd = _type_is_nondet(payload)
+            elif kind == "composite":
+                nd = any(_type_is_nondet(attr) for attr in payload)
+            else:
+                coll_v = payload.get("collation")
+                if coll_v:
+                    coll_qn, _ = _pg_qualified_name_at(coll_v, 0)
+                    nd = _in(coll_qn, colls)
+                else:
+                    nd = _type_is_nondet(payload.get("subtype") or [])
+            if not nd:
+                continue
+            for n in _names(qn):
+                target.add(n)
+            if kind == "range":
+                mr_v = payload.get("multirange_type_name")
+                mr_qn: Optional[PgQualifiedName] = None
+                if mr_v:
+                    mr_qn, _ = _pg_qualified_name_at(mr_v, 0)
+                    if mr_qn is not None and mr_qn[0] is None:
+                        mr_qn = (qn[0], mr_qn[1])
+                else:
+                    base = qn[1]
+                    mr_qn = (qn[0], base.replace("range", "multirange", 1) if "range" in base else f"{base}_multirange")
+                if mr_qn is not None:
+                    for n in _names(mr_qn):
+                        types.add(n)
+            changed = True
+    return frozenset(colls), frozenset(types)
+
+
 def _sanitize_ident(raw: str) -> str:
     cleaned = "".join(c if (c.isalnum() or c == "_") else "_" for c in raw.strip())
     return cleaned.strip("_") or "col"

@@ -1357,41 +1357,705 @@ def test_concurrent_writers_of_equal_keys_that_print_differently(make_env, kind:
     _check_key_groups(env, kind, "concurrent writers of one group")
 
 
-def test_nondeterministic_collation_keys_are_refused_at_registration(make_env) -> None:
-    """Under a nondeterministic collation 'A' = 'a': no stored value or
-    canonical text identifies the group. Registration refuses (0A000) a view
-    that groups, deduplicates or takes MIN/MAX over such a column or
-    collation; views not mentioning one, and projections, are maintained."""
+def test_nondeterministic_collation_views_are_maintained_incrementally(make_env) -> None:
+    """PostgreSQL 15+: views using a nondeterministic ICU collation ('A' = 'a')
+    in GROUP BY, SELECT DISTINCT, MIN/MAX, explicit COLLATE expressions,
+    COUNT(DISTINCT), Tier 2 STRING_AGG / window PARTITION BY, JOIN, UNION /
+    INTERSECT / EXCEPT, UNION ALL + GROUP BY, multi-column keys with NULLs,
+    NOT NULL keys, schema-qualified mixed-case collations, and WHERE-only
+    filters are all maintained incrementally and exactly — with surviving
+    representative refresh (no ghost 'A' after 'A' is deleted), rollback
+    exactness, and incremental backfill."""
+    from matview import Dialect, MaintenanceStrategy, generate_materialized_view
+
     env = make_env(views=[], seed=False, schema_sql=[
         "CREATE COLLATION IF NOT EXISTS mv_test_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
-        "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci, d TEXT, v INT)",
+        'CREATE COLLATION IF NOT EXISTS "MyMixedCI" (provider = icu, locale = \'und-u-ks-level2\', deterministic = false)',
+        # Accent- and case-insensitive: 'e' = 'E' = 'é', 'ss' = 'ß'.
+        "CREATE COLLATION IF NOT EXISTS mv_test_ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+        "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci, d TEXT, g INT, v INT, cm TEXT COLLATE \"MyMixedCI\", "
+        "a TEXT COLLATE mv_test_ai)",
+        "CREATE TABLE tc2 (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci, w INT)",
+        "CREATE TABLE tc_nn (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci NOT NULL, v INT)",
+        # NUMERIC keys are equal but print differently too (1.0 = 1.00).
+        "CREATE TABLE tn (id INT PRIMARY KEY, n NUMERIC, v INT)",
     ])
-    env.execute("INSERT INTO tc VALUES (1, 'A', 'A', 1), (2, 'a', 'a', 2)")
+    env.execute(
+        "INSERT INTO tc VALUES "
+        "(1, 'A', 'A', 1, 10, 'X'), "
+        "(2, 'a', 'a', 1, 20, 'x'), "
+        "(3, NULL, 'z', 1, 30, NULL), "
+        "(4, 'A', 'B', NULL, 40, 'Y'), "
+        "(5, 'a', 'b', NULL, 50, 'y'), "
+        "(6, NULL, 'n', NULL, 60, NULL)"
+    )
+    env.execute("INSERT INTO tc2 VALUES (1, 'a', 100), (2, 'B', 200), (3, NULL, 300)")
+    env.execute("INSERT INTO tc_nn VALUES (1, 'A', 10), (2, 'a', 20)")
+    env.execute("UPDATE tc SET a = CASE id WHEN 1 THEN 'é' WHEN 2 THEN 'E' WHEN 4 THEN 'ß' WHEN 5 THEN 'SS' END")
+    env.execute("INSERT INTO tn VALUES (1, 1.0, 1), (2, 1.00, 2), (3, NULL, 3)")
     env.commit()
-    refused = [
-        ViewDef("vc_grp", "SELECT c, COUNT(*) AS n FROM tc GROUP BY c"),
+
+    expected_strategies = {
+        "vc_grp": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_dst": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_max": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_coll": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_str": MaintenanceStrategy.GROUP_SCOPED_DELTA,
+        "vc_cdist": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_det_grp_cdist": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_win": MaintenanceStrategy.GROUP_SCOPED_DELTA,
+        "vc_where": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_join": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_union": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_inter": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_exc": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_uall_agg": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_comp_key": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_hidden": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_override_c": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_mixed": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_nn": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vd_grp": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_proj": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vc_dep": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "va_grp": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "va_dep": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "va_dst": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "va_max": MaintenanceStrategy.ALGEBRAIC_DELTA,
+        "vn_dep": MaintenanceStrategy.ALGEBRAIC_DELTA,
+    }
+    views = [
+        ViewDef("vc_grp", "SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c"),
         ViewDef("vc_dst", "SELECT DISTINCT c FROM tc"),
-        ViewDef("vc_max", "SELECT v, MAX(c) AS m FROM tc GROUP BY v"),
+        ViewDef("vc_max", "SELECT g, MAX(c) AS mx, MIN(c) AS mn FROM tc GROUP BY g"),
         ViewDef("vc_coll", "SELECT d COLLATE mv_test_ci AS d2, COUNT(*) AS n FROM tc GROUP BY d COLLATE mv_test_ci"),
-        ViewDef("vc_str", "SELECT c, STRING_AGG(d, ',' ORDER BY d) AS a FROM tc GROUP BY c"),
-    ]
-    for vd in refused:
-        with pytest.raises(Exception) as excinfo:
-            env.register(vd)
-        env.conn.rollback()
-        assert _pgcode(excinfo.value) == "0A000", (vd.name, repr(excinfo.value))
-        assert "mv_test_ci" in str(excinfo.value), (vd.name, str(excinfo.value))
-    allowed = [
+        ViewDef("vc_str", "SELECT c, STRING_AGG(d, ',' ORDER BY id) AS a FROM tc GROUP BY c"),
+        ViewDef("vc_cdist", "SELECT c, COUNT(DISTINCT d COLLATE mv_test_ci) AS dc FROM tc GROUP BY c"),
+        ViewDef("vc_det_grp_cdist", "SELECT g, COUNT(DISTINCT c) AS dc FROM tc GROUP BY g"),
+        ViewDef("vc_win", "SELECT id, c, SUM(v) OVER (PARTITION BY c) AS sv FROM tc"),
+        ViewDef("vc_where", "SELECT d, COUNT(*) AS n FROM tc WHERE c = 'a' GROUP BY d"),
+        ViewDef("vc_join", "SELECT tc.c, COUNT(*) AS n, SUM(tc.v + tc2.w) AS s FROM tc JOIN tc2 ON tc.id = tc2.id GROUP BY tc.c"),
+        ViewDef("vc_union", "SELECT c FROM tc UNION SELECT c FROM tc2"),
+        ViewDef("vc_inter", "SELECT c FROM tc INTERSECT SELECT c FROM tc2"),
+        ViewDef("vc_exc", "SELECT c FROM tc EXCEPT SELECT c FROM tc2"),
+        ViewDef("vc_uall_agg", "SELECT c, COUNT(*) AS n, SUM(v) AS s FROM (SELECT c, v FROM tc UNION ALL SELECT c, w AS v FROM tc2) AS u GROUP BY c"),
+        ViewDef("vc_comp_key", "SELECT c, g, COUNT(*) AS n FROM tc GROUP BY c, g"),
+        ViewDef("vc_hidden", "SELECT COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c"),
+        ViewDef("vc_override_c", 'SELECT c COLLATE "C" AS c_bin, COUNT(*) AS n FROM tc GROUP BY c COLLATE "C"'),
+        ViewDef("vc_mixed", "SELECT cm, COUNT(*) AS n FROM tc GROUP BY cm"),
+        ViewDef("vc_nn", "SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc_nn GROUP BY c"),
         ViewDef("vd_grp", "SELECT d, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY d"),
         ViewDef("vc_proj", "SELECT id, c, v FROM tc WHERE v > 0"),
+        # Grouped expressions over a key that can be spelled differently are not
+        # determined by the key: they must come from the same member row.
+        ViewDef("vc_dep", 'SELECT c, c COLLATE "C" AS cb, length(c) AS l, COUNT(*) AS n FROM tc GROUP BY c'),
+        ViewDef("va_grp", "SELECT a, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY a"),
+        ViewDef("va_dep", 'SELECT a, a COLLATE "C" AS ab, octet_length(a) AS ol, COUNT(*) AS n FROM tc GROUP BY a'),
+        ViewDef("va_dst", "SELECT DISTINCT a, g FROM tc"),
+        ViewDef("va_max", "SELECT g, MAX(a) AS mx FROM tc GROUP BY g"),
+        ViewDef("vn_dep", "SELECT n, n::TEXT AS nt, COUNT(*) AS k FROM tn GROUP BY n"),
     ]
-    env.views = allowed
-    for vd in allowed:
-        env.register(vd)
-    env.execute("INSERT INTO tc VALUES (3, 'B', 'b', 3)")
-    env.execute("UPDATE tc SET c = 'b', d = 'B' WHERE id = 1")
+    # Live view and MV may show different members of a group: SQL leaves the
+    # spelling open, but it must be one some current member row has (checked
+    # byte-exactly), and the columns derived from it must agree with it.
+    member_sql = {
+        "c": "SELECT c FROM tc", "a": "SELECT a FROM tc", "cm": "SELECT cm FROM tc", "d": "SELECT d FROM tc",
+        "cn": "SELECT c FROM tc_nn", "cu": "SELECT c FROM tc UNION ALL SELECT c FROM tc2",
+        "n": "SELECT n FROM tn",
+    }
+    spelled = {
+        "vc_grp": [("c", "c")], "vc_dst": [("c", "c")], "vc_max": [("mx", "c"), ("mn", "c")],
+        "vc_str": [("c", "c")], "vc_cdist": [("c", "c")], "vc_join": [("c", "c")], "vc_coll": [("d2", "d")],
+        "vc_union": [("c", "cu")], "vc_inter": [("c", "cu")], "vc_exc": [("c", "c")],
+        "vc_uall_agg": [("c", "cu")], "vc_comp_key": [("c", "c")], "vc_mixed": [("cm", "cm")],
+        "vc_nn": [("c", "cn")], "vc_dep": [("c", "c")], "va_grp": [("a", "a")], "va_dep": [("a", "a")],
+        "va_dst": [("a", "a")], "va_max": [("mx", "a")], "vn_dep": [("n", "n")],
+    }
+    derived = {
+        "vc_dep": 'cb IS DISTINCT FROM (c COLLATE "C") OR l IS DISTINCT FROM length(c)',
+        "va_dep": 'ab IS DISTINCT FROM (a COLLATE "C") OR ol IS DISTINCT FROM octet_length(a)',
+        "vn_dep": "nt IS DISTINCT FROM n::TEXT",
+    }
+    env.views = views
+    for vd in views:
+        plan = env.register(vd)
+        assert plan.strategy == expected_strategies[vd.name], (vd.name, plan.strategy)
+        if vd.name in ("vc_grp", "vc_dst", "vc_coll", "vc_cdist", "vc_join", "vc_union", "vc_inter", "vc_exc", "vc_uall_agg", "vc_comp_key", "vc_hidden", "vc_mixed"):
+            assert "UNIQUE NULLS NOT DISTINCT" in plan.backing_table_ddl, (vd.name, plan.backing_table_ddl)
+            assert "__mv_pk" not in plan.backing_table_ddl, (vd.name, plan.backing_table_ddl)
+        elif vd.name in ("vc_where", "vc_override_c"):
+            assert "UNIQUE NULLS NOT DISTINCT" not in plan.backing_table_ddl, (vd.name, plan.backing_table_ddl)
+
+    def _check_sql_exact(label: str) -> None:
+        cur = env.conn.cursor()
+        for vd in views:
+            cur.execute(f"SELECT COUNT(*) FROM {vd.name}")
+            n_mv = cur.fetchone()[0]
+            cur.execute(f"SELECT COUNT(*) FROM ({vd.select}) AS __q")
+            n_q = cur.fetchone()[0]
+            assert n_mv == n_q, f"{label} {vd.name}: row count {n_mv} != {n_q}"
+            cur.execute(
+                f"(SELECT * FROM {vd.name} EXCEPT ALL ({vd.select})) "
+                f"UNION ALL (({vd.select}) EXCEPT ALL SELECT * FROM {vd.name})"
+            )
+            diff = cur.fetchall()
+            assert diff == [], f"{label} {vd.name}: symmetric diff {diff}"
+            for col, members in spelled.get(vd.name, ()):
+                cur.execute(
+                    f"SELECT {col}::TEXT FROM {vd.name} AS __m WHERE {col} IS NOT NULL AND NOT EXISTS ("
+                    f"SELECT 1 FROM ({member_sql[members]}) AS __r(x) "
+                    f'WHERE __r.x::TEXT COLLATE "C" = __m.{col}::TEXT COLLATE "C")'
+                )
+                ghosts = cur.fetchall()
+                assert ghosts == [], f"{label} {vd.name}.{col}: spelling no member has {ghosts}"
+            if vd.name in derived:
+                cur.execute(f"SELECT * FROM {vd.name} WHERE {derived[vd.name]}")
+                bad = cur.fetchall()
+                assert bad == [], f"{label} {vd.name}: derived columns disagree with the key {bad}"
+        env.conn.commit()
+
+    _check_sql_exact("initial")
+    # Explicit deterministic COLLATE "C" override must keep 'A' and 'a' as two separate groups.
+    cur = env.conn.cursor()
+    cur.execute("SELECT c_bin, n FROM vc_override_c WHERE c_bin IS NOT NULL ORDER BY c_bin COLLATE \"C\"")
+    assert cur.fetchall() == [("A", 2), ("a", 2)]
+    env.conn.commit()
+
+    # Delete all uppercase 'A' rows from tc and tc_nn -> surviving 'a' MUST replace 'A'
+    # (no ghost representative 'A' left in backing tables).
+    env.execute("DELETE FROM tc WHERE id IN (1, 4)")
+    env.execute("DELETE FROM tc_nn WHERE id = 1")
     env.commit()
-    env.check("views without a nondeterministic key")
+    _check_sql_exact("after delete A rows")
+    for vname in ("vc_grp", "vc_dst", "vc_nn", "vc_union"):
+        cur.execute(f"SELECT c FROM {vname} WHERE c = 'a'")
+        vals = [r[0] for r in cur.fetchall()]
+        assert vals == ["a"], f"{vname}: expected exact surviving representative ['a'], got {vals}"
+    env.conn.commit()
+
+    # One statement inserting several spellings of a NEW group (one backing row,
+    # with the key and its derived columns taken from one member), then every
+    # member re-spelled, then the stored spelling's rows deleted.
+    env.execute(
+        "INSERT INTO tc VALUES (10, 'Q', 'q', 3, 1, 'Q', 'ö'), (11, 'q', 'Q', 3, 2, 'q', 'O'), "
+        "(12, 'Q', 'x', 3, 3, 'q', 'Ó')"
+    )
+    env.execute("INSERT INTO tn VALUES (4, 2.0, 1), (5, 2.000, 1), (6, 2.00, 1)")
+    env.commit()
+    _check_sql_exact("new groups spelled several ways in one statement")
+    env.execute("UPDATE tc SET c = lower(c), a = upper(a) || '' WHERE id >= 10")
+    env.execute("UPDATE tn SET n = n + 0.0000 WHERE id >= 4")
+    env.commit()
+    _check_sql_exact("every member re-spelled")
+    env.execute("DELETE FROM tc WHERE id IN (10, 12)")
+    env.execute("DELETE FROM tn WHERE id IN (1, 4)")
+    env.commit()
+    _check_sql_exact("stored spellings deleted")
+
+    # Multi-row inserts, updates across groups / NULLs, rollback, and delete all.
+    env.execute("INSERT INTO tc VALUES (7, 'A', 'A', 1, 70, 'X'), (8, 'b', 'B', 2, 80, 'z'), (9, NULL, 'k', NULL, 90, NULL)")
+    env.execute("UPDATE tc SET c = 'B', d = 'b', g = 2 WHERE id = 3")
+    env.execute("UPDATE tc2 SET c = 'A' WHERE id = 2")
+    env.commit()
+    _check_sql_exact("after inserts and updates")
+
+    env.execute("UPDATE tc SET c = 'Z' WHERE id = 2")
+    env.execute("DELETE FROM tc WHERE id = 6")
+    env.conn.rollback()
+    _check_sql_exact("after rollback")
+
+    env.execute("DELETE FROM tc WHERE id IN (2, 5, 6, 9)")
+    env.execute("DELETE FROM tc2 WHERE id = 3")
+    env.commit()
+    _check_sql_exact("after partial deletes including NULL groups")
+
+    # Incremental backfill on nondeterministic-collation table (both pk_range_fold MERGE and offset_batch).
+    env.manager.register_view(
+        "CREATE VIEW vc_bf AS SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c;",
+        incremental_backfill=True,
+        batch_size=2,
+    )
+    env.commit()
+    cur.execute(
+        "(SELECT * FROM vc_bf EXCEPT ALL (SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c)) "
+        "UNION ALL ((SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c) EXCEPT ALL SELECT * FROM vc_bf)"
+    )
+    assert cur.fetchall() == []
+    env.conn.commit()
+
+    env.execute("DELETE FROM tc")
+    env.execute("DELETE FROM tc2")
+    env.execute("DELETE FROM tc_nn")
+    env.commit()
+    _check_sql_exact("after empty")
+
+    # Offline plan compiled WITHOUT nondeterministic collation metadata (using __mv_pk /
+    # _pg_key_text_fn) MUST still fail closed with 0A000 via pg_collation_for when run
+    # against the live database, whereas a WHERE-only filter plan MUST NOT falsely refuse.
+    offline_schema = "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT, d TEXT, g INT, v INT);"
+    p_unaware_key = generate_materialized_view(
+        offline_schema,
+        "CREATE VIEW vc_unaware AS SELECT c, COUNT(*) AS n FROM tc GROUP BY c;",
+        dialect=Dialect.POSTGRES,
+    )
+    guards_key = [d for d in p_unaware_key.trigger_ddls if d.startswith("DO $mv_coll$")]
+    assert len(guards_key) == 1
+    with pytest.raises(Exception) as exc_u:
+        cur.execute(guards_key[0])
+    env.conn.rollback()
+    assert _pgcode(exc_u.value) == "0A000", repr(exc_u.value)
+    assert "mv_test_ci" in str(exc_u.value)
+
+    p_unaware_where = generate_materialized_view(
+        offline_schema,
+        "CREATE VIEW vc_unaware_w AS SELECT d, COUNT(*) AS n FROM tc WHERE c = 'a' GROUP BY d;",
+        dialect=Dialect.POSTGRES,
+    )
+    guards_w = [d for d in p_unaware_where.trigger_ddls if d.startswith("DO $mv_coll$")]
+    assert len(guards_w) == 1
+    cur.execute(guards_w[0])
+    env.conn.commit()
+
+
+def test_nondeterministic_collation_single_row_cost_is_index_bound(make_env) -> None:
+    """Nondeterministic-collation keys are matched NULL-safely; ``IS NOT
+    DISTINCT FROM`` alone is never index-usable, so every single-row statement
+    would scan the whole backing/auxiliary table (and, refreshing a deleted
+    spelling, the source table). Server-side row counters (see
+    _per_statement_rows): rows read by sequential scans stay far below one
+    table's worth (8000 source rows, 2000 groups), for the shapes that match
+    backing rows by a nullable nondeterministic key."""
+    env = make_env(views=[], seed=False, schema_sql=[
+        "CREATE COLLATION IF NOT EXISTS mv_test_ci_cost (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE tq (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci_cost, g INT, v INT)",
+        "CREATE INDEX ON tq (c)",
+        "CREATE TABLE tq2 (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci_cost)",
+        "CREATE INDEX ON tq2 (c)",
+    ])
+    env.execute(
+        "INSERT INTO tq SELECT i, CASE WHEN i % 997 = 0 THEN NULL WHEN i % 2 = 0 THEN 'k' ELSE 'K' END || (i % 2000), "
+        "i % 50, i FROM generate_series(1, 8000) i"
+    )
+    env.execute("INSERT INTO tq2 SELECT i, 'k' || (i % 2000) FROM generate_series(1, 4000) i")
+    env.commit()
+    views = [
+        ViewDef("vq_grp", "SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tq GROUP BY c"),
+        ViewDef("vq_dep", 'SELECT c, c COLLATE "C" AS cb, COUNT(*) AS n FROM tq GROUP BY c'),
+        ViewDef("vq_dst", "SELECT DISTINCT c FROM tq"),
+        ViewDef("vq_cd", "SELECT c, COUNT(DISTINCT v) AS dv FROM tq GROUP BY c"),
+        ViewDef("vq_un", "SELECT c FROM tq UNION SELECT c FROM tq2"),
+    ]
+    stmts = (
+        "INSERT INTO tq (id, c, g, v) VALUES (100000 + %1$s, 'K' || (%1$s * 7 %% 2000), 1, 1)",
+        "UPDATE tq SET v = v + 1 WHERE id = %1$s * 13",
+        "DELETE FROM tq WHERE id = %1$s * 17",
+    )
+    results = {}
+    for view in views:
+        env.views = [view]
+        env.register(view)
+        env.execute("ANALYZE")
+        env.commit()
+        results[view.name] = [_per_statement_rows(env, sql, 100) for sql in stmts]
+        env.check(f"after measuring {view.name}")
+        env.manager.drop_view(view.name)
+        env.commit()
+    print(f"nondeterministic-collation single-row rows/stmt (ins, upd, del): {results}")
+    for name, costs in results.items():
+        for sql, c in zip(stmts, costs):
+            # A scan of any maintained table reads >= 2000 rows per statement;
+            # what remains is the statement's own transition/staging rows.
+            assert c["seq_tup_read"] < 100, (name, sql, c)
+
+
+@pytest.mark.parametrize(
+    "vname,select_sql",
+    [
+        ("vc_alg", "SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c"),
+        ("vc_t2", "SELECT c, STRING_AGG(d, ',' ORDER BY id) AS a FROM tc GROUP BY c"),
+    ],
+)
+def test_nondeterministic_collation_concurrent_writers(make_env, vname: str, select_sql: str) -> None:
+    """READ COMMITTED: Session A inserts 'A' and stays open; Session B inserts
+    'a' (same group under nondeterministic ICU collation). B must wait on A's
+    lock (UNIQUE NULLS NOT DISTINCT backing row for Tier 1, hash_record_extended
+    group-lock bucket for Tier 2), then both commit into one exact group."""
+    env = make_env(views=[], seed=False, schema_sql=[
+        "CREATE COLLATION IF NOT EXISTS mv_test_ci_conc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci_conc, d TEXT, v INT)",
+    ])
+    env.views = [ViewDef(vname, select_sql)]
+    env.register(env.views[0])
+    env.execute("INSERT INTO tc VALUES (1, 'A', 'init', 1)")
+    env.commit()
+
+    a, b, monitor = env.connect(), env.connect(), env.connect()
+    sid_a, sid_b = _session_id(env, a), _session_id(env, b)
+    ca = a.cursor()
+    ca.execute("INSERT INTO tc VALUES (10, 'A', 'fromA', 10)")
+    worker = _Worker(b, ["INSERT INTO tc VALUES (11, 'a', 'fromB', 20)"]).start()
+    try:
+        _wait_for(lambda: _row_lock_waiting(env, monitor, sid_b, sid_a), worker.done, "B waits for A's nondet-collation group lock")
+    finally:
+        a.commit()
+        worker.join()
+    if worker.error is not None:
+        raise worker.error
+    cur = env.conn.cursor()
+    cur.execute(f"SELECT COUNT(*) FROM {vname}")
+    assert cur.fetchone()[0] == 1
+    cur.execute(
+        f"(SELECT * FROM {vname} EXCEPT ALL ({select_sql})) "
+        f"UNION ALL (({select_sql}) EXCEPT ALL SELECT * FROM {vname})"
+    )
+    assert cur.fetchall() == []
+    env.conn.commit()
+
+
+def test_bulk_delete_of_several_spellings_refreshes_the_stored_one(make_env) -> None:
+    """One statement deleting the stored spelling's row AND other rows of the
+    same group (all spelled differently) must still refresh the stored key and
+    the columns derived from it: the surviving member's spelling is shown, for
+    a nondeterministic text key and for an unconstrained NUMERIC key (1.0 =
+    1.00 = 1.000). The delta rows are windowed to one member per group for the
+    upsert; the spellings that leave the group are still read per row. Rows are
+    inserted in descending id order and deleted through an index scan, so the
+    first deleted row is not the one that supplied the stored spelling."""
+    env = make_env(views=[], seed=False, schema_sql=[
+        "CREATE COLLATION IF NOT EXISTS mv_test_ci_bulk (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE tb (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci_bulk, n NUMERIC)",
+    ])
+    env.views = [
+        ViewDef("vb_c", 'SELECT c, c COLLATE "C" AS cb, COUNT(*) AS k FROM tb GROUP BY c'),
+        ViewDef("vb_n", "SELECT n, n::TEXT AS nt, COUNT(*) AS k FROM tb GROUP BY n"),
+    ]
+    for vd in env.views:
+        env.register(vd)
+    spellings = ["abc", "abC", "aBc", "aBC", "Abc", "AbC", "ABc", "ABC"]
+    scales = ["1.0", "1.00", "1.000", "1.0000", "1.00000", "1.000000", "1.0000000", "1.00000000"]
+    cur = env.conn.cursor()
+    for shift in (0, 3, 5):
+        env.execute("DELETE FROM tb")
+        env.execute(
+            "INSERT INTO tb SELECT i, (ARRAY['" + "','".join(spellings) + f"'])[1 + (i + {shift}) % 8], "
+            "(ARRAY['" + "','".join(scales) + f"'])[1 + (i + {shift}) % 8]::NUMERIC FROM generate_series(24, 1, -1) i"
+        )
+        env.commit()
+        cur.execute("SELECT c, n::TEXT FROM vb_c, vb_n")
+        stored_c, stored_n = cur.fetchone()
+        cur.execute(
+            'SELECT id, c COLLATE "C", n::TEXT FROM tb WHERE c COLLATE "C" <> %s AND n::TEXT <> %s ORDER BY id DESC LIMIT 1',
+            (stored_c, stored_n),
+        )
+        survivor, keep_c, keep_n = cur.fetchone()
+        env.execute("SET LOCAL enable_seqscan = off")
+        env.execute("SET LOCAL enable_bitmapscan = off")
+        cur.execute("DELETE FROM tb WHERE id = ANY(%s)", ([i for i in range(1, 25) if i != survivor],))
+        env.commit()
+        env.check(f"after deleting the stored spellings (shift {shift})")
+        cur.execute("SELECT c, cb FROM vb_c")
+        assert cur.fetchall() == [(keep_c, keep_c)], (shift, keep_c)
+        cur.execute("SELECT n::TEXT, nt FROM vb_n")
+        assert cur.fetchall() == [(keep_n, keep_n)], (shift, keep_n)
+        env.conn.commit()
+
+
+def test_nondeterministic_collation_concurrent_respelling(make_env) -> None:
+    """READ COMMITTED, independent connections: A inserts 'a' into the group
+    {'A'} and stays open; B deletes the only 'A' row, which supplied the
+    stored spelling. B must wait for A on the group's backing row, and after
+    both commit every view shows a spelling a current member has ('a'), with
+    the columns derived from it agreeing (no ghost 'A' read through B's
+    statement snapshot taken before A committed)."""
+    env = make_env(views=[], seed=False, schema_sql=[
+        "CREATE COLLATION IF NOT EXISTS mv_test_ci_resp (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT COLLATE mv_test_ci_resp, v INT)",
+    ])
+    env.views = [
+        ViewDef("vr_grp", "SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c"),
+        ViewDef("vr_dep", 'SELECT c, c COLLATE "C" AS cb, COUNT(*) AS n FROM tc GROUP BY c'),
+        ViewDef("vr_dst", "SELECT DISTINCT c FROM tc"),
+    ]
+    for vd in env.views:
+        env.register(vd)
+    env.execute("INSERT INTO tc VALUES (1, 'A', 1), (2, NULL, 2)")
+    env.commit()
+
+    a, b, monitor = env.connect(), env.connect(), env.connect()
+    sid_a, sid_b = _session_id(env, a), _session_id(env, b)
+    a.cursor().execute("INSERT INTO tc VALUES (3, 'a', 3)")
+    worker = _Worker(b, ["DELETE FROM tc WHERE id = 1"]).start()
+    try:
+        _wait_for(lambda: _row_lock_waiting(env, monitor, sid_b, sid_a), worker.done, "B waits for A's group row")
+    finally:
+        a.commit()
+        worker.join()
+    if worker.error is not None:
+        raise worker.error
+    env.check("after concurrent re-spelling")
+    cur = env.conn.cursor()
+    for vd in env.views:
+        cur.execute(f'SELECT c COLLATE "C" FROM {vd.name} WHERE c IS NOT NULL')
+        assert cur.fetchall() == [("a",)], vd.name
+    cur.execute('SELECT cb FROM vr_dep WHERE c IS NOT NULL')
+    assert cur.fetchall() == [("a",)]
+    env.conn.commit()
+
+
+def test_nondeterministic_collation_container_types_maintained(make_env) -> None:
+    """PostgreSQL 15+: nondeterministic collations nested inside composites,
+    nested composites, domains, arrays, custom ranges, multiranges, and
+    shadowed GROUP BY aliases are maintained incrementally and exactly."""
+    from matview import MaintenanceStrategy
+
+    env = make_env(views=[], seed=False, schema_sql=[])
+    cur = env.conn.cursor()
+    try:
+        cur.execute(
+            "CREATE COLLATION mv_test_ci_cnt (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+        )
+        env.conn.commit()
+    except Exception as exc:
+        env.conn.rollback()
+        pytest.skip(f"ICU nondeterministic collation unavailable: {exc}")
+
+    cur.execute("CREATE TYPE ci_leaf AS (n INT, s TEXT COLLATE mv_test_ci_cnt)")
+    cur.execute("CREATE TYPE ci_outer AS (id INT, leaf ci_leaf)")
+    cur.execute("CREATE DOMAIN ci_dom AS TEXT COLLATE mv_test_ci_cnt")
+    cur.execute("CREATE TYPE ci_range AS RANGE (subtype = text, collation = mv_test_ci_cnt, multirange_type_name = ci_mrng)")
+    cur.execute("CREATE TYPE ci_tsvec AS (s TEXT COLLATE mv_test_ci_cnt, tv tsvector)")
+    cur.execute(
+        "CREATE TABLE tc_cnt (id INT PRIMARY KEY, c1 ci_leaf, c2 ci_outer, c3 ci_dom, "
+        'c4 ci_leaf[], c5 ci_range, c6 ci_mrng, c7 ci_dom[], c8 ci_tsvec, c9 ci_dom COLLATE "C", v INT)'
+    )
+    cur.execute(
+        "INSERT INTO tc_cnt VALUES "
+        "(1, ROW(1, 'A')::ci_leaf, ROW(1, ROW(1, 'A')::ci_leaf)::ci_outer, 'A', "
+        " ARRAY[ROW(1, 'A')::ci_leaf], ci_range('A', 'M'), ci_mrng(ci_range('A', 'M')), "
+        " ARRAY['A']::ci_dom[], ROW('A', 'cat:1'::tsvector)::ci_tsvec, 'A', 10), "
+        "(2, ROW(1, 'a')::ci_leaf, ROW(1, ROW(1, 'a')::ci_leaf)::ci_outer, 'a', "
+        " ARRAY[ROW(1, 'a')::ci_leaf], ci_range('a', 'm'), ci_mrng(ci_range('a', 'm')), "
+        " ARRAY['a']::ci_dom[], ROW('a', 'cat:1'::tsvector)::ci_tsvec, 'a', 20), "
+        "(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 30)"
+    )
+    env.conn.commit()
+
+    nnd_views = [
+        ViewDef(f"v_cnt_{col}", f"SELECT {col}, COUNT(*) AS n, SUM(v) AS s FROM tc_cnt GROUP BY {col}")
+        for col in ("c1", "c2", "c3", "c4", "c5", "c6", "c7")
+    ] + [
+        ViewDef("v_cnt_shadow", "SELECT 'ok'::TEXT AS c1, COUNT(*) AS n FROM tc_cnt GROUP BY c1"),
+        ViewDef(
+            "v_cnt_dot_fc",
+            "SELECT (c1).s COLLATE mv_test_ci_cnt AS fs, COUNT(*) AS n FROM tc_cnt GROUP BY (c1).s COLLATE mv_test_ci_cnt",
+        ),
+        ViewDef(
+            "v_cnt_dep_null",
+            "SELECT c3, CASE WHEN ascii(c3) = 65 THEN NULL ELSE c3 END AS cb, COUNT(*) AS n "
+            "FROM tc_cnt GROUP BY c3",
+        ),
+    ]
+    extra_views = [
+        ViewDef("v_cnt_c8_win", "SELECT id, COUNT(*) OVER (PARTITION BY c8) AS n FROM tc_cnt"),
+        ViewDef("v_cnt_dom_c", "SELECT c9, COUNT(*) AS n FROM tc_cnt GROUP BY c9"),
+        # A composite field's collation is not known statically (the backing
+        # column could not be declared with it): exact full refresh, announced.
+        ViewDef("v_cnt_dot_f", "SELECT (c1).s AS fs, COUNT(*) AS n FROM tc_cnt GROUP BY (c1).s"),
+    ]
+    views = nnd_views + extra_views
+    env.views = views
+    for vd in nnd_views:
+        plan = env.register(vd)
+        assert "UNIQUE NULLS NOT DISTINCT" in plan.backing_table_ddl, (vd.name, plan.backing_table_ddl)
+        if vd.name == "v_cnt_c7":
+            assert "COLLATE" in plan.backing_table_ddl, plan.backing_table_ddl
+    for vd in extra_views:
+        plan = env.register(vd)
+        if vd.name == "v_cnt_dom_c":
+            assert "UNIQUE NULLS NOT DISTINCT" not in plan.backing_table_ddl, plan.backing_table_ddl
+        if vd.name == "v_cnt_dot_f":
+            assert plan.strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC, plan.strategy
+            assert "COLLATION_KEY_FALLBACK" in {d.code for d in plan.strategy_diagnostics}, plan.strategy_diagnostics
+
+    def _check(label: str) -> None:
+        for vd in views:
+            if vd.name == "v_cnt_c8_win":
+                # JSON lacks equality operator for EXCEPT ALL; compare ordered text rows.
+                cur.execute(f"SELECT id, n FROM {vd.name} ORDER BY id")
+                got = cur.fetchall()
+                cur.execute(f"SELECT id, n FROM ({vd.select}) AS _q ORDER BY id")
+                exp = cur.fetchall()
+                assert got == exp, f"{label} {vd.name}: {got!r} != {exp!r}"
+                continue
+            cur.execute(
+                f"(SELECT * FROM {vd.name} EXCEPT ALL ({vd.select})) "
+                f"UNION ALL (({vd.select}) EXCEPT ALL SELECT * FROM {vd.name})"
+            )
+            assert cur.fetchall() == [], f"{label} {vd.name}"
+        env.conn.commit()
+
+    _check("initial")
+    # ci_dom[] must merge ARRAY['A'] and ARRAY['a'] into 1 non-NULL group (+ 1 NULL group).
+    cur.execute("SELECT COUNT(*) FROM v_cnt_c7")
+    assert cur.fetchone()[0] == 2
+    # c9 (ci_dom COLLATE "C") must keep 'A', 'a', and NULL as 3 separate groups.
+    cur.execute("SELECT COUNT(*) FROM v_cnt_dom_c")
+    assert cur.fetchone()[0] == 3
+    env.conn.commit()
+    # Delete 'A' -> 'a' survives (rep refresh to 'a', cb becomes 'a').
+    cur.execute("DELETE FROM tc_cnt WHERE id = 1")
+    env.conn.commit()
+    _check("after delete A")
+    cur.execute("SELECT c3 FROM v_cnt_c3 WHERE c3 IS NOT NULL")
+    assert cur.fetchall() == [("a",)]
+    cur.execute("SELECT c3, cb FROM v_cnt_dep_null WHERE c3 IS NOT NULL")
+    assert cur.fetchall() == [("a", "a")]
+    env.conn.commit()
+    # Re-insert 'A' and delete 'a' -> surviving 'A' has cb = NULL (must overwrite stale 'a'!).
+    cur.execute(
+        "INSERT INTO tc_cnt VALUES (4, ROW(1, 'A')::ci_leaf, ROW(1, ROW(1, 'A')::ci_leaf)::ci_outer, 'A', "
+        "ARRAY[ROW(1, 'A')::ci_leaf], ci_range('A', 'M'), ci_mrng(ci_range('A', 'M')), "
+        "ARRAY['A']::ci_dom[], ROW('A', 'cat:1'::tsvector)::ci_tsvec, 'A', 40)"
+    )
+    env.conn.commit()
+    _check("after inserting 'A' into the group spelled 'a'")
+    cur.execute("DELETE FROM tc_cnt WHERE id = 2")
+    env.conn.commit()
+    _check("after delete a leaving A with NULL dep expr")
+    cur.execute("SELECT c3, cb FROM v_cnt_dep_null WHERE c3 IS NOT NULL")
+    assert cur.fetchall() == [("A", None)]
+    env.conn.commit()
+    cur.execute("UPDATE tc_cnt SET c3 = 'b' WHERE id = 3")
+    env.conn.commit()
+    _check("after update")
+    cur.execute("DELETE FROM tc_cnt")
+    env.conn.commit()
+    _check("after delete all")
+
+
+def test_nondeterministic_collation_edge_cases_and_offline_guard(make_env) -> None:
+    """Native PostgreSQL 15+ regressions for:
+    1. EXCEPT initial population preferring branch-0 spelling ('a', not right-side 'A');
+    2. UNION survivor refresh refreshing signed-zero float columns (-0.0 -> +0.0);
+    3. Aliased domain-array SELECT DISTINCT (a AS k) deleting without operator mismatch
+       (regression guard; passes on the previous head as well);
+    4. Offline-compiled plans (NOT NULL PK, COUNT(DISTINCT), MIN) failing closed (0A000)
+       when installed onto a live nondeterministic-collation table, while explicit
+       COLLATE "C" succeeds;
+    5. Introspection literal prefix (acmv_data), array-edge collation (ci_dom[] COLLATE "C"),
+       and exact case-sensitive column identity ("Code" vs "code")."""
+    import math
+    from matview import Dialect, generate_materialized_view
+    from matview.connectivity import _pg_introspect_nondeterministic_collations
+
+    env = make_env(views=[], seed=False, schema_sql=[])
+    cur = env.conn.cursor()
+    try:
+        cur.execute(
+            "CREATE COLLATION mv_edge_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+        )
+        env.conn.commit()
+    except Exception as exc:
+        env.conn.rollback()
+        pytest.skip(f"ICU nondeterministic collation unavailable: {exc}")
+
+    cur.execute("CREATE DOMAIN edge_ci_dom AS TEXT COLLATE mv_edge_ci")
+    cur.execute("CREATE TABLE ea (id INT PRIMARY KEY, k TEXT COLLATE mv_edge_ci, f DOUBLE PRECISION)")
+    cur.execute("CREATE TABLE eb (id INT PRIMARY KEY, k TEXT COLLATE mv_edge_ci, f DOUBLE PRECISION)")
+    cur.execute("CREATE TABLE eda (id INT PRIMARY KEY, a edge_ci_dom[])")
+    cur.execute("CREATE TABLE eoff (id INT PRIMARY KEY, k TEXT COLLATE mv_edge_ci NOT NULL, v TEXT COLLATE mv_edge_ci)")
+    cur.execute(
+        'CREATE TABLE acmv_data (id INT PRIMARY KEY, "Code" TEXT COLLATE mv_edge_ci, '
+        '"code" TEXT COLLATE "C", arr_c edge_ci_dom[] COLLATE "C", arr_ci edge_ci_dom[])'
+    )
+    # Seed EXCEPT so right branch ('A') could be chosen if population did plain GROUP BY,
+    # and UNION so ('a', -0.0) in ea collides with ('A', +0.0) in eb.
+    # NOTE: a bare ``-0.0`` literal is numeric (no negative zero) and becomes +0.0 as float8;
+    # the cast from the text literal is what stores a real IEEE negative zero.
+    cur.execute("INSERT INTO ea VALUES (1, 'a', '-0'::float8)")
+    cur.execute("INSERT INTO eb VALUES (1, 'A', 0.0)")
+    cur.execute("INSERT INTO eda VALUES (1, ARRAY['A']::edge_ci_dom[]), (2, ARRAY['a']::edge_ci_dom[])")
+    env.conn.commit()
+
+    # 1. Introspection checks (literal prefix, case-sensitive column identity, array edge COLLATE "C").
+    _, tbl_cols, _ = _pg_introspect_nondeterministic_collations(env.conn)
+    env.conn.rollback()  # the read-only introspection leaves its transaction open
+    assert ("acmv_data", "Code") in tbl_cols
+    assert ("acmv_data", "code") not in tbl_cols
+    assert ("acmv_data", "arr_c") not in tbl_cols
+    assert ("acmv_data", "arr_ci") in tbl_cols
+
+    # 2. EXCEPT branch-0 spelling + UNION signed-zero survivor refresh + aliased domain-array DISTINCT.
+    v_exc = ViewDef("v_edge_exc", "SELECT k FROM ea EXCEPT SELECT k FROM eb")
+    v_uni = ViewDef("v_edge_uni", "SELECT k, f FROM ea UNION SELECT k, f FROM eb")
+    v_da = ViewDef("v_edge_da", "SELECT DISTINCT a AS k FROM eda")
+    env.views = [v_exc, v_uni, v_da]
+    for vd in env.views:
+        env.register(vd)
+
+    # Delete right-side 'A' -> EXCEPT becomes visible with branch-0 spelling 'a' (never 'A').
+    cur.execute("DELETE FROM eb WHERE id = 1")
+    env.conn.commit()
+    cur.execute("SELECT k FROM v_edge_exc")
+    assert cur.fetchall() == [("a",)]
+
+    # Re-insert ('A', +0.0) into eb, then delete ('a', -0.0) from ea -> UNION survivor is ('A', +0.0).
+    cur.execute("INSERT INTO eb VALUES (1, 'A', 0.0)")
+    env.conn.commit()
+    cur.execute("DELETE FROM ea WHERE id = 1")
+    env.conn.commit()
+    cur.execute("SELECT k, f FROM v_edge_uni")
+    uni_rows = cur.fetchall()
+    assert len(uni_rows) == 1 and uni_rows[0][0] == "A"
+    assert uni_rows[0][1] == 0.0 and math.copysign(1.0, uni_rows[0][1]) > 0.0, repr(uni_rows)
+    # Same signed-zero survivor refresh without any nondeterministic collation in the key.
+    cur.execute("CREATE TABLE ez_a (id INT PRIMARY KEY, k INT, f DOUBLE PRECISION)")
+    cur.execute("CREATE TABLE ez_b (id INT PRIMARY KEY, k INT, f DOUBLE PRECISION)")
+    cur.execute("INSERT INTO ez_a VALUES (1, 1, '-0'::float8)")
+    cur.execute("INSERT INTO ez_b VALUES (1, 1, 0.0)")
+    env.conn.commit()
+    v_z = ViewDef("v_edge_zero", "SELECT k, f FROM ez_a UNION SELECT k, f FROM ez_b")
+    env.views = [v_exc, v_uni, v_da, v_z]
+    env.register(v_z)
+    cur.execute("DELETE FROM ez_a WHERE id = 1")
+    env.conn.commit()
+    cur.execute("SELECT k, f::text FROM v_edge_zero")
+    assert cur.fetchall() == [(1, "0")]
+
+    # Aliased domain-array DISTINCT: deleting both rows must succeed without operator error.
+    cur.execute("DELETE FROM eda WHERE id = 1")
+    env.conn.commit()
+    cur.execute("SELECT k FROM v_edge_da")
+    assert cur.fetchall() == [(["a"],)]
+    cur.execute("DELETE FROM eda WHERE id = 2")
+    env.conn.commit()
+    cur.execute("SELECT k FROM v_edge_da")
+    assert cur.fetchall() == []
+
+    # 3. Offline-compiled plans without nondet metadata must fail closed (0A000) on live nondet columns.
+    offline_ddl = "CREATE TABLE eoff (id INT PRIMARY KEY, k TEXT NOT NULL, v TEXT);"
+    for off_view in (
+        "CREATE VIEW v_off_pk AS SELECT k, COUNT(*) AS n FROM eoff GROUP BY k;",
+        "CREATE VIEW v_off_cd AS SELECT COUNT(DISTINCT k) AS n FROM eoff;",
+        "CREATE VIEW v_off_mm AS SELECT MIN(v) AS m FROM eoff;",
+    ):
+        plan = generate_materialized_view(offline_ddl, off_view, dialect="postgres:18")
+        guard = next(d for d in plan.trigger_ddls if d.startswith("DO $mv_coll$"))
+        with pytest.raises(Exception) as excinfo:
+            cur.execute(guard)
+        assert _pgcode(excinfo.value) == "0A000", (off_view, excinfo.value)
+        env.conn.rollback()
+
+    # Explicit deterministic COLLATE "C" compiled offline must be ACCEPTED by the live guard.
+    plan_c = generate_materialized_view(
+        offline_ddl,
+        'CREATE VIEW v_off_mmc AS SELECT MIN(v COLLATE "C") AS m FROM eoff;',
+        dialect="postgres:18",
+    )
+    guard_c = next(d for d in plan_c.trigger_ddls if d.startswith("DO $mv_coll$"))
+    cur.execute(guard_c)
+    env.conn.commit()
+
 
 
 def test_unsupported_key_type_fails_closed(make_env) -> None:
@@ -1430,8 +2094,14 @@ def test_unsupported_key_type_fails_closed(make_env) -> None:
         assert "record" in str(excinfo_u.value).lower(), (vd.name, str(excinfo_u.value))
 
     # 2. Composite / nested composite / domain / array / custom range containing
-    #    a nondeterministic collation (including output-alias shadowing): refused
-    #    at registration with 0A000.
+    #    a nondeterministic collation:
+    #    - Live PostgreSQL 15+ registration maintains them incrementally with
+    #      UNIQUE NULLS NOT DISTINCT;
+    #    - An offline plan compiled without nondeterministic-collation metadata
+    #      (falling back to __mv_pk / _pg_key_text_fn) still fails closed at
+    #      registration with 0A000 via the registration type-walk probe.
+    from matview import Dialect, generate_materialized_view
+
     cur = env.conn.cursor()
     try:
         cur.execute(
@@ -1452,18 +2122,34 @@ def test_unsupported_key_type_fails_closed(make_env) -> None:
     )
     env.conn.commit()
 
+    offline_comp_schema = (
+        "CREATE TABLE tc_comp (id INT PRIMARY KEY, c1 ci_leaf, c2 ci_outer, c3 ci_dom, "
+        "c4 ci_leaf[], c5 ci_range, c6 ci_multirange, ok INT, v INT);"
+    )
     for col in ("c1", "c2", "c3", "c4", "c5", "c6"):
-        vd = ViewDef(f"v_ci_{col}", f"SELECT {col}, COUNT(*) AS n FROM tc_comp GROUP BY {col}")
+        p_off = generate_materialized_view(
+            offline_comp_schema,
+            f"CREATE VIEW v_ci_{col} AS SELECT {col}, COUNT(*) AS n FROM tc_comp GROUP BY {col};",
+            dialect=Dialect.POSTGRES,
+        )
+        guards = [d for d in p_off.trigger_ddls if d.startswith("DO $mv_coll$")]
+        assert len(guards) == 1, col
         with pytest.raises(Exception) as excinfo:
-            env.register(vd)
+            cur.execute(guards[0])
         env.conn.rollback()
         assert _pgcode(excinfo.value) == "0A000", (col, repr(excinfo.value))
         assert "mv_test_ci_comp" in str(excinfo.value), (col, str(excinfo.value))
 
     # Output alias `'ok' AS c1` does NOT shadow base column `tc_comp.c1` in PostgreSQL GROUP BY.
-    vd_shadow = ViewDef("v_ci_shadow", "SELECT 'ok'::TEXT AS c1, COUNT(*) AS n FROM tc_comp GROUP BY c1")
+    p_shadow = generate_materialized_view(
+        offline_comp_schema,
+        "CREATE VIEW v_ci_shadow AS SELECT 'ok'::TEXT AS c1, COUNT(*) AS n FROM tc_comp GROUP BY c1;",
+        dialect=Dialect.POSTGRES,
+    )
+    guards_sh = [d for d in p_shadow.trigger_ddls if d.startswith("DO $mv_coll$")]
+    assert len(guards_sh) == 1
     with pytest.raises(Exception) as excinfo_sh:
-        env.register(vd_shadow)
+        cur.execute(guards_sh[0])
     env.conn.rollback()
     assert _pgcode(excinfo_sh.value) == "0A000", repr(excinfo_sh.value)
     assert "mv_test_ci_comp" in str(excinfo_sh.value), str(excinfo_sh.value)
@@ -1632,9 +2318,13 @@ def test_unsupported_key_type_fails_closed(make_env) -> None:
 
     # Nested nondeterministic composite constructed via expression inside CTE,
     # FROM subquery, JOIN ... USING, UNION, COUNT(DISTINCT ...), SELECT MIN/MAX,
-    # HAVING MIN/MAX, and CTE SELECT * alias shadowing (base table `cp` has NO
-    # nondeterministic-collation columns).
-    complex_nd_views = [
+    # HAVING MIN/MAX, and CTE SELECT * alias shadowing:
+    # - Views compiled to full refresh (CTE/subquery/USING) or native MIN/MAX or
+    #   native DISTINCT-aux maintain cleanly on PostgreSQL 15+;
+    # - A view whose compiled plan STILL uses _pg_key_text_fn (such as UNION over
+    #   a cast expression to a nondeterministic composite not known statically on
+    #   the base table) fails closed with 0A000 at registration.
+    complex_nd_ok_views = [
         ViewDef(
             "v_cte_nd_comp",
             "WITH c AS (SELECT DISTINCT id, ROW(a, v::text)::ci_leaf AS cl FROM cp) SELECT COUNT(*) AS n FROM c GROUP BY cl",
@@ -1648,20 +2338,20 @@ def test_unsupported_key_type_fails_closed(make_env) -> None:
             "SELECT COUNT(*) AS n FROM cp JOIN cp2 USING (id) GROUP BY ROW(cp.a, cp2.b::text)::ci_leaf",
         ),
         ViewDef(
-            "v_union_nd_comp",
-            "SELECT ROW(a, v::text)::ci_leaf AS cl FROM cp UNION SELECT ROW(b, w::text)::ci_leaf AS cl FROM cp2",
-        ),
-        ViewDef(
             "v_minmax_nd_comp",
-            "SELECT a, MIN(ROW(a, v::text)::ci_leaf)::TEXT AS m FROM cp GROUP BY a",
+            "SELECT a, MIN(v::text COLLATE mv_test_ci_comp) AS m FROM cp GROUP BY a",
         ),
         ViewDef(
             "v_having_min_nd_comp",
-            "SELECT a, COUNT(*) AS n FROM cp GROUP BY a HAVING MIN(ROW(a, v::text)::ci_leaf) IS NOT NULL",
+            "SELECT a, COUNT(*) AS n FROM cp GROUP BY a HAVING MIN(v::text COLLATE mv_test_ci_comp) IS NOT NULL",
         ),
         ViewDef(
             "v_cnt_dist_nd_comp",
             "SELECT a, COUNT(DISTINCT ROW(a, v::text)::ci_leaf) AS c FROM cp GROUP BY a",
+        ),
+        ViewDef(
+            "v_union_nd_comp",
+            "SELECT ROW(a, v::text)::ci_leaf AS cl FROM cp UNION SELECT ROW(b, w::text)::ci_leaf AS cl FROM cp2",
         ),
         ViewDef(
             "v_cte_star_shadow_nd",
@@ -1669,12 +2359,31 @@ def test_unsupported_key_type_fails_closed(make_env) -> None:
             "SELECT 'ok'::TEXT AS c1, COUNT(*) AS n FROM c2 GROUP BY c1",
         ),
     ]
-    for vd in complex_nd_views:
-        with pytest.raises(Exception) as excinfo:
-            env.register(vd)
+    for vd in complex_nd_ok_views:
+        env.register(vd)
+    env.conn.commit()
+    for vd in complex_nd_ok_views:
+        env.manager.drop_view(vd.name)
+    env.conn.commit()
+
+    # Offline plans compiled without CREATE TYPE ci_leaf metadata (both UNION and
+    # Tier 2 PARTITION BY) still use _pg_key_text_fn and fail closed with 0A000.
+    offline_cp_schema = (
+        "CREATE TABLE cp (id INT PRIMARY KEY, a INT, v INT);"
+        "CREATE TABLE cp2 (id INT PRIMARY KEY, b INT, w INT);"
+    )
+    for off_name, off_sql in (
+        ("v_off_union_nd", "CREATE VIEW v_off_union_nd AS SELECT ROW(a, v::text)::ci_leaf AS cl FROM cp UNION SELECT ROW(b, w::text)::ci_leaf AS cl FROM cp2;"),
+        ("v_off_win_nd", "CREATE VIEW v_off_win_nd AS SELECT id, COUNT(*) OVER (PARTITION BY ROW(a, v::text)::ci_leaf) AS n FROM cp;"),
+    ):
+        p_un = generate_materialized_view(offline_cp_schema, off_sql, dialect=Dialect.POSTGRES)
+        guards_un = [d for d in p_un.trigger_ddls if d.startswith("DO $mv_coll$")]
+        assert len(guards_un) == 1, off_name
+        with pytest.raises(Exception) as excinfo_un:
+            cur.execute(guards_un[0])
         env.conn.rollback()
-        assert _pgcode(excinfo.value) == "0A000", (vd.name, repr(excinfo.value))
-        assert "mv_test_ci_comp" in str(excinfo.value), (vd.name, str(excinfo.value))
+        assert _pgcode(excinfo_un.value) == "0A000", (off_name, repr(excinfo_un.value))
+        assert "mv_test_ci_comp" in str(excinfo_un.value), (off_name, str(excinfo_un.value))
 
     # 4. Positive controls: deterministic named composite + adversarial valid PG
     #    shapes (quoted "order" / 'for' in FROM/ON, IS DISTINCT FROM in SELECT,

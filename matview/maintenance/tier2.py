@@ -12,7 +12,7 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
 from .._host import MixinHost
-from ..dialects.pg_statement import PgStatementBracket
+from ..dialects.pg_statement import PG_GROUP_LOCK_BUCKETS, PgStatementBracket
 from ..engines import (
     AggFunc,
     Dialect,
@@ -35,6 +35,7 @@ from ..logical_ir import (
 )
 from ..sql_frontend import (
     _contains_aggregate_call,
+    pg_type_ref,
     _extract_set_op_branches_from_ast,
     _extract_verbatim_cte_or_subquery_sql,
     _find_top_level_token,
@@ -1103,6 +1104,46 @@ class Tier2Mixin(MixinHost):
         any_null = " OR ".join(f"{k} IS NOT DISTINCT FROM NULL" for k in kcols)
         if len(self.view.joins) > 1:
             stmts = [self._pg_view_lock_stmt()]
+        elif self._pg_group_keys_have_nondet_collation([g for g, _ in group_mv_cols]):
+            # Under a nondeterministic collation, canonical key text differs for
+            # equal spellings ('A' vs 'a'), whereas PostgreSQL's built-in
+            # hash_record_extended(ROW(...), 0) hashes via the column/expression
+            # collation's sort key (ICU strnxfrm), mapping equal keys to the same
+            # lock bucket. Only use hash_record_extended when every key column is
+            # a built-in scalar (or array thereof) guaranteed to have a hash
+            # opclass; for custom composites/domains/ranges (which may nest
+            # non-hashable fields like json/xml/geometric types), fall back to
+            # the whole-view lock so runtime hashing can never fail with 42883.
+            hashable_scalar_bases = {
+                "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR",
+                "CITEXT", "NAME",
+                "SMALLINT", "INT2", "INT", "INT4", "INTEGER", "BIGINT", "INT8",
+                "NUMERIC", "DECIMAL", "REAL", "FLOAT4", "FLOAT8", "DOUBLE PRECISION",
+                "BOOL", "BOOLEAN", "BYTEA", "UUID", "OID", "JSONB",
+                "DATE", "TIME", "TIME WITHOUT TIME ZONE", "TIMETZ", "TIME WITH TIME ZONE",
+                "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE",
+                "INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8",
+                "INT4RANGE", "INT8RANGE", "NUMRANGE", "TSRANGE", "TSTZRANGE", "DATERANGE",
+                "INT4MULTIRANGE", "INT8MULTIRANGE", "NUMMULTIRANGE",
+                "TSMULTIRANGE", "TSTZMULTIRANGE", "DATEMULTIRANGE",
+            }
+            all_hashable = True
+            for _g, mv_c in group_mv_cols:
+                dt_ref = pg_type_ref(col_types_map.get(mv_c.lower(), ""))
+                if dt_ref is None or dt_ref.words not in hashable_scalar_bases:
+                    all_hashable = False
+                    break
+            if all_hashable and self.engine_version.at_least((14, 0)):
+                mask = PG_GROUP_LOCK_BUCKETS - 1
+                lock_bucket_expr = f"((pg_catalog.hash_record_extended(ROW({', '.join(kcols)}), 0) & {mask}) + 1)"
+                stmts = [
+                    f"INSERT INTO {lock_t} (__mv_id, __mv_n)\n"
+                    f"    SELECT DISTINCT {lock_bucket_expr}, 1 FROM {kset}\n"
+                    f"    ORDER BY 1\n"
+                    f"    ON CONFLICT (__mv_id) DO UPDATE SET __mv_n = {lock_t}.__mv_n + 1;"
+                ]
+            else:
+                stmts = [self._pg_view_lock_stmt(all_buckets=uses_group_buckets)]
         else:
             canon = self._canonical_group_pk_expr(kcols)
             stmts = [

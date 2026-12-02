@@ -2339,55 +2339,55 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                 "mv_cte_ni",
                 "CREATE VIEW mv_cte_ni AS WITH c AS (SELECT DISTINCT id, ROW(a, v) AS rk, v FROM cp1) "
                 "SELECT COUNT(*) AS n FROM c GROUP BY rk;",
-                ("WITH c AS", "FROM c\nWHERE false", ", true)"),
+                ("WITH c AS", "FROM c\nWHERE false", ", true, false)"),
             ),
             (
                 "mv_sub_ni",
                 "CREATE VIEW mv_sub_ni AS SELECT COUNT(*) AS n "
                 "FROM (SELECT DISTINCT id, ROW(a, v) AS rk, v FROM cp1) AS sub GROUP BY rk;",
-                ("AS sub\nWHERE false", "(rk) AS __mv_k", ", true)"),
+                ("AS sub\nWHERE false", "(rk) AS __mv_k", ", true, false)"),
             ),
             (
                 "mv_using",
                 "CREATE VIEW mv_using AS SELECT COUNT(*) AS n "
                 "FROM cp1 JOIN cp2 USING (id) GROUP BY ROW(cp1.a, cp2.b);",
-                ("cp1 JOIN cp2 USING (id)", "ROW(cp1.a, cp2.b)", ", true)"),
+                ("cp1 JOIN cp2 USING (id)", "ROW(cp1.a, cp2.b)", ", true, false)"),
             ),
             (
                 "mv_union",
                 "CREATE VIEW mv_union AS SELECT ROW(a, v)::pair_t AS r FROM cp1 UNION SELECT ROW(b, w)::pair_t AS r FROM cp2;",
-                ("AS __mv_v(__mv_c0)", "pg_typeof(q.__mv_c0)", ", true)"),
+                ("AS __mv_v(__mv_c0)", "pg_typeof(q.__mv_c0)", ", true, true)"),
             ),
             (
                 "mv_uall_br",
                 "CREATE VIEW mv_uall_br AS SELECT COUNT(*) AS n FROM cp1 GROUP BY ROW(a, v) "
                 "UNION ALL SELECT COUNT(*) AS n FROM cp2 GROUP BY ROW(b, w);",
-                ("ROW(a, v)", "ROW(b, w)", ", true)"),
+                ("ROW(a, v)", "ROW(b, w)", ", true, false)"),
             ),
             (
                 "mv_gsets",
                 "CREATE VIEW mv_gsets AS SELECT COUNT(*) AS n FROM cp1 GROUP BY GROUPING SETS ((ROW(a, v)), ());",
-                ("ROW(a, v)", ", true)"),
+                ("ROW(a, v)", ", true, false)"),
             ),
             (
                 "mv_dston",
                 "CREATE VIEW mv_dston AS SELECT DISTINCT ON (1) ROW(a, v)::pair_t AS r, id FROM cp1 ORDER BY 1, id;",
-                ("CAST(ROW(a, v) AS pair_t)", ", true)"),
+                ("CAST(ROW(a, v) AS pair_t)", ", true, false)"),
             ),
             (
                 "mv_named_win",
                 "CREATE VIEW mv_named_win AS SELECT id, SUM(v) OVER w AS s FROM cp1 WINDOW w AS (PARTITION BY ROW(a, v));",
-                ("ROW(a, v)", "FROM cp1\nWHERE false", ", true)"),
+                ("ROW(a, v)", "FROM cp1\nWHERE false", ", true, false)"),
             ),
             (
                 "mv_cnt_dist",
                 "CREATE VIEW mv_cnt_dist AS SELECT a, COUNT(DISTINCT ROW(a, v)) AS c FROM cp1 GROUP BY a;",
-                ("ROW(a, v)", ", true)"),
+                ("ROW(a, v)", ", true, true)"),
             ),
             (
                 "mv_minmax",
                 "CREATE VIEW mv_minmax AS SELECT a, MIN(ROW(a, v)::pair_t)::TEXT AS m FROM cp1 GROUP BY a;",
-                ("CAST(ROW(a, v) AS pair_t)", ", false)"),
+                ("CAST(ROW(a, v) AS pair_t)", ", false, true)"),
             ),
         ]
         for vname, view_sql, expected_fragments in cases:
@@ -2397,6 +2397,302 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             probe_section = guards[0].split("FOR probe_rec IN", 1)[1].split("END LOOP;", 1)[0]
             for frag in expected_fragments:
                 self.assertIn(frag, probe_section, f"{vname}: missing {frag!r} in probe block")
+
+    def test_postgres_nondeterministic_collation_codegen_and_pg14_fallback(self) -> None:
+        """Offline PostgreSQL codegen for nondeterministic ICU collations:
+        - PG 15/18 uses UNIQUE NULLS NOT DISTINCT + IS NOT DISTINCT FROM (no __mv_pk
+          or _pg_key_text_fn) for Tier 1 GROUP BY, SELECT DISTINCT, COUNT(DISTINCT),
+          JOIN, UNION/INTERSECT/EXCEPT, and hash_record_extended for Tier 2;
+        - PG 14 (no NULLS NOT DISTINCT) falls back cleanly to ATOMIC_QUERY_SYNC with
+          COLLATION_KEY_FALLBACK;
+        - Explicit COLLATE "C" override and WHERE-only filters keep normal keys;
+        - Unaware offline schemas emit pg_collation_for fail-closed probes without
+          raw-SQL column-name regex scanning."""
+        from matview.planner import COLLATION_KEY_FALLBACK
+
+        schema_sql = (
+            "CREATE COLLATION mv_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);"
+            "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT COLLATE mv_ci, d TEXT, v INT);"
+            "CREATE TABLE tc2 (id INT PRIMARY KEY, c TEXT COLLATE mv_ci, w INT);"
+        )
+        # 1. PG 15 & PG 18 Tier 1, DISTINCT, COUNT(DISTINCT), JOIN, UNION/INTERSECT/EXCEPT, Tier 2.
+        for pg_ver in ("postgres:15", "postgres:18"):
+            p_grp = generate_materialized_view(
+                schema_sql,
+                "CREATE VIEW v_grp AS SELECT c, COUNT(*) AS n, SUM(v) AS s FROM tc GROUP BY c;",
+                dialect=pg_ver,
+                incremental_backfill=True,
+            )
+            self.assertEqual(p_grp.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+            self.assertIn("UNIQUE NULLS NOT DISTINCT (c)", p_grp.backing_table_ddl)
+            self.assertNotIn("__mv_pk", p_grp.backing_table_ddl)
+            self.assertFalse(any("__matview_key_" in fn for fn in p_grp.function_names))
+            all_trigs = "\n".join(p_grp.trigger_ddls)
+            self.assertIn("IS NOT DISTINCT FROM", all_trigs)
+            self.assertIn("IS NOT DISTINCT FROM", "\n".join(p_grp.initial_populate_sqls))
+
+            p_dst = generate_materialized_view(
+                schema_sql,
+                "CREATE VIEW v_dst AS SELECT DISTINCT c FROM tc;",
+                dialect=pg_ver,
+            )
+            self.assertEqual(p_dst.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+            self.assertIn("UNIQUE NULLS NOT DISTINCT (c)", p_dst.backing_table_ddl)
+            self.assertFalse(any("__matview_key_" in fn for fn in p_dst.function_names))
+
+            p_cd = generate_materialized_view(
+                schema_sql,
+                "CREATE VIEW v_cd AS SELECT c, COUNT(DISTINCT d COLLATE mv_ci) AS dc FROM tc GROUP BY c;",
+                dialect=pg_ver,
+            )
+            self.assertEqual(p_cd.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+            self.assertIn("UNIQUE NULLS NOT DISTINCT (c)", p_cd.backing_table_ddl)
+            self.assertTrue(any("UNIQUE NULLS NOT DISTINCT (c, __val)" in d for d in p_cd.auxiliary_table_ddls))
+            self.assertFalse(any("__matview_key_" in fn for fn in p_cd.function_names))
+
+            p_t2 = generate_materialized_view(
+                schema_sql,
+                "CREATE VIEW v_t2 AS SELECT c, STRING_AGG(d, ',' ORDER BY id) AS a FROM tc GROUP BY c;",
+                dialect=pg_ver,
+            )
+            self.assertEqual(p_t2.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
+            self.assertIn("pg_catalog.hash_record_extended(ROW(", "\n".join(p_t2.trigger_ddls))
+            self.assertFalse(any("__matview_key_" in fn for fn in p_t2.function_names))
+
+            for op_sql in ("UNION", "INTERSECT", "EXCEPT"):
+                p_set = generate_materialized_view(
+                    schema_sql,
+                    f"CREATE VIEW v_s AS SELECT c FROM tc {op_sql} SELECT c FROM tc2;",
+                    dialect=pg_ver,
+                )
+                self.assertEqual(p_set.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                self.assertIn("UNIQUE NULLS NOT DISTINCT (c)", p_set.backing_table_ddl)
+                self.assertFalse(any("__matview_key_" in fn for fn in p_set.function_names))
+
+            # Explicit deterministic COLLATE "C" override and WHERE-only filter keep normal __mv_pk.
+            p_ovr = generate_materialized_view(
+                schema_sql,
+                'CREATE VIEW v_ovr AS SELECT c COLLATE "C" AS cb, COUNT(*) AS n FROM tc GROUP BY c COLLATE "C";',
+                dialect=pg_ver,
+            )
+            self.assertNotIn("UNIQUE NULLS NOT DISTINCT", p_ovr.backing_table_ddl)
+            p_wh = generate_materialized_view(
+                schema_sql,
+                "CREATE VIEW v_wh AS SELECT d, COUNT(*) AS n FROM tc WHERE c = 'a' GROUP BY d;",
+                dialect=pg_ver,
+            )
+            self.assertNotIn("UNIQUE NULLS NOT DISTINCT", p_wh.backing_table_ddl)
+            guard_wh = next(d for d in p_wh.trigger_ddls if d.startswith("DO $mv_coll$"))
+            self.assertIn("pg_collation_for(", guard_wh)
+            self.assertNotIn("attrelid = ANY", guard_wh)
+
+        # Grouped expressions over a nondeterministic key take the key's member
+        # row (window first_value, refreshed together with the key), and
+        # NULL-safe key matches keep an index-usable `=` / `IS NULL` arm.
+        p_dep = generate_materialized_view(
+            schema_sql,
+            'CREATE VIEW v_dep AS SELECT c, c COLLATE "C" AS cb, COUNT(*) AS n FROM tc GROUP BY c;',
+            dialect="postgres:18",
+        )
+        dep_trigs = "\n".join(p_dep.trigger_ddls)
+        self.assertIn("pg_catalog.first_value(__mv_w.__mv_x0) OVER __mv_win AS __mv_x0", dep_trigs)
+        self.assertIn("(c, cb) = (SELECT", dep_trigs)
+        self.assertNotIn(" c = (SELECT CASE", dep_trigs)
+        # Leaving spellings are read per row (raw), not through the one-member-per-group window.
+        self.assertIn("pg_catalog.array_agg(DISTINCT ROW(__mv_p.__mv_rk0)::pg_catalog.text)", dep_trigs)
+        self.assertIn(
+            "(__matview_store_v_dep.c = __mv_r.__mv_key0 OR (__matview_store_v_dep.c IS NULL AND __mv_r.__mv_key0 IS NULL))",
+            dep_trigs,
+        )
+        self.assertIn("((tc.c) = (__matview_store_v_dep.c) OR ((tc.c) IS NULL AND (__matview_store_v_dep.c) IS NULL))", dep_trigs)
+
+        # 2. PG 14 lacks UNIQUE NULLS NOT DISTINCT -> clean full-refresh fallback with COLLATION_KEY_FALLBACK.
+        for view_sql in (
+            "CREATE VIEW v14_g AS SELECT c, COUNT(*) AS n FROM tc GROUP BY c;",
+            "CREATE VIEW v14_d AS SELECT DISTINCT c FROM tc;",
+            "CREATE VIEW v14_u AS SELECT c FROM tc UNION SELECT c FROM tc2;",
+        ):
+            p14 = generate_materialized_view(schema_sql, view_sql, dialect="postgres:14")
+            self.assertEqual(p14.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+            self.assertTrue(
+                any(d.code == COLLATION_KEY_FALLBACK for d in p14.strategy_diagnostics),
+                p14.strategy_diagnostics,
+            )
+
+        # 3. Regression checks:
+        #    - Explicit COLLATE "C" overrides implicit nondet collation in COALESCE / || / UNION;
+        #    - SELECT DISTINCT with non-int PK offset_batch uses MERGE INTO ... IS NOT DISTINCT FROM;
+        #    - Dot (pg_catalog.lower(c), (lf).s) and Cast (CAST(d AS ci_dom), ROW(...)::ci_leaf)
+        #      propagate nondet collation on PG 15+ and fall back cleanly on PG 14;
+        #    - Custom composite with non-hashable JSON field in Tier 2 uses view lock, not hash_record_extended;
+        #    - Quoted mixed-case and schema-qualified collations do not poison deterministic collations;
+        #    - Signature hash changes when nondeterministic_collation flips on a column.
+        ext_schema = (
+            "CREATE COLLATION mv_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);"
+            "CREATE COLLATION s2.mycoll (provider = icu, locale = 'und-u-ks-level2', deterministic = false);"
+            "CREATE DOMAIN ci_dom AS TEXT COLLATE mv_ci;"
+            "CREATE TYPE ci_leaf AS (n INT, s TEXT COLLATE mv_ci);"
+            "CREATE TYPE ci_json AS (s TEXT COLLATE mv_ci, j JSON);"
+            "CREATE TABLE tc (id INT PRIMARY KEY, c TEXT COLLATE mv_ci, d TEXT, v INT);"
+            "CREATE TABLE tc2 (id INT PRIMARY KEY, c TEXT COLLATE mv_ci, w INT);"
+            "CREATE TABLE t_str (id TEXT PRIMARY KEY, c TEXT COLLATE mv_ci);"
+            "CREATE TABLE t_ext (id INT PRIMARY KEY, lf ci_leaf, cj ci_json, d TEXT, dom_c ci_dom COLLATE \"C\");"
+        )
+        # Explicit COLLATE "C" wins over implicit nondet c on PG 14 (stays incremental, no fallback).
+        for view_sql in (
+            'CREATE VIEW v14_coal AS SELECT COALESCE(d COLLATE "C", c) AS k, COUNT(*) AS n FROM tc GROUP BY COALESCE(d COLLATE "C", c);',
+            'CREATE VIEW v14_cat AS SELECT c || (d COLLATE "C") AS k, COUNT(*) AS n FROM tc GROUP BY c || (d COLLATE "C");',
+            'CREATE VIEW v14_uc AS SELECT c FROM tc UNION SELECT d COLLATE "C" FROM tc;',
+            'CREATE VIEW v14_dom_c AS SELECT dom_c, COUNT(*) AS n FROM t_ext GROUP BY dom_c;',
+        ):
+            p14_det = generate_materialized_view(ext_schema, view_sql, dialect="postgres:14")
+            self.assertEqual(p14_det.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, view_sql)
+            self.assertNotIn("UNIQUE NULLS NOT DISTINCT", p14_det.backing_table_ddl, view_sql)
+
+        # SELECT DISTINCT offset_batch on non-integer PK emits MERGE INTO ... IS NOT DISTINCT FROM.
+        p_dst_off = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v_dst_off AS SELECT DISTINCT c FROM t_str;",
+            dialect="postgres:18",
+            incremental_backfill=True,
+        )
+        inc_sql = "\n".join(p_dst_off.initial_populate_sqls)
+        self.assertIn("MERGE INTO", inc_sql)
+        self.assertIn("IS NOT DISTINCT FROM", inc_sql)
+
+        # A composite field's collation is not known statically: the backing column
+        # could not be declared with it, so the view is fully refreshed (announced);
+        # an explicit COLLATE declares it.
+        p_dot = generate_materialized_view(
+            ext_schema, "CREATE VIEW v_dot_f AS SELECT (lf).s AS fs, COUNT(*) AS n FROM t_ext GROUP BY (lf).s;",
+            dialect="postgres:18",
+        )
+        self.assertEqual(p_dot.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+        self.assertIn(COLLATION_KEY_FALLBACK, {d.code for d in p_dot.strategy_diagnostics})
+        self.assertIn("explicit COLLATE", " ".join(d.message for d in p_dot.strategy_diagnostics))
+        # Casts to built-in collatable types keep the operand's collation.
+        p_cast_t = generate_materialized_view(
+            ext_schema, "CREATE VIEW v_cast_t AS SELECT c::VARCHAR(9) AS k, COUNT(*) AS n FROM tc GROUP BY c::VARCHAR(9);",
+            dialect="postgres:18",
+        )
+        self.assertIn("COLLATE mv_ci", p_cast_t.backing_table_ddl)
+        self.assertIn("UNIQUE NULLS NOT DISTINCT (k)", p_cast_t.backing_table_ddl)
+        # Dot / Cast target types use UNIQUE NULLS NOT DISTINCT on PG 15+ and fall back on PG 14.
+        for view_sql in (
+            "CREATE VIEW v_dot_f AS SELECT (lf).s COLLATE mv_ci AS fs, COUNT(*) AS n FROM t_ext GROUP BY (lf).s COLLATE mv_ci;",
+            "CREATE VIEW v_cast_d AS SELECT CAST(d AS ci_dom) AS cd, COUNT(*) AS n FROM t_ext GROUP BY CAST(d AS ci_dom);",
+            "CREATE VIEW v_cast_l AS SELECT ROW(id, d)::ci_leaf AS cl, COUNT(*) AS n FROM t_ext GROUP BY ROW(id, d)::ci_leaf;",
+        ):
+            p18_dc = generate_materialized_view(ext_schema, view_sql, dialect="postgres:18")
+            self.assertEqual(p18_dc.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, view_sql)
+            self.assertIn("UNIQUE NULLS NOT DISTINCT", p18_dc.backing_table_ddl, view_sql)
+            self.assertFalse(any("__matview_key_" in fn for fn in p18_dc.function_names), view_sql)
+            p14_dc = generate_materialized_view(ext_schema, view_sql, dialect="postgres:14")
+            self.assertEqual(p14_dc.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, view_sql)
+        # Schema-qualified function call `pg_catalog.lower(c)` propagates nondet collation (Dot(Func)),
+        # and signature hashing distinguishes nondeterministic_collation flips on identical data_type.
+        from dataclasses import replace as _dc_replace
+        from matview.compiler import IncrementalViewCompiler
+        from matview.manager import MaterializedViewManager, _apply_pg_offline_nondet_metadata
+        from matview.sql_frontend import parse_view_definition
+
+        ext_schemas_p, ext_ev_p = _apply_pg_offline_nondet_metadata(
+            ext_schema, parse_table_schema(ext_schema, dialect=Dialect.POSTGRES), parse_engine_version("postgres:18")
+        )
+        comp_dot = IncrementalViewCompiler(
+            ext_schemas_p,
+            parse_view_definition("CREATE VIEW v_dot_fn AS SELECT c, COUNT(*) AS n FROM tc GROUP BY c;", dialect=Dialect.POSTGRES),
+            dialect=Dialect.POSTGRES,
+            engine_version=ext_ev_p,
+        )
+        self.assertTrue(comp_dot._pg_expr_has_nondet_collation("pg_catalog.lower(c)"))
+        self.assertFalse(comp_dot._pg_expr_has_nondet_collation("pg_catalog.length(c)"))
+
+        mgr_sig = MaterializedViewManager.__new__(MaterializedViewManager)
+        mgr_sig.dialect = Dialect.POSTGRES
+        mgr_sig.subdialect = ext_ev_p.subdialect
+        p_sig = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v_sig_lf AS SELECT lf, COUNT(*) AS n FROM t_ext GROUP BY lf;",
+            dialect="postgres:18",
+        )
+        ts_nd = ext_schemas_p["t_ext"]
+        ts_det = _dc_replace(
+            ts_nd,
+            columns={
+                k: (_dc_replace(v, nondeterministic_collation=False) if k == "lf" else v)
+                for k, v in ts_nd.columns.items()
+            },
+        )
+        self.assertNotEqual(
+            mgr_sig._compute_signature(p_sig, {"t_ext": ts_nd}),
+            mgr_sig._compute_signature(p_sig, {"t_ext": ts_det}),
+        )
+
+        # Tier 2 custom composite containing non-hashable JSON falls back to view lock (no hash_record_extended).
+        p_cj = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v_cj AS SELECT id, COUNT(*) OVER (PARTITION BY cj) AS n FROM t_ext;",
+            dialect="postgres:18",
+        )
+        self.assertEqual(p_cj.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        self.assertNotIn("hash_record_extended", "\n".join(p_cj.trigger_ddls))
+        self.assertFalse(any("__matview_key_" in fn for fn in p_cj.function_names))
+
+        # Schema-qualified nondet s2.mycoll must NOT poison deterministic s1.mycoll or unqualified mycoll.
+        p_s1 = generate_materialized_view(
+            ext_schema + "CREATE TABLE t_s1 (id INT PRIMARY KEY, a TEXT COLLATE s1.mycoll, b TEXT COLLATE mycoll);",
+            "CREATE VIEW v_s1 AS SELECT a, b, COUNT(*) AS n FROM t_s1 GROUP BY a, b;",
+            dialect="postgres:18",
+        )
+        self.assertNotIn("UNIQUE NULLS NOT DISTINCT", p_s1.backing_table_ddl)
+
+        # Guard uses pg_collation_is_visible on unqualified matches and anchors pg_catalog.replace on __mv_one.
+        guard_s1 = next(d for d in p_s1.trigger_ddls if d.startswith("DO $mv_coll$"))
+        self.assertIn("pg_collation_is_visible(c.oid)", guard_s1)
+        self.assertIn("FROM (SELECT 1) AS __mv_one ", guard_s1)
+
+        # PG 12/13 do not have hash_record_extended (added in PG 14): Tier 2 must use whole-view lock.
+        p_t2_13 = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v_t2_13 AS SELECT id, COUNT(*) OVER (PARTITION BY c) AS n FROM tc;",
+            dialect="postgres:13",
+        )
+        self.assertNotIn("hash_record_extended", "\n".join(p_t2_13.trigger_ddls))
+        p_t2_15 = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v_t2_15 AS SELECT id, COUNT(*) OVER (PARTITION BY c) AS n FROM tc;",
+            dialect="postgres:15",
+        )
+        self.assertIn("hash_record_extended", "\n".join(p_t2_15.trigger_ddls))
+
+        # Native EXCEPT/INTERSECT population prefers branch-0 spelling and triggers avoid pairwise N^2 IS NOT DISTINCT FROM joins.
+        p_exc = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v_exc AS SELECT c FROM tc EXCEPT SELECT c FROM tc2;",
+            dialect="postgres:18",
+        )
+        self.assertIn("(__mv_b0 > 0) DESC", "\n".join(p_exc.initial_populate_sqls))
+        exc_trigs = "\n".join(p_exc.trigger_ddls)
+        self.assertIn("OVER (PARTITION BY", exc_trigs)
+        self.assertNotIn("__mv_rep.__mv_c0 IS NOT DISTINCT FROM __mv_g.__mv_c0", exc_trigs)
+
+        # Pre-15 remedy text matches the specific fallback reason and mode.
+        p14_dst = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v14_dst AS SELECT DISTINCT c FROM tc;",
+            dialect="postgres:14",
+        )
+        dst_msg = " ".join(d.message for d in p14_dst.strategy_diagnostics)
+        self.assertNotIn("NOT NULL", dst_msg)
+        p14_dot = generate_materialized_view(
+            ext_schema,
+            "CREATE VIEW v14_dot AS SELECT (lf).s AS fs, COUNT(*) AS n FROM t_ext GROUP BY (lf).s;",
+            dialect="postgres:14",
+        )
+        dot14_msg = " ".join(d.message for d in p14_dot.strategy_diagnostics)
+        self.assertIn("explicit COLLATE", dot14_msg)
+        self.assertNotIn("run PostgreSQL 15+", dot14_msg)
 
     def test_postgres_maintenance_triggers_are_enabled_always_on_root_and_partitions(self):
         schema_sql = (
