@@ -3321,7 +3321,9 @@ class PlannerMixin(MixinHost):
                         "query reads all of them (e.g. through *)"
                     )
                 elif t_ts is not None and not ref_cols:
-                    skip_notes.append(f"an UPDATE of {t} is skipped, since the query reads none of its columns")
+                    skip_notes.append(
+                        f"an UPDATE of {t} is skipped, since the query only counts its rows and names none of its columns"
+                    )
                 else:
                     skip_notes.append(
                         f"an UPDATE of {t} leaving the columns the view reads from it ({', '.join(ref_cols)}) "

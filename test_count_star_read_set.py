@@ -52,6 +52,17 @@ READ_SETS = [
     ("SELECT COUNT(DISTINCT v), COUNT(*) FROM t", {"v"}),
     ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM d WHERE d.g = t.g)", {"g"}),
     ("SELECT COUNT(*) FROM (SELECT g FROM t) AS s", {"g"}),
+    # Join columns named only by USING / NATURAL are read on every table of the join.
+    ("SELECT COUNT(*) FROM a JOIN b USING (k)", {"k"}),
+    ("SELECT COUNT(*) FROM a LEFT JOIN b USING (k)", {"k"}),
+    ("SELECT COUNT(*) FROM a FULL JOIN b USING (k, j)", {"k", "j"}),
+    ("SELECT t.w, COUNT(*) FROM t JOIN u USING (g) GROUP BY t.w", {"w", "g"}),
+    ("SELECT COUNT(*) FROM (a JOIN b USING (k)) JOIN c USING (z)", {"k", "z"}),
+    ("WITH c AS (SELECT 1 FROM a JOIN b USING (k)) SELECT COUNT(*) FROM c", {"k"}),
+    ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM a JOIN b USING (k))", {"k"}),
+    ("SELECT COUNT(*) FROM a NATURAL JOIN b", None),
+    ("SELECT COUNT(*) FROM a NATURAL LEFT JOIN b", None),
+    ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM a NATURAL JOIN b)", None),
     ("SELECT * FROM t", None),
     ("SELECT t.* FROM t", None),
     ("SELECT COUNT(*), t.* FROM t GROUP BY id", None),
@@ -64,24 +75,52 @@ def test_view_read_column_names(sql: str, expected: Optional[Set[str]]) -> None:
     assert view_read_column_names(parse_sql_ast(sql, dialect=Dialect.SQLITE)) == expected
 
 
+# Constructs the AST does not spell as Column nodes read columns too.
+READ_SETS_OTHER = [
+    (Dialect.POSTGRES, "SELECT COUNT(*) FROM a AS t WHERE t IS NOT NULL", None),  # whole-row reference
+    (Dialect.POSTGRES, "SELECT x, COUNT(*) FROM a AS t GROUP BY x HAVING MAX(t::text) > ''", None),
+    (Dialect.POSTGRES, "SELECT COUNT(*) FROM a", set()),
+    (Dialect.POSTGRES, "SELECT COUNT(*) FROM a CROSS JOIN b", set()),
+    (Dialect.POSTGRES, "SELECT COUNT(*) FROM a PIVOT(SUM(x) FOR k IN (1, 2))", None),
+    (Dialect.MYSQL, "SELECT COUNT(*) FROM a NATURAL RIGHT JOIN b", None),
+    (Dialect.MYSQL, "SELECT COUNT(*) FROM a USE INDEX (ix)", set()),
+]
+
+
+@pytest.mark.parametrize("dialect,sql,expected", READ_SETS_OTHER, ids=[s for _, s, _ in READ_SETS_OTHER])
+def test_view_read_column_names_other_constructs(dialect: Dialect, sql: str, expected: Optional[Set[str]]) -> None:
+    assert view_read_column_names(parse_sql_ast(sql, dialect=dialect)) == expected
+
+
 # --------------------------------------------------------------------------
 # Native differential and write-counter tests
 # --------------------------------------------------------------------------
 
 _COLS = "id {i} PRIMARY KEY, g {i}, v {b}, w {i}, pad VARCHAR(20)"
+_UCOLS = "id {i} PRIMARY KEY, g {i}, y {i}"
+_PQCOLS = "id {i} PRIMARY KEY, k {i}, z {i}"
 SCHEMA = {
     "postgres": [
         "CREATE TABLE d (g INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
         "CREATE TABLE t (" + _COLS.format(i="INT", b="BIGINT") + ")",
+        "CREATE TABLE u (" + _UCOLS.format(i="INT") + ")",
+        "CREATE TABLE p (" + _PQCOLS.format(i="INT") + ")",
+        "CREATE TABLE q (" + _PQCOLS.format(i="INT") + ")",
     ],
     "mysql": [
         "CREATE TABLE d (g INT PRIMARY KEY, name VARCHAR(20) NOT NULL) ENGINE=InnoDB",
         "CREATE TABLE t (" + _COLS.format(i="INT", b="BIGINT") + ") ENGINE=InnoDB",
         "CREATE TABLE t0 (" + _COLS.format(i="INT", b="BIGINT") + ") ENGINE=InnoDB",
+        "CREATE TABLE u (" + _UCOLS.format(i="INT") + ") ENGINE=InnoDB",
+        "CREATE TABLE p (" + _PQCOLS.format(i="INT") + ") ENGINE=InnoDB",
+        "CREATE TABLE q (" + _PQCOLS.format(i="INT") + ") ENGINE=InnoDB",
     ],
     "sqlite": [
         "CREATE TABLE d (g INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL)",
         "CREATE TABLE t (" + _COLS.format(i="INTEGER", b="INTEGER") + ")",
+        "CREATE TABLE u (" + _UCOLS.format(i="INTEGER") + ")",
+        "CREATE TABLE p (" + _PQCOLS.format(i="INTEGER") + ")",
+        "CREATE TABLE q (" + _PQCOLS.format(i="INTEGER") + ")",
     ],
 }
 
@@ -93,6 +132,14 @@ VIEWS = [
     ViewDef("c_wh", "SELECT g, COUNT(*) AS c FROM t WHERE w > 0 GROUP BY g"),
     ViewDef("c_hv", "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING COUNT(*) > 1"),
     ViewDef("c_j", "SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name", join=True),
+    # Join columns named only by USING / NATURAL are still read.
+    ViewDef("c_using", "SELECT COUNT(*) AS c FROM t JOIN u USING (g)", join=True),
+    # NATURAL reads every column of both tables (kept off t, whose unread column the
+    # write-counter test updates).
+    ViewDef("c_natural", "SELECT COUNT(*) AS c FROM p NATURAL JOIN q", join=True),
+    ViewDef("c_natural_left", "SELECT COUNT(*) AS c FROM p NATURAL LEFT JOIN q", join=True),
+    ViewDef("c_left_using", "SELECT COUNT(*) AS c FROM t LEFT JOIN u USING (g)", join=True),
+    ViewDef("c_using_g", "SELECT t.w, COUNT(*) AS c FROM t JOIN u USING (g) GROUP BY t.w", join=True),
 ]
 
 SEED_T = [
@@ -115,6 +162,11 @@ def env(request: pytest.FixtureRequest):
     values = ", ".join("(" + ", ".join(_lit(x) for x in r) + ")" for r in SEED_T)
     for tbl in ("t", "t0") if target.family == "mysql" else ("t",):
         cur.execute(f"INSERT INTO {tbl} (id, g, v, w, pad) VALUES {values}")
+    cur.execute("INSERT INTO u (id, g, y) VALUES " + ", ".join(
+        f"({i}, {i % 8}, {i})" for i in range(1, 25)))
+    pq = ", ".join(f"({i}, {i % 4}, {i % 3})" for i in range(1, 13))
+    cur.execute(f"INSERT INTO p (id, k, z) VALUES {pq}")
+    cur.execute("INSERT INTO q (id, k, z) VALUES " + ", ".join(f"({i}, {i % 4}, {i % 2})" for i in range(2, 14)))
     e.conn.commit()
     e.check("initial population")
     yield e
@@ -140,6 +192,22 @@ SEQUENCE: List[str] = [
     # joined dimension
     "UPDATE d SET name = 'renamed' WHERE g = 3",
     "UPDATE d SET g = g + 20 WHERE g = 4",
+    # the other side of a USING / NATURAL join: join column, unread column, key
+    "UPDATE u SET g = g + 1 WHERE id % 3 = 0",
+    "UPDATE u SET y = y + 1",
+    "UPDATE u SET g = NULL WHERE id % 5 = 0",
+    "UPDATE u SET id = id + 100 WHERE id % 4 = 0",
+    "UPDATE t SET g = 7 WHERE id = 1",
+    "UPDATE u SET g = 3 WHERE y > 20",
+    "INSERT INTO u (id, g, y) VALUES (900, 1, 1), (901, NULL, 2)",
+    "DELETE FROM u WHERE id % 6 = 0",
+    # NATURAL join: every column of both tables is read
+    "UPDATE p SET z = z + 1 WHERE id % 2 = 0",
+    "UPDATE q SET z = 1",
+    "UPDATE p SET k = NULL WHERE id % 5 = 0",
+    "UPDATE q SET id = id + 50 WHERE id % 4 = 0",
+    "INSERT INTO p (id, k, z) VALUES (80, 1, 1), (81, NULL, NULL)",
+    "DELETE FROM q WHERE id % 3 = 0",
     # row insert / delete
     "INSERT INTO t (id, g, v, w, pad) VALUES (5001, 2, 5, 1, 'new'), (5002, NULL, NULL, NULL, NULL), (5003, 99, 1, 0, 'x')",
     "DELETE FROM t WHERE id % 7 = 0",

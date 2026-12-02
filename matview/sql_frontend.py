@@ -324,13 +324,44 @@ def view_read_column_names(q_ast: sqlglot_exp.Expr) -> Optional[Set[str]]:
     """Lowercase names of the columns a view query reads, or ``None`` when it
     reads every column of its sources.
 
-    A star reads every column, except the ``*`` of ``COUNT(*)``, which counts
-    rows and reads none. Columns are matched by name only, so a column of one
-    table also marks the same-named column of another (a safe over-approximation).
+    Conservative: when in doubt the answer is ``None`` (every column) or a
+    superset. A star reads every column, except the ``*`` of ``COUNT(*)``,
+    which counts rows and reads none. Reads the AST does not spell as ``Column``
+    nodes are counted too: ``JOIN ... USING (k)`` names ``k`` (matched by name on
+    every table), a ``NATURAL`` join reads every column of both sides, a
+    ``PIVOT``/``UNPIVOT`` and a whole-row reference (a relation's name or alias
+    used as a value) read every column, and any other identifier outside the
+    positions that merely name or alias a relation, a window or an index counts
+    as a column name. Columns are matched by name only, so a column of one table
+    also marks the same-named column of another (a safe over-approximation).
     """
     if any(not isinstance(st.parent, sqlglot_exp.Count) for st in q_ast.find_all(sqlglot_exp.Star)):
         return None
-    return {c.name.lower() for c in q_ast.find_all(sqlglot_exp.Column)}
+    if q_ast.find(sqlglot_exp.Pivot) is not None:
+        return None
+    if any(str(j.args.get("method") or "").upper() == "NATURAL" for j in q_ast.find_all(sqlglot_exp.Join)):
+        return None
+    relations = {t.alias_or_name.lower() for t in q_ast.find_all(sqlglot_exp.Table)}
+    relations.update(ta.name.lower() for ta in q_ast.find_all(sqlglot_exp.TableAlias))
+    names: Set[str] = set()
+    for col in q_ast.find_all(sqlglot_exp.Column):
+        name = col.name.lower()
+        if not col.table and name in relations:
+            return None
+        names.add(name)
+    inert_parents = (
+        sqlglot_exp.Table,
+        sqlglot_exp.TableAlias,
+        sqlglot_exp.Alias,
+        sqlglot_exp.Column,
+        sqlglot_exp.Window,
+        sqlglot_exp.IndexTableHint,
+    )
+    names.update(
+        ident.name.lower() for ident in q_ast.find_all(sqlglot_exp.Identifier)
+        if not isinstance(ident.parent, inert_parents)
+    )
+    return names
 
 
 def tokenize_sql(
