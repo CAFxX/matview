@@ -5,8 +5,14 @@ Manual invocation:
     python mutation_testing.py              # every curated mutant
     python mutation_testing.py NAME [...]   # selected mutants by name
     python mutation_testing.py --list       # list mutants and their targets
+    python mutation_testing.py --jobs 4     # same, four mutants at a time
+    python mutation_testing.py --shard 1/3  # the second of three disjoint shards
 
-CI runs this diagnostic in every PR-gate SQLite job (Python 3.11 and 3.15).
+CI runs this diagnostic in every PR-gate SQLite job (Python 3.11 and 3.15),
+as ``--shard i/n`` tasks of the job's parallel pool (scripts/ci_parallel.py).
+Mutants are independent (each runs in its own temporary copy of the tree), so
+``--jobs N`` runs N of them at once and ``--shard i/n`` selects every n-th
+mutant of the catalogue; every mutant belongs to exactly one shard.
 
 Production code lives in the modular ``matview`` package; ``matview_sync.py``
 is only a re-exporting facade. Each mutant therefore names the package module
@@ -22,10 +28,13 @@ import, and setup failures are not counted as killed mutants.
 """
 from __future__ import annotations
 
+import argparse
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -1824,7 +1833,48 @@ def _is_assertion_kill(result: subprocess.CompletedProcess[str]) -> bool:
     )
 
 
-def run_mutation(mutant: Mutant) -> None:
+class _Baselines:
+    """Run each distinct target test's pristine baseline once, not once per mutant.
+
+    A baseline is the target test run, unmutated, in an isolated copy of the
+    tree. Mutants sharing a target test share byte-identical pristine copies,
+    so one passing baseline per target proves "the regression passes
+    unchanged" for all of them (the check that guards against a test that
+    cannot pass at all, which would make every kill vacuous). The first mutant
+    of a target runs the baseline; the others wait for its result.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._futures: dict[str, Future[None]] = {}
+
+    def require(self, mutant: Mutant) -> None:
+        with self._lock:
+            fut = self._futures.get(mutant.target_test)
+            owner = fut is None
+            if fut is None:
+                fut = self._futures[mutant.target_test] = Future()
+        if owner:
+            try:
+                self._run(mutant)
+                fut.set_result(None)
+            except BaseException as exc:  # reported once per waiting mutant
+                fut.set_exception(exc)
+        fut.result()
+
+    @staticmethod
+    def _run(mutant: Mutant) -> None:
+        target_module = _target_test_module(mutant.target_test)
+        with tempfile.TemporaryDirectory(prefix="matview-mutant-") as temp:
+            worktree = Path(temp)
+            _copy_tree(worktree, target_module)
+            _require_isolated_import(worktree, mutant.name, target_module)
+            _require_single_site(worktree, mutant)
+            baseline = _run_test(worktree, mutant.target_test)
+            _require_baseline_pass(baseline, f"{mutant.target_test} baseline")
+
+
+def run_mutation(mutant: Mutant, baselines: Optional[_Baselines] = None) -> None:
     target_module = _target_test_module(mutant.target_test)
     with tempfile.TemporaryDirectory(prefix="matview-mutant-") as temp:
         worktree = Path(temp)
@@ -1834,8 +1884,11 @@ def run_mutation(mutant: Mutant) -> None:
         contents = _require_single_site(worktree, mutant)
         source = _resolve_source(worktree, mutant)
 
-        baseline = _run_test(worktree, mutant.target_test)
-        _require_baseline_pass(baseline, f"{mutant.name} baseline")
+        if baselines is None:
+            baseline = _run_test(worktree, mutant.target_test)
+            _require_baseline_pass(baseline, f"{mutant.name} baseline")
+        else:
+            baselines.require(mutant)
 
         source.write_text(
             contents.replace(mutant.original, mutant.replacement, 1),
@@ -1847,7 +1900,7 @@ def run_mutation(mutant: Mutant) -> None:
                 f"{mutant.name}: mutant survived or failed for a non-assertion reason.\n"
                 f"{mutated.stdout}"
             )
-        print(f"KILLED {mutant.name} [{mutant.source_path}] by {mutant.target_test}")
+        print(f"KILLED {mutant.name} [{mutant.source_path}] by {mutant.target_test}", flush=True)
 
 
 def _select(names: Iterable[str]) -> List[Mutant]:
@@ -1861,26 +1914,74 @@ def _select(names: Iterable[str]) -> List[Mutant]:
     return [by_name[n] for n in wanted]
 
 
+def _parse_shard(text: str) -> Tuple[int, int]:
+    try:
+        index_s, count_s = text.split("/")
+        index, count = int(index_s), int(count_s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected INDEX/COUNT, got {text!r}") from None
+    if count < 1 or not 0 <= index < count:
+        raise argparse.ArgumentTypeError(f"shard {text!r}: need 0 <= INDEX < COUNT")
+    return index, count
+
+
+def shard_of(mutants: Sequence[Mutant], index: int, count: int) -> List[Mutant]:
+    """The ``index``-th of ``count`` disjoint shards of ``mutants``.
+
+    Mutants that share a target test stay together, so each target's pristine
+    baseline runs in exactly one shard. Target groups are dealt greedily (the
+    heaviest first, one baseline plus one run per mutant) to the least loaded
+    shard, which keeps the shards balanced. The partition depends only on the
+    catalogue, so every mutant belongs to exactly one shard.
+    """
+    groups: dict[str, List[Mutant]] = {}
+    for mutant in mutants:
+        groups.setdefault(mutant.target_test, []).append(mutant)
+    load = [0] * count
+    owner: dict[str, int] = {}
+    for target, members in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        shard = min(range(count), key=lambda i: (load[i], i))
+        owner[target] = shard
+        load[shard] += 1 + len(members)
+    return [m for m in mutants if owner[m.target_test] == index]
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args == ["--list"]:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("names", nargs="*", metavar="NAME", help="run only these mutants (default: all)")
+    ap.add_argument("--list", action="store_true", help="list mutants and their target tests")
+    ap.add_argument("--jobs", type=int, default=1, help="mutants run at the same time (default 1)")
+    ap.add_argument("--shard", type=_parse_shard, metavar="I/N", default=None,
+                    help="run only the I-th of N disjoint shards of the selected mutants (0-based)")
+    args = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
+    if args.jobs < 1:
+        ap.error("--jobs must be >= 1")
+    if args.list:
         for mutant in MUTANTS:
             print(f"{mutant.name}\t{mutant.source_path}\t{mutant.target_test}")
         return 0
     try:
         validate_catalog(MUTANTS)
-        selected = _select(args)
+        selected = _select(args.names)
     except RuntimeError as exc:
         print(f"MUTATION TESTING FAILED: {exc}", file=sys.stderr)
         return 1
+    if args.shard is not None:
+        selected = shard_of(selected, *args.shard)
 
     failures: List[str] = []
-    for mutant in selected:
+    baselines = _Baselines()
+
+    def one(mutant: Mutant) -> Optional[str]:
         try:
-            run_mutation(mutant)
+            run_mutation(mutant, baselines)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            print(f"NOT KILLED {mutant.name}: {exc}", file=sys.stderr)
-            failures.append(mutant.name)
+            print(f"NOT KILLED {mutant.name}: {exc}", file=sys.stderr, flush=True)
+            return mutant.name
+        return None
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        failures = [name for name in pool.map(one, selected) if name is not None]
     killed = len(selected) - len(failures)
     if failures:
         print(

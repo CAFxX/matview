@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -246,7 +247,7 @@ class DriftTests(unittest.TestCase):
                 # No workflow step may be silently dropped.
                 self.assertEqual(len(pj.steps), len(job["steps"]), pj.key)
                 checked += len(expected)
-        self.assertGreater(checked, 50)
+        self.assertGreater(checked, 30)  # the sqlite job's parallel pool is one step
 
     def test_services_mirror_workflow(self) -> None:
         for pj in self.jobs:
@@ -928,6 +929,43 @@ class FastTierTests(TmpCase):
         self.assertEqual(ps.affected_tests(tests, ["other.py"], clf, read, mods)[0], set())
         self.assertEqual(ps.affected_tests(tests, ["requirements.txt"], clf, read, mods)[0], set(tests))
         self.assertEqual(ps.affected_tests(tests, ["scripts/x.py"], clf, read, mods)[0], set(tests))
+
+    def test_ci_parallel_steps_are_read_and_narrowed_per_task(self) -> None:
+        run = (
+            "python3 scripts/ci_parallel.py --jobs 4 \\\n"
+            '  --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \\\n'
+            '  --task "python3 mutation_testing.py --shard 0/2" \\\n'
+            '  --task "pytest -v -rxXs test_native_bulk_statements.py" \\\n'
+            '  --serial "python3 test_concurrent_backfill.py"\n'
+        )
+        step = ps.Step(3, "pool", "run", "success", run=run)
+        self.assertEqual(ps.step_test_files(step),
+                         ["test_matview_sync.py", "test_native_bulk_statements.py", "test_concurrent_backfill.py"])
+        plain = ps.Step(4, "plain", "run", "success", run="python3 test_cli_diff.py")
+        self.assertEqual(ps.step_test_files(plain), ["test_cli_diff.py"])
+        self.assertEqual(ps.step_test_files(ps.Step(5, "none", "run", "success", run="pyright")), [])
+        # Narrowing keeps the runner's own options, drops unaffected tasks, and
+        # keeps tasks that are not test modules (here the mutation shard).
+        narrowed = ps.filter_ci_parallel(
+            run, lambda cmd: (m := ps._TEST_FILE_RE.search(cmd)) is None or m.group(1) == "test_concurrent_backfill.py")
+        assert narrowed is not None
+        words = shlex.split(narrowed)
+        self.assertEqual(words[:4], ["python3", "scripts/ci_parallel.py", "--jobs", "4"])
+        self.assertEqual([w for w in words if w.startswith(("python3 ", "pytest "))],
+                         ["python3 mutation_testing.py --shard 0/2", "python3 test_concurrent_backfill.py"])
+        self.assertIn("--serial", words)
+        self.assertIsNone(ps.filter_ci_parallel(run, lambda cmd: False))
+        self.assertIsNone(ps.parse_ci_parallel("python3 test_cli_diff.py"))
+
+    def test_fast_tier_narrows_the_ci_parallel_step_to_affected_tasks(self) -> None:
+        repo = make_repo(self.tmp, extra_change="test_cli_diff.py")
+        runner = FakeRunner(runtimes_ok=(), pythons=("3.11",))
+        run_fake(repo, runner, self.tmp, tier="fast")
+        pools = [s for s, _ in runner.scripts() if "scripts/ci_parallel.py" in s]
+        self.assertTrue(pools, "the sqlite job's parallel pool was not run in the fast tier")
+        for script in pools:
+            tasks = set(re.findall(r"(test_\w+\.py)", script))
+            self.assertLessEqual(tasks, {"test_cli_diff.py", *ps.FAST_CORE_TESTS}, script)
 
     def test_fast_tier_runs_core_and_affected_only_and_never_stamps(self) -> None:
         repo = make_repo(self.tmp, extra_change="test_cli_diff.py")
