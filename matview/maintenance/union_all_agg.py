@@ -137,6 +137,7 @@ class Tier1UnionAllAggMixin(MixinHost):
         row_count_col = self._q(count_star_alias) if count_star_alias else "__mv_row_count"
 
         has_nullable_grp = self._has_nullable_group_col()
+        use_pg_nnd = self._pg_use_native_nnd_key()
         pk_cols = self._tier1_pk_cols()
 
         col_defs_sql: List[str] = []
@@ -145,7 +146,7 @@ class Tier1UnionAllAggMixin(MixinHost):
 
         if not grp_exprs:
             col_defs_sql.append("__mv_global_id INTEGER NOT NULL PRIMARY KEY")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not use_pg_nnd:
             col_defs_sql.append(f"__mv_pk {pk_type} NOT NULL PRIMARY KEY")
 
         # Build a synthetic context whose primary_schema holds the widened common
@@ -363,6 +364,8 @@ class Tier1UnionAllAggMixin(MixinHost):
 
         if grp_exprs and not has_nullable_grp:
             col_defs_sql.append(f"PRIMARY KEY ({', '.join(self._q(c) for c in pk_cols)})")
+        elif use_pg_nnd:
+            col_defs_sql.append(f"UNIQUE NULLS NOT DISTINCT ({', '.join(self._q(c) for c in pk_cols)})")
 
         backing_table_ddl = self._create_table_ddl(
             mv_table,
@@ -384,12 +387,13 @@ class Tier1UnionAllAggMixin(MixinHost):
         can_pg15_unique_nnd = (
             bool(grp_exprs)
             and has_nullable_grp
+            and not use_pg_nnd
             and len(set(c.lower() for c in group_mv_cols)) == len(grp_exprs)
         )
         index_ddls, index_names = self._build_all_index_ddls(
             mv_table=mv_table,
             auto_group_cols=group_mv_cols,
-            has_pk_on_group_cols=(bool(grp_exprs) and not has_nullable_grp),
+            has_pk_on_group_cols=(bool(grp_exprs) and (not has_nullable_grp or use_pg_nnd)),
             backing_col_map=backing_col_map,
             unique_group_nulls_not_distinct=can_pg15_unique_nnd,
         )
@@ -428,7 +432,7 @@ class Tier1UnionAllAggMixin(MixinHost):
         if not grp_exprs:
             target_cols.append("__mv_global_id")
             select_exprs.append("1")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not use_pg_nnd:
             target_cols.append("__mv_pk")
             select_exprs.append(self._canonical_group_pk_expr(grp_exprs, key_types=uall_key_types))
 
@@ -468,7 +472,7 @@ class Tier1UnionAllAggMixin(MixinHost):
 
         w_sql = f"\nWHERE {self.view.where_clause}" if self.view.where_clause else ""
         grp_for_q = self._group_by_exprs_for_query(
-            grp_exprs, include_canonical_pk=has_nullable_grp, key_types=uall_key_types
+            grp_exprs, include_canonical_pk=(has_nullable_grp and not use_pg_nnd), key_types=uall_key_types
         )
         g_sql = f"\nGROUP BY {', '.join(grp_for_q)}" if grp_for_q else ""
 
@@ -536,7 +540,11 @@ class Tier1UnionAllAggMixin(MixinHost):
                     merged_ctx._requires_native_avg_recompute(it) or merged_ctx._pgmy_native_recompute_item(it)
                 ),
                 recompute_group_keys=_uall_recompute_group_keys,
-                has_variable_numeric_scale=merged_ctx._pg_expr_has_variable_numeric_scale,
+                has_variable_numeric_scale=lambda e: (
+                    merged_ctx._pg_expr_has_variable_numeric_scale(e)
+                    or merged_ctx._pg_expr_has_nondet_collation(e)
+                ),
+                native_nulls_not_distinct=use_pg_nnd,
             )
             pg_reconcile_fn = self._pg_reconcile_fn_name()
             for st_base_t in by_table:

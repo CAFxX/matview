@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import re
 import sqlite3
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import create_engine as _sa_create_engine, event as _sa_event, inspect as _sa_inspect
 from sqlalchemy.engine import Connection as _SAConnection, Engine as _SAEngine
@@ -604,12 +604,12 @@ def _format_sa_column_type(
 
 _PG_NATIVE_ARRAY_TYPES_SQL = """
 WITH RECURSIVE unwrapped AS (
-    SELECT oid, oid AS base_oid, typtypmod AS base_mod, typtype, typbasetype, typcategory, typelem
+    SELECT oid, oid AS base_oid, typtypmod AS base_mod, typtype, typbasetype, typcategory, typelem, typcollation
     FROM pg_catalog.pg_type
     UNION ALL
     SELECT u.oid, p.oid,
            CASE WHEN u.base_mod <> -1 THEN u.base_mod ELSE p.typtypmod END,
-           p.typtype, p.typbasetype, p.typcategory, p.typelem
+           p.typtype, p.typbasetype, p.typcategory, p.typelem, p.typcollation
     FROM unwrapped u
     JOIN pg_catalog.pg_type p ON p.oid = u.typbasetype
     WHERE u.typtype = 'd'
@@ -644,7 +644,12 @@ JOIN unwrapped u ON u.oid = t.oid AND u.typtype <> 'd'
 LEFT JOIN pg_catalog.pg_type et ON et.oid = u.typelem AND u.typcategory = 'A'
 LEFT JOIN unwrapped ue ON ue.oid = et.oid AND ue.typtype <> 'd'
 LEFT JOIN pg_catalog.pg_collation co
-       ON co.oid = a.attcollation AND a.attcollation <> 0 AND a.attcollation <> t.typcollation
+       ON co.oid = a.attcollation
+      AND a.attcollation <> 0
+      AND a.attcollation <> CASE
+          WHEN u.typcategory = 'A' AND et.typtype = 'd' THEN ue.typcollation
+          ELSE u.typcollation
+      END
 LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
 WHERE pg_catalog.pg_table_is_visible(cl.oid)
   AND cl.relkind IN ('r', 'p')
@@ -670,6 +675,194 @@ WHERE pg_catalog.pg_table_is_visible(cl.oid)
   AND cl.relname NOT LIKE '__matview_%'
   AND cl.relname NOT LIKE '__mv_%'
 """
+
+
+def _pg_introspect_nondeterministic_collations(
+    conn_or_bind: Any,
+) -> Tuple[FrozenSet[str], FrozenSet[Tuple[str, str]], FrozenSet[str]]:
+    """Return ``(nondet_collation_names, nondet_table_columns, nondet_type_names)``
+    on PostgreSQL 12+.
+
+    ``nondet_collation_names`` contains exact-case ``schema.name`` (plus
+    unqualified ``name`` only when visible on ``search_path``) of every
+    collation with ``NOT pg_collation.collisdeterministic``.
+    ``nondet_table_columns`` contains ``(table_lower, col_lower)`` for every
+    column of a visible regular or partitioned table whose effective collation
+    or any nested domain/array/range/multirange/composite field uses a
+    nondeterministic collation (with outer attribute/domain ``COLLATE`` taking
+    precedence over inner domain collations).
+    ``nondet_type_names`` contains exact-case ``schema.name`` (plus unqualified
+    ``name`` when visible on ``search_path``) of every named domain, composite,
+    range, or multirange type whose own or nested collation is nondeterministic.
+
+    Uses a SAVEPOINT when called inside an active transaction so an error on an
+    older PostgreSQL release (< 12) or restricted catalog never aborts the
+    caller's transaction.
+    """
+    coll_sql = (
+        "SELECT cn.nspname, co.collname, pg_catalog.pg_collation_is_visible(co.oid) "
+        "FROM pg_catalog.pg_collation co "
+        "JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace "
+        "WHERE NOT co.collisdeterministic"
+    )
+    def _nondet_cols_sql(mr_arm: str) -> str:
+        return (
+            "WITH RECURSIVE col_types(relname, attname, type_oid, coll_oid, visited) AS ("
+            "  SELECT cl.relname::pg_catalog.text, a.attname::pg_catalog.text, a.atttypid, a.attcollation, ARRAY[a.atttypid]"
+            "  FROM pg_catalog.pg_attribute a"
+            "  JOIN pg_catalog.pg_class cl ON cl.oid = a.attrelid"
+            "  WHERE pg_catalog.pg_table_is_visible(cl.oid)"
+            "    AND cl.relkind IN ('r', 'p')"
+            "    AND a.attnum > 0 AND NOT a.attisdropped"
+            "    AND pg_catalog.left(cl.relname, 10) <> '__matview_' AND pg_catalog.left(cl.relname, 5) <> '__mv_'"
+            "  UNION ALL"
+            "  SELECT ct.relname, ct.attname, nxt.type_oid, nxt.coll_oid, ct.visited || nxt.type_oid"
+            "  FROM col_types ct JOIN pg_catalog.pg_type t ON t.oid = ct.type_oid"
+            "  CROSS JOIN LATERAL ("
+            "    SELECT t.typbasetype AS type_oid, CASE WHEN ct.coll_oid <> 0 THEN ct.coll_oid ELSE t.typcollation END AS coll_oid WHERE t.typtype = 'd'"
+            "    UNION ALL SELECT t.typelem, CASE WHEN ct.coll_oid <> 0 THEN ct.coll_oid ELSE t.typcollation END WHERE t.typcategory = 'A' AND t.typelem <> 0"
+            "    UNION ALL SELECT rg.rngsubtype, rg.rngcollation FROM pg_catalog.pg_range rg WHERE t.typtype = 'r' AND rg.rngtypid = t.oid"
+            + mr_arm +
+            "    UNION ALL SELECT fa.atttypid, fa.attcollation FROM pg_catalog.pg_attribute fa WHERE t.typtype = 'c' AND t.typrelid <> 0 AND fa.attrelid = t.typrelid AND fa.attnum > 0 AND NOT fa.attisdropped"
+            "  ) AS nxt WHERE NOT (nxt.type_oid = ANY(ct.visited))"
+            ") "
+            "SELECT DISTINCT ct.relname, ct.attname "
+            "FROM col_types ct JOIN pg_catalog.pg_collation c ON c.oid = ct.coll_oid "
+            "WHERE NOT c.collisdeterministic"
+        )
+    cols_sql_14 = _nondet_cols_sql("    UNION ALL SELECT rg.rngtypid, 0::pg_catalog.oid FROM pg_catalog.pg_range rg WHERE t.typtype = 'm' AND rg.rngmultitypid = t.oid")
+    cols_sql_12 = _nondet_cols_sql("")
+    def _nondet_types_sql(mr_arm: str) -> str:
+        return (
+            "WITH RECURSIVE nt(root_oid, type_oid, coll_oid, visited) AS ("
+            "  SELECT t0.oid, t0.oid, t0.typcollation, ARRAY[t0.oid]"
+            "  FROM pg_catalog.pg_type t0"
+            "  JOIN pg_catalog.pg_namespace tn0 ON tn0.oid = t0.typnamespace"
+            "  WHERE t0.typtype IN ('d', 'c', 'r', 'm')"
+            "    AND tn0.nspname NOT IN ('pg_catalog', 'information_schema')"
+            "    AND tn0.nspname NOT LIKE 'pg_toast%'"
+            "    AND (t0.typtype <> 'c' OR EXISTS ("
+            "      SELECT 1 FROM pg_catalog.pg_class cl WHERE cl.oid = t0.typrelid AND cl.relkind = 'c'"
+            "    ))"
+            "  UNION ALL"
+            "  SELECT nt.root_oid, nxt.type_oid, nxt.coll_oid, nt.visited || nxt.type_oid"
+            "  FROM nt JOIN pg_catalog.pg_type t ON t.oid = nt.type_oid"
+            "  CROSS JOIN LATERAL ("
+            "    SELECT t.typbasetype AS type_oid, CASE WHEN nt.coll_oid <> 0 THEN nt.coll_oid ELSE t.typcollation END AS coll_oid WHERE t.typtype = 'd'"
+            "    UNION ALL SELECT t.typelem, CASE WHEN nt.coll_oid <> 0 THEN nt.coll_oid ELSE t.typcollation END WHERE t.typcategory = 'A' AND t.typelem <> 0"
+            "    UNION ALL SELECT rg.rngsubtype, rg.rngcollation FROM pg_catalog.pg_range rg WHERE t.typtype = 'r' AND rg.rngtypid = t.oid"
+            + mr_arm +
+            "    UNION ALL SELECT fa.atttypid, fa.attcollation FROM pg_catalog.pg_attribute fa WHERE t.typtype = 'c' AND t.typrelid <> 0 AND fa.attrelid = t.typrelid AND fa.attnum > 0 AND NOT fa.attisdropped"
+            "  ) AS nxt WHERE NOT (nxt.type_oid = ANY(nt.visited))"
+            ") "
+            "SELECT DISTINCT tn.nspname, rt.typname, pg_catalog.pg_type_is_visible(rt.oid) "
+            "FROM nt "
+            "JOIN pg_catalog.pg_collation c ON c.oid = nt.coll_oid "
+            "JOIN pg_catalog.pg_type rt ON rt.oid = nt.root_oid "
+            "JOIN pg_catalog.pg_namespace tn ON tn.oid = rt.typnamespace "
+            "WHERE NOT c.collisdeterministic"
+        )
+    types_sql_14 = _nondet_types_sql("    UNION ALL SELECT rg.rngtypid, 0::pg_catalog.oid FROM pg_catalog.pg_range rg WHERE t.typtype = 'm' AND rg.rngmultitypid = t.oid")
+    types_sql_12 = _nondet_types_sql("")
+
+    def _run_sa(sa_conn: Any) -> Tuple[List[Any], List[Any], List[Any]]:
+        v_row = sa_conn.exec_driver_sql("SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4").fetchone()
+        v_num = int(v_row[0]) if v_row and v_row[0] is not None else 0
+        if v_num < 120000:
+            return [], [], []
+        c_rows = list(sa_conn.exec_driver_sql(coll_sql).fetchall() or ())
+        if not c_rows:
+            return [], [], []
+        tc_rows = list(sa_conn.exec_driver_sql(cols_sql_14 if v_num >= 140000 else cols_sql_12).fetchall() or ())
+        tp_rows = list(sa_conn.exec_driver_sql(types_sql_14 if v_num >= 140000 else types_sql_12).fetchall() or ())
+        return c_rows, tc_rows, tp_rows
+
+    coll_rows: List[Any] = []
+    col_rows: List[Any] = []
+    type_rows: List[Any] = []
+    try:
+        if isinstance(conn_or_bind, _SAEngine):
+            with conn_or_bind.connect() as sa_conn:
+                coll_rows, col_rows, type_rows = _run_sa(sa_conn)
+        elif isinstance(conn_or_bind, _SAConnection):
+            if conn_or_bind.in_transaction():
+                with conn_or_bind.begin_nested():
+                    coll_rows, col_rows, type_rows = _run_sa(conn_or_bind)
+            else:
+                coll_rows, col_rows, type_rows = _run_sa(conn_or_bind)
+        elif hasattr(conn_or_bind, "cursor"):
+            cur = conn_or_bind.cursor()
+            used_sp = False
+            try:
+                if dbapi_transaction_state(conn_or_bind) is True:
+                    cur.execute("SAVEPOINT __mv_pg_nondet_coll")
+                    used_sp = True
+                cur.execute("SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4")
+                v_row = cur.fetchone()
+                v_num = int(v_row[0]) if v_row and v_row[0] is not None else 0
+                if v_num >= 120000:
+                    cur.execute(coll_sql)
+                    coll_rows = list(cur.fetchall() or ())
+                    if coll_rows:
+                        cur.execute(cols_sql_14 if v_num >= 140000 else cols_sql_12)
+                        col_rows = list(cur.fetchall() or ())
+                        cur.execute(types_sql_14 if v_num >= 140000 else types_sql_12)
+                        type_rows = list(cur.fetchall() or ())
+                if used_sp:
+                    cur.execute("RELEASE SAVEPOINT __mv_pg_nondet_coll")
+            except Exception:
+                if used_sp:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT __mv_pg_nondet_coll")
+                        cur.execute("RELEASE SAVEPOINT __mv_pg_nondet_coll")
+                    except Exception:
+                        pass
+                return frozenset(), frozenset(), frozenset()
+            finally:
+                close_fn = getattr(cur, "close", None)
+                if callable(close_fn):
+                    close_fn()
+    except Exception:
+        return frozenset(), frozenset(), frozenset()
+
+    coll_names: Set[str] = set()
+    for r in coll_rows:
+        if len(r) >= 2 and r[0] and r[1]:
+            ns, nm = str(r[0]), str(r[1])
+            is_vis = bool(r[2]) if len(r) >= 3 else True
+            coll_names.add(f"{ns}.{nm}")
+            if is_vis:
+                coll_names.add(nm)
+    tbl_cols: Set[Tuple[str, str]] = set()
+    for r in col_rows:
+        if len(r) >= 2 and r[0] and r[1]:
+            tbl_cols.add((str(r[0]), str(r[1])))
+    type_names: Set[str] = set()
+    for r in type_rows:
+        if len(r) >= 2 and r[0] and r[1]:
+            ns, nm = str(r[0]), str(r[1])
+            is_vis = bool(r[2]) if len(r) >= 3 else True
+            type_names.add(f"{ns}.{nm}")
+            if is_vis:
+                type_names.add(nm)
+    return frozenset(coll_names), frozenset(tbl_cols), frozenset(type_names)
+
+
+def with_probed_pg_nondet_collations(conn_or_bind: Any, version: EngineVersion) -> EngineVersion:
+    """Return ``version`` with live PostgreSQL nondeterministic collation and type names populated."""
+    if version.dialect != Dialect.POSTGRES:
+        return version
+    coll_names, _, type_names = _pg_introspect_nondeterministic_collations(conn_or_bind)
+    if (
+        coll_names == version.pg_nondeterministic_collations
+        and type_names == version.pg_nondeterministic_types
+    ):
+        return version
+    return dataclasses.replace(
+        version,
+        pg_nondeterministic_collations=coll_names,
+        pg_nondeterministic_types=type_names,
+    )
 
 
 def _pg_introspect_native_array_types(conn_or_bind: Any) -> Dict[Tuple[str, str], str]:
@@ -726,12 +919,12 @@ def _pg_introspect_native_array_types(conn_or_bind: Any) -> Dict[Tuple[str, str]
 
 _PG_GENERATED_COLUMNS_SQL = """
 WITH RECURSIVE unwrapped AS (
-    SELECT oid, oid AS base_oid, typtypmod AS base_mod, typtype, typbasetype, typcollation
+    SELECT oid, oid AS base_oid, typtypmod AS base_mod, typtype, typbasetype, typcategory, typelem, typcollation
     FROM pg_catalog.pg_type
     UNION ALL
     SELECT u.oid, p.oid,
            CASE WHEN u.base_mod <> -1 THEN u.base_mod ELSE p.typtypmod END,
-           p.typtype, p.typbasetype, p.typcollation
+           p.typtype, p.typbasetype, p.typcategory, p.typelem, p.typcollation
     FROM unwrapped u
     JOIN pg_catalog.pg_type p ON p.oid = u.typbasetype
     WHERE u.typtype = 'd'
@@ -741,6 +934,11 @@ SELECT cl.relname,
        a.attgenerated,
        pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
        CASE
+           WHEN u.typcategory = 'A' AND et.typtype = 'd'
+               THEN pg_catalog.format_type(
+                   ue.base_oid,
+                   CASE WHEN a.atttypmod <> -1 THEN a.atttypmod ELSE ue.base_mod END
+               ) || '[]'
            WHEN t.typtype = 'd'
                THEN pg_catalog.format_type(
                    u.base_oid,
@@ -748,7 +946,11 @@ SELECT cl.relname,
                )
            ELSE pg_catalog.format_type(a.atttypid, a.atttypmod)
        END || CASE
-           WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation
+           WHEN a.attcollation <> 0
+            AND a.attcollation <> CASE
+                WHEN u.typcategory = 'A' AND et.typtype = 'd' THEN ue.typcollation
+                ELSE u.typcollation
+            END
                THEN ' COLLATE ' || pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(co.collname)
            ELSE ''
        END AS resolved_type
@@ -756,6 +958,8 @@ FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class cl ON cl.oid = a.attrelid
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 JOIN unwrapped u ON u.oid = t.oid AND u.typtype <> 'd'
+LEFT JOIN pg_catalog.pg_type et ON et.oid = u.typelem AND u.typcategory = 'A'
+LEFT JOIN unwrapped ue ON ue.oid = et.oid AND ue.typtype <> 'd'
 LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
 LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
 LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
@@ -940,6 +1144,11 @@ def introspect_schemas_with_sqlalchemy(
             if eff_dialect == Dialect.POSTGRES
             else set()
         )
+        pg_nondet_cols: FrozenSet[Tuple[str, str]] = (
+            _pg_introspect_nondeterministic_collations(bind_or_conn if isinstance(bind_or_conn, (_SAEngine, _SAConnection)) else raw_conn)[1]
+            if eff_dialect == Dialect.POSTGRES
+            else frozenset()
+        )
 
         schemas: Dict[str, TableSchema] = {}
         fk_tables_sa: Set[str] = set()
@@ -1028,6 +1237,7 @@ def introspect_schemas_with_sqlalchemy(
                     generated=is_generated,
                     generated_virtual=is_gen_virtual,
                     generation_expr=gen_expr_val,
+                    nondeterministic_collation=(t_name, c_name) in pg_nondet_cols,
                 )
 
             fk_actions: List[str] = []
@@ -1492,6 +1702,7 @@ def introspect_database_schemas(
             pg_array_types = _pg_introspect_native_array_types(conn)
             pg_gen_cols = _pg_introspect_generated_columns(conn)
             pg_unvalidated_nn = _pg_introspect_unvalidated_not_null(conn)
+            _, pg_nondet_cols_raw, _ = _pg_introspect_nondeterministic_collations(conn)
             cur.execute(
                 """
                 SELECT c.table_name, c.column_name, c.data_type, c.is_nullable,
@@ -1557,6 +1768,7 @@ def introspect_database_schemas(
                     generated=gen_info is not None,
                     generated_virtual=(gen_info is not None and gen_info[0] == "v"),
                     generation_expr=(gen_info[1] if gen_info is not None else None),
+                    nondeterministic_collation=(t_name, c_name) in pg_nondet_cols_raw,
                 )
             for t_name, cols in grouped.items():
                 schemas[t_name] = TableSchema(

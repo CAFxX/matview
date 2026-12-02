@@ -484,8 +484,8 @@ MUTANTS = (
     Mutant(
         name="zset-union-populate-unquoted-cols",
         source_path="matview/maintenance/zset.py",
-        original="            pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)\n            grp_u = \", \".join(\n                self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)\n            )\n            initial_populate_sqls.append(\n                f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
-        replacement="            pk_u = self._canonical_group_pk_expr(user_columns, key_types=setop_key_types)\n            grp_u = \", \".join(\n                self._group_by_exprs_for_query(user_columns, include_canonical_pk=True, key_types=setop_key_types)\n            )\n            initial_populate_sqls.append(\n                f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
+        original="                pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)\n                grp_u = \", \".join(\n                    self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)\n                )\n                initial_populate_sqls.append(\n                    f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
+        replacement="                pk_u = self._canonical_group_pk_expr(user_columns, key_types=setop_key_types)\n                grp_u = \", \".join(\n                    self._group_by_exprs_for_query(user_columns, include_canonical_pk=True, key_types=setop_key_types)\n                )\n                initial_populate_sqls.append(\n                    f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
         target_test=(
             "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
             "test_dotted_base_tables_and_special_char_user_indexes"
@@ -1615,6 +1615,76 @@ MUTANTS = (
         target_test=(
             "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
             "test_mysql_apply_locking_read_generated_shapes_have_one_lock_per_table_scope"
+        ),
+    ),
+    Mutant(
+        name="pg-nondet-collation-drops-unique-nnd",
+        source_path="matview/dialects/base.py",
+        original="        return self._pg_group_keys_have_nondet_collation(grp_exprs)",
+        replacement="        return False",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-nondet-collation-pg14-no-fallback",
+        source_path="matview/dialects/base.py",
+        original="            if not self.engine_version.at_least((15, 0)):",
+        replacement="            if False and not self.engine_version.at_least((15, 0)):",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-nnd-key-match-not-index-usable",
+        source_path="matview/dialects/base.py",
+        original='        return f"(({lhs} = {rhs} OR ({lhs} IS NULL AND {rhs} IS NULL)) AND {lhs} IS NOT DISTINCT FROM {rhs})"',
+        replacement='        return f"{lhs} IS NOT DISTINCT FROM {rhs}"',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-var-rep-key-extras-grouped-per-spelling",
+        source_path="matview/dialects/pg_statement.py",
+        original="        if var_rep_keys and extra_of_alias:",
+        replacement="        if False:",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-var-rep-key-leaving-spelling-read-through-window",
+        source_path="matview/dialects/pg_statement.py",
+        original='                raw_of[f"__mv_p.__mv_k{i}"] = f"__mv_p.__mv_rk{i}"',
+        replacement="                pass",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-var-rep-key-extras-not-refreshed",
+        source_path="matview/dialects/pg_statement.py",
+        original="            key_rep = bool(rep_targets)",
+        replacement="            key_rep = False",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-nondet-collation-guard-omits-pg-collation-for",
+        source_path="matview/dialects/pg_statement.py",
+        original="            nondet_check_block = \"\"\n            if any(chk_coll for *_, chk_coll in probe_queries):",
+        replacement="            nondet_check_block = \"\"\n            if False and any(chk_coll for *_, chk_coll in probe_queries):",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
         ),
     ),
 )

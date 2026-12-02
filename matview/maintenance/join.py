@@ -317,10 +317,11 @@ class Tier1JoinMixin(MixinHost):
         pk_type = self._canonical_group_pk_type()
 
         has_nullable_grp = self._has_nullable_group_col()
+        use_pg_nnd = self._pg_use_native_nnd_key()
         pk_cols = self._tier1_pk_cols()
         if not grp_exprs:
             col_defs_sql.append("__mv_global_id INTEGER NOT NULL PRIMARY KEY")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not use_pg_nnd:
             col_defs_sql.append(f"__mv_pk {pk_type} NOT NULL PRIMARY KEY")
 
         non_agg_aliases_lower = {
@@ -521,6 +522,8 @@ class Tier1JoinMixin(MixinHost):
 
         if grp_exprs and not has_nullable_grp:
             col_defs_sql.append(f"PRIMARY KEY ({', '.join(self._q(c) for c in pk_cols)})")
+        elif use_pg_nnd:
+            col_defs_sql.append(f"UNIQUE NULLS NOT DISTINCT ({', '.join(self._q(c) for c in pk_cols)})")
 
         backing_table_ddl = self._create_table_ddl(
             mv_table,
@@ -542,12 +545,13 @@ class Tier1JoinMixin(MixinHost):
         can_pg15_unique_nnd = (
             bool(grp_exprs)
             and has_nullable_grp
+            and not use_pg_nnd
             and len(set(c.lower() for c in group_mv_cols)) == len(grp_exprs)
         )
         index_ddls, index_names = self._build_all_index_ddls(
             mv_table=mv_table,
             auto_group_cols=group_mv_cols,
-            has_pk_on_group_cols=(bool(grp_exprs) and not has_nullable_grp),
+            has_pk_on_group_cols=(bool(grp_exprs) and (not has_nullable_grp or use_pg_nnd)),
             backing_col_map=backing_col_map,
             unique_group_nulls_not_distinct=can_pg15_unique_nnd,
             extra_auto_index_cols=extra_join_cols,
@@ -559,7 +563,7 @@ class Tier1JoinMixin(MixinHost):
         if not grp_exprs:
             target_cols.append("__mv_global_id")
             select_exprs.append("1")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not use_pg_nnd:
             target_cols.append("__mv_pk")
             select_exprs.append(self._canonical_group_pk_expr(qual_grp_exprs, key_types=self._group_key_output_types()))
 
@@ -621,7 +625,7 @@ class Tier1JoinMixin(MixinHost):
         qual_where = self._qualify_join_expr(self.view.where_clause) if self.view.where_clause else None
         where_sql = f"\nWHERE {qual_where}" if qual_where else ""
         qual_grp_for_q = self._group_by_exprs_for_query(
-            qual_grp_exprs, include_canonical_pk=has_nullable_grp, key_types=self._group_key_output_types()
+            qual_grp_exprs, include_canonical_pk=(has_nullable_grp and not use_pg_nnd), key_types=self._group_key_output_types()
         )
         group_sql = f"\nGROUP BY {', '.join(qual_grp_for_q)}" if qual_grp_for_q else ""
 
@@ -703,7 +707,9 @@ class Tier1JoinMixin(MixinHost):
                 mv_col = self._q(self._group_col_alias(g_raw))
                 lhs_j = _remap_to_j(g_raw)
                 conds.append(
-                    self._null_safe_eq(f"({lhs_j})", f"{mv_table}.{mv_col}", is_nullable=True)
+                    self._pg_nnd_key_eq(f"({lhs_j})", f"{mv_table}.{mv_col}")
+                    if self.dialect == Dialect.POSTGRES
+                    else self._null_safe_eq(f"({lhs_j})", f"{mv_table}.{mv_col}", is_nullable=True)
                 )
             w_sub = f" WHERE {' AND '.join(conds)}" if conds else ""
             lim = " LIMIT 1" if limit_one else ""
@@ -1002,6 +1008,7 @@ class Tier1JoinMixin(MixinHost):
             recompute=_build_join_recompute_subquery,
             native_recompute=_join_needs_native_recompute,
             recompute_group_keys=_build_join_group_keys_recompute,
+            native_nulls_not_distinct=use_pg_nnd,
         )
 
         def _pg_join_source(delta_alias: str) -> PgDeltaSource:
@@ -1263,7 +1270,7 @@ class Tier1JoinMixin(MixinHost):
 
             if not grp_exprs:
                 out_exprs.append("1")
-            elif has_nullable_grp:
+            elif has_nullable_grp and not self._pg_use_native_nnd_key():
                 s_pk = _sub(self._canonical_group_pk_expr(qual_grp_exprs, key_types=self._group_key_output_types()))
                 if s_pk is None:
                     return None
@@ -1653,7 +1660,7 @@ class Tier1JoinMixin(MixinHost):
                         direct_old_grp = [x for x in sub_grps if x is not None]
 
                 if direct_old_grp is not None:
-                    if has_nullable_grp:
+                    if has_nullable_grp and not self._pg_use_native_nnd_key():
                         direct_pk_pred = (
                             f"{mv_table}.__mv_pk = "
                             f"({self._canonical_group_pk_expr(direct_old_grp, key_types=self._group_key_output_types())})"

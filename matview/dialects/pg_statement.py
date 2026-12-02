@@ -156,6 +156,10 @@ class PgAggregateSpec:
     native_recompute: Callable[[SelectItem], bool]
     recompute_group_keys: Optional[Callable[[Sequence[str]], str]] = None
     has_variable_numeric_scale: Optional[Callable[[str], bool]] = None
+    # PostgreSQL 15+: True when the backing table (and any DISTINCT auxiliary
+    # tables) replace synthetic ``__mv_pk`` with ``UNIQUE NULLS NOT DISTINCT``
+    # over the native group key columns (needed for nondeterministic collations).
+    native_nulls_not_distinct: bool = False
 
 
 @dataclass(frozen=True)
@@ -1002,10 +1006,52 @@ class PgStatementMaintenanceMixin(MixinHost):
         proj = self._pg_projection_sql(event, sources, _columns, base_t=base_t)
         keys = [f"__mv_p.__mv_k{i}" for i in range(n_keys)]
 
+        def _var_rep_check(expr_s: str) -> bool:
+            base_fn = spec.has_variable_numeric_scale or self._pg_expr_has_variable_numeric_scale
+            if base_fn(expr_s):
+                return True
+            return self._pg_expr_has_nondet_collation(expr_s, qualify_join=(getattr(self, "_alg_mode", None) == "join"))
+
+        # A key whose equal values can be spelled differently (nondeterministic
+        # collation 'A' = 'a', NUMERIC 1.0 = 1.00) does not determine the
+        # grouped expressions over it (``c COLLATE "C"``, ``length(c)``,
+        # ``n::text``): grouping the delta by key + extras would then yield
+        # several rows for one backing key (ON CONFLICT cardinality error) and
+        # store a key and extras taken from different rows. Every delta row
+        # instead takes the key and extras of one member row of its group.
+        var_rep_keys = bool(grp_exprs) and any(_var_rep_check(g) for g in grp_exprs)
+        # Per-row (unwindowed) spellings, for detecting which spellings leave or
+        # enter a group; identity unless the projection is windowed below.
+        raw_of: Dict[str, str] = {}
+        if var_rep_keys and extra_of_alias:
+            win_cols = [f"__mv_w.{SIGN}"]
+            for i in range(n_keys):
+                win_cols.append(f"__mv_w.__mv_k{i} AS __mv_rk{i}")
+                raw_of[f"__mv_p.__mv_k{i}"] = f"__mv_p.__mv_rk{i}"
+            for xcol in extra_of_alias.values():
+                win_cols.append(f"__mv_w.{xcol} AS __mv_r{xcol}")
+                raw_of[f"__mv_p.{xcol}"] = f"__mv_p.__mv_r{xcol}"
+            win_cols += [
+                f"pg_catalog.first_value(__mv_w.__mv_k{i}) OVER __mv_win AS __mv_k{i}" for i in range(n_keys)
+            ]
+            win_cols += [f"__mv_w.{slot}" for slot in slot_of.values()]
+            win_cols += [
+                f"pg_catalog.first_value(__mv_w.{xcol}) OVER __mv_win AS {xcol}" for xcol in extra_of_alias.values()
+            ]
+            part_by = ", ".join(f"__mv_w.__mv_k{i}" for i in range(n_keys))
+            inner = proj[: -len(" AS __mv_p")] if proj.endswith(" AS __mv_p") else None
+            if inner is None:
+                raise AssertionError("_pg_projection_sql must alias its projection AS __mv_p")
+            proj = (
+                f"(\n        SELECT {', '.join(win_cols)}\n        FROM {inner} AS __mv_w\n"
+                f"        WINDOW __mv_win AS (PARTITION BY {part_by} ORDER BY __mv_w.{SIGN} DESC)\n    ) AS __mv_p"
+            )
+
         # The backing primary key, as SQL over the projection.
+        use_nnd = bool(spec.native_nulls_not_distinct and grp_exprs)
         if not grp_exprs:
             pk_exprs = ["1"]
-        elif spec.has_nullable_grp:
+        elif spec.has_nullable_grp and not use_nnd:
             pk_exprs = [self._canonical_group_pk_expr(keys)]
         else:
             pk_by_alias = {self._group_col_alias(g).lower(): keys[i] for i, g in enumerate(grp_exprs)}
@@ -1057,7 +1103,7 @@ class PgStatementMaintenanceMixin(MixinHost):
 
         if not grp_exprs:
             add("__mv_global_id", "1", None)
-        elif spec.has_nullable_grp:
+        elif spec.has_nullable_grp and not use_nnd:
             add("__mv_pk", pk_exprs[0], None)
         nonagg_aliases = {it.alias.lower() for it in items if not it.is_aggregate}
         for i, g in enumerate(grp_exprs):
@@ -1234,7 +1280,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         if spec.distinct_aux:
             if not grp_exprs:
                 aux_key_cols = ["__mv_global_id"]
-            elif spec.has_nullable_grp:
+            elif spec.has_nullable_grp and not use_nnd:
                 aux_key_cols = ["__mv_pk"]
             else:
                 aux_key_cols = [self._group_col_alias(g) for g in grp_exprs]
@@ -1242,7 +1288,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             touched: List[str] = []
             for vk, (aux_tbl, _rep, _dt) in spec.distinct_aux.items():
                 val = v(vk)
-                aux_pk_exprs = pk_exprs if (not grp_exprs or spec.has_nullable_grp) else keys
+                aux_pk_exprs = pk_exprs if (not grp_exprs or (spec.has_nullable_grp and not use_nnd)) else keys
                 stmts.append(
                     f"INSERT INTO {aux_tbl} ({', '.join(q_aux_keys)}, __val, __ref_cnt)\n"
                     f"    SELECT {', '.join(aux_pk_exprs)}, {val}, SUM({s})\n"
@@ -1254,14 +1300,38 @@ class PgStatementMaintenanceMixin(MixinHost):
                     f"        __ref_cnt = {aux_tbl}.__ref_cnt + EXCLUDED.__ref_cnt;"
                 )
                 if has_old:
-                    aux_refs = [f"{aux_tbl}.{c}" for c in q_aux_keys] + [f"{aux_tbl}.__val"]
-                    stmts.append(
-                        f"DELETE FROM {aux_tbl}\n"
-                        f"    WHERE {self._pg_key_match(aux_refs, f'SELECT {chr(44).join(aux_pk_exprs)}, {val} FROM {proj} WHERE {s} < 0 AND {val} IS DISTINCT FROM NULL')}\n"
-                        f"    AND {aux_tbl}.__ref_cnt <= 0;"
-                    )
+                    if use_nnd:
+                        aux_sel = ", ".join(
+                            [f"{e} AS __mv_ak{i}" for i, e in enumerate(aux_pk_exprs)] + [f"{val} AS __mv_av"]
+                        )
+                        aux_match = " AND ".join(
+                            [
+                                self._pg_nnd_key_eq(f"{aux_tbl}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_adk.__mv_ak{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                                for i, c in enumerate(q_aux_keys)
+                            ]
+                            + [
+                                self._pg_nnd_key_eq(f"{aux_tbl}.__val", f"{self._pg_cast_if_array_expr('__mv_adk.__mv_av', _rep.arg_expr)}")
+                            ]
+                        )
+                        stmts.append(
+                            f"DELETE FROM {aux_tbl}\n"
+                            f"    USING (SELECT DISTINCT {aux_sel} FROM {proj} WHERE {s} < 0 AND {val} IS DISTINCT FROM NULL) AS __mv_adk\n"
+                            f"    WHERE {aux_match}\n"
+                            f"    AND {aux_tbl}.__ref_cnt <= 0;"
+                        )
+                    else:
+                        aux_refs = [f"{aux_tbl}.{c}" for c in q_aux_keys] + [f"{aux_tbl}.__val"]
+                        stmts.append(
+                            f"DELETE FROM {aux_tbl}\n"
+                            f"    WHERE {self._pg_key_match(aux_refs, f'SELECT {chr(44).join(aux_pk_exprs)}, {val} FROM {proj} WHERE {s} < 0 AND {val} IS DISTINCT FROM NULL')}\n"
+                            f"    AND {aux_tbl}.__ref_cnt <= 0;"
+                        )
                 touched.append(f"{val} IS DISTINCT FROM NULL")
-            match_aux = " AND ".join(f"__mv_a.{c} = {mv}.{c}" for c in q_aux_keys)
+            match_aux = (
+                " AND ".join(self._pg_nnd_key_eq(f"__mv_a.{c}", f"{mv}.{c}") for c in q_aux_keys)
+                if use_nnd
+                else " AND ".join(f"__mv_a.{c} = {mv}.{c}" for c in q_aux_keys)
+            )
             assigns: List[str] = []
             for it in distinct_items:
                 aux_tbl = spec.distinct_aux[spec.value_key(it)][0]
@@ -1287,18 +1357,43 @@ class PgStatementMaintenanceMixin(MixinHost):
                 )
                 assigns.append(f"{qcol} = {rhs}")
             if assigns:
-                stmts.append(
-                    f"UPDATE {mv} SET {', '.join(assigns)}\n"
-                    f"    WHERE {self._pg_key_match(mv_pk_refs, f'SELECT {pk_select} FROM {proj} WHERE ' + ' OR '.join(touched))};"
-                )
+                if use_nnd:
+                    dk_sel = ", ".join(f"{e} AS __mv_dk{i}" for i, e in enumerate(pk_exprs))
+                    dk_match = " AND ".join(
+                        self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                        for i, c in enumerate(q_pk_cols)
+                    )
+                    stmts.append(
+                        f"UPDATE {mv} SET {', '.join(assigns)}\n"
+                        f"    FROM (SELECT DISTINCT {dk_sel} FROM {proj} WHERE {' OR '.join(touched)}) AS __mv_dk\n"
+                        f"    WHERE {dk_match};"
+                    )
+                else:
+                    stmts.append(
+                        f"UPDATE {mv} SET {', '.join(assigns)}\n"
+                        f"    WHERE {self._pg_key_match(mv_pk_refs, f'SELECT {pk_select} FROM {proj} WHERE ' + ' OR '.join(touched))};"
+                    )
 
         if grp_exprs and (has_old or force_recompute_extremes):
             del_filter = "" if force_recompute_extremes else f" WHERE {s} < 0"
-            stmts.append(
-                f"DELETE FROM {mv}\n"
-                f"    WHERE {self._pg_key_match(mv_pk_refs, f'SELECT {pk_select} FROM {proj}{del_filter}')}\n"
-                f"    AND {mv}.{q_rc} <= 0;"
-            )
+            if use_nnd:
+                dk_sel = ", ".join(f"{e} AS __mv_dk{i}" for i, e in enumerate(pk_exprs))
+                dk_match = " AND ".join(
+                    self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                    for i, c in enumerate(q_pk_cols)
+                )
+                stmts.append(
+                    f"DELETE FROM {mv}\n"
+                    f"    USING (SELECT DISTINCT {dk_sel} FROM {proj}{del_filter}) AS __mv_dk\n"
+                    f"    WHERE {dk_match}\n"
+                    f"    AND {mv}.{q_rc} <= 0;"
+                )
+            else:
+                stmts.append(
+                    f"DELETE FROM {mv}\n"
+                    f"    WHERE {self._pg_key_match(mv_pk_refs, f'SELECT {pk_select} FROM {proj}{del_filter}')}\n"
+                    f"    AND {mv}.{q_rc} <= 0;"
+                )
 
         if force_recompute_extremes:
             # In multi-source inclusion-exclusion, a newly inserted group whose
@@ -1334,11 +1429,24 @@ class PgStatementMaintenanceMixin(MixinHost):
                 z_cond = " OR ".join(
                     f"({mv}.{nc} = 0 AND {mv}.{sc} IS NOT NULL)" for sc, nc in zero_sum_pairs
                 )
-                stmts.append(
-                    f"UPDATE {mv} SET\n        {sep.join(z_sets)}\n"
-                    f"    WHERE {self._pg_key_match(mv_pk_refs, f'SELECT {pk_select} FROM {proj}')}\n"
-                    f"    AND ({z_cond});"
-                )
+                if use_nnd:
+                    zk_sel = ", ".join(f"{e} AS __mv_zk{i}" for i, e in enumerate(pk_exprs))
+                    zk_match = " AND ".join(
+                        self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_zk.__mv_zk{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                        for i, c in enumerate(q_pk_cols)
+                    )
+                    stmts.append(
+                        f"UPDATE {mv} SET\n        {sep.join(z_sets)}\n"
+                        f"    FROM (SELECT DISTINCT {zk_sel} FROM {proj}) AS __mv_zk\n"
+                        f"    WHERE {zk_match}\n"
+                        f"    AND ({z_cond});"
+                    )
+                else:
+                    stmts.append(
+                        f"UPDATE {mv} SET\n        {sep.join(z_sets)}\n"
+                        f"    WHERE {self._pg_key_match(mv_pk_refs, f'SELECT {pk_select} FROM {proj}')}\n"
+                        f"    AND ({z_cond});"
+                    )
 
         # Native recomputations, after the lock statement.
         rec_assigns: List[str] = []
@@ -1370,7 +1478,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 rec_assigns.append(f"{col} = CASE WHEN {cond} THEN {spec.recompute(it)} ELSE {mv}.{col} END")
                 rec_conds.append(cond)
         if (has_old or force_recompute_extremes) and spec.recompute_group_keys is not None and grp_exprs:
-            var_scale_check = spec.has_variable_numeric_scale or self._pg_expr_has_variable_numeric_scale
+            var_scale_check = _var_rep_check
             rep_targets: List[Tuple[str, str, str]] = []
             seen_rep_cols: set = set()
             for g_idx, g_expr in enumerate(grp_exprs):
@@ -1378,12 +1486,15 @@ class PgStatementMaintenanceMixin(MixinHost):
                     mc = self._group_col_alias(g_expr)
                     if mc.lower() not in seen_rep_cols:
                         seen_rep_cols.add(mc.lower())
-                        rep_targets.append((g_expr, q(mc), keys[g_idx]))
+                        rep_targets.append((g_expr, q(mc), raw_of.get(keys[g_idx], keys[g_idx])))
+            # Grouped expressions over a re-spelled key are refreshed with it,
+            # from the same member row (see ``var_rep_keys``).
+            key_rep = bool(rep_targets)
             for it in items:
                 if not it.is_aggregate and it.alias.lower() in extra_of_alias:
-                    if it.alias.lower() not in seen_rep_cols and var_scale_check(it.raw_expr):
+                    if it.alias.lower() not in seen_rep_cols and (key_rep or var_scale_check(it.raw_expr)):
                         seen_rep_cols.add(it.alias.lower())
-                        rep_targets.append((it.raw_expr, q(it.alias), f"__mv_p.{extra_of_alias[it.alias.lower()]}"))
+                        rep_targets.append((it.raw_expr, q(it.alias), raw_of.get(f"__mv_p.{extra_of_alias[it.alias.lower()]}", f"__mv_p.{extra_of_alias[it.alias.lower()]}")))
             if rep_targets:
                 rep_conds: List[str] = []
                 if force_recompute_extremes:
@@ -1413,30 +1524,29 @@ class PgStatementMaintenanceMixin(MixinHost):
                         )
                 any_rep_cond = "TRUE" if force_recompute_extremes else " OR ".join(rep_conds)
                 inner_lat = spec.recompute_group_keys([expr_sql for expr_sql, _, _ in rep_targets])
+                lat_src = f"SELECT TRUE AS __mv_found, __mv_raw.* FROM ({inner_lat}) AS __mv_raw"
                 if len(rep_targets) == 1:
                     col = rep_targets[0][1]
-                    if force_recompute_extremes:
-                        rec_assigns.append(f"{col} = COALESCE(({inner_lat}), {mv}.{col})")
-                    else:
-                        rec_assigns.append(
-                            f"{col} = CASE WHEN {any_rep_cond} THEN COALESCE(({inner_lat}), {mv}.{col}) ELSE {mv}.{col} END"
-                        )
+                    rec_assigns.append(
+                        f"{col} = (SELECT CASE WHEN __mv_l.__mv_found IS TRUE THEN __mv_l.__mv_l0 ELSE {mv}.{col} END "
+                        f"FROM (SELECT 1) AS __mv_1 LEFT JOIN LATERAL ({lat_src}) AS __mv_l ON ({any_rep_cond}))"
+                    )
                 else:
                     lhs_cols = ", ".join(col for _, col, _ in rep_targets)
                     sel_cols = ", ".join(
-                        f"COALESCE(__mv_l.__mv_l{r_idx}, {mv}.{col})"
+                        f"CASE WHEN __mv_l.__mv_found IS TRUE THEN __mv_l.__mv_l{r_idx} ELSE {mv}.{col} END"
                         for r_idx, (_, col, _) in enumerate(rep_targets)
                     )
                     rec_assigns.append(
                         f"({lhs_cols}) = (SELECT {sel_cols} FROM (SELECT 1) AS __mv_1 "
-                        f"LEFT JOIN LATERAL ({inner_lat}) AS __mv_l ON ({any_rep_cond}))"
+                        f"LEFT JOIN LATERAL ({lat_src}) AS __mv_l ON ({any_rep_cond}))"
                     )
                 rec_conds.append(any_rep_cond)
         elif not has_old and not force_recompute_extremes and spec.recompute_group_keys is not None and grp_exprs:
             # INSERT: refresh only when an inserted row introduces a different
             # representation for an already-existing group (e.g. INSERT into a
             # VACUUM-freed earlier heap slot or branch-0 of a UNION ALL GROUP BY).
-            var_scale_check = spec.has_variable_numeric_scale or self._pg_expr_has_variable_numeric_scale
+            var_scale_check = _var_rep_check
             rep_targets_ins: List[Tuple[str, str, str]] = []
             seen_rep_ins: set = set()
             for g_idx, g_expr in enumerate(grp_exprs):
@@ -1444,12 +1554,13 @@ class PgStatementMaintenanceMixin(MixinHost):
                     mc = self._group_col_alias(g_expr)
                     if mc.lower() not in seen_rep_ins:
                         seen_rep_ins.add(mc.lower())
-                        rep_targets_ins.append((g_expr, q(mc), keys[g_idx]))
+                        rep_targets_ins.append((g_expr, q(mc), raw_of.get(keys[g_idx], keys[g_idx])))
+            key_rep_ins = bool(rep_targets_ins)
             for it in items:
                 if not it.is_aggregate and it.alias.lower() in extra_of_alias:
-                    if it.alias.lower() not in seen_rep_ins and var_scale_check(it.raw_expr):
+                    if it.alias.lower() not in seen_rep_ins and (key_rep_ins or var_scale_check(it.raw_expr)):
                         seen_rep_ins.add(it.alias.lower())
-                        rep_targets_ins.append((it.raw_expr, q(it.alias), f"__mv_p.{extra_of_alias[it.alias.lower()]}"))
+                        rep_targets_ins.append((it.raw_expr, q(it.alias), raw_of.get(f"__mv_p.{extra_of_alias[it.alias.lower()]}", f"__mv_p.{extra_of_alias[it.alias.lower()]}")))
             if rep_targets_ins:
                 ins_rep_conds: List[str] = []
                 for r_idx, (_g_expr, col, k_expr) in enumerate(rep_targets_ins):
@@ -1464,27 +1575,36 @@ class PgStatementMaintenanceMixin(MixinHost):
                     )
                 any_ins_rep_cond = " OR ".join(ins_rep_conds)
                 inner_lat = spec.recompute_group_keys([expr_sql for expr_sql, _, _ in rep_targets_ins])
+                lat_src = f"SELECT TRUE AS __mv_found, __mv_raw.* FROM ({inner_lat}) AS __mv_raw"
                 if len(rep_targets_ins) == 1:
                     col = rep_targets_ins[0][1]
                     rec_assigns.append(
-                        f"{col} = CASE WHEN {any_ins_rep_cond} THEN COALESCE(({inner_lat}), {mv}.{col}) ELSE {mv}.{col} END"
+                        f"{col} = (SELECT CASE WHEN __mv_l.__mv_found IS TRUE THEN __mv_l.__mv_l0 ELSE {mv}.{col} END "
+                        f"FROM (SELECT 1) AS __mv_1 LEFT JOIN LATERAL ({lat_src}) AS __mv_l ON ({any_ins_rep_cond}))"
                     )
                 else:
                     lhs_cols = ", ".join(col for _, col, _ in rep_targets_ins)
                     sel_cols = ", ".join(
-                        f"COALESCE(__mv_l.__mv_l{r_idx}, {mv}.{col})"
+                        f"CASE WHEN __mv_l.__mv_found IS TRUE THEN __mv_l.__mv_l{r_idx} ELSE {mv}.{col} END"
                         for r_idx, (_, col, _) in enumerate(rep_targets_ins)
                     )
                     rec_assigns.append(
                         f"({lhs_cols}) = (SELECT {sel_cols} FROM (SELECT 1) AS __mv_1 "
-                        f"LEFT JOIN LATERAL ({inner_lat}) AS __mv_l ON ({any_ins_rep_cond}))"
+                        f"LEFT JOIN LATERAL ({lat_src}) AS __mv_l ON ({any_ins_rep_cond}))"
                     )
                 rec_conds.append(any_ins_rep_cond)
         if rec_assigns:
             key_cols = [f"{e} AS __mv_key{i}" for i, e in enumerate(pk_exprs)]
             rec_group = f"\n        GROUP BY {', '.join(group_by)}" if group_by else "\n        GROUP BY 1"
             r_sel = ", ".join(key_cols + rec_cols)
-            match = " AND ".join(f"{mv}.{c} = __mv_r.__mv_key{i}" for i, c in enumerate(q_pk_cols))
+            match = (
+                " AND ".join(
+                    self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                    for i, c in enumerate(q_pk_cols)
+                )
+                if use_nnd
+                else " AND ".join(f"{mv}.{c} = __mv_r.__mv_key{i}" for i, c in enumerate(q_pk_cols))
+            )
             any_cond = "TRUE" if "TRUE" in rec_conds else " OR ".join(rec_conds)
             stmts.append(
                 f"UPDATE {mv} SET\n        {sep.join(rec_assigns)}\n"
@@ -1643,6 +1763,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         recompute_val_row_sql: Optional[str] = None,
         surviving_cond: Optional[str] = None,
         adopt_on_cnt0_cols: Sequence[str] = (),
+        native_nulls_not_distinct: bool = False,
     ) -> Dict[str, str]:
         return {
             event: self._pg_counted_rows_body(
@@ -1658,6 +1779,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 recompute_val_row_sql=recompute_val_row_sql,
                 surviving_cond=surviving_cond,
                 adopt_on_cnt0_cols=adopt_on_cnt0_cols,
+                native_nulls_not_distinct=native_nulls_not_distinct,
             )
             for event in EVENTS
         }
@@ -1677,17 +1799,22 @@ class PgStatementMaintenanceMixin(MixinHost):
         surviving_cond: Optional[str] = None,
         adopt_on_cnt0_cols: Sequence[str] = (),
         force_recompute_vals: bool = False,
+        native_nulls_not_distinct: bool = False,
     ) -> str:
         """Body for a backing table with one row per distinct value tuple.
 
         ``key_col`` is the canonical key of the value tuple (``keys[0]`` of
-        each source); ``values`` give the value columns. Each source also
-        maps every count column to the multiplier of its contribution
+        each source); ``values`` give the value columns. When
+        ``native_nulls_not_distinct`` is True (PostgreSQL 15+ nondeterministic
+        collations), the value columns themselves carry ``UNIQUE NULLS NOT
+        DISTINCT`` and no synthetic ``__mv_pk`` column is used. Each source
+        also maps every count column to the multiplier of its contribution
         (``"1"`` or ``"0"``). Rows are upserted in key order with the signed
         counts added; rows whose counts satisfy ``empty_condition`` (over the
         backing table) are deleted, restricted to retracted keys.
         """
         q = self._q
+        use_nnd = bool(native_nulls_not_distinct and value_cols)
         q_key = q(key_col)
         q_vals = [q(c) for c in value_cols]
         q_cnts = [q(c) for c in count_cols]
@@ -1699,7 +1826,7 @@ class PgStatementMaintenanceMixin(MixinHost):
 
         def _columns(src: PgDeltaSource) -> List[str]:
             contrib = contrib_of[id(src)]
-            cols = [f"{src.keys[0]} AS __mv_k0"]
+            cols = [] if use_nnd else [f"{src.keys[0]} AS __mv_k0"]
             cols += [f"{src.values[c]} AS __mv_c{j}" for j, c in enumerate(value_cols)]
             cols += [f"{contrib[c]} AS __mv_n{j}" for j, c in enumerate(count_cols)]
             return cols
@@ -1716,79 +1843,140 @@ class PgStatementMaintenanceMixin(MixinHost):
             ]
             sets = adopt_sets + sets
             # For INTERSECT / EXCEPT with variable-representation columns
-            # (unconstrained NUMERIC/NUMERIC[]/BPCHAR/BPCHAR[]/NUMRANGE),
-            # use DISTINCT ON over a CTE instead of array_agg(...)[1] so
-            # array-typed columns keep their exact type and dimensionality
-            # while preferring branch-0 positive rows over branch-1 rows.
+            # (unconstrained NUMERIC/NUMERIC[]/BPCHAR/BPCHAR[]/NUMRANGE or
+            # nondeterministic collations), use DISTINCT ON over a CTE instead
+            # of array_agg(...)[1] so array-typed columns keep their exact type
+            # and dimensionality while preferring branch-0 positive rows.
             proj_cte_body = proj[: -len(" AS __mv_p")] if proj.endswith(" AS __mv_p") else f"({proj})"
             cnt_aggs = [f"SUM({SIGN} * __mv_n{j}) AS __mv_sum_{j}" for j in range(len(count_cols))]
             rep_cols = [f"__mv_c{j}" for j in range(len(value_cols))]
-            sel_cols = (
-                ["__mv_g.__mv_k0"]
-                + [f"__mv_rep.__mv_c{j}" for j in range(len(value_cols))]
-                + [f"__mv_g.__mv_sum_{j}" for j in range(len(count_cols))]
-            )
-            stmts = [
-                f"WITH __mv_p AS {proj_cte_body}\n"
-                f"INSERT INTO {mv_table} ({', '.join([q_key, *q_vals, *q_cnts])})\n"
-                f"    SELECT {', '.join(sel_cols)}\n"
-                f"    FROM (\n"
-                f"        SELECT __mv_k0, {', '.join(cnt_aggs)}\n"
-                f"        FROM __mv_p\n"
-                f"        GROUP BY __mv_k0\n"
-                f"    ) AS __mv_g\n"
-                f"    JOIN (\n"
-                f"        SELECT DISTINCT ON (__mv_k0) __mv_k0, {', '.join(rep_cols)}\n"
-                f"        FROM __mv_p\n"
-                f"        ORDER BY __mv_k0, ({SIGN} > 0 AND __mv_n0 > 0) DESC, (__mv_n0 > 0) DESC\n"
-                f"    ) AS __mv_rep ON __mv_rep.__mv_k0 = __mv_g.__mv_k0\n"
-                f"    ORDER BY __mv_g.__mv_k0\n"
-                f"    ON CONFLICT ({q_key}) DO UPDATE SET {', '.join(sets)};"
-            ]
+            if use_nnd:
+                rep_csv = ", ".join(rep_cols)
+                win_aggs = [
+                    f"SUM({SIGN} * __mv_n{j}) OVER (PARTITION BY {rep_csv}) AS __mv_sum_{j}"
+                    for j in range(len(count_cols))
+                ]
+                sel_cols = rep_cols + [f"__mv_sum_{j}" for j in range(len(count_cols))]
+                stmts = [
+                    f"WITH __mv_p AS {proj_cte_body},\n"
+                    f"__mv_w AS (\n"
+                    f"    SELECT {rep_csv}, {', '.join(win_aggs)}, {SIGN}, __mv_n0\n"
+                    f"    FROM __mv_p\n"
+                    f")\n"
+                    f"INSERT INTO {mv_table} ({', '.join([*q_vals, *q_cnts])})\n"
+                    f"    SELECT DISTINCT ON ({rep_csv}) {', '.join(sel_cols)}\n"
+                    f"    FROM __mv_w\n"
+                    f"    ORDER BY {rep_csv}, ({SIGN} > 0 AND __mv_n0 > 0) DESC, (__mv_n0 > 0) DESC\n"
+                    f"    ON CONFLICT ({', '.join(q_vals)}) DO UPDATE SET {', '.join(sets)};"
+                ]
+            else:
+                sel_cols = (
+                    ["__mv_g.__mv_k0"]
+                    + [f"__mv_rep.__mv_c{j}" for j in range(len(value_cols))]
+                    + [f"__mv_g.__mv_sum_{j}" for j in range(len(count_cols))]
+                )
+                stmts = [
+                    f"WITH __mv_p AS {proj_cte_body}\n"
+                    f"INSERT INTO {mv_table} ({', '.join([q_key, *q_vals, *q_cnts])})\n"
+                    f"    SELECT {', '.join(sel_cols)}\n"
+                    f"    FROM (\n"
+                    f"        SELECT __mv_k0, {', '.join(cnt_aggs)}\n"
+                    f"        FROM __mv_p\n"
+                    f"        GROUP BY __mv_k0\n"
+                    f"    ) AS __mv_g\n"
+                    f"    JOIN (\n"
+                    f"        SELECT DISTINCT ON (__mv_k0) __mv_k0, {', '.join(rep_cols)}\n"
+                    f"        FROM __mv_p\n"
+                    f"        ORDER BY __mv_k0, ({SIGN} > 0 AND __mv_n0 > 0) DESC, (__mv_n0 > 0) DESC\n"
+                    f"    ) AS __mv_rep ON __mv_rep.__mv_k0 = __mv_g.__mv_k0\n"
+                    f"    ORDER BY __mv_g.__mv_k0\n"
+                    f"    ON CONFLICT ({q_key}) DO UPDATE SET {', '.join(sets)};"
+                ]
         else:
-            group_cols = ["__mv_p.__mv_k0"] + [f"__mv_p.__mv_c{j}" for j in range(len(value_cols))]
-            sel_val_cols = list(group_cols)
-            cnt_vals = [f"SUM({s} * __mv_p.__mv_n{j})" for j in range(len(count_cols))]
-            stmts = [
-                f"INSERT INTO {mv_table} ({', '.join([q_key, *q_vals, *q_cnts])})\n"
-                f"    SELECT {', '.join(sel_val_cols + cnt_vals)}\n"
-                f"    FROM {proj}\n"
-                f"    GROUP BY {', '.join(group_cols)}\n"
-                f"    ORDER BY __mv_p.__mv_k0\n"
-                f"    ON CONFLICT ({q_key}) DO UPDATE SET {', '.join(sets)};"
-            ]
+            if use_nnd:
+                group_cols = [f"__mv_p.__mv_c{j}" for j in range(len(value_cols))]
+                cnt_vals = [f"SUM({s} * __mv_p.__mv_n{j})" for j in range(len(count_cols))]
+                stmts = [
+                    f"INSERT INTO {mv_table} ({', '.join([*q_vals, *q_cnts])})\n"
+                    f"    SELECT {', '.join(group_cols + cnt_vals)}\n"
+                    f"    FROM {proj}\n"
+                    f"    GROUP BY {', '.join(group_cols)}\n"
+                    f"    ORDER BY {', '.join(group_cols)}\n"
+                    f"    ON CONFLICT ({', '.join(q_vals)}) DO UPDATE SET {', '.join(sets)};"
+                ]
+            else:
+                group_cols = ["__mv_p.__mv_k0"] + [f"__mv_p.__mv_c{j}" for j in range(len(value_cols))]
+                sel_val_cols = list(group_cols)
+                cnt_vals = [f"SUM({s} * __mv_p.__mv_n{j})" for j in range(len(count_cols))]
+                stmts = [
+                    f"INSERT INTO {mv_table} ({', '.join([q_key, *q_vals, *q_cnts])})\n"
+                    f"    SELECT {', '.join(sel_val_cols + cnt_vals)}\n"
+                    f"    FROM {proj}\n"
+                    f"    GROUP BY {', '.join(group_cols)}\n"
+                    f"    ORDER BY __mv_p.__mv_k0\n"
+                    f"    ON CONFLICT ({q_key}) DO UPDATE SET {', '.join(sets)};"
+                ]
         if event_has_old(event) or force_recompute_vals:
             del_filter = "" if force_recompute_vals else f" WHERE {s} < 0"
-            stmts.append(
-                f"DELETE FROM {mv_table}\n"
-                f"    WHERE {mv_table}.{q_key} IN (SELECT __mv_p.__mv_k0 FROM {proj}{del_filter})\n"
-                f"    AND {empty_condition};"
-            )
+            if use_nnd:
+                dk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_dk{j}" for j in range(len(value_cols)))
+                dk_match = " AND ".join(
+                    self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{j}', value_cols[j])}")
+                    for j, qc in enumerate(q_vals)
+                )
+                stmts.append(
+                    f"DELETE FROM {mv_table}\n"
+                    f"    USING (SELECT DISTINCT {dk_sel} FROM {proj}{del_filter}) AS __mv_dk\n"
+                    f"    WHERE {dk_match}\n"
+                    f"    AND {empty_condition};"
+                )
+            else:
+                stmts.append(
+                    f"DELETE FROM {mv_table}\n"
+                    f"    WHERE {mv_table}.{q_key} IN (SELECT __mv_p.__mv_k0 FROM {proj}{del_filter})\n"
+                    f"    AND {empty_condition};"
+                )
         if recompute_set and recompute_val_row_sql:
             branch0_filter = " AND __mv_p.__mv_n0 > 0" if has_cnt0 else ""
             ref_targets: List[Tuple[int, str]] = [
                 (j, q_vals[j]) for j, c in enumerate(value_cols) if c.lower() in recompute_set
             ]
             if ref_targets:
+                lat_val_src = f"SELECT TRUE AS __mv_found, __mv_raw.* FROM ({recompute_val_row_sql}) AS __mv_raw"
                 if len(ref_targets) == 1:
                     qc = ref_targets[0][1]
-                    set_clause = f"{qc} = COALESCE(({recompute_val_row_sql}), {mv_table}.{qc})"
+                    set_clause = (
+                        f"{qc} = (SELECT CASE WHEN __mv_l.__mv_found IS TRUE THEN __mv_l.__mv_l0 ELSE {mv_table}.{qc} END "
+                        f"FROM (SELECT 1) AS __mv_1 LEFT JOIN LATERAL ({lat_val_src}) AS __mv_l ON TRUE)"
+                    )
                 else:
                     lhs_cols = ", ".join(qc for _, qc in ref_targets)
                     sel_cols = ", ".join(
-                        f"COALESCE(__mv_l.__mv_l{r_idx}, {mv_table}.{qc})"
+                        f"CASE WHEN __mv_l.__mv_found IS TRUE THEN __mv_l.__mv_l{r_idx} ELSE {mv_table}.{qc} END"
                         for r_idx, (_, qc) in enumerate(ref_targets)
                     )
                     set_clause = (
                         f"({lhs_cols}) = (SELECT {sel_cols} FROM (SELECT 1) AS __mv_1 "
-                        f"LEFT JOIN LATERAL ({recompute_val_row_sql}) AS __mv_l ON TRUE)"
+                        f"LEFT JOIN LATERAL ({lat_val_src}) AS __mv_l ON TRUE)"
                     )
                 surv = f" AND ({surviving_cond})" if surviving_cond else ""
                 if force_recompute_vals:
-                    stmts.append(
-                        f"UPDATE {mv_table} SET {set_clause}\n"
-                        f"    WHERE {mv_table}.{q_key} IN (SELECT __mv_p.__mv_k0 FROM {proj}){surv};"
-                    )
+                    if use_nnd:
+                        rk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_rk{j}" for j in range(len(value_cols)))
+                        rk_match = " AND ".join(
+                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_rk.__mv_rk{j}', value_cols[j])}")
+                            for j, qc in enumerate(q_vals)
+                        )
+                        stmts.append(
+                            f"UPDATE {mv_table} SET {set_clause}\n"
+                            f"    FROM (SELECT DISTINCT {rk_sel} FROM {proj}) AS __mv_rk\n"
+                            f"    WHERE {rk_match}{surv};"
+                        )
+                    else:
+                        stmts.append(
+                            f"UPDATE {mv_table} SET {set_clause}\n"
+                            f"    WHERE {mv_table}.{q_key} IN (SELECT __mv_p.__mv_k0 FROM {proj}){surv};"
+                        )
                 elif event_has_old(event):
                     rec_cols: List[str] = []
                     rec_conds: List[str] = []
@@ -1803,11 +1991,6 @@ class PgStatementMaintenanceMixin(MixinHost):
                             f"pg_catalog.array_agg(DISTINCT ROW(__mv_p.__mv_c{j})::pg_catalog.text) "
                             f"FILTER (WHERE {s} > 0{branch0_filter} AND (__mv_p.__mv_c{j}) IS DISTINCT FROM NULL) AS {icol}"
                         )
-                        # Refresh whenever a row with the stored representation was
-                        # deleted OR updated (an UPDATE moves the tuple to a new
-                        # physical ctid, changing scan-order tie winners even when
-                        # its scale stayed the same), OR when an inserted/updated
-                        # row carries a different representation for the same key.
                         rec_conds.append(
                             f"({mv_table}.{qc} IS DISTINCT FROM NULL AND ("
                             f"ROW({mv_table}.{qc})::pg_catalog.text = ANY(__mv_r.{dcol}) OR "
@@ -1815,21 +1998,33 @@ class PgStatementMaintenanceMixin(MixinHost):
                             f"NOT (ARRAY[ROW({mv_table}.{qc})::pg_catalog.text] @> __mv_r.{icol}))))"
                         )
                     any_cond = " OR ".join(rec_conds)
-                    stmts.append(
-                        f"UPDATE {mv_table} SET {set_clause}\n"
-                        f"    FROM (\n"
-                        f"        SELECT __mv_p.__mv_k0 AS __mv_key0, {', '.join(rec_cols)}\n"
-                        f"        FROM {proj}\n"
-                        f"        GROUP BY __mv_p.__mv_k0\n"
-                        f"    ) AS __mv_r\n"
-                        f"    WHERE {mv_table}.{q_key} = __mv_r.__mv_key0{surv} AND ({any_cond});"
-                    )
+                    if use_nnd:
+                        rk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_key{j}" for j in range(len(value_cols)))
+                        rk_grp = ", ".join(f"__mv_p.__mv_c{j}" for j in range(len(value_cols)))
+                        rk_match = " AND ".join(
+                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{j}', value_cols[j])}")
+                            for j, qc in enumerate(q_vals)
+                        )
+                        stmts.append(
+                            f"UPDATE {mv_table} SET {set_clause}\n"
+                            f"    FROM (\n"
+                            f"        SELECT {rk_sel}, {', '.join(rec_cols)}\n"
+                            f"        FROM {proj}\n"
+                            f"        GROUP BY {rk_grp}\n"
+                            f"    ) AS __mv_r\n"
+                            f"    WHERE {rk_match}{surv} AND ({any_cond});"
+                        )
+                    else:
+                        stmts.append(
+                            f"UPDATE {mv_table} SET {set_clause}\n"
+                            f"    FROM (\n"
+                            f"        SELECT __mv_p.__mv_k0 AS __mv_key0, {', '.join(rec_cols)}\n"
+                            f"        FROM {proj}\n"
+                            f"        GROUP BY __mv_p.__mv_k0\n"
+                            f"    ) AS __mv_r\n"
+                            f"    WHERE {mv_table}.{q_key} = __mv_r.__mv_key0{surv} AND ({any_cond});"
+                        )
                 else:
-                    # INSERT: refresh only when an inserted row introduces a
-                    # different representation for an already-existing key (for
-                    # example, INSERT into branch 0 of a UNION when branch 1
-                    # previously supplied the representative, or into a freed
-                    # earlier heap slot).
                     ins_cols: List[str] = []
                     ins_conds: List[str] = []
                     for r_idx, (j, qc) in enumerate(ref_targets):
@@ -1843,15 +2038,32 @@ class PgStatementMaintenanceMixin(MixinHost):
                             f"NOT (ARRAY[ROW({mv_table}.{qc})::pg_catalog.text] @> __mv_r.{icol}))"
                         )
                     any_ins_cond = " OR ".join(ins_conds)
-                    stmts.append(
-                        f"UPDATE {mv_table} SET {set_clause}\n"
-                        f"    FROM (\n"
-                        f"        SELECT __mv_p.__mv_k0 AS __mv_key0, {', '.join(ins_cols)}\n"
-                        f"        FROM {proj}\n"
-                        f"        GROUP BY __mv_p.__mv_k0\n"
-                        f"    ) AS __mv_r\n"
-                        f"    WHERE {mv_table}.{q_key} = __mv_r.__mv_key0{surv} AND ({any_ins_cond});"
-                    )
+                    if use_nnd:
+                        rk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_key{j}" for j in range(len(value_cols)))
+                        rk_grp = ", ".join(f"__mv_p.__mv_c{j}" for j in range(len(value_cols)))
+                        rk_match = " AND ".join(
+                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{j}', value_cols[j])}")
+                            for j, qc in enumerate(q_vals)
+                        )
+                        stmts.append(
+                            f"UPDATE {mv_table} SET {set_clause}\n"
+                            f"    FROM (\n"
+                            f"        SELECT {rk_sel}, {', '.join(ins_cols)}\n"
+                            f"        FROM {proj}\n"
+                            f"        GROUP BY {rk_grp}\n"
+                            f"    ) AS __mv_r\n"
+                            f"    WHERE {rk_match}{surv} AND ({any_ins_cond});"
+                        )
+                    else:
+                        stmts.append(
+                            f"UPDATE {mv_table} SET {set_clause}\n"
+                            f"    FROM (\n"
+                            f"        SELECT __mv_p.__mv_k0 AS __mv_key0, {', '.join(ins_cols)}\n"
+                            f"        FROM {proj}\n"
+                            f"        GROUP BY __mv_p.__mv_k0\n"
+                            f"    ) AS __mv_r\n"
+                            f"    WHERE {mv_table}.{q_key} = __mv_r.__mv_key0{surv} AND ({any_ins_cond});"
+                        )
         return "\n".join(stmts)
 
     # ------------------------------------------------------------------
@@ -2100,8 +2312,13 @@ class PgStatementMaintenanceMixin(MixinHost):
             "$mv_key$;"
         )
 
-    def _pg_probe_queries(self) -> List[Tuple[str, str, Optional[str], bool]]:
-        """Return ``[(label, probe_sql, fallback_sql, check_key_type), ...]``
+    def _pg_probe_queries(
+        self,
+        *,
+        uses_key_text_fn: bool = True,
+        is_full_refresh: bool = False,
+    ) -> List[Tuple[str, str, Optional[str], bool, bool]]:
+        """Return ``[(label, probe_sql, fallback_sql, check_key_type, check_key_collation), ...]``
         for registration-time probing of grouping, deduplication, set-operation,
         window-partition, aggregate-DISTINCT, and MIN/MAX expression types.
 
@@ -2360,20 +2577,22 @@ class PgStatementMaintenanceMixin(MixinHost):
 
         _collect_branches(main_start, len(toks))
 
-        probes_by_key: Dict[Tuple[str, Optional[str]], Tuple[str, bool]] = {}
+        probes_by_key: Dict[Tuple[str, Optional[str]], Tuple[str, bool, bool]] = {}
 
         def _add_probe(
             label: str,
             probe_sql: str,
             check_key_type: bool,
             fallback_sql: Optional[str] = None,
+            check_key_collation: Optional[bool] = None,
         ) -> None:
+            chk_coll = check_key_type if check_key_collation is None else check_key_collation
             key = (probe_sql, fallback_sql)
             prev = probes_by_key.get(key)
             if prev is None:
-                probes_by_key[key] = (label, check_key_type)
-            elif check_key_type and not prev[1]:
-                probes_by_key[key] = (prev[0], True)
+                probes_by_key[key] = (label, check_key_type, chk_coll)
+            else:
+                probes_by_key[key] = (prev[0], prev[1] or check_key_type, prev[2] or chk_coll)
 
         def _expand_source_col_count(
             src: Any, local_ctes: Dict[str, Optional[List[str]]]
@@ -2502,27 +2721,74 @@ class PgStatementMaintenanceMixin(MixinHost):
                     return None
             return None
 
+        def _is_star_item(raw_expr: str) -> bool:
+            """``*`` or ``t.*``, read from the parsed expression."""
+            try:
+                node = parse_sql_ast(raw_expr, dialect=Dialect.POSTGRES)
+            except sqlglot.errors.SqlglotError:
+                return False
+            return isinstance(node, sqlglot_exp.Star) or (
+                isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star)
+            )
+
+        def _planned_nondet_expr(expr_sql: Optional[str], fallback_sql_expr: Optional[str] = None) -> bool:
+            if not expr_sql:
+                return False
+            qual_j = len(self.view.joins) > 1
+            if self._pg_expr_has_nondet_collation(expr_sql, qualify_join=qual_j):
+                return True
+            if fallback_sql_expr and self._pg_expr_has_nondet_collation(fallback_sql_expr, qualify_join=qual_j):
+                return True
+            if getattr(self, "_alg_mode", None) == "union_all_agg":
+                meta_ua = self._extract_union_all_agg_metadata()
+                if meta_ua is not None:
+                    ua_ctx = self._union_all_common_ctx(meta_ua[2])
+                    if ua_ctx._pg_expr_has_nondet_collation(expr_sql):
+                        return True
+                    if fallback_sql_expr and ua_ctx._pg_expr_has_nondet_collation(fallback_sql_expr):
+                        return True
+            return False
+
+        def _should_check_collation(is_key_probe: bool, planned_nondet: bool) -> bool:
+            if is_full_refresh:
+                return False
+            if uses_key_text_fn and is_key_probe:
+                return True
+            return not planned_nondet
+
         def _probe_query_output_columns(
             query_sql: str,
             prefix_sql: str,
             col_labels: Optional[List[str]],
             fallback_label: str,
+            planned_nondet_flags: Optional[Sequence[bool]] = None,
         ) -> None:
             if col_labels:
                 ncols = len(col_labels)
                 col_list = ", ".join(f"__mv_c{ci}" for ci in range(ncols))
                 for ci in range(ncols):
+                    p_nd = bool(planned_nondet_flags[ci]) if planned_nondet_flags and ci < len(planned_nondet_flags) else False
                     q_sql = (
                         f"{prefix_sql}"
                         f"SELECT pg_catalog.pg_typeof(q.__mv_c{ci})::pg_catalog.oid "
                         f"FROM (SELECT 1) AS __mv_one "
                         f"LEFT JOIN (SELECT * FROM ({query_sql}\n) AS __mv_v({col_list}) WHERE false) AS q ON true"
                     )
-                    _add_probe(col_labels[ci] or f"{fallback_label} {ci + 1}", q_sql, True)
+                    _add_probe(
+                        col_labels[ci] or f"{fallback_label} {ci + 1}",
+                        q_sql,
+                        True,
+                        check_key_collation=_should_check_collation(True, p_nd),
+                    )
             else:
-                for it in self.view.select_items:
+                for idx_it, it in enumerate(self.view.select_items):
                     if not it.alias or it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*"):
                         continue
+                    p_nd = (
+                        bool(planned_nondet_flags[idx_it])
+                        if planned_nondet_flags and idx_it < len(planned_nondet_flags)
+                        else _planned_nondet_expr(it.raw_expr)
+                    )
                     q_col = self._q(it.alias)
                     q_sql = (
                         f"{prefix_sql}"
@@ -2530,7 +2796,12 @@ class PgStatementMaintenanceMixin(MixinHost):
                         f"FROM (SELECT 1) AS __mv_one "
                         f"LEFT JOIN (SELECT * FROM ({query_sql}\n) AS __mv_v WHERE false) AS q ON true"
                     )
-                    _add_probe(it.alias, q_sql, True)
+                    _add_probe(
+                        it.alias,
+                        q_sql,
+                        True,
+                        check_key_collation=_should_check_collation(True, p_nd),
+                    )
 
         # 3. For deduplicating set operations (UNION / INTERSECT [ALL] / EXCEPT [ALL]),
         #    resolve output column count across ALL branches and probe every output column.
@@ -2540,7 +2811,25 @@ class PgStatementMaintenanceMixin(MixinHost):
                 resolved_cols = _branch_output_cols(b_lo, b_hi, cte_cols_map)
                 if resolved_cols:
                     break
-            _probe_query_output_columns(raw_sql, "", resolved_cols, "set-operation column")
+            setop_nd_flags: Optional[List[bool]] = None
+            setop_branches = self._parse_setop_branches()
+            if setop_branches:
+                merged_so = self._union_all_common_ctx([bs for _, bs in setop_branches])
+                if merged_so.primary_schema is not None:
+                    setop_nd_flags = [
+                        bool(
+                            c.nondeterministic_collation
+                            or merged_so._pg_expr_has_nondet_collation(self._q(c.name))
+                        )
+                        for c in merged_so.primary_schema.columns.values()
+                    ]
+            _probe_query_output_columns(
+                raw_sql,
+                "",
+                resolved_cols,
+                "set-operation column",
+                planned_nondet_flags=setop_nd_flags,
+            )
 
         # 4. For each SELECT branch, slice FROM verbatim and probe GROUP BY,
         #    SELECT DISTINCT / DISTINCT ON, window PARTITION BY, aggregate
@@ -2732,6 +3021,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 *,
                 fallback_expr_sql: Optional[str] = None,
                 group_by_sql: Optional[str] = None,
+                is_key_probe: bool = True,
             ) -> None:
                 es = expr_sql.strip()
                 if not es:
@@ -2742,7 +3032,17 @@ class PgStatementMaintenanceMixin(MixinHost):
                     if fallback_expr_sql and fallback_expr_sql.strip() and fallback_expr_sql.strip() != es
                     else None
                 )
-                _add_probe(es, q_sql, check_key_type, fallback_sql=fb_sql)
+                chk_coll = _should_check_collation(
+                    is_key_probe,
+                    _planned_nondet_expr(es, fallback_expr_sql),
+                )
+                _add_probe(
+                    es,
+                    q_sql,
+                    check_key_type,
+                    fallback_sql=fb_sql,
+                    check_key_collation=chk_coll,
+                )
 
             # 4a. GROUP BY expressions (including GROUPING SETS / ROLLUP / CUBE).
             #     For bare identifiers matching a SELECT output alias, probe the
@@ -2857,9 +3157,28 @@ class PgStatementMaintenanceMixin(MixinHost):
                     # (handles SELECT DISTINCT *, named WINDOW, GROUP BY + aggregate,
                     # and window functions like LAG without tearing them out of scope).
                     dist_cols = _select_output_cols(b_ast, eff_ctes)
-                    _probe_query_output_columns(branch_sql, eff_with_prefix, dist_cols, "DISTINCT column")
+                    dist_nd_flags: Optional[List[bool]] = None
+                    if dist_cols:
+                        dist_nd_flags = []
+                        non_agg_items = [it for it in self.view.select_items if not it.is_aggregate]
+                        for ci, col_lbl in enumerate(dist_cols):
+                            if ci < len(non_agg_items) and not _is_star_item(non_agg_items[ci].raw_expr):
+                                dist_nd_flags.append(_planned_nondet_expr(non_agg_items[ci].raw_expr))
+                            else:
+                                dist_nd_flags.append(_planned_nondet_expr(col_lbl))
+                    _probe_query_output_columns(
+                        branch_sql,
+                        eff_with_prefix,
+                        dist_cols,
+                        "DISTINCT column",
+                        planned_nondet_flags=dist_nd_flags,
+                    )
 
-            # 4c. Window PARTITION BY (inline OVER (...) and named WINDOW clauses)
+            # 4c. Window PARTITION BY (inline OVER (...) and named WINDOW clauses).
+            #     Keep check_key_collation=True: when Tier 2 uses hash_record_extended
+            #     or the view lock, uses_key_text_fn is False so the collation check is
+            #     not emitted; when Tier 2 falls back to _pg_key_text_fn (e.g. an
+            #     offline plan lacking collation metadata), fail closed with 0A000.
             for se in sel_exprs:
                 for win in se.find_all(sqlglot_exp.Window):
                     for pe in list(win.args.get("partition_by") or ()):
@@ -2882,7 +3201,11 @@ class PgStatementMaintenanceMixin(MixinHost):
                         group_by_sql=probe_group_sql if pe_has_agg else None,
                     )
 
-            # 4d. Aggregate DISTINCT arguments (e.g. COUNT(DISTINCT ...)) in SELECT and HAVING
+            # 4d. Aggregate DISTINCT arguments (e.g. COUNT(DISTINCT ...)) in SELECT and HAVING.
+            #     DISTINCT auxiliary tables store __val in its native PostgreSQL type
+            #     (never passed through _pg_key_text_fn), so a live-compiled plan with
+            #     matching nondeterministic collation succeeds, while an offline plan
+            #     compiled without nondeterministic collation metadata fails closed.
             dist_agg_args: List[Tuple[str, bool]] = []
             for se in sel_exprs:
                 _find_top_level_distinct_agg_args(se, dist_agg_args)
@@ -2894,9 +3217,10 @@ class PgStatementMaintenanceMixin(MixinHost):
                     da_sql,
                     True,
                     group_by_sql=probe_group_sql if da_has_agg else None,
+                    is_key_probe=False,
                 )
 
-            # 4e. MIN/MAX arguments (nondeterministic collation check only) in SELECT and HAVING
+            # 4e. MIN/MAX arguments (nondeterministic collation check when not planned nondet)
             minmax_args: List[Tuple[str, bool]] = []
             for se in sel_exprs:
                 _find_top_level_minmax(se, minmax_args)
@@ -2907,25 +3231,26 @@ class PgStatementMaintenanceMixin(MixinHost):
                     ma_sql,
                     False,
                     group_by_sql=probe_group_sql if ma_has_agg else None,
+                    is_key_probe=False,
                 )
 
         return [
-            (lbl, q_sql, fb_sql, chk)
-            for (q_sql, fb_sql), (lbl, chk) in probes_by_key.items()
+            (lbl, q_sql, fb_sql, chk, chk_coll)
+            for (q_sql, fb_sql), (lbl, chk, chk_coll) in probes_by_key.items()
         ]
 
-    def _pg_collation_guard_ddl(self) -> Optional[str]:
-        """Refuse (0A000) at registration any view whose keys use a
-        nondeterministic collation (including inside domains, ranges,
-        multiranges, arrays, or composite fields) or an unsupported key type
-        (such as anonymous ``record``).
-
-        Under a nondeterministic collation (PostgreSQL 12+) distinct strings
-        compare equal ('A' = 'a' under a case-insensitive ICU collation):
-        ``GROUP BY`` merges them, so no canonical text or index on the stored
-        value identifies the group. Returns None when the view neither groups,
-        deduplicates nor takes MIN/MAX.
-        """
+    def _pg_collation_guard_ddl(
+        self,
+        *,
+        uses_key_text_fn: bool = True,
+        is_full_refresh: bool = False,
+    ) -> Optional[str]:
+        """Refuse (0A000) at registration any view with an unsupported key type
+        (such as anonymous ``record``) or any grouping / DISTINCT /
+        set-operation / window-partition / agg-DISTINCT / MIN-MAX expression
+        whose live nondeterministic collation is incompatible with the compiled
+        plan (either because the plan relies on ``_pg_key_text_fn`` or because
+        it was compiled offline without the live nondeterministic collation)."""
         sql = self.view.raw_select_sql
         if not re.search(r"\b(?:GROUP|DISTINCT|UNION|INTERSECT|EXCEPT|PARTITION|MIN|MAX)\b", sql, re.IGNORECASE):
             return None
@@ -2937,7 +3262,12 @@ class PgStatementMaintenanceMixin(MixinHost):
             tag = tag[:-1] + "x$"
         table_list = ", ".join("'" + self._q(t).replace("'", "''") + "'" for t in tables)
 
-        probe_queries = self._pg_probe_queries()
+        probe_queries = self._pg_probe_queries(
+            uses_key_text_fn=uses_key_text_fn,
+            is_full_refresh=is_full_refresh,
+        )
+        if not probe_queries and not uses_key_text_fn:
+            return None
         probe_block = ""
         if probe_queries:
             def _lit(val: str) -> str:
@@ -2946,44 +3276,86 @@ class PgStatementMaintenanceMixin(MixinHost):
             values_rows = ",\n      ".join(
                 f"({_lit(lbl)}::pg_catalog.text, {_lit(q_sql)}::pg_catalog.text, "
                 f"{_lit(fb_sql) + '::pg_catalog.text' if fb_sql is not None else 'NULL::pg_catalog.text'}, "
-                f"{'true' if chk else 'false'})"
-                for lbl, q_sql, fb_sql, chk in probe_queries
+                f"{'true' if chk else 'false'}, {'true' if chk_coll else 'false'})"
+                for lbl, q_sql, fb_sql, chk, chk_coll in probe_queries
             )
+            nondet_check_block = ""
+            if any(chk_coll for *_, chk_coll in probe_queries):
+                nondet_check_block = (
+                    "      IF ver_num >= 120000 AND probe_rec.chk_coll THEN\n"
+                    "        bad_coll := NULL;\n"
+                    "        coll_for := NULL;\n"
+                    "        IF used_q IS NOT NULL THEN\n"
+                    "          BEGIN\n"
+                    "            EXECUTE pg_catalog.replace(\n"
+                    "              pg_catalog.replace(used_q, 'SELECT pg_catalog.pg_typeof(q.__mv_', 'SELECT pg_catalog.pg_collation_for(q.__mv_'),\n"
+                    "              ')::pg_catalog.oid FROM (SELECT 1) AS __mv_one ', ') FROM (SELECT 1) AS __mv_one '\n"
+                    "            ) INTO coll_for;\n"
+                    "          EXCEPTION WHEN datatype_mismatch OR indeterminate_collation OR undefined_function THEN\n"
+                    "            coll_for := NULL;\n"
+                    "          END;\n"
+                    "        END IF;\n"
+                    "        IF coll_for IS NOT NULL THEN\n"
+                    "          SELECT c.collname::pg_catalog.text INTO bad_coll\n"
+                    "          FROM pg_catalog.pg_collation c\n"
+                    "          JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace\n"
+                    "          WHERE NOT c.collisdeterministic\n"
+                    "            AND ((coll_for = pg_catalog.quote_ident(c.collname) AND pg_catalog.pg_collation_is_visible(c.oid))\n"
+                    "                 OR coll_for = pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.collname))\n"
+                    "          ORDER BY (coll_for = pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.collname)) DESC\n"
+                    "          LIMIT 1;\n"
+                    "        ELSE\n"
+                    "          EXECUTE type_walk_sql\n"
+                    "            || 'SELECT c.collname::pg_catalog.text FROM kt JOIN pg_catalog.pg_collation c ON c.oid = kt.coll_oid '\n"
+                    "            || 'WHERE NOT c.collisdeterministic LIMIT 1'\n"
+                    "            INTO bad_coll USING k_oid;\n"
+                    "        END IF;\n"
+                    "        IF bad_coll IS NOT NULL THEN\n"
+                    "          RAISE EXCEPTION 'matview: % uses the nondeterministic collation %, which requires PostgreSQL 15+ collation-aware key maintenance',\n"
+                    "            probe_rec.lbl, pg_catalog.quote_ident(bad_coll)\n"
+                    "            USING ERRCODE = 'feature_not_supported';\n"
+                    "        END IF;\n"
+                    "      END IF;\n"
+                )
             probe_block = (
                 "  FOR probe_rec IN\n"
                 "    SELECT * FROM (VALUES\n"
                 f"      {values_rows}\n"
-                "    ) AS __mv_p(lbl, q_sql, fb_sql, chk_type)\n"
+                "    ) AS __mv_p(lbl, q_sql, fb_sql, chk_type, chk_coll)\n"
                 "  LOOP\n"
                 "    k_oid := NULL;\n"
+                "    used_q := NULL;\n"
                 "    BEGIN\n"
                 "      EXECUTE probe_rec.q_sql INTO k_oid;\n"
+                "      used_q := probe_rec.q_sql;\n"
                 "    EXCEPTION WHEN undefined_column OR undefined_table OR undefined_function THEN\n"
                 "      k_oid := NULL;\n"
                 "      IF probe_rec.fb_sql IS NOT NULL THEN\n"
                 "        BEGIN\n"
                 "          EXECUTE probe_rec.fb_sql INTO k_oid;\n"
+                "          used_q := probe_rec.fb_sql;\n"
                 "        EXCEPTION WHEN undefined_column OR undefined_table OR undefined_function THEN\n"
                 "          k_oid := NULL;\n"
+                "          used_q := NULL;\n"
                 "        END;\n"
                 "      END IF;\n"
                 "    END;\n"
                 "    IF k_oid IS NOT NULL THEN\n"
                 "      type_walk_sql :=\n"
-                "        'WITH RECURSIVE kt(type_oid, coll_oid, depth) AS ('\n"
-                "        ' SELECT $1, 0::pg_catalog.oid, 0'\n"
+                "        'WITH RECURSIVE kt(type_oid, coll_oid, visited) AS ('\n"
+                "        ' SELECT $1, 0::pg_catalog.oid, ARRAY[$1]'\n"
                 "        ' UNION ALL'\n"
-                "        ' SELECT nxt.type_oid, nxt.coll_oid, kt.depth + 1'\n"
+                "        ' SELECT nxt.type_oid, nxt.coll_oid, kt.visited || nxt.type_oid'\n"
                 "        ' FROM kt JOIN pg_catalog.pg_type t ON t.oid = kt.type_oid'\n"
                 "        ' CROSS JOIN LATERAL ('\n"
-                "        '   SELECT t.typbasetype AS type_oid, CASE WHEN t.typcollation <> 0 THEN t.typcollation ELSE kt.coll_oid END AS coll_oid WHERE t.typtype = ''d'''\n"
-                "        '   UNION ALL SELECT t.typelem, 0::pg_catalog.oid WHERE t.typcategory = ''A'' AND t.typelem <> 0'\n"
+                "        '   SELECT t.typbasetype AS type_oid, CASE WHEN kt.coll_oid <> 0 THEN kt.coll_oid ELSE t.typcollation END AS coll_oid WHERE t.typtype = ''d'''\n"
+                "        '   UNION ALL SELECT t.typelem, CASE WHEN kt.coll_oid <> 0 THEN kt.coll_oid ELSE t.typcollation END WHERE t.typcategory = ''A'' AND t.typelem <> 0'\n"
                 "        '   UNION ALL SELECT rg.rngsubtype, rg.rngcollation FROM pg_catalog.pg_range rg WHERE t.typtype = ''r'' AND rg.rngtypid = t.oid'\n"
                 "        || CASE WHEN ver_num >= 140000 THEN\n"
                 "           '   UNION ALL SELECT rg.rngtypid, 0::pg_catalog.oid FROM pg_catalog.pg_range rg WHERE t.typtype = ''m'' AND rg.rngmultitypid = t.oid'\n"
                 "           ELSE '' END\n"
                 "        || '   UNION ALL SELECT fa.atttypid, fa.attcollation FROM pg_catalog.pg_attribute fa WHERE t.typtype = ''c'' AND t.typrelid <> 0 AND fa.attrelid = t.typrelid AND fa.attnum > 0 AND NOT fa.attisdropped'\n"
-                "        ' ) AS nxt WHERE kt.depth < 16'\n"
+                "        ' ) AS nxt WHERE NOT (nxt.type_oid = ANY(kt.visited))'\n"
                 "        ') ';\n"
                 "      IF probe_rec.chk_type THEN\n"
                 "        EXECUTE type_walk_sql\n"
@@ -2996,17 +3368,49 @@ class PgStatementMaintenanceMixin(MixinHost):
                 "            USING ERRCODE = 'feature_not_supported';\n"
                 "        END IF;\n"
                 "      END IF;\n"
-                "      IF ver_num >= 120000 THEN\n"
-                "        EXECUTE type_walk_sql\n"
-                "          || 'SELECT c.collname::pg_catalog.text FROM kt JOIN pg_catalog.pg_collation c ON c.oid = kt.coll_oid '\n"
-                "          || 'WHERE NOT c.collisdeterministic LIMIT 1'\n"
-                "          INTO bad_coll USING k_oid;\n"
-                "        IF bad_coll IS NOT NULL THEN\n"
-                "          RAISE EXCEPTION 'matview: % uses the nondeterministic collation %, which is not supported for grouping, DISTINCT, set operations, window partitions or MIN/MAX',\n"
-                "            probe_rec.lbl, pg_catalog.quote_ident(bad_coll)\n"
-                "            USING ERRCODE = 'feature_not_supported';\n"
-                "        END IF;\n"
-                "      END IF;\n"
+                f"{nondet_check_block}"
+                "    END IF;\n"
+                "  END LOOP;\n"
+            )
+
+        # Legacy text fallback only when the view could not be decomposed into
+        # key probes AND the compiled plan actually uses _pg_key_text_fn.
+        legacy_scan_block = ""
+        if uses_key_text_fn and not probe_queries:
+            legacy_scan_block = (
+                "  IF ver_num < 120000 THEN\n"
+                "    RETURN;\n"
+                "  END IF;\n"
+                "  FOR r IN EXECUTE\n"
+                "      'WITH RECURSIVE col_types(rel, what, type_oid, coll_oid, visited) AS ('\n"
+                "      ' SELECT a.attrelid::pg_catalog.regclass::pg_catalog.text, a.attname::pg_catalog.text, a.atttypid, a.attcollation, ARRAY[a.atttypid]'\n"
+                "      ' FROM pg_catalog.pg_attribute a'\n"
+                "      ' WHERE a.attrelid = ANY ($1) AND a.attnum > 0 AND NOT a.attisdropped'\n"
+                "      ' UNION ALL'\n"
+                "      ' SELECT ct.rel, ct.what, nxt.type_oid, nxt.coll_oid, ct.visited || nxt.type_oid'\n"
+                "      ' FROM col_types ct JOIN pg_catalog.pg_type t ON t.oid = ct.type_oid'\n"
+                "      ' CROSS JOIN LATERAL ('\n"
+                "      '   SELECT t.typbasetype AS type_oid, CASE WHEN ct.coll_oid <> 0 THEN ct.coll_oid ELSE t.typcollation END AS coll_oid WHERE t.typtype = ''d'''\n"
+                "      '   UNION ALL SELECT t.typelem, CASE WHEN ct.coll_oid <> 0 THEN ct.coll_oid ELSE t.typcollation END WHERE t.typcategory = ''A'' AND t.typelem <> 0'\n"
+                "      '   UNION ALL SELECT rg.rngsubtype, rg.rngcollation FROM pg_catalog.pg_range rg WHERE t.typtype = ''r'' AND rg.rngtypid = t.oid'\n"
+                "      || CASE WHEN ver_num >= 140000 THEN\n"
+                "         '   UNION ALL SELECT rg.rngtypid, 0::pg_catalog.oid FROM pg_catalog.pg_range rg WHERE t.typtype = ''m'' AND rg.rngmultitypid = t.oid'\n"
+                "         ELSE '' END\n"
+                "      || '   UNION ALL SELECT fa.atttypid, fa.attcollation FROM pg_catalog.pg_attribute fa WHERE t.typtype = ''c'' AND t.typrelid <> 0 AND fa.attrelid = t.typrelid AND fa.attnum > 0 AND NOT fa.attisdropped'\n"
+                "      ' ) AS nxt WHERE NOT (nxt.type_oid = ANY(ct.visited))'\n"
+                "      ') '\n"
+                "      'SELECT DISTINCT ct.rel, ct.what, c.collname::pg_catalog.text AS coll'\n"
+                "      ' FROM col_types ct JOIN pg_catalog.pg_collation c ON c.oid = ct.coll_oid'\n"
+                "      ' WHERE NOT c.collisdeterministic'\n"
+                "      ' UNION ALL SELECT NULL, NULL, c.collname::pg_catalog.text FROM pg_catalog.pg_collation c'\n"
+                "      ' WHERE NOT c.collisdeterministic AND pg_catalog.pg_collation_is_visible(c.oid)'\n"
+                f"      USING ARRAY[{table_list}]::pg_catalog.regclass[]\n"
+                "  LOOP\n"
+                "    IF (r.what IS NOT NULL AND q ~* ('(^|[^A-Za-z0-9_$])\"?' || pg_catalog.regexp_replace(r.what, '([^A-Za-z0-9_])', '\\\\\\1', 'g') || '\"?($|[^A-Za-z0-9_$])'))\n"
+                "       OR (r.what IS NULL AND q ~* ('COLLATE\\s+(\"?[A-Za-z0-9_]+\"?\\.)?\"?' || pg_catalog.regexp_replace(r.coll, '([^A-Za-z0-9_])', '\\\\\\1', 'g') || '\"?($|[^A-Za-z0-9_$])')) THEN\n"
+                "      RAISE EXCEPTION 'matview: % uses the nondeterministic collation %, which requires PostgreSQL 15+ collation-aware key maintenance',\n"
+                "        COALESCE(r.rel || '.' || pg_catalog.quote_ident(r.what), 'the view'), pg_catalog.quote_ident(r.coll)\n"
+                "        USING ERRCODE = 'feature_not_supported';\n"
                 "    END IF;\n"
                 "  END LOOP;\n"
             )
@@ -3018,46 +3422,14 @@ class PgStatementMaintenanceMixin(MixinHost):
             "  r record;\n"
             "  probe_rec record;\n"
             "  type_walk_sql pg_catalog.text;\n"
+            "  used_q pg_catalog.text;\n"
+            "  coll_for pg_catalog.text;\n"
             "  k_oid pg_catalog.oid;\n"
             "  bad_oid pg_catalog.oid;\n"
             "  bad_coll pg_catalog.text;\n"
             "BEGIN\n"
             f"{probe_block}"
-            "  IF ver_num < 120000 THEN\n"
-            "    RETURN;\n"
-            "  END IF;\n"
-            "  FOR r IN EXECUTE\n"
-            "      'WITH RECURSIVE col_types(rel, what, type_oid, coll_oid, depth) AS ('\n"
-            "      ' SELECT a.attrelid::pg_catalog.regclass::pg_catalog.text, a.attname::pg_catalog.text, a.atttypid, a.attcollation, 0'\n"
-            "      ' FROM pg_catalog.pg_attribute a'\n"
-            "      ' WHERE a.attrelid = ANY ($1) AND a.attnum > 0 AND NOT a.attisdropped'\n"
-            "      ' UNION ALL'\n"
-            "      ' SELECT ct.rel, ct.what, nxt.type_oid, nxt.coll_oid, ct.depth + 1'\n"
-            "      ' FROM col_types ct JOIN pg_catalog.pg_type t ON t.oid = ct.type_oid'\n"
-            "      ' CROSS JOIN LATERAL ('\n"
-            "      '   SELECT t.typbasetype AS type_oid, CASE WHEN t.typcollation <> 0 THEN t.typcollation ELSE ct.coll_oid END AS coll_oid WHERE t.typtype = ''d'''\n"
-            "      '   UNION ALL SELECT t.typelem, 0::pg_catalog.oid WHERE t.typcategory = ''A'' AND t.typelem <> 0'\n"
-            "      '   UNION ALL SELECT rg.rngsubtype, rg.rngcollation FROM pg_catalog.pg_range rg WHERE t.typtype = ''r'' AND rg.rngtypid = t.oid'\n"
-            "      || CASE WHEN ver_num >= 140000 THEN\n"
-            "         '   UNION ALL SELECT rg.rngtypid, 0::pg_catalog.oid FROM pg_catalog.pg_range rg WHERE t.typtype = ''m'' AND rg.rngmultitypid = t.oid'\n"
-            "         ELSE '' END\n"
-            "      || '   UNION ALL SELECT fa.atttypid, fa.attcollation FROM pg_catalog.pg_attribute fa WHERE t.typtype = ''c'' AND t.typrelid <> 0 AND fa.attrelid = t.typrelid AND fa.attnum > 0 AND NOT fa.attisdropped'\n"
-            "      ' ) AS nxt WHERE ct.depth < 16'\n"
-            "      ') '\n"
-            "      'SELECT DISTINCT ct.rel, ct.what, c.collname::pg_catalog.text AS coll'\n"
-            "      ' FROM col_types ct JOIN pg_catalog.pg_collation c ON c.oid = ct.coll_oid'\n"
-            "      ' WHERE NOT c.collisdeterministic'\n"
-            "      ' UNION ALL SELECT NULL, NULL, c.collname::pg_catalog.text FROM pg_catalog.pg_collation c'\n"
-            "      ' WHERE NOT c.collisdeterministic'\n"
-            f"      USING ARRAY[{table_list}]::pg_catalog.regclass[]\n"
-            "  LOOP\n"
-            "    IF (r.what IS NOT NULL AND q ~* ('(^|[^A-Za-z0-9_$])\"?' || pg_catalog.regexp_replace(r.what, '([^A-Za-z0-9_])', '\\\\\\1', 'g') || '\"?($|[^A-Za-z0-9_$])'))\n"
-            "       OR (r.what IS NULL AND q ~* ('COLLATE\\s+(\"?[A-Za-z0-9_]+\"?\\.)?\"?' || pg_catalog.regexp_replace(r.coll, '([^A-Za-z0-9_])', '\\\\\\1', 'g') || '\"?($|[^A-Za-z0-9_$])')) THEN\n"
-            "      RAISE EXCEPTION 'matview: % uses the nondeterministic collation %, which is not supported for grouping, DISTINCT, set operations, window partitions or MIN/MAX',\n"
-            "        COALESCE(r.rel || '.' || pg_catalog.quote_ident(r.what), 'the view'), pg_catalog.quote_ident(r.coll)\n"
-            "        USING ERRCODE = 'feature_not_supported';\n"
-            "    END IF;\n"
-            "  END LOOP;\n"
+            f"{legacy_scan_block}"
             "END\n"
         )
         do_tag = "$mv_coll$"

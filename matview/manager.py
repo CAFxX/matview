@@ -40,6 +40,7 @@ from .connectivity import (
     introspect_plain_views,
     render_parameterized_sql,
     unwrap_dbapi_connection,
+    with_probed_pg_nondet_collations,
 )
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
@@ -79,6 +80,8 @@ from .sql_frontend import (
     parse_view_definition,
     parse_view_definitions,
     parse_view_index_spec,
+    pg_offline_nondet_collations,
+    pg_type_ref,
     quote_sql_identifier,
 )
 
@@ -150,6 +153,8 @@ from .sql_frontend import (
 #     column names, positional Tier 2/3 derived-table column bindings, exact
 #     array/json expression/window/CTE/collation typing, and ROW(...)::text
 #     ordering for non-btree offset-batch backfill columns.
+# 24: SQLite cascading-FK-coupled join views use per-event parent rebuilds
+#     instead of falling back to full refresh.
 # 25: SQLite STRICT INT/INTEGER SUM/TOTAL/AVG omit redundant approximate-value
 #     counters while retaining exact-fold dirty recomputation for overflow/precision.
 # 26: SQLite SUM never raises at write time: stored SUMs are computed without
@@ -171,7 +176,14 @@ from .sql_frontend import (
 #     explicit left-operand COLLATE BINARY wrapping on SQLite spelling refreshes.
 # 34: MySQL/MariaDB locking reads (LOCK IN SHARE MODE) on JOIN, UNION ALL,
 #     Tier 2 group-scoped, and Tier 3 full-refresh trigger recomputes.
-MATVIEW_GENERATOR_VERSION = "34"
+# 35: PostgreSQL 15+ native collation-aware incremental maintenance for
+#     nondeterministic collations (UNIQUE NULLS NOT DISTINCT backing/aux keys,
+#     IS NOT DISTINCT FROM key matching, surviving representative refresh,
+#     hash_record_extended group-lock buckets, and pg_collation_for key probes),
+#     index-usable NULL-safe key and source-row matches, grouped expressions over
+#     re-spellable keys taken from the key's member row, and derived collations
+#     on collatable backing columns.
+MATVIEW_GENERATOR_VERSION = "35"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -1334,8 +1346,9 @@ class MaterializedViewManager:
             if ts:
                 for c_name, c_def in sorted(ts.columns.items()):
                     vgen_sig = f":vgen:{c_def.generation_expr or ''}" if c_def.generated_virtual else ""
+                    nd_sig = ":nondet:1" if c_def.nondeterministic_collation else ""
                     h.update(
-                        f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}".encode("utf-8")
+                        f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}{nd_sig}".encode("utf-8")
                     )
                 if ts.fk_cascade_actions:
                     h.update(
@@ -2623,6 +2636,11 @@ class MaterializedViewManager:
         current_schema: Optional[str] = None,
     ) -> MaterializedViewPlan:
         view = self._classify_native_functions(schemas, view, plain_views=plain_views, current_schema=current_schema)
+        eff_ev = (
+            with_probed_pg_nondet_collations(self.conn, self.engine_version)
+            if self.dialect == Dialect.POSTGRES
+            else self.engine_version
+        )
         plan = generate_materialized_view(
             schemas,
             view,
@@ -2631,7 +2649,7 @@ class MaterializedViewManager:
             accept_limitations=accept,
             object_prefix=self.object_prefix,
             strict=strict,
-            engine_version=self.engine_version,
+            engine_version=eff_ev,
             watermark_catalog_table=watermark_catalog_table,
             pg_fillfactor=getattr(self, "pg_fillfactor", 80),
             sqlite_strict_backing=getattr(self, "sqlite_strict_backing", False),
@@ -5599,6 +5617,49 @@ def _resolve_dialect_and_engine_version_unprobed(
     return parse_engine_version(dialect or Dialect.SQLITE)
 
 
+def _apply_pg_offline_nondet_metadata(
+    schema_sql: str,
+    schemas: Dict[str, TableSchema],
+    resolved_ev: EngineVersion,
+) -> Tuple[Dict[str, TableSchema], EngineVersion]:
+    """Mark offline PostgreSQL columns whose collation (explicit, or through a
+    domain/composite/range type) is nondeterministic, from the schema DDL."""
+    offline_colls, offline_types = pg_offline_nondet_collations(schema_sql)
+    if not offline_colls and not offline_types:
+        return schemas, resolved_ev
+    merged_colls = resolved_ev.pg_nondeterministic_collations | offline_colls
+    merged_types = resolved_ev.pg_nondeterministic_types | offline_types
+    resolved_ev = replace(
+        resolved_ev,
+        pg_nondeterministic_collations=merged_colls,
+        pg_nondeterministic_types=merged_types,
+    )
+
+    def _known(qn: Optional[Tuple[Optional[str], str]], known: frozenset[str]) -> bool:
+        if qn is None:
+            return False
+        ns, nm = qn
+        return (f"{ns}.{nm}" if ns is not None else nm) in known
+
+    updated_schemas: Dict[str, TableSchema] = {}
+    for t_k, ts_v in schemas.items():
+        new_cols: Dict[str, ColumnDef] = {}
+        changed_ts = False
+        for c_k, c_v in ts_v.columns.items():
+            ref = None if c_v.nondeterministic_collation else pg_type_ref(c_v.data_type or "")
+            # An explicit column COLLATE overrides any underlying domain collation.
+            is_nd = ref is not None and (
+                _known(ref.collation, merged_colls) if ref.collation is not None else _known(ref.name, merged_types)
+            )
+            if is_nd:
+                new_cols[c_k] = replace(c_v, nondeterministic_collation=True)
+                changed_ts = True
+            else:
+                new_cols[c_k] = c_v
+        updated_schemas[t_k] = replace(ts_v, columns=new_cols) if changed_ts else ts_v
+    return updated_schemas, resolved_ev
+
+
 def _resolve_dialect_and_engine_version(
     schema_sql_or_dict: Any,
     dialect: Optional[Dialect | str | EngineVersion],
@@ -5608,7 +5669,9 @@ def _resolve_dialect_and_engine_version(
     if hasattr(schema_sql_or_dict, "cursor") or isinstance(schema_sql_or_dict, sqlite3.Connection):
         # Explicit versions skip detection but not the probe of the connection.
         _raw = unwrap_dbapi_connection(schema_sql_or_dict)[0]
-        resolved = with_probed_mysql_collation(_raw, with_probed_sqlite_statistics(_raw, resolved))
+        resolved = with_probed_pg_nondet_collations(
+            _raw, with_probed_mysql_collation(_raw, with_probed_sqlite_statistics(_raw, resolved))
+        )
     return resolved
 
 
@@ -5644,6 +5707,10 @@ def generate_materialized_view(
     eff_current_schema: Optional[str] = current_schema
     if isinstance(schema_sql_or_dict, str):
         schemas = parse_table_schema(schema_sql_or_dict, dialect=eff_dialect)
+        if eff_dialect == Dialect.POSTGRES:
+            schemas, resolved_ev = _apply_pg_offline_nondet_metadata(
+                schema_sql_or_dict, schemas, resolved_ev
+            )
         if eff_plain_views is None:
             eff_plain_views = parse_plain_views(schema_sql_or_dict, dialect=eff_dialect)
     elif hasattr(schema_sql_or_dict, "cursor") or isinstance(schema_sql_or_dict, sqlite3.Connection):
@@ -5757,6 +5824,10 @@ def generate_materialized_views(
     eff_current_schema: Optional[str] = current_schema
     if isinstance(schema_sql_or_dict, str):
         schemas = parse_table_schema(schema_sql_or_dict, dialect=eff_dialect)
+        if eff_dialect == Dialect.POSTGRES:
+            schemas, resolved_ev = _apply_pg_offline_nondet_metadata(
+                schema_sql_or_dict, schemas, resolved_ev
+            )
         if eff_plain_views is None:
             eff_plain_views = parse_plain_views(schema_sql_or_dict, dialect=eff_dialect)
     elif hasattr(schema_sql_or_dict, "cursor") or isinstance(schema_sql_or_dict, sqlite3.Connection):

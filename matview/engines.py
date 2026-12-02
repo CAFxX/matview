@@ -61,6 +61,15 @@ class EngineVersion:
     # character value that derives from no column (``CAST(x AS CHAR)``, ``HEX(x)``,
     # ``DATE_FORMAT(...)``); None when no connection was probed.
     mysql_connection_collation: Optional[str] = field(default=None, compare=False)
+    # PostgreSQL 12+: exact-case names (schema-qualified, plus unqualified when
+    # visible on search_path) of nondeterministic collations
+    # (``NOT pg_collation.collisdeterministic``) discovered on the connection or
+    # declared in offline schema SQL.
+    pg_nondeterministic_collations: frozenset[str] = field(default_factory=frozenset, compare=False)
+    # PostgreSQL 12+: exact-case names (schema-qualified, plus unqualified when
+    # visible on search_path) of named types (domains, composites, ranges,
+    # multiranges) whose own or nested collation is nondeterministic.
+    pg_nondeterministic_types: frozenset[str] = field(default_factory=frozenset, compare=False)
 
     def __post_init__(self) -> None:
         if self.packaging_version is None:

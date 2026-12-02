@@ -76,6 +76,73 @@ class DialectAwareParsingTests(unittest.TestCase):
             or "DECIMAL" in cols["price"].data_type.upper()
         )
 
+    def test_postgres_offline_nondeterministic_collation_ddl(self) -> None:
+        """Offline nondeterministic collations and the named types carrying one
+        are read with the sqlglot tokenizer (comments, quoting, case folding,
+        PostgreSQL boolean spellings, COLLATION ... FROM, domains without AS,
+        explicit COLLATE overriding a domain's, nested composites, ranges by
+        collation or by subtype, explicit and default multirange names)."""
+        from matview.sql_frontend import pg_collation_ref, pg_offline_nondet_collations, pg_type_ref
+
+        colls, types = pg_offline_nondet_collations(
+            """
+            CREATE COLLATION mv_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+            CREATE COLLATION IF NOT EXISTS s2."MyColl" (provider = icu, locale = 'x', deterministic = 'Off');
+            CREATE COLLATION public.pub_ci (provider = icu, locale = 'x', deterministic = no);
+            CREATE COLLATION det_c (provider = icu, locale = 'x', deterministic = true);
+            CREATE COLLATION plain_c (provider = icu, locale = 'x');
+            CREATE COLLATION copy_ci FROM mv_ci;
+            CREATE COLLATION copy_det FROM det_c;
+            -- CREATE COLLATION commented_out (deterministic = false);
+            /* CREATE COLLATION block_out (deterministic = false); */
+            CREATE DOMAIN ci_dom AS TEXT COLLATE mv_ci;
+            CREATE DOMAIN ci_dom2 ci_dom NOT NULL;
+            CREATE DOMAIN det_dom AS ci_dom COLLATE "C";
+            CREATE DOMAIN str_dom AS TEXT DEFAULT 'COLLATE mv_ci';
+            CREATE TYPE ci_leaf AS (n INT, s TEXT COLLATE mv_ci);
+            CREATE TYPE outer_t AS (id INT, leaf ci_leaf[]);
+            CREATE TYPE ok_t AS (id INT, s TEXT, d det_dom);
+            CREATE TYPE ci_range AS RANGE (subtype = text, collation = copy_ci, multirange_type_name = ci_mrng);
+            CREATE TYPE dom_range AS RANGE (subtype = ci_dom2);
+            CREATE TYPE "Thing" AS RANGE (subtype = text, collation = s2."MyColl");
+            CREATE TYPE det_range AS RANGE (subtype = text, collation = det_c);
+            """
+        )
+        def _with_public(names: set) -> set:
+            # an unqualified object lives in the first search_path schema, normally public
+            return names | {f"public.{n}" for n in names if "." not in n}
+
+        self.assertEqual(
+            colls, _with_public({"mv_ci", "s2.MyColl", "pub_ci", "copy_ci"}) | {"public.pub_ci"},
+        )
+        self.assertEqual(
+            types,
+            _with_public({"ci_dom", "ci_dom2", "ci_leaf", "outer_t", "ci_range", "ci_mrng", "dom_range",
+                          "dom_multirange", "Thing", "Thing_multirange"}),
+        )
+        # psql meta-command lines (no semicolon) and DO-block bodies do not hide DDL.
+        colls_m, types_m = pg_offline_nondet_collations(
+            "\\restrict k\n"
+            "CREATE COLLATION mv_ci (provider = icu, locale = 'x', deterministic = false);\n"
+            "\\connect db\n"
+            "DO $$ BEGIN CREATE DOMAIN cid AS text COLLATE mv_ci; EXCEPTION WHEN duplicate_object THEN NULL; END $$;\n"
+            "DO $f$ BEGIN CREATE TYPE lf AS (s text COLLATE mv_ci); END $f$;\n"
+        )
+        self.assertEqual(colls_m, {"mv_ci", "public.mv_ci"})
+        self.assertEqual(types_m, {"cid", "public.cid", "lf", "public.lf"})
+        self.assertEqual(pg_offline_nondet_collations("CREATE TABLE t (c TEXT COLLATE mv_ci);"), (frozenset(), frozenset()))
+        ref = pg_type_ref('pg_catalog.text[] COLLATE "S"."Ci"')
+        assert ref is not None
+        self.assertEqual((ref.words, ref.name, ref.collation), ("TEXT", ("pg_catalog", "text"), ("S", "Ci")))
+        ref = pg_type_ref("TIMESTAMP(3) WITH TIME ZONE")
+        assert ref is not None
+        self.assertEqual((ref.words, ref.collation), ("TIMESTAMP WITH TIME ZONE", None))
+        ref = pg_type_ref('my_schema."MixedComp"[]')
+        assert ref is not None
+        self.assertEqual(ref.name, ("my_schema", "MixedComp"))
+        self.assertEqual(pg_collation_ref('COLLATE "s2"."MyColl"'), ("s2", "MyColl"))
+        self.assertEqual(pg_collation_ref("Mv_CI"), (None, "mv_ci"))
+
     def test_postgres_view_ast_and_plan_generation(self) -> None:
         """Verify PostgreSQL ::type casts and -> / ->> JSON operators compile cleanly end-to-end."""
         schema_sql = """

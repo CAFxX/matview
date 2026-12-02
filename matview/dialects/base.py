@@ -47,6 +47,8 @@ from ..sql_frontend import (
     build_insert_select_sql,
     build_select_sql,
     parse_sql_ast,
+    pg_collation_ref,
+    pg_type_ref,
     quote_sql_identifier,
     tokenize_sql,
 )
@@ -2251,7 +2253,7 @@ class DialectBaseMixin(MixinHost):
                         continue
                     br_ctx = _branch_scoped_ctx(br)
                     br_expr_sql = src_e.sql(sg_d).strip()
-                    exp_c = self._infer_pg_explicit_expr_collation(br_expr_sql) if self.dialect == Dialect.POSTGRES else None
+                    exp_c = br_ctx._infer_pg_explicit_expr_collation(br_expr_sql) if self.dialect == Dialect.POSTGRES else None
                     # First handle aggregates/windows inside the branch projection.
                     agg_t = _infer_alias_expr_type(src_e, br_ctx)
                     if agg_t is not None:
@@ -4786,17 +4788,20 @@ class DialectBaseMixin(MixinHost):
             has_modelled_arm = False
             unmodelled_exprs: List[str] = []
             all_not_null = True
+            any_nondet_coll = False
             for b_idx, (b_ctx, bs) in enumerate(zip(branch_ctxs, branch_specs)):
                 if col_i >= len(bs.select_items):
                     all_not_null = False
                     continue
                 bi_item = bs.select_items[col_i]
+                if self.dialect == Dialect.POSTGRES and b_ctx._pg_expr_has_nondet_collation(bi_item.raw_expr):
+                    any_nondet_coll = True
                 if _is_untyped_null_expr(bi_item.raw_expr, dialect=self.dialect):
                     has_null = True
                     all_not_null = False
                     continue
                 exp_c = (
-                    self._infer_pg_explicit_expr_collation(bi_item.raw_expr)
+                    b_ctx._infer_pg_explicit_expr_collation(bi_item.raw_expr)
                     if self.dialect == Dialect.POSTGRES
                     else None
                 )
@@ -4892,10 +4897,20 @@ class DialectBaseMixin(MixinHost):
                     ) from exc
             else:
                 common_dt = "VARCHAR(255)" if self.dialect == Dialect.MYSQL else "TEXT"
+            col_is_nondet = any_nondet_coll
+            if self.dialect == Dialect.POSTGRES and any(col_b_exp_colls):
+                # Explicit COLLATE on any arm overrides implicit arm collations
+                # in PostgreSQL; derive nondeterminism from the resolved common_dt.
+                base_common, coll_common = self._pg_split_type_and_collation(common_dt)
+                if coll_common:
+                    col_is_nondet = self._pg_collation_name_is_nondet(coll_common)
+                else:
+                    col_is_nondet = self._pg_type_name_is_nondet(base_common)
             merged_cols[fb_it.alias] = ColumnDef(
                 name=fb_it.alias,
                 data_type=common_dt,
                 not_null=all_not_null,
+                nondeterministic_collation=col_is_nondet,
             )
         merged_schema = TableSchema(
             name=self.view.base_table or "__mv_union_all",
@@ -4979,8 +4994,20 @@ class DialectBaseMixin(MixinHost):
     def _infer_expr_storage_type(self, item: SelectItem) -> str:
         inferred = self._infer_expr_storage_type_or_none(item)
         if inferred is None or (self.dialect == Dialect.POSTGRES and self._is_pg_pseudotype(inferred)):
-            return "VARCHAR(255)" if self.dialect == Dialect.MYSQL else "TEXT"
+            return "VARCHAR(255)" if self.dialect == Dialect.MYSQL else self._pg_with_expr_collation(item, "TEXT")
         return inferred
+
+    def _pg_with_expr_collation(self, item: SelectItem, storage_t: str) -> str:
+        """PostgreSQL: declare a non-aggregate column of a collatable type with the
+        collation its expression derives (``(x).s COLLATE ci``, ``CAST(c AS
+        TEXT)`` of a ``ci`` column), so the stored copy compares (and, as a key,
+        groups) like the live view's value."""
+        if self.dialect != Dialect.POSTGRES or item.is_aggregate or not self._pg_type_supports_collation(storage_t):
+            return storage_t
+        if self._pg_split_type_and_collation(storage_t)[1]:
+            return storage_t
+        coll = self._infer_pg_expr_collation(item.raw_expr)
+        return f"{storage_t}{coll}" if coll else storage_t
 
     def _pg_explicit_cast_target(self, raw_expr: str) -> Optional[str]:
         """The target type of a PostgreSQL expression that is an explicit cast (`x::t`, `CAST(x AS t)`)."""
@@ -4999,6 +5026,10 @@ class DialectBaseMixin(MixinHost):
     def _infer_expr_storage_type_or_none(self, item: SelectItem) -> Optional[str]:
         """Like ``_infer_expr_storage_type`` but ``None`` where the expression's type is not
         modelled at all (the plain-string guess would be a guess)."""
+        inferred = self._infer_expr_storage_type_or_none_base(item)
+        return None if inferred is None else self._pg_with_expr_collation(item, inferred)
+
+    def _infer_expr_storage_type_or_none_base(self, item: SelectItem) -> Optional[str]:
         routed_type = self._exact_routing_storage_type(item)
         if routed_type is not None:
             return routed_type
@@ -5654,6 +5685,49 @@ class DialectBaseMixin(MixinHost):
         used while the key text is emitted must agree with the alias-aware one of the
         original view, and the branches of a set operation / UNION ALL aggregate
         must agree per column."""
+        if self.dialect == Dialect.POSTGRES:
+            if strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC:
+                return None
+            # Check undecidable collation first: if the expression's collation
+            # cannot be derived even on PostgreSQL 15+, report that directly so
+            # pre-15 users are advised to add an explicit COLLATE rather than
+            # merely upgrading PostgreSQL.
+            unknown_reason = self._pg_nondet_key_collation_fallback_reason(mode)
+            if unknown_reason is not None:
+                return unknown_reason
+            # PostgreSQL 15+ maintains nondeterministic-collation keys natively via
+            # UNIQUE NULLS NOT DISTINCT and collation-aware group-lock hashing.
+            # Earlier PostgreSQL versions (12-14) lack UNIQUE NULLS NOT DISTINCT,
+            # so views whose nullable/setop keys use a nondeterministic collation
+            # fall back to exact full refresh instead of emitting a canonical text PK.
+            if not self.engine_version.at_least((15, 0)):
+                if mode in ("single", "join", "union_all_agg") and self._has_nullable_group_col():
+                    if self._pg_group_keys_have_nondet_collation():
+                        return (
+                            "nondeterministic collation on a nullable group key requires PostgreSQL 15+ "
+                            "(UNIQUE NULLS NOT DISTINCT)"
+                        )
+                elif mode == "distinct":
+                    if any(
+                        not it.is_aggregate and self._pg_expr_has_nondet_collation(it.raw_expr)
+                        for it in self.view.select_items
+                    ):
+                        return (
+                            "nondeterministic collation on a SELECT DISTINCT column requires PostgreSQL 15+ "
+                            "(UNIQUE NULLS NOT DISTINCT)"
+                        )
+                elif mode == "setop":
+                    branches = self._parse_setop_branches()
+                    if branches and branches[0][0].upper() != "UNION ALL":
+                        merged_ctx = self._union_all_common_ctx([bs for _, bs in branches])
+                        if merged_ctx.primary_schema and any(
+                            c.nondeterministic_collation for c in merged_ctx.primary_schema.columns.values()
+                        ):
+                            return (
+                                "nondeterministic collation on a set-operation column requires PostgreSQL 15+ "
+                                "(UNIQUE NULLS NOT DISTINCT)"
+                            )
+            return None
         if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL) or strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC:
             return None
         v = self.view
@@ -5959,6 +6033,11 @@ class DialectBaseMixin(MixinHost):
                 return f" COLLATE {coll_sql}"
         return None
 
+    # Built-in PostgreSQL types with a collation (``pg_type_ref(...).words``).
+    _PG_BUILTIN_COLLATABLE_TYPES = frozenset({
+        "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR", "NAME", "CITEXT",
+    })
+
     def _infer_pg_expr_collation(self, expr: Optional[str]) -> Optional[str]:
         """The collation clause of :meth:`_infer_pg_expr_collation_and_strength`."""
         return self._infer_pg_expr_collation_and_strength(expr)[0]
@@ -6064,9 +6143,37 @@ class DialectBaseMixin(MixinHost):
                 return _merge_children([node.this, node.expression])
             if isinstance(node, sqlglot_exp.DPipe):
                 return _merge_children([node.this, node.expression])
+            if isinstance(node, sqlglot_exp.Dot):
+                if isinstance(node.expression, sqlglot_exp.Func):
+                    return _walk(node.expression)
+                return None, False
+            if isinstance(node, (sqlglot_exp.Cast, sqlglot_exp.TryCast)):
+                # A cast to a built-in collatable type keeps the operand's
+                # collation (PostgreSQL collation derivation); a cast to a
+                # domain takes the domain's, which its type name carries.
+                to_ref = pg_type_ref(node.args["to"].sql(dialect="postgres")) if node.args.get("to") is not None else None
+                if to_ref is not None and to_ref.words in self._PG_BUILTIN_COLLATABLE_TYPES:
+                    return _walk(node.this)
+                return None, False
             if isinstance(node, sqlglot_exp.Func):
-                fn_name = (node.sql_name() or node.__class__.__name__).upper()
+                fn_name = (
+                    node.name
+                    if isinstance(node, sqlglot_exp.Anonymous)
+                    else (node.sql_name() or node.__class__.__name__)
+                ).upper()
                 if fn_name in (
+                    "FORMAT",
+                    "SPLIT_PART",
+                    "MD5",
+                    "OVERLAY",
+                    "TRANSLATE",
+                    "REGEXP_REPLACE",
+                    "REGEXP_SUBSTR",
+                    "REPEAT",
+                    "QUOTE_IDENT",
+                    "QUOTE_LITERAL",
+                    "QUOTE_NULLABLE",
+                    "NORMALIZE",
                     "UPPER",
                     "LOWER",
                     "TRIM",
@@ -6090,6 +6197,303 @@ class DialectBaseMixin(MixinHost):
             return None, False
 
         return _walk(root)
+
+    def _pg_nondet_collation_names(self) -> FrozenSet[str]:
+        if self.dialect != Dialect.POSTGRES:
+            return frozenset()
+        return self.engine_version.pg_nondeterministic_collations
+
+    def _pg_nondet_type_names(self) -> FrozenSet[str]:
+        if self.dialect != Dialect.POSTGRES:
+            return frozenset()
+        return self.engine_version.pg_nondeterministic_types
+
+    @staticmethod
+    def _pg_qualified_in(qn: Optional[Tuple[Optional[str], str]], known: FrozenSet[str]) -> bool:
+        if qn is None or not known:
+            return False
+        ns, nm = qn
+        return (f"{ns}.{nm}" if ns is not None else nm) in known
+
+    def _pg_collation_name_is_nondet(self, raw_coll: Optional[str]) -> bool:
+        if self.dialect != Dialect.POSTGRES or not raw_coll:
+            return False
+        nondet = self._pg_nondet_collation_names()
+        return bool(nondet) and self._pg_qualified_in(pg_collation_ref(raw_coll), nondet)
+
+    def _pg_type_name_is_nondet(self, raw_type: Optional[str]) -> bool:
+        """Whether the (domain/composite/range/multirange) type named by
+        ``raw_type``, ignoring its modifiers, array brackets and any trailing
+        ``COLLATE``, carries a nondeterministic collation."""
+        if self.dialect != Dialect.POSTGRES or not raw_type:
+            return False
+        nondet_t = self._pg_nondet_type_names()
+        if not nondet_t:
+            return False
+        ref = pg_type_ref(raw_type)
+        return ref is not None and self._pg_qualified_in(ref.name, nondet_t)
+
+    def _pg_expr_has_nondet_collation(self, expr: Optional[str], *, qualify_join: bool = False) -> bool:
+        """Whether PostgreSQL expression ``expr`` evaluates to a value carrying
+        a nondeterministic collation (directly, via explicit ``COLLATE``, via a
+        cast to a nondeterministically collated domain/composite/range, or
+        through composite field access / domain / array / range / multirange
+        columns), respecting explicit-vs-implicit PostgreSQL collation
+        precedence."""
+        if self.dialect != Dialect.POSTGRES or not expr or not expr.strip():
+            return False
+        nondet = self._pg_nondet_collation_names()
+        nondet_t = self._pg_nondet_type_names()
+        any_nondet_col = any(
+            c.nondeterministic_collation
+            for ts in self._schemas_lower.values()
+            for c in ts.columns.values()
+        )
+        if not nondet and not nondet_t and not any_nondet_col:
+            return False
+        try:
+            root = parse_sql_ast(expr, dialect=Dialect.POSTGRES)
+        except sqlglot.errors.SqlglotError:
+            return False
+
+        non_coll_funcs = frozenset({
+            "LENGTH", "OCTET_LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "BIT_LENGTH",
+            "POSITION", "STRPOS", "ASCII", "SHA256", "ENCODE", "DECODE",
+            "COUNT", "SUM", "AVG", "BIT_AND", "BIT_OR", "BIT_XOR", "BOOL_AND", "BOOL_OR",
+            "EXTRACT", "DATE_PART", "CARDINALITY", "ARRAY_LENGTH", "ARRAY_NDIMS",
+        })
+        non_coll_cast_bases = frozenset({
+            "INT", "INT2", "INT4", "INT8", "SMALLINT", "INTEGER", "BIGINT",
+            "NUMERIC", "DECIMAL", "REAL", "FLOAT4", "FLOAT8", "DOUBLE", "DOUBLE PRECISION",
+            "BOOL", "BOOLEAN", "DATE", "TIME", "TIMETZ", "TIMESTAMP", "TIMESTAMPTZ",
+            "INTERVAL", "UUID", "BYTEA", "JSON", "JSONB", "INET", "CIDR", "MACADDR",
+            "OID", "MONEY", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
+            "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+        })
+
+        def _merge(children: Sequence[Any]) -> Tuple[bool, bool]:
+            # PostgreSQL collation derivation: explicit COLLATE overrides implicit
+            # column collations in operators, CASE, COALESCE, string functions, etc.
+            explicits: List[bool] = []
+            implicits: List[bool] = []
+            for ch in children:
+                if ch is None:
+                    continue
+                nd, is_exp = _walk(ch)
+                if is_exp:
+                    explicits.append(nd)
+                elif nd:
+                    implicits.append(True)
+            if explicits:
+                return any(explicits), True
+            return any(implicits), False
+
+        def _walk(node: Any) -> Tuple[bool, bool]:
+            if node is None:
+                return False, False
+            if isinstance(node, sqlglot_exp.Paren):
+                return _walk(node.this)
+            if isinstance(node, sqlglot_exp.Collate) and node.expression is not None:
+                # Explicit COLLATE overrides the operand's collation (either to a
+                # nondeterministic collation or back to a deterministic one like "C").
+                return self._pg_collation_name_is_nondet(node.expression.sql(dialect="postgres")), True
+            if isinstance(node, sqlglot_exp.Dot):
+                # Schema-qualified function call (`pg_catalog.lower(c)`) or
+                # composite field access (`(lf).val`).
+                if isinstance(node.expression, sqlglot_exp.Func):
+                    return _walk(node.expression)
+                return _walk(node.this)
+            if isinstance(node, sqlglot_exp.Column):
+                raw_c = node.sql(dialect="postgres")
+                c_def = (
+                    (self._lookup_col_def(self._qualify_join_expr(raw_c)) or self._lookup_col_def(raw_c))
+                    if qualify_join
+                    else (self._lookup_col_def(raw_c) or self._lookup_col_def(node.name))
+                )
+                if c_def is not None:
+                    if c_def.nondeterministic_collation:
+                        return True, False
+                    base_dt, coll = self._pg_split_type_and_collation(c_def.data_type)
+                    if coll:
+                        return self._pg_collation_name_is_nondet(coll), False
+                    return self._pg_type_name_is_nondet(base_dt), False
+                cte_t = self._infer_cte_or_subquery_col_type(raw_c) or self._infer_cte_or_subquery_col_type(node.name)
+                if cte_t:
+                    base_ct, coll = self._pg_split_type_and_collation(cte_t)
+                    if coll:
+                        return self._pg_collation_name_is_nondet(coll), False
+                    return self._pg_type_name_is_nondet(base_ct), False
+                return False, False
+            if isinstance(
+                node,
+                (
+                    sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.LT, sqlglot_exp.LTE,
+                    sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.Is, sqlglot_exp.In,
+                    sqlglot_exp.Between, sqlglot_exp.Like, sqlglot_exp.ILike,
+                    sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Not, sqlglot_exp.Exists,
+                ),
+            ):
+                return False, False
+            if isinstance(node, (sqlglot_exp.Cast, sqlglot_exp.TryCast)):
+                to_node = node.args.get("to")
+                if to_node is not None:
+                    to_sql = to_node.sql(dialect="postgres").strip()
+                    to_ref = pg_type_ref(to_sql)
+                    if to_ref is not None and to_ref.words in non_coll_cast_bases:
+                        return False, False
+                    if self._pg_type_name_is_nondet(to_sql):
+                        return True, False
+                return _walk(node.this)
+            if isinstance(node, sqlglot_exp.Case):
+                vals = [node.args.get("default")] + [
+                    b.args.get("true") for b in (node.args.get("ifs") or ())
+                ]
+                return _merge(vals)
+            if isinstance(node, sqlglot_exp.If):
+                return _merge([node.args.get("true"), node.args.get("false")])
+            if isinstance(node, (sqlglot_exp.Min, sqlglot_exp.Max, sqlglot_exp.Filter, sqlglot_exp.Bracket, sqlglot_exp.Window)):
+                return _walk(node.this)
+            if isinstance(node, sqlglot_exp.Func):
+                fn_name = (
+                    node.name
+                    if isinstance(node, sqlglot_exp.Anonymous)
+                    else (node.sql_name() or node.__class__.__name__)
+                ).upper()
+                if fn_name in non_coll_funcs:
+                    return False, False
+                return _merge(list(node.iter_expressions()))
+            if isinstance(
+                node,
+                (
+                    sqlglot_exp.DPipe, sqlglot_exp.Coalesce, sqlglot_exp.Nullif,
+                    sqlglot_exp.Greatest, sqlglot_exp.Least, sqlglot_exp.Array,
+                    sqlglot_exp.Tuple, sqlglot_exp.Distinct,
+                ),
+            ):
+                return _merge(list(node.iter_expressions()))
+            return False, False
+
+        return _walk(root)[0]
+
+    def _pg_group_keys_have_nondet_collation(self, grp_exprs: Optional[Sequence[str]] = None) -> bool:
+        if self.dialect != Dialect.POSTGRES:
+            return False
+        exprs = list(grp_exprs) if grp_exprs is not None else list(self._effective_group_by_exprs)
+        if not exprs:
+            return False
+        mode = getattr(self, "_alg_mode", None)
+        if mode == "union_all_agg":
+            meta = self._extract_union_all_agg_metadata()
+            if meta is not None:
+                merged_ctx = self._union_all_common_ctx(meta[2])
+                return any(merged_ctx._pg_expr_has_nondet_collation(g) for g in exprs)
+        return any(self._pg_expr_has_nondet_collation(g, qualify_join=(mode == "join")) for g in exprs)
+
+    def _pg_nondet_key_collation_unknown(self, expr: str, *, qualify_join: bool = False) -> bool:
+        """Whether ``expr`` evaluates under a nondeterministic collation that its
+        backing column would not be declared with: the backing column's collation
+        (``_infer_pg_expr_collation``, or a domain/composite/range type that
+        carries its own) must be the expression's, or the backing key would
+        split (or merge) groups differently from the live view."""
+        if not self._pg_expr_has_nondet_collation(expr, qualify_join=qualify_join):
+            return False
+        coll = self._infer_pg_expr_collation(expr)
+        if coll:
+            return not self._pg_collation_name_is_nondet(coll)
+        storage_t = self._infer_ast_expr_storage_type(expr)
+        if storage_t is None:
+            c_def = (
+                (self._lookup_col_def(self._qualify_join_expr(expr)) or self._lookup_col_def(expr))
+                if qualify_join
+                else self._lookup_col_def(expr)
+            )
+            storage_t = c_def.data_type if c_def is not None else self._infer_cte_or_subquery_col_type(expr)
+        return not (storage_t and self._pg_type_name_is_nondet(storage_t))
+
+    def _pg_nondet_key_collation_fallback_reason(self, mode: str) -> Optional[str]:
+        """PostgreSQL 15+: the reason to fully refresh a view one of whose keys
+        (group / partition / DISTINCT / set-operation column) or compared
+        aggregate arguments (DISTINCT aggregates, MIN/MAX) carries a
+        nondeterministic collation matview cannot declare its stored copy with
+        (for example a composite field ``(x).s`` or an unrecognized function)."""
+        hint = "cannot derive its nondeterministic collation (add an explicit COLLATE)"
+        if mode in ("single", "join", "window_partition", "union_all_agg"):
+            ctx: Any = self
+            if mode == "union_all_agg":
+                meta = self._extract_union_all_agg_metadata()
+                if meta is not None:
+                    ctx = self._union_all_common_ctx(meta[2])
+            scope = self._tier2_scope_exprs() if mode == "window_partition" else tuple(self._effective_group_by_exprs)
+            checks = [(f"group key {g.strip()}", g) for g in scope]
+            checks += [
+                (f"aggregate argument {it.arg_expr.strip()}", it.arg_expr)
+                for it in self._working_select_items
+                if it.is_aggregate and it.arg_expr and (it.is_distinct or it.agg_func in (AggFunc.MIN, AggFunc.MAX))
+            ]
+            for label, e in checks:
+                if ctx._pg_nondet_key_collation_unknown(e, qualify_join=(mode == "join")):
+                    return f"{label} {hint}"
+        elif mode == "distinct":
+            for it in self.view.select_items:
+                if not it.is_aggregate and self._pg_nondet_key_collation_unknown(it.raw_expr):
+                    return f"DISTINCT column {it.raw_expr.strip()} {hint}"
+        elif mode == "setop":
+            branches = self._parse_setop_branches()
+            if branches and branches[0][0].upper() != "UNION ALL":
+                merged_ctx = self._union_all_common_ctx([bs for _, bs in branches])
+                for col in (merged_ctx.primary_schema.columns.values() if merged_ctx.primary_schema else ()):
+                    if not col.nondeterministic_collation:
+                        continue
+                    base_t, coll = self._pg_split_type_and_collation(col.data_type)
+                    known = self._pg_collation_name_is_nondet(coll) if coll else self._pg_type_name_is_nondet(base_t)
+                    if not known:
+                        return f"set-operation column {col.name} {hint}"
+        return None
+
+    def _pg_use_native_nnd_key(self) -> bool:
+        """PostgreSQL 15+: use native key columns with ``UNIQUE NULLS NOT DISTINCT``
+        instead of a synthetic ``__mv_pk`` text primary key whenever a nullable
+        group key (or expression key) uses a nondeterministic collation."""
+        if self.dialect != Dialect.POSTGRES or not self.engine_version.at_least((15, 0)):
+            return False
+        grp_exprs = self._effective_group_by_exprs
+        if not grp_exprs or not self._has_nullable_group_col():
+            return False
+        if len(set(self._group_col_alias(g).lower() for g in grp_exprs)) != len(grp_exprs):
+            return False
+        return self._pg_group_keys_have_nondet_collation(grp_exprs)
+
+    @staticmethod
+    def _pg_nnd_key_eq(lhs: str, rhs: str) -> str:
+        """NULL-safe equality of a native (``UNIQUE NULLS NOT DISTINCT``) key
+        column ``lhs`` with ``rhs`` that a btree index on ``lhs`` can serve.
+
+        ``lhs IS NOT DISTINCT FROM rhs`` alone is never indexable, so every
+        match would scan the whole backing/auxiliary table. The ``=`` / ``IS
+        NULL`` disjunction is (a BitmapOr of both index conditions); the
+        trailing ``IS NOT DISTINCT FROM`` keeps the result exact for composite
+        values, whose ``IS NULL`` is also true when every field is NULL."""
+        return f"(({lhs} = {rhs} OR ({lhs} IS NULL AND {rhs} IS NULL)) AND {lhs} IS NOT DISTINCT FROM {rhs})"
+
+    def _pg_cast_if_array_expr(self, expr: str, ref_expr_or_col: Optional[str]) -> str:
+        """Cast ``expr`` to its unwrapped PostgreSQL base array type (e.g.
+        ``text[]``) when ``ref_expr_or_col`` resolves to an array column whose
+        backing column was unwrapped from a domain array (``ci_dom[]`` ->
+        ``text[] COLLATE ...``). Comparisons against the backing column then
+        match without ``operator does not exist: text[] = ci_dom[]`` while
+        inheriting the backing column's collation."""
+        if self.dialect != Dialect.POSTGRES or not ref_expr_or_col:
+            return expr
+        c_def = self._lookup_col_def(ref_expr_or_col)
+        if c_def is None and self._is_simple_col_ref(ref_expr_or_col):
+            c_def = self._lookup_col_def(self._group_col_alias(ref_expr_or_col))
+        if c_def is None:
+            return expr
+        base_dt, _ = self._pg_split_type_and_collation(c_def.data_type)
+        base_dt = base_dt.strip()
+        if base_dt.endswith("[]"):
+            return f"CAST(({expr}) AS {base_dt})"
+        return expr
 
     def _pg_offset_order_expr(self, col_name: str, col_type: str, pos: int) -> str:
         """Order-by key for offset-batch backfill. PostgreSQL types without a
@@ -6148,6 +6552,30 @@ class DialectBaseMixin(MixinHost):
             "NAME",
             "CITEXT",
         )
+
+    @classmethod
+    def _pg_type_has_signed_zero(cls, data_type: str) -> bool:
+        """Whether a PostgreSQL floating-point type (or array thereof) has
+        distinct signed zeros (``-0.0`` vs ``0.0``) that compare equal."""
+        if not data_type or not data_type.strip():
+            return False
+        ref = pg_type_ref(data_type)
+        return ref is not None and ref.words in ("REAL", "FLOAT4", "FLOAT8", "DOUBLE PRECISION", "FLOAT")
+
+    def _pg_expr_has_signed_zero(self, expr: str) -> bool:
+        """Whether a PostgreSQL expression's type (or underlying domain/array
+        type) is floating-point and therefore signed-zero-sensitive."""
+        if self.dialect != Dialect.POSTGRES or not expr or not expr.strip():
+            return False
+        c_def = self._lookup_col_def(expr)
+        if c_def is not None:
+            dt = self._normalize_dialect_type(c_def.data_type)
+        else:
+            dt = self._infer_expr_storage_type(
+                SelectItem(raw_expr=expr, alias="__mv_g", is_aggregate=False)
+            )
+            dt = self._normalize_dialect_type(dt)
+        return self._pg_type_has_signed_zero(dt)
 
     @classmethod
     def _pg_type_has_variable_numeric_scale(cls, data_type: str) -> bool:
@@ -6581,7 +7009,7 @@ class DialectBaseMixin(MixinHost):
         grp_exprs = self._effective_group_by_exprs
         if not grp_exprs:
             return ["__mv_global_id"]
-        if self._has_nullable_group_col():
+        if self._has_nullable_group_col() and not self._pg_use_native_nnd_key():
             return ["__mv_pk"]
         return list(dict.fromkeys(self._group_col_alias(g) for g in grp_exprs))
 

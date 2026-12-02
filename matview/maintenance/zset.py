@@ -301,17 +301,30 @@ class Tier1ZSetMixin(MixinHost):
         )
         uall_pk_cols = list(uall_pk_cols_t)
 
+        merged_ctx = self._union_all_common_ctx([bs for _, bs in branches])
+        merged_cols = merged_ctx.primary_schema.columns if merged_ctx.primary_schema else {}
+        use_pg_setop_nnd = (
+            self.dialect == Dialect.POSTGRES
+            and self.engine_version.at_least((15, 0))
+            and op_type in ("UNION", "INTERSECT", "EXCEPT")
+            and bool(user_columns)
+            and any(
+                (mc := merged_cols.get(c)) is not None and mc.nondeterministic_collation
+                for c in user_columns
+            )
+        )
+        self._pg_setop_uses_nnd = use_pg_setop_nnd
+        self._pg_setop_nnd_pk_cols = tuple(user_columns) if use_pg_setop_nnd else ()
+
         col_defs_sql: List[str] = []
         if use_native_uall_pk:
             col_defs_sql.append("__mv_branch_id INTEGER NOT NULL")
             for i, dt_i in enumerate(uall_pk_col_types):
                 col_defs_sql.append(f"__mv_pk_{i} {dt_i} NOT NULL")
-        else:
+        elif not use_pg_setop_nnd:
             col_defs_sql.append(f"__mv_pk {pk_type} NOT NULL PRIMARY KEY")
 
         indexed_cols_lower = self._indexed_column_names_lower()
-        merged_ctx = self._union_all_common_ctx([bs for _, bs in branches])
-        merged_cols = merged_ctx.primary_schema.columns if merged_ctx.primary_schema else {}
         merged_col_types: List[str] = []
         for col_idx, it in enumerate(first_bs.select_items):
             if self.dialect == Dialect.SQLITE:
@@ -346,6 +359,8 @@ class Tier1ZSetMixin(MixinHost):
 
         if use_native_uall_pk:
             col_defs_sql.append(f"PRIMARY KEY ({', '.join(self._q(c) for c in uall_pk_cols)})")
+        elif use_pg_setop_nnd:
+            col_defs_sql.append(f"UNIQUE NULLS NOT DISTINCT ({', '.join(self._q(c) for c in user_columns)})")
 
         backing_table_ddl = self._create_table_ddl(
             mv_table,
@@ -457,16 +472,25 @@ class Tier1ZSetMixin(MixinHost):
                     else self._q(bs.base_table)
                 )
                 u_parts.append(f"    SELECT {sel_aliased} FROM {from_tbl}{w_sql}")
-            pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)
-            grp_u = ", ".join(
-                self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)
-            )
-            initial_populate_sqls.append(
-                f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
-                f"SELECT {pk_u}, {', '.join(q_user_columns)}, COUNT(*) FROM (\n"
-                + "\n    UNION ALL\n".join(u_parts)
-                + f"\n) AS __mv_u\nGROUP BY {grp_u};"
-            )
+            if use_pg_setop_nnd:
+                grp_u = ", ".join(q_user_columns)
+                initial_populate_sqls.append(
+                    f"INSERT INTO {mv_table} ({', '.join(q_user_columns)}, __mv_row_count)\n"
+                    f"SELECT {', '.join(q_user_columns)}, COUNT(*) FROM (\n"
+                    + "\n    UNION ALL\n".join(u_parts)
+                    + f"\n) AS __mv_u\nGROUP BY {grp_u};"
+                )
+            else:
+                pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)
+                grp_u = ", ".join(
+                    self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)
+                )
+                initial_populate_sqls.append(
+                    f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
+                    f"SELECT {pk_u}, {', '.join(q_user_columns)}, COUNT(*) FROM (\n"
+                    + "\n    UNION ALL\n".join(u_parts)
+                    + f"\n) AS __mv_u\nGROUP BY {grp_u};"
+                )
         else:  # INTERSECT or EXCEPT
             u_parts = []
             for b_idx, (_, bs) in enumerate(branches):
@@ -494,16 +518,33 @@ class Tier1ZSetMixin(MixinHost):
                 u_parts.append(
                     f"    SELECT {sel_aliased}, {b0} AS __mv_b0, {b1} AS __mv_b1 FROM {from_tbl}{w_sql}"
                 )
-            pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)
-            grp_u = ", ".join(
-                self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)
-            )
-            initial_populate_sqls.append(
-                f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_cnt_0, __mv_cnt_1)\n"
-                f"SELECT {pk_u}, {', '.join(q_user_columns)}, SUM(__mv_b0), SUM(__mv_b1) FROM (\n"
-                + "\n    UNION ALL\n".join(u_parts)
-                + f"\n) AS __mv_u\nGROUP BY {grp_u};"
-            )
+            if use_pg_setop_nnd:
+                grp_u = ", ".join(q_user_columns)
+                initial_populate_sqls.append(
+                    f"INSERT INTO {mv_table} ({', '.join(q_user_columns)}, __mv_cnt_0, __mv_cnt_1)\n"
+                    f"WITH __mv_u AS (\n"
+                    + "\n    UNION ALL\n".join(u_parts)
+                    + "\n),\n__mv_w AS (\n"
+                    f"    SELECT {', '.join(q_user_columns)}, "
+                    f"SUM(__mv_b0) OVER (PARTITION BY {grp_u}) AS __mv_s0, "
+                    f"SUM(__mv_b1) OVER (PARTITION BY {grp_u}) AS __mv_s1, __mv_b0\n"
+                    f"    FROM __mv_u\n"
+                    f")\n"
+                    f"SELECT DISTINCT ON ({grp_u}) {', '.join(q_user_columns)}, __mv_s0, __mv_s1\n"
+                    f"FROM __mv_w\n"
+                    f"ORDER BY {grp_u}, (__mv_b0 > 0) DESC;"
+                )
+            else:
+                pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)
+                grp_u = ", ".join(
+                    self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)
+                )
+                initial_populate_sqls.append(
+                    f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_cnt_0, __mv_cnt_1)\n"
+                    f"SELECT {pk_u}, {', '.join(q_user_columns)}, SUM(__mv_b0), SUM(__mv_b1) FROM (\n"
+                    + "\n    UNION ALL\n".join(u_parts)
+                    + f"\n) AS __mv_u\nGROUP BY {grp_u};"
+                )
 
         trigger_ddls: List[str] = []
         trig_names: List[str] = []
@@ -547,9 +588,17 @@ class Tier1ZSetMixin(MixinHost):
                 for c in user_columns:
                     mc = merged_cols.get(c)
                     if mc is not None:
-                        is_var = self._pg_type_has_variable_numeric_scale(mc.data_type)
+                        is_var = (
+                            self._pg_type_has_variable_numeric_scale(mc.data_type)
+                            or self._pg_type_has_signed_zero(self._normalize_dialect_type(mc.data_type))
+                            or mc.nondeterministic_collation
+                        )
                     else:
-                        is_var = merged_ctx._pg_expr_has_variable_numeric_scale(self._q(c))
+                        is_var = (
+                            merged_ctx._pg_expr_has_variable_numeric_scale(self._q(c))
+                            or merged_ctx._pg_expr_has_signed_zero(self._q(c))
+                            or merged_ctx._pg_expr_has_nondet_collation(self._q(c))
+                        )
                     if is_var:
                         var_cols.append(c)
                 if var_cols:
@@ -560,7 +609,7 @@ class Tier1ZSetMixin(MixinHost):
                         else f"{mv_table}.__mv_cnt_0 > 0"
                     )
                     match_all = " AND ".join(
-                        f"__mv_u.{self._q(c)} IS NOT DISTINCT FROM {mv_table}.{self._q(c)}"
+                        self._pg_nnd_key_eq(f"__mv_u.{self._q(c)}", f"{mv_table}.{self._q(c)}")
                         for c in user_columns
                     )
                     sel_var = ", ".join(
@@ -719,8 +768,16 @@ class Tier1ZSetMixin(MixinHost):
                             f"    WHERE ({w_old}) AND ({mv_table}.__mv_pk = ({pk_old})) AND {mv_table}.__mv_row_count <= 0;"
                         )
                 elif op_type == "UNION":
-                    pk_new = self._canonical_group_pk_expr(new_vals, key_types=setop_key_types)
-                    pk_old = self._canonical_group_pk_expr(old_vals, key_types=setop_key_types)
+                    pk_new = (
+                        "NULL"  # native key columns: PostgreSQL emits statement bodies, no row-trigger key text
+                        if use_pg_setop_nnd
+                        else self._canonical_group_pk_expr(new_vals, key_types=setop_key_types)
+                    )
+                    pk_old = (
+                        "NULL"  # native key columns: PostgreSQL emits statement bodies, no row-trigger key text
+                        if use_pg_setop_nnd
+                        else self._canonical_group_pk_expr(old_vals, key_types=setop_key_types)
+                    )
                     if self.dialect == Dialect.MYSQL:
                         plus_s = (
                             f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
@@ -752,8 +809,16 @@ class Tier1ZSetMixin(MixinHost):
                         f"    WHERE ({w_old}) AND ({mv_table}.__mv_pk = ({pk_old})) AND {mv_table}.__mv_row_count <= 0;"
                     )
                 else:  # INTERSECT or EXCEPT
-                    pk_new = self._canonical_group_pk_expr(new_vals, key_types=setop_key_types)
-                    pk_old = self._canonical_group_pk_expr(old_vals, key_types=setop_key_types)
+                    pk_new = (
+                        "NULL"  # native key columns: PostgreSQL emits statement bodies, no row-trigger key text
+                        if use_pg_setop_nnd
+                        else self._canonical_group_pk_expr(new_vals, key_types=setop_key_types)
+                    )
+                    pk_old = (
+                        "NULL"  # native key columns: PostgreSQL emits statement bodies, no row-trigger key text
+                        if use_pg_setop_nnd
+                        else self._canonical_group_pk_expr(old_vals, key_types=setop_key_types)
+                    )
                     cnt_col = f"__mv_cnt_{b_idx}"
                     init_c0 = "1" if b_idx == 0 else "0"
                     init_c1 = "1" if b_idx == 1 else "0"
@@ -840,6 +905,7 @@ class Tier1ZSetMixin(MixinHost):
                     recompute_val_row_sql=pg_recompute_val_row_sql,
                     surviving_cond=pg_surv_cond,
                     adopt_on_cnt0_cols=pg_adopt_cnt0,
+                    native_nulls_not_distinct=use_pg_setop_nnd,
                 )
                 pg_ai_body, pg_au_body, pg_ad_body = pg_bodies["INSERT"], pg_bodies["UPDATE"], pg_bodies["DELETE"]
 
@@ -927,7 +993,7 @@ class Tier1ZSetMixin(MixinHost):
                                 from_sql=lambda _signed, s=staged_sel: f"(\n        {s}\n        ) AS __mv_d",
                                 sign=f"{rec}.{SIGN}",
                                 where=b_where,
-                                keys=[self._canonical_group_pk_expr(b_vals)],
+                                keys=[] if use_pg_setop_nnd else [self._canonical_group_pk_expr(b_vals)],
                                 values=b_values,
                             ),
                             {"__mv_row_count": "1"},
@@ -938,7 +1004,7 @@ class Tier1ZSetMixin(MixinHost):
                                 from_sql=lambda _signed, s=staged_sel: f"(\n        {s}\n        ) AS __mv_d",
                                 sign=f"{rec}.{SIGN}",
                                 where=b_where,
-                                keys=[self._canonical_group_pk_expr(b_vals)],
+                                keys=[] if use_pg_setop_nnd else [self._canonical_group_pk_expr(b_vals)],
                                 values=b_values,
                             ),
                             {"__mv_cnt_0": "1" if b_idx == 0 else "0", "__mv_cnt_1": "1" if b_idx == 1 else "0"},
@@ -1022,6 +1088,7 @@ class Tier1ZSetMixin(MixinHost):
                         recompute_val_row_sql=pg_recompute_val_row_sql,
                         surviving_cond=pg_surv_cond,
                         force_recompute_vals=True,
+                        native_nulls_not_distinct=use_pg_setop_nnd,
                     )
                 )
             else:
@@ -1039,6 +1106,7 @@ class Tier1ZSetMixin(MixinHost):
                         surviving_cond=pg_surv_cond,
                         adopt_on_cnt0_cols=pg_adopt_cnt0,
                         force_recompute_vals=True,
+                        native_nulls_not_distinct=use_pg_setop_nnd,
                     )
                 )
             reconcile_ddl = self._pg_reconcile_fn_ddl(
@@ -1092,6 +1160,7 @@ class Tier1ZSetMixin(MixinHost):
         recompute_val_row_sql: Optional[str] = None,
         surviving_cond: Optional[str] = None,
         adopt_on_cnt0_cols: Sequence[str] = (),
+        native_nulls_not_distinct: bool = False,
     ) -> Dict[str, str]:
         """PostgreSQL statement-level bodies for the branches of one source table.
 
@@ -1126,10 +1195,10 @@ class Tier1ZSetMixin(MixinHost):
                     keys = [self._projection_row_pk_expr([f"'B{b_idx}'", *[f"{rec}.{self._q(c)}" for c in b_hash_cols]])]
                 contrib: Dict[str, str] = {}
             elif op_type == "UNION":
-                keys = [self._canonical_group_pk_expr(vals)]
+                keys = [] if native_nulls_not_distinct else [self._canonical_group_pk_expr(vals)]
                 contrib = {"__mv_row_count": "1"}
             else:
-                keys = [self._canonical_group_pk_expr(vals)]
+                keys = [] if native_nulls_not_distinct else [self._canonical_group_pk_expr(vals)]
                 contrib = {"__mv_cnt_0": "1" if b_idx == 0 else "0", "__mv_cnt_1": "1" if b_idx == 1 else "0"}
             sources.append((
                 PgDeltaSource(from_sql=_pg_from, sign=f"{rec}.{SIGN}", where=where, keys=keys, values=values),
@@ -1160,6 +1229,7 @@ class Tier1ZSetMixin(MixinHost):
                 recompute_val_col_names=recompute_val_col_names,
                 recompute_val_row_sql=recompute_val_row_sql,
                 surviving_cond=surviving_cond,
+                native_nulls_not_distinct=native_nulls_not_distinct,
             )
         return self._pg_counted_rows_bodies(
             mv_table,
@@ -1173,6 +1243,7 @@ class Tier1ZSetMixin(MixinHost):
             recompute_val_row_sql=recompute_val_row_sql,
             surviving_cond=surviving_cond,
             adopt_on_cnt0_cols=adopt_on_cnt0_cols,
+            native_nulls_not_distinct=native_nulls_not_distinct,
         )
 
     def _compile_tier1_zset_distinct(self) -> MaterializedViewPlan:
@@ -1180,6 +1251,8 @@ class Tier1ZSetMixin(MixinHost):
         distinct_compiler = self.with_ir(
             effective_group_by_exprs=tuple(it.raw_expr for it in self.view.select_items)
         )
+        self._distinct_pk_cols = tuple(distinct_compiler._tier1_pk_cols())
+        self._distinct_uses_pg_nnd = distinct_compiler._pg_use_native_nnd_key()
         return distinct_compiler._compile_tier1_algebraic()
 
     def _projection_pk_mapping(self) -> Tuple[List[str], List[Tuple[str, str, str]], bool]:

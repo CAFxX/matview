@@ -574,8 +574,14 @@ class Tier1SingleMixin(MixinHost):
             else:
                 rhs_g = self._rewrite_expr_for_record(g_expr, record_prefix)
             lhs_g = self._rewrite_expr_for_record(g_expr, q_ref)
+            if record_prefix == self._backing_table_name():
+                lhs_g = self._pg_cast_if_array_expr(lhs_g, g_expr)
             is_nn = self._is_simple_col_ref(g_expr) and self._col_def(g_expr).not_null
-            conds.append(self._null_safe_eq(f"({lhs_g})", f"({rhs_g})", is_nullable=not is_nn))
+            if self.dialect == Dialect.POSTGRES and not is_nn:
+                # IS NOT DISTINCT FROM alone would scan the whole source per group.
+                conds.append(self._pg_nnd_key_eq(f"({lhs_g})", f"({rhs_g})"))
+            else:
+                conds.append(self._null_safe_eq(f"({lhs_g})", f"({rhs_g})", is_nullable=not is_nn))
         if rows_filter:
             conds.append(f"({rows_filter})")
         wm_pk = self._watermark_pk_column() if processed_only else None
@@ -1280,6 +1286,7 @@ class Tier1SingleMixin(MixinHost):
         work_items = self._working_select_items
         grp_exprs = self._effective_group_by_exprs
         has_nullable_grp = self._has_nullable_group_col()
+        use_pg_nnd = self._pg_use_native_nnd_key()
 
         count_star_alias: Optional[str] = None
         for item in work_items:
@@ -1298,7 +1305,7 @@ class Tier1SingleMixin(MixinHost):
 
         if not grp_exprs:
             col_defs_sql.append("__mv_global_id INTEGER NOT NULL PRIMARY KEY")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not use_pg_nnd:
             col_defs_sql.append(f"__mv_pk {pk_type} NOT NULL PRIMARY KEY")
 
         non_agg_aliases_lower = {
@@ -1604,6 +1611,8 @@ class Tier1SingleMixin(MixinHost):
         pk_cols = self._tier1_pk_cols()
         if grp_exprs and not has_nullable_grp:
             col_defs_sql.append(f"PRIMARY KEY ({', '.join(self._q(c) for c in pk_cols)})")
+        elif use_pg_nnd:
+            col_defs_sql.append(f"UNIQUE NULLS NOT DISTINCT ({', '.join(self._q(c) for c in pk_cols)})")
 
         backing_table_ddl = self._create_table_ddl(
             mv_table,
@@ -1620,7 +1629,7 @@ class Tier1SingleMixin(MixinHost):
             if not grp_exprs:
                 aux_col_defs.append("__mv_global_id INTEGER NOT NULL")
                 aux_pk = ["__mv_global_id", "__val"]
-            elif has_nullable_grp:
+            elif has_nullable_grp and not use_pg_nnd:
                 aux_col_defs.append(f"__mv_pk {pk_type} NOT NULL")
                 aux_pk = ["__mv_pk", "__val"]
             else:
@@ -1640,22 +1649,28 @@ class Tier1SingleMixin(MixinHost):
                             dt = "VARCHAR(255)"
                         if self.dialect == Dialect.MYSQL:
                             dt = dt + self._key_col_collate_suffix(g_expr, dt)
-                    aux_col_defs.append(f"{self._q(mc)} {dt} NOT NULL")
+                    nn_aux = "" if use_pg_nnd else " NOT NULL"
+                    aux_col_defs.append(f"{self._q(mc)} {dt}{nn_aux}")
                     aux_pk.append(self._q(mc))
                 aux_pk.append(self._q("__val"))
             aux_col_defs.append(f"{self._q('__val')} {val_dt} NOT NULL")
             aux_col_defs.append(f"{self._q('__ref_cnt')} {self._int_type()} NOT NULL DEFAULT 0")
-            aux_col_defs.append(f"PRIMARY KEY ({', '.join(aux_pk)})")
+            if use_pg_nnd:
+                aux_col_defs.append(f"UNIQUE NULLS NOT DISTINCT ({', '.join(aux_pk)})")
+            else:
+                aux_col_defs.append(f"PRIMARY KEY ({', '.join(aux_pk)})")
             aux_ddls.append(
                 self._create_table_ddl(
-                    aux_tbl, aux_col_defs, is_backing_store=False, pk_cols=aux_pk, is_auxiliary_store=True
+                    aux_tbl, aux_col_defs, is_backing_store=False, pk_cols=None if use_pg_nnd else aux_pk,
+                    is_auxiliary_store=True,
                 )
             )
-            aux_index_specs.append((aux_tbl, rep_item.alias, list(aux_pk), bool(grp_exprs and not has_nullable_grp)))
+            aux_index_specs.append((aux_tbl, rep_item.alias, list(aux_pk), bool(grp_exprs and (not has_nullable_grp or use_pg_nnd))))
 
         can_pg15_unique_nnd = (
             bool(grp_exprs)
             and has_nullable_grp
+            and not use_pg_nnd
             and self._alg_mode in ("single", "distinct")
             and len(set(c.lower() for c in group_mv_cols)) == len(grp_exprs)
             and all(
@@ -1667,7 +1682,7 @@ class Tier1SingleMixin(MixinHost):
         index_ddls, index_names = self._build_all_index_ddls(
             mv_table=mv_table,
             auto_group_cols=group_mv_cols,
-            has_pk_on_group_cols=(bool(grp_exprs) and not has_nullable_grp),
+            has_pk_on_group_cols=(bool(grp_exprs) and (not has_nullable_grp or use_pg_nnd)),
             backing_col_map=backing_col_map,
             unique_group_nulls_not_distinct=can_pg15_unique_nnd,
         )
@@ -1975,6 +1990,7 @@ class Tier1SingleMixin(MixinHost):
     ) -> Tuple[List[str], IncrementalBackfillSpec]:
         stmts: List[str] = []
         has_nullable_grp = self._has_nullable_group_col()
+        use_pg_nnd = self._pg_use_native_nnd_key()
         base_alias = (
             self.view.joins[0].alias
             if len(self.view.joins) == 1
@@ -1999,7 +2015,7 @@ class Tier1SingleMixin(MixinHost):
             if not grp_exprs:
                 dist_cols.append("__mv_global_id")
                 dist_sel.append("1")
-            elif has_nullable_grp:
+            elif has_nullable_grp and not use_pg_nnd:
                 dist_cols.append("__mv_pk")
                 dist_sel.append(self._canonical_group_pk_expr(grp_exprs, key_types=self._group_key_output_types()))
                 dist_grp.extend(self._group_by_exprs_for_query(grp_exprs, include_canonical_pk=True, key_types=self._group_key_output_types()))
@@ -2033,7 +2049,7 @@ class Tier1SingleMixin(MixinHost):
         if not grp_exprs:
             target_cols.append("__mv_global_id")
             select_exprs.append("1")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not use_pg_nnd:
             target_cols.append("__mv_pk")
             select_exprs.append(self._canonical_group_pk_expr(grp_exprs, key_types=self._group_key_output_types()))
 
@@ -2081,7 +2097,7 @@ class Tier1SingleMixin(MixinHost):
         if grp_exprs:
             norm_grps = [self._rewrite_expr_for_record(g, None) for g in grp_exprs]
             grp_for_q = self._group_by_exprs_for_query(
-                norm_grps, include_canonical_pk=has_nullable_grp, key_types=self._group_key_output_types()
+                norm_grps, include_canonical_pk=(has_nullable_grp and not use_pg_nnd), key_types=self._group_key_output_types()
             )
             group_sql = f"\nGROUP BY {', '.join(grp_for_q)}"
             having_sql = ""
@@ -2154,6 +2170,10 @@ class Tier1SingleMixin(MixinHost):
                         f"    {', '.join(merge_assignments)};"
                     )
             elif is_pg_merge:
+                merge_on = " AND ".join(
+                    self._pg_nnd_key_eq(f"{mv_table}.{c}", f"__mv_src.{c}") if use_pg_nnd else f"{mv_table}.{c} = __mv_src.{c}"
+                    for c in q_pk_cols
+                )
                 chunk_upsert_sql = (
                     f"MERGE INTO {mv_table}\n"
                     f"USING (\n"
@@ -2161,7 +2181,7 @@ class Tier1SingleMixin(MixinHost):
                     f"    FROM {q_base_t}\n"
                     f"    WHERE {chunk_where}{group_sql}{having_sql}\n"
                     f") AS __mv_src\n"
-                    f"ON ({' AND '.join(f'{mv_table}.{c} = __mv_src.{c}' for c in q_pk_cols)})\n"
+                    f"ON ({merge_on})\n"
                     f"WHEN MATCHED THEN\n"
                     f"    UPDATE SET\n"
                     f"        {', '.join(merge_assignments)}\n"
@@ -2193,7 +2213,7 @@ class Tier1SingleMixin(MixinHost):
                 pk_column=pk_col,
                 chunk_sql_templates=chunk_templates_pk,
             )
-        elif grp_exprs:
+        elif grp_exprs and not (use_pg_nnd or self._pg_group_keys_have_nondet_collation(grp_exprs)):
             if GROUP_KEY_PLACEHOLDERS in (self.view.raw_select_sql or ""):
                 raise UnsupportedMaterializedViewError(
                     f"the view definition contains the reserved backfill token {GROUP_KEY_PLACEHOLDERS}"
@@ -2656,6 +2676,8 @@ class Tier1SingleMixin(MixinHost):
         nullable_keys: List[Tuple[str, str]] = []
         for g_expr in self._effective_group_by_exprs:
             lhs_g = self._rewrite_expr_for_record(g_expr, q_ref)
+            if record_prefix == self._backing_table_name():
+                lhs_g = self._pg_cast_if_array_expr(lhs_g, g_expr)
             rhs_g = _group_record_expr(g_expr)
             is_nn = self._is_simple_col_ref(g_expr) and self._col_def(g_expr).not_null
             if self.dialect == Dialect.POSTGRES and not is_nn:
@@ -2735,6 +2757,15 @@ class Tier1SingleMixin(MixinHost):
         grp_exprs = self._effective_group_by_exprs
         if not grp_exprs:
             return f"{target_table}.__mv_global_id = 1"
+        if self._pg_use_native_nnd_key():
+            # Native UNIQUE NULLS NOT DISTINCT key columns: no canonical key text.
+            return " AND ".join(
+                self._pg_nnd_key_eq(
+                    f"{target_table}.{self._q(self._group_col_alias(g))}",
+                    self._pg_cast_if_array_expr(self._rewrite_expr_for_record(g, record_prefix), g),
+                )
+                for g in grp_exprs
+            )
         if self._has_nullable_group_col():
             rec_exprs = [self._rewrite_expr_for_record(g, record_prefix) for g in grp_exprs]
             return f"{target_table}.__mv_pk = ({self._canonical_group_pk_expr(rec_exprs, key_types=self._group_key_output_types())})"
@@ -2777,7 +2808,7 @@ class Tier1SingleMixin(MixinHost):
             if not grp_exprs:
                 ins_cols.append("__mv_global_id")
                 ins_vals.append("1")
-            elif has_nullable_grp:
+            elif has_nullable_grp and not self._pg_use_native_nnd_key():
                 ins_cols.append("__mv_pk")
                 rec_exprs = [self._rewrite_expr_for_record(g, record_prefix) for g in grp_exprs]
                 ins_vals.append(self._canonical_group_pk_expr(rec_exprs, key_types=self._group_key_output_types()))
@@ -2880,7 +2911,7 @@ class Tier1SingleMixin(MixinHost):
         if not grp_exprs:
             insert_cols.append("__mv_global_id")
             insert_vals.append("1")
-        elif has_nullable_grp:
+        elif has_nullable_grp and not self._pg_use_native_nnd_key():
             insert_cols.append("__mv_pk")
             rec_exprs = [self._rewrite_expr_for_record(g, record_prefix) for g in grp_exprs]
             insert_vals.append(self._canonical_group_pk_expr(rec_exprs, key_types=self._group_key_output_types()))
@@ -3706,6 +3737,7 @@ class Tier1SingleMixin(MixinHost):
                 processed_only=True,
                 limit_one=True,
             )[1:-1],
+            native_nulls_not_distinct=self._pg_use_native_nnd_key(),
         )
         return spec, source
 

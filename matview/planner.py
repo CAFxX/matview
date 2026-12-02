@@ -3241,6 +3241,31 @@ class PlannerMixin(MixinHost):
         reason = self._key_collation_fallback_reason(nat_strategy, nat_mode)
         if not reason:
             return ()
+        if self.dialect == Dialect.POSTGRES and "cannot derive its nondeterministic collation" in reason:
+            how_to_change = (
+                "give the key expression an explicit COLLATE naming its (nondeterministic) collation, e.g. "
+                "(x).s COLLATE ci, so the stored copy can carry it, or group by the column itself."
+            )
+        elif self.dialect == Dialect.POSTGRES and nat_mode in ("distinct", "setop"):
+            how_to_change = (
+                "run PostgreSQL 15+ (UNIQUE NULLS NOT DISTINCT keeps nondeterministic-collation keys "
+                'incremental), or give the key an explicit deterministic COLLATE (e.g. COLLATE "C").'
+            )
+        elif self.dialect == Dialect.POSTGRES:
+            how_to_change = (
+                "run PostgreSQL 15+ (UNIQUE NULLS NOT DISTINCT keeps nondeterministic-collation keys "
+                "incremental), declare the key columns NOT NULL, or give the key an explicit deterministic "
+                'COLLATE (e.g. COLLATE "C").'
+            )
+        else:
+            how_to_change = (
+                "use a single-table GROUP BY over a plain base-table column (or an expression with an "
+                "explicit COLLATE) whose collation is supported (SQLite BINARY/NOCASE/RTRIM; MySQL/MariaDB "
+                "any single-level collation), keep DISTINCT/set-operation/join/DISTINCT-aggregate keys "
+                "on byte-exact collations (SQLite BINARY; MySQL/MariaDB NO PAD binary), keep MySQL "
+                "set-operation columns off FLOAT/DOUBLE (an exact numeric type has one representation per "
+                "value), or fold the value explicitly."
+            )
         return (
             Diagnostic(
                 code=COLLATION_KEY_FALLBACK,
@@ -3254,12 +3279,7 @@ class PlannerMixin(MixinHost):
                     f"incremental maintenance cannot keep this key exact under the engine's key equality: {reason}.",
                     "every write to a table the view reads recomputes the whole view from the original query "
                     "(cost proportional to the size of the view query, on every engine).",
-                    "use a single-table GROUP BY over a plain base-table column (or an expression with an "
-                    "explicit COLLATE) whose collation is supported (SQLite BINARY/NOCASE/RTRIM; MySQL/MariaDB "
-                    "any single-level collation), keep DISTINCT/set-operation/join/DISTINCT-aggregate keys "
-                    "on byte-exact collations (SQLite BINARY; MySQL/MariaDB NO PAD binary), keep MySQL "
-                    "set-operation columns off FLOAT/DOUBLE (an exact numeric type has one representation per "
-                    "value), or fold the value explicitly.",
+                    how_to_change,
                 ),
                 details={"maintenance_strategy": strategy.value, "natural_strategy": nat_strategy.value, "natural_mode": nat_mode},
             ),
@@ -3471,14 +3491,18 @@ class PlannerMixin(MixinHost):
         if self.dialect != Dialect.POSTGRES:
             return trigger_ddls, function_names
         prologue: List[str] = []
-        guard = self._pg_collation_guard_ddl()
-        if guard:
-            prologue.append(guard)
         fn = self._pg_key_text_fn()
         # Every statement that calls the function is built by
         # `_canonical_group_pk_expr` (dialects/base.py), which records the use
         # in the compile-wide `compile_usage`; no generated SQL is searched.
-        if self.compile_usage.pg_key_text_fn:
+        uses_key_text_fn = self.compile_usage.pg_key_text_fn
+        guard = self._pg_collation_guard_ddl(
+            uses_key_text_fn=uses_key_text_fn,
+            is_full_refresh=(raw_plan.strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC),
+        )
+        if guard:
+            prologue.append(guard)
+        if uses_key_text_fn:
             prologue.append(self._pg_key_text_fn_ddl())
             function_names.append(f"{fn}(anyelement)")
         return prologue + trigger_ddls, function_names
