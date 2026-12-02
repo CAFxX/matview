@@ -603,8 +603,8 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
                             if not cut:
                                 break
                             chunk = chunk[cut:]
-                        if not chunk or chunk[0].text.upper() == "END":
-                            continue
+                        if not chunk or chunk[0].text.upper() in ("END", "SIGNAL"):
+                            continue  # block end / the READ COMMITTED guard of multi-source views
                         stmt = sqlglot.parse_one(trigger[chunk[0].start : chunk[-1].end + 1], read="mysql")
                         for sel in stmt.find_all(exp.Select):
                             frm = sel.args.get("from_") or sel.args.get("from")
@@ -1396,6 +1396,12 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
             conn.commit()
             cur.close()
 
+    @staticmethod
+    def _isolation_for(label: str) -> str:
+        # Multi-source (join) views reject READ COMMITTED writes on MySQL (the trigger
+        # signals), so their cases run at the lowest level the engine accepts for them.
+        return "REPEATABLE READ" if "JOIN" in label else "READ COMMITTED"
+
     def _run_rc_case(
         self,
         dsn: str,
@@ -1409,6 +1415,8 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
         *,
         disable_mariadb_si: bool = False,
         allow_mariadb_1020: bool = False,
+        isolation: str = "READ COMMITTED",
+        second_prelude: Optional[str] = None,
     ) -> None:
         conn = _connect(Dialect.MYSQL, dsn)
         s1 = _connect(Dialect.MYSQL, dsn)
@@ -1432,13 +1440,18 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
             conn.commit()
             for s in (s1, s2):
                 c = s.cursor()
-                c.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                c.execute(f"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}")
                 if disable_mariadb_si:
                     c.execute("SET SESSION innodb_snapshot_isolation = OFF")
                 s.commit()
             sid1 = _session_id(Dialect.MYSQL, s1)
             sid2 = _session_id(Dialect.MYSQL, s2)
 
+            if second_prelude:
+                # A plain read opens session 2's snapshot before it waits (REPEATABLE READ).
+                c2 = s2.cursor()
+                c2.execute(second_prelude)
+                c2.fetchall()
             s1.cursor().execute(first_sql)
             done = threading.Event()
             errors: List[BaseException] = []
@@ -1649,6 +1662,21 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
                 [t2, t1],
             ),
             (
+                "JOIN MIN/MAX open-snapshot del/del",
+                False,
+                [
+                    f"CREATE TABLE {t1} (id BIGINT PRIMARY KEY, grp VARCHAR(16) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
+                    f"CREATE TABLE {t2} (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, KEY ix_fk (t1_id)) ENGINE=InnoDB",
+                    f"INSERT INTO {t1} VALUES (1,'G1')",
+                    f"INSERT INTO {t2} VALUES (1,1,10),(2,1,20),(3,1,30)",
+                ],
+                f"CREATE VIEW v_{t1}_jo AS SELECT a.grp, COUNT(*) AS c, MIN(b.amt) AS mn, MAX(b.amt) AS mx FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp;",
+                f"SELECT a.grp, COUNT(*), MIN(b.amt), MAX(b.amt) FROM {t1} a JOIN {t2} b ON b.t1_id = a.id GROUP BY a.grp",
+                f"DELETE FROM {t2} WHERE id = 1",
+                f"DELETE FROM {t2} WHERE id = 2",
+                [t2, t1],
+            ),
+            (
                 "JOIN AVG+MIN/MAX del/upd-subselect",
                 True,
                 [
@@ -1823,6 +1851,8 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
                     cleanup_tables,
                     disable_mariadb_si=False,
                     allow_mariadb_1020=(has_si and opens_outer_rv),
+                    isolation=self._isolation_for(label),
+                    second_prelude=(f"SELECT COUNT(*) FROM {cleanup_tables[0]}" if "open-snapshot" in label else None),
                 )
             if has_si and opens_outer_rv:
                 with self.subTest(case=label, mode="mariadb_si_off"):
@@ -1837,6 +1867,7 @@ class NativeMySQLRecomputedAggregatesInterleavingTests(unittest.TestCase):
                         cleanup_tables,
                         disable_mariadb_si=True,
                         allow_mariadb_1020=False,
+                        isolation=self._isolation_for(label),
                     )
 
 
