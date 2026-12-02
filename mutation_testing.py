@@ -1595,6 +1595,28 @@ MUTANTS = (
             "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
         ),
     ),
+    Mutant(
+        name="mysql-table-arm-lock-before-order-limit-tail",
+        source_path="matview/dialects/base.py",
+        original='                edits.append((tail_end, tail_end, 1, " LOCK IN SHARE MODE"))',
+        replacement=(
+            '                edits.append((toks[tbl_end_idx].end + 1, toks[tbl_end_idx].end + 1, 1, " LOCK IN SHARE MODE"))'
+        ),
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_apply_locking_read_rewriter_edge_cases"
+        ),
+    ),
+    Mutant(
+        name="mysql-locking-read-skips-nested-scopes",
+        source_path="matview/dialects/base.py",
+        original='            else:\n                edits.append((end_pos, end_pos, 1, " LOCK IN SHARE MODE"))',
+        replacement='            elif d == 0:\n                edits.append((end_pos, end_pos, 1, " LOCK IN SHARE MODE"))',
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_apply_locking_read_generated_shapes_have_one_lock_per_table_scope"
+        ),
+    ),
 )
 
 
