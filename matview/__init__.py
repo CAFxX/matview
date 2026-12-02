@@ -64,6 +64,7 @@ from .manager import (
     generate_materialized_views,
     install_materialized_view_sqlite,
 )
+from .sql_layout import INDENT as INDENT_STEP, SqlLayoutError, layout_sql
 from .sql_frontend import (
     SQLSelectAST,
     SQLToken,
@@ -137,6 +138,9 @@ __all__ = [
     "tokenize_sql",
     "quote_sql_identifier",
     "format_sql",
+    "layout_sql",
+    "INDENT_STEP",
+    "SqlLayoutError",
     "build_drop_sql",
     "build_alter_rename_table_sql",
     "build_select_sql",

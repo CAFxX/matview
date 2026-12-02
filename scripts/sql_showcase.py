@@ -2,8 +2,9 @@
 """Render ``docs/sql-construct-showcase.md`` from real generator output.
 
 Every SQL block in the showcase that is labelled as generated is produced
-here by ``matview.generate_materialized_view`` and copied verbatim; nothing in
-those blocks is written or edited by hand.  ``test_sql_construct_showcase.py``
+here by ``matview.generate_materialized_view`` and copied; nothing in those
+blocks is written or edited by hand, and ``matview.layout_sql`` only re-flows
+their whitespace for reading.  ``test_sql_construct_showcase.py``
 re-renders the page and requires it to be byte-identical to the checked-in
 file, and installs every example on a live SQLite connection to check the
 materialized view against the original view after a DML sequence.
@@ -18,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+import textwrap
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import List, Sequence, Tuple
 
@@ -474,7 +477,10 @@ EXAMPLES: Tuple[Example, ...] = (
 )
 
 
+@lru_cache(maxsize=None)
 def plan_for(example: Example) -> "ms.MaterializedViewPlan":
+    """The plan of an example (cached: plans are read-only and several checks
+    of the page and the tests use the same one)."""
     return ms.generate_materialized_view(
         example.schema_sql, example.view_sql, dialect="sqlite", engine_version=ENGINE_VERSION
     )
@@ -492,7 +498,25 @@ def maintenance_triggers(plan: "ms.MaterializedViewPlan") -> List[Tuple[str, str
     return list(zip(plan.trigger_names[guards:], plan.trigger_ddls))
 
 
+# Layout of every SQL block on the page.  ``ms.layout_sql`` only changes
+# whitespace (it verifies this itself, and the tests re-verify it against the
+# parser), so the blocks are still the generator's output, token for token.
+SQL_WIDTH = 88
+
+
+def layout(sql: str) -> str:
+    """The SQL as it is printed on the page."""
+    return ms.layout_sql(sql, "sqlite", width=SQL_WIDTH)
+
+
+def wrap_diagnostic(diag: object) -> List[str]:
+    """A diagnostic wrapped at word boundaries; its words are unchanged."""
+    return textwrap.wrap(str(diag), width=SQL_WIDTH - 2, break_long_words=False, break_on_hyphens=False)
+
+
 def _fence(lang: str, body: str) -> str:
+    if lang == "sql":
+        body = layout(body)
     if "```" in body:
         raise AssertionError("generated SQL contains a Markdown fence")
     return f"```{lang}\n{body.strip()}\n```"
@@ -510,13 +534,13 @@ def render_example(index: int, example: Example) -> str:
     parts += ["**View**", "", _fence("sql", example.view_sql), ""]
     parts += [f"**Selected strategy:** `{plan.strategy.value}`", ""]
     if plan.strategy_diagnostics:
-        parts += ["Registration diagnostics (verbatim):", ""]
+        parts += ["Registration diagnostics (verbatim, only wrapped at word boundaries):", ""]
         for diag in plan.strategy_diagnostics:
-            parts += [f"> {diag}", ""]
+            parts += [f"> {line}" for line in wrap_diagnostic(diag)] + [""]
     parts += [example.explanation.strip(), ""]
     if plan.reader_view_ddl:
         parts += ["**Generated reader view**", "", _fence("sql", plan.reader_view_ddl), ""]
-    parts += ["Generated maintenance triggers: " + ", ".join(f"`{n}`" for n in names) + ".", ""]
+    parts += ["Generated maintenance triggers:", ""] + [f"- `{n}`" for n in names] + [""]
     for name, ddl in triggers:
         if name in example.shown_triggers:
             parts += [f"**Generated trigger `{name}`**", "", _fence("sql", ddl), ""]
@@ -538,12 +562,15 @@ triggers.
 Everything under **Selected strategy**, **Registration diagnostics**,
 **Generated reader view** and **Generated trigger** is real output of
 `matview.generate_materialized_view(..., dialect="sqlite",
-engine_version="{engine_version}")`, copied verbatim by
-[`scripts/sql_showcase.py`](../scripts/sql_showcase.py).
-`test_sql_construct_showcase.py` regenerates the page and fails if it differs
-from this file, and installs every example on a live SQLite database to check
-that the materialized view returns exactly the original view's rows after a
-sequence of INSERT, UPDATE and DELETE statements.
+engine_version="{engine_version}")`, copied by
+[`scripts/sql_showcase.py`](../scripts/sql_showcase.py). The SQL is only
+re-flowed for reading (`matview.layout_sql`: one clause per line, four-space
+indents, at most 88 columns); no token is added, removed or changed, and the
+tests check that against the SQL parser. `test_sql_construct_showcase.py`
+regenerates the page and fails if it differs from this file, and installs
+every example, using the SQL exactly as printed here, on a live SQLite
+database to check that the materialized view returns exactly the original
+view's rows after a sequence of INSERT, UPDATE and DELETE statements.
 
 The examples use SQLite because its row-level triggers are the most compact to
 read. PostgreSQL, MySQL and MariaDB have their own trigger forms (PostgreSQL

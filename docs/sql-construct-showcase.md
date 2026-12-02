@@ -12,12 +12,15 @@ triggers.
 Everything under **Selected strategy**, **Registration diagnostics**,
 **Generated reader view** and **Generated trigger** is real output of
 `matview.generate_materialized_view(..., dialect="sqlite",
-engine_version="sqlite:3.45")`, copied verbatim by
-[`scripts/sql_showcase.py`](../scripts/sql_showcase.py).
-`test_sql_construct_showcase.py` regenerates the page and fails if it differs
-from this file, and installs every example on a live SQLite database to check
-that the materialized view returns exactly the original view's rows after a
-sequence of INSERT, UPDATE and DELETE statements.
+engine_version="sqlite:3.45")`, copied by
+[`scripts/sql_showcase.py`](../scripts/sql_showcase.py). The SQL is only
+re-flowed for reading (`matview.layout_sql`: one clause per line, four-space
+indents, at most 88 columns); no token is added, removed or changed, and the
+tests check that against the SQL parser. `test_sql_construct_showcase.py`
+regenerates the page and fails if it differs from this file, and installs
+every example, using the SQL exactly as printed here, on a live SQLite
+database to check that the materialized view returns exactly the original
+view's rows after a sequence of INSERT, UPDATE and DELETE statements.
 
 The examples use SQLite because its row-level triggers are the most compact to
 read. PostgreSQL, MySQL and MariaDB have their own trigger forms (PostgreSQL
@@ -48,9 +51,7 @@ CREATE TABLE customers (
 
 ```sql
 CREATE VIEW active_customer_labels AS
-SELECT id,
-       UPPER(name) AS display_name,
-       COALESCE(region, 'unknown') AS region
+SELECT id, UPPER(name) AS display_name, COALESCE(region, 'unknown') AS region
 FROM customers
 WHERE active = 1 AND deleted_at IS NULL;
 ```
@@ -68,10 +69,16 @@ output row unless that key still qualifies, then upserts the new one.
 **Generated reader view**
 
 ```sql
-CREATE VIEW active_customer_labels AS SELECT id, display_name, region FROM __matview_store_active_customer_labels;
+CREATE VIEW active_customer_labels AS
+SELECT id, display_name, region
+FROM __matview_store_active_customer_labels;
 ```
 
-Generated maintenance triggers: `__matview_trg_active_customer_labels__customers_ai`, `__matview_trg_active_customer_labels__customers_ad`, `__matview_trg_active_customer_labels__customers_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_active_customer_labels__customers_ai`
+- `__matview_trg_active_customer_labels__customers_ad`
+- `__matview_trg_active_customer_labels__customers_au`
 
 **Generated trigger `__matview_trg_active_customer_labels__customers_ai`**
 
@@ -83,7 +90,10 @@ WHEN NEW.active = 1 AND NEW.deleted_at IS NULL
 BEGIN
     INSERT INTO __matview_store_active_customer_labels (id, display_name, region)
     VALUES (NEW.id, UPPER(NEW.name), COALESCE(NEW.region, 'unknown'))
-    ON CONFLICT (id) DO UPDATE SET id = excluded.id, display_name = excluded.display_name, region = excluded.region;
+    ON CONFLICT (id) DO UPDATE SET
+        id = excluded.id,
+        display_name = excluded.display_name,
+        region = excluded.region;
 END;
 ```
 
@@ -106,15 +116,53 @@ END;
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_au
 AFTER UPDATE OF id, name, region, active, deleted_at ON customers
 FOR EACH ROW
-WHEN NOT ((OLD.id = NEW.id COLLATE BINARY AND typeof(OLD.id) = typeof(NEW.id) AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)) AND (OLD.name = NEW.name COLLATE BINARY AND typeof(OLD.name) = typeof(NEW.name) AND NOT (typeof(OLD.name) = 'real' AND OLD.name = 0.0)) AND (OLD.region IS NEW.region COLLATE BINARY AND typeof(OLD.region) = typeof(NEW.region) AND NOT (typeof(OLD.region) = 'real' AND OLD.region = 0.0)) AND (OLD.active = NEW.active COLLATE BINARY AND typeof(OLD.active) = typeof(NEW.active) AND NOT (typeof(OLD.active) = 'real' AND OLD.active = 0.0)) AND (OLD.deleted_at IS NEW.deleted_at COLLATE BINARY AND typeof(OLD.deleted_at) = typeof(NEW.deleted_at) AND NOT (typeof(OLD.deleted_at) = 'real' AND OLD.deleted_at = 0.0)))
+WHEN
+    NOT (
+        (
+            OLD.id = NEW.id COLLATE BINARY
+            AND typeof(OLD.id) = typeof(NEW.id)
+            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+        )
+        AND (
+            OLD.name = NEW.name COLLATE BINARY
+            AND typeof(OLD.name) = typeof(NEW.name)
+            AND NOT (typeof(OLD.name) = 'real' AND OLD.name = 0.0)
+        )
+        AND (
+            OLD.region IS NEW.region COLLATE BINARY
+            AND typeof(OLD.region) = typeof(NEW.region)
+            AND NOT (typeof(OLD.region) = 'real' AND OLD.region = 0.0)
+        )
+        AND (
+            OLD.active = NEW.active COLLATE BINARY
+            AND typeof(OLD.active) = typeof(NEW.active)
+            AND NOT (typeof(OLD.active) = 'real' AND OLD.active = 0.0)
+        )
+        AND (
+            OLD.deleted_at IS NEW.deleted_at COLLATE BINARY
+            AND typeof(OLD.deleted_at) = typeof(NEW.deleted_at)
+            AND NOT (typeof(OLD.deleted_at) = 'real' AND OLD.deleted_at = 0.0)
+        )
+    )
 BEGIN
     DELETE FROM __matview_store_active_customer_labels
-    WHERE (OLD.active = 1 AND OLD.deleted_at IS NULL) AND __matview_store_active_customer_labels.id = OLD.id
-    AND NOT EXISTS (SELECT 1 FROM customers WHERE customers.id = OLD.id AND (customers.active = 1 AND customers.deleted_at IS NULL));
+    WHERE
+        (OLD.active = 1 AND OLD.deleted_at IS NULL)
+        AND __matview_store_active_customer_labels.id = OLD.id
+        AND NOT EXISTS (
+            SELECT 1
+            FROM customers
+            WHERE
+                customers.id = OLD.id
+                AND (customers.active = 1 AND customers.deleted_at IS NULL)
+        );
     INSERT INTO __matview_store_active_customer_labels (id, display_name, region)
     SELECT NEW.id, UPPER(NEW.name), COALESCE(NEW.region, 'unknown')
     WHERE (NEW.active = 1 AND NEW.deleted_at IS NULL)
-    ON CONFLICT (id) DO UPDATE SET id = excluded.id, display_name = excluded.display_name, region = excluded.region;
+    ON CONFLICT (id) DO UPDATE SET
+        id = excluded.id,
+        display_name = excluded.display_name,
+        region = excluded.region;
 END;
 ```
 
@@ -136,11 +184,12 @@ CREATE TABLE readings (
 
 ```sql
 CREATE VIEW sensor_range AS
-SELECT sensor,
-       COUNT(*) AS readings,
-       COUNT(value) AS valued,
-       MIN(value) AS lowest,
-       MAX(value) AS highest
+SELECT
+    sensor,
+    COUNT(*) AS readings,
+    COUNT(value) AS valued,
+    MIN(value) AS lowest,
+    MAX(value) AS highest
 FROM readings
 GROUP BY sensor;
 ```
@@ -156,10 +205,16 @@ whose row count reaches zero is deleted.
 **Generated reader view**
 
 ```sql
-CREATE VIEW sensor_range AS SELECT sensor, readings, valued, lowest, highest FROM __matview_store_sensor_range;
+CREATE VIEW sensor_range AS
+SELECT sensor, readings, valued, lowest, highest
+FROM __matview_store_sensor_range;
 ```
 
-Generated maintenance triggers: `__matview_trg_sensor_range__readings_ai`, `__matview_trg_sensor_range__readings_ad`, `__matview_trg_sensor_range__readings_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_sensor_range__readings_ai`
+- `__matview_trg_sensor_range__readings_ad`
+- `__matview_trg_sensor_range__readings_au`
 
 **Generated trigger `__matview_trg_sensor_range__readings_ai`**
 
@@ -169,9 +224,32 @@ AFTER INSERT ON readings
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, highest)
-    VALUES (NEW.sensor, 1, (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END), (NEW.value), (NEW.value))
+    VALUES (
+        NEW.sensor,
+        1,
+        (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
+        (NEW.value),
+        (NEW.value)
+    )
     ON CONFLICT (sensor) DO UPDATE SET
-        readings = __matview_store_sensor_range.readings + 1, valued = __matview_store_sensor_range.valued + (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END), lowest = CASE WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest WHEN __matview_store_sensor_range.lowest IS NULL OR (NEW.value) < __matview_store_sensor_range.lowest THEN (NEW.value) ELSE __matview_store_sensor_range.lowest END, highest = CASE WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest WHEN __matview_store_sensor_range.highest IS NULL OR (NEW.value) > __matview_store_sensor_range.highest THEN (NEW.value) ELSE __matview_store_sensor_range.highest END;
+        readings = __matview_store_sensor_range.readings + 1,
+        valued = __matview_store_sensor_range.valued + (
+            CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        lowest = CASE
+            WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+            WHEN __matview_store_sensor_range.lowest IS NULL
+                OR (NEW.value) < __matview_store_sensor_range.lowest
+            THEN (NEW.value)
+            ELSE __matview_store_sensor_range.lowest
+        END,
+        highest = CASE
+            WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+            WHEN __matview_store_sensor_range.highest IS NULL
+                OR (NEW.value) > __matview_store_sensor_range.highest
+            THEN (NEW.value)
+            ELSE __matview_store_sensor_range.highest
+        END;
 END;
 ```
 
@@ -183,10 +261,32 @@ AFTER DELETE ON readings
 FOR EACH ROW
 BEGIN
     UPDATE __matview_store_sensor_range
-    SET readings = __matview_store_sensor_range.readings - 1, valued = __matview_store_sensor_range.valued - (CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END), lowest = CASE WHEN (OLD.value) IS NOT NULL AND __matview_store_sensor_range.lowest >= (OLD.value) THEN (SELECT MIN(value) FROM readings WHERE (readings.sensor) = (OLD.sensor)) ELSE __matview_store_sensor_range.lowest END, highest = CASE WHEN (OLD.value) IS NOT NULL AND __matview_store_sensor_range.highest <= (OLD.value) THEN (SELECT MAX(value) FROM readings WHERE (readings.sensor) = (OLD.sensor)) ELSE __matview_store_sensor_range.highest END
+    SET
+        readings = __matview_store_sensor_range.readings - 1,
+        valued = __matview_store_sensor_range.valued - (
+            CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        lowest = CASE
+            WHEN (OLD.value) IS NOT NULL
+                AND __matview_store_sensor_range.lowest >= (OLD.value)
+            THEN (
+                SELECT MIN(value) FROM readings WHERE (readings.sensor) = (OLD.sensor)
+            )
+            ELSE __matview_store_sensor_range.lowest
+        END,
+        highest = CASE
+            WHEN (OLD.value) IS NOT NULL
+                AND __matview_store_sensor_range.highest <= (OLD.value)
+            THEN (
+                SELECT MAX(value) FROM readings WHERE (readings.sensor) = (OLD.sensor)
+            )
+            ELSE __matview_store_sensor_range.highest
+        END
     WHERE __matview_store_sensor_range.sensor = OLD.sensor;
     DELETE FROM __matview_store_sensor_range
-    WHERE (__matview_store_sensor_range.sensor = OLD.sensor) AND __matview_store_sensor_range.readings <= 0;
+    WHERE
+        (__matview_store_sensor_range.sensor = OLD.sensor)
+        AND __matview_store_sensor_range.readings <= 0;
 END;
 ```
 
@@ -211,10 +311,11 @@ CREATE TABLE orders (
 
 ```sql
 CREATE VIEW customer_order_stats AS
-SELECT customer_id,
-       COUNT(*) AS order_count,
-       COUNT(*) FILTER (WHERE status = 'paid') AS paid_orders,
-       COUNT(DISTINCT currency) AS currencies
+SELECT
+    customer_id,
+    COUNT(*) AS order_count,
+    COUNT(*) FILTER (WHERE status = 'paid') AS paid_orders,
+    COUNT(DISTINCT currency) AS currencies
 FROM orders
 WHERE cancelled_at IS NULL
 GROUP BY customer_id
@@ -234,10 +335,17 @@ its state.
 **Generated reader view**
 
 ```sql
-CREATE VIEW customer_order_stats AS SELECT customer_id, order_count, paid_orders, currencies FROM __matview_store_customer_order_stats WHERE order_count >= 2;
+CREATE VIEW customer_order_stats AS
+SELECT customer_id, order_count, paid_orders, currencies
+FROM __matview_store_customer_order_stats
+WHERE order_count >= 2;
 ```
 
-Generated maintenance triggers: `__matview_trg_customer_order_stats__orders_ai`, `__matview_trg_customer_order_stats__orders_ad`, `__matview_trg_customer_order_stats__orders_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_customer_order_stats__orders_ai`
+- `__matview_trg_customer_order_stats__orders_ad`
+- `__matview_trg_customer_order_stats__orders_au`
 
 **Generated trigger `__matview_trg_customer_order_stats__orders_ai`**
 
@@ -247,15 +355,60 @@ AFTER INSERT ON orders
 FOR EACH ROW
 WHEN NEW.cancelled_at IS NULL
 BEGIN
-    INSERT INTO __matview_dist_customer_order_stats__currencies (customer_id, __val, __ref_cnt)
+    INSERT INTO __matview_dist_customer_order_stats__currencies (
+        customer_id,
+        __val,
+        __ref_cnt
+    )
     SELECT NEW.customer_id, NEW.currency, 1
     WHERE (NEW.currency) IS NOT NULL
     ON CONFLICT (customer_id, __val) DO UPDATE SET
         __ref_cnt = __matview_dist_customer_order_stats__currencies.__ref_cnt + 1;
-    INSERT INTO __matview_store_customer_order_stats (customer_id, order_count, paid_orders, currencies)
-    VALUES (NEW.customer_id, 1, (CASE WHEN (CASE WHEN (NEW."status" = 'paid') THEN (1) ELSE NULL END) IS NOT NULL THEN 1 ELSE 0 END), (CASE WHEN (NEW.currency) IS NOT NULL THEN 1 ELSE 0 END))
+    INSERT INTO __matview_store_customer_order_stats (
+        customer_id,
+        order_count,
+        paid_orders,
+        currencies
+    )
+    VALUES (
+        NEW.customer_id,
+        1,
+        (
+            CASE
+                WHEN (CASE WHEN (NEW."status" = 'paid') THEN (1) ELSE NULL END)
+                        IS NOT NULL
+                THEN 1
+                ELSE 0
+            END
+        ),
+        (CASE WHEN (NEW.currency) IS NOT NULL THEN 1 ELSE 0 END)
+    )
     ON CONFLICT (customer_id) DO UPDATE SET
-        order_count = __matview_store_customer_order_stats.order_count + 1, paid_orders = __matview_store_customer_order_stats.paid_orders + (CASE WHEN (CASE WHEN (NEW."status" = 'paid') THEN (1) ELSE NULL END) IS NOT NULL THEN 1 ELSE 0 END), currencies = __matview_store_customer_order_stats.currencies + (CASE WHEN (NEW.currency) IS NOT NULL AND (SELECT __matview_dist_customer_order_stats__currencies.__ref_cnt FROM __matview_dist_customer_order_stats__currencies WHERE __matview_dist_customer_order_stats__currencies.customer_id = NEW.customer_id AND __matview_dist_customer_order_stats__currencies.__val = (NEW.currency)) = 1 THEN 1 ELSE 0 END);
+        order_count = __matview_store_customer_order_stats.order_count + 1,
+        paid_orders = __matview_store_customer_order_stats.paid_orders + (
+            CASE
+                WHEN (CASE WHEN (NEW."status" = 'paid') THEN (1) ELSE NULL END)
+                        IS NOT NULL
+                THEN 1
+                ELSE 0
+            END
+        ),
+        currencies = __matview_store_customer_order_stats.currencies + (
+            CASE
+                WHEN (NEW.currency) IS NOT NULL
+                    AND (
+                        SELECT __matview_dist_customer_order_stats__currencies.__ref_cnt
+                        FROM __matview_dist_customer_order_stats__currencies
+                        WHERE
+                            __matview_dist_customer_order_stats__currencies.customer_id
+                                = NEW.customer_id
+                            AND __matview_dist_customer_order_stats__currencies.__val
+                                = (NEW.currency)
+                    ) = 1
+                THEN 1
+                ELSE 0
+            END
+        );
 END;
 ```
 
@@ -269,17 +422,75 @@ WHEN OLD.cancelled_at IS NULL
 BEGIN
     UPDATE __matview_dist_customer_order_stats__currencies
     SET __ref_cnt = __matview_dist_customer_order_stats__currencies.__ref_cnt - 1
-    WHERE (OLD.currency) IS NOT NULL AND __matview_dist_customer_order_stats__currencies.customer_id = OLD.customer_id AND __matview_dist_customer_order_stats__currencies.__val = (OLD.currency);
+    WHERE
+        (OLD.currency) IS NOT NULL
+        AND __matview_dist_customer_order_stats__currencies.customer_id
+            = OLD.customer_id
+        AND __matview_dist_customer_order_stats__currencies.__val = (OLD.currency);
     UPDATE __matview_store_customer_order_stats
-    SET order_count = __matview_store_customer_order_stats.order_count - 1, paid_orders = __matview_store_customer_order_stats.paid_orders - (CASE WHEN (CASE WHEN (OLD."status" = 'paid') THEN (1) ELSE NULL END) IS NOT NULL THEN 1 ELSE 0 END), currencies = __matview_store_customer_order_stats.currencies - (CASE WHEN (OLD.currency) IS NOT NULL AND (SELECT __matview_dist_customer_order_stats__currencies.__ref_cnt FROM __matview_dist_customer_order_stats__currencies WHERE __matview_dist_customer_order_stats__currencies.customer_id = OLD.customer_id AND __matview_dist_customer_order_stats__currencies.__val = (OLD.currency)) <= 0 THEN 1 ELSE 0 END)
+    SET
+        order_count = __matview_store_customer_order_stats.order_count - 1,
+        paid_orders = __matview_store_customer_order_stats.paid_orders - (
+            CASE
+                WHEN (CASE WHEN (OLD."status" = 'paid') THEN (1) ELSE NULL END)
+                        IS NOT NULL
+                THEN 1
+                ELSE 0
+            END
+        ),
+        currencies = __matview_store_customer_order_stats.currencies - (
+            CASE
+                WHEN (OLD.currency) IS NOT NULL
+                    AND (
+                        SELECT __matview_dist_customer_order_stats__currencies.__ref_cnt
+                        FROM __matview_dist_customer_order_stats__currencies
+                        WHERE
+                            __matview_dist_customer_order_stats__currencies.customer_id
+                                = OLD.customer_id
+                            AND __matview_dist_customer_order_stats__currencies.__val
+                                = (OLD.currency)
+                    ) <= 0
+                THEN 1
+                ELSE 0
+            END
+        )
     WHERE __matview_store_customer_order_stats.customer_id = OLD.customer_id;
     DELETE FROM __matview_dist_customer_order_stats__currencies
-    WHERE (OLD.currency) IS NOT NULL AND (__matview_dist_customer_order_stats__currencies.customer_id = OLD.customer_id AND __matview_dist_customer_order_stats__currencies.__val = (OLD.currency)) AND __matview_dist_customer_order_stats__currencies.__ref_cnt <= 0;
+    WHERE
+        (OLD.currency) IS NOT NULL
+        AND (
+            __matview_dist_customer_order_stats__currencies.customer_id
+                = OLD.customer_id
+            AND __matview_dist_customer_order_stats__currencies.__val = (OLD.currency)
+        )
+        AND __matview_dist_customer_order_stats__currencies.__ref_cnt <= 0;
     DELETE FROM __matview_store_customer_order_stats
-    WHERE (__matview_store_customer_order_stats.customer_id = OLD.customer_id) AND __matview_store_customer_order_stats.order_count <= 0;
+    WHERE
+        (__matview_store_customer_order_stats.customer_id = OLD.customer_id)
+        AND __matview_store_customer_order_stats.order_count <= 0;
     UPDATE __matview_store_customer_order_stats
-    SET customer_id = COALESCE((SELECT orders.customer_id FROM orders WHERE (orders.cancelled_at IS NULL) AND (orders.customer_id) = (__matview_store_customer_order_stats.customer_id) LIMIT 1), __matview_store_customer_order_stats.customer_id)
-    WHERE (__matview_store_customer_order_stats.customer_id = OLD.customer_id) AND ((OLD.customer_id) = -9223372036854775808 AND typeof(__matview_store_customer_order_stats.customer_id) = typeof(OLD.customer_id));
+    SET
+        customer_id = COALESCE(
+            (
+                SELECT orders.customer_id
+                FROM orders
+                WHERE
+                    (orders.cancelled_at IS NULL)
+                    AND (orders.customer_id) = (
+                        __matview_store_customer_order_stats.customer_id
+                    )
+                LIMIT 1
+            ),
+            __matview_store_customer_order_stats.customer_id
+        )
+    WHERE
+        (__matview_store_customer_order_stats.customer_id = OLD.customer_id)
+        AND (
+            (OLD.customer_id) = -9223372036854775808
+            AND typeof(__matview_store_customer_order_stats.customer_id) = typeof(
+                OLD.customer_id
+            )
+        );
 END;
 ```
 
@@ -301,9 +512,7 @@ CREATE TABLE payments (
 
 ```sql
 CREATE VIEW account_totals AS
-SELECT account,
-       COUNT(*) AS payments,
-       SUM(amount) AS total
+SELECT account, COUNT(*) AS payments, SUM(amount) AS total
 FROM payments
 GROUP BY account;
 ```
@@ -321,10 +530,29 @@ what SQLite's own SUM returns.
 **Generated reader view**
 
 ```sql
-CREATE VIEW account_totals AS SELECT account, payments, (CASE WHEN __matview_store_account_totals.__mv_sumraise_total_2 <> 0 THEN ABS(-9223372036854775807 - 1 + 0 * __matview_store_account_totals.__mv_sumraise_total_2) ELSE __matview_store_account_totals.total END) AS total FROM __matview_store_account_totals;
+CREATE VIEW account_totals AS
+SELECT
+    account,
+    payments,
+    (
+        CASE
+            WHEN __matview_store_account_totals.__mv_sumraise_total_2 <> 0
+            THEN ABS(
+                -9223372036854775807 - 1 + 0
+                    * __matview_store_account_totals.__mv_sumraise_total_2
+            )
+            ELSE __matview_store_account_totals.total
+        END
+    ) AS total
+FROM __matview_store_account_totals;
 ```
 
-Generated maintenance triggers: `__matview_trg_account_totals__payments_ai`, `__matview_trg_account_totals__payments_ad`, `__matview_trg_account_totals__payments_au`, `__matview_trg_account_totals__payments_aus`.
+Generated maintenance triggers:
+
+- `__matview_trg_account_totals__payments_ai`
+- `__matview_trg_account_totals__payments_ad`
+- `__matview_trg_account_totals__payments_au`
+- `__matview_trg_account_totals__payments_aus`
 
 **Generated trigger `__matview_trg_account_totals__payments_ai`**
 
@@ -333,13 +561,282 @@ CREATE TRIGGER __matview_trg_account_totals__payments_ai
 AFTER INSERT ON payments
 FOR EACH ROW
 BEGIN
-    INSERT INTO __matview_store_account_totals (account, payments, total, __mv_cnt_total_1)
-    VALUES (NEW.account, 1, (NEW.amount), (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END))
+    INSERT INTO __matview_store_account_totals (
+        account,
+        payments,
+        total,
+        __mv_cnt_total_1
+    )
+    VALUES (
+        NEW.account,
+        1,
+        (NEW.amount),
+        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END)
+    )
     ON CONFLICT (account) DO UPDATE SET
-        payments = __matview_store_account_totals.payments + 1, total = (CASE WHEN (typeof(NEW.amount) IN ('integer', 'null') AND ((typeof(__matview_store_account_totals.total) IN ('integer', 'null') AND typeof((CASE WHEN (NEW.amount) IS NULL THEN __matview_store_account_totals.total WHEN __matview_store_account_totals.total IS NULL THEN (NEW.amount) ELSE __matview_store_account_totals.total + (NEW.amount) END)) IN ('integer', 'null')) OR (typeof(__matview_store_account_totals.total) = 'real' AND ABS(__matview_store_account_totals.total) + ABS(1.0 * COALESCE(NEW.amount, 0)) < 4503599627370496.0)) AND __matview_store_account_totals.__mv_sumraise_total_2 = 0) THEN (CASE WHEN (NEW.amount) IS NULL THEN __matview_store_account_totals.total WHEN __matview_store_account_totals.total IS NULL THEN (NEW.amount) ELSE __matview_store_account_totals.total + (NEW.amount) END) ELSE __matview_store_account_totals.total END), __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 + (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END), __mv_fold_dirty = CASE WHEN (typeof(NEW.amount) IN ('integer', 'null') AND ((typeof(__matview_store_account_totals.total) IN ('integer', 'null') AND typeof((CASE WHEN (NEW.amount) IS NULL THEN __matview_store_account_totals.total WHEN __matview_store_account_totals.total IS NULL THEN (NEW.amount) ELSE __matview_store_account_totals.total + (NEW.amount) END)) IN ('integer', 'null')) OR (typeof(__matview_store_account_totals.total) = 'real' AND ABS(__matview_store_account_totals.total) + ABS(1.0 * COALESCE(NEW.amount, 0)) < 4503599627370496.0)) AND __matview_store_account_totals.__mv_sumraise_total_2 = 0) THEN __matview_store_account_totals.__mv_fold_dirty ELSE 1 END;
+        payments = __matview_store_account_totals.payments + 1,
+        total = (
+            CASE
+                WHEN (
+                    typeof(NEW.amount) IN ('integer', 'null')
+                    AND (
+                        (
+                            typeof(__matview_store_account_totals.total) IN (
+                                'integer',
+                                'null'
+                            )
+                            AND typeof(
+                                (
+                                    CASE
+                                        WHEN (NEW.amount) IS NULL
+                                        THEN __matview_store_account_totals.total
+                                        WHEN __matview_store_account_totals.total
+                                                IS NULL
+                                        THEN (NEW.amount)
+                                        ELSE __matview_store_account_totals.total + (
+                                            NEW.amount
+                                        )
+                                    END
+                                )
+                            ) IN ('integer', 'null')
+                        )
+                        OR (
+                            typeof(__matview_store_account_totals.total) = 'real'
+                            AND ABS(__matview_store_account_totals.total) + ABS(
+                                1.0 * COALESCE(NEW.amount, 0)
+                            ) < 4503599627370496.0
+                        )
+                    )
+                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                )
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) IS NULL
+                        THEN __matview_store_account_totals.total
+                        WHEN __matview_store_account_totals.total IS NULL
+                        THEN (NEW.amount)
+                        ELSE __matview_store_account_totals.total + (NEW.amount)
+                    END
+                )
+                ELSE __matview_store_account_totals.total
+            END
+        ),
+        __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 + (
+            CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_fold_dirty = CASE
+            WHEN (
+                typeof(NEW.amount) IN ('integer', 'null')
+                AND (
+                    (
+                        typeof(__matview_store_account_totals.total) IN (
+                            'integer',
+                            'null'
+                        )
+                        AND typeof(
+                            (
+                                CASE
+                                    WHEN (NEW.amount) IS NULL
+                                    THEN __matview_store_account_totals.total
+                                    WHEN __matview_store_account_totals.total IS NULL
+                                    THEN (NEW.amount)
+                                    ELSE __matview_store_account_totals.total + (
+                                        NEW.amount
+                                    )
+                                END
+                            )
+                        ) IN ('integer', 'null')
+                    )
+                    OR (
+                        typeof(__matview_store_account_totals.total) = 'real'
+                        AND ABS(__matview_store_account_totals.total) + ABS(
+                            1.0 * COALESCE(NEW.amount, 0)
+                        ) < 4503599627370496.0
+                    )
+                )
+                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+            )
+            THEN __matview_store_account_totals.__mv_fold_dirty
+            ELSE 1
+        END;
     UPDATE __matview_store_account_totals
-    SET (total, __mv_sumraise_total_2) = (SELECT CASE WHEN __mv_r IS X'00' THEN (SELECT TOTAL(amount) FROM payments WHERE (payments.account) = (__matview_store_account_totals.account)) ELSE __mv_r END, __mv_r IS X'00' FROM (SELECT COALESCE(NULLIF((SELECT (CASE MAX(CASE typeof((amount)) WHEN 'integer' THEN 0 WHEN 'null' THEN NULL WHEN 'real' THEN 2 ELSE 1 END) WHEN 2 THEN TOTAL((amount)) WHEN 1 THEN X'01' WHEN 0 THEN (CASE WHEN TOTAL(ABS(1.0 * (amount))) >= 4611686018427387904.0 THEN X'01' ELSE ((SUM((amount) >> 32) + (SUM((amount) & 4294967295) >> 32)) * 4294967296 + (SUM((amount) & 4294967295) & 4294967295)) END) END) FROM payments WHERE (payments.account) = (__matview_store_account_totals.account)), X'01'), (SELECT CASE WHEN COUNT(__mv_n) = 0 THEN NULL WHEN (MAX(__mv_nc = 0 AND typeof(__mv_n) = 'integer' AND ((__mv_ph + (__mv_pl >> 32)) > 2147483647 OR (__mv_ph + (__mv_pl >> 32)) < -2147483648)) AND MAX(__mv_nc) = 0) THEN X'00' WHEN MAX(__mv_nc) > 0 OR MAX(__mv_nc = 0 AND typeof(__mv_n) = 'integer' AND ((__mv_ph + (__mv_pl >> 32)) > 2147483647 OR (__mv_ph + (__mv_pl >> 32)) < -2147483648)) THEN TOTAL(__mv_n) ELSE ((SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END) + (SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) >> 32)) * 4294967296 + (SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) & 4294967295)) END FROM (SELECT __mv_n, SUM(CASE WHEN typeof(__mv_n) IN ('integer', 'null') THEN 0 ELSE 1 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_nc, SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_ph, SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_pl FROM (SELECT (CASE WHEN typeof((amount)) IN ('text', 'blob') THEN (SELECT SUM(__mv_v) FROM (SELECT (amount) AS __mv_v)) ELSE (amount) END) AS __mv_n FROM payments WHERE (payments.account) = (__matview_store_account_totals.account))))) AS __mv_r)), __mv_fold_dirty = 0
-    WHERE (__matview_store_account_totals.account = NEW.account) AND __matview_store_account_totals.__mv_fold_dirty = 1;
+    SET
+        (total, __mv_sumraise_total_2) = (
+            SELECT
+                CASE
+                    WHEN __mv_r IS X'00'
+                    THEN (
+                        SELECT TOTAL(amount)
+                        FROM payments
+                        WHERE
+                            (payments.account) = (
+                                __matview_store_account_totals.account
+                            )
+                    )
+                    ELSE __mv_r
+                END,
+                __mv_r IS X'00'
+            FROM (
+                SELECT
+                    COALESCE(
+                        NULLIF(
+                            (
+                                SELECT
+                                    (
+                                        CASE MAX(
+                                            CASE typeof((amount))
+                                                WHEN 'integer' THEN 0
+                                                WHEN 'null' THEN NULL
+                                                WHEN 'real' THEN 2
+                                                ELSE 1
+                                            END
+                                        )
+                                            WHEN 2 THEN TOTAL((amount))
+                                            WHEN 1 THEN X'01'
+                                            WHEN 0
+                                            THEN (
+                                                CASE
+                                                    WHEN TOTAL(ABS(1.0 * (amount)))
+                                                            >= 4611686018427387904.0
+                                                    THEN X'01'
+                                                    ELSE (
+                                                        (
+                                                            SUM((amount) >> 32) + (
+                                                                SUM(
+                                                                    (
+                                                                        amount
+                                                                    ) & 4294967295
+                                                                ) >> 32
+                                                            )
+                                                        ) * 4294967296 + (
+                                                            SUM(
+                                                                (amount) & 4294967295
+                                                            ) & 4294967295
+                                                        )
+                                                    )
+                                                END
+                                            )
+                                        END
+                                    )
+                                FROM payments
+                                WHERE
+                                    (payments.account) = (
+                                        __matview_store_account_totals.account
+                                    )
+                            ),
+                            X'01'
+                        ),
+                        (
+                            SELECT
+                                CASE
+                                    WHEN COUNT(__mv_n) = 0 THEN NULL
+                                    WHEN (
+                                        MAX(
+                                            __mv_nc = 0
+                                            AND typeof(__mv_n) = 'integer'
+                                            AND (
+                                                (__mv_ph + (__mv_pl >> 32)) > 2147483647
+                                                OR (__mv_ph + (__mv_pl >> 32))
+                                                    < -2147483648
+                                            )
+                                        )
+                                        AND MAX(__mv_nc) = 0
+                                    )
+                                    THEN X'00'
+                                    WHEN MAX(__mv_nc) > 0
+                                        OR MAX(
+                                            __mv_nc = 0
+                                            AND typeof(__mv_n) = 'integer'
+                                            AND (
+                                                (__mv_ph + (__mv_pl >> 32)) > 2147483647
+                                                OR (__mv_ph + (__mv_pl >> 32))
+                                                    < -2147483648
+                                            )
+                                        )
+                                    THEN TOTAL(__mv_n)
+                                    ELSE (
+                                        (
+                                            SUM(
+                                                CASE
+                                                    WHEN typeof(__mv_n) = 'integer'
+                                                    THEN __mv_n >> 32
+                                                END
+                                            ) + (
+                                                SUM(
+                                                    CASE
+                                                        WHEN typeof(__mv_n) = 'integer'
+                                                        THEN __mv_n & 4294967295
+                                                    END
+                                                ) >> 32
+                                            )
+                                        ) * 4294967296 + (
+                                            SUM(
+                                                CASE
+                                                    WHEN typeof(__mv_n) = 'integer'
+                                                    THEN __mv_n & 4294967295
+                                                END
+                                            ) & 4294967295
+                                        )
+                                    )
+                                END
+                            FROM (
+                                SELECT
+                                    __mv_n,
+                                    SUM(
+                                        CASE
+                                            WHEN typeof(__mv_n) IN ('integer', 'null')
+                                            THEN 0
+                                            ELSE 1
+                                        END
+                                    ) OVER (
+                                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                    ) AS __mv_nc,
+                                    SUM(
+                                        CASE
+                                            WHEN typeof(__mv_n) = 'integer'
+                                            THEN __mv_n >> 32
+                                        END
+                                    ) OVER (
+                                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                    ) AS __mv_ph,
+                                    SUM(
+                                        CASE
+                                            WHEN typeof(__mv_n) = 'integer'
+                                            THEN __mv_n & 4294967295
+                                        END
+                                    ) OVER (
+                                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                    ) AS __mv_pl
+                                FROM (
+                                    SELECT
+                                        (
+                                            CASE
+                                                WHEN typeof((amount)) IN (
+                                                        'text',
+                                                        'blob'
+                                                    )
+                                                THEN (
+                                                    SELECT SUM(__mv_v)
+                                                    FROM (SELECT (amount) AS __mv_v)
+                                                )
+                                                ELSE (amount)
+                                            END
+                                        ) AS __mv_n
+                                    FROM payments
+                                    WHERE
+                                        (payments.account) = (
+                                            __matview_store_account_totals.account
+                                        )
+                                )
+                            )
+                        )
+                    ) AS __mv_r
+            )
+        ),
+        __mv_fold_dirty = 0
+    WHERE
+        (__matview_store_account_totals.account = NEW.account)
+        AND __matview_store_account_totals.__mv_fold_dirty = 1;
 END;
 ```
 
@@ -354,6 +851,7 @@ CREATE TABLE products (
     id INTEGER PRIMARY KEY,
     category TEXT NOT NULL
 ) STRICT;
+
 CREATE TABLE sales (
     id INTEGER PRIMARY KEY,
     product_id INTEGER NOT NULL,
@@ -365,9 +863,7 @@ CREATE TABLE sales (
 
 ```sql
 CREATE VIEW category_sales AS
-SELECT p.category AS category,
-       COUNT(*) AS sale_count,
-       SUM(s.quantity) AS units
+SELECT p.category AS category, COUNT(*) AS sale_count, SUM(s.quantity) AS units
 FROM sales AS s
 JOIN products AS p ON s.product_id = p.id
 GROUP BY p.category;
@@ -385,10 +881,32 @@ their own triggers.
 **Generated reader view**
 
 ```sql
-CREATE VIEW category_sales AS SELECT category, sale_count, (CASE WHEN TYPEOF(__matview_store_category_sales.units) = 'blob' THEN ABS(-9223372036854775807 - 1 + 0 * LENGTH(__matview_store_category_sales.units)) ELSE __matview_store_category_sales.units END) AS units FROM __matview_store_category_sales;
+CREATE VIEW category_sales AS
+SELECT
+    category,
+    sale_count,
+    (
+        CASE
+            WHEN TYPEOF(__matview_store_category_sales.units) = 'blob'
+            THEN ABS(
+                -9223372036854775807 - 1 + 0 * LENGTH(
+                    __matview_store_category_sales.units
+                )
+            )
+            ELSE __matview_store_category_sales.units
+        END
+    ) AS units
+FROM __matview_store_category_sales;
 ```
 
-Generated maintenance triggers: `__matview_trg_category_sales__sales_ai`, `__matview_trg_category_sales__sales_ad`, `__matview_trg_category_sales__sales_au`, `__matview_trg_category_sales__products_ai`, `__matview_trg_category_sales__products_ad`, `__matview_trg_category_sales__products_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_category_sales__sales_ai`
+- `__matview_trg_category_sales__sales_ad`
+- `__matview_trg_category_sales__sales_au`
+- `__matview_trg_category_sales__products_ai`
+- `__matview_trg_category_sales__products_ad`
+- `__matview_trg_category_sales__products_au`
 
 **Generated trigger `__matview_trg_category_sales__sales_ai`**
 
@@ -398,11 +916,169 @@ AFTER INSERT ON sales
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_store_category_sales (category, sale_count, units)
-    SELECT p.category, 1, (CASE WHEN typeof(NEW.quantity) IN ('integer', 'null') THEN (NEW.quantity) ELSE (SELECT SUM(__v) FROM (SELECT (NEW.quantity) AS __v)) END)
+    SELECT
+        p.category,
+        1,
+        (
+            CASE
+                WHEN typeof(NEW.quantity) IN ('integer', 'null') THEN (NEW.quantity)
+                ELSE (SELECT SUM(__v) FROM (SELECT (NEW.quantity) AS __v))
+            END
+        )
     FROM products AS p
-WHERE (NEW.product_id = p.id)
+    WHERE (NEW.product_id = p.id)
     ON CONFLICT (category) DO UPDATE SET
-        sale_count = __matview_store_category_sales.sale_count + excluded.sale_count, units = (SELECT COALESCE(NULLIF((CASE MAX(CASE typeof((__mv_j_0.quantity)) WHEN 'integer' THEN 0 WHEN 'null' THEN NULL WHEN 'real' THEN 2 ELSE 1 END) WHEN 2 THEN TOTAL((__mv_j_0.quantity)) WHEN 1 THEN X'01' WHEN 0 THEN (CASE WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity))) >= 4611686018427387904.0 THEN X'01' ELSE ((SUM((__mv_j_0.quantity) >> 32) + (SUM((__mv_j_0.quantity) & 4294967295) >> 32)) * 4294967296 + (SUM((__mv_j_0.quantity) & 4294967295) & 4294967295)) END) END), X'01'), (SELECT CASE WHEN COUNT(__mv_n) = 0 THEN NULL WHEN (MAX(__mv_nc = 0 AND typeof(__mv_n) = 'integer' AND ((__mv_ph + (__mv_pl >> 32)) > 2147483647 OR (__mv_ph + (__mv_pl >> 32)) < -2147483648)) AND MAX(__mv_nc) = 0) THEN X'00' WHEN MAX(__mv_nc) > 0 OR MAX(__mv_nc = 0 AND typeof(__mv_n) = 'integer' AND ((__mv_ph + (__mv_pl >> 32)) > 2147483647 OR (__mv_ph + (__mv_pl >> 32)) < -2147483648)) THEN TOTAL(__mv_n) ELSE ((SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END) + (SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) >> 32)) * 4294967296 + (SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) & 4294967295)) END FROM (SELECT __mv_n, SUM(CASE WHEN typeof(__mv_n) IN ('integer', 'null') THEN 0 ELSE 1 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_nc, SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_ph, SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_pl FROM (SELECT (CASE WHEN typeof((__mv_j_0.quantity)) IN ('text', 'blob') THEN (SELECT SUM(__mv_v) FROM (SELECT (__mv_j_0.quantity) AS __mv_v)) ELSE (__mv_j_0.quantity) END) AS __mv_n FROM sales AS __mv_j_0 INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id = __mv_j_1.id WHERE (__mv_j_1.category) IS __matview_store_category_sales.category)))) FROM sales AS __mv_j_0 INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id = __mv_j_1.id WHERE (__mv_j_1.category) IS __matview_store_category_sales.category);
+        sale_count = __matview_store_category_sales.sale_count + excluded.sale_count,
+        units = (
+            SELECT
+                COALESCE(
+                    NULLIF(
+                        (
+                            CASE MAX(
+                                CASE typeof((__mv_j_0.quantity))
+                                    WHEN 'integer' THEN 0
+                                    WHEN 'null' THEN NULL
+                                    WHEN 'real' THEN 2
+                                    ELSE 1
+                                END
+                            )
+                                WHEN 2 THEN TOTAL((__mv_j_0.quantity))
+                                WHEN 1 THEN X'01'
+                                WHEN 0
+                                THEN (
+                                    CASE
+                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
+                                                >= 4611686018427387904.0
+                                        THEN X'01'
+                                        ELSE (
+                                            (
+                                                SUM((__mv_j_0.quantity) >> 32) + (
+                                                    SUM(
+                                                        (__mv_j_0.quantity) & 4294967295
+                                                    ) >> 32
+                                                )
+                                            ) * 4294967296 + (
+                                                SUM(
+                                                    (__mv_j_0.quantity) & 4294967295
+                                                ) & 4294967295
+                                            )
+                                        )
+                                    END
+                                )
+                            END
+                        ),
+                        X'01'
+                    ),
+                    (
+                        SELECT
+                            CASE
+                                WHEN COUNT(__mv_n) = 0 THEN NULL
+                                WHEN (
+                                    MAX(
+                                        __mv_nc = 0
+                                        AND typeof(__mv_n) = 'integer'
+                                        AND (
+                                            (__mv_ph + (__mv_pl >> 32)) > 2147483647
+                                            OR (__mv_ph + (__mv_pl >> 32)) < -2147483648
+                                        )
+                                    )
+                                    AND MAX(__mv_nc) = 0
+                                )
+                                THEN X'00'
+                                WHEN MAX(__mv_nc) > 0
+                                    OR MAX(
+                                        __mv_nc = 0
+                                        AND typeof(__mv_n) = 'integer'
+                                        AND (
+                                            (__mv_ph + (__mv_pl >> 32)) > 2147483647
+                                            OR (__mv_ph + (__mv_pl >> 32)) < -2147483648
+                                        )
+                                    )
+                                THEN TOTAL(__mv_n)
+                                ELSE (
+                                    (
+                                        SUM(
+                                            CASE
+                                                WHEN typeof(__mv_n) = 'integer'
+                                                THEN __mv_n >> 32
+                                            END
+                                        ) + (
+                                            SUM(
+                                                CASE
+                                                    WHEN typeof(__mv_n) = 'integer'
+                                                    THEN __mv_n & 4294967295
+                                                END
+                                            ) >> 32
+                                        )
+                                    ) * 4294967296 + (
+                                        SUM(
+                                            CASE
+                                                WHEN typeof(__mv_n) = 'integer'
+                                                THEN __mv_n & 4294967295
+                                            END
+                                        ) & 4294967295
+                                    )
+                                )
+                            END
+                        FROM (
+                            SELECT
+                                __mv_n,
+                                SUM(
+                                    CASE
+                                        WHEN typeof(__mv_n) IN ('integer', 'null')
+                                        THEN 0
+                                        ELSE 1
+                                    END
+                                ) OVER (
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS __mv_nc,
+                                SUM(
+                                    CASE
+                                        WHEN typeof(__mv_n) = 'integer'
+                                        THEN __mv_n >> 32
+                                    END
+                                ) OVER (
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS __mv_ph,
+                                SUM(
+                                    CASE
+                                        WHEN typeof(__mv_n) = 'integer'
+                                        THEN __mv_n & 4294967295
+                                    END
+                                ) OVER (
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS __mv_pl
+                            FROM (
+                                SELECT
+                                    (
+                                        CASE
+                                            WHEN typeof((__mv_j_0.quantity)) IN (
+                                                    'text',
+                                                    'blob'
+                                                )
+                                            THEN (
+                                                SELECT SUM(__mv_v)
+                                                FROM (
+                                                    SELECT (__mv_j_0.quantity) AS __mv_v
+                                                )
+                                            )
+                                            ELSE (__mv_j_0.quantity)
+                                        END
+                                    ) AS __mv_n
+                                FROM sales AS __mv_j_0
+                                INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id
+                                    = __mv_j_1.id
+                                WHERE
+                                    (__mv_j_1.category)
+                                        IS __matview_store_category_sales.category
+                            )
+                        )
+                    )
+                )
+            FROM sales AS __mv_j_0
+            INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id = __mv_j_1.id
+            WHERE (__mv_j_1.category) IS __matview_store_category_sales.category
+        );
 END;
 ```
 
@@ -414,15 +1090,168 @@ AFTER DELETE ON sales
 FOR EACH ROW
 BEGIN
     UPDATE __matview_store_category_sales
-    SET units = (SELECT COALESCE(NULLIF((CASE MAX(CASE typeof((__mv_j_0.quantity)) WHEN 'integer' THEN 0 WHEN 'null' THEN NULL WHEN 'real' THEN 2 ELSE 1 END) WHEN 2 THEN TOTAL((__mv_j_0.quantity)) WHEN 1 THEN X'01' WHEN 0 THEN (CASE WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity))) >= 4611686018427387904.0 THEN X'01' ELSE ((SUM((__mv_j_0.quantity) >> 32) + (SUM((__mv_j_0.quantity) & 4294967295) >> 32)) * 4294967296 + (SUM((__mv_j_0.quantity) & 4294967295) & 4294967295)) END) END), X'01'), (SELECT CASE WHEN COUNT(__mv_n) = 0 THEN NULL WHEN (MAX(__mv_nc = 0 AND typeof(__mv_n) = 'integer' AND ((__mv_ph + (__mv_pl >> 32)) > 2147483647 OR (__mv_ph + (__mv_pl >> 32)) < -2147483648)) AND MAX(__mv_nc) = 0) THEN X'00' WHEN MAX(__mv_nc) > 0 OR MAX(__mv_nc = 0 AND typeof(__mv_n) = 'integer' AND ((__mv_ph + (__mv_pl >> 32)) > 2147483647 OR (__mv_ph + (__mv_pl >> 32)) < -2147483648)) THEN TOTAL(__mv_n) ELSE ((SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END) + (SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) >> 32)) * 4294967296 + (SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) & 4294967295)) END FROM (SELECT __mv_n, SUM(CASE WHEN typeof(__mv_n) IN ('integer', 'null') THEN 0 ELSE 1 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_nc, SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n >> 32 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_ph, SUM(CASE WHEN typeof(__mv_n) = 'integer' THEN __mv_n & 4294967295 END) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __mv_pl FROM (SELECT (CASE WHEN typeof((__mv_j_0.quantity)) IN ('text', 'blob') THEN (SELECT SUM(__mv_v) FROM (SELECT (__mv_j_0.quantity) AS __mv_v)) ELSE (__mv_j_0.quantity) END) AS __mv_n FROM sales AS __mv_j_0 INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id = __mv_j_1.id WHERE (__mv_j_1.category) IS __matview_store_category_sales.category)))) FROM sales AS __mv_j_0 INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id = __mv_j_1.id WHERE (__mv_j_1.category) IS __matview_store_category_sales.category), sale_count = __matview_store_category_sales.sale_count - (1)
+    SET
+        units = (
+            SELECT
+                COALESCE(
+                    NULLIF(
+                        (
+                            CASE MAX(
+                                CASE typeof((__mv_j_0.quantity))
+                                    WHEN 'integer' THEN 0
+                                    WHEN 'null' THEN NULL
+                                    WHEN 'real' THEN 2
+                                    ELSE 1
+                                END
+                            )
+                                WHEN 2 THEN TOTAL((__mv_j_0.quantity))
+                                WHEN 1 THEN X'01'
+                                WHEN 0
+                                THEN (
+                                    CASE
+                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
+                                                >= 4611686018427387904.0
+                                        THEN X'01'
+                                        ELSE (
+                                            (
+                                                SUM((__mv_j_0.quantity) >> 32) + (
+                                                    SUM(
+                                                        (__mv_j_0.quantity) & 4294967295
+                                                    ) >> 32
+                                                )
+                                            ) * 4294967296 + (
+                                                SUM(
+                                                    (__mv_j_0.quantity) & 4294967295
+                                                ) & 4294967295
+                                            )
+                                        )
+                                    END
+                                )
+                            END
+                        ),
+                        X'01'
+                    ),
+                    (
+                        SELECT
+                            CASE
+                                WHEN COUNT(__mv_n) = 0 THEN NULL
+                                WHEN (
+                                    MAX(
+                                        __mv_nc = 0
+                                        AND typeof(__mv_n) = 'integer'
+                                        AND (
+                                            (__mv_ph + (__mv_pl >> 32)) > 2147483647
+                                            OR (__mv_ph + (__mv_pl >> 32)) < -2147483648
+                                        )
+                                    )
+                                    AND MAX(__mv_nc) = 0
+                                )
+                                THEN X'00'
+                                WHEN MAX(__mv_nc) > 0
+                                    OR MAX(
+                                        __mv_nc = 0
+                                        AND typeof(__mv_n) = 'integer'
+                                        AND (
+                                            (__mv_ph + (__mv_pl >> 32)) > 2147483647
+                                            OR (__mv_ph + (__mv_pl >> 32)) < -2147483648
+                                        )
+                                    )
+                                THEN TOTAL(__mv_n)
+                                ELSE (
+                                    (
+                                        SUM(
+                                            CASE
+                                                WHEN typeof(__mv_n) = 'integer'
+                                                THEN __mv_n >> 32
+                                            END
+                                        ) + (
+                                            SUM(
+                                                CASE
+                                                    WHEN typeof(__mv_n) = 'integer'
+                                                    THEN __mv_n & 4294967295
+                                                END
+                                            ) >> 32
+                                        )
+                                    ) * 4294967296 + (
+                                        SUM(
+                                            CASE
+                                                WHEN typeof(__mv_n) = 'integer'
+                                                THEN __mv_n & 4294967295
+                                            END
+                                        ) & 4294967295
+                                    )
+                                )
+                            END
+                        FROM (
+                            SELECT
+                                __mv_n,
+                                SUM(
+                                    CASE
+                                        WHEN typeof(__mv_n) IN ('integer', 'null')
+                                        THEN 0
+                                        ELSE 1
+                                    END
+                                ) OVER (
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS __mv_nc,
+                                SUM(
+                                    CASE
+                                        WHEN typeof(__mv_n) = 'integer'
+                                        THEN __mv_n >> 32
+                                    END
+                                ) OVER (
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS __mv_ph,
+                                SUM(
+                                    CASE
+                                        WHEN typeof(__mv_n) = 'integer'
+                                        THEN __mv_n & 4294967295
+                                    END
+                                ) OVER (
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS __mv_pl
+                            FROM (
+                                SELECT
+                                    (
+                                        CASE
+                                            WHEN typeof((__mv_j_0.quantity)) IN (
+                                                    'text',
+                                                    'blob'
+                                                )
+                                            THEN (
+                                                SELECT SUM(__mv_v)
+                                                FROM (
+                                                    SELECT (__mv_j_0.quantity) AS __mv_v
+                                                )
+                                            )
+                                            ELSE (__mv_j_0.quantity)
+                                        END
+                                    ) AS __mv_n
+                                FROM sales AS __mv_j_0
+                                INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id
+                                    = __mv_j_1.id
+                                WHERE
+                                    (__mv_j_1.category)
+                                        IS __matview_store_category_sales.category
+                            )
+                        )
+                    )
+                )
+            FROM sales AS __mv_j_0
+            INNER JOIN products AS __mv_j_1 ON __mv_j_0.product_id = __mv_j_1.id
+            WHERE (__mv_j_1.category) IS __matview_store_category_sales.category
+        ),
+        sale_count = __matview_store_category_sales.sale_count - (1)
     FROM products AS p
-    WHERE (OLD.product_id = p.id) AND __matview_store_category_sales.category = (p.category);
+    WHERE
+        (OLD.product_id = p.id)
+        AND __matview_store_category_sales.category = (p.category);
     DELETE FROM __matview_store_category_sales
-    WHERE __matview_store_category_sales.category IN (
-        SELECT p.category
-        FROM products AS p
-WHERE (OLD.product_id = p.id)
-    ) AND __matview_store_category_sales.sale_count <= 0;
+    WHERE
+        __matview_store_category_sales.category IN (
+            SELECT p.category FROM products AS p WHERE (OLD.product_id = p.id)
+        )
+        AND __matview_store_category_sales.sale_count <= 0;
 END;
 ```
 
@@ -438,6 +1267,7 @@ CREATE TABLE customers (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL
 ) STRICT;
+
 CREATE TABLE orders (
     id INTEGER PRIMARY KEY,
     customer_id INTEGER,
@@ -449,9 +1279,7 @@ CREATE TABLE orders (
 
 ```sql
 CREATE VIEW customer_totals AS
-SELECT c.id AS customer_id,
-       COUNT(o.id) AS order_count,
-       SUM(o.amount) AS total
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
 FROM customers AS c
 LEFT JOIN orders AS o ON o.customer_id = c.id
 GROUP BY c.id;
@@ -467,10 +1295,19 @@ exactly as in the live view.
 **Generated reader view**
 
 ```sql
-CREATE VIEW customer_totals AS SELECT customer_id, order_count, total FROM __matview_store_customer_totals;
+CREATE VIEW customer_totals AS
+SELECT customer_id, order_count, total
+FROM __matview_store_customer_totals;
 ```
 
-Generated maintenance triggers: `__matview_trg_customer_totals__customers_ai`, `__matview_trg_customer_totals__customers_ad`, `__matview_trg_customer_totals__customers_au`, `__matview_trg_customer_totals__orders_ai`, `__matview_trg_customer_totals__orders_ad`, `__matview_trg_customer_totals__orders_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_customer_totals__customers_ai`
+- `__matview_trg_customer_totals__customers_ad`
+- `__matview_trg_customer_totals__customers_au`
+- `__matview_trg_customer_totals__orders_ai`
+- `__matview_trg_customer_totals__orders_ad`
+- `__matview_trg_customer_totals__orders_au`
 
 **Generated trigger `__matview_trg_customer_totals__orders_ai`**
 
@@ -479,21 +1316,38 @@ CREATE TRIGGER __matview_trg_customer_totals__orders_ai
 AFTER INSERT ON orders
 FOR EACH ROW
 BEGIN
-    DELETE FROM __matview_store_customer_totals WHERE EXISTS (
-        SELECT 1 FROM customers AS __mv_j_0 INNER JOIN (SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
-    );
+    DELETE FROM __matview_store_customer_totals
+    WHERE
+        EXISTS (
+            SELECT 1
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    NEW.id AS id,
+                    NEW.customer_id AS customer_id,
+                    NEW.amount AS amount
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
+        );
     INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
-    SELECT c.id AS customer_id,
-       COUNT(o.id) AS order_count,
-       SUM(o.amount) AS total
-FROM customers AS c
-LEFT JOIN orders AS o ON o.customer_id = c.id
-WHERE (EXISTS (
-        SELECT 1 FROM customers AS __mv_j_0 INNER JOIN (SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE (c.id) IS (__mv_j_0.id)
-    ))
-GROUP BY c.id;
+    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+    FROM customers AS c
+    LEFT JOIN orders AS o ON o.customer_id = c.id
+    WHERE
+        (
+            EXISTS (
+                SELECT 1
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (c.id) IS (__mv_j_0.id)
+            )
+        )
+    GROUP BY c.id;
 END;
 ```
 
@@ -508,6 +1362,7 @@ CREATE TABLE current_customers (
     id INTEGER PRIMARY KEY,
     email TEXT
 ) STRICT;
+
 CREATE TABLE archived_customers (
     id INTEGER PRIMARY KEY,
     email TEXT
@@ -518,9 +1373,11 @@ CREATE TABLE archived_customers (
 
 ```sql
 CREATE VIEW all_customer_emails AS
-SELECT email FROM current_customers
+SELECT email
+FROM current_customers
 UNION
-SELECT email FROM archived_customers;
+SELECT email
+FROM archived_customers;
 ```
 
 **Selected strategy:** `algebraic_delta`
@@ -537,10 +1394,19 @@ UPDATE re-reads its stored representative from the remaining rows.
 **Generated reader view**
 
 ```sql
-CREATE VIEW all_customer_emails AS SELECT email FROM __matview_store_all_customer_emails;
+CREATE VIEW all_customer_emails AS
+SELECT email
+FROM __matview_store_all_customer_emails;
 ```
 
-Generated maintenance triggers: `__matview_trg_all_customer_emails__current_customers_ai`, `__matview_trg_all_customer_emails__current_customers_ad`, `__matview_trg_all_customer_emails__current_customers_au`, `__matview_trg_all_customer_emails__archived_customers_ai`, `__matview_trg_all_customer_emails__archived_customers_ad`, `__matview_trg_all_customer_emails__archived_customers_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_all_customer_emails__current_customers_ai`
+- `__matview_trg_all_customer_emails__current_customers_ad`
+- `__matview_trg_all_customer_emails__current_customers_au`
+- `__matview_trg_all_customer_emails__archived_customers_ai`
+- `__matview_trg_all_customer_emails__archived_customers_ad`
+- `__matview_trg_all_customer_emails__archived_customers_au`
 
 **Generated trigger `__matview_trg_all_customer_emails__current_customers_ai`**
 
@@ -550,8 +1416,27 @@ AFTER INSERT ON current_customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_store_all_customer_emails (__mv_pk, email, __mv_row_count)
-    VALUES (quote(CASE WHEN typeof((NEW.email)) = 'real' AND (NEW.email) >= -9223372036854775808.0 AND (NEW.email) < 9223372036854775808.0 AND CAST((NEW.email) AS INTEGER) = (NEW.email) THEN CAST((NEW.email) AS INTEGER) ELSE (NEW.email) END), NEW.email, 1)
-    ON CONFLICT (__mv_pk) DO UPDATE SET email = CASE WHEN __matview_store_all_customer_emails.__mv_row_count <= 0 THEN excluded.email ELSE __matview_store_all_customer_emails.email END, __mv_row_count = __matview_store_all_customer_emails.__mv_row_count + 1;
+    VALUES (
+        quote(
+            CASE
+                WHEN typeof((NEW.email)) = 'real'
+                    AND (NEW.email) >= -9223372036854775808.0
+                    AND (NEW.email) < 9223372036854775808.0
+                    AND CAST((NEW.email) AS INTEGER) = (NEW.email)
+                THEN CAST((NEW.email) AS INTEGER)
+                ELSE (NEW.email)
+            END
+        ),
+        NEW.email,
+        1
+    )
+    ON CONFLICT (__mv_pk) DO UPDATE SET
+        email = CASE
+            WHEN __matview_store_all_customer_emails.__mv_row_count <= 0
+            THEN excluded.email
+            ELSE __matview_store_all_customer_emails.email
+        END,
+        __mv_row_count = __matview_store_all_customer_emails.__mv_row_count + 1;
 END;
 ```
 
@@ -562,17 +1447,76 @@ CREATE TRIGGER __matview_trg_all_customer_emails__current_customers_ad
 AFTER DELETE ON current_customers
 FOR EACH ROW
 BEGIN
-    UPDATE __matview_store_all_customer_emails SET __mv_row_count = __matview_store_all_customer_emails.__mv_row_count - 1
-    WHERE (TRUE) AND __matview_store_all_customer_emails.__mv_pk = (quote(CASE WHEN typeof((OLD.email)) = 'real' AND (OLD.email) >= -9223372036854775808.0 AND (OLD.email) < 9223372036854775808.0 AND CAST((OLD.email) AS INTEGER) = (OLD.email) THEN CAST((OLD.email) AS INTEGER) ELSE (OLD.email) END));
-    DELETE FROM __matview_store_all_customer_emails
-    WHERE (TRUE) AND (__matview_store_all_customer_emails.__mv_pk = (quote(CASE WHEN typeof((OLD.email)) = 'real' AND (OLD.email) >= -9223372036854775808.0 AND (OLD.email) < 9223372036854775808.0 AND CAST((OLD.email) AS INTEGER) = (OLD.email) THEN CAST((OLD.email) AS INTEGER) ELSE (OLD.email) END))) AND __matview_store_all_customer_emails.__mv_row_count <= 0;
     UPDATE __matview_store_all_customer_emails
-    SET email = COALESCE((SELECT __mv_u.email FROM (
-    SELECT email AS email FROM current_customers
-    UNION ALL
-    SELECT email AS email FROM archived_customers
-    ) AS __mv_u WHERE (__mv_u.email) IS (__matview_store_all_customer_emails.email) LIMIT 1), __matview_store_all_customer_emails.email)
-    WHERE (TRUE) AND (__matview_store_all_customer_emails.__mv_pk = (quote(CASE WHEN typeof((OLD.email)) = 'real' AND (OLD.email) >= -9223372036854775808.0 AND (OLD.email) < 9223372036854775808.0 AND CAST((OLD.email) AS INTEGER) = (OLD.email) THEN CAST((OLD.email) AS INTEGER) ELSE (OLD.email) END))) AND __matview_store_all_customer_emails.__mv_row_count > 0 AND typeof(OLD.email) IN ('integer', 'real') AND typeof(__matview_store_all_customer_emails.email) = typeof(OLD.email);
+    SET __mv_row_count = __matview_store_all_customer_emails.__mv_row_count - 1
+    WHERE
+        (TRUE)
+        AND __matview_store_all_customer_emails.__mv_pk = (
+            quote(
+                CASE
+                    WHEN typeof((OLD.email)) = 'real'
+                        AND (OLD.email) >= -9223372036854775808.0
+                        AND (OLD.email) < 9223372036854775808.0
+                        AND CAST((OLD.email) AS INTEGER) = (OLD.email)
+                    THEN CAST((OLD.email) AS INTEGER)
+                    ELSE (OLD.email)
+                END
+            )
+        );
+    DELETE FROM __matview_store_all_customer_emails
+    WHERE
+        (TRUE)
+        AND (
+            __matview_store_all_customer_emails.__mv_pk = (
+                quote(
+                    CASE
+                        WHEN typeof((OLD.email)) = 'real'
+                            AND (OLD.email) >= -9223372036854775808.0
+                            AND (OLD.email) < 9223372036854775808.0
+                            AND CAST((OLD.email) AS INTEGER) = (OLD.email)
+                        THEN CAST((OLD.email) AS INTEGER)
+                        ELSE (OLD.email)
+                    END
+                )
+            )
+        )
+        AND __matview_store_all_customer_emails.__mv_row_count <= 0;
+    UPDATE __matview_store_all_customer_emails
+    SET
+        email = COALESCE(
+            (
+                SELECT __mv_u.email
+                FROM (
+                    SELECT email AS email
+                    FROM current_customers
+                    UNION ALL
+                    SELECT email AS email
+                    FROM archived_customers
+                ) AS __mv_u
+                WHERE (__mv_u.email) IS (__matview_store_all_customer_emails.email)
+                LIMIT 1
+            ),
+            __matview_store_all_customer_emails.email
+        )
+    WHERE
+        (TRUE)
+        AND (
+            __matview_store_all_customer_emails.__mv_pk = (
+                quote(
+                    CASE
+                        WHEN typeof((OLD.email)) = 'real'
+                            AND (OLD.email) >= -9223372036854775808.0
+                            AND (OLD.email) < 9223372036854775808.0
+                            AND CAST((OLD.email) AS INTEGER) = (OLD.email)
+                        THEN CAST((OLD.email) AS INTEGER)
+                        ELSE (OLD.email)
+                    END
+                )
+            )
+        )
+        AND __matview_store_all_customer_emails.__mv_row_count > 0
+        AND typeof(OLD.email) IN ('integer', 'real')
+        AND typeof(__matview_store_all_customer_emails.email) = typeof(OLD.email);
 END;
 ```
 
@@ -587,6 +1531,7 @@ CREATE TABLE web_events (
     id INTEGER PRIMARY KEY,
     event_day TEXT NOT NULL
 ) STRICT;
+
 CREATE TABLE mobile_events (
     id INTEGER PRIMARY KEY,
     event_day TEXT NOT NULL
@@ -598,11 +1543,8 @@ CREATE TABLE mobile_events (
 ```sql
 CREATE VIEW daily_event_counts AS
 SELECT event_day, COUNT(*) AS event_count
-FROM (
-    SELECT event_day FROM web_events
-    UNION ALL
-    SELECT event_day FROM mobile_events
-) AS events
+FROM (SELECT event_day FROM web_events UNION ALL SELECT event_day FROM mobile_events)
+    AS events
 GROUP BY event_day;
 ```
 
@@ -618,10 +1560,19 @@ remaining row, as GROUP BY would return it.
 **Generated reader view**
 
 ```sql
-CREATE VIEW daily_event_counts AS SELECT event_day, event_count FROM __matview_store_daily_event_counts;
+CREATE VIEW daily_event_counts AS
+SELECT event_day, event_count
+FROM __matview_store_daily_event_counts;
 ```
 
-Generated maintenance triggers: `__matview_trg_daily_event_counts__web_events_ai`, `__matview_trg_daily_event_counts__web_events_ad`, `__matview_trg_daily_event_counts__web_events_au`, `__matview_trg_daily_event_counts__mobile_events_ai`, `__matview_trg_daily_event_counts__mobile_events_ad`, `__matview_trg_daily_event_counts__mobile_events_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_daily_event_counts__web_events_ai`
+- `__matview_trg_daily_event_counts__web_events_ad`
+- `__matview_trg_daily_event_counts__web_events_au`
+- `__matview_trg_daily_event_counts__mobile_events_ai`
+- `__matview_trg_daily_event_counts__mobile_events_ad`
+- `__matview_trg_daily_event_counts__mobile_events_au`
 
 **Generated trigger `__matview_trg_daily_event_counts__web_events_ai`**
 
@@ -648,12 +1599,34 @@ BEGIN
     SET event_count = __matview_store_daily_event_counts.event_count - 1
     WHERE __matview_store_daily_event_counts.event_day = (OLD.event_day);
     DELETE FROM __matview_store_daily_event_counts
-    WHERE (__matview_store_daily_event_counts.event_day = (OLD.event_day)) AND __matview_store_daily_event_counts.event_count <= 0;
+    WHERE
+        (__matview_store_daily_event_counts.event_day = (OLD.event_day))
+        AND __matview_store_daily_event_counts.event_count <= 0;
     UPDATE __matview_store_daily_event_counts
-    SET event_day = COALESCE((SELECT event_day FROM (SELECT event_day FROM web_events
-    UNION ALL
-    SELECT event_day FROM mobile_events) AS events WHERE (event_day) IS (__matview_store_daily_event_counts.event_day) LIMIT 1), __matview_store_daily_event_counts.event_day)
-    WHERE (__matview_store_daily_event_counts.event_day = (OLD.event_day)) AND (typeof((OLD.event_day)) IN ('integer', 'real') AND typeof(__matview_store_daily_event_counts.event_day) = typeof((OLD.event_day)));
+    SET
+        event_day = COALESCE(
+            (
+                SELECT event_day
+                FROM (
+                    SELECT event_day
+                    FROM web_events
+                    UNION ALL
+                    SELECT event_day
+                    FROM mobile_events
+                ) AS events
+                WHERE (event_day) IS (__matview_store_daily_event_counts.event_day)
+                LIMIT 1
+            ),
+            __matview_store_daily_event_counts.event_day
+        )
+    WHERE
+        (__matview_store_daily_event_counts.event_day = (OLD.event_day))
+        AND (
+            typeof((OLD.event_day)) IN ('integer', 'real')
+            AND typeof(__matview_store_daily_event_counts.event_day) = typeof(
+                (OLD.event_day)
+            )
+        );
 END;
 ```
 
@@ -675,11 +1648,8 @@ CREATE TABLE employees (
 **View**
 
 ```sql
-CREATE VIEW department_headcount AS
-WITH eligible AS (
-    SELECT department_id, salary
-    FROM employees
-    WHERE active = 1 AND salary > 0
+CREATE VIEW department_headcount AS WITH eligible AS (
+    SELECT department_id, salary FROM employees WHERE active = 1 AND salary > 0
 )
 SELECT department_id, COUNT(*) AS paid_staff, MAX(salary) AS top_salary
 FROM eligible
@@ -694,10 +1664,16 @@ the view is maintained like a single-table GROUP BY.
 **Generated reader view**
 
 ```sql
-CREATE VIEW department_headcount AS SELECT department_id, paid_staff, top_salary FROM __matview_store_department_headcount;
+CREATE VIEW department_headcount AS
+SELECT department_id, paid_staff, top_salary
+FROM __matview_store_department_headcount;
 ```
 
-Generated maintenance triggers: `__matview_trg_department_headcount__employees_ai`, `__matview_trg_department_headcount__employees_ad`, `__matview_trg_department_headcount__employees_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_department_headcount__employees_ai`
+- `__matview_trg_department_headcount__employees_ad`
+- `__matview_trg_department_headcount__employees_au`
 
 **Generated trigger `__matview_trg_department_headcount__employees_ai`**
 
@@ -707,10 +1683,22 @@ AFTER INSERT ON employees
 FOR EACH ROW
 WHEN NEW.active = 1 AND NEW.salary > 0
 BEGIN
-    INSERT INTO __matview_store_department_headcount (department_id, paid_staff, top_salary)
+    INSERT INTO __matview_store_department_headcount (
+        department_id,
+        paid_staff,
+        top_salary
+    )
     VALUES (NEW.department_id, 1, (NEW.salary))
     ON CONFLICT (department_id) DO UPDATE SET
-        paid_staff = __matview_store_department_headcount.paid_staff + 1, top_salary = CASE WHEN (NEW.salary) IS NULL THEN __matview_store_department_headcount.top_salary WHEN __matview_store_department_headcount.top_salary IS NULL OR (NEW.salary) > __matview_store_department_headcount.top_salary THEN (NEW.salary) ELSE __matview_store_department_headcount.top_salary END;
+        paid_staff = __matview_store_department_headcount.paid_staff + 1,
+        top_salary = CASE
+            WHEN (NEW.salary) IS NULL
+            THEN __matview_store_department_headcount.top_salary
+            WHEN __matview_store_department_headcount.top_salary IS NULL
+                OR (NEW.salary) > __matview_store_department_headcount.top_salary
+            THEN (NEW.salary)
+            ELSE __matview_store_department_headcount.top_salary
+        END;
 END;
 ```
 
@@ -734,17 +1722,23 @@ CREATE TABLE employees (
 
 ```sql
 CREATE VIEW department_names AS
-SELECT department_id,
-       STRING_AGG(employee_name, ', ' ORDER BY hire_date, id) AS names
+SELECT department_id, STRING_AGG(employee_name, ', ' ORDER BY hire_date, id) AS names
 FROM employees
 GROUP BY department_id;
 ```
 
 **Selected strategy:** `group_scoped_delta`
 
-Registration diagnostics (verbatim):
+Registration diagnostics (verbatim, only wrapped at word boundaries):
 
-> [UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE] view department_names: exact result required: falling back to strategy group-scoped recompute. Why: aggregate(s) GROUP_CONCAT have no algebraic delta rule; each affected group is recomputed with the view's original aggregate. Cost: every write recomputes each affected group from the base rows with the view's own aggregate: O(rows in the group) with an index on the GROUP BY columns (recommended_base_indexes), O(table) without, on every engine. To change it: create the indexes listed in recommended_base_indexes to keep the recompute O(rows in the group).
+> [UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE] view department_names: exact result required:
+> falling back to strategy group-scoped recompute. Why: aggregate(s) GROUP_CONCAT have
+> no algebraic delta rule; each affected group is recomputed with the view's original
+> aggregate. Cost: every write recomputes each affected group from the base rows with
+> the view's own aggregate: O(rows in the group) with an index on the GROUP BY columns
+> (recommended_base_indexes), O(table) without, on every engine. To change it: create
+> the indexes listed in recommended_base_indexes to keep the recompute O(rows in the
+> group).
 
 A string aggregate has no inverse, so each trigger deletes the affected
 department's row and recomputes only that department from the base table
@@ -753,10 +1747,16 @@ with the original aggregate.
 **Generated reader view**
 
 ```sql
-CREATE VIEW department_names AS SELECT department_id, names FROM __matview_store_department_names;
+CREATE VIEW department_names AS
+SELECT department_id, names
+FROM __matview_store_department_names;
 ```
 
-Generated maintenance triggers: `__matview_trg_department_names__employees_ai`, `__matview_trg_department_names__employees_ad`, `__matview_trg_department_names__employees_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_department_names__employees_ai`
+- `__matview_trg_department_names__employees_ad`
+- `__matview_trg_department_names__employees_au`
 
 **Generated trigger `__matview_trg_department_names__employees_ai`**
 
@@ -765,13 +1765,15 @@ CREATE TRIGGER __matview_trg_department_names__employees_ai
 AFTER INSERT ON employees
 FOR EACH ROW
 BEGIN
-    DELETE FROM __matview_store_department_names WHERE __matview_store_department_names.department_id IS (NEW.department_id);
+    DELETE FROM __matview_store_department_names
+    WHERE __matview_store_department_names.department_id IS (NEW.department_id);
     INSERT INTO __matview_store_department_names (department_id, names)
-    SELECT department_id,
-       STRING_AGG(employee_name, ', ' ORDER BY hire_date, id) AS names
-FROM employees
-WHERE ((department_id) IS (NEW.department_id))
-GROUP BY department_id;
+    SELECT
+        department_id,
+        STRING_AGG(employee_name, ', ' ORDER BY hire_date, id) AS names
+    FROM employees
+    WHERE ((department_id) IS (NEW.department_id))
+    GROUP BY department_id;
 END;
 ```
 
@@ -793,12 +1795,14 @@ CREATE TABLE scores (
 
 ```sql
 CREATE VIEW team_scores AS
-SELECT id, team, score,
-       ROW_NUMBER() OVER (PARTITION BY team ORDER BY score DESC, id) AS position,
-       SUM(score) OVER (
-           PARTITION BY team ORDER BY id
-           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-       ) AS running_total
+SELECT
+    id,
+    team,
+    score,
+    ROW_NUMBER() OVER (PARTITION BY team ORDER BY score DESC, id) AS position,
+    SUM(score) OVER (
+        PARTITION BY team ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_total
 FROM scores;
 ```
 
@@ -812,10 +1816,16 @@ the old and the new team.
 **Generated reader view**
 
 ```sql
-CREATE VIEW team_scores AS SELECT id, team, score, position, running_total FROM __matview_store_team_scores;
+CREATE VIEW team_scores AS
+SELECT id, team, score, position, running_total
+FROM __matview_store_team_scores;
 ```
 
-Generated maintenance triggers: `__matview_trg_team_scores__scores_ai`, `__matview_trg_team_scores__scores_ad`, `__matview_trg_team_scores__scores_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_team_scores__scores_ai`
+- `__matview_trg_team_scores__scores_ad`
+- `__matview_trg_team_scores__scores_au`
 
 **Generated trigger `__matview_trg_team_scores__scores_au`**
 
@@ -823,18 +1833,41 @@ Generated maintenance triggers: `__matview_trg_team_scores__scores_ai`, `__matvi
 CREATE TRIGGER __matview_trg_team_scores__scores_au
 AFTER UPDATE OF id, team, score ON scores
 FOR EACH ROW
-WHEN NOT ((OLD.id = NEW.id COLLATE BINARY AND typeof(OLD.id) = typeof(NEW.id) AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)) AND (OLD.team = NEW.team COLLATE BINARY AND typeof(OLD.team) = typeof(NEW.team) AND NOT (typeof(OLD.team) = 'real' AND OLD.team = 0.0)) AND (OLD.score = NEW.score COLLATE BINARY AND typeof(OLD.score) = typeof(NEW.score) AND NOT (typeof(OLD.score) = 'real' AND OLD.score = 0.0)))
+WHEN
+    NOT (
+        (
+            OLD.id = NEW.id COLLATE BINARY
+            AND typeof(OLD.id) = typeof(NEW.id)
+            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+        )
+        AND (
+            OLD.team = NEW.team COLLATE BINARY
+            AND typeof(OLD.team) = typeof(NEW.team)
+            AND NOT (typeof(OLD.team) = 'real' AND OLD.team = 0.0)
+        )
+        AND (
+            OLD.score = NEW.score COLLATE BINARY
+            AND typeof(OLD.score) = typeof(NEW.score)
+            AND NOT (typeof(OLD.score) = 'real' AND OLD.score = 0.0)
+        )
+    )
 BEGIN
-    DELETE FROM __matview_store_team_scores WHERE (__matview_store_team_scores.team IS (OLD.team)) OR (__matview_store_team_scores.team IS (NEW.team));
+    DELETE FROM __matview_store_team_scores
+    WHERE
+        (__matview_store_team_scores.team IS (OLD.team))
+        OR (__matview_store_team_scores.team IS (NEW.team));
     INSERT INTO __matview_store_team_scores (id, team, score, position, running_total)
-    SELECT id, team, score,
-       ROW_NUMBER() OVER (PARTITION BY team ORDER BY score DESC, id) AS position,
-       SUM(score) OVER (
-           PARTITION BY team ORDER BY id
-           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-       ) AS running_total
-FROM scores
-WHERE (((team) IS (OLD.team)) OR ((team) IS (NEW.team)));
+    SELECT
+        id,
+        team,
+        score,
+        ROW_NUMBER() OVER (PARTITION BY team ORDER BY score DESC, id) AS position,
+        SUM(score) OVER (
+            PARTITION BY team ORDER BY id ROWS
+                BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS running_total
+    FROM scores
+    WHERE (((team) IS (OLD.team)) OR ((team) IS (NEW.team)));
 END;
 ```
 
@@ -855,16 +1888,22 @@ CREATE TABLE events (
 
 ```sql
 CREATE VIEW event_sequence AS
-SELECT id, happened_at,
-       ROW_NUMBER() OVER (ORDER BY happened_at, id) AS position
+SELECT id, happened_at, ROW_NUMBER() OVER (ORDER BY happened_at, id) AS position
 FROM events;
 ```
 
 **Selected strategy:** `atomic_query_sync`
 
-Registration diagnostics (verbatim):
+Registration diagnostics (verbatim, only wrapped at word boundaries):
 
-> [FULL_REFRESH_FALLBACK] view event_sequence: exact result required: falling back to strategy full refresh of the original query. Why: It uses window functions without a common PARTITION BY. Cost: every write to a table the view reads re-runs the original query and replaces the stored result (O(size of the query result and its inputs) per statement on PostgreSQL, and per affected row on SQLite and MySQL/MariaDB, whose triggers are row-level). To change it: rewrite the view as a single-level GROUP BY (or projection) over base tables without CTEs, derived tables, correlated subqueries or global DISTINCT statistical/bitwise aggregates, so that a cheaper strategy applies.
+> [FULL_REFRESH_FALLBACK] view event_sequence: exact result required: falling back to
+> strategy full refresh of the original query. Why: It uses window functions without a
+> common PARTITION BY. Cost: every write to a table the view reads re-runs the original
+> query and replaces the stored result (O(size of the query result and its inputs) per
+> statement on PostgreSQL, and per affected row on SQLite and MySQL/MariaDB, whose
+> triggers are row-level). To change it: rewrite the view as a single-level GROUP BY (or
+> projection) over base tables without CTEs, derived tables, correlated subqueries or
+> global DISTINCT statistical/bitwise aggregates, so that a cheaper strategy applies.
 
 One inserted event can shift the position of every later event, so no
 smaller scope is exact. The planner announces the fallback at registration
@@ -874,10 +1913,16 @@ the original, unmodified query.
 **Generated reader view**
 
 ```sql
-CREATE VIEW event_sequence AS SELECT id, happened_at, position FROM __matview_store_event_sequence;
+CREATE VIEW event_sequence AS
+SELECT id, happened_at, position
+FROM __matview_store_event_sequence;
 ```
 
-Generated maintenance triggers: `__matview_trg_event_sequence__events_ai`, `__matview_trg_event_sequence__events_ad`, `__matview_trg_event_sequence__events_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_event_sequence__events_ai`
+- `__matview_trg_event_sequence__events_ad`
+- `__matview_trg_event_sequence__events_au`
 
 **Generated trigger `__matview_trg_event_sequence__events_ai`**
 
@@ -888,9 +1933,8 @@ FOR EACH ROW
 BEGIN
     DELETE FROM __matview_store_event_sequence;
     INSERT INTO __matview_store_event_sequence (id, happened_at, position)
-    SELECT id, happened_at,
-       ROW_NUMBER() OVER (ORDER BY happened_at, id) AS position
-FROM events;
+    SELECT id, happened_at, ROW_NUMBER() OVER (ORDER BY happened_at, id) AS position
+    FROM events;
 END;
 ```
 
@@ -906,6 +1950,7 @@ CREATE TABLE customers (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL
 ) STRICT;
+
 CREATE TABLE orders (
     id INTEGER PRIMARY KEY,
     customer_id INTEGER,
@@ -924,9 +1969,17 @@ LEFT JOIN orders AS o ON o.customer_id = c.id;
 
 **Selected strategy:** `atomic_query_sync`
 
-Registration diagnostics (verbatim):
+Registration diagnostics (verbatim, only wrapped at word boundaries):
 
-> [FULL_REFRESH_FALLBACK] view customer_order_rows: exact result required: falling back to strategy full refresh of the original query. Why: No algebraic or group-scoped strategy applies to this query shape. Cost: every write to a table the view reads re-runs the original query and replaces the stored result (O(size of the query result and its inputs) per statement on PostgreSQL, and per affected row on SQLite and MySQL/MariaDB, whose triggers are row-level). To change it: rewrite the view as a single-level GROUP BY (or projection) over base tables without CTEs, derived tables, correlated subqueries or global DISTINCT statistical/bitwise aggregates, so that a cheaper strategy applies.
+> [FULL_REFRESH_FALLBACK] view customer_order_rows: exact result required: falling back
+> to strategy full refresh of the original query. Why: No algebraic or group-scoped
+> strategy applies to this query shape. Cost: every write to a table the view reads
+> re-runs the original query and replaces the stored result (O(size of the query result
+> and its inputs) per statement on PostgreSQL, and per affected row on SQLite and
+> MySQL/MariaDB, whose triggers are row-level). To change it: rewrite the view as a
+> single-level GROUP BY (or projection) over base tables without CTEs, derived tables,
+> correlated subqueries or global DISTINCT statistical/bitwise aggregates, so that a
+> cheaper strategy applies.
 
 The diagnostic states the strategy, its cost and what to change. Every
 trigger replaces the stored result with the result of the original query.
@@ -934,10 +1987,19 @@ trigger replaces the stored result with the result of the original query.
 **Generated reader view**
 
 ```sql
-CREATE VIEW customer_order_rows AS SELECT customer_id, name, order_id, amount FROM __matview_store_customer_order_rows;
+CREATE VIEW customer_order_rows AS
+SELECT customer_id, name, order_id, amount
+FROM __matview_store_customer_order_rows;
 ```
 
-Generated maintenance triggers: `__matview_trg_customer_order_rows__customers_ai`, `__matview_trg_customer_order_rows__customers_ad`, `__matview_trg_customer_order_rows__customers_au`, `__matview_trg_customer_order_rows__orders_ai`, `__matview_trg_customer_order_rows__orders_ad`, `__matview_trg_customer_order_rows__orders_au`.
+Generated maintenance triggers:
+
+- `__matview_trg_customer_order_rows__customers_ai`
+- `__matview_trg_customer_order_rows__customers_ad`
+- `__matview_trg_customer_order_rows__customers_au`
+- `__matview_trg_customer_order_rows__orders_ai`
+- `__matview_trg_customer_order_rows__orders_ad`
+- `__matview_trg_customer_order_rows__orders_au`
 
 **Generated trigger `__matview_trg_customer_order_rows__orders_ai`**
 
@@ -947,9 +2009,14 @@ AFTER INSERT ON orders
 FOR EACH ROW
 BEGIN
     DELETE FROM __matview_store_customer_order_rows;
-    INSERT INTO __matview_store_customer_order_rows (customer_id, name, order_id, amount)
+    INSERT INTO __matview_store_customer_order_rows (
+        customer_id,
+        name,
+        order_id,
+        amount
+    )
     SELECT c.id AS customer_id, c.name, o.id AS order_id, o.amount
-FROM customers AS c
-LEFT JOIN orders AS o ON o.customer_id = c.id;
+    FROM customers AS c
+    LEFT JOIN orders AS o ON o.customer_id = c.id;
 END;
 ```

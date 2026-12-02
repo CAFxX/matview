@@ -32,6 +32,7 @@ from .manager import (
     generate_materialized_views,
 )
 from .sql_frontend import parse_table_schema
+from .sql_layout import SqlLayoutError, layout_sql
 
 # Exit codes besides 0 (success), 1 (drift/changes found) and 2 (usage,
 # limitation or compilation error).
@@ -154,6 +155,22 @@ def _run_drop(args: argparse.Namespace) -> int:
             pass
 
 
+def _print_script(plan: Any, args: argparse.Namespace) -> None:
+    """Print the generated install script, laid out for reading with
+    ``--format-sql`` (whitespace only; the default output is the raw script)."""
+    script = plan.render_sql_script(
+        include_populate=not args.no_populate,
+        incremental_backfill=args.incremental_backfill,
+        batch_size=args.batch_size,
+    )
+    if args.format_sql:
+        try:
+            script = layout_sql(script, plan.dialect)
+        except SqlLayoutError as exc:
+            print(f"NOTE: --format-sql could not lay the script out ({exc}); printing it as generated.", file=sys.stderr)
+    print(script)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Compile SQL CREATE VIEW definition(s) into zero-dependency incremental materialized view SQL."
@@ -253,6 +270,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--diff",
         action="store_true",
         help="Inspect pending trigger/table DDL changes against __matview_catalog before execution.",
+    )
+    parser.add_argument(
+        "--format-sql",
+        action="store_true",
+        help=(
+            "Lay the printed install script out for reading (one clause per line, indented, at most "
+            "88 columns where tokens allow). Only whitespace changes; dollar-quoted procedural bodies "
+            "are kept as generated. The default output is unchanged."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -469,13 +495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     strict=args.strict,
                 )
                 _announce_recommendations(plan, args.json)
-                print(
-                    plan.render_sql_script(
-                        include_populate=not args.no_populate,
-                        incremental_backfill=args.incremental_backfill,
-                        batch_size=args.batch_size,
-                    )
-                )
+                _print_script(plan, args)
                 return 0
             finally:
                 try:
@@ -528,13 +548,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             engine_version=detected_ev,
         )
         _announce_recommendations(plan, args.json)
-        print(
-            plan.render_sql_script(
-                include_populate=not args.no_populate,
-                incremental_backfill=args.incremental_backfill,
-                batch_size=args.batch_size,
-            )
-        )
+        _print_script(plan, args)
         return 0
     except UnsafeReplacementError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
