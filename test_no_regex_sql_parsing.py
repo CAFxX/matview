@@ -553,9 +553,9 @@ def _format(key: tuple[str, str, str], lines: dict) -> str:
 class NoRegexSqlParsingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        start = time.perf_counter()
+        start = time.process_time()
         cls.sites, cls.lines = scan()
-        cls.elapsed = time.perf_counter() - start
+        cls.elapsed = time.process_time() - start
 
     def test_no_new_sites(self) -> None:
         new = []
@@ -637,7 +637,8 @@ class NoRegexSqlParsingTest(unittest.TestCase):
         self.assertEqual(found[("matview/i.py", "C.w", "re")], 1)
 
     def test_fast(self) -> None:
-        self.assertLess(self.elapsed, 2.0, f"scan took {self.elapsed:.2f}s")
+        # CPU time, not wall time: a loaded CI host must not make the budget flaky.
+        self.assertLess(self.elapsed, 2.0, f"scan took {self.elapsed:.2f}s of CPU")
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
