@@ -18,7 +18,6 @@ import sqlglot
 from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-import sqlglot
 from sqlglot import exp
 
 from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN, pin_native_plan
