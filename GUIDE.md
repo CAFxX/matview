@@ -437,10 +437,14 @@ Dropping materialized view 'customer_sales' drops these objects (the name 'custo
   trigger: __matview_trg_customer_sales__ro_ins
   trigger: __matview_trg_customer_sales__ro_upd
   trigger: __matview_trg_customer_sales__ro_del
+  trigger: __matview_trg_customer_sales__orders_bi
+  trigger: __matview_trg_customer_sales__orders_bu
   trigger: __matview_trg_customer_sales__orders_ai
   trigger: __matview_trg_customer_sales__orders_ad
   trigger: __matview_trg_customer_sales__orders_au
+  trigger: __matview_trg_customer_sales_bp
   table: __matview_store_customer_sales
+  table: __matview_wp_customer_sales
   catalog entry: customer_sales
 Dry run: nothing was changed.
 Dropped materialized view 'customer_sales'.

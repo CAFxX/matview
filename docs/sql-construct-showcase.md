@@ -76,9 +76,12 @@ FROM __matview_store_active_customer_labels;
 
 Generated maintenance triggers:
 
+- `__matview_trg_active_customer_labels__customers_bi`
+- `__matview_trg_active_customer_labels__customers_bu`
 - `__matview_trg_active_customer_labels__customers_ai`
 - `__matview_trg_active_customer_labels__customers_ad`
 - `__matview_trg_active_customer_labels__customers_au`
+- `__matview_trg_active_customer_labels_bp`
 
 **Generated trigger `__matview_trg_active_customer_labels__customers_ai`**
 
@@ -212,9 +215,12 @@ FROM __matview_store_sensor_range;
 
 Generated maintenance triggers:
 
+- `__matview_trg_sensor_range__readings_bi`
+- `__matview_trg_sensor_range__readings_bu`
 - `__matview_trg_sensor_range__readings_ai`
 - `__matview_trg_sensor_range__readings_ad`
 - `__matview_trg_sensor_range__readings_au`
+- `__matview_trg_sensor_range_bp`
 
 **Generated trigger `__matview_trg_sensor_range__readings_ai`**
 
@@ -343,9 +349,12 @@ WHERE order_count >= 2;
 
 Generated maintenance triggers:
 
+- `__matview_trg_customer_order_stats__orders_bi`
+- `__matview_trg_customer_order_stats__orders_bu`
 - `__matview_trg_customer_order_stats__orders_ai`
 - `__matview_trg_customer_order_stats__orders_ad`
 - `__matview_trg_customer_order_stats__orders_au`
+- `__matview_trg_customer_order_stats_bp`
 
 **Generated trigger `__matview_trg_customer_order_stats__orders_ai`**
 
@@ -549,10 +558,13 @@ FROM __matview_store_account_totals;
 
 Generated maintenance triggers:
 
+- `__matview_trg_account_totals__payments_bi`
+- `__matview_trg_account_totals__payments_bu`
 - `__matview_trg_account_totals__payments_ai`
 - `__matview_trg_account_totals__payments_ad`
 - `__matview_trg_account_totals__payments_au`
 - `__matview_trg_account_totals__payments_aus`
+- `__matview_trg_account_totals_bp`
 
 **Generated trigger `__matview_trg_account_totals__payments_ai`**
 
@@ -901,12 +913,17 @@ FROM __matview_store_category_sales;
 
 Generated maintenance triggers:
 
+- `__matview_trg_category_sales__sales_bi`
+- `__matview_trg_category_sales__sales_bu`
 - `__matview_trg_category_sales__sales_ai`
 - `__matview_trg_category_sales__sales_ad`
 - `__matview_trg_category_sales__sales_au`
+- `__matview_trg_category_sales__products_bi`
+- `__matview_trg_category_sales__products_bu`
 - `__matview_trg_category_sales__products_ai`
 - `__matview_trg_category_sales__products_ad`
 - `__matview_trg_category_sales__products_au`
+- `__matview_trg_category_sales_bp`
 
 **Generated trigger `__matview_trg_category_sales__sales_ai`**
 
@@ -1302,12 +1319,17 @@ FROM __matview_store_customer_totals;
 
 Generated maintenance triggers:
 
+- `__matview_trg_customer_totals__customers_bi`
+- `__matview_trg_customer_totals__customers_bu`
 - `__matview_trg_customer_totals__customers_ai`
 - `__matview_trg_customer_totals__customers_ad`
 - `__matview_trg_customer_totals__customers_au`
+- `__matview_trg_customer_totals__orders_bi`
+- `__matview_trg_customer_totals__orders_bu`
 - `__matview_trg_customer_totals__orders_ai`
 - `__matview_trg_customer_totals__orders_ad`
 - `__matview_trg_customer_totals__orders_au`
+- `__matview_trg_customer_totals_bp`
 
 **Generated trigger `__matview_trg_customer_totals__orders_ai`**
 
@@ -1401,12 +1423,17 @@ FROM __matview_store_all_customer_emails;
 
 Generated maintenance triggers:
 
+- `__matview_trg_all_customer_emails__current_customers_bi`
+- `__matview_trg_all_customer_emails__current_customers_bu`
 - `__matview_trg_all_customer_emails__current_customers_ai`
 - `__matview_trg_all_customer_emails__current_customers_ad`
 - `__matview_trg_all_customer_emails__current_customers_au`
+- `__matview_trg_all_customer_emails__archived_customers_bi`
+- `__matview_trg_all_customer_emails__archived_customers_bu`
 - `__matview_trg_all_customer_emails__archived_customers_ai`
 - `__matview_trg_all_customer_emails__archived_customers_ad`
 - `__matview_trg_all_customer_emails__archived_customers_au`
+- `__matview_trg_all_customer_emails_bp`
 
 **Generated trigger `__matview_trg_all_customer_emails__current_customers_ai`**
 
@@ -1567,12 +1594,17 @@ FROM __matview_store_daily_event_counts;
 
 Generated maintenance triggers:
 
+- `__matview_trg_daily_event_counts__web_events_bi`
+- `__matview_trg_daily_event_counts__web_events_bu`
 - `__matview_trg_daily_event_counts__web_events_ai`
 - `__matview_trg_daily_event_counts__web_events_ad`
 - `__matview_trg_daily_event_counts__web_events_au`
+- `__matview_trg_daily_event_counts__mobile_events_bi`
+- `__matview_trg_daily_event_counts__mobile_events_bu`
 - `__matview_trg_daily_event_counts__mobile_events_ai`
 - `__matview_trg_daily_event_counts__mobile_events_ad`
 - `__matview_trg_daily_event_counts__mobile_events_au`
+- `__matview_trg_daily_event_counts_bp`
 
 **Generated trigger `__matview_trg_daily_event_counts__web_events_ai`**
 
@@ -1671,9 +1703,12 @@ FROM __matview_store_department_headcount;
 
 Generated maintenance triggers:
 
+- `__matview_trg_department_headcount__employees_bi`
+- `__matview_trg_department_headcount__employees_bu`
 - `__matview_trg_department_headcount__employees_ai`
 - `__matview_trg_department_headcount__employees_ad`
 - `__matview_trg_department_headcount__employees_au`
+- `__matview_trg_department_headcount_bp`
 
 **Generated trigger `__matview_trg_department_headcount__employees_ai`**
 
@@ -1754,9 +1789,12 @@ FROM __matview_store_department_names;
 
 Generated maintenance triggers:
 
+- `__matview_trg_department_names__employees_bi`
+- `__matview_trg_department_names__employees_bu`
 - `__matview_trg_department_names__employees_ai`
 - `__matview_trg_department_names__employees_ad`
 - `__matview_trg_department_names__employees_au`
+- `__matview_trg_department_names_bp`
 
 **Generated trigger `__matview_trg_department_names__employees_ai`**
 
@@ -1823,9 +1861,12 @@ FROM __matview_store_team_scores;
 
 Generated maintenance triggers:
 
+- `__matview_trg_team_scores__scores_bi`
+- `__matview_trg_team_scores__scores_bu`
 - `__matview_trg_team_scores__scores_ai`
 - `__matview_trg_team_scores__scores_ad`
 - `__matview_trg_team_scores__scores_au`
+- `__matview_trg_team_scores_bp`
 
 **Generated trigger `__matview_trg_team_scores__scores_au`**
 
@@ -1920,9 +1961,12 @@ FROM __matview_store_event_sequence;
 
 Generated maintenance triggers:
 
+- `__matview_trg_event_sequence__events_bi`
+- `__matview_trg_event_sequence__events_bu`
 - `__matview_trg_event_sequence__events_ai`
 - `__matview_trg_event_sequence__events_ad`
 - `__matview_trg_event_sequence__events_au`
+- `__matview_trg_event_sequence_bp`
 
 **Generated trigger `__matview_trg_event_sequence__events_ai`**
 
@@ -1994,12 +2038,17 @@ FROM __matview_store_customer_order_rows;
 
 Generated maintenance triggers:
 
+- `__matview_trg_customer_order_rows__customers_bi`
+- `__matview_trg_customer_order_rows__customers_bu`
 - `__matview_trg_customer_order_rows__customers_ai`
 - `__matview_trg_customer_order_rows__customers_ad`
 - `__matview_trg_customer_order_rows__customers_au`
+- `__matview_trg_customer_order_rows__orders_bi`
+- `__matview_trg_customer_order_rows__orders_bu`
 - `__matview_trg_customer_order_rows__orders_ai`
 - `__matview_trg_customer_order_rows__orders_ad`
 - `__matview_trg_customer_order_rows__orders_au`
+- `__matview_trg_customer_order_rows_bp`
 
 **Generated trigger `__matview_trg_customer_order_rows__orders_ai`**
 
