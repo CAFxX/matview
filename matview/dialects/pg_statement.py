@@ -466,8 +466,7 @@ class PgStatementMaintenanceMixin(MixinHost):
     def _pg_stage_cols_for_table(
         self, base_t: str, extra_cols: Sequence[str] = ()
     ) -> List[str]:
-        from sqlglot import exp as sqlglot_exp
-        from ..sql_frontend import parse_sql_ast
+        from ..sql_frontend import parse_sql_ast, view_read_column_names
 
         ts = self._schemas_lower.get(base_t.lower())
         if ts is None:
@@ -475,14 +474,10 @@ class PgStatementMaintenanceMixin(MixinHost):
         ref_cols: List[str]
         try:
             q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-            has_non_count_star = any(
-                not isinstance(st.parent, sqlglot_exp.Count)
-                for st in q_ast.find_all(sqlglot_exp.Star)
-            )
-            if has_non_count_star:
+            cols_in_ast = view_read_column_names(q_ast)
+            if cols_in_ast is None:
                 ref_cols = list(ts.columns.keys())
             else:
-                cols_in_ast = {c.name.lower() for c in q_ast.find_all(sqlglot_exp.Column)}
                 ref_cols = [c for c in ts.columns if c.lower() in cols_in_ast]
         except Exception:
             ref_cols = list(ts.columns.keys())

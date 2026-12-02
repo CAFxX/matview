@@ -3940,10 +3940,12 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             self.assertEqual(diag.to_dict()["details"]["rebuild_tables"], [parent], v_sql)
             self.assertEqual(diag.to_dict()["details"]["rebuild_events"], {parent: events}, v_sql)
             if "UPDATE" in events:
-                # Every view here reads COUNT(*), so every column of the parent
-                # counts as read: the diagnostic must not promise a skip.
-                self.assertIn(f"an UPDATE of {parent} rebuilds unless it leaves every column", diag.message)
-                self.assertNotIn("unchanged is skipped", diag.message)
+                # COUNT(*) reads no column, so only the parent's columns the
+                # view names count as read: an UPDATE leaving them unchanged
+                # is skipped, and the diagnostic must say so.
+                self.assertIn(f"an UPDATE of {parent} leaving the columns the view reads from it (", diag.message)
+                self.assertIn("unchanged is skipped", diag.message)
+                self.assertNotIn("rebuilds unless it leaves every column", diag.message)
             assert plan.diagnostics is not None and plan.diagnostics.fallback_reason is not None
             self.assertIn("foreign-key referential actions", plan.diagnostics.fallback_reason, v_sql)
             # Structurally (installed natively, trigger bodies parsed): only the

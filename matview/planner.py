@@ -3318,8 +3318,10 @@ class PlannerMixin(MixinHost):
                 if t_ts is not None and {c.lower() for c in ref_cols} >= {c.lower() for c in t_ts.columns}:
                     skip_notes.append(
                         f"an UPDATE of {t} rebuilds unless it leaves every column of {t} unchanged, since the "
-                        "query reads all of them (e.g. through * or COUNT(*))"
+                        "query reads all of them (e.g. through *)"
                     )
+                elif t_ts is not None and not ref_cols:
+                    skip_notes.append(f"an UPDATE of {t} is skipped, since the query reads none of its columns")
                 else:
                     skip_notes.append(
                         f"an UPDATE of {t} leaving the columns the view reads from it ({', '.join(ref_cols)}) "

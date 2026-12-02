@@ -183,7 +183,11 @@ from .sql_frontend import (
 #     index-usable NULL-safe key and source-row matches, grouped expressions over
 #     re-spellable keys taken from the key's member row, and derived collations
 #     on collatable backing columns.
-MATVIEW_GENERATOR_VERSION = "35"
+# 36: COUNT(*) reads no column: an UPDATE of a column the view does not read (or any
+#     UPDATE of a view that only counts rows) is skipped on SQLite and MySQL/MariaDB;
+#     order-dependent constructs (unordered order-sensitive aggregates, case-insensitive
+#     text MIN/MAX/group keys/DISTINCT, bare columns, windows, LIMIT) read every column.
+MATVIEW_GENERATOR_VERSION = "36"
 
 
 def _definition_digest(select_sql: str) -> str:

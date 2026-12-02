@@ -987,6 +987,10 @@ class DialectEmitMixin(MixinHost):
             for rowid_alias in implicit_rowid_aliases:
                 unchanged_conds.append(f"OLD.{rowid_alias} = NEW.{rowid_alias}")
         changed_guard = f"NOT ({' AND '.join(unchanged_conds)})" if unchanged_conds else None
+        if t_schema and not ref_cols and not implicit_rowid_aliases:
+            # The view reads no column of this table (it only counts its rows,
+            # e.g. COUNT(*)): no UPDATE changes its result, so none maintains it.
+            changed_guard = "FALSE"
         if (
             self.dialect == Dialect.POSTGRES
             and getattr(self, "_alg_mode", None) == "single"

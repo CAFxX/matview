@@ -785,6 +785,8 @@ Owner order: get rid of every regex / ad-hoc string parse of SQL text and make s
 
 ## P1 — Modular Architecture, Engine/Version Optimizations & Developer Experience
  
+- [ ] **PostgreSQL: skip UPDATEs that change no column the view reads**:
+  SQLite (`UPDATE OF` + `WHEN`) and MySQL/MariaDB (`IF` guard) skip an UPDATE that leaves every column the view reads unchanged (`COUNT(*)` reads none: `view_read_column_names`), writing nothing to the view. PostgreSQL's statement-level transition-table triggers cannot take a column list, so an UPDATE of an unread column still rewrites the touched group rows (measured natively on PostgreSQL 18: `UPDATE t SET pad = ...` on `COUNT(*)`/`SUM(v)` group views writes one store row per touched group). Filter the OLD/NEW transition pairs by changed read columns before the delta (and skip the stores when nothing remains). `test_count_star_read_set.py::test_unread_column_update_writes_nothing` is skipped on PostgreSQL until then; enable it there when this lands.
 - [x] **Make LogicalIR, CompilationContext and Plan Data Deeply Immutable**:
   Frozen IR/plan dataclasses now snapshot sequence inputs as tuples and recursively freeze nested mappings (including `TableSchema.columns`, `LogicalIR` maps, `CompilationContext.schemas`, plan recommendations and diagnostic details). `PlanDiagnostics.to_dict()` and `Diagnostic.to_dict()` recursively return detached mutable data. Adversarial regressions cover source-input mutation, nested mutation, and serialization round trips (`test_p1_modular_package.py`).
 - [x] **Expand Modular-Package Compatibility Tests After the Refactor**:

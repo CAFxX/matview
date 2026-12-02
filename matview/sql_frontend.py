@@ -320,6 +320,19 @@ def parse_sql_ast(sql: str, dialect: Dialect = Dialect.SQLITE) -> sqlglot_exp.Ex
     return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
 
 
+def view_read_column_names(q_ast: sqlglot_exp.Expr) -> Optional[Set[str]]:
+    """Lowercase names of the columns a view query reads, or ``None`` when it
+    reads every column of its sources.
+
+    A star reads every column, except the ``*`` of ``COUNT(*)``, which counts
+    rows and reads none. Columns are matched by name only, so a column of one
+    table also marks the same-named column of another (a safe over-approximation).
+    """
+    if any(not isinstance(st.parent, sqlglot_exp.Count) for st in q_ast.find_all(sqlglot_exp.Star)):
+        return None
+    return {c.name.lower() for c in q_ast.find_all(sqlglot_exp.Column)}
+
+
 def tokenize_sql(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,

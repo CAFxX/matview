@@ -241,7 +241,9 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
                 populate=True,
             )
             upd_trig = [d for d in t_plan.trigger_ddls if "AFTER UPDATE" in d][0]
-            self.assertIn("AFTER UPDATE OF id, cat, val, note ON items", upd_trig)
+            # COUNT(*) reads no column: only the columns the view names
+            # (cat, val) can change its result, so `id` and `note` are not listed.
+            self.assertIn("AFTER UPDATE OF cat, val ON items", upd_trig)
             conn.execute("INSERT INTO items VALUES (1, 'a', 10, 'n1'), (2, 'a', -5, 'n2')")
             conn.execute("UPDATE items SET val = 20 WHERE id = 2")
             conn.execute("UPDATE items SET val = 0 WHERE id = 1")

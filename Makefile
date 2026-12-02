@@ -23,6 +23,7 @@ REGRESSION_TESTS = \
 	test_avg_concurrent_maintenance.py \
 	test_native_bulk_statements.py \
 	test_native_dml_interactions.py \
+	test_count_star_read_set.py \
 	test_oracle_mutation_sensitivity.py \
 	test_sqlite_writer_connections.py \
 	test_registration_replacement.py \
@@ -81,7 +82,7 @@ test:
 test-regressions:
 	@set -e; for test in $(REGRESSION_TESTS); do \
 		case "$$test" in \
-			test_native_bulk_statements.py|test_native_dml_interactions.py|test_p1_hypothesis_stateful.py|test_pg_statement_maintenance.py|test_pg_logical_subscription.py) \
+			test_native_bulk_statements.py|test_native_dml_interactions.py|test_count_star_read_set.py|test_p1_hypothesis_stateful.py|test_pg_statement_maintenance.py|test_pg_logical_subscription.py) \
 				$(PYTHON) -m pytest -v "$$test" ;; \
 			*) $(PYTHON) "$$test" ;; \
 		esac; \

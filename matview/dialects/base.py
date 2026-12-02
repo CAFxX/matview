@@ -51,6 +51,7 @@ from ..sql_frontend import (
     pg_type_ref,
     quote_sql_identifier,
     tokenize_sql,
+    view_read_column_names,
 )
 from ..sql_type_text import (
     collapse_type_spacing,
@@ -7237,11 +7238,14 @@ class DialectBaseMixin(MixinHost):
             return []
         try:
             q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-            if q_ast.find(sqlglot_exp.Star):
+            cols_in_ast = view_read_column_names(q_ast)
+            if cols_in_ast is None:
                 return list(ts.columns.keys())
-            cols_in_ast = {c.name.lower() for c in q_ast.find_all(sqlglot_exp.Column)}
             found = [c for c in ts.columns if c.lower() in cols_in_ast]
-            return found if found else list(ts.columns.keys())
+            # A query with no column reference at all (COUNT(*) over the table,
+            # SELECT 1 ...) reads no column: no UPDATE can change its result.
+            # Otherwise a table none of whose columns is named stays all-read.
+            return found if found or not cols_in_ast else list(ts.columns.keys())
         except Exception:
             return list(ts.columns.keys())
 
