@@ -6,3 +6,5 @@ pyyaml>=6.0
 # with an upper bound because each pyright release can add diagnostics; bump it
 # deliberately together with any new findings.
 pyright>=1.1.414,<1.1.415
+# Bug-class lint (`make lint`, .ruff.toml): pinned like pyright so a release cannot add findings unreviewed.
+ruff>=0.17.6,<0.18

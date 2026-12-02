@@ -94,6 +94,42 @@ full-tier run writes a stamp (`.git/presubmit/stamps/<tree>.json`). A local
 green run is not proof of a green GitHub run; `--help` and the stamp's
 `not_covered` list state what differs.
 
+## Lint
+
+`make lint` runs `ruff check .` with the bug-class rule set in `.ruff.toml`
+(undefined names, redefinitions, unused locals, syntax errors; style rules are
+off on purpose). It covers the root `test_*.py` files, which `pyright` does not
+(`pyrightconfig.json`). Known findings are recorded in `TODO.md` ("Ruff
+baseline") and listed as per-file ignores; it is not a CI gate yet.
+
+## Alternatives evaluated (2026-12)
+
+- `nektos/act` (v0.2.99, `catthehacker/ubuntu:act-24.04`, host network, Lima
+  rootless docker) was run on the real `ci.yml` for SQLite 3.11, PostgreSQL 18
+  and MySQL 8.4, and not adopted. The database jobs run end to end (the
+  `docker run -p` steps, `127.0.0.1` DSNs, `if: failure()` log dump and
+  `ci_parallel.py` all work) but: the test steps took about 35 min each
+  (CI: 11 to 17 min; the three ran concurrently on a shared VM, so this is a
+  load figure, not a pure act overhead); the SQLite job hit `parser stack
+  overflow` in three mutation baselines because the act image has SQLite
+  3.45.1 and the GitHub runner 3.46.1 (a fidelity gap that presubmit, which
+  uses the local interpreter, does not share); `actions/upload-artifact` needs
+  an `ACTIONS_RUNTIME_TOKEN`, so every run ends red and the `if: always()`
+  step failure skips all later steps; the fixed `--name postgres-srv` /
+  `-p 5432:5432` / `-p 3306:3306` steps cannot be remapped (no two database
+  jobs at once, and a clash with any other container on the shared daemon),
+  and act leaves those containers and its job containers behind; `-j` still
+  runs `classify`; the rootless VM daemon needs `--container-daemon-socket
+  /run/user/1000/docker.sock` on the command line (a project `.actrc` may not
+  set it in 0.2.99); and act has no fast tier, affected-test selection,
+  documentation-only classification or attestation stamp, all of which
+  `scripts/presubmit.py` provides. Replacing the port/name remapping needs
+  workflow rewriting, which is exactly `presubmit.py`'s `ContainerPlan`.
+- MegaLinter (v10.2.0, python flavour) was measured and not adopted: a
+  6.6 GB image for about 11 s of linting. The same useful checks (curated ruff
+  rules, actionlint, yamllint, gitleaks) run in about 3 s as plain tools; see
+  `TODO.md` ("Ruff baseline") for the CI plan.
+
 ## How the tests establish correctness
 
 - Differential oracle: after installing a view and after each mutation, the
