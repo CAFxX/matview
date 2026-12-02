@@ -347,7 +347,8 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._group_by_exprs_for_query._clean_grp', 're'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._group_col_alias', 'str'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._group_key_collation', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type', 'str'): (1, SQL, ''),
+    ('matview/dialects/base.py', 'DialectBaseMixin._mysql_int_expr_shape.shape', 're'): (2, SQL, 'relocated from _mariadb_int_arithmetic_length.shape by a master refactor'),
+    ('matview/dialects/base.py', 'DialectBaseMixin._mysql_int_expr_shape.shape_from_dtype', 're'): (2, SQL, 'relocated from _mysql_group_key_narrow_integer_type.shape by a master refactor'),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type._pg_canonical_arr_elem', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type._pg_strip_arr_elem_mod', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type.canonical_type', 're'): (14, SQL, ''),
@@ -369,13 +370,10 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._key_col_collate_suffix', 'str'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._key_collation_fallback_reason', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._literal_storage_type', 're'): (2, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._mariadb_int_arithmetic_length.shape', 're'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._minmax_result_type', 're'): (6, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._minmax_result_type', 'str'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._mysql_derived_minmax_type', 're'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._mysql_group_key_narrow_integer_type.resolved_group_exprs', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._mysql_group_key_narrow_integer_type.shape', 're'): (2, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._mysql_group_key_narrow_integer_type.shape', 'str'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._mysql_has_timestamp_minmax_groupby', 're'): (4, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._mysql_inject_big_result_if_needed', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._mysql_widened_minmax_type', 're'): (3, SQL, ''),
@@ -643,7 +641,7 @@ class NoRegexSqlParsingTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 511
+SQL_CEILING = 509
 NON_SQL_CEILING = 20
 
 
