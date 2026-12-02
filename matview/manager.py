@@ -1494,7 +1494,10 @@ class MaterializedViewManager:
                 if locked:
                     self._release_drop_lock(cur)
 
-    _MYSQL_DROP_LOCK = "CONCAT('__matview_drop:', LEFT(SHA1(CONCAT(DATABASE(), '.', ?)), 40))"
+    # Lock names are limited to 64 characters: database and catalog names are
+    # cut to fit (a collision only makes two drops wait for each other). No
+    # hash function: not every supported server has the same ones.
+    _MYSQL_DROP_LOCK = "CONCAT('__matview_drop:', LEFT(CONCAT(DATABASE(), '.', ?), 48))"
 
     def _acquire_drop_lock(self, cur: Any) -> bool:
         """MySQL/MariaDB: take the per-catalog drop lock (session-level, so it survives DDL commits)."""
