@@ -525,8 +525,10 @@ class TestIntegerOverflow(ExactAssertions):
             setup.execute("INSERT INTO t VALUES (1, 1, ?)", (M64,))
             install_materialized_view_sqlite(setup, f"CREATE VIEW v AS {view};", schema_sql=schema)
             reader = sqlite3.connect(path, isolation_level=None)
-            writer = sqlite3.connect(path, isolation_level=None, timeout=10)
-            repairer = sqlite3.connect(path, isolation_level=None, timeout=10)
+            writer = MaterializedViewManager.configure_sqlite_connection(
+                sqlite3.connect(path, isolation_level=None, timeout=10))
+            repairer = MaterializedViewManager.configure_sqlite_connection(
+                sqlite3.connect(path, isolation_level=None, timeout=10))
             reader.execute("BEGIN")
             snap = self.assertSameOutcome(reader, "v", view)
             self.assertEqual(snap[0], "rows")
