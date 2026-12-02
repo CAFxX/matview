@@ -7232,13 +7232,21 @@ class DialectBaseMixin(MixinHost):
                     return alias
         return None
 
+    def _key_spelling_unsafe(self, expr: sqlglot_exp.Expr) -> bool:
+        """Whether the value of ``expr`` (a MIN/MAX argument, group key or DISTINCT
+        item) can be one of several spellings that compare equal under its collation,
+        or cannot be classified: the engine then shows the spelling its scan meets
+        first, which any column (an index) can change."""
+        cls = self._classify_key(expr.sql(dialect=_sqlglot_dialect(self.dialect)), self._key_resolver_by_alias())
+        return cls.kind == key_collation.KeyKind.UNKNOWN or self._key_spelling_sensitive(cls)
+
     def _referenced_columns_for_table(self, table_name: str) -> List[str]:
         ts = self._schemas_lower.get(table_name.lower())
         if not ts:
             return []
         try:
             q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-            cols_in_ast = view_read_column_names(q_ast, self.dialect)
+            cols_in_ast = view_read_column_names(q_ast, self.dialect, self._key_spelling_unsafe)
             if cols_in_ast is None:
                 return list(ts.columns.keys())
             found = [c for c in ts.columns if c.lower() in cols_in_ast]

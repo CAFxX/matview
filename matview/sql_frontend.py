@@ -320,7 +320,11 @@ def parse_sql_ast(sql: str, dialect: Dialect = Dialect.SQLITE) -> sqlglot_exp.Ex
     return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
 
 
-def view_read_column_names(q_ast: sqlglot_exp.Expr, dialect: Dialect = Dialect.SQLITE) -> Optional[Set[str]]:
+def view_read_column_names(
+    q_ast: sqlglot_exp.Expr,
+    dialect: Dialect = Dialect.SQLITE,
+    spelling_sensitive: Optional[Callable[[sqlglot_exp.Expr], bool]] = None,
+) -> Optional[Set[str]]:
     """Lowercase names of the columns a view query reads, or ``None`` when it
     reads every column of its sources.
 
@@ -336,14 +340,18 @@ def view_read_column_names(q_ast: sqlglot_exp.Expr, dialect: Dialect = Dialect.S
     on the order the engine reads the rows (an order-sensitive aggregate or
     window function, a window ROWS frame, LIMIT/OFFSET/FETCH, DISTINCT ON) can
     change with any column (primary key and index scan order), so they read
-    every column. Columns are matched by name only, so a column of one table
+    every column. So do a text MIN/MAX, GROUP BY key or DISTINCT item (SQLite,
+    MySQL/MariaDB) whose collation lets different spellings compare equal: the
+    spelling the result shows is the one the scan meets first.
+    ``spelling_sensitive(expr)`` decides that for one expression (True also when
+    it cannot tell); without it every such expression counts. Columns are matched by name only, so a column of one table
     also marks the same-named column of another (a safe over-approximation).
     """
     if any(not isinstance(st.parent, sqlglot_exp.Count) for st in q_ast.find_all(sqlglot_exp.Star)):
         return None
     if q_ast.find(sqlglot_exp.Pivot) is not None:
         return None
-    if _depends_on_row_read_order(q_ast, dialect):
+    if _depends_on_row_read_order(q_ast, dialect, spelling_sensitive):
         return None
     joins = list(q_ast.find_all(sqlglot_exp.Join))
     if any(str(j.args.get("method") or "").upper() == "NATURAL" for j in joins):
@@ -374,7 +382,11 @@ def view_read_column_names(q_ast: sqlglot_exp.Expr, dialect: Dialect = Dialect.S
     return names
 
 
-def _depends_on_row_read_order(q_ast: sqlglot_exp.Expr, dialect: Dialect) -> bool:
+def _depends_on_row_read_order(
+    q_ast: sqlglot_exp.Expr,
+    dialect: Dialect,
+    spelling_sensitive: Optional[Callable[[sqlglot_exp.Expr], bool]],
+) -> bool:
     """Whether some result of the query can depend on the order the engine reads
     the rows of its sources (a conservative test; see ``view_read_column_names``)."""
     from .aggregate_semantics import aggregate_calls, is_order_sensitive
@@ -392,13 +404,68 @@ def _depends_on_row_read_order(q_ast: sqlglot_exp.Expr, dialect: Dialect) -> boo
             return True
     sg_dialect = _sqlglot_dialect(dialect)
     for select in q_ast.find_all(sqlglot_exp.Select):
-        parts = [*select.expressions, select.args.get("having"), select.args.get("qualify"), select.args.get("order")]
+        parts = [
+            p
+            for p in (*select.expressions, select.args.get("having"), select.args.get("qualify"), select.args.get("order"))
+            if isinstance(p, sqlglot_exp.Expr)
+        ]
+        calls = [call for part in parts for call in aggregate_calls(part, frozenset(), sg_dialect)]
+        if any(is_order_sensitive(call) for call in calls):
+            return True
+        group = select.args.get("group")
+        if not calls and not isinstance(group, sqlglot_exp.Group):
+            continue
+        # A bare column of an aggregate query (neither aggregated nor a group key)
+        # shows the value of whichever row of the group the scan meets first.
+        allowed = {c.name.lower() for c in group.find_all(sqlglot_exp.Column)} if isinstance(group, sqlglot_exp.Group) else set()
+        allowed.update(e.alias.lower() for e in select.expressions if isinstance(e, sqlglot_exp.Alias))
+        if isinstance(group, sqlglot_exp.Group):
+            for key in group.expressions:
+                if isinstance(key, sqlglot_exp.Literal) and key.name.isdigit() and 0 < int(key.name) <= len(select.expressions):
+                    allowed.update(c.name.lower() for c in select.expressions[int(key.name) - 1].find_all(sqlglot_exp.Column))
+        inside_aggregates = {id(n) for call in calls for n in call.walk()}
+        for part in parts:  # an aggregate's FILTER (WHERE ...) is part of the aggregate
+            for flt in part.find_all(sqlglot_exp.Filter):
+                inside_aggregates.update(id(n) for n in flt.walk())
         for part in parts:
-            if isinstance(part, sqlglot_exp.Expr) and any(
-                is_order_sensitive(call) for call in aggregate_calls(part, frozenset(), sg_dialect)
-            ):
-                return True
+            for col in part.find_all(sqlglot_exp.Column):
+                if id(col) not in inside_aggregates and col.name.lower() not in allowed:
+                    return True
+    if dialect != Dialect.POSTGRES:
+        keys = _spelling_picking_expressions(q_ast)
+        if keys and (spelling_sensitive is None or any(spelling_sensitive(k) for k in keys)):
+            return True
     return False
+
+
+def _spelling_picking_expressions(q_ast: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+    """Expressions whose value the engine picks among values that may compare equal
+    under a case/pad-insensitive collation: MIN/MAX arguments, GROUP BY keys (a
+    positional key resolved to its select item), the items of a SELECT DISTINCT and
+    of a de-duplicating set operation."""
+
+    def item(e: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        return e.this if isinstance(e, sqlglot_exp.Alias) else e
+
+    out: List[sqlglot_exp.Expr] = [c.this for c in q_ast.find_all(sqlglot_exp.Min, sqlglot_exp.Max)]
+    for sel in q_ast.find_all(sqlglot_exp.Select):
+        if sel.args.get("distinct") is not None:
+            out.extend(item(e) for e in sel.expressions)
+        group = sel.args.get("group")
+        if isinstance(group, sqlglot_exp.Group):
+            # ROLLUP / CUBE / GROUPING SETS keys: every column they name.
+            out.extend(group.find_all(sqlglot_exp.Column))
+        for key in group.expressions if isinstance(group, sqlglot_exp.Group) else []:
+            if isinstance(key, sqlglot_exp.Literal) and not key.is_string:
+                pos = int(key.name) - 1 if key.name.isdigit() else -1
+                out.append(item(sel.expressions[pos]) if 0 <= pos < len(sel.expressions) else key)
+            else:
+                out.append(key)
+    for op in q_ast.find_all(sqlglot_exp.Union, sqlglot_exp.Intersect, sqlglot_exp.Except):
+        if op.args.get("distinct"):
+            for sel in op.find_all(sqlglot_exp.Select):
+                out.extend(item(e) for e in sel.expressions)
+    return out
 
 
 def tokenize_sql(

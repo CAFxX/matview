@@ -1237,7 +1237,9 @@ class BackfillWatermarkCodegenTests(unittest.TestCase):
             (
                 "agg_mysql84",
                 "mysql:8.4.0",
-                "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(32) NOT NULL, val INT NOT NULL, note TEXT);",
+                # NO PAD binary key: equal values are byte-identical, so no scan-order dependence and
+                # the unread `note` stays out of the guard (a _ci key reads every column).
+                "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(32) COLLATE utf8mb4_0900_bin NOT NULL, val INT NOT NULL, note TEXT);",
                 "CREATE VIEW v_my_unref_pk AS SELECT grp, SUM(val) AS s FROM items GROUP BY grp;",
                 "OLD.id",
                 "NEW.id",
@@ -1245,7 +1247,9 @@ class BackfillWatermarkCodegenTests(unittest.TestCase):
             (
                 "agg_mysql97",
                 "mysql:9.7.0",
-                "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(32) NOT NULL, val INT NOT NULL, note TEXT);",
+                # NO PAD binary key: equal values are byte-identical, so no scan-order dependence and
+                # the unread `note` stays out of the guard (a _ci key reads every column).
+                "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(32) COLLATE utf8mb4_0900_bin NOT NULL, val INT NOT NULL, note TEXT);",
                 "CREATE VIEW v_my_unref_pk97 AS SELECT grp, SUM(val) AS s FROM items GROUP BY grp;",
                 "OLD.id",
                 "NEW.id",

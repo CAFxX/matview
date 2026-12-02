@@ -30,6 +30,7 @@ from __future__ import annotations
 from typing import Any, List, Optional, Set
 
 import pytest
+from sqlglot import exp as sqlglot_exp
 
 import test_native_bulk_statements as h
 from matview.engines import Dialect
@@ -39,6 +40,16 @@ from test_native_bulk_statements import Env, Target, ViewDef
 # --------------------------------------------------------------------------
 # The read-set function
 # --------------------------------------------------------------------------
+
+def _NOT_TEXT(_expr: Any) -> bool:
+    """No MIN/MAX argument, group key or DISTINCT item can be a spelling-sensitive text."""
+    return False
+
+
+def _s_is_text(expr: Any) -> bool:
+    """Only the column `s` is a case-insensitive text column."""
+    return any(c.name.lower() == "s" for c in expr.find_all(sqlglot_exp.Column))
+
 
 READ_SETS = [
     ("SELECT COUNT(*) FROM t", set()),
@@ -72,6 +83,15 @@ READ_SETS = [
     ("SELECT COUNT(*), GROUP_CONCAT(b, ',') FROM t", None),
     ("SELECT COUNT(*) FROM t HAVING GROUP_CONCAT(b) > ''", None),
     ("SELECT COUNT(*), (SELECT GROUP_CONCAT(b) FROM u) FROM t", None),
+    # A bare (neither aggregated nor grouped) column shows the value of whichever row the
+    # scan meets first.
+    ("SELECT g, v, COUNT(*) FROM t GROUP BY g", None),
+    ("SELECT v, COUNT(*) FROM t", None),
+    ("SELECT g, COUNT(*), (SELECT MAX(x) FROM u WHERE u.k = t.v) FROM t GROUP BY g", None),
+    ("SELECT g + 1, COUNT(*) FROM t GROUP BY g", {"g"}),
+    ("SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING n > 1", {"g", "n"}),
+    ("SELECT g, COUNT(*) AS n FROM t GROUP BY g ORDER BY n, g", {"g", "n"}),
+    ("SELECT t.g, COUNT(*) FROM t GROUP BY 1", {"g"}),
     # Order-dependent windows and row limits likewise.
     ("SELECT ROW_NUMBER() OVER (PARTITION BY g ORDER BY v), COUNT(*) FROM t", None),
     ("SELECT COUNT(*) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", None),
@@ -88,6 +108,54 @@ READ_SETS = [
 
 @pytest.mark.parametrize("sql,expected", READ_SETS, ids=[s for s, _ in READ_SETS])
 def test_view_read_column_names(sql: str, expected: Optional[Set[str]]) -> None:
+    assert view_read_column_names(parse_sql_ast(sql, dialect=Dialect.SQLITE), Dialect.SQLITE, _NOT_TEXT) == expected
+
+
+# MIN/MAX, group keys and DISTINCT over a spelling-sensitive text column (`s`) pick the
+# spelling the scan meets first, so the view reads every column; the same shapes over
+# a non-text column keep their precise read set, and with no classifier every key
+# counts as unclassifiable.
+TEXT_SPELLING = [
+    ("SELECT g, MIN(s), COUNT(*) FROM t GROUP BY g", None),
+    ("SELECT g, MAX(s), COUNT(*) FROM t GROUP BY g", None),
+    ("SELECT g, MIN(v), COUNT(*) FROM t GROUP BY g", {"g", "v"}),
+    ("SELECT s, COUNT(*) FROM t GROUP BY s", None),
+    ("SELECT s, COUNT(*) FROM t GROUP BY 1", None),
+    ("SELECT g, s, COUNT(*) FROM t GROUP BY 1, 2", None),
+    ("SELECT g, COUNT(*) FROM t GROUP BY g", {"g"}),
+    ("SELECT g, COUNT(*) FROM t GROUP BY 1", {"g"}),
+    ("SELECT g, s, COUNT(*) FROM t GROUP BY ROLLUP (g, s)", None),
+    ("SELECT DISTINCT s FROM t", None),
+    ("SELECT DISTINCT g, v FROM t", {"g", "v"}),
+    ("SELECT g FROM t UNION SELECT s FROM u", None),
+    ("SELECT g FROM t UNION SELECT v FROM u", {"g", "v"}),
+    ("SELECT g FROM t UNION ALL SELECT v FROM u", {"g", "v"}),
+    ("SELECT COUNT(DISTINCT s), COUNT(*) FROM t", {"s"}),
+    ("SELECT COUNT(*) FROM t WHERE s = 'x'", {"s"}),
+    ("SELECT g, MIN(s), COUNT(*) OVER (PARTITION BY g) FROM t GROUP BY g, s", None),
+]
+
+
+@pytest.mark.parametrize("dialect", [Dialect.SQLITE, Dialect.MYSQL], ids=["sqlite", "mysql"])
+@pytest.mark.parametrize("sql,expected", TEXT_SPELLING, ids=[s for s, _ in TEXT_SPELLING])
+def test_view_read_column_names_text_spelling(dialect: Dialect, sql: str, expected: Optional[Set[str]]) -> None:
+    ast = parse_sql_ast(sql, dialect=dialect)
+    assert view_read_column_names(ast, dialect, _s_is_text) == expected
+
+
+# Without a classifier every MIN/MAX argument, group key and DISTINCT item counts as
+# unclassifiable; a query with none of them needs no classifier.
+NO_CLASSIFIER = [
+    ("SELECT g, MIN(s), COUNT(*) FROM t GROUP BY g", None),
+    ("SELECT g, COUNT(*) FROM t GROUP BY g", None),
+    ("SELECT DISTINCT g FROM t", None),
+    ("SELECT COUNT(*) FROM t", set()),
+    ("SELECT SUM(v), COUNT(*) FROM t WHERE w > 0", {"v", "w"}),
+]
+
+
+@pytest.mark.parametrize("sql,expected", NO_CLASSIFIER, ids=[s for s, _ in NO_CLASSIFIER])
+def test_view_read_column_names_without_classifier(sql: str, expected: Optional[Set[str]]) -> None:
     assert view_read_column_names(parse_sql_ast(sql, dialect=Dialect.SQLITE), Dialect.SQLITE) == expected
 
 
@@ -114,7 +182,7 @@ READ_SETS_OTHER = [
 
 @pytest.mark.parametrize("dialect,sql,expected", READ_SETS_OTHER, ids=[s for _, s, _ in READ_SETS_OTHER])
 def test_view_read_column_names_other_constructs(dialect: Dialect, sql: str, expected: Optional[Set[str]]) -> None:
-    assert view_read_column_names(parse_sql_ast(sql, dialect=dialect), dialect) == expected
+    assert view_read_column_names(parse_sql_ast(sql, dialect=dialect), dialect, _NOT_TEXT) == expected
 
 
 # --------------------------------------------------------------------------
@@ -156,7 +224,7 @@ VIEWS = [
     ViewDef("c_gs", "SELECT g, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY g"),
     ViewDef("c_wh", "SELECT g, COUNT(*) AS c FROM t WHERE w > 0 GROUP BY g"),
     ViewDef("c_hv", "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING COUNT(*) > 1"),
-    ViewDef("c_j", "SELECT d.name, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.name", join=True),
+    ViewDef("c_j", "SELECT d.g, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY d.g", join=True),
     # Join columns named only by USING / NATURAL are still read.
     ViewDef("c_using", "SELECT COUNT(*) AS c FROM t JOIN u USING (g)", join=True),
     # NATURAL reads every column of both tables (kept off t, whose unread column the
@@ -314,6 +382,140 @@ def test_order_sensitive_count_star_views_match_live_view(ord_env: Env) -> None:
     for sql in ORD_SEQUENCE:
         ord_env.execute(sql)
         ord_env.check(sql)
+
+
+# A case-insensitive (SQLite NOCASE/RTRIM, MySQL default _ci) text MIN/MAX, group key or
+# DISTINCT returns whichever spelling the engine's scan meets first, and a covering
+# index (m, g, s) decides that order: `m` is not named by the view yet its change
+# can change the live result with no trigger running. Such a view reads every column.
+# (A plain `GROUP BY s` key shows a stale spelling on master too: TODO.md.)
+CI_SCHEMA = {
+    "sqlite": [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, m INTEGER, g INTEGER, s TEXT COLLATE NOCASE, pad TEXT)",
+        "CREATE INDEX ix ON t (m, g, s)",
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, m INTEGER, g INTEGER, s TEXT COLLATE RTRIM, pad TEXT)",
+        "CREATE INDEX rx ON r (m, g, s)",
+    ],
+    "mysql": [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, m BIGINT, g BIGINT, s VARCHAR(20), pad VARCHAR(40), INDEX ix (m, g, s)) ENGINE=InnoDB",
+    ],
+}
+CI_VIEWS = {
+    "sqlite": [
+        ViewDef("s_min", "SELECT g, MIN(s) AS lo, COUNT(*) AS n FROM t GROUP BY g"),
+        ViewDef("s_max", "SELECT g, MAX(s) AS hi, COUNT(*) AS n FROM t GROUP BY g"),
+        ViewDef("s_dst", "SELECT DISTINCT s, COUNT(*) AS n FROM t GROUP BY s, g"),
+        ViewDef("r_min", "SELECT g, MIN(s) AS lo, COUNT(*) AS n FROM r GROUP BY g"),
+        ViewDef("r_max", "SELECT g, MAX(s) AS hi, COUNT(*) AS n FROM r GROUP BY g"),
+    ],
+    "mysql": [
+        ViewDef("s_min", "SELECT g, MIN(s) AS lo, COUNT(*) AS n FROM t GROUP BY g"),
+        ViewDef("s_max", "SELECT g, MAX(s) AS hi, COUNT(*) AS n FROM t GROUP BY g"),
+        ViewDef("s_dst", "SELECT DISTINCT s, COUNT(*) AS n FROM t GROUP BY s, g"),
+    ],
+}
+CI_SEED = {
+    "t": "(4, NULL, 1, 'b', 'x'), (34, 2, 1, 'B', 'x'), (5, 1, 2, 'a', 'x'), (6, 3, 2, 'A', 'x'), (7, NULL, 3, 'Q', 'x'), (8, 9, 3, 'q', 'x'), (9, 2, 4, 'x', 'x')",
+    # RTRIM: 'b' and 'b ' compare equal
+    "r": "(4, NULL, 1, 'b ', 'x'), (34, 2, 1, 'b', 'x'), (5, 1, 2, 'a', 'x'), (6, 3, 2, 'a   ', 'x')",
+}
+CI_SEQUENCE = [
+    "UPDATE {t} SET m = 5 WHERE id = 4",
+    "UPDATE {t} SET m = NULL WHERE id = 34",
+    "UPDATE {t} SET m = m + 1",
+    "UPDATE {t} SET m = 7 WHERE id IN (5, 7)",
+    # (a bulk UPDATE of m can also leave a stale spelling on master: TODO.md)
+]
+
+
+@pytest.fixture(scope="module", params=h._params(("mysql", "sqlite")))
+def ci_env(request: pytest.FixtureRequest):
+    target: Target = request.param
+    e = Env(target, views=[], schema_sql=CI_SCHEMA[target.family], seed=False)
+    cur = e.conn.cursor()
+    for tbl in ("t", "r") if target.family == "sqlite" else ("t",):
+        cur.execute(f"INSERT INTO {tbl} (id, m, g, s, pad) VALUES {CI_SEED[tbl]}")
+    e.conn.commit()
+    for vd in CI_VIEWS[target.family]:
+        e.views.append(vd)
+        e.register(vd)
+    e.check("initial population")
+    yield e
+    e.close()
+
+
+def test_case_insensitive_text_views_match_live_view(ci_env: Env) -> None:
+    for tbl in ("t", "r") if ci_env.family == "sqlite" else ("t",):
+        for sql in CI_SEQUENCE:
+            stmt = sql.format(t=tbl)
+            ci_env.execute(stmt)
+            ci_env.check(stmt)
+
+
+# --------------------------------------------------------------------------
+# Metamorphic soundness of the read set: a column the compiler treats as unread must
+# not change the live result of the view when it changes (the PK and indexed columns
+# included: they steer the scan order). Independent of every maintenance path: only the
+# read set under test and the engine's own evaluation of the original SELECT.
+# --------------------------------------------------------------------------
+
+
+def _unread_columns_leave_live_views_unchanged(env: Env, schema_sql: List[str]) -> int:
+    import matview as ms
+
+    schemas: dict = {}
+    for ddl in schema_sql:
+        if ddl.upper().startswith("CREATE TABLE"):
+            schemas.update(ms.parse_table_schema(ddl, dialect=env.target.dialect))
+    cur = env.conn.cursor()
+    checked = 0
+    for vd in env.views:
+        spec = ms.parse_view_definition(f"CREATE VIEW {vd.name} AS {vd.select}", dialect=env.target.dialect)
+        compiler = ms.IncrementalViewCompiler(schemas, spec, dialect=env.target.dialect, ignore_limitations=True)
+        _, before = h._relation(cur, vd.select)
+        in_view = {t.name.lower() for t in parse_sql_ast(vd.select, dialect=env.target.dialect).find_all(sqlglot_exp.Table)}
+        for tname, ts in schemas.items():
+            if tname.lower() not in in_view:
+                continue
+            read = {c.lower() for c in compiler._referenced_columns_for_table(tname)}
+            pk = next(c.name for c in ts.columns.values() if c.primary_key)
+            cur.execute(f"SELECT {pk} FROM {tname} ORDER BY {pk} LIMIT 2")
+            ids = [r[0] for r in cur.fetchall()]
+            for col, cdef in ts.columns.items():
+                if col.lower() in read:
+                    continue
+                is_text = any(w in (cdef.data_type or "").upper() for w in ("CHAR", "TEXT"))
+                values = ["NULL", "'B'", "'b '"] if is_text else ["NULL", "77"]
+                if col == pk:
+                    values = [f"{pk} + 100000", f"{pk} - 100000"]
+                for val in values:
+                    for where in [f" WHERE {pk} = {i}" for i in ids] + [""]:
+                        try:
+                            env.execute(f"UPDATE {tname} SET {col} = {val}{where}")
+                        except Exception:
+                            env.rollback()  # a constraint (UNIQUE, NOT NULL) rejects this value
+                            continue
+                        _, after = h._relation(cur, vd.select)
+                        assert after == before, f"{vd.name}: unread {tname}.{col} = {val}{where} changed the live result"
+                        checked += 1
+                        env.rollback()
+    return checked
+
+
+def test_unread_columns_leave_live_views_unchanged(env: Env) -> None:
+    env.conn.rollback()
+    assert _unread_columns_leave_live_views_unchanged(env, SCHEMA[env.family]) > 50
+
+
+def test_order_sensitive_views_read_every_column(ord_env: Env) -> None:
+    ord_env.conn.rollback()
+    # Every view here depends on the scan order: no column is unread, nothing to perturb.
+    assert _unread_columns_leave_live_views_unchanged(ord_env, ORD_SCHEMA[ord_env.family]) == 0
+
+
+def test_case_insensitive_text_views_read_every_column(ci_env: Env) -> None:
+    ci_env.conn.rollback()
+    assert _unread_columns_leave_live_views_unchanged(ci_env, CI_SCHEMA[ci_env.family]) == 0
 
 
 def _writes(env: Env, sql: str) -> int:
