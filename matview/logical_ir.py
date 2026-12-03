@@ -176,6 +176,8 @@ class TableSchema:
     pk_columns: Tuple[str, ...] = ()
     without_rowid: bool = False
     strict: bool = False
+    #: PostgreSQL: the schema a live connection resolves the table in.
+    db_schema: str = ""
 
     @property
     def fk_cascade_targets(self) -> Tuple[str, ...]:
@@ -651,6 +653,12 @@ class MaterializedViewPlan:
             for lim in self.limitations:
                 lines.append(f"--   * [{lim.code}] {lim.description}")
         lines.append("")
+        from .name_binding import pg_script_pin_statements
+
+        pin = pg_script_pin_statements() if self.dialect == Dialect.POSTGRES else None
+        if pin:
+            lines.append("-- 0. Pin the search_path the maintenance functions record")
+            lines.extend([pin[0], ""])
         lines.append("-- 1. Internal Backing Table")
         for aux in self.auxiliary_table_ddls:
             lines.append(aux)
@@ -679,6 +687,8 @@ class MaterializedViewPlan:
             for pop in pop_stmts:
                 lines.append(pop)
             lines.append("")
+        if pin:
+            lines.extend([pin[1], ""])
         return "\n".join(lines)
 
 

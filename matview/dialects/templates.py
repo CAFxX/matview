@@ -6,6 +6,8 @@ from typing import Any, Dict
 
 from jinja2 import BaseLoader, DictLoader, Environment, StrictUndefined
 
+from ..name_binding import pg_dollar_quote
+
 PROCEDURAL_SQL_TEMPLATES: Dict[str, str] = {
     "ro_trigger_sqlite": """CREATE TRIGGER {{ trg_name }}
 INSTEAD OF {{ op }} ON {{ db_view }}
@@ -13,11 +15,11 @@ BEGIN
     SELECT RAISE(ABORT, 'Materialized view {{ raw_db_view }} is read-only and maintained automatically');
 END;""",
     "ro_function_pg": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER AS {% filter pg_dollar +%}
 BEGIN
     RAISE EXCEPTION 'Materialized view % is read-only and maintained automatically', TG_TABLE_NAME;
 END;
-$$ LANGUAGE plpgsql;""",
+{% endfilter %} LANGUAGE plpgsql;""",
     "ro_trigger_pg": """CREATE TRIGGER {{ trg_name }}
 INSTEAD OF INSERT OR UPDATE OR DELETE ON {{ db_view }}
 FOR EACH ROW EXECUTE FUNCTION {{ fn_name }}();""",
@@ -34,7 +36,7 @@ __mv_batches(lo, hi, max_id) AS (
     WHERE hi < max_id
 )
 {{ joined_tmpl }};""",
-    "backfill_pk_pg": """DO $$
+    "backfill_pk_pg": """DO {% filter pg_dollar +%}
 DECLARE
     __mv_min_pk BIGINT;
     __mv_max_pk BIGINT;
@@ -56,7 +58,7 @@ BEGIN
         {{ pop_sql }};
     END IF;
 {% endfor %}
-END $$;""",
+END {% endfilter %};""",
     "drop_procedure_mysql": "DROP PROCEDURE IF EXISTS {{ proc_name }};",
     "call_procedure_mysql": "CALL {{ proc_name }}();",
     "backfill_pk_mysql_proc": """CREATE PROCEDURE {{ proc_name }}()
@@ -94,7 +96,7 @@ INSERT INTO {{ q_target_tbl }} ({{ q_cols_csv }})
 SELECT {{ q_cols_csv }}
 FROM __mv_batched_src
 WHERE TRUE{{ upsert_tail }};""",
-    "backfill_offset_pg": """DO $$
+    "backfill_offset_pg": """DO {% filter pg_dollar +%}
 DECLARE
     __mv_offset BIGINT := 0;
     __mv_batch_size BIGINT := {{ batch_size }};
@@ -127,7 +129,7 @@ BEGIN
         EXIT WHEN __mv_rows < __mv_batch_size;
         __mv_offset := __mv_offset + __mv_rows;
     END LOOP;
-END $$;""",
+END {% endfilter %};""",
     "backfill_offset_mysql_proc": """CREATE PROCEDURE {{ proc_name }}()
 BEGIN
     DECLARE __mv_offset BIGINT DEFAULT 0;
@@ -188,7 +190,7 @@ BEGIN
     {{ body }}
 END;""",
     "pg_truncate_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER AS {% filter pg_dollar +%}
 BEGIN
 {% if repair_fence_sql | default('') %}
     {{ repair_fence_sql }}
@@ -196,12 +198,12 @@ BEGIN
     {{ trunc_block }}
     RETURN NULL;
 END;
-$$ LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
     "pg_truncate_trigger": """CREATE TRIGGER {{ trg_name }}
 AFTER TRUNCATE ON {{ q_base_t }}
 FOR EACH STATEMENT EXECUTE FUNCTION {{ fn_name }}();""",
     "pg_before_bracket_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER AS {% filter pg_dollar +%}
 DECLARE
     __mv_guc pg_catalog.text := 'matview.s3_' || {{ lock_reg }}::pg_catalog.regclass::pg_catalog.oid::pg_catalog.text;
     __mv_raw pg_catalog.text := COALESCE(NULLIF(pg_catalog.current_setting(__mv_guc, true), ''), '0:0:0:0:0');
@@ -227,12 +229,12 @@ BEGIN
     PERFORM pg_catalog.set_config(__mv_guc, __mv_d::pg_catalog.text || ':' || __mv_m::pg_catalog.text || ':' || __mv_bseq::pg_catalog.text || ':' || __mv_tr::pg_catalog.text || ':' || __mv_re::pg_catalog.text, true);
     RETURN NULL;
 END;
-$$ LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
     "pg_before_bracket_trigger": """CREATE TRIGGER {{ trg_name }}
 BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON {{ q_base_t }}
 FOR EACH STATEMENT EXECUTE FUNCTION {{ fn_name }}();""",
     "pg_bracketed_statement_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER AS {% filter pg_dollar +%}
 <<__mv_blk>>
 DECLARE
     __mv_guc pg_catalog.text := 'matview.s3_' || {{ lock_reg }}::pg_catalog.regclass::pg_catalog.oid::pg_catalog.text;
@@ -292,9 +294,9 @@ BEGIN
     {{ body_sql }}
     RETURN NULL;
 END;
-$$ LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
     "pg_bracketed_truncate_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER AS {% filter pg_dollar +%}
 <<__mv_blk>>
 DECLARE
     __mv_guc pg_catalog.text := 'matview.s3_' || {{ lock_reg }}::pg_catalog.regclass::pg_catalog.oid::pg_catalog.text;
@@ -319,9 +321,9 @@ BEGIN
     END IF;
     RETURN NULL;
 END;
-$$ LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
     "pg_reconcile_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS VOID AS $$
+RETURNS VOID AS {% filter pg_dollar +%}
 <<__mv_blk>>
 DECLARE
     __mv_guc pg_catalog.text := 'matview.s3_' || {{ lock_reg }}::pg_catalog.regclass::pg_catalog.oid::pg_catalog.text;
@@ -336,9 +338,9 @@ BEGIN
     {{ reconcile_body_sql }}
     {{ cleanup_sql }}
 END;
-$$ LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
     "pg_statement_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER AS {% filter pg_dollar +%}
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM {{ guard_table }}) THEN
         RETURN NULL;
@@ -349,12 +351,12 @@ BEGIN
     {{ body_sql }}
     RETURN NULL;
 END;
-$$ LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
     "pg_statement_trigger": """CREATE TRIGGER {{ trg_name }}
 AFTER {{ event }} ON {{ q_base_t }}
 REFERENCING {{ referencing }}
 FOR EACH STATEMENT EXECUTE FUNCTION {{ fn_name }}();""",
-    "pg_partition_trigger_install": """DO $mv_install$
+    "pg_partition_trigger_install": """DO {% filter pg_dollar("mv_install") +%}
 DECLARE
     __mv_child regclass;
 BEGIN
@@ -388,7 +390,7 @@ BEGIN
 {{ creates }}
     END LOOP;
 END
-$mv_install$;""",
+{% endfilter %};""",
     "mysql_row_trigger": """CREATE TRIGGER {{ trg_name }}
 {{ timing | default('AFTER') }} {{ event }} ON {{ q_base_t }}
 FOR EACH ROW
@@ -408,6 +410,8 @@ _PROCEDURAL_TEMPLATE_ENV = Environment(
     keep_trailing_newline=False,
     undefined=StrictUndefined,
 )
+# Wraps every PostgreSQL function body and DO block.
+_PROCEDURAL_TEMPLATE_ENV.filters["pg_dollar"] = pg_dollar_quote
 
 
 def render_procedural_sql(template_name: str, **context: Any) -> str:

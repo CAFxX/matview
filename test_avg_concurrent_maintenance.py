@@ -607,6 +607,9 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
                             continue  # block end / the READ COMMITTED guard of multi-source views
                         stmt = sqlglot.parse_one(trigger[chunk[0].start : chunk[-1].end + 1], read="mysql")
                         for sel in stmt.find_all(exp.Select):
+                            where = sel.args.get("where")
+                            if where is not None and where.this == exp.false():
+                                continue  # reads no row (the temporary-table shadow check)
                             frm = sel.args.get("from_") or sel.args.get("from")
                             srcs = ([frm.this] if frm else []) + [j.this for j in sel.args.get("joins", [])]
                             base = [x.name for x in srcs if isinstance(x, exp.Table) and x.name in ("t1", "t2", "t3")]

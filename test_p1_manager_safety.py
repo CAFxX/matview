@@ -1270,21 +1270,24 @@ class TestPostgresTriggerAndFunctionDriftParsers(unittest.TestCase):
 
     def test_search_path_setting_validation(self) -> None:
         check = MaterializedViewManager._pg_search_path_setting_is_valid
-        self.assertTrue(check("mv_schema, public", "mv_schema", current_user="postgres"))
-        self.assertTrue(check('"$user", public', "public", current_user="postgres"))
-        # "$user" only resolves schema_name when schema_name == current_user.
-        self.assertTrue(check('"$user", public', "alice", current_user="alice"))
-        self.assertFalse(check('"$user", public', "mv_schema", current_user="postgres"))
-        self.assertFalse(check('"$user", public', "alice"))
+        self.assertTrue(check("mv_schema, public, pg_temp", "mv_schema"))
+        self.assertTrue(check("public, pg_temp", "public"))
+        # Pinned means pg_temp listed explicitly, last: left out it is searched first.
+        self.assertFalse(check("mv_schema, public", "mv_schema"))
+        self.assertFalse(check("pg_temp, mv_schema", "mv_schema"))
+        self.assertFalse(check("mv_schema, pg_temp, public", "mv_schema"))
+        # "$user" is expanded for the writer: never accepted.
+        self.assertFalse(check('"$user", public, pg_temp', "public"))
+        self.assertFalse(check('"$user", public, pg_temp', "alice"))
         # Embedded double quotes (both single " and consecutive "") must unescape exactly once.
-        self.assertTrue(check('"My ""Schema""", public', 'My "Schema"', current_user="postgres"))
-        self.assertTrue(check('"My """"Schema""""", public', 'My ""Schema""', current_user="postgres"))
-        self.assertFalse(check('"My """"Schema""""", public', 'My "Schema"', current_user="postgres"))
-        self.assertFalse(check(None, "public", current_user="postgres"))
-        self.assertFalse(check("", "public", current_user="postgres"))
-        self.assertFalse(check("   ", "public", current_user="postgres"))
-        self.assertFalse(check("pg_catalog", "mv_schema", current_user="postgres"))
-        self.assertFalse(check("other_schema, public", "mv_schema", current_user="postgres"))
+        self.assertTrue(check('"My ""Schema""", public, pg_temp', 'My "Schema"'))
+        self.assertTrue(check('"My """"Schema""""", public, pg_temp', 'My ""Schema""'))
+        self.assertFalse(check('"My """"Schema""""", public, pg_temp', 'My "Schema"'))
+        self.assertFalse(check(None, "public"))
+        self.assertFalse(check("", "public"))
+        self.assertFalse(check("   ", "public"))
+        self.assertFalse(check("pg_catalog, pg_temp", "mv_schema"))
+        self.assertFalse(check("other_schema, public, pg_temp", "mv_schema"))
 
 
 class TestPlainViewAsSource(unittest.TestCase):
@@ -1821,7 +1824,7 @@ class TestPgPartitionDropAndTruncateTriggerDrift(unittest.TestCase):
                             False,
                             "__matview_fn_v_ai",
                             "BEGIN RETURN NULL; END;",
-                            "app",
+                            "app, pg_temp",
                             "plpgsql",
                             False,
                             "f",

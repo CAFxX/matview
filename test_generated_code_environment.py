@@ -1,0 +1,680 @@
+"""The environment generated maintenance code runs in.
+
+The view text and the writer's session must not change what generated code does:
+a ``$$`` in a literal or identifier must not end a generated function body, and a
+writer's temporary table or own schema must not take the place of a source table
+or of a matview object. The oracle is the original SELECT over the permanent,
+schema- (database-) qualified base tables.
+
+Native tests: POSTGRES_DSN / MYSQL_DSN (also MariaDB), skipped without them.
+"""
+
+from __future__ import annotations
+
+import os
+import warnings
+from collections import Counter
+from typing import Any, Iterator, List, Sequence
+from urllib.parse import unquote, urlsplit
+
+import pytest
+
+from matview import MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
+from matview.engines import Dialect
+from matview.name_binding import guard_mysql_temporary_tables, pg_dollar_quote, qualify_pg_sources
+
+PG_DSN = os.environ.get("POSTGRES_DSN")
+MY_DSN = os.environ.get("MYSQL_DSN")
+needs_pg = pytest.mark.skipif(not PG_DSN, reason="needs POSTGRES_DSN (native PostgreSQL)")
+needs_my = pytest.mark.skipif(not MY_DSN, reason="needs MYSQL_DSN (native MySQL/MariaDB)")
+
+
+def _run(conn: Any, sql: str) -> List[tuple]:
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        return [tuple(r) for r in cur.fetchall()] if cur.description else []
+    finally:
+        cur.close()
+
+
+def _bag(rows: Sequence[tuple]) -> Counter:
+    return Counter(tuple((type(v).__name__, v) for v in r) for r in rows)
+
+
+def _assert_live(conn: Any, mv: str, live: str) -> None:
+    got, want = _run(conn, f"SELECT * FROM {mv}"), _run(conn, live)
+    assert _bag(got) == _bag(want), f"{mv}: materialized {got} != live {want}"
+
+
+# --- dollar quoting (no server) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "x",
+        "SELECT '$$'",
+        "SELECT '$$ $mv$ $mv_$'",
+        "ends in a dollar $",
+        "$",
+        "SELECT '$q$', \"$$\"",
+    ],
+)
+@pytest.mark.parametrize("tag", ["", "q"])
+def test_dollar_quote_delimiter_ends_the_body_only_at_its_end(body: str, tag: str) -> None:
+    quoted = pg_dollar_quote(body, tag)
+    delim = quoted[: quoted.index("$", 1) + 1]
+    assert quoted.startswith(delim) and quoted.endswith(delim)
+    inner = quoted[len(delim) :]
+    # PostgreSQL ends the literal at the first occurrence of the delimiter.
+    assert inner[: inner.index(delim)] == body
+
+
+# --- binding of source references (no server) ------------------------------------
+
+_BIND_CASES = [
+    # (statement, the same with every read of t and u marked)
+    ("SELECT a FROM t GROUP BY a, t ORDER BY a, u", "SELECT a FROM <t> GROUP BY a, t ORDER BY a, u"),
+    ("SELECT a FROM t, u WHERE a IN (SELECT a FROM u)", "SELECT a FROM <t>, <u> WHERE a IN (SELECT a FROM <u>)"),
+    ("SELECT a FROM t x JOIN u USING (t) FOR UPDATE", "SELECT a FROM <t> x JOIN <u> USING (t) FOR UPDATE"),
+    ("SELECT t.a, EXTRACT(YEAR FROM t), TRIM(BOTH 'x' FROM u) FROM s", None),
+    ("SELECT 1 FROM (t JOIN u ON u.a = t.a), t AS t2", "SELECT 1 FROM (<t> JOIN <u> ON u.a = t.a), <t> AS t2"),
+    ("WITH t AS (SELECT * FROM t) SELECT * FROM t, u", "WITH t AS (SELECT * FROM <t>) SELECT * FROM t, <u>"),
+    ("WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT * FROM t) SELECT * FROM t", None),
+    ("INSERT INTO s (t, u) SELECT 1, 2 FROM t WHERE 1 = 1", "INSERT INTO s (t, u) SELECT 1, 2 FROM <t> WHERE 1 = 1"),
+    ("SELECT a FROM u UNION SELECT b, t FROM s", "SELECT a FROM <u> UNION SELECT b, t FROM s"),
+]
+
+
+@pytest.mark.parametrize("sql,expected", _BIND_CASES)
+def test_only_reads_of_a_source_are_schema_qualified(sql: str, expected: str | None) -> None:
+    want = (expected or sql).replace("<t>", '"sch".t').replace("<u>", '"sch".u')
+    assert qualify_pg_sources(sql, {"t": "sch", "u": "sch"}) == want
+
+
+def test_mysql_triggers_check_every_table_they_name_for_a_temporary_shadow() -> None:
+    long_name = "x" * 64
+    (guarded,) = guard_mysql_temporary_tables(
+        [f"CREATE TRIGGER g AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM u, `{long_name}`;\nEND;"],
+        ["t", "u", "s", long_name, "unnamed"],
+    )
+    head, body = guarded.split("BEGIN", 1)
+    checks = [line.strip() for line in body.split("\n") if line.strip().startswith("DO ")]
+    assert checks[0] == "DO (SELECT 1 FROM `s` AS `mv1 temporary table hides s`, `s` AS `mv2 temporary table hides s` WHERE FALSE);"
+    # The trigger's own table is only named in the header and NEW.
+    assert [c.split("FROM ")[1].split(" ")[0] for c in checks] == ["`s`", "`u`", f"`{long_name}`"]
+    assert all(len(part) <= 64 + 2 for part in checks[2].split("`") if part.startswith("mv"))
+    assert body.index("DO ") < body.index("INSERT INTO s")
+
+
+def test_mariadb_triggers_check_the_listed_temporary_tables_from_11_2() -> None:
+    ddl = "CREATE TRIGGER g AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM `o'u`;\nEND;"
+    (guarded,) = guard_mysql_temporary_tables([ddl], ["s", "o'u"], mariadb=True)
+    assert guarded.count("information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()") == 2
+    assert "TABLE_NAME = 'o''u' AND TABLE_TYPE = 'TEMPORARY'" in guarded
+    assert "SET MESSAGE_TEXT = 'matview: a TEMPORARY table hides o''u'" in guarded
+
+
+@pytest.mark.parametrize(
+    "engine,checked", [("mariadb:10.11", False), ("mariadb:11.1", False), ("mariadb:11.2", True), ("mariadb:11.8", True)]
+)
+def test_mariadb_that_cannot_see_temporary_tables_says_so(engine: str, checked: bool) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        plan = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT);",
+            "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
+            dialect=engine,
+            ignore_limitations=True,
+        )
+    assert any("TABLE_TYPE = 'TEMPORARY'" in d for d in plan.trigger_ddls) is checked
+    announced = [l for l in plan.limitations if "TEMPORARY table" in l.description]
+    assert bool(announced) is (not checked), plan.limitations
+    announcements = [str(w.message) for w in caught if "TEMPORARY table" in str(w.message)]
+    assert bool(announcements) is (not checked), announcements
+
+
+# --- PostgreSQL ----------------------------------------------------------------
+
+WRITER = "mv_env_writer"
+
+
+class _Pg:
+    def __init__(self) -> None:
+        assert PG_DSN is not None
+        self.dsn = PG_DSN
+        self.conns: List[Any] = []
+        self.admin = self.connect(autocommit=True)
+        _run(self.admin, "DROP SCHEMA IF EXISTS mv_env, mv_env2, mv_env_early CASCADE")
+        self._drop_role()
+        _run(self.admin, "CREATE SCHEMA mv_env; CREATE SCHEMA mv_env2")
+
+    def connect(self, autocommit: bool = False, path: str | None = None) -> Any:
+        import psycopg2
+
+        conn = psycopg2.connect(self.dsn)
+        conn.autocommit = True
+        if path is not None:
+            _run(conn, f"SET search_path = {path}")
+        conn.autocommit = autocommit
+        self.conns.append(conn)
+        return conn
+
+    def manager(self, conn: Any) -> MaterializedViewManager:
+        return MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+
+    def register(self, conn: Any, name: str, body: str) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return self.manager(conn).register_view(f"CREATE VIEW {name} AS {body}")
+
+    def _drop_role(self) -> None:
+        if _run(self.admin, f"SELECT 1 FROM pg_roles WHERE rolname = '{WRITER}'"):
+            _run(self.admin, f"DROP SCHEMA IF EXISTS {WRITER} CASCADE; DROP OWNED BY {WRITER}; DROP ROLE {WRITER}")
+
+    def close(self) -> None:
+        for conn in self.conns[1:]:
+            conn.close()
+        _run(self.admin, "DROP SCHEMA IF EXISTS mv_env, mv_env2, mv_env_early CASCADE")
+        self._drop_role()
+        self.admin.close()
+
+
+@pytest.fixture
+def pg() -> Iterator[_Pg]:
+    env = _Pg()
+    try:
+        yield env
+    finally:
+        env.close()
+
+
+def _tables(env: _Pg, schema: str = "mv_env") -> None:
+    _run(
+        env.admin,
+        f"CREATE TABLE {schema}.t (id int PRIMARY KEY, g int NOT NULL, v int NOT NULL, note text);"
+        f"CREATE TABLE {schema}.u (id int PRIMARY KEY, g int NOT NULL, w int NOT NULL)",
+    )
+
+
+def _mutate(conn: Any, schema: str = "mv_env", base: int = 0) -> None:
+    t, u = f"{schema}.t", f"{schema}.u"
+    for stmt in (
+        f"INSERT INTO {u} VALUES ({base + 1}, 1, 7), ({base + 2}, 2, 8)",
+        f"INSERT INTO {t} VALUES ({base + 1}, 1, 5, 'a'), ({base + 2}, 1, 9, 'b'), ({base + 3}, 2, 4, 'x$$y')",
+        f"UPDATE {t} SET v = v + 1, g = 2 WHERE id = {base + 2}",
+        f"UPDATE {u} SET w = w + 1 WHERE id = {base + 1}",
+        f"DELETE FROM {t} WHERE id = {base + 1}",
+        f"INSERT INTO {t} VALUES ({base + 3}, 2, 1, 'c') ON CONFLICT (id) DO UPDATE SET v = 11",
+    ):
+        _run(conn, stmt)
+
+
+# One view per maintenance family: algebraic delta, join delta, MIN recompute, full refresh.
+SHAPES = {
+    "agg": "SELECT g, SUM(v) AS s, COUNT(*) AS c FROM {s}t GROUP BY g",
+    "join": "SELECT t.g, SUM(t.v) AS s, COUNT(*) AS c FROM {s}t JOIN {s}u ON t.g = u.g GROUP BY t.g",
+    "minjoin": "SELECT t.g, MIN(t.v) AS lo, MAX(u.w) AS hi FROM {s}t JOIN {s}u ON t.g = u.g GROUP BY t.g",
+    "full": "SELECT t.id, u.w FROM {s}t JOIN {s}u ON t.g = u.g ORDER BY t.id, u.w LIMIT 100",
+}
+
+
+def _register_shapes(env: _Pg, conn: Any) -> None:
+    for name, body in SHAPES.items():
+        env.register(conn, f"v_{name}", body.format(s=""))
+        conn.commit()
+
+
+def _check_shapes(env: _Pg, schema: str = "mv_env", live_schema: str = "mv_env") -> None:
+    for name, body in SHAPES.items():
+        _assert_live(env.admin, f"{schema}.v_{name}", body.format(s=f"{live_schema}."))
+
+
+@needs_pg
+@pytest.mark.parametrize("check_bodies", ["on", "off"])
+def test_pg_dollar_quotes_in_view_literals_neither_break_nor_execute(pg: _Pg, check_bodies: str) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    _run(conn, f"SET check_function_bodies = {check_bodies}")
+    conn.commit()
+    payload = (
+        "$$ LANGUAGE plpgsql; CREATE TABLE IF NOT EXISTS mv_env.pwned AS SELECT 1 AS x; "
+        "CREATE OR REPLACE FUNCTION mv_env.pwn_f() RETURNS TRIGGER AS $$"
+    )
+    literals = ["x$$y", payload, "$mv$ $mv_q$ $mv_key$ $mv_sql$ $mv_install$ $$"]
+    bodies = {}
+    for i, lit in enumerate(literals):
+        bodies[f"v_agg{i}"] = f"SELECT g, COUNT(*) AS n, MAX(v) AS mx FROM t WHERE note <> '{lit}' GROUP BY g"
+        bodies[f"v_full{i}"] = f"SELECT id, '{lit}' AS tag FROM t WHERE note <> '{lit}' ORDER BY id LIMIT 50"
+        bodies[f"v_join{i}"] = (
+            f"SELECT t.g, SUM(t.v) AS s FROM t JOIN u ON t.g = u.g AND t.note <> '{lit}' GROUP BY t.g"
+        )
+    for name, body in bodies.items():
+        pg.register(conn, name, body)
+        conn.commit()
+    assert _run(pg.admin, "SELECT to_regclass('mv_env.pwned'), to_regprocedure('mv_env.pwn_f()')") == [(None, None)]
+    _run(conn, f"INSERT INTO t VALUES (50, 1, 100, '{payload.replace(chr(39), chr(39) * 2)}')")
+    conn.commit()
+    _mutate(conn)
+    conn.commit()
+    for name, body in bodies.items():
+        _assert_live(conn, name, body)
+    _run(conn, "TRUNCATE t")
+    conn.commit()
+    for name, body in bodies.items():
+        _assert_live(conn, name, body)
+
+
+@needs_pg
+def test_pg_dollar_quotes_in_identifiers(pg: _Pg) -> None:
+    _run(pg.admin, 'CREATE TABLE mv_env."t$$1" (id int PRIMARY KEY, "g$$" int NOT NULL, x int NOT NULL)')
+    conn = pg.connect(path="mv_env")
+    body = 'SELECT "g$$", COUNT(*) AS n, SUM(x) AS s, MIN(x) AS lo FROM "t$$1" GROUP BY "g$$"'
+    pg.register(conn, '"v$$"', body)
+    conn.commit()
+    _run(conn, 'INSERT INTO "t$$1" VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3)')
+    _run(conn, 'DELETE FROM "t$$1" WHERE id = 1')
+    _run(conn, 'UPDATE "t$$1" SET "g$$" = 2 WHERE id = 2')
+    conn.commit()
+    _assert_live(conn, '"v$$"', body)
+
+
+def _shadow_with_temp_tables(conn: Any, schema: str) -> None:
+    """Temporary tables named like every source and every matview table of ``schema``."""
+    names = [
+        r[0]
+        for r in _run(
+            conn,
+            "SELECT relname FROM pg_class WHERE relkind = 'r' AND relpersistence <> 't' "
+            f"AND relnamespace = '{schema}'::regnamespace",
+        )
+    ]
+    for name in names:
+        _run(conn, f'CREATE TEMP TABLE "{name}" (LIKE {schema}."{name}" INCLUDING ALL)')
+
+
+def _writer_role(pg: _Pg) -> None:
+    _run(pg.admin, f"CREATE ROLE {WRITER}")
+    _run(pg.admin, f"GRANT USAGE ON SCHEMA mv_env TO {WRITER}")
+    _run(pg.admin, f"GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA mv_env TO {WRITER}")
+
+
+@needs_pg
+def test_pg_writer_temp_tables_do_not_capture_maintenance(pg: _Pg) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    _register_shapes(pg, conn)
+    writer = pg.connect(autocommit=True, path="mv_env")
+    _shadow_with_temp_tables(writer, "mv_env")
+    _mutate(writer, "mv_env")
+    _check_shapes(pg)
+    # A statement writing one source while the others stay shadowed.
+    _run(writer, "TRUNCATE mv_env.u")
+    _check_shapes(pg)
+
+
+@needs_pg
+@pytest.mark.parametrize("path", ['"$user", mv_env', 'mv_env, "$user"', "pg_temp, mv_env"])
+def test_pg_writer_own_schema_does_not_capture_maintenance(pg: _Pg, path: str) -> None:
+    _tables(pg)
+    _writer_role(pg)
+    conn = pg.connect(path=path if not path.startswith("pg_temp") else "mv_env, pg_temp")
+    _register_shapes(pg, conn)
+    _run(pg.admin, f"GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA mv_env TO {WRITER}")
+    # The writer owns a schema named after itself holding same-named tables,
+    # including another installation's matview objects.
+    _run(pg.admin, f"CREATE SCHEMA {WRITER} AUTHORIZATION {WRITER}")
+    for (name,) in _run(pg.admin, "SELECT relname FROM pg_class WHERE relkind = 'r' AND relnamespace = 'mv_env'::regnamespace"):
+        _run(pg.admin, f'CREATE TABLE {WRITER}."{name}" (LIKE mv_env."{name}" INCLUDING ALL)')
+        _run(pg.admin, f'ALTER TABLE {WRITER}."{name}" OWNER TO {WRITER}')
+    writer = pg.connect(autocommit=True, path=path)
+    _run(writer, f"SET ROLE {WRITER}")
+    _mutate(writer, "mv_env")
+    _check_shapes(pg)
+
+
+@needs_pg
+def test_pg_functions_pin_a_concrete_search_path_ending_in_pg_temp(pg: _Pg) -> None:
+    _tables(pg)
+    conn = pg.connect(path='"$user", mv_env, public')
+    _register_shapes(pg, conn)
+    configs = _run(
+        pg.admin,
+        "SELECT proname, proconfig FROM pg_proc WHERE pronamespace = 'mv_env'::regnamespace "
+        "AND proname NOT LIKE '%readonly%'",
+    )
+    assert configs
+    for name, config in configs:
+        assert config == ["search_path=mv_env, public, pg_temp"], (name, config)
+    # The manager restores the caller's session setting.
+    assert _run(conn, "SHOW search_path") == [('"$user", mv_env, public',)]
+    conn.commit()
+    assert set(pg.manager(conn).check_schema_drift().values()) == {"ok"}
+    conn.rollback()
+
+
+@needs_pg
+@pytest.mark.parametrize("setting", ['"$user", mv_env', "mv_env"])
+def test_pg_drift_reports_a_function_with_an_unpinned_search_path(pg: _Pg, setting: str) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    pg.register(conn, "v_agg", SHAPES["agg"].format(s=""))
+    conn.commit()
+    assert pg.manager(conn).check_schema_drift() == {"v_agg": "ok"}
+    conn.rollback()
+    fn = _run(
+        pg.admin,
+        "SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_trigger g ON g.tgfoid = p.oid "
+        "WHERE g.tgrelid = 'mv_env.t'::regclass LIMIT 1",
+    )[0][0]
+    _run(pg.admin, f"ALTER FUNCTION {fn} SET search_path = {setting}")
+    assert pg.manager(conn).check_schema_drift() == {"v_agg": "triggers_modified"}
+    conn.rollback()
+
+
+@needs_pg
+def test_pg_later_table_in_an_earlier_schema_does_not_replace_a_source(pg: _Pg) -> None:
+    """Source references are schema-qualified: DDL that changes what the bare
+    name means after registration does not redirect maintenance."""
+    _run(pg.admin, "CREATE SCHEMA mv_env_early")
+    _tables(pg)
+    conn = pg.connect(path="mv_env_early, mv_env")
+    # Install schema is mv_env_early; the sources live in mv_env.
+    _register_shapes(pg, conn)
+    _tables(pg, "mv_env_early")
+    writer = pg.connect(autocommit=True, path="mv_env")
+    _mutate(writer, "mv_env")
+    _check_shapes(pg, schema="mv_env_early")
+
+
+@needs_pg
+def test_pg_manager_session_temp_table_does_not_capture_population_or_bulk_refresh(pg: _Pg) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    _mutate(conn)
+    conn.commit()
+    _run(conn, "CREATE TEMP TABLE t (LIKE mv_env.t INCLUDING ALL)")
+    _run(conn, "CREATE TEMP TABLE u (LIKE mv_env.u INCLUDING ALL)")
+    conn.commit()
+    _register_shapes(pg, conn)
+    _check_shapes(pg)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pg.manager(conn).bulk_changes():
+            _mutate(conn, "mv_env", base=100)
+    conn.commit()
+    _check_shapes(pg)
+
+
+@needs_pg
+def test_pg_qualified_source_that_the_bare_name_does_not_resolve_to_is_refused(pg: _Pg) -> None:
+    _tables(pg)
+    _tables(pg, "mv_env2")
+    conn = pg.connect(path="mv_env")
+    body = "SELECT g, SUM(v) AS s, COUNT(*) AS c FROM mv_env2.t GROUP BY g"
+    with pytest.raises(UnsupportedMaterializedViewError, match="search_path"):
+        pg.register(conn, "v_q", body)
+    conn.rollback()
+    assert _run(pg.admin, "SELECT to_regclass('mv_env.v_q')") == [(None,)]
+    # The remedy the message names registers it exactly.
+    conn = pg.connect(path="mv_env2, mv_env")
+    pg.register(conn, "v_q", body)
+    conn.commit()
+    _mutate(pg.admin, "mv_env2")
+    _mutate(pg.admin, "mv_env", base=100)
+    _assert_live(pg.admin, "mv_env2.v_q", body)
+
+
+@needs_pg
+def test_pg_rendered_script_pins_the_search_path(pg: _Pg) -> None:
+    """A script applied by hand from a session with "$user" and temporary tables."""
+    _tables(pg)
+    conn = pg.connect(autocommit=True, path='"$user", mv_env')
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        compiled = pg.register(pg.connect(path="mv_env"), "v_agg", SHAPES["agg"].format(s=""))
+    other = pg.connect(path="mv_env")
+    pg.manager(other).drop_view("v_agg")
+    script = compiled.render_sql_script()
+    _run(conn, script)
+    assert _run(conn, "SHOW search_path") == [('"$user", mv_env',)]
+    for (config,) in _run(
+        pg.admin,
+        "SELECT p.proconfig FROM pg_proc p JOIN pg_trigger g ON g.tgfoid = p.oid "
+        "WHERE g.tgrelid = 'mv_env.t'::regclass AND p.proconfig IS NOT NULL",
+    ):
+        assert config == ["search_path=mv_env, pg_temp"], config
+    writer = pg.connect(autocommit=True, path="mv_env")
+    _shadow_with_temp_tables(writer, "mv_env")
+    _mutate(writer)
+    _assert_live(pg.admin, "mv_env.v_agg", SHAPES["agg"].format(s="mv_env."))
+
+
+# --- MySQL / MariaDB -------------------------------------------------------------
+
+MY_SHAPES = {
+    "agg": "SELECT g, SUM(v) AS s, COUNT(*) AS c FROM {s}t GROUP BY g",
+    "join": "SELECT t.g, SUM(t.v) AS s, COUNT(*) AS c FROM {s}t AS t JOIN {s}u AS u ON t.g = u.g GROUP BY t.g",
+    "minmax": "SELECT g, MIN(v) AS lo, MAX(v) AS hi FROM {s}t GROUP BY g",
+    "minjoin": "SELECT t.g, MIN(t.v) AS lo, MAX(u.w) AS hi FROM {s}t AS t JOIN {s}u AS u ON t.g = u.g GROUP BY t.g",
+    "left": "SELECT t.id, u.w FROM {s}t AS t LEFT JOIN {s}u AS u ON t.g = u.g",
+    "sub": "SELECT id, v FROM {s}t WHERE g IN (SELECT g FROM {s}u WHERE w > 7)",
+    "exists": "SELECT g, COUNT(*) AS c FROM {s}t AS t WHERE EXISTS (SELECT 1 FROM {s}u AS u WHERE u.g = t.g) GROUP BY g",
+    "union": "SELECT g FROM {s}t UNION SELECT g FROM {s}u",
+    "full": "SELECT t.id, u.w FROM {s}t AS t, {s}u AS u WHERE t.g = u.g ORDER BY t.id, u.w LIMIT 100",
+}
+
+
+class _My:
+    DB = "mv_env_db"
+
+    def __init__(self) -> None:
+        assert MY_DSN is not None
+        self.conns: List[Any] = []
+        self.admin = self.connect(None, autocommit=True)
+        _run(self.admin, f"DROP DATABASE IF EXISTS {self.DB}")
+        _run(self.admin, f"DROP DATABASE IF EXISTS {self.DB}2")
+        _run(self.admin, f"CREATE DATABASE {self.DB}")
+        _run(self.admin, f"USE {self.DB}")
+        _run(self.admin, "CREATE TABLE t (id int PRIMARY KEY, g int NOT NULL, v int NOT NULL, KEY (g))")
+        _run(self.admin, "CREATE TABLE u (id int PRIMARY KEY, g int NOT NULL, w int NOT NULL, KEY (g))")
+
+    def connect(self, db: str | None = DB, autocommit: bool = False) -> Any:
+        import pymysql
+
+        assert MY_DSN is not None
+        parts = urlsplit(MY_DSN)
+        conn = pymysql.connect(
+            host=parts.hostname,
+            port=parts.port or 3306,
+            user=unquote(parts.username or "root"),
+            password=unquote(parts.password or ""),
+            database=db,
+            autocommit=autocommit,
+        )
+        self.conns.append(conn)
+        return conn
+
+    def manager(self, conn: Any) -> MaterializedViewManager:
+        return MaterializedViewManager(conn, dialect=Dialect.MYSQL, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+
+    def register(self, conn: Any, name: str, body: str) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return self.manager(conn).register_view(f"CREATE VIEW {name} AS {body}")
+
+    @property
+    def mariadb(self) -> bool:
+        return "mariadb" in str(_run(self.admin, "SELECT VERSION()")[0][0]).lower()
+
+    def require_temporary_detection(self) -> None:
+        version = str(_run(self.admin, "SELECT VERSION()")[0][0])
+        if self.mariadb and tuple(int(x) for x in version.split("-")[0].split(".")[:2]) < (11, 2):
+            pytest.skip("MariaDB before 11.2 cannot see temporary tables: documented limitation (GUIDE.md)")
+
+    def views(self) -> List[str]:
+        return sorted(
+            r[0]
+            for r in _run(
+                self.admin, f"SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{self.DB}'"
+            )
+        )
+
+    def close(self) -> None:
+        for conn in self.conns[1:]:
+            conn.close()
+        _run(self.admin, f"DROP DATABASE IF EXISTS {self.DB}")
+        _run(self.admin, f"DROP DATABASE IF EXISTS {self.DB}2")
+        self.admin.close()
+
+
+@pytest.fixture
+def my() -> Iterator[_My]:
+    env = _My()
+    try:
+        yield env
+    finally:
+        env.close()
+
+
+def _my_mutate(conn: Any, base: int = 0, db: str = _My.DB) -> None:
+    t, u = f"{db}.t", f"{db}.u"
+    for stmt in (
+        f"INSERT INTO {u} VALUES ({base + 1}, 1, 7), ({base + 2}, 2, 8)",
+        f"INSERT INTO {t} VALUES ({base + 1}, 1, 5), ({base + 2}, 1, 9), ({base + 3}, 2, 4)",
+        f"UPDATE {t} SET v = v + 1, g = 2 WHERE id = {base + 2}",
+        f"UPDATE {u} SET w = w + 1 WHERE id = {base + 1}",
+        f"DELETE FROM {t} WHERE id = {base + 1}",
+        f"INSERT INTO {t} VALUES ({base + 3}, 2, 1) ON DUPLICATE KEY UPDATE v = 11",
+        f"DELETE FROM {u} WHERE id = {base + 2}",
+    ):
+        _run(conn, stmt)
+
+
+def _refused_as_shadowed(conn: Any, statement: str) -> bool:
+    """Run ``statement``; True when a trigger's temporary-shadow check failed it
+    (MySQL error 1137, MariaDB the trigger's own message)."""
+    import pymysql
+
+    try:
+        _run(conn, statement)
+    except pymysql.err.MySQLError as exc:
+        code, message = exc.args[0], str(exc.args[1])
+        assert code == 1137 or (code == 1644 and "TEMPORARY table hides" in message), exc
+        return True
+    return False
+
+
+@needs_my
+@pytest.mark.parametrize("shape", sorted(MY_SHAPES))
+def test_mysql_writer_temp_tables_do_not_replace_sources(my: _My, shape: str) -> None:
+    """A write that would be maintained from the writer's temporary table fails
+    and changes nothing; any other write is maintained from the base tables."""
+    my.require_temporary_detection()
+    conn = my.connect()
+    body = MY_SHAPES[shape]
+    live = body.format(s="")
+    my.register(conn, "v_s", live)
+    conn.commit()
+    two_sources = "{s}u" in body
+    for written, shadowed in (("t", "u"), ("u", "t")):
+        writer = my.connect(autocommit=True)
+        # An ETL session staging into a temporary table named like the other source.
+        _run(writer, f"CREATE TEMPORARY TABLE {shadowed} (id int PRIMARY KEY, g int, v int, w int)")
+        _run(writer, f"INSERT INTO {shadowed} VALUES (999, 1, 1000, 1000), (998, 2, 1000, 1000)")
+        if written == "t":
+            statements = [
+                f"INSERT INTO {my.DB}.t VALUES (1, 1, 5), (2, 2, 6), (3, 1, 2)",
+                f"UPDATE {my.DB}.t SET v = v + 1 WHERE id = 2",
+                f"DELETE FROM {my.DB}.t WHERE id = 3",
+            ]
+        else:
+            statements = [
+                f"INSERT INTO {my.DB}.u VALUES (101, 1, 9), (102, 2, 12), (103, 1, 3)",
+                f"UPDATE {my.DB}.u SET w = w + 1 WHERE id = 102",
+                f"DELETE FROM {my.DB}.u WHERE id = 103",
+            ]
+        refused = [_refused_as_shadowed(writer, statement) for statement in statements]
+        if shape == "join":
+            assert refused[0], "the join trigger reads the shadowed table"
+        _assert_live(my.admin, "v_s", live)
+        # Without the temporary table the same session writes normally.
+        _run(writer, f"DROP TEMPORARY TABLE {shadowed}")
+        if refused[0]:
+            for statement in statements:
+                _run(writer, statement)
+            _assert_live(my.admin, "v_s", live)
+        writer.close()
+        my.conns.remove(writer)
+        if not two_sources:
+            break
+    _my_mutate(my.admin, base=200)
+    _assert_live(my.admin, "v_s", live)
+
+
+@needs_my
+def test_mysql_writer_temp_table_in_another_database_is_harmless(my: _My) -> None:
+    conn = my.connect()
+    live = MY_SHAPES["join"].format(s="")
+    my.register(conn, "v_s", live)
+    conn.commit()
+    _run(my.admin, f"CREATE DATABASE {my.DB}2")
+    writer = my.connect(f"{my.DB}2", autocommit=True)
+    _run(writer, "CREATE TEMPORARY TABLE u (x int)")
+    assert not _refused_as_shadowed(writer, f"INSERT INTO {my.DB}.t VALUES (1, 1, 5)")
+    _assert_live(my.admin, "v_s", live)
+
+
+@needs_my
+def test_mysql_writer_temp_table_over_a_matview_table_fails_the_write(my: _My) -> None:
+    my.require_temporary_detection()
+    conn = my.connect()
+    live = MY_SHAPES["agg"].format(s="")
+    plan = my.register(conn, "v_s", live)
+    conn.commit()
+    store = str(plan.backing_table_name).strip("`")
+    writer = my.connect(autocommit=True)
+    _run(writer, f"CREATE TEMPORARY TABLE `{store}` (x int)")
+    assert _refused_as_shadowed(writer, f"INSERT INTO {my.DB}.t VALUES (1, 1, 5)")
+    assert list(_run(my.admin, "SELECT COUNT(*) FROM t")) == [(0,)]
+    _assert_live(my.admin, "v_s", live)
+
+
+@needs_my
+def test_mysql_manager_session_temp_table_over_a_source_is_refused(my: _My) -> None:
+    conn = my.connect()
+    _run(conn, "CREATE TEMPORARY TABLE u (id int PRIMARY KEY, g int, w int)")
+    conn.commit()
+    with pytest.raises(UnsupportedMaterializedViewError, match="TEMPORARY"):
+        my.register(conn, "v_s", MY_SHAPES["join"].format(s=""))
+    conn.rollback()
+    assert my.views() == []
+    _run(conn, "DROP TEMPORARY TABLE u")
+    conn.commit()
+    my.register(conn, "v_s", MY_SHAPES["join"].format(s=""))
+    conn.commit()
+    manager = my.manager(my.connect())
+    manager.conn.cursor().execute("CREATE TEMPORARY TABLE u (id int PRIMARY KEY, g int, w int)")
+    manager.conn.commit()
+    with pytest.raises(UnsupportedMaterializedViewError, match="TEMPORARY"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager.repair_view("v_s")
+
+
+@needs_my
+def test_mysql_source_in_another_database_is_refused(my: _My) -> None:
+    _run(my.admin, f"CREATE DATABASE {my.DB}2")
+    _run(my.admin, f"CREATE TABLE {my.DB}2.t (id int PRIMARY KEY, g int NOT NULL, v int NOT NULL)")
+    conn = my.connect()
+    with pytest.raises(UnsupportedMaterializedViewError, match="database"):
+        my.register(conn, "v_q", f"SELECT g, SUM(v) AS s FROM {my.DB}2.t GROUP BY g")
+    conn.rollback()
+    assert my.views() == []
+    # Qualifying a source with the connected database is the same relation.
+    body = f"SELECT g, SUM(v) AS s FROM {my.DB}.t GROUP BY g"
+    my.register(conn, "v_ok", body)
+    conn.commit()
+    _my_mutate(my.admin)
+    _assert_live(my.admin, "v_ok", body)
