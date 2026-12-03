@@ -894,7 +894,13 @@ transaction that installs it (`--no-populate` omits the population).
 `--incremental-backfill` (with `--batch-size N`) installs the triggers and then
 folds the existing rows in primary-key ranges, committing each batch. A
 watermark in the catalog makes the triggers ignore rows that the backfill has
-not reached yet, so writes can continue during the backfill. View shapes that
+not reached yet, so writes can continue during the backfill. On PostgreSQL, a
+chunk that cannot lock the watermark at once (typically because an open
+transaction wrote a row the backfill has not reached), or that is chosen as a
+deadlock victim, is redone under a `SHARE` lock on the source tables: it waits
+for the open writers, and new writes wait until that chunk commits. A long open
+writer transaction therefore delays new writes too; set `lock_timeout` on the
+backfill session to bound that wait (the chunk is retried). View shapes that
 cannot use primary-key ranges (group-key or offset batches) run the backfill in
 a snapshot (`REPEATABLE READ` on PostgreSQL and MySQL/MariaDB, a savepoint on
 SQLite) instead. While a primary-key-range backfill runs, readers see a
