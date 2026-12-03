@@ -102,7 +102,7 @@ class _Frame:
 
     from_list: bool = False  # a comma at this level starts another relation
     argument_from: bool = False  # EXTRACT(x FROM y) and friends
-    cte: Optional[str] = None  # the CTE this parenthesis defines
+    cte: Optional[str] = None  # the plain-``WITH`` CTE this parenthesis defines
     shadowed: Set[str] = field(default_factory=set)  # CTE names visible here
 
 
@@ -114,6 +114,8 @@ _LIST_END = frozenset(
         "DUPLICATE", "CONFLICT", "BEGIN", "DECLARE",
     }
 )
+# The first of these after a ``WITH`` list begins the statement that follows it.
+_AFTER_WITH_LIST = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"})
 # ``UPDATE`` after these words is a clause, not a statement naming a table.
 _UPDATE_CLAUSE_AFTER = frozenset({"KEY", "DO", "FOR", "ON", "AFTER", "BEFORE", "OR", "NO"})
 
@@ -154,7 +156,7 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
     edits: List[Tuple[int, int, str]] = []
     frames = [_Frame()]
     expect = False
-    words: List[str] = []  # upper-cased keyword (or "") of every token so far
+    words = [_keyword(tok, sql) for tok in tokens]  # upper-cased keyword, or ""
 
     def word_at(i: int) -> str:
         return words[i] if 0 <= i < len(words) else ""
@@ -162,30 +164,48 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
     def type_at(i: int) -> Any:
         return tokens[i].token_type if 0 <= i < len(tokens) else None
 
-    def cte_defined_at(paren: int) -> Tuple[Optional[str], bool]:
-        """(name, recursive) when ``tokens[paren]`` opens ``name [(cols)] AS (``."""
+    def cte_defined_at(paren: int) -> Optional[str]:
+        """The name, when ``tokens[paren]`` opens ``name [(cols)] AS (``."""
         i = paren - 1
         while word_at(i) in ("MATERIALIZED", "NOT"):
             i -= 1
         if word_at(i) != "AS":
-            return None, False
+            return None
         i -= 1
         if type_at(i) == TokenType.R_PAREN:
             while i >= 0 and type_at(i) != TokenType.L_PAREN:
                 i -= 1
             i -= 1
         if i < 1 or not _is_word(tokens[i], sql):
-            return None, False
+            return None
         before = word_at(i - 1)
         if before not in ("WITH", "RECURSIVE") and type_at(i - 1) != TokenType.COMMA:
-            return None, False
-        recursive = any(w == "RECURSIVE" for w in words[:i])
-        return str(tokens[i].text).lower(), recursive
+            return None
+        return str(tokens[i].text).lower()
+
+    def recursive_names(start: int) -> Set[str]:
+        """Every name of the ``WITH RECURSIVE`` list following ``tokens[start]``:
+        each is visible in the whole list, before its own definition too."""
+        found: Set[str] = set()
+        depth = 0
+        for i in range(start + 1, len(tokens)):
+            kind = type_at(i)
+            if kind == TokenType.L_PAREN:
+                name = cte_defined_at(i) if depth == 0 else None
+                if name is not None:
+                    found.add(name)
+                depth += 1
+            elif kind == TokenType.R_PAREN:
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and (kind == TokenType.SEMICOLON or words[i] in _AFTER_WITH_LIST):
+                break
+        return found
 
     for i, tok in enumerate(tokens):
         kind = tok.token_type
-        word = _keyword(tok, sql)
-        words.append(word)
+        word = words[i]
         frame = frames[-1]
         if kind == TokenType.HEREDOC_STRING:
             if word_at(i - 1) in ("AS", "DO", "EXECUTE"):
@@ -198,11 +218,8 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
             expect = False
             continue
         if kind == TokenType.L_PAREN:
-            cte, recursive = cte_defined_at(i)
-            child = _Frame(from_list=expect, argument_from=word_at(i - 1) in _FUNCTIONS_WITH_FROM, cte=cte)
-            if cte is not None and recursive:
-                child.shadowed.add(cte)
-            frames.append(child)
+            argument_from = word_at(i - 1) in _FUNCTIONS_WITH_FROM
+            frames.append(_Frame(from_list=expect, argument_from=argument_from, cte=cte_defined_at(i)))
             continue
         if kind == TokenType.R_PAREN:
             expect = False
@@ -217,6 +234,12 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
             continue
         if kind == TokenType.COMMA:
             expect = frame.from_list
+            continue
+        if word == "WITH" and word_at(i + 1) != "ORDINALITY":
+            # ``FROM (WITH ...`` opens a query, not a parenthesised table list.
+            expect = frame.from_list = False
+            if word_at(i + 1) == "RECURSIVE":
+                frame.shadowed |= recursive_names(i + 1)
             continue
         if expect and word in ("ONLY", "LATERAL", "TABLE", "IGNORE", "LOW_PRIORITY"):
             continue
