@@ -59,6 +59,155 @@ This document tracks all feature goals, architectural improvements, and verified
 - [x] **Schema Drift Detection (`check_schema_drift`), Drift Repair (`repair_view`), and Multi-Dialect CLI DSNs**:
   Add `manager.check_schema_drift()` (`--check-drift`), `manager.repair_view()` (`--repair`), and `postgresql://` / `mysql://` / `mariadb://` / `sqlite:///` DSN connection support in `MaterializedViewManager` and the CLI.
 
+## Repo-wide review 2026-12-03
+
+Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliability and security (`CON-`), engineering (`ENG-`) and CLI user experience (`UX-`). Duplicates are merged under all their ids, at the highest priority given. "IN PROGRESS" marks the batch being fixed now, including items a report rated below P0. `UX-` P3 findings are listed under P2. The engineering report ranks by impact rather than P-level: its live divergence is P0, its first-phase items, top two impact groups and release blockers are P1, the rest P2. Security items are described by class only. Findings were observed at `e1f3aa7`; CI scheduling changed on master afterwards.
+
+### P0
+
+- [ ] **IN PROGRESS: MySQL single-shot populate and bulk refresh under READ COMMITTED lose writes** (CON-F4, CON-F6; MySQL 8.4, MariaDB 11.8 for registration; bulk refresh fails closed on 11.8, 10.11 unverified): concurrent UPDATE/DELETE are lost or deleted groups resurrected. Fix: every repopulating statement runs at a pinned REPEATABLE READ with locking reads; native RC-session tests.
+- [ ] **IN PROGRESS: MySQL registration is not gated while triggers are installed** (CON-F5, CON-F19; MySQL 8.4, MariaDB 11.8): single-shot registration leaves phantom groups or fails with duplicate keys under writes; full-recompute views are doubled, and snapshot-mode and COUNT(DISTINCT) incremental shapes are ungated. Fix: commit a pending, unclaimed catalog row first for every shape and make every trigger a no-op until claimed (or lock sources); hook tests at every boundary per strategy and mode.
+- [ ] **IN PROGRESS: PostgreSQL register and rebuild on REPEATABLE READ or SERIALIZABLE connections miss committed writes** (CON-F7; PG 18): the snapshot predates the base-table lock, on first registration and every rebuild path; drift reports ok. Fix: lock sources first or run lifecycle transactions at READ COMMITTED; native test per isolation level.
+- [ ] **IN PROGRESS: MySQL client loss during single-shot registration is unrecoverable** (CON-F9, report P1; MySQL 8.4, MariaDB 11.8): a wrong reader view is published, orphan triggers keep firing, drift, repair, drop and register cannot recover; a crash during drop can also read as ok. Fix: commit an "installing" catalog row before the first DDL, create the reader view last, let drift verify the reader view and drop clean up by deterministic name.
+- [ ] **IN PROGRESS: incomplete incremental backfill is served as the view** (CON-F10, report P1; PG 18, MySQL 8.4): partial results are readable, indefinitely after a crash, with no reader-side signal. Fix: publish the reader view only after completion, or make it fall back or fail while the catalog says incomplete.
+- [ ] **IN PROGRESS: security, SQL injection class in PostgreSQL generated function bodies** (CON-F1, report P1, P0 for untrusted view or schema text; PG 18): view literals and quoted identifiers are not safely embedded; some valid views are refused and, under some settings, view text runs with the registrant's privileges. Fix: collision-free body quoting in every PG template; fuzz literals and identifiers, also with function-body checking disabled.
+- [ ] **IN PROGRESS: security, maintenance resolves relations through writer-controlled session state** (CON-F8, SEM-F4, report P1; PG 15 and 18, MySQL 8.4, MariaDB 11.8; SQLite unaffected): temporary or per-role-schema objects shadow sources or matview stores, silently corrupting views (also a privilege boundary). Fix: schema- or database-qualify every relation, pin a fixed `search_path` with temporary schemas last, drift-check it, add shadowing-session tests.
+- [ ] **IN PROGRESS: PostgreSQL group and DISTINCT keys keep a value no remaining row has** (SEM-F2, report P1; PG 15 and 18): float signed zero and jsonb numeric spellings are not refreshed. Fix: treat every type whose equality is coarser than its output as spelling-sensitive, derived from the catalog (SEM-D2).
+- [ ] **IN PROGRESS: MariaDB LEFT JOIN group-scoped views duplicate or lose groups under PAD SPACE key matches** (SEM-F19; MariaDB 11.8, not MySQL 8.4): affected-group computation disagrees with the join's collation. Fix: derive affected groups with the join's own semantics; add trailing-blank cases to the MariaDB join differential.
+- [ ] **IN PROGRESS: group keys under case-insensitive collations keep a stale representative** (ENG-SEM-1, UX-F52, SEM-K1; SQLite NOCASE, MySQL and MariaDB default collations): accepted as exact with no diagnostic, diverges after a few statements; SQLite integer/real representatives also differ. Fix: recompute the representative from the group's rows, or refuse with a remedy (binary collation or `LOWER`); permanent regression and case, space and storage-class key variants in the fuzzer. See also the existing "Canonical Group Keys on SQLite" item.
+- [ ] **MySQL/MariaDB TEXT and string expressions are stored as VARCHAR(191)** (SEM-F5; MySQL 8.4, MariaDB 11.8): long strings make base writes fail, or are silently truncated if registered under a non-strict `sql_mode`; result types differ. Fix: never invent lengths, type columns natively, pin a strict `sql_mode` on triggers.
+- [ ] **Heuristic result typing stores wrong types** (SEM-F8, UX-F47; MySQL 8.4, MariaDB 11.8, PG 18): many common functions come back as text, DOUBLE or the wrong integer type (e.g. `DATE(ts)` as VARCHAR), changing MAX and ORDER BY; some valid views fail with raw errors; SUM(DECIMAL) precision metadata differs. Fix: type every stored column with the server's native probe and keep the model only as a fail-closed cross-check (SEM-D3); catalog-wide function sweep. Wider than the existing aggregate-over-expression typing item.
+- [ ] **PostgreSQL select-list set-returning functions are maintained as one row per source row** (SEM-F15; PG 15 and 18): silent wrong counts, or rejected writes on projections. Fix: detect set-returning functions and route to full refresh or refuse; never flatten such derived tables.
+- [ ] **Availability: a join-maintenance trigger shape crashes the MariaDB server on ordinary DML** (SEM-F17; MariaDB 10.11 and 11.8, not 12.3): engine bug reached by matview codegen. Fix: project only join and key columns from row images (or use another shape), add a regression with wide text columns, report upstream.
+- [ ] **`--ignore-limitations` is advertised as the remedy and registers views that diverge** (UX-F41, UX-F48; PG 18 time-dependent windows, MySQL 8.4 FK cascades): drift reports ok, contrary to AGENTS.md. Fix: never let `ignore_limitations` cover result-changing codes (explicit announced opt-in or refusal), suggest real alternatives, and maintain FK cascades.
+
+### P1
+
+Semantics
+
+- [ ] **PostgreSQL float, real and bytea text renderings use the writer's output settings** (SEM-F1; PG 15 and 18): stored values and filters silently diverge. Fix: classify every GUC-dependent output function (also xml) as session-dependent, preferably by allowlist (SEM-D1).
+- [ ] **MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`** (SEM-F6; MySQL 8.4, MariaDB 11.8): projections, keys and WHERE diverge silently. Fix: refuse as session-dependent with a remedy, or apply the function in the reader view.
+- [ ] **Drift reports ok after table swaps and partition maintenance** (SEM-F9, CON-F13; MySQL 8.4, MariaDB 11.8): RENAME swaps leave triggers on the old table; TRUNCATE, DROP and EXCHANGE PARTITION desync silently (EXCHANGE not concluded on MariaDB). Fix: compare each trigger's event table, timing and body and the partition or table identity with the catalog; explicit refused-by-default limitation for partitioned sources; swap tests on all engines.
+- [ ] **`replace()` falls back to an unparsed command** (SEM-F10; SQLite, MySQL 8.4): on SQLite a view registers and then every source write fails; other shapes raise raw errors. Fix: treat any unparsed fallback or parser "unsupported" warning as an explicit refusal and fix REPLACE parsing (SEM-D6).
+- [ ] **SQLite scalar multi-argument `min`/`max` are treated as aggregates** (SEM-F11; SQLite): GROUP BY keys are silently wrong, other uses over-refused. Fix: classify by arity in every analysis.
+- [ ] **Expressions that warn in SELECT but error in strict DML reject base writes** (SEM-F13; MySQL 8.4, MariaDB 11.8; PG has the milder form): division by zero and string conversions block writes. Fix: evaluate with SELECT semantics, or refuse such expressions with a diagnostic, and document the PG case (SEM-D5); much wider than the existing CAST clamping item.
+- [ ] **Full refresh is not exact by construction for table-function and LATERAL columns** (SEM-F16; PG 18, MySQL 8.4): they are stored as text. Fix: native column typing for every strategy (SEM-D3).
+
+Concurrency, reliability and security
+
+- [ ] **Security: privilege model lets base-table writers corrupt or silently disable maintenance** (CON-F3; PG 18, MySQL 8.4, MariaDB 11.8): writers need write access to matview internals, session-controllable maintenance state is not tamper-proof, and drift cannot see the damage. Fix: definer-rights maintenance with a pinned path and revoked internal grants, state only the definer can write, a documented grant model, and data verification (UX-F51).
+- [ ] **PostgreSQL lifecycle DDL waits without `lock_timeout`** (CON-F2; PG 18): one idle transaction stalls all readers and writers (drop) or writers (register, repair) of a source table. Fix: short lock timeout with bounded retry and backoff, weakest locks, a CLI option; document.
+
+CLI and user experience
+
+- [ ] **`--apply` is not atomic and its retry crashes** (UX-F20, UX-F21; SQLite, PG): earlier views and `--schema` stay committed after a refusal; rerunning raises a traceback. Fix: compile everything first, apply in one transaction, make `--schema` idempotent, print per-view outcomes, never show driver tracebacks.
+- [ ] **Invalid view on the target engine causes a traceback and partial apply** (UX-F50; MySQL 8.4): a reserved-word alias passes `diff` and fails on internal DDL. Fix: validate the user's query natively first, quote generated identifiers, name the view in errors.
+- [ ] **Renaming a referenced column breaks every INSERT into the base table** (UX-F38, UX-F56; PG 18, MySQL 8.4): errors name internal aliases only, PG drift says just "drifted". Fix: errors naming matview, view and remedy; a "writes fail" drift state consistent across engines; guard or document DDL gating.
+- [ ] **`--repair` fails opaquely when a view cannot be rebuilt** (UX-F26, UX-F39; SQLite, PG 18): traceback or error without view name, other views repaired silently. Fix: per-view outcome with reason and remedy, non-zero exit.
+- [ ] **MySQL/MariaDB repair needs drop and re-register** (UX-F55; MySQL 8.4): even after an unrelated additive column, with downtime and Python API names in the message. Fix: build under temporary names and swap atomically, or offer explicit allow-downtime repair.
+- [ ] **Drift check gives no reason and flags harmless changes** (UX-F25, UX-F40; SQLite, PG 18): additive columns and compatible widening read as "drifted". Fix: report state, reason, affected objects, whether still maintained and the action; ignore unreferenced additive nullable columns.
+- [ ] **No way to verify a view's data** (UX-F51, UX-F19; MySQL 8.4 and all engines): drift stayed ok on a diverged view and only repair fixes data; repair vocabulary also differs per engine. Fix: a `verify` command comparing exactly with the original query, usable from cron.
+- [ ] **A mistyped SQLite path passes the health check** (UX-F58; SQLite): `--check-drift` and failed `--apply` create the file; an empty result exits 0. Fix: create files only on apply with schema; "no views registered" is an error for drift.
+- [ ] **Generated install scripts yield unmanaged views** (UX-F45; PG 18): no catalog rows, drift reports empty success, drop refuses; schema prerequisites unstated. Fix: emit catalog rows, flag uncataloged matview objects, state prerequisites in the header.
+- [ ] **`drop` removes the user-facing name by default** (UX-F28): application queries break. Fix: offer or default to leaving a plain view; say so in the confirmation.
+- [ ] **MySQL/MariaDB refuse every view by default with a misleading remedy** (UX-F49): the TRUNCATE limitation text says `--ignore-limitations` and cites a Python API, README says accept the code. Fix: one documented CLI opt-in, possibly acknowledged once per database.
+- [ ] **Fallbacks are not always announced** (UX-F16; SQLite, PG 18): LEFT JOIN group-scoped fallbacks are silent at registration. Fix: one line with the lead phrase for every non-algebraic view.
+- [ ] **Python warnings with file paths and source lines leak into CLI output** (UX-F11): format as plain matview notes.
+- [ ] **`diff` and `drop` have no help and are undiscoverable** (UX-F2): use real subparsers and list commands in usage.
+- [ ] **`diff` stops at the first refused view** (UX-F8): report every view with remedies, then exit non-zero.
+- [ ] **`--accept-limitation` applies to the whole invocation** (UX-F10): add per-view opt-in on the CLI or in the view file.
+- [ ] **SQLite float refusals are false or misworded** (UX-F6, UX-F7, SEM-F18; SQLite): integer-only CASE (also on STRICT), rowid, LENGTH, COUNT-derived and STRICT generated columns are refused as floating point; on non-STRICT tables the message claims floats are accumulated. Fix: expression typing in the float classifier; say the column is not type-enforced and lead with the STRICT remedy.
+- [ ] **PostgreSQL `money` sums are falsely refused with a dead-end remedy** (UX-F42; PG 18): the suggested cast is refused too. Fix: maintain SUM(money), or give the correct reason and only the working remedy.
+- [ ] **Printed remedies are refused in turn** (UX-F14, UX-F22; SQLite): NUMERIC/DECIMAL casts do not make values exact there; lossy remedies are listed first. Fix: engine-specific remedies ordered by fidelity, and a test that every printed remedy registers.
+- [ ] **SQLite writer-configuration error cites the internal API** (UX-F23; SQLite): name the required pragma, the table and the reason.
+- [ ] **Recommended indexes are referenced but never printed** (UX-F34; PG 18): print the statements, offer to create them; fix recommendations that duplicate the primary key or omit the group key.
+
+Engineering, test regime and release
+
+- [ ] **The strategy registry does not exist and a new strategy fails open** (ENG-ARCH-1, ENG-ARCH-1b, ENG-DOC-2): selection is a first-match ladder without a cost model; an added enum member silently becomes per-row full refresh with wrong diagnostics, contrary to AGENTS.md and README. Fix now: exhaustive `match` with `assert_never` and diagnostics that raise on unknown members; then a real registry with derived diagnostics, capability matrix and README.
+- [ ] **Semantics-relevant probes fail open** (ENG-ARCH-4; PG, MySQL, MariaDB; code-level, not reproduced): collation and array-type introspection, MariaDB division precision, engine version detection and the MySQL collation setting swallow errors. Fix: refuse or raise.
+- [ ] **PG statement-level maintenance deadlocks often; tests and users only retry** (ENG-CI-4, UX-F37, UX-F54; PG, MySQL; also the CON coverage notes): a required gate failed on master after 50 retries, errors never name matview, view-heavy multi-writer loads lose most throughput, and MySQL READ COMMITTED writers to multi-source views all fail by design. Fix: total lock order on store rows, assert zero deadlocks for covered shapes, hint naming the view with a retry recipe, state the availability limit prominently in GUIDE.
+- [ ] **`lint` is not part of `CI success`** (ENG-CI-2; still true after the CI scheduling change): ruff, actionlint and secret-scan failures never block. Fix: see the existing "Make the `lint` CI job required" item.
+- [ ] **Scheduled-run failures have no tracked owner and CONTRIBUTING misdescribes this** (ENG-CI-3, ENG-DOC-1): Issues are disabled and the reporter does not fail; six consecutive nightly failures went unaddressed. Fix: enable Issues or post to an owned place; correct CONTRIBUTING.
+- [ ] **Relaxed strategies have no verified guarantee** (ENG-TEST-2, ENG-VNC; mostly SQLite and transpiled backends): opted-in columns are only checked for NULL and class, 55% of fuzzer float values in the sampled shard. Fix: declare a verifiable relaxed guarantee and compare exactly where values are exactly summable (the review proposes an error bound for relaxed mode only, to be reconciled with the no-tolerance rule first); remove the leaking global opt-in registry.
+- [ ] **Emulated runs inflate the gate** (ENG-TEST-8): 58% of SQLite-job assertions run transpiled PG/MySQL SQL, twice per PR, duplicating native jobs. Fix: keep a small codegen smoke only.
+- [ ] **Differential views mostly run under overrides** (ENG-TEST-9): 52% of native SQLite views and every transpiled MySQL view; one whole suite never exercises the default contract. Fix: report supported-versus-override per suite with a default-path floor.
+- [ ] **Injected faults survive the generic suites and the gate** (ENG-FI): 8 of 14 are killed by the main fuzzer; storage-class no-op skips, signed zero, INT64_MIN and collation-spelling faults survive all generic suites, some the whole gate. Fix: add those value and DML classes to the fuzzer grammar and require the fault set to die (SEM-D7).
+- [ ] **No licence** (ENG-LIC-1): public repository with no reuse terms, CHANGELOG, SECURITY.md or version. Licence choice is the owner's.
+- [ ] **Not installable or importable** (ENG-PKG-1, UX-F3): no pyproject, console script or version flag. Fix: pyproject with a `matview` entry point and `__version__`.
+
+### P2
+
+Semantics
+
+- [ ] **PostgreSQL MIN/MAX ties keep the first value** (SEM-F3; PG 15 and 18): equal-but-distinct values differ from a sequential-scan live view. Fix: refuse or recompute ties, under one plan-dependence policy.
+- [ ] **MySQL/MariaDB writer `div_precision_increment` freezes division results** (SEM-F7): refuse or derive in the reader view, or pin and document.
+- [ ] **SQLite writer `case_sensitive_like` and function overrides are frozen into views** (SEM-F12; override case not reproduced): pin or verify the setting, or refuse dependent views.
+- [ ] **Tie-dependent windows and ORDER BY/LIMIT are announced as exact** (SEM-F14; PG 18): unlike floats, live results change with plans. Fix: apply the default-refuse, announced opt-in policy when ordering is not unique, or state the exclusion.
+- [ ] **Valid views fail with raw errors instead of diagnosed refusals** (SEM-F18; MySQL, MariaDB, PG, SQLite): NOT IN subqueries, DISTINCT of literals, some string, JSON and negated-boolean expressions, scalar max, SQLite bare columns, an unminimised MySQL grouping error. Fix: support or refuse explicitly, with minimised regressions.
+- [ ] **Design: session dependence is a per-engine deny-list** (SEM-D1): invert to an allowlist of proven session-independent operations.
+- [ ] **Design: equal-but-distinguishable values are patched type by type** (SEM-D2): one catalog-derived predicate per engine and one policy for all plan-dependent results.
+- [ ] **Design: result types come from a reimplemented type system** (SEM-D3): native probing for every column, model as cross-check only.
+- [ ] **Design: generated code runs in an unpinned environment** (SEM-D4): qualify relations, pin path, `sql_mode` and character settings, drift-check them.
+- [ ] **Design: DML-context evaluation differs from the SELECT oracle** (SEM-D5): refuse or reroute expressions whose semantics differ.
+- [ ] **Design: parser degraded modes are accepted** (SEM-D6): reject unknown nodes and round-trip the regenerated SELECT on the engine.
+- [ ] **Design: test generators are narrow where bugs live** (SEM-D7): per-engine function sweep and a hostile-session matrix (shadowing, settings, long TEXT, set-returning functions) in the per-change gate.
+
+Concurrency, reliability and security
+
+- [ ] **MySQL names containing backticks are falsely refused** (CON-F11; MySQL 8.4): fix identifier unescaping.
+- [ ] **MySQL privilege and definer prerequisites are undocumented** (CON-F12; MySQL 8.4): losing the registering account breaks all writes and reads while drift says ok. Fix: document grants, support a service definer, drift-check it.
+- [ ] **Security: MySQL/MariaDB credential handling in the CLI** (CON-F14): only an exposure-prone way to pass passwords, and raw driver tracebacks. Fix: environment, file and option-file sources, redaction.
+- [ ] **PostgreSQL RR/SERIALIZABLE writers consume about one MultiXact per commit** (CON-F15; PG 18): fence once per transaction or compare a generation number without a row lock.
+- [ ] **PostgreSQL `apply_schema_ddl()` commits DDL before a refused re-sync** (CON-F16; PG 18): an invalid view stays published and maintained. Fix: one transaction on PG; disable the reader view after a post-commit refusal on MySQL.
+- [ ] **Security: injection class through the object-prefix option** (CON-F17; PG 18): the option is not validated as an identifier. Fix: strict validation and length budget, quote derived names.
+- [ ] **Introspection depends on the connection's class name** (CON-F18; PG 18, MariaDB 11.8): wrapped connections report healthy views as drifted and can trigger rebuilds or refusals; the paths disagree on collation. Fix: one catalog-based path, canonical types, cross-client drift test.
+- [ ] **Unverified suspicions and untested conditions** (CON coverage notes): read-committed bulk refresh on MariaDB 10.11; engine upgrades and ICU/glibc collation changes not detected by signature or drift; Galera or Group Replication named locks; statement-based replication; PG failover, two-phase commit and transaction pooling; server crash mid-DDL or populate; very large statements; SQLite multi-process writers. Fix: reproduce, then fix or document.
+- [ ] **Root causes to fix once** (CON summary): gate MySQL registration for every strategy; pin isolation and lock before snapshot for every repopulation; trust nothing writer-controlled; lock timeouts plus a recorded installing state.
+- [ ] **Review gaps still open** (SEM coverage notes): backfill and replacement correctness, `bulk_changes()` semantics, untested engine versions and drivers, relaxed opt-ins and CLI paths, partitioned and exotic key types, wider random query grammar.
+
+CLI and user experience
+
+- [ ] **Documented install pulls test dependencies; dependencies are unbounded** (UX-F1, ENG-PKG-2): split runtime, driver extras and dev requirements; bound sqlglot and lock CI versions.
+- [ ] **No `status` or `list` command** (UX-F3): list views with strategy and health.
+- [ ] **Inconsistent command surface** (UX-F4, UX-F5): subcommands mixed with flags, duplicate dialect and diff knobs, jargon help without examples. Fix: `plan`, `apply`, `status`, `verify`, `repair`, `drop`, `uninstall`, `explain`, `script` subcommands with one dialect flag and an examples epilog.
+- [ ] **Refusals are long and use three formats** (UX-F9, UX-F43, UX-F46): Python spellings, irrelevant remedies, "WARNING" on exit 2, `--strict` stops at the first view. Fix: one format with code, one sentence and literal fix; `explain CODE` for rationale; list all views.
+- [ ] **Relaxed-float diagnostics are repeated and wrong** (UX-F12, UX-F13): printed up to five times with a false fallback reason and notes for strategies not chosen. Fix: derive from the actual decision, print once.
+- [ ] **Accepted MySQL limitations print raw warnings without the lead phrase** (UX-F53): use the relaxed-result phrase, once.
+- [ ] **Lead phrases read as internal assertions and are applied unevenly** (UX diagnostics verdict): keep them as a stable tag but lead with view, consequence and only the current engine's cost; use them for every fallback, override and repair.
+- [ ] **One strategy has three names** (UX-F15, ENG-ARCH-5): enum values, display names, "Tier N" and mode strings disagree; one enum member is unused. Fix: one user-facing vocabulary from the registry.
+- [ ] **`--apply` dumps the whole install script** (UX-F17, UX-F35): print a per-view summary; script only on request.
+- [ ] **Plan, drop and unchanged-view output is noise** (UX-F18, UX-F31, UX-F36, UX-F62): collapse object names to counts and unchanged views to one line unless verbose.
+- [ ] **`--check-drift` recompiles and reprints registration warnings** (UX-F24): print states only.
+- [ ] **Invalid views keep serving the old definition without saying so** (UX-F27; SQLite): state it in drift output.
+- [ ] **`drop` argument handling** (UX-F29): repeated `--view` silently drops only the last and means a name, unlike elsewhere. Fix: positional names, reject repeats.
+- [ ] **No uninstall** (UX-F30; all engines): the catalog stays after the last drop. Fix: `uninstall` with dry run and confirmation.
+- [ ] **`diff` and generation without apply write to the database** (UX-F33, ENG-ARCH-6; PG, SQLite): catalog table or empty file created. Fix: read-only commands never write.
+- [ ] **`diff --prune-removed` shows drops that apply never performs** (UX-F59): execute with confirmation or relabel.
+- [ ] **Bare invocation prints an error instead of usage** (UX-F60).
+- [ ] **README quick-start output runs two results together** (UX-F61): label them.
+- [ ] **Keep what works** (UX-F32, UX-F44, UX-F57, ENG-TEST-7, ENG-DOC-4): the one-sentence refusal with a literal fix is the model, the PG DECIMAL remedy and MySQL re-registration were exact, the main oracle is independent and README examples are executed.
+
+Engineering, test regime and CI
+
+- [ ] **God object and no layering** (ENG-ARCH-2, ENG-ARCH-3): a 19-class mixin compiler, very long functions and a 21-module import cycle. Fix: per-dialect emitters, strategy classes, an enforced layered import graph, split the manager.
+- [ ] **SQL is generated by three mechanisms** (ENG-ARCH-7): move f-string generation to typed sqlglot expressions.
+- [ ] **Declared types, nullability and STRICT do not prune codegen** (ENG-GEN-1; SQLite): large unreachable guard paths make triggers unreviewable and cost microseconds per row.
+- [ ] **Dead code and unused imports** (ENG-DEAD-1): delete unreferenced methods and stubs; enable F401.
+- [ ] **Dead tolerance machinery contradicts the exactness rule** (ENG-TEST-1): delete it and the tests that only exercise Python float arithmetic.
+- [ ] **Mutation catalogue pins regressions rather than measuring sensitivity** (ENG-TEST-3): replace with semantic fault classes run nightly against generic suites; keep targeted tests as tests.
+- [ ] **About 200 tests police configuration text** (ENG-TEST-4): derive CI, Makefile and presubmit task lists from one source.
+- [ ] **No single test runner** (ENG-TEST-5): pytest silently skips the core differential suites. Fix: collect everything with engine and speed markers, record durations, shard by them.
+- [ ] **Flaky timing in gating tests** (ENG-TEST-6): a CPU-time assertion, sleep and timer synchronisation, retry loops hiding deadlock rates. Fix: events and barriers, assert lock-order properties.
+- [ ] **Gate cost and shape** (ENG-CI-1, ENG-TEST-0, ENG-CI-8): pre-change runs took 11 to 84 minutes against a 15-minute job budget that never fails; one 227 s task set the SQLite critical path; a third of runs were cancelled and 9% rerun. Fix: re-measure, split long tasks, enforce budgets, toward sub-minute.
+- [ ] **Gaps left by the CI scheduling change** (ENG-CI-7): lint still not gating, the mutation job runs on both Python cells, more concurrent jobs per PR, critical path about 11 minutes. Fix: one mutation cell, prebuilt server data images, cached environments.
+- [ ] **Hand-kept CI task lists and uncached installs** (ENG-CI-6): three sources of truth and, at review time, plain pip without an environment cache. Fix: derive lists, cache; check that docs-only classification matches which docs tests read.
+- [ ] **Ruleset allows non-rebase merge methods** (ENG-CI-5; latent): constrain to rebase.
+- [ ] **Dockerfile swallows driver install failures** (ENG-PKG-3): remove the fallthroughs and unneeded build packages.
+- [ ] **Repository hygiene** (ENG-REPO-1): review notes and many modules at the root, stale remote branches unverified for patch equivalence.
+- [ ] **Design evidence is not in the repository** (ENG-DOC-3): commit the cited benchmark and probe scripts or drop the claims.
+- [ ] **TODO.md is not a priority list** (ENG-DOC-5): trim to open items with a short real P0 list and move completed items to history.
+
 ## P0 — Test Correctness & Coverage Gaps
 
 - [x] **PostgreSQL full refresh ran a cached plan** (2026-12-01, pre-existing on master; found diagnosing #255's PG15 flake): the tier-3 trigger ran `INSERT ... SELECT <original query>` as a static PL/pgSQL statement, so the session's first refresh fixed the plan; after `SET enable_hashagg = off` (or another planner setting) the next write refreshed an unordered `STRING_AGG`/`ARRAY_AGG` through the old HashAggregate while the live view used a GroupAggregate. Fixed: the refresh runs through `EXECUTE` (planned at every refresh); regression `test_unrecognized_aggregates.PostgresUnrecognizedAggregateTests.test_full_refresh_follows_the_sessions_planner_settings` (fails without the fix on PG15 and PG18).
