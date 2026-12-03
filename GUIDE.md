@@ -915,7 +915,11 @@ make little progress until the backfill ends (run it while they are idle, or
 use `READ COMMITTED` writers). View shapes that
 cannot use primary-key ranges (group-key or offset batches) run the backfill in
 a snapshot (`REPEATABLE READ` on PostgreSQL and MySQL/MariaDB, a savepoint on
-SQLite) instead. While a primary-key-range backfill runs, readers see a
+SQLite) instead; writers to the source tables wait for it (on MySQL/MariaDB
+through shared row locks, see [Concurrency notes](#concurrency-notes)).
+Lifecycle transactions on PostgreSQL run at `READ COMMITTED` whatever the
+session's level, so a population always reads every write committed before its
+trigger DDL locked the source tables. While a primary-key-range backfill runs, readers see a
 partially populated view.
 
 ```sql file=readings.sql
@@ -1297,6 +1301,21 @@ observe depends on the engine:
     writers, about 300 commits: 15 retryable `1213` deadlocks), in exchange for
     never reading a stale pre-lock statement snapshot (which would silently
     leave a stale minimum/maximum).
+  - Registration, rebuild (`--repair` "rebuilt", schema re-sync) and
+    `bulk_changes()` refreshes repopulate the same way: the catalog row is
+    committed first as pending (so an interrupted registration is reported by
+    `--check-drift` and finished by `--repair` or removed by the `drop` command), then the
+    triggers are created, then the store is emptied and repopulated in one
+    transaction-local `REPEATABLE READ` transaction holding those shared locks.
+    Writers to the view's source tables wait while it repopulates; whatever
+    the triggers applied before it is discarded, so a write committed at any
+    point of the registration is counted exactly once, whatever the session's
+    isolation level. Shapes that cannot fold primary-key ranges (and every
+    single-shot registration) therefore populate in one locked transaction
+    also with `--incremental-backfill`. A `bulk_changes()` block on a
+    `READ COMMITTED` / `READ UNCOMMITTED` session runs at `REPEATABLE READ`
+    (transaction-local; `SERIALIZABLE` is kept), because the refresh needs gap
+    locks.
   - Applications must retry transient InnoDB lock/snapshot errors (`1213`,
     `1205`, and `1020` `ER_CHECKREAD` under MariaDB 11.6+
     `innodb_snapshot_isolation=ON`).

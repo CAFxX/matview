@@ -27,6 +27,7 @@ REGRESSION_TESTS = \
 	test_sqlite_writer_connections.py \
 	test_registration_replacement.py \
 	test_registration_lifecycle.py \
+	test_registration_concurrent_writers.py \
 	test_bulk_changes_safety.py \
 	test_oracle_adversarial_boundaries.py \
 	test_sqlite_exact_float_aggregates.py \

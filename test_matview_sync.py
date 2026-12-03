@@ -8363,10 +8363,10 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             ),
             (
                 Dialect.MYSQL,
-                "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
+                "START TRANSACTION;",
                 [
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
-                    "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
+                    "START TRANSACTION;",
                 ],
             ),
             (
@@ -8381,6 +8381,9 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                     failing_conn = FailingConnection(fail_on)
                     manager.conn = failing_conn
                     manager.dialect = dialect
+                    # The MySQL lock probes are derived from the schema before
+                    # the snapshot starts; this test is about the snapshot.
+                    manager._mysql_lock_probe_stmts = lambda *_a, **_k: []
                     with self.assertRaisesRegex(
                         RuntimeError,
                         f"Unable to establish snapshot isolation for {dialect.value} backfill",

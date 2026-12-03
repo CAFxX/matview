@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Named
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
+from sqlglot import TokenType as SQLGlotTokenType
 from sqlalchemy.engine import Connection as _SAConnection, Engine as _SAEngine
 
 from .compiler import IncrementalViewCompiler
@@ -894,10 +895,22 @@ class MaterializedViewManager:
         the reads writer triggers make, so writers are never blocked by it.
         No-op on other engines (SQLite serializes writers; MySQL/MariaDB uses
         a locking catalog read in bulk_changes()) and when no catalog exists.
+
+        Called on an idle connection it opens the lifecycle transaction, and
+        pins it to READ COMMITTED first: lifecycle transactions populate
+        stores after their trigger DDL has locked the base tables, which is
+        exact only if the populating statement takes a fresh snapshot. On a
+        REPEATABLE READ or SERIALIZABLE session the snapshot would be fixed by
+        the transaction's first query (this catalog probe), before those
+        locks, and writes committed in between would be neither read by the
+        population nor applied by a trigger. Transactions that need a
+        snapshot (incremental backfill) set their own isolation level.
         """
         if self.dialect != Dialect.POSTGRES:
             return
         with self._cursor() as cur:
+            if dbapi_transaction_state(self.conn) is False:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             cur.execute("SELECT to_regclass(%s)", (self.catalog_table,))
             row = cur.fetchone()
             if row and row[0] is not None:
@@ -1774,6 +1787,14 @@ class MaterializedViewManager:
                 )
             return total_b
 
+        # MySQL/MariaDB snapshot mode is a locked repopulation (see below).
+        # The probes are built first: their metadata reads end the read
+        # transaction they open.
+        mysql_lock_stmts = (
+            self._mysql_lock_probe_stmts(plan)
+            if snapshot_isolation and self.dialect == Dialect.MYSQL
+            else []
+        )
         cur = self.conn.cursor()
         snapshot_started = False
         self._backfill_watermark_claimed = False
@@ -1787,8 +1808,13 @@ class MaterializedViewManager:
                     elif self.dialect == Dialect.MYSQL:
                         if dbapi_transaction_state(self.conn) is True:
                             self._rollback()
+                        # Exactness comes from the lock probes below (every
+                        # writer committed before them or waits for this
+                        # transaction) and from emptying the store; starting
+                        # the consistent snapshot only at the first plain read,
+                        # after the probes, is defence in depth.
                         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
-                        cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT;")
+                        cur.execute("START TRANSACTION;")
                     elif self.dialect == Dialect.SQLITE:
                         self._savepoint_create(cur, "__mv_backfill_snap")
                     else:
@@ -1815,14 +1841,39 @@ class MaterializedViewManager:
                         cur.execute(
                             f"LOCK TABLE {', '.join(pg_lock_targets)} IN SHARE MODE;"
                         )
+                elif self.dialect == Dialect.MYSQL:
+                    # MySQL/MariaDB DDL commits, so the maintenance triggers
+                    # existed (and maintained the store from every write
+                    # committed since) before this transaction. A snapshot
+                    # backfill on top of that store double-counts or resurrects
+                    # those writes. Instead: shared next-key locks on every
+                    # base table first (each writer, also an in-flight one,
+                    # commits before or waits until this transaction commits,
+                    # as in repair_view), then the snapshot and an emptied
+                    # store, which the backfill fills from scratch.
+                    self._run_lock_probes(cur, mysql_lock_stmts)
 
             # Fail closed before folding anything: a claimed or completed
             # watermark means another backfill is running, an earlier one was
             # interrupted, or the view is already populated; folding again
             # would double-count.
+            # A MySQL/MariaDB snapshot backfill empties the store next, so it
+            # reads the watermark with a locking read: a concurrent claim
+            # (another snapshot backfill, uncommitted) is waited for and then
+            # seen, instead of clearing that backfill's rows (which MariaDB's
+            # snapshot isolation reports as 1020). A locking read takes no
+            # consistent snapshot.
             self._refuse_unless_backfill_unclaimed(
-                self._catalog_entry(cur, plan.view_name), plan.view_name
+                self._catalog_entry(
+                    cur, plan.view_name,
+                    for_update=snapshot_isolation and self.dialect == Dialect.MYSQL,
+                ),
+                plan.view_name,
             )
+            if snapshot_isolation and self.dialect == Dialect.MYSQL:
+                # Unclaimed: the store holds only what triggers applied since
+                # they were created, all of which the backfill re-reads.
+                self._clear_view_contents(cur, plan)
             if snapshot_isolation and self.dialect == Dialect.SQLITE:
                 # Upgrade the savepoint to a RESERVED write lock before reading
                 # base tables so no concurrent writer can interleave.
@@ -1918,11 +1969,11 @@ class MaterializedViewManager:
         if view_name:
             self._best_effort_reset_backfill_watermark(view_name)
 
-    def _catalog_entry(self, cur: Any, view_name: str) -> Optional[Dict[str, Any]]:
+    def _catalog_entry(self, cur: Any, view_name: str, for_update: bool = False) -> Optional[Dict[str, Any]]:
         self._execute_param(
             cur,
             f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active "
-            f"FROM {self.catalog_table} WHERE view_name = ?",
+            f"FROM {self.catalog_table} WHERE view_name = ?" + (" FOR UPDATE" if for_update else ""),
             (view_name,),
         )
         row = cur.fetchone()
@@ -2411,7 +2462,7 @@ class MaterializedViewManager:
                     else None
                 ),
             )
-            for s in plan.initial_populate_sqls:
+            for s in plan.get_populate_statements(incremental_backfill=False):
                 cur.execute(s)
             if snapshot_isolation and self.dialect == Dialect.SQLITE:
                 self._savepoint_release(cur, "__mv_backfill_snap")
@@ -2608,7 +2659,7 @@ class MaterializedViewManager:
                 else None
             ),
         )
-        for s in plan.initial_populate_sqls:
+        for s in plan.get_populate_statements(incremental_backfill=False):
             cur.execute(s)
         if snapshot_isolation and self.dialect == Dialect.SQLITE:
             cur.execute("RELEASE SAVEPOINT __mv_backfill_snap;")
@@ -2852,6 +2903,11 @@ class MaterializedViewManager:
         compiled_plan: Optional[MaterializedViewPlan] = None,
         accept_limitations: Optional[Sequence[str]] = None,
     ) -> MaterializedViewPlan:
+        if self.dialect == Dialect.POSTGRES and dbapi_transaction_state(self.conn) is False:
+            # A later view of a multi-view call (the previous one committed):
+            # open its transaction pinned to READ COMMITTED (see
+            # _lock_catalog_for_change).
+            self._lock_catalog_for_change()
         catalog = self.get_catalog()
         if compiled_plan is not None:
             plan = compiled_plan
@@ -2905,6 +2961,19 @@ class MaterializedViewManager:
         with self._cursor() as cur:
             created_objects: List[Tuple[str, str]] = []
             catalog_inserted = False
+            # MySQL/MariaDB: every DDL statement commits, so the registration
+            # cannot be one transaction. Its catalog row is committed first,
+            # as pending (NULL, NULL, backfill_active=1): an interrupted
+            # registration (error, lost connection, killed client) stays
+            # recorded, reported by check_schema_drift() and finished or
+            # removed by repair_view() / force_rebuild / drop_view(), and
+            # watermark-gated triggers skip all work until the population
+            # claims it. The population then runs under shared locks on the
+            # base tables (backfill_incrementally's MySQL snapshot mode) and
+            # rebuilds the store from scratch, discarding whatever the
+            # triggers applied before it, so a write committed at any point
+            # of the registration is counted exactly once.
+            mysql_pending_first = self.dialect == Dialect.MYSQL
             try:
                 # sqlite3 does not open a transaction for DDL, so without an
                 # explicit reservation every CREATE commits on its own and an
@@ -2913,16 +2982,8 @@ class MaterializedViewManager:
                 # tables: its row is then applied by the trigger and again by
                 # the population.
                 self._reserve_sqlite_writer(cur)
-                if existing and atomic_replacement:
-                    self._drop_registered_objects(cur, plan.view_name, existing)
-                for stmt in plan.create_structure_statements():
-                    obj = _extract_created_object(stmt)
-                    cur.execute(stmt)
-                    if obj:
-                        created_objects.append(obj)
-
                 stored_view_sql = self._serialize_view_sql_with_indexes(plan)
-                pending_backfill = (not populate) or incremental_backfill
+                pending_backfill = (not populate) or incremental_backfill or mysql_pending_first
                 init_cursor = None if pending_backfill else self._COMPLETED_MARKER_PK
                 init_max = None if pending_backfill else self._COMPLETED_MARKER_PK
                 init_active = 1 if pending_backfill else 0
@@ -2959,14 +3020,17 @@ class MaterializedViewManager:
                         parts_json,
                     )
 
-                # On MySQL/MariaDB, CREATE TRIGGER commits implicitly. Insert and
-                # commit the pending-backfill catalog row (NULL, NULL, active=1)
-                # BEFORE installing triggers so triggers gate every write from the
-                # very first microsecond they exist (no ungated double-count window).
-                if self.dialect == Dialect.MYSQL and pending_backfill:
+                if existing and atomic_replacement:
+                    self._drop_registered_objects(cur, plan.view_name, existing)
+                if mysql_pending_first:
                     self._execute_param(cur, catalog_insert_sql, _make_catalog_params(None))
                     catalog_inserted = True
                     self._commit()
+                for stmt in plan.create_structure_statements():
+                    obj = _extract_created_object(stmt)
+                    cur.execute(stmt)
+                    if obj:
+                        created_objects.append(obj)
 
                 for stmt in plan.trigger_ddls:
                     obj = _extract_created_object(stmt)
@@ -2994,19 +3058,25 @@ class MaterializedViewManager:
                     catalog_inserted = True
 
                 if populate:
-                    if incremental_backfill:
+                    if incremental_backfill or mysql_pending_first:
                         self._commit()
                         use_snap = not (
-                            plan.incremental_backfill_spec
+                            incremental_backfill
+                            and plan.incremental_backfill_spec
                             and plan.incremental_backfill_spec.mode == "pk_range_fold"
                             and plan.has_watermark_triggers
                         )
-                        self.backfill_incrementally(
-                            plan,
-                            batch_size=batch_size,
-                            on_progress=on_progress,
-                            snapshot_isolation=use_snap,
-                        )
+                        if self.dialect == Dialect.MYSQL and use_snap:
+                            self._mysql_locked_population(
+                                plan, batch_size if incremental_backfill else 0, on_progress
+                            )
+                        else:
+                            self.backfill_incrementally(
+                                plan,
+                                batch_size=batch_size,
+                                on_progress=on_progress,
+                                snapshot_isolation=use_snap,
+                            )
                     else:
                         for stmt in plan.get_populate_statements(incremental_backfill=False):
                             cur.execute(stmt)
@@ -3039,18 +3109,8 @@ class MaterializedViewManager:
                         except Exception:
                             still_owned_by_us = False
                     if still_owned_by_us:
-                        if catalog_inserted:
-                            try:
-                                self._execute_param(
-                                    cur,
-                                    f"DELETE FROM {self.catalog_table} "
-                                    f"WHERE view_name = ? AND backfill_cursor_pk IS NULL "
-                                    f"AND signature_hash = ?",
-                                    (plan.view_name, sig),
-                                )
-                                self._commit()
-                            except Exception:
-                                pass
+                        # Objects first, the catalog row last: if this cleanup
+                        # is interrupted too, the row still records them.
                         for kind, name in reversed(created_objects):
                             try:
                                 if kind == "trigger":
@@ -3061,9 +3121,54 @@ class MaterializedViewManager:
                                     cur.execute(build_drop_sql("TABLE", name, dialect=self.dialect, allow_qualified=False))
                             except Exception:
                                 pass
+                        if catalog_inserted:
+                            try:
+                                self._execute_param(
+                                    cur,
+                                    f"DELETE FROM {self.catalog_table} "
+                                    f"WHERE view_name = ? AND backfill_cursor_pk IS NULL "
+                                    f"AND signature_hash = ?",
+                                    (plan.view_name, sig),
+                                )
+                            except Exception:
+                                pass
                         self._commit()
                 raise
         return plan
+
+    def _mysql_locked_population(
+        self,
+        plan: MaterializedViewPlan,
+        batch_size: int,
+        on_progress: Optional[Callable[[int, int], None]],
+    ) -> None:
+        """Populate a pending MySQL/MariaDB view under shared locks on its base tables.
+
+        One transaction (``backfill_incrementally``'s MySQL snapshot mode,
+        batched only when ``batch_size`` > 0). A deadlock, lock-wait timeout or
+        snapshot conflict with a concurrent writer rolls it back whole,
+        leaving the view pending, and it is re-run from scratch (bounded, as in
+        repair_view); then the engine error propagates.
+        """
+        attempt = 0
+        while True:
+            try:
+                self.backfill_incrementally(
+                    plan, batch_size=batch_size, on_progress=on_progress, snapshot_isolation=True
+                )
+                return
+            except BackfillInterruptedError:
+                raise
+            except Exception as exc:
+                if attempt >= self._BACKFILL_TRANSIENT_RETRIES or not (
+                    self._is_transient_lock_error(exc)
+                    or self._is_lock_timeout_error(exc)
+                    or self._is_concurrent_group_insert_error(exc)
+                    or self._is_snapshot_row_changed_error(exc)
+                ):
+                    raise
+            attempt += 1
+            self._backfill_sleep(self._backfill_retry_delay(attempt))
 
     @_manager_owned_operation("register_view")
     def register_view(
@@ -4413,19 +4518,57 @@ class MaterializedViewManager:
                 results[v_name] = "repaired"
         return results
 
-    def _mysql_current_database(self) -> Optional[str]:
-        """The connection's default database (``None`` if unknown)."""
+    def _mysql_current_database(self, end_read: bool = True) -> Optional[str]:
+        """The connection's default database (``None`` if unknown).
+
+        ``end_read=False`` keeps the connection's transaction open (the caller owns it)."""
         try:
             with self._cursor() as cur:
                 cur.execute("SELECT DATABASE();")
                 row = cur.fetchone()
-            self._rollback()
+            if end_read:
+                self._rollback()
         except Exception:
-            self._rollback()
+            if end_read:
+                self._rollback()
             return None
         return str(row[0]) if row and row[0] else None
 
-    def _mysql_foreign_table_keys(self, db: str, table: str) -> Optional[TableSchema]:
+    def _mysql_lock_probe_stmts(
+        self, plan: Any, schemas: Optional[Dict[str, TableSchema]] = None, end_read: bool = True
+    ) -> List[str]:
+        """The shared-lock probes that serialize a repopulation with every writer of ``plan``'s
+        base tables (see ``_mysql_base_table_lock_stmts``); run them first in a transaction-local
+        REPEATABLE READ (or SERIALIZABLE) transaction. ``end_read=False``: inside the caller's
+        transaction (the metadata reads do not end it)."""
+        if schemas is None:
+            schemas = self.fetch_schema()
+        return _mysql_base_table_lock_stmts(
+            plan,
+            schemas=schemas,
+            object_prefix=self.object_prefix,
+            current_db=self._mysql_current_database(end_read=end_read),
+            foreign_schema=lambda db, table: self._mysql_foreign_table_keys(db, table, end_read=end_read),
+        )
+
+    @staticmethod
+    def _run_lock_probes(cur: Any, stmts: Sequence[str]) -> None:
+        for lock_sql in stmts:
+            cur.execute(lock_sql)
+            if callable(getattr(cur, "fetchall", None)):
+                cur.fetchall()
+
+    def _clear_view_contents(self, cur: Any, plan: Any) -> None:
+        """Empty one view's store and auxiliary tables (re-seeding the auxiliary rows)."""
+        for aux_t in plan.auxiliary_table_names:
+            cur.execute(f"DELETE FROM {aux_t};")
+        for aux_ddl in plan.auxiliary_table_ddls:
+            tokens = sqlglot.tokenize(aux_ddl, read=_sqlglot_dialect(self.dialect))
+            if tokens and tokens[0].token_type == SQLGlotTokenType.INSERT:
+                cur.execute(aux_ddl)
+        cur.execute(f"DELETE FROM {plan.backing_table_name};")
+
+    def _mysql_foreign_table_keys(self, db: str, table: str, end_read: bool = True) -> Optional[TableSchema]:
         """Primary key and column names of ``db.table`` (a table of another database) from the
         information schema, ``None`` when the table or its keys cannot be read."""
         try:
@@ -4445,9 +4588,11 @@ class MaterializedViewManager:
                     (db, table),
                 )
                 cols = [str(r[0]) for r in cur.fetchall()]
-            self._rollback()
+            if end_read:
+                self._rollback()
         except Exception:
-            self._rollback()
+            if end_read:
+                self._rollback()
             return None
         if not cols:
             return None
@@ -4482,18 +4627,8 @@ class MaterializedViewManager:
             if self.dialect == Dialect.POSTGRES
             else []
         )
-        if self.dialect == Dialect.MYSQL and schemas is None:
-            schemas = self.fetch_schema()
         mysql_lock_stmts = (
-            _mysql_base_table_lock_stmts(
-                plan,
-                schemas=schemas,
-                object_prefix=self.object_prefix,
-                current_db=self._mysql_current_database(),
-                foreign_schema=self._mysql_foreign_table_keys,
-            )
-            if self.dialect == Dialect.MYSQL
-            else []
+            self._mysql_lock_probe_stmts(plan, schemas) if self.dialect == Dialect.MYSQL else []
         )
         attempt = 0
         while True:
@@ -4549,17 +4684,8 @@ class MaterializedViewManager:
                             f"WHERE view_name = ?",
                             (self._COMPLETED_MARKER_PK, self._COMPLETED_MARKER_PK, v_name),
                         )
-                    if self.dialect == Dialect.MYSQL and mysql_lock_stmts:
-                        for lock_sql in mysql_lock_stmts:
-                            cur.execute(lock_sql)
-                            if callable(getattr(cur, "fetchall", None)):
-                                cur.fetchall()
-                    for aux_t in plan.auxiliary_table_names:
-                        cur.execute(f"DELETE FROM {aux_t};")
-                    for aux_ddl in plan.auxiliary_table_ddls:
-                        if aux_ddl.lstrip().upper().startswith("INSERT "):
-                            cur.execute(aux_ddl)
-                    cur.execute(f"DELETE FROM {plan.backing_table_name};")
+                    self._run_lock_probes(cur, mysql_lock_stmts)
+                    self._clear_view_contents(cur, plan)
                     for stmt in plan.get_populate_statements(incremental_backfill=False):
                         cur.execute(stmt)
                     self._commit()
@@ -4706,10 +4832,37 @@ class MaterializedViewManager:
             # suspended: no other connection can write unmaintained rows.
             cur.execute("BEGIN IMMEDIATE;")
         elif self.dialect == Dialect.MYSQL:
+            # The refresh serializes with concurrent writers through locking
+            # reads (shared next-key locks on the base tables, see
+            # _bulk_refresh), which READ COMMITTED / READ UNCOMMITTED do not
+            # take on gaps: a writer could then insert a row the refresh reads
+            # from a stale snapshot while its trigger maintains the store
+            # (lost or resurrected changes). Such a session runs the block's
+            # transaction at REPEATABLE READ (transaction-local, the session's
+            # own level is unchanged); SERIALIZABLE is kept.
+            if self._mysql_session_isolation(cur) in ("READ-COMMITTED", "READ-UNCOMMITTED"):
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
             # Explicit, also on autocommit connections (COMMIT/ROLLBACK end it).
             cur.execute("START TRANSACTION;")
         # PostgreSQL: autocommit is off for the duration (see bulk_changes),
         # so the driver opens the transaction with the first statement.
+
+    def _mysql_session_isolation(self, cur: Any) -> str:
+        """The session's isolation level (``READ-COMMITTED``, ...); ends the read it opens.
+
+        MySQL 8.0+ and MariaDB 11.1+ name the variable ``transaction_isolation``;
+        older MariaDB only ``tx_isolation``."""
+        level = ""
+        for var in ("transaction_isolation", "tx_isolation"):
+            try:
+                cur.execute(f"SELECT @@SESSION.{var};")
+                row = cur.fetchone()
+                level = str(row[0]).upper().replace(" ", "-") if row and row[0] else ""
+                break
+            except Exception:
+                continue
+        self._rollback()
+        return level
 
     def _bulk_maintenance_ddl_drop(self, cur: Any, entry: Dict[str, Any]) -> None:
         """Drop one view's maintenance triggers (SQLite: transactional DDL)."""
@@ -4791,15 +4944,15 @@ class MaterializedViewManager:
                 f"WHERE view_name = ?",
                 (self._COMPLETED_MARKER_PK, self._COMPLETED_MARKER_PK, entry["view_name"]),
             )
+            if self.dialect == Dialect.MYSQL:
+                # Every writer of the view's base tables waits from here until
+                # the commit (as in repair_view), so no change commits between
+                # what the repopulation reads and what triggers apply.
+                self._run_lock_probes(cur, self._mysql_lock_probe_stmts(plan, schemas, end_read=False))
             if use_shadow_swap:
                 self._bulk_shadow_swap(cur, plan, entry)
             else:
-                for aux_t in plan.auxiliary_table_names:
-                    cur.execute(f"DELETE FROM {aux_t};")
-                for aux_ddl in plan.auxiliary_table_ddls:
-                    if aux_ddl.lstrip().upper().startswith("INSERT "):
-                        cur.execute(aux_ddl)
-                cur.execute(f"DELETE FROM {plan.backing_table_name};")
+                self._clear_view_contents(cur, plan)
                 for stmt in plan.get_populate_statements(incremental_backfill=False):
                     cur.execute(stmt)
             if recreate_triggers or use_shadow_swap:

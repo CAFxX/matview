@@ -2303,14 +2303,45 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
             class Injected(Exception):
                 pass
 
+            other: List[threading.Thread] = []
+            other_errors: List[BaseException] = []
+
             def precheck_then_other_claims_then_fail(entry, name):
                 original(entry, name)  # passes: unclaimed
-                self._interrupt(managers[1], plans[1])  # other session: claims, one chunk, stops
+                if engine == Dialect.MYSQL and snap:
+                    # This call already holds shared locks on the base rows
+                    # (taken before its snapshot), so the other session claims
+                    # and then waits for them in its first chunk: run it
+                    # concurrently and fail while it waits.
+                    from test_avg_concurrent_maintenance import _is_lock_waiting, _session_id
+
+                    monitor = connect(engine, dsn)
+                    sessions.append(monitor)
+                    other_sid = _session_id(engine, sessions[1])
+
+                    def run_other() -> None:
+                        try:
+                            self._interrupt(managers[1], plans[1])
+                        except BaseException as exc:
+                            other_errors.append(exc)
+
+                    other.append(threading.Thread(target=run_other, daemon=True))
+                    other[0].start()
+                    deadline = time.monotonic() + 30
+                    while other[0].is_alive() and not _is_lock_waiting(engine, monitor, other_sid):
+                        self.assertLess(time.monotonic(), deadline, "the other session never waited")
+                        other[0].join(0.02)
+                else:
+                    self._interrupt(managers[1], plans[1])  # other session: claims, one chunk, stops
                 raise Injected("failure after the pre-check, before this call claims")
 
             managers[0]._refuse_unless_backfill_unclaimed = precheck_then_other_claims_then_fail
             with self.assertRaises(Injected):
                 managers[0].backfill_incrementally(plans[0], batch_size=5, snapshot_isolation=snap)
+            for th in other:
+                th.join(timeout=60)
+                self.assertFalse(th.is_alive())
+            self.assertEqual(other_errors, [])
             self.assertEqual(self._wm(managers[1], view), (10, 20, 1))
             with self.assertRaises(BackfillInterruptedError):
                 managers[1].backfill_incrementally(plans[1], batch_size=5)
