@@ -1120,7 +1120,8 @@ def test_trigger_recomputes_skip_rows_the_backfill_has_not_folded(make_env, targ
       retractions; rows at the cursor, at cursor + 1 and at max_pk check both
       window bounds;
     - claimed, not advanced (PostgreSQL only): vc's first chunk is held by a
-      row lock it waits for (observed through pg_stat_activity), and
+      lock on its catalog row it waits for (observed through
+      pg_stat_activity), and
       _CLAIMED_WRITES run. SQLite serializes writers, and on MySQL/MariaDB the
       held chunk blocks the writers, so vc is not registered there.
     Independent connections, no sleeps."""
@@ -1157,8 +1158,13 @@ def test_trigger_recomputes_skip_rows_the_backfill_has_not_folded(make_env, targ
     plan_c = plans[1]
     blocker, monitor = env.connect(), env.connect()
     sid_bf, sid_blocker = _session_id(env, env.conn), _session_id(env, blocker)
-    # The lowest id is the first row vc's first chunk locks (FOR UPDATE).
-    blocker.cursor().execute("SELECT id FROM bt WHERE id = (SELECT MIN(id) FROM bt) FOR UPDATE")
+    # vc's chunk locks its catalog row (the watermark) FOR UPDATE before it
+    # folds. FOR KEY SHARE lets the claim (a non-key UPDATE) commit and the
+    # writers' skip checks (FOR SHARE) proceed, but holds that chunk.
+    blocker.cursor().execute(
+        f"SELECT view_name FROM {env.manager.catalog_table} WHERE view_name = %s FOR KEY SHARE",
+        (plan_c.view_name,),
+    )
     errors: List[BaseException] = []
     finished = threading.Event()
 
