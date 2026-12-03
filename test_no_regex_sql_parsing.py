@@ -244,10 +244,10 @@ class _Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _compiled_names(tree: ast.Module, aliases: set[str], names: set[str]) -> set[str]:
+def _compiled_names(nodes: list[ast.AST], aliases: set[str], names: set[str]) -> set[str]:
     """Names (variables or class attributes) bound to ``re.compile(...)`` anywhere."""
     out: set[str] = set()
-    for stmt in ast.walk(tree):
+    for stmt in nodes:
         targets: list[ast.expr] = []
         value: ast.expr | None = None
         if isinstance(stmt, ast.Assign):
@@ -284,14 +284,15 @@ def scan(package: Path = PACKAGE) -> tuple[collections.Counter[tuple[str, str, s
         # Pass 1: regex module aliases and module-level compiled patterns.
         aliases: set[str] = set()
         names: set[str] = set()
-        for node in ast.walk(tree):
+        nodes = list(ast.walk(tree))  # walked once for both passes: the larger part of the scan
+        for node in nodes:
             if isinstance(node, ast.Import):
                 aliases.update(
                     a.asname or a.name for a in node.names if a.name.split(".")[0] in REGEX_MODULES
                 )
             elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in REGEX_MODULES:
                 names.update(a.asname or a.name for a in node.names)
-        compiled_anywhere |= _compiled_names(tree, aliases, names)
+        compiled_anywhere |= _compiled_names(nodes, aliases, names)
         parsed.append((rel, tree, aliases))
     # Pass 2: count. A compiled pattern is tracked in every module that uses
     # (imports) it under the same name.
