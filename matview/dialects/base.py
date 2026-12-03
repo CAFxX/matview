@@ -7076,7 +7076,7 @@ class DialectBaseMixin(MixinHost):
             return True
         spelled = collapse_type_spacing(elem, Dialect.POSTGRES).upper()
         if ref.words in ("NUMERIC", "DECIMAL", "DEC"):
-            return spelled == ref.words
+            return "(" not in spelled  # no type modifier fixes the scale
         if ref.words in ("CHARACTER", "CHAR"):
             # PostgreSQL 15 format_type('bpchar[]', -1) returns 'character[]'.
             return bool(brackets) and spelled == ref.words

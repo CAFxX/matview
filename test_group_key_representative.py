@@ -326,6 +326,16 @@ class TestSqliteGroupKeyRepresentative(_Case):
             "UPDATE t SET oid = 1 WHERE oid = 3",
         )
 
+    def test_rowid_move_beside_a_descending_integer_primary_key(self) -> None:
+        # INTEGER PRIMARY KEY DESC is not the rowid: the rowid orders the scan.
+        eng = self.open("CREATE TABLE t (id INTEGER PRIMARY KEY DESC, g TEXT COLLATE NOCASE) STRICT")
+        eng.register("v", "SELECT g, COUNT(*) AS c FROM t GROUP BY g")
+        self.steps(
+            "INSERT INTO t (_rowid_, id, g) VALUES (1, 10, 'a'), (2, 20, 'A')",
+            "UPDATE t SET _rowid_ = 3 WHERE _rowid_ = 1",
+            "UPDATE t SET rowid = 1 WHERE rowid = 3",
+        )
+
     def test_expression_index_key_decides_the_order(self) -> None:
         # The view reads neither z nor an indexed plain column but g: the index
         # (g, lower(z)) still orders the members of a group by z.
@@ -606,6 +616,39 @@ class TestPostgresGroupKeyRepresentative(_Case):
 
     def test_f2_jsonb_numeric_scale(self) -> None:
         self._f2("jsonb", """'{"a":1.0}'""", """'{"a":1}'""")
+
+    def test_f2_schema_qualified_numeric_in_an_offline_plan(self) -> None:
+        """An offline plan keeps the declared spelling (introspection reports
+        plain ``numeric``): equal values of different scale are re-read."""
+        schema = "CREATE TABLE fxkr_t (id int PRIMARY KEY, k pg_catalog.numeric, n pg_catalog.numeric[])"
+        eng = self.open(schema)
+        views = {"fxkr_off": "SELECT k, COUNT(*) AS c FROM fxkr_t GROUP BY k",
+                 "fxkr_offa": "SELECT n, COUNT(*) AS c FROM fxkr_t GROUP BY n"}
+        for name, query in views.items():
+            plan = generate_materialized_view(schema + ";", f"CREATE VIEW {name} AS {query}",
+                                              dialect="postgres", ignore_limitations=True)
+            eng.run(plan.render_sql_script())
+            eng.conn.commit()
+            self.addCleanup(self._run_committed, eng, plan.drop_statements())
+        for step in ("INSERT INTO fxkr_t VALUES (1, 1.0, '{1.0}')",
+                     "INSERT INTO fxkr_t VALUES (2, 1.00, '{1.00}')",
+                     "DELETE FROM fxkr_t WHERE id = 1"):
+            eng.run(step)
+            eng.conn.commit()
+            cur = eng.conn.cursor()
+            for name, query in views.items():
+                cur.execute(f"SELECT CAST(q.* AS text) FROM ({query}) AS q")
+                live = cur.fetchall()
+                cur.execute(f"SELECT CAST(q.* AS text) FROM {name} AS q")
+                self.assertEqual(cur.fetchall(), live, f"{name} after {step}")
+            eng.conn.commit()
+
+    @staticmethod
+    def _run_committed(eng: _Engine, statements) -> None:
+        eng.conn.rollback()
+        for sql in statements:
+            eng.run(sql)
+        eng.conn.commit()
 
     def test_f2_float_array(self) -> None:
         self._f2("float8[]", "'{-0,1}'", "'{0,1}'")
