@@ -3167,7 +3167,11 @@ class NativeBackfillLockingTests(unittest.TestCase):
         # REPEATABLE READ or SERIALIZABLE (the chunk must read at READ
         # COMMITTED). Previously: the deleted gap row stayed in the view (a
         # PK-set phantom check cannot see an insert+delete), and RR/SERIALIZABLE
-        # chunks lost a committed gap insert.
+        # chunks lost a committed gap insert. Under the current protocol the
+        # chunk holds the watermark across its fold, so writer A's gap insert
+        # waits for the chunk and B's DELETE/UPDATE of it, issued meanwhile,
+        # matches no row: those two scenarios now check that this interleaving
+        # stays exact (they fail on the previous protocol, where A committed).
         if not os.environ.get("POSTGRES_DSN"):
             self.skipTest("POSTGRES_DSN not set; native engine test only")
         dsn = os.environ["POSTGRES_DSN"]
@@ -3215,6 +3219,68 @@ class NativeBackfillLockingTests(unittest.TestCase):
                         self._assert_equal_live(fx)
                     finally:
                         self._cleanup(Dialect.POSTGRES, fx)
+
+    def test_postgres_repeatable_read_writer_during_a_fold_fails_closed(self) -> None:
+        # A REPEATABLE READ / SERIALIZABLE writer whose snapshot predates a
+        # chunk's commit must not maintain the view from that stale snapshot:
+        # its repair fence waits for the chunk and then fails with 40001. The
+        # application retries, and the view stays exact.
+        from test_avg_concurrent_maintenance import _is_lock_waiting, _session_id
+
+        if not os.environ.get("POSTGRES_DSN"):
+            self.skipTest("POSTGRES_DSN not set; native engine test only")
+        import psycopg2
+
+        dsn = os.environ["POSTGRES_DSN"]
+        for isolation in ("REPEATABLE READ", "SERIALIZABLE"):
+            with self.subTest(isolation=isolation):
+                fx = self._pg_spaced_fixture(dsn)
+                try:
+                    t = fx["table"]
+                    templates = set(fx["plan"].incremental_backfill_spec.chunk_sql_templates)
+                    monitor = self._session(Dialect.POSTGRES, dsn, fx)
+                    monitor.autocommit = True
+                    writer = self._session(Dialect.POSTGRES, dsn, fx)
+                    writer.set_session(isolation_level=isolation)
+                    wsid = _session_id(Dialect.POSTGRES, writer)
+                    outcome: List[Any] = []
+
+                    def write() -> None:
+                        try:
+                            # id 1 was processed by batch 1.
+                            writer.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 1")
+                            writer.commit()
+                            outcome.append("committed")
+                        except psycopg2.Error as exc:
+                            writer.rollback()
+                            outcome.append(exc.pgcode)
+
+                    th = threading.Thread(target=write, daemon=True)
+
+                    def start_writer() -> None:
+                        th.start()
+                        deadline = time.monotonic() + 30
+                        while th.is_alive() and not _is_lock_waiting(Dialect.POSTGRES, monitor, wsid):
+                            self.assertLess(time.monotonic(), deadline, "writer neither finished nor waited")
+                            th.join(0.02)
+
+                    batches: List[int] = []
+
+                    def progress(batch: int, _rows: int) -> None:
+                        batches.append(batch)
+                        if batch == 1:  # batch 2's fold
+                            fx["hooks"].append((lambda q, seen: q in templates, start_writer))
+
+                    fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
+                    th.join(timeout=60)
+                    self.assertFalse(th.is_alive())
+                    self.assertEqual(outcome, ["40001"], "a stale-snapshot writer maintained the view")
+                    writer.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 1")  # the retry
+                    writer.commit()
+                    self.assertEqual(fx["hooks"], [])
+                    self._assert_equal_live(fx)
+                finally:
+                    self._cleanup(Dialect.POSTGRES, fx)
 
     def test_postgres_chunk_blocked_on_a_store_row_releases_the_watermark(self) -> None:
         # A writer transaction holds the store row of a group the next chunk
