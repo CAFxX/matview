@@ -697,8 +697,13 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
             incremental_backfill=True,
             ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
+        seen = set()
         for tmpl in p_dist.incremental_backfill_spec.chunk_sql_templates:
-            self._assert_subquery_aliases_cover_refs(tmpl.format(placeholders="'A'"), "__mv_src", "mysql")
+            # The chunk's merges, then the re-read of the displayed group keys.
+            alias = "__mv_src" if "__mv_src" in tmpl else "__mv_live"
+            seen.add(alias)
+            self._assert_subquery_aliases_cover_refs(tmpl.format(placeholders="'A'"), alias, "mysql")
+        self.assertEqual(seen, {"__mv_src", "__mv_live"})
 
     def test_postgres_15_merge_using_aliases_across_pk_and_group_key_batch(self) -> None:
         schemas = parse_table_schema(
@@ -1638,16 +1643,24 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
 
         # 1. Join views: no unrestricted DELETE, no single-row derived tables,
         #    and 2-table unique-PK-lookup drops GROUP BY / __mv_delta.
-        for engine in ("sqlite", "mysql:8.4", "mariadb:10.11"):
+        for engine, binary in (
+            ("sqlite", ""), ("mysql:8.4", " COLLATE utf8mb4_0900_bin"), ("mariadb:10.11", " COLLATE utf8mb4_nopad_bin"),
+        ):
+            # Binary text keys: a join keyed by a collation whose equal values
+            # print differently takes the full refresh instead.
+            join_schema = schema.replace("name VARCHAR(20)", f"name VARCHAR(20){binary}").replace(
+                "label VARCHAR(20)", f"label VARCHAR(20){binary}"
+            )
             with self.subTest(engine=engine, shape="join_pk"):
                 plan = generate_materialized_view(
-                    schema,
+                    join_schema,
                     "CREATE VIEW v_j AS SELECT d.name, SUM(t.v) AS s, COUNT(*) AS c "
                     "FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
                     dialect=engine,
                     ignore_limitations=True,
                     accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
                 all_trigs = "\n".join(plan.trigger_ddls)
                 self.assertIsNone(unrestricted_del_re.search(all_trigs), all_trigs)
                 self.assertNotIn("(SELECT NEW.", all_trigs)
@@ -1665,13 +1678,14 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             # match on MySQL/MariaDB (e.g. '01' = 1 and '1' = 1).
             with self.subTest(engine=engine, shape="join_varchar_pk_keeps_groupby"):
                 plan_str = generate_materialized_view(
-                    schema,
+                    join_schema,
                     "CREATE VIEW v_js AS SELECT d_str.label, COUNT(*) AS c "
                     "FROM t JOIN d_str ON t.g = d_str.code GROUP BY d_str.label;",
                     dialect=engine,
                     ignore_limitations=True,
                     accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
+                self.assertEqual(plan_str.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
                 all_str = "\n".join(plan_str.trigger_ddls)
                 self.assertIsNone(unrestricted_del_re.search(all_str), all_str)
                 self.assertNotIn("(SELECT NEW.", all_str)
@@ -1681,7 +1695,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             # 3-table join and composite-PK join: inlined, key-restricted delete.
             with self.subTest(engine=engine, shape="join_3t_and_composite"):
                 p3 = generate_materialized_view(
-                    schema,
+                    join_schema,
                     "CREATE VIEW v_j3 AS SELECT d.name, t.w, COUNT(*) AS c "
                     "FROM d JOIN t ON t.g = d.g JOIN u ON u.tid = t.id "
                     "GROUP BY d.name, t.w;",
@@ -1689,6 +1703,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
                     ignore_limitations=True,
                     accept_limitations=SQLITE_FLOAT_OPT_IN if engine == "sqlite" else (),
                 )
+                self.assertEqual(p3.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
                 all_p3 = "\n".join(p3.trigger_ddls)
                 self.assertIsNone(unrestricted_del_re.search(all_p3), all_p3)
                 self.assertNotIn("(SELECT NEW.", all_p3)
@@ -4694,7 +4709,13 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
             # that the expected failures are the known divergences, not a refusal.
             plan = mgr.register_view(f"CREATE VIEW v AS {q};", accept_limitations=SQLITE_FLOAT_OPT_IN)
             if not apply_dml:
-                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, case)
+                # A join keyed by NOCASE: the spelling shown follows the join
+                # order, so the view is refreshed in full.
+                expected = (
+                    MaintenanceStrategy.ATOMIC_QUERY_SYNC if case == "nocase_spelling"
+                    else MaintenanceStrategy.ALGEBRAIC_DELTA
+                )
+                self.assertEqual(plan.strategy, expected, case)
                 self.assertEqual(sorted(conn.execute("SELECT * FROM v")), sorted(conn.execute(q)), case)
                 return
             conn.execute(dml)
@@ -4879,9 +4900,12 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
         # including 3-part schema-qualified references (`public.gp.name`).
         for dial in (Dialect.POSTGRES, Dialect.MYSQL):
             with self.subTest(dialect=dial.value):
+                # MySQL: a binary key; a join keyed by a collation with spelling
+                # variants takes the full refresh.
+                coll = " COLLATE utf8mb4_0900_bin" if dial == Dialect.MYSQL else ""
                 schema_ddl = (
-                    "CREATE TABLE gp (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);"
-                    "CREATE TABLE pm (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);"
+                    f"CREATE TABLE gp (id INT PRIMARY KEY, name VARCHAR(32){coll} NOT NULL);"
+                    f"CREATE TABLE pm (id INT PRIMARY KEY, name VARCHAR(32){coll} NOT NULL);"
                     "CREATE TABLE ch (id INT PRIMARY KEY, pid INT NOT NULL, gid INT NOT NULL, v INT);"
                 )
                 view_sql = (
@@ -4914,12 +4938,8 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                 self.assertIn("PRIMARY KEY (name, pn)", plan_3p.backing_table_ddl)
 
     def test_join_nocase_group_key_spelling_follows_parent_update(self) -> None:
-        # 1. Original 2-row NOCASE join scenario:
-        #    - After updating g=1 ('N0' -> 'n0') while joined g=4 still has 'N0',
-        #      folded group key + count match live AND the displayed spelling is a
-        #      current joined member spelling ({'N0', 'n0'}).
-        #    - Once g=4 is also updated to 'n0' (or t.id=9 is deleted so no joined
-        #      member still has 'N0'), the MV refreshes immediately to 'n0'.
+        # 1. A join grouped by a NOCASE key: after every write the view shows the
+        #    live view's spelling, also while both spellings are in the group.
         ddl, q, dml = self.CASES["nocase_spelling"]
         for exhaust_dml, exp_cnt in (
             ("UPDATE d SET name = 'n0' WHERE g = 4", 2),
@@ -4932,16 +4952,11 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                     conn.commit()
                     mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan = mgr.register_view(f"CREATE VIEW v AS {q};")
-                    self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                    self.assertEqual([d.code for d in plan.strategy_diagnostics], ["COLLATION_KEY_FALLBACK"])
                     conn.execute(dml)
                     conn.commit()
-                    mv_mid = conn.execute("SELECT * FROM v").fetchall()
-                    live_mid = conn.execute(q).fetchall()
-                    self.assertEqual([(r[0].lower(), r[1]) for r in mv_mid], [(r[0].lower(), r[1]) for r in live_mid])
-                    members = {
-                        r[0] for r in conn.execute("SELECT d.name FROM t JOIN d ON t.g = d.g")
-                    }
-                    self.assertIn(mv_mid[0][0], members)
+                    self.assertEqual(conn.execute("SELECT * FROM v").fetchall(), conn.execute(q).fetchall())
                     conn.execute(exhaust_dml)
                     conn.commit()
                     self.assertEqual(conn.execute("SELECT * FROM v").fetchall(), [("n0", exp_cnt)])
@@ -5035,7 +5050,12 @@ class TestSqliteJoinGroupKeys(unittest.TestCase):
                     conn.commit()
                     mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
                     plan = mgr.register_view(f"CREATE VIEW v AS {c_q};")
-                    self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, label)
+                    self.assertEqual(
+                        plan.strategy,
+                        MaintenanceStrategy.ALGEBRAIC_DELTA if label.startswith("single")
+                        else MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+                        label,
+                    )
                     for c_dml in c_dmls:
                         conn.execute(c_dml)
                         conn.commit()
@@ -5264,7 +5284,7 @@ class TestMySqlReadCommittedJoinGuardCodegen(unittest.TestCase):
     def test_guard_is_emitted_only_for_mysql_join_views(self):
         schemas = parse_table_schema(
             "CREATE TABLE jt (id INT PRIMARY KEY, g VARCHAR(16) NOT NULL, amt INT NOT NULL);"
-            "CREATE TABLE jd (g VARCHAR(16) PRIMARY KEY, label VARCHAR(32) NOT NULL);"
+            "CREATE TABLE jd (g VARCHAR(16) PRIMARY KEY, label INT NOT NULL);"
         )
         view_sqls = (
             "CREATE VIEW mv_join_guard AS "

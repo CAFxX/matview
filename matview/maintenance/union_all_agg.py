@@ -466,6 +466,9 @@ class Tier1UnionAllAggMixin(MixinHost):
             f"{sel_kw} {', '.join(select_exprs)} FROM (\n{inner_u_sql}\n) AS {u_alias}{w_sql}{g_sql};"
         )
 
+        populate_resync = self._representation_resync_stmt(mv_table)
+        populate_sqls = [initial_populate_sql, *([populate_resync] if populate_resync else [])]
+
         # Group branches by canonical base table (case-insensitive) and generate per-branch delta statements
         by_table_lower: Dict[str, Tuple[str, List[ViewSpec]]] = {}
         for bs in branch_specs:
@@ -524,8 +527,8 @@ class Tier1UnionAllAggMixin(MixinHost):
                     merged_ctx._requires_native_avg_recompute(it) or merged_ctx._pgmy_native_recompute_item(it)
                 ),
                 recompute_group_keys=_uall_recompute_group_keys,
-                has_variable_numeric_scale=lambda e: (
-                    merged_ctx._pg_expr_has_variable_numeric_scale(e)
+                prints_equal_values_differently=lambda e: (
+                    merged_ctx._pg_expr_prints_equal_values_differently(e)
                     or merged_ctx._pg_expr_has_nondet_collation(e)
                 ),
                 native_nulls_not_distinct=use_pg_nnd,
@@ -554,6 +557,7 @@ class Tier1UnionAllAggMixin(MixinHost):
             upd_new_all: List[str] = []
             cleanup_all: List[str] = []
             refresh_grp_all: List[str] = []
+            refresh_new_all: List[str] = []
 
             for bs in b_list:
                 b_alias = bs.joins[0].alias if bs.joins else base_t
@@ -754,9 +758,8 @@ class Tier1UnionAllAggMixin(MixinHost):
 
                 w_new_b = branch_ctx._rewrite_expr_for_record(comb_w, "NEW") if comb_w else None
                 w_old_b = branch_ctx._rewrite_expr_for_record(comb_w, "OLD") if comb_w else None
-                refresh_grp_b = branch_ctx._sqlite_refresh_group_keys_stmts(
-                    mv_table, record_prefix="OLD"
-                ) + branch_ctx._key_spelling_refresh_stmts(mv_table, record_prefix="OLD")
+                refresh_grp_b = branch_ctx._representation_refresh_stmts(mv_table, record_prefix="OLD", event="leave")
+                refresh_new_b = branch_ctx._representation_refresh_stmts(mv_table, record_prefix="NEW", event="enter")
 
                 # PostgreSQL order-sensitive aggregates (approximate SUM/AVG,
                 # VAR/STDDEV): recompute the locked group over the UNION ALL in
@@ -783,14 +786,19 @@ class Tier1UnionAllAggMixin(MixinHost):
                 refresh_grp_all.extend(
                     branch_ctx._apply_where_guard_to_stmt(s, w_old_b) for s in refresh_grp_b
                 )
+                refresh_new_all.extend(
+                    branch_ctx._apply_where_guard_to_stmt(s, w_new_b) for s in refresh_new_b
+                )
 
-            # Run SQLite group-key representative refreshes after ALL branches
-            # for base_t have decremented/deleted empty rows so a multi-branch
+            # Run the group-key representation refreshes after ALL branches
+            # for base_t have folded and deleted empty rows so a multi-branch
             # table delete never refreshes an about-to-be-deleted row.
+            ins_all.extend(refresh_new_all)
+            upd_new_all.extend(refresh_new_all)
             del_all.extend(refresh_grp_all)
             cleanup_all.extend(refresh_grp_all)
 
-            trunc_stmts = [f"DELETE FROM {mv_table};", initial_populate_sql]
+            trunc_stmts = [f"DELETE FROM {mv_table};", *populate_sqls]
             pg_bodies: Dict[str, Optional[str]] = {"INSERT": None, "UPDATE": None, "DELETE": None}
             pg_bracket: Optional[PgStatementBracket] = None
             if self.dialect == Dialect.POSTGRES:
@@ -847,7 +855,7 @@ class Tier1UnionAllAggMixin(MixinHost):
 
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
-            chunk_sql_templates=[initial_populate_sql],
+            chunk_sql_templates=populate_sqls,
         )
         return MaterializedViewPlan(
             dialect=self.dialect,
@@ -858,7 +866,7 @@ class Tier1UnionAllAggMixin(MixinHost):
             auxiliary_table_ddls=aux_ddls,
             auxiliary_table_names=aux_names,
             index_ddls=index_ddls,
-            initial_populate_sqls=[initial_populate_sql],
+            initial_populate_sqls=populate_sqls,
             trigger_ddls=trigger_ddls,
             readonly_trigger_ddls=ro_trigs,
             user_columns=user_columns,

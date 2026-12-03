@@ -581,7 +581,7 @@ class Tier1ZSetMixin(MixinHost):
                 pg_refresh_key_cols = [
                     pk_c
                     for pk_c, dt_i in zip(uall_pk_cols[1:], uall_pk_col_types)
-                    if self._pg_type_has_variable_numeric_scale(dt_i)
+                    if self._pg_type_prints_equal_values_differently(dt_i)
                 ]
             elif op_type in ("UNION", "INTERSECT", "EXCEPT") and u_parts:
                 var_cols: List[str] = []
@@ -589,14 +589,12 @@ class Tier1ZSetMixin(MixinHost):
                     mc = merged_cols.get(c)
                     if mc is not None:
                         is_var = (
-                            self._pg_type_has_variable_numeric_scale(mc.data_type)
-                            or self._pg_type_has_signed_zero(self._normalize_dialect_type(mc.data_type))
+                            self._pg_type_prints_equal_values_differently(self._normalize_dialect_type(mc.data_type))
                             or mc.nondeterministic_collation
                         )
                     else:
                         is_var = (
-                            merged_ctx._pg_expr_has_variable_numeric_scale(self._q(c))
-                            or merged_ctx._pg_expr_has_signed_zero(self._q(c))
+                            merged_ctx._pg_expr_prints_equal_values_differently(self._q(c))
                             or merged_ctx._pg_expr_has_nondet_collation(self._q(c))
                         )
                     if is_var:
@@ -1676,9 +1674,9 @@ class Tier1ZSetMixin(MixinHost):
                     if (
                         self.primary_schema is not None
                         and src_c in self.primary_schema.columns
-                        and self._pg_type_has_variable_numeric_scale(self.primary_schema.columns[src_c].data_type)
+                        and self._pg_type_prints_equal_values_differently(self.primary_schema.columns[src_c].data_type)
                     )
-                    or self._pg_expr_has_variable_numeric_scale(self._q(src_c))
+                    or self._pg_expr_prints_equal_values_differently(self._q(src_c))
                 ]
                 pg_bodies = self._pg_keyed_rows_bodies(
                     mv_table,

@@ -993,8 +993,11 @@ class OfflineRoutingTests(unittest.TestCase):
         )
         for dialect, key_t, ref_t, expected in cases:
             agg = "GROUP_CONCAT(t.v ORDER BY t.id)" if dialect == "mysql" else "ARRAY_AGG(t.v ORDER BY t.id)"
+            # A MySQL join grouped by a collation-sensitive text key takes the full refresh
+            # whatever the join key types are: group by a one-form type there.
+            name_t = "INT" if dialect == "mysql" else "TEXT"
             schema = (
-                f"CREATE TABLE d (g {key_t} PRIMARY KEY, name TEXT NOT NULL);"
+                f"CREATE TABLE d (g {key_t} PRIMARY KEY, name {name_t} NOT NULL);"
                 f"CREATE TABLE t (id INT PRIMARY KEY, g {ref_t} NOT NULL, v INT);"
             )
             with self.subTest(dialect=dialect, key_t=key_t, ref_t=ref_t), warnings.catch_warnings():

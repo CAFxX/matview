@@ -11,6 +11,7 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
+from .. import key_collation
 from .._host import MixinHost
 from ..dialects.pg_statement import PG_GROUP_LOCK_BUCKETS, PgStatementBracket
 from ..engines import (
@@ -33,6 +34,7 @@ from ..logical_ir import (
     ViewIndexSpec,
     ViewSpec,
 )
+from ..sql_type_text import type_head_word
 from ..sql_frontend import (
     _contains_aggregate_call,
     pg_type_ref,
@@ -773,6 +775,25 @@ class Tier2Mixin(MixinHost):
             return occurrence_preds[0]
         return "(" + " OR ".join(f"({p})" for p in occurrence_preds) + ")"
 
+    def _mariadb_subquery_cache_unsafe(self) -> bool:
+        """MariaDB's subquery cache keys a correlated subquery's result on the
+        outer values compared under their collation: the group-scope predicate
+        ``LENGTH(t.h) <=> LENGTH(NEW.h)`` answered for ``t.h = 'a'`` is reused
+        for ``'a '`` under a PAD SPACE (or case-insensitive) collation, so a
+        recompute inserts groups it did not delete. True for MariaDB views over
+        a character column whose equal values can differ."""
+        if self.dialect != Dialect.MYSQL or self.subdialect != EngineSubdialect.MARIADB:
+            return False
+        for name in self.view.referenced_tables or (self.view.base_table,):
+            ts = self._schemas_lower.get(name.lower())
+            for col in ts.columns.values() if ts is not None else ():
+                head = (type_head_word(col.data_type, self.dialect) or "").upper()
+                if head.endswith(("CHAR", "TEXT", "CHARACTER", "ENUM", "SET")) and (
+                    key_collation.mysql_collation_has_spelling_variants(col.effective_collation)
+                ):
+                    return True
+        return False
+
     def _build_tier2_triggers_for_table(
         self,
         view_name: str,
@@ -870,6 +891,11 @@ class Tier2Mixin(MixinHost):
                     f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
                     f"    WHERE ({pred_src_old}) OR ({pred_src_new});",
                 ]
+            if self._mariadb_subquery_cache_unsafe():
+                ins_stmts, del_stmts, upd_coalesced_stmts = (
+                    [f"SET STATEMENT optimizer_switch='subquery_cache=off' FOR {stmt}" for stmt in stmts]
+                    for stmts in (ins_stmts, del_stmts, upd_coalesced_stmts)
+                )
             upd_old_stmts = []
             upd_new_stmts = upd_coalesced_stmts
         else:
@@ -1275,7 +1301,8 @@ class Tier2Mixin(MixinHost):
             return False
         return parsed.this in self._MYSQL_NATURAL_GROUP_KEY_TYPES
 
-    def _compile_tier2_group_scoped(self) -> MaterializedViewPlan:
+    def _refuse_mysql_grouped_full_outer_join(self) -> None:
+        """MySQL/MariaDB have no FULL OUTER JOIN and the emulation does not cover grouping."""
         if self.dialect == Dialect.MYSQL and any(
             "FULL" in j.join_type.upper() for j in self.view.joins
         ):
@@ -1283,6 +1310,9 @@ class Tier2Mixin(MixinHost):
                 "MySQL/MariaDB do not support FULL OUTER JOIN with GROUP BY or aggregation; "
                 "rewrite as a UNION ALL of LEFT JOIN and RIGHT JOIN."
             )
+
+    def _compile_tier2_group_scoped(self) -> MaterializedViewPlan:
+        self._refuse_mysql_grouped_full_outer_join()
         view_name = self.view.view_name
         mv_table = self._backing_table_name()
         user_columns = [it.alias for it in self.view.select_items]

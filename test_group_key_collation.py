@@ -124,35 +124,20 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
         finally:
             pair.close()
 
-    def _check(
-        self,
-        pair: _Pair,
-        name: str,
-        select_sql: str,
-        coll: str,
-        step: str,
-        key_cols: Tuple[int, ...] = (0,),
-        member_sql: Optional[str] = None,
-    ) -> None:
+    def _check(self, pair: _Pair, name: str, select_sql: str, step: str) -> None:
+        """The view equals its original SELECT on the same database, key
+        spellings included: no folding."""
         got = pair.mv.execute(f"SELECT * FROM {name}").fetchall()
-        want = pair.live.execute(select_sql).fetchall()
-
-        def norm(rows: List[Tuple[Any, ...]]) -> List[Tuple[Any, ...]]:
-            return sorted(
-                (tuple(_fold(v, coll) if i in key_cols else v for i, v in enumerate(r)) for r in rows), key=repr
-            )
-
-        ng, nw = norm(got), norm(want)
-        self.assertEqual(len(ng), len(nw), f"{step}: {name} row count\n  MV   {got}\n  LIVE {want}")
-        for g_row, w_row in zip(ng, nw):
+        want = pair.mv.execute(select_sql).fetchall()
+        mirror = pair.live.execute(select_sql).fetchall()
+        self.assertEqual(len(want), len(mirror), f"{step}: {name} base tables diverged from the mirror")
+        got, want = sorted(got, key=repr), sorted(want, key=repr)
+        self.assertEqual(len(got), len(want), f"{step}: {name} row count\n  MV   {got}\n  LIVE {want}")
+        for g_row, w_row in zip(got, want):
             self.assertTrue(
                 len(g_row) == len(w_row) and all(_same(a, b) for a, b in zip(g_row, w_row)),
-                f"{step}: {name}\n  MV   {sorted(got, key=repr)}\n  LIVE {sorted(want, key=repr)}",
+                f"{step}: {name}\n  MV   {got}\n  LIVE {want}",
             )
-        if member_sql is not None:  # the displayed spelling is a current member value
-            members = {r[0] for r in pair.live.execute(member_sql).fetchall()}
-            for row in got:
-                self.assertIn(row[0], members, f"{step}: {name} shows a spelling no member row has")
 
     def test_single_column_key_all_collations(self) -> None:
         for decl, spellings, other in SQLITE_CASES:
@@ -162,10 +147,9 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
                     view = "SELECT g, COUNT(*) AS c, SUM(x) AS s, MIN(x) AS mn, MAX(x) AS mx FROM t GROUP BY g"
                     pair.register("v", view)
                     pair.register("vd", "SELECT g, COUNT(DISTINCT x) AS cd FROM t GROUP BY g")
-                    members = "SELECT DISTINCT g FROM t"
                     chk = lambda step: (  # noqa: E731
-                        self._check(pair, "v", view, decl, step, member_sql=members),
-                        self._check(pair, "vd", "SELECT g, COUNT(DISTINCT x) AS cd FROM t GROUP BY g", decl, step),
+                        self._check(pair, "v", view, step),
+                        self._check(pair, "vd", "SELECT g, COUNT(DISTINCT x) AS cd FROM t GROUP BY g", step),
                     )
                     chk("empty")
                     nid = 0
@@ -212,9 +196,9 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
             nid = 0
 
             def check(step: str) -> None:
-                self._check(pair, "v_expr", views["v_expr"], "NOCASE", step)
-                self._check(pair, "v_lower", views["v_lower"], "", step)
-                self._check(pair, "v_rtrim", views["v_rtrim"], "RTRIM", step)
+                self._check(pair, "v_expr", views["v_expr"], step)
+                self._check(pair, "v_lower", views["v_lower"], step)
+                self._check(pair, "v_rtrim", views["v_rtrim"], step)
                 # g is BINARY, h NOCASE: only h folds; compare with h folded.
                 for name in ("v_multi", "v_multi_c"):
                     got = pair.mv.execute(f"SELECT * FROM {name}").fetchall()
@@ -365,11 +349,11 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
             pair.register("vdist", view)
             for i, sp in enumerate(["a", "A", "b"], start=1):
                 pair.run([("INSERT INTO t VALUES (?, ?, 1)", (i, sp))])
-                self._check(pair, "vdist", view, "NOCASE", f"insert {sp}")
+                self._check(pair, "vdist", view, f"insert {sp}")
             pair.run([("DELETE FROM t WHERE id = 1", ())])
-            self._check(pair, "vdist", view, "NOCASE", "delete one spelling")
+            self._check(pair, "vdist", view, "delete one spelling")
             pair.run([("DELETE FROM t WHERE id = 2", ())])
-            self._check(pair, "vdist", view, "NOCASE", "delete last spelling")
+            self._check(pair, "vdist", view, "delete last spelling")
         finally:
             pair.close()
 
@@ -390,7 +374,7 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
         """Seeded random DML (inserts, deletes, key/spelling updates, NULLs, rollbacks)
         over single- and multi-column DISTINCT views on NOCASE / RTRIM / BINARY columns.
         Returns the divergences found: a row set that differs from the original view's
-        (compared under the engine's own grouping), or a displayed row whose values
+        (key spellings included), or a displayed row whose values
         no current member row has (all columns of a row from one member)."""
         spell = ["a", "A", "b", "B", "a ", "A ", "ab", None, "\u00e9", "\u00c9"]
         failures: List[str] = []
@@ -431,7 +415,9 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
                         ).fetchone()[0]
                         if orphans:
                             failures.append(f"seed {seed} step {step} {stmt}: {name} shows {orphans} row(s) no member has")
-                        elif self._oracle_mismatches(pair.mv, name, sel):
+                        elif sorted(map(repr, pair.mv.execute(f"SELECT * FROM {name}"))) != sorted(
+                            map(repr, pair.mv.execute(sel))
+                        ):
                             failures.append(f"seed {seed} step {step} {stmt}: {name} differs from the original view")
                     if failures:
                         return failures
@@ -482,12 +468,12 @@ class TestSqliteGroupKeyCollation(unittest.TestCase):
         """Mutant: without the spelling refresh the DISTINCT differential must fail."""
         from matview.maintenance.single import Tier1SingleMixin as SingleTableMixin
 
-        original = SingleTableMixin._key_spelling_refresh_stmts
-        SingleTableMixin._key_spelling_refresh_stmts = lambda self, mv_table, record_prefix="OLD": []  # type: ignore[method-assign]
+        original = SingleTableMixin._representation_refresh_stmts
+        SingleTableMixin._representation_refresh_stmts = lambda self, mv_table, record_prefix="OLD", event="leave": []  # type: ignore[method-assign]
         try:
             failures = self._distinct_failures(seeds=6, steps=40)
         finally:
-            SingleTableMixin._key_spelling_refresh_stmts = original  # type: ignore[method-assign]
+            SingleTableMixin._representation_refresh_stmts = original  # type: ignore[method-assign]
         self.assertTrue(any("no member has" in f for f in failures), failures)
 
     # --- engine-oracle tests ------------------------------------------------
@@ -709,7 +695,7 @@ class TestPlanOffline(unittest.TestCase):
             "SELECT g FROM t",
             "SELECT DISTINCT g FROM t",
             "SELECT DISTINCT g, n FROM t",
-            "SELECT t.g AS g, COUNT(*) AS c FROM t JOIN u ON t.n = u.n GROUP BY t.g",
+            "SELECT t.n AS n, COUNT(*) AS c FROM t JOIN u ON t.n = u.n GROUP BY t.n",
         )
         for engine, schema in self.SCHEMAS.items():
             for view in incremental:
@@ -722,6 +708,8 @@ class TestPlanOffline(unittest.TestCase):
 
     def test_full_refresh_where_the_key_is_not_derivable(self) -> None:
         fallbacks = (
+            # Which of several equal spellings a join shows depends on its plan.
+            "SELECT t.g AS g, COUNT(*) AS c FROM t JOIN u ON t.n = u.n GROUP BY t.g",
             "SELECT g FROM t UNION SELECT g FROM u",
             "SELECT g FROM t EXCEPT SELECT g FROM u",
         )
@@ -898,10 +886,11 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
     # utf8mb4_unicode_ci is a PAD SPACE UCA collation: MySQL groups it plan-dependently
     # (see test_premise_*), so every text key falls back to a full refresh there. UNION
     # over a spelling-sensitive key stays a full refresh (no spelling refresh exists for
-    # set operations).
+    # set operations), and so does a join grouped by one (the shown spelling follows the
+    # join order).
     _ALL = tuple(_NATIVE_SHAPES)
     MYSQL = (
-        ("utf8mb4_0900_ai_ci", _ALL, {"union"}),
+        ("utf8mb4_0900_ai_ci", _ALL, {"union", "join", "join1"}),
         ("utf8mb4_unicode_ci", ("plain", "lower", "distinct", "countd", "explicit"), {"plain", "lower", "distinct", "countd"}),
         ("utf8mb4_general_ci", ("plain", "distinct", "countd"), set()),
         ("utf8mb4_0900_as_cs", _NATIVE_LIGHT, set()),
@@ -910,7 +899,7 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
         (None, _NATIVE_LIGHT, None),  # the server's default collation, none declared: see _run_collation
     )
     MARIADB = (
-        ("utf8mb4_uca1400_ai_ci", _ALL, {"union"}),
+        ("utf8mb4_uca1400_ai_ci", _ALL, {"union", "join", "join1"}),
         ("utf8mb4_unicode_ci", _NATIVE_MEDIUM, set()),
         ("utf8mb4_general_ci", _NATIVE_LIGHT, set()),
         ("utf8mb4_bin", _NATIVE_LIGHT, set()),
@@ -1322,20 +1311,22 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
             self.assertEqual(cur.fetchone()[0], 0, f"{name} differs from the live view")
 
     def test_native_differential_detects_injected_faults(self) -> None:
-        """Mutants: (1) no spelling refresh (a stale displayed spelling), (2) a
+        """Mutants: (1) no representation refresh (a stale displayed spelling), (2) a
         collation-blind key (groups split). The native differential must fail for both."""
         from matview.dialects.base import DialectBaseMixin
         from matview.maintenance.single import Tier1SingleMixin
 
         coll = "utf8mb4_unicode_ci" if self.is_mariadb else "utf8mb4_0900_ai_ci"
         shapes = ("plain", "distinct", "countd")
-        spelling = Tier1SingleMixin._key_spelling_refresh_stmts
-        Tier1SingleMixin._key_spelling_refresh_stmts = lambda self, mv_table, record_prefix="OLD": []  # type: ignore[method-assign]
+        refresh = Tier1SingleMixin._representation_refresh_stmts
+        Tier1SingleMixin._representation_refresh_stmts = (  # type: ignore[method-assign]
+            lambda self, mv_table, record_prefix="OLD", event="leave": []
+        )
         try:
             with self.assertRaises(AssertionError) as stale:
                 self._run_collation(coll, shapes, set())
         finally:
-            Tier1SingleMixin._key_spelling_refresh_stmts = spelling  # type: ignore[method-assign]
+            Tier1SingleMixin._representation_refresh_stmts = refresh  # type: ignore[method-assign]
         self.assertIn("shows a spelling no member row has", str(stale.exception))
         canon = DialectBaseMixin._canonical_group_pk_expr
         DialectBaseMixin._canonical_group_pk_expr = (  # type: ignore[method-assign]
@@ -1350,7 +1341,13 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
 
     def test_group_merge_follows_the_expression_collation(self) -> None:
         cur = self._connect().cursor()
-        cur.execute("SELECT LOWER(COLLATION_NAME) FROM information_schema.COLLATIONS")
+        # MariaDB lists its uca1400 collations without the charset prefix in
+        # COLLATIONS: the full names are in the applicability table.
+        cur.execute(
+            "SELECT LOWER(FULL_COLLATION_NAME) FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY"
+            if self.is_mariadb
+            else "SELECT LOWER(COLLATION_NAME) FROM information_schema.COLLATIONS"
+        )
         available = {r[0] for r in cur.fetchall()}
         cur.connection.close()
         for coll, shapes, fallbacks in self.MARIADB if self.is_mariadb else self.MYSQL:
@@ -1755,9 +1752,10 @@ class TestMysqlNumericGroupKeys(unittest.TestCase):
         )
 
     def test_signed_zero_representative_in_union_all_join_and_set_operation(self) -> None:
-        """The same refresh for UNION ALL aggregates (members from every branch) and
-        joins. A de-duplicating set operation over FLOAT/DOUBLE has no such refresh
-        and falls back to the full refresh of the original query, announced."""
+        """The same refresh for UNION ALL aggregates (members from every branch). A
+        join (the shown zero follows the join order) and a de-duplicating set
+        operation over FLOAT/DOUBLE fall back to the full refresh of the original
+        query, announced."""
         self._require_signed_zero()
         self._setup(
             [
@@ -1771,11 +1769,11 @@ class TestMysqlNumericGroupKeys(unittest.TestCase):
                 "nk_v_rset": "SELECT k FROM nk_a UNION SELECT k FROM nk_b",
             },
         )
-        self.assertEqual(self.plans["nk_v_rset"].strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
-        self.assertEqual([d.code for d in self.plans["nk_v_rset"].strategy_diagnostics], ["COLLATION_KEY_FALLBACK"])
-        self.assertIn("+0 or -0", self.plans["nk_v_rset"].strategy_diagnostics[0].message)
-        for name in ("nk_v_ruall", "nk_v_rjoin"):
-            self.assertEqual(self.plans[name].strategy, MaintenanceStrategy.ALGEBRAIC_DELTA, name)
+        for name, reason in (("nk_v_rset", "+0 or -0"), ("nk_v_rjoin", "+ 0e0")):
+            self.assertEqual(self.plans[name].strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, name)
+            self.assertEqual([d.code for d in self.plans[name].strategy_diagnostics], ["COLLATION_KEY_FALLBACK"], name)
+            self.assertIn(reason, self.plans[name].strategy_diagnostics[0].message, name)
+        self.assertEqual(self.plans["nk_v_ruall"].strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
         self._steps(
             [
                 ("delete the other-signed creating row", ["DELETE FROM nk_a WHERE id = 1"]),
@@ -1784,16 +1782,10 @@ class TestMysqlNumericGroupKeys(unittest.TestCase):
             ["UPDATE nk_b SET k = -0e0 WHERE id = 1", "UPDATE nk_a SET k = -0e0 WHERE id = 2"],
         )
 
-    @unittest.expectedFailure
     def test_mixed_signed_zero_group_shows_the_first_scanned_row(self) -> None:
-        """Known gap (TODO.md "Group Representative After Merging Equal Keys on
-        MySQL"): a group holding both +0 and -0 keeps the value it was created with
-        (or refreshed from) while that value has a member, but the live view shows the
-        value of the row its plan scans first. Here -0 (id 2) creates the group and
-        +0 (id 1) joins it: a full scan reads id 1 first, so the live view shows +0
-        and the materialized view -0. Which row is scanned first is plan dependent
-        (clustered order, another index under a WHERE range), so no maintained value
-        matches it in general."""
+        """A group holding both +0 and -0 shows the value of the row the view's
+        query reads first: a row arriving with the other sign re-reads it. Here
+        -0 (id 2) creates the group and +0 (id 1), read first, joins it."""
         self._require_signed_zero()
         self._setup(
             ["CREATE TABLE nk_a (id INT PRIMARY KEY, k DOUBLE NULL)"],

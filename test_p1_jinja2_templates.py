@@ -164,7 +164,7 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
             # NO PAD binary: equal values are byte-identical, so DISTINCT stays incremental
             # (a collation-sensitive text key takes the announced full refresh instead).
             "CREATE TABLE items (id BIGINT PRIMARY KEY, cat VARCHAR(32) COLLATE utf8mb4_0900_bin, val INT); "
-            "CREATE TABLE cats (id BIGINT PRIMARY KEY, name VARCHAR(32));",
+            "CREATE TABLE cats (id BIGINT PRIMARY KEY, name VARCHAR(32) COLLATE utf8mb4_0900_bin);",
             dialect="mysql",
         )
         my_dist_vs = ms.parse_view_definition("CREATE VIEW v_d AS SELECT DISTINCT cat FROM items", dialect="mysql")

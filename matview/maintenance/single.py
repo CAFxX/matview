@@ -547,6 +547,20 @@ class Tier1SingleMixin(MixinHost):
             return (f"{q_base_t} AS {q_alias}", q_alias)
         return (q_base_t, q_base_t)
 
+    def _processed_rows_condition(self, q_ref: str) -> Optional[str]:
+        """True for the rows the triggers have already folded: those outside an
+        active backfill watermark range. None without a watermark."""
+        wm_pk = self._watermark_pk_column()
+        if not wm_pk:
+            return None
+        q_pk = self._quote_pk_range_col(wm_pk)
+        view_lit = self.db_view_name.replace("'", "''")
+        return (
+            f"NOT EXISTS (SELECT 1 FROM {self.watermark_catalog_table} "
+            f"WHERE view_name = '{view_lit}' AND backfill_active = 1 "
+            f"AND (backfill_cursor_pk IS NULL OR ({q_ref}.{q_pk} > backfill_cursor_pk AND {q_ref}.{q_pk} <= backfill_max_pk)))"
+        )
+
     def _build_native_group_recompute(
         self,
         agg_sql: str,
@@ -558,6 +572,8 @@ class Tier1SingleMixin(MixinHost):
         locking_read: bool = False,
         order_by: Optional[str] = None,
         stored_keys: bool = False,
+        group_having: Optional[str] = None,
+        null_safe: bool = False,
     ) -> str:
         """Native aggregate over the record's group, optionally restricted to the
         rows the triggers have already folded (rows inside an active backfill
@@ -581,219 +597,323 @@ class Tier1SingleMixin(MixinHost):
                 # IS NOT DISTINCT FROM alone would scan the whole source per group.
                 conds.append(self._pg_nnd_key_eq(f"({lhs_g})", f"({rhs_g})"))
             else:
-                conds.append(self._null_safe_eq(f"({lhs_g})", f"({rhs_g})", is_nullable=not is_nn))
+                conds.append(self._null_safe_eq(f"({lhs_g})", f"({rhs_g})", is_nullable=null_safe or not is_nn))
         if rows_filter:
             conds.append(f"({rows_filter})")
-        wm_pk = self._watermark_pk_column() if processed_only else None
-        if wm_pk:
-            q_pk = self._quote_pk_range_col(wm_pk)
-            view_lit = self.db_view_name.replace("'", "''")
-            conds.append(
-                f"NOT EXISTS (SELECT 1 FROM {self.watermark_catalog_table} "
-                f"WHERE view_name = '{view_lit}' AND backfill_active = 1 "
-                f"AND (backfill_cursor_pk IS NULL OR ({q_ref}.{q_pk} > backfill_cursor_pk AND {q_ref}.{q_pk} <= backfill_max_pk)))"
-            )
+        processed = self._processed_rows_condition(q_ref) if processed_only else None
+        if processed:
+            conds.append(processed)
         where_part = f" WHERE {' AND '.join(conds)}" if conds else ""
+        group_part = ""
+        if group_having is not None:
+            groups = ", ".join(self._rewrite_expr_for_record(g, q_ref) for g in self._effective_group_by_exprs)
+            group_part = f" GROUP BY {groups} HAVING {group_having}"
         order_part = f" ORDER BY {order_by}" if order_by else ""
         limit_part = " LIMIT 1" if limit_one else ""
         lock_part = " LOCK IN SHARE MODE" if locking_read else ""
-        return f"(SELECT {agg_sql} FROM {from_sql}{where_part}{order_part}{limit_part}{lock_part})"
+        return f"(SELECT {agg_sql} FROM {from_sql}{where_part}{group_part}{order_part}{limit_part}{lock_part})"
 
-    def _key_spelling_refresh_stmts(self, mv_table: str, record_prefix: str = "OLD") -> List[str]:
-        """SQLite/MySQL/MariaDB: keep the displayed spelling of a collation-sensitive
-        character group key one some member row currently has. Values equal under
-        the key's collation (``'a'``/``'A'``, ``'a'``/``'a '``) share one group; SQL
-        leaves open which spelling the group shows, but not that it shows one no
-        row has. When the row that supplied the stored spelling leaves the group
-        (DELETE, or an UPDATE that changes the value) and no remaining member
-        spells it that way, take a survivor's spelling (all spelling-sensitive key
-        columns together, from one row, so the shown values stay a row's own). A
-        statement that finds a member with the stored spelling writes nothing."""
+    def _representation_refresh_stmts(
+        self, mv_table: str, record_prefix: str = "OLD", event: str = "leave"
+    ) -> List[str]:
+        """SQLite/MySQL/MariaDB: show the group-key representation the original
+        view shows. Equal values can print differently (``'a'``/``'A'`` under a
+        case-insensitive collation, ``'a'``/``'a '`` under PAD SPACE, SQLite
+        ``1``/``1.0`` and the two forms of -2^63, ``-0.0``/``0.0``); one group
+        holds them and the engine shows the one of the member its own query
+        reads first (SQLite with MIN/MAX: of the extreme row). The stored
+        representation is re-read with that query when it can have changed:
+
+        * ``leave``: a row whose representation is the stored one left;
+        * ``enter``: a row arrived with another representation (it may now be
+          read first);
+        * ``change``: a row stayed in the group (its position in the access
+          path may have moved).
+
+        All displayed key columns come from one member row; nothing is written
+        when the stored representation is already the engine's. On MySQL and
+        MariaDB a restricted query need not read the member the view reads
+        (loose index scan for MAX, filesort for DISTINCT aggregates), so the
+        value comes from the view's own grouped query, evaluated only when the
+        group holds a member that differs from the stored representation."""
         if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL) or not self._effective_group_by_exprs:
             return []
         alg_mode = getattr(self, "_alg_mode", "single")
         if alg_mode not in ("single", "distinct", "union_all_agg"):
             return []
-        spelled_grp_aliases = self._spelled_group_aliases(self._effective_group_by_exprs)
-        sensitive: List[SelectItem] = []
-        seen_cols: Set[str] = set()
-        for item in self._working_select_items:
-            if item.is_aggregate or self._q(item.alias) in seen_cols:
-                continue
-            seen_cols.add(self._q(item.alias))
-            if self._key_item_spelling_sensitive(item) or item.alias.lower() in spelled_grp_aliases:
-                sensitive.append(item)
-        if not sensitive:
-            return []
-        grp_pred = self._group_match_predicate_tier1(mv_table, record_prefix)
-        # The member rows are read through the view's own FROM (alias kept, see
-        # _single_base_table_ref), so their expressions are qualified the same way.
-        _, q_ref = self._single_base_table_ref()
+        guards = self._representation_guards(self._working_select_items, self._effective_group_by_exprs)
+        if not guards or not self._representation_items(self._working_select_items, self._effective_group_by_exprs):
+            return []  # no displayed column depends on the member row
         sqlite = self.dialect == Dialect.SQLITE
-        old_es = [self._rewrite_expr_for_record(it.raw_expr, record_prefix) for it in sensitive]
-        q_cols = [self._q(it.alias) for it in sensitive]
-        if alg_mode == "union_all_agg":
-            # The members are the rows of the whole UNION ALL (every branch table).
-            orig_item_map = getattr(self, "_uall_orig_item_map", {})
-            sel_es = [orig_item_map.get(id(it), it).raw_expr for it in sensitive]
-        else:
-            sel_es = [self._rewrite_expr_for_record(it.raw_expr, q_ref) for it in sensitive]
-        if sqlite:
-            # Every spelling-sensitive column shows the leaving row's value (a NULL
-            # shows NULL, which has no other spelling); at least one is text.
-            # Wrap BOTH operands in COLLATE BINARY so an explicit COLLATE NOCASE/RTRIM
-            # inside the left-hand expression cannot win over the right-hand BINARY.
-            same_old = " AND ".join(
-                f"(({mv_table}.{qc}) COLLATE BINARY) IS (({o}) COLLATE BINARY)" for qc, o in zip(q_cols, old_es)
-            ) + " AND (" + " OR ".join(f"typeof({o}) = 'text'" for o in old_es) + ")"
-            is_member = " AND ".join(
-                f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)" for qc, e in zip(q_cols, sel_es)
+        q_cols, sel_es, identical = self._representation_columns(mv_table)
+        rec_es = [
+            self._rewrite_expr_for_record(it.raw_expr, record_prefix)
+            for it in self._representation_items(self._working_select_items, self._effective_group_by_exprs)
+        ]
+        cond = [
+            "("
+            + " OR ".join(guard(self._rewrite_expr_for_record(e, record_prefix)) for e, guard in guards)
+            + ")"
+        ]
+        if event == "leave":
+            # SQLite cannot tell -0.0 from 0.0: "could be the stored one".
+            cond.append(
+                " AND ".join(
+                    f"(({mv_table}.{qc}) IS (({o}) COLLATE BINARY) AND typeof({mv_table}.{qc}) = typeof({o}))"
+                    for qc, o in zip(q_cols, rec_es)
+                )
+                if sqlite
+                else identical(rec_es)
             )
-            order = ", ".join(f"({e}) COLLATE BINARY" for e in sel_es) if len(sel_es) > 1 else None
-        else:
-            same_old = " AND ".join(
-                f"CAST({mv_table}.{qc} AS BINARY) <=> CAST({o} AS BINARY)" for qc, o in zip(q_cols, old_es)
-            ) + " AND (" + " OR ".join(f"{o} IS NOT NULL" for o in old_es) + ")"
-            is_member = " AND ".join(
-                f"CAST({e} AS BINARY) <=> CAST({mv_table}.{qc} AS BINARY)" for qc, e in zip(q_cols, sel_es)
+        elif event == "enter":
+            cond.append(f"NOT ({identical(rec_es)})")
+        assigns, stale = self._representation_assignment(
+            mv_table, q_cols, sel_es, identical,
+            locking_read=not sqlite and alg_mode in ("single", "distinct"),
+        )
+        grp_pred = self._group_match_predicate_tier1(mv_table, record_prefix)
+        if self.dialect == Dialect.MYSQL and not self._has_nullable_group_col():
+            # ``<=>``: with ``=`` MySQL substitutes the record's value for the
+            # stored column inside ``identical``, and -0 passes for 0.
+            grp_pred = " AND ".join(
+                f"{mv_table}.{self._q(self._group_col_alias(g))} <=> "
+                f"{self._rewrite_expr_for_record(g, record_prefix)}"
+                for g in self._effective_group_by_exprs
             )
-            order = ", ".join(f"CAST({e} AS BINARY)" for e in sel_es) if len(sel_es) > 1 else None
-        lock = not sqlite and alg_mode in ("single", "distinct")
-
-        def _members(agg: str, rows_filter: Optional[str], order_by: Optional[str]) -> str:
-            if alg_mode == "union_all_agg":
-                u_conds: List[str] = []
-                if self.view.where_clause:
-                    u_conds.append(f"({self.view.where_clause})")
-                orig_grps = getattr(self, "_uall_orig_grp_exprs", self._effective_group_by_exprs)
-                for orig_g, branch_g in zip(orig_grps, self._effective_group_by_exprs):
-                    rhs_g = f"{mv_table}.{self._q(self._group_col_alias(branch_g))}"
-                    u_conds.append(self._null_safe_eq(f"({orig_g})", f"({rhs_g})", is_nullable=True))
-                if rows_filter:
-                    u_conds.append(f"({rows_filter})")
-                inner_u = getattr(self, "_union_all_inner_sql", "")
-                if self.dialect == Dialect.MYSQL:
-                    inner_u = self._mysql_apply_locking_read(inner_u)
-                u_alias = getattr(self, "_union_all_sub_alias", "__mv_u")
-                w_u = f" WHERE {' AND '.join(u_conds)}" if u_conds else ""
-                o_u = f" ORDER BY {order_by}" if order_by else ""
-                return f"(SELECT {agg} FROM ({inner_u}) AS {u_alias}{w_u}{o_u} LIMIT 1)"
-            return self._build_native_group_recompute(
-                agg, mv_table, processed_only=True, rows_filter=rows_filter, limit_one=True,
-                locking_read=lock, order_by=order_by,
-            )
-
-        assigns = [f"{qc} = COALESCE({_members(e, None, order)}, {mv_table}.{qc})" for qc, e in zip(q_cols, sel_es)]
-        member = _members("1", is_member, None)
         return [
             f"UPDATE {mv_table}\n"
             f"    SET {', '.join(assigns)}\n"
-            f"    WHERE ({grp_pred}) AND {same_old} AND {member} IS NULL;"
+            f"    WHERE ({grp_pred}) AND {' AND '.join(cond)} AND {stale};"
         ]
 
-    def _sqlite_refresh_group_keys_stmts(
-        self, mv_table: str, record_prefix: str = "OLD"
-    ) -> List[str]:
-        """Refresh projected SQLite group-key columns after DELETE/UPDATE.
+    def _representation_columns(
+        self, mv_table: str
+    ) -> Tuple[List[str], List[str], Callable[[Sequence[str]], str]]:
+        """``(backing columns, member expressions, identical)`` of the displayed
+        key columns; ``identical(values)`` is true when the backing row shows
+        exactly ``values``."""
+        union = getattr(self, "_alg_mode", "single") == "union_all_agg"
+        item_map = getattr(self, "_uall_orig_item_map", {}) if union else {}
+        items = self._representation_items(self._working_select_items, self._effective_group_by_exprs)
+        # The member rows are read through the view's own FROM (alias kept, see
+        # _single_base_table_ref), so their expressions are qualified the same way.
+        _, q_ref = self._single_base_table_ref()
+        q_cols = [self._q(it.alias) for it in items]
+        if union:
+            # The members are the rows of the whole UNION ALL (every branch table).
+            sel_es = [item_map.get(id(it), it).raw_expr for it in items]
+        else:
+            sel_es = [self._rewrite_expr_for_record(it.raw_expr, q_ref) for it in items]
+        col_types = [None if union else self._column_declared_type(it.raw_expr) for it in items]
 
-        In SQLite, INTEGER 1 and REAL 1.0 (or 0 and -0.0, or -2^63 and -2^63.0)
-        belong to the same GROUP BY / DISTINCT group. If the row whose storage
-        class was stored as the backing row's representative leaves the group
-        while other rows remain, refresh the stored column from a surviving row
-        so the backing table never retains a storage class absent from the group.
-        """
-        if self.dialect != Dialect.SQLITE or not self._effective_group_by_exprs:
-            return []
-        mode = getattr(self, "_alg_mode", "single")
-        grp_pred = self._group_match_predicate_tier1(mv_table, record_prefix)
-        stmts: List[str] = []
-        seen_cols: Set[str] = set()
-        for item in self._working_select_items:
-            if item.is_aggregate:
-                continue
-            q_col = self._q(item.alias)
-            if q_col in seen_cols:
-                continue
-            seen_cols.add(q_col)
-            old_val = self._rewrite_expr_for_record(item.raw_expr, record_prefix)
-            if mode != "union_all_agg" and self._key_spelling_sensitive(self._key_class_for_key(item.raw_expr)):
-                continue  # refreshed together with the other spelling-sensitive keys: _key_spelling_refresh_stmts
-            if mode != "union_all_agg":
-                c_def = self._lookup_col_def(item.raw_expr)
-                if c_def is not None:
-                    aff = _sqlite_type_affinity(c_def.data_type)
-                    if aff in ("TEXT", "REAL"):
-                        continue
-                    if aff in ("INTEGER", "NUMERIC"):
-                        guard = (
-                            f"({old_val}) = -9223372036854775808 "
-                            f"AND typeof({mv_table}.{q_col}) = typeof({old_val})"
-                        )
-                    else:
-                        guard = (
-                            f"typeof({old_val}) IN ('integer', 'real') "
-                            f"AND typeof({mv_table}.{q_col}) = typeof({old_val})"
-                        )
-                else:
-                    guard = (
-                        f"typeof({old_val}) IN ('integer', 'real') "
-                        f"AND typeof({mv_table}.{q_col}) = typeof({old_val})"
-                    )
-                _, q_ref = self._single_base_table_ref()
-                sel_e = self._rewrite_expr_for_record(item.raw_expr, q_ref)
-                subq = self._build_native_group_recompute(
-                    sel_e, mv_table, processed_only=True, limit_one=True
-                )
-            else:
-                guard = (
-                    f"typeof({old_val}) IN ('integer', 'real') "
-                    f"AND typeof({mv_table}.{q_col}) = typeof({old_val})"
-                )
-                inner_u = getattr(self, "_union_all_inner_sql", "")
-                u_alias = getattr(self, "_union_all_sub_alias", "__mv_u")
-                orig_item = getattr(self, "_uall_orig_item_map", {}).get(id(item), item)
-                orig_grps = getattr(self, "_uall_orig_grp_exprs", self._effective_group_by_exprs)
-                u_conds: List[str] = []
-                if self.view.where_clause:
-                    u_conds.append(f"({self.view.where_clause})")
-                for orig_g, branch_g in zip(orig_grps, self._effective_group_by_exprs):
-                    rhs_g = f"{mv_table}.{self._q(self._group_col_alias(branch_g))}"
-                    u_conds.append(self._null_safe_eq(f"({orig_g})", f"({rhs_g})", is_nullable=True))
-                w_u = f" WHERE {' AND '.join(u_conds)}" if u_conds else ""
-                subq = f"(SELECT {orig_item.raw_expr} FROM ({inner_u}) AS {u_alias}{w_u} LIMIT 1)"
-            stmts.append(
-                f"UPDATE {mv_table}\n"
-                f"    SET {q_col} = COALESCE({subq}, {mv_table}.{q_col})\n"
-                f"    WHERE ({grp_pred}) AND ({guard});"
+        def _identical(others: Sequence[str]) -> str:
+            return " AND ".join(
+                self._identical_row_values_sql(f"{mv_table}.{qc}", f"({o})", True, col_type=t)
+                for qc, o, t in zip(q_cols, others, col_types)
             )
-        return stmts
 
-    # ------------------------------------------------------------------
-    # PostgreSQL / MySQL / MariaDB: order-sensitive aggregates
-    # ------------------------------------------------------------------
-    # The native SUM/AVG of approximate (FLOAT/REAL/DOUBLE) values is a
-    # floating-point accumulation in scan order, and VAR/STDDEV use the
-    # engine's own streaming algorithm. An add/retract fold is not equivalent:
-    # the folded value depends on values that were added and later removed
-    # (1e16 + 1.5 - 1e16 folds to 2.0, the view returns 1.5). These columns are
-    # never folded. After every fold statement of a trigger, backfill chunk or
-    # transition-table body has locked the affected group rows, a SEPARATE
-    # statement recomputes them with the view's own aggregate:
-    #
-    # * PostgreSQL READ COMMITTED takes a new snapshot per statement of a
-    #   VOLATILE trigger function, so the recompute sees every writer that
-    #   committed before this transaction obtained the group-row lock. (A
-    #   recompute subquery inside the locking statement reads the snapshot
-    #   taken before the lock wait and misses such writers.) REPEATABLE READ /
-    #   SERIALIZABLE writers of the same group fail with a serialization error
-    #   instead of waiting, so they never fold onto a stale row.
-    # * MySQL/MariaDB InnoDB: the recompute is a locking read (LOCK IN SHARE
-    #   MODE), which reads the latest committed row versions under every
-    #   isolation level (a consistent read is stale under REPEATABLE READ and
-    #   READ COMMITTED alike once the statement waited for the group row).
-    #
-    # Integer and fixed-point SUM, and AVG derivable from them, stay algebraic
-    # and exact.
+        return q_cols, sel_es, _identical
+
+    def _representation_assignment(
+        self,
+        mv_table: str,
+        q_cols: Sequence[str],
+        sel_es: Sequence[str],
+        identical: Callable[[Sequence[str]], str],
+        *,
+        locking_read: bool,
+        processed_only: bool = True,
+        rows_filter: Optional[str] = None,
+    ) -> Tuple[List[str], str]:
+        """``(SET assignments, condition)`` storing the representation the view
+        shows for the backing row's group. The condition is false when there is
+        no member or the stored one is already it, so nothing is rewritten."""
+        member = self._representation_member_query(
+            mv_table, locking_read=locking_read, processed_only=processed_only
+        )
+        if self.dialect == Dialect.SQLITE:
+            values = [member(e, rows_filter) for e in sel_es]
+            stale = f"{member(f'({identical(sel_es)})', rows_filter)} = 0"
+        else:
+            live = self._representation_view_query(mv_table, sel_es, locking_read=locking_read)
+            values = [live(lambda cols, i=i: cols[i]) for i in range(len(sel_es))]
+            stale = (
+                f"EXISTS {member('1', f'NOT ({identical(sel_es)})')}\n"
+                f"      AND {live(lambda cols: f'({identical(cols)})')} = 0"
+            )
+        return [f"{qc} = {value}" for qc, value in zip(q_cols, values)], stale
+
+    def _representation_view_query(
+        self, mv_table: str, sel_es: Sequence[str], *, locking_read: bool = False
+    ) -> Callable[[Callable[[List[str]], str]], str]:
+        """MySQL/MariaDB: ``(columns -> select SQL) -> (SELECT ...)``: a value
+        over ``sel_es`` as the view's own grouped query (same source, WHERE,
+        GROUP BY and aggregates, hence the same access path) returns it for the
+        backing row's group. The group is selected outside that query. It reads
+        the whole source: a backfill watermark condition would change the access
+        path, and the chunk merging a group's last rows re-reads it."""
+        union = getattr(self, "_alg_mode", "single") == "union_all_agg"
+        item_map = getattr(self, "_uall_orig_item_map", {}) if union else {}
+        conds: List[str] = []
+        if union:
+            inner = getattr(self, "_union_all_inner_sql", "")
+            source = f"({self._mysql_apply_locking_read(inner)}) AS {getattr(self, '_union_all_sub_alias', '__mv_u')}"
+            q_ref = None
+            groups = list(getattr(self, "_uall_orig_grp_exprs", self._effective_group_by_exprs))
+            if self.view.where_clause:
+                conds.append(f"({self.view.where_clause})")
+        else:
+            source, q_ref = self._single_base_table_ref()
+            groups = [self._rewrite_expr_for_record(g, q_ref) for g in self._effective_group_by_exprs]
+            if self.view.where_clause:
+                conds.append(f"({self._rewrite_expr_for_record(self.view.where_clause, q_ref)})")
+        aggs = [item_map.get(id(it), it).raw_expr for it in self._working_select_items if it.is_aggregate]
+        if q_ref:
+            aggs = [self._rewrite_expr_for_record(a, q_ref) for a in aggs]
+        values = [f"__mv_v{i}" for i in range(len(sel_es))]
+        keys = [f"__mv_k{i}" for i in range(len(groups))]
+        columns = [f"{e} AS {n}" for e, n in zip(sel_es, values)]
+        columns += [f"{e} AS {n}" for e, n in zip(groups, keys)]
+        columns += [f"{e} AS __mv_a{i}" for i, e in enumerate(aggs)]
+        match = " AND ".join(
+            self._null_safe_eq(f"__mv_live.{n}", f"{mv_table}.{self._q(self._group_col_alias(g))}", is_nullable=True)
+            for n, g in zip(keys, self._effective_group_by_exprs)
+        )
+        if (
+            self.subdialect != EngineSubdialect.MARIADB
+            and q_ref
+            and self._has_nullable_group_col()
+            and not all(self._is_simple_col_ref(g) for g in self._effective_group_by_exprs)
+        ):
+            # An expression may derive the connection's PAD SPACE collation,
+            # where MySQL's ``=`` merges more spellings than its GROUP BY: the
+            # backing row's group is identified by its key text.
+            columns.append(
+                f"ANY_VALUE({self._canonical_group_pk_expr(groups, key_types=self._group_key_output_types())}) AS __mv_gk"
+            )
+            match = f"{match} AND __mv_live.__mv_gk = {mv_table}.__mv_pk"
+        where = f" WHERE {' AND '.join(conds)}" if conds else ""
+        lock = " LOCK IN SHARE MODE" if locking_read else ""
+        grouped = f"SELECT {', '.join(columns)} FROM {source}{where} GROUP BY {', '.join(groups)}{lock}"
+        refs = [f"__mv_live.{n}" for n in values]
+        # IS TRUE: with a bare equality MariaDB may return the stored key itself
+        # for the equal column.
+        return lambda select: f"(SELECT {select(refs)} FROM ({grouped}) AS __mv_live WHERE (({match})) IS TRUE LIMIT 1)"
+
+    def _representation_member_query(
+        self, mv_table: str, *, locking_read: bool = False, processed_only: bool = True
+    ) -> Callable[[str, Optional[str]], str]:
+        """``(select_sql, extra_filter) -> (SELECT ...)``: the value of
+        ``select_sql`` in the member row of the backing row's group that the
+        engine's own query shows. No ORDER BY: the access path decides, as it
+        does for the original view. Every column the view reads is referenced,
+        so the same indexes cover this query as cover the view's."""
+        alg_mode = getattr(self, "_alg_mode", "single")
+        if alg_mode == "union_all_agg":
+            u_conds: List[str] = []
+            if self.view.where_clause:
+                u_conds.append(f"({self.view.where_clause})")
+            orig_grps = list(getattr(self, "_uall_orig_grp_exprs", self._effective_group_by_exprs))
+            for orig_g, branch_g in zip(orig_grps, self._effective_group_by_exprs):
+                rhs_g = f"{mv_table}.{self._q(self._group_col_alias(branch_g))}"
+                # SQLite ``+``: an index of one branch would change which member
+                # of the compound is read first.
+                lhs_g = f"+({orig_g})" if self.dialect == Dialect.SQLITE else f"({orig_g})"
+                match = self._null_safe_eq(lhs_g, f"({rhs_g})", is_nullable=True)
+                if self.subdialect == EngineSubdialect.MARIADB:
+                    # With a bare equality MariaDB returns the stored key itself
+                    # for the (equal) member column of a derived UNION ALL.
+                    match = f"(({match}) IS TRUE)"
+                u_conds.append(match)
+            inner_u = getattr(self, "_union_all_inner_sql", "")
+            if self.dialect == Dialect.MYSQL:
+                inner_u = self._mysql_apply_locking_read(inner_u)
+            u_alias = getattr(self, "_union_all_sub_alias", "__mv_u")
+            having = self._representation_having([getattr(self, "_uall_orig_item_map", {}).get(id(it), it)
+                                                  for it in self._working_select_items])
+
+            def _union_member(select_sql: str, extra: Optional[str]) -> str:
+                conds = u_conds + ([f"({extra})"] if extra else [])
+                w_u = f" WHERE {' AND '.join(conds)}" if conds else ""
+                g_u = f" GROUP BY {', '.join(orig_grps)} HAVING {having}" if having else ""
+                return f"(SELECT {select_sql} FROM ({inner_u}) AS {u_alias}{w_u}{g_u} LIMIT 1)"
+
+            return _union_member
+        _, q_ref = self._single_base_table_ref()
+        having = self._representation_having(self._working_select_items, q_ref)
+        refs = [f"(({q_ref}.{self._q(c)} IS NULL) <= 1)" for c in self._columns_read_by_view(self.view.base_table)]
+
+        def _member(select_sql: str, extra: Optional[str]) -> str:
+            filters = ([] if having else refs) + ([f"({extra})"] if extra else [])
+            return self._build_native_group_recompute(
+                select_sql, mv_table, processed_only=processed_only,
+                rows_filter=" AND ".join(filters) or None, limit_one=True,
+                locking_read=locking_read, group_having=having,
+                # See _representation_refresh_stmts on MySQL and ``=``.
+                null_safe=self.dialect == Dialect.MYSQL,
+            )
+
+        return _member
+
+    def _representation_having(
+        self, items: Sequence[SelectItem], q_ref: Optional[str] = None
+    ) -> Optional[str]:
+        """SQLite takes the bare columns of an aggregate query, group keys
+        included, from the row that supplied the last MIN()/MAX(): a view with
+        one reads its representation with the same aggregates, in the same
+        order, in an always-true HAVING. None for every other view."""
+        if self.dialect != Dialect.SQLITE:
+            return None
+        aggs = [it for it in items if it.is_aggregate]
+        if not any(it.agg_func in (AggFunc.MIN, AggFunc.MAX) for it in aggs):
+            return None
+        exprs = [
+            self._rewrite_expr_for_record(it.raw_expr, q_ref) if q_ref else it.raw_expr for it in aggs
+        ]
+        return " AND ".join(f"(({e}) IS ({e}))" for e in exprs)
+
+    def _representation_resync_stmt(
+        self, mv_table: str, pk_col: Optional[str] = None, batch_filter: Optional[str] = None
+    ) -> Optional[str]:
+        """Population follow-up of ``_representation_refresh_stmts``: the merge
+        or population query (hidden state columns, key ranges) need not read the
+        member the view reads, so re-read it. With ``pk_col``, for the groups a
+        backfill chunk merged, bound with (cursor_pk, upper_pk) in that order;
+        with ``batch_filter`` (a predicate over base rows), for their groups."""
+        if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL) or not self._effective_group_by_exprs:
+            return None
+        if getattr(self, "_alg_mode", "single") not in ("single", "distinct", "union_all_agg"):
+            return None
+        if not self._representation_guards(self._working_select_items, self._effective_group_by_exprs) or not (
+            self._representation_items(self._working_select_items, self._effective_group_by_exprs)
+        ):
+            return None
+        q_cols, sel_es, identical = self._representation_columns(mv_table)
+        source, touched, rows_filter = mv_table, None, None
+        if batch_filter is not None:
+            touched = self._build_native_group_recompute(
+                "1", mv_table, processed_only=False, rows_filter=batch_filter
+            )
+        elif pk_col is not None:
+            _, q_ref = self._single_base_table_ref()
+            q_pk = self._quote_pk_range_col(pk_col)
+            if self.dialect == Dialect.SQLITE:
+                lo, hi = "?1", "?2"
+                rows_filter = self._sqlite_chunk_rows_filter(pk_col)
+            else:
+                lo, hi = "__mv_p.lo", "__mv_p.hi"
+                source = f"{mv_table} INNER JOIN (SELECT CAST(%s AS SIGNED) AS lo, CAST(%s AS SIGNED) AS hi) AS __mv_p ON TRUE"
+            touched = self._build_native_group_recompute(
+                "1", mv_table, processed_only=False,
+                rows_filter=f"{q_ref}.{q_pk} > {lo} AND {q_ref}.{q_pk} <= {hi}",
+            )
+        assigns, stale = self._representation_assignment(
+            mv_table, q_cols, sel_es, identical,
+            locking_read=self.dialect == Dialect.MYSQL, processed_only=False, rows_filter=rows_filter,
+        )
+        where = f"EXISTS {touched} AND {stale}" if touched else stale
+        return f"UPDATE {source}\n    SET {', '.join(assigns)}\n    WHERE {where};"
+
     _PGMY_STAT_FUNCS = (AggFunc.VAR_POP, AggFunc.VAR_SAMP, AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP)
 
     def _pgmy_native_recompute_item(self, item: SelectItem) -> bool:
@@ -2119,6 +2239,9 @@ class Tier1SingleMixin(MixinHost):
         if resolved_select is not None:
             main_backfill_sql = f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n{resolved_select};"
         stmts.append(main_backfill_sql)
+        populate_resync = self._representation_resync_stmt(mv_table)
+        if populate_resync:
+            stmts.append(populate_resync)
 
         has_holistic_or_distinct = bool(distinct_aux_tables) or self._has_holistic_or_distinct_aggs()
 
@@ -2210,6 +2333,9 @@ class Tier1SingleMixin(MixinHost):
             pgmy_chunk_stmt = self._pgmy_chunk_recompute_stmt(mv_table, pk_col)
             if pgmy_chunk_stmt:
                 chunk_templates_pk.append(pgmy_chunk_stmt)
+            representation_stmt = self._representation_resync_stmt(mv_table, pk_col)
+            if representation_stmt:
+                chunk_templates_pk.append(representation_stmt)
             inc_spec = IncrementalBackfillSpec(
                 mode="pk_range_fold",
                 pk_column=pk_col,
@@ -2354,6 +2480,11 @@ class Tier1SingleMixin(MixinHost):
                     f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
                     f"{gk_select}{main_conflict};"
                 )
+            batch_resync = self._representation_resync_stmt(
+                mv_table, batch_filter=f"({grp_expr}) IN ({GROUP_KEY_PLACEHOLDERS})"
+            )
+            if batch_resync:
+                chunk_templates.append(batch_resync)
             inc_spec = IncrementalBackfillSpec(
                 mode="group_key_batch",
                 distinct_group_query=dist_grp_query,
@@ -4018,6 +4149,7 @@ class Tier1SingleMixin(MixinHost):
         ]
         if self.dialect == Dialect.SQLITE and recompute_new:
             same_stmts.append(recompute_new)
+        same_stmts.extend(self._representation_refresh_stmts(mv_table, record_prefix="NEW", event="change"))
         return same_cond, same_stmts
 
     def _build_tier1_triggers(
@@ -4075,9 +4207,8 @@ class Tier1SingleMixin(MixinHost):
         # trigger have run (for UPDATE: after both the OLD and the NEW step).
         recompute_new = self._sqlite_recompute_dirty_stmt(mv_table, "NEW", col_sum_map, expr_key_fn)
         recompute_old = self._sqlite_recompute_dirty_stmt(mv_table, "OLD", col_sum_map, expr_key_fn)
-        refresh_grp_old = self._sqlite_refresh_group_keys_stmts(
-            mv_table, record_prefix="OLD"
-        ) + self._key_spelling_refresh_stmts(mv_table, record_prefix="OLD")
+        refresh_grp_old = self._representation_refresh_stmts(mv_table, record_prefix="OLD", event="leave")
+        refresh_grp_new = self._representation_refresh_stmts(mv_table, record_prefix="NEW", event="enter")
         if recompute_new is None and recompute_old is None:
             # PostgreSQL/MySQL order-sensitive aggregates: a separate statement
             # after the fold statements, which locked the group row(s).
@@ -4087,6 +4218,7 @@ class Tier1SingleMixin(MixinHost):
             recompute_old = self._pgmy_native_recompute_stmt(
                 mv_table, self._group_match_predicate_tier1(mv_table, "OLD"), record_prefix="OLD"
             )
+        plus_new_stmts = plus_new_stmts + refresh_grp_new
         plus_upd_stmts = list(plus_new_stmts)
         upd_cleanup_stmts = [delete_zero_mv_stmt] if delete_zero_mv_stmt else []
         if refresh_grp_old:

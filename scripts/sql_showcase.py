@@ -333,9 +333,10 @@ EXAMPLES: Tuple[Example, ...] = (
             "Each branch table gets its own triggers. A changed row is projected through\n"
             "its branch and added to or subtracted from its group, and a group whose\n"
             "count reaches zero is deleted; equal rows in the two branches stay separate\n"
-            "contributions because UNION ALL keeps them. The last UPDATE of the DELETE\n"
-            "trigger applies only to numeric group keys: it re-reads the stored key from a\n"
-            "remaining row, as GROUP BY would return it."
+            "contributions because UNION ALL keeps them. The last UPDATE of each trigger\n"
+            "applies only to numeric group keys, whose equal values can print differently\n"
+            "(1 and 1.0): it re-reads the stored key from a member row, as GROUP BY would\n"
+            "return it. A text key matches no row there."
         ),
     ),
     Example(

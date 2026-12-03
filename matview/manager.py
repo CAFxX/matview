@@ -975,7 +975,7 @@ class MaterializedViewManager:
                         aux_tables_json TEXT NOT NULL,
                         trigger_names_json TEXT NOT NULL,
                         function_names_json TEXT NOT NULL,
-                        trigger_ddls_json TEXT NOT NULL,
+                        trigger_ddls_json {"LONGTEXT" if self.dialect == Dialect.MYSQL else "TEXT"} NOT NULL,
                         backfill_cursor_pk BIGINT DEFAULT NULL,
                         backfill_max_pk BIGINT DEFAULT NULL,
                         backfill_active INTEGER NOT NULL DEFAULT 0,
@@ -4847,7 +4847,8 @@ class MaterializedViewManager:
 
         for stmt in plan.get_populate_statements(incremental_backfill=False):
             s_stmt = stmt
-            for verb in ("INSERT INTO", "MERGE INTO"):
+            # UPDATE: the re-read of the displayed group keys after population.
+            for verb in ("INSERT INTO", "MERGE INTO", "UPDATE"):
                 verb_re = verb.replace(" ", r"\s+")
                 s_stmt = re.sub(
                     rf"\b{verb_re}\s+{any_quoting(plan.backing_table_name)}\b",
@@ -4856,7 +4857,7 @@ class MaterializedViewManager:
                     flags=re.IGNORECASE,
                 )
             for aux_t, s_aux in shadow_aux_map.items():
-                for verb in ("INSERT INTO", "MERGE INTO", "FROM", "JOIN"):
+                for verb in ("INSERT INTO", "MERGE INTO", "UPDATE", "FROM", "JOIN"):
                     verb_re = verb.replace(" ", r"\s+")
                     s_stmt = re.sub(
                         rf"\b{verb_re}\s+{any_quoting(aux_t)}\b",
