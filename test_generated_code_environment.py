@@ -445,6 +445,28 @@ def test_pg_repair_retried_after_a_rollback_keeps_the_pinned_path(pg: _Pg, monke
 
 
 @needs_pg
+def test_pg_search_path_is_restored_when_the_final_commit_fails(pg: _Pg, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = pg.connect(path='"$user", mv_env')
+    manager = pg.manager(conn)
+    conn.rollback()
+    original = manager._commit
+    failed: List[bool] = []
+
+    def fail_once() -> None:
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("commit failed")
+        original()
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        with manager._owned_transaction("probe"):
+            _run(conn, "SELECT 1")
+            monkeypatch.setattr(manager, "_commit", fail_once)
+    conn.rollback()
+    assert _run(conn, "SHOW search_path") == [('"$user", mv_env',)]
+
+
+@needs_pg
 def test_pg_later_table_in_an_earlier_schema_does_not_replace_a_source(pg: _Pg) -> None:
     """Source references are schema-qualified: DDL that changes what the bare
     name means after registration does not redirect maintenance."""
