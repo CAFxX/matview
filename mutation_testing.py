@@ -29,6 +29,8 @@ import, and setup failures are not counted as killed mutants.
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -1752,6 +1754,44 @@ def validate_catalog(mutants: Sequence[Mutant]) -> None:
             )
 
 
+_BYTECODE_LOCK = threading.Lock()
+_BYTECODE: dict[Path, Path] = {}
+_BYTECODE_DIR: Optional[tempfile.TemporaryDirectory[str]] = None
+
+
+def _pristine_bytecode(source: Path) -> Path:
+    """Bytecode of an unmodified repository file, compiled once per process."""
+    global _BYTECODE_DIR
+    with _BYTECODE_LOCK:
+        compiled = _BYTECODE.get(source)
+        if compiled is None:
+            if _BYTECODE_DIR is None:
+                _BYTECODE_DIR = tempfile.TemporaryDirectory(prefix="matview-bytecode-")
+            compiled = Path(_BYTECODE_DIR.name) / f"{len(_BYTECODE)}.pyc"
+            py_compile.compile(
+                str(source), cfile=str(compiled), doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+            )
+            _BYTECODE[source] = compiled
+        return compiled
+
+
+def _install_bytecode(root: Path, worktree: Path, relative: Path) -> None:
+    """Give a pristine copy (made with copy2, so with the source's mtime) its
+    bytecode: the test processes run with ``-B`` and would otherwise compile the
+    whole tree again, twice per mutant."""
+    cached = Path(importlib.util.cache_from_source(str(worktree / relative)))
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(_pristine_bytecode(root / relative), cached)
+
+
+def _write_mutant(source: Path, contents: str) -> None:
+    """Replace a copied source with its mutant. Its pristine bytecode is removed:
+    a timestamp check alone must never decide whether the mutant is what runs."""
+    Path(importlib.util.cache_from_source(str(source))).unlink(missing_ok=True)
+    source.write_text(contents, encoding="utf-8")
+
+
 def _copy_tree(worktree: Path, target_module: str) -> None:
     shutil.copytree(
         ROOT / PACKAGE_DIR,
@@ -1764,6 +1804,9 @@ def _copy_tree(worktree: Path, target_module: str) -> None:
         files_to_copy.append(target_file)
     for filename in files_to_copy:
         shutil.copy2(ROOT / filename, worktree / filename)
+    sources = [p.relative_to(worktree) for p in sorted((worktree / PACKAGE_DIR).rglob("*.py"))]
+    for relative in [*sources, *map(Path, files_to_copy)]:
+        _install_bytecode(ROOT, worktree, relative)
 
 
 def _run(root: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
@@ -1892,10 +1935,7 @@ def run_mutation(mutant: Mutant, baselines: Optional[_Baselines] = None) -> None
         else:
             baselines.require(mutant)
 
-        source.write_text(
-            contents.replace(mutant.original, mutant.replacement, 1),
-            encoding="utf-8",
-        )
+        _write_mutant(source, contents.replace(mutant.original, mutant.replacement, 1))
         mutated = _run_test(worktree, mutant.target_test)
         if not _is_assertion_kill(mutated):
             raise RuntimeError(

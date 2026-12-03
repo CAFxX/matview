@@ -14,7 +14,13 @@ in parallel inside one job without letting them interfere:
   still overlap other tasks), bounding the server's peak memory;
 * tasks listed with ``--serial`` (concurrency tests with deliberate
   synchronization, timing-sensitive tests) run one at a time after the
-  parallel phase, alone on the machine.
+  parallel phase, alone on the machine;
+* with ``--durations FILE`` the parallel phase starts the longest task first,
+  by the wall time recorded in FILE by earlier runs (CI keeps FILE in the
+  Actions cache). Tasks without a record start before the recorded ones, in
+  the order of a hash of their command, so a new task of unknown length never
+  starts last. The file is advisory: it changes the start order only, never
+  which tasks run, and a missing or unreadable file is ignored.
 
 Each task's output is buffered and printed as one block when the task ends, so
 logs never interleave. The script fails if any task fails. A task is never
@@ -34,6 +40,8 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -263,6 +271,49 @@ def run_task(
         sys.stdout.flush()
 
 
+def load_durations(path: str) -> Dict[str, float]:
+    """Recorded seconds per task command. Anything unreadable counts as unrecorded."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {str(k): float(v) for k, v in data.items()}
+    except FileNotFoundError:
+        log(f"no recorded durations at {path}")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log(f"ignoring unreadable durations file {path}: {type(exc).__name__}: {exc}")
+    return {}
+
+
+def longest_first(tasks: Sequence[Task], durations: Dict[str, float]) -> List[Task]:
+    """Start order of the parallel phase (Longest Processing Time first).
+
+    Unrecorded tasks come first, ordered by a hash of the command (deterministic
+    and independent of the command line's order); recorded ones follow, longest
+    first. The result is always a permutation of ``tasks``.
+    """
+
+    def key(task: Task) -> Tuple[int, float, str, int]:
+        digest = hashlib.sha256(task.command.encode()).hexdigest()
+        seconds = durations.get(task.command)
+        if seconds is None:
+            return (0, 0.0, digest, task.index)
+        return (1, -seconds, digest, task.index)
+
+    return sorted(tasks, key=key)
+
+
+def save_durations(path: str, previous: Dict[str, float], tasks: Sequence[Task]) -> None:
+    """Record the wall time of every task that passed; a failed task keeps its old record
+    and commands no longer run are dropped."""
+    data = {t.command: previous[t.command] for t in tasks if t.command in previous}
+    data.update({t.command: round(t.seconds, 1) for t in tasks if t.rc == 0})
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+    except OSError as exc:
+        log(f"could not record durations in {path}: {exc}")
+
+
 def run_parallel_phase(
     tasks: Sequence[Task],
     jobs: int,
@@ -317,6 +368,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--serial", action="append", default=[], help="a shell command run alone after the parallel phase")
     ap.add_argument("--db-prefix", default="mvw_task", help="prefix of the per-task database names")
     ap.add_argument(
+        "--durations",
+        metavar="FILE",
+        default="",
+        help="JSON file of seconds per task command: read to start the longest parallel-phase task first, "
+        "rewritten with this run's times",
+    )
+    ap.add_argument(
         "--task-timeout",
         type=float,
         default=1200.0,
@@ -348,8 +406,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log(f"{len(args.task)} parallel task(s) with --jobs {args.jobs}, then {len(args.serial)} serial task(s); "
         f"per-task databases on: {', '.join(s.env_var for s in servers) or 'none (SQLite only)'}")
     exclusive = re.compile(args.one_at_a_time) if args.one_at_a_time else None
+    parallel = [t for t in tasks if not t.serial]
+    durations: Dict[str, float] = {}
+    if args.durations:
+        durations = load_durations(args.durations)
+        parallel = longest_first(parallel, durations)
+        log("start order (recorded seconds, ? = unrecorded): "
+            + "; ".join(f"{durations.get(t.command, '?')} {t.command}" for t in parallel))
     run_parallel_phase(
-        [t for t in tasks if not t.serial],
+        parallel,
         args.jobs,
         (lambda t: bool(exclusive.search(t.command))) if exclusive else (lambda t: False),
         lambda t: run_task(t, servers, args.db_prefix, lock, args.task_timeout),
@@ -357,6 +422,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for task in (t for t in tasks if t.serial):
         run_task(task, servers, args.db_prefix, lock, args.task_timeout)
     wall = time.monotonic() - t0
+    if args.durations:
+        save_durations(args.durations, durations, tasks)
 
     print("\nTask durations (slowest first):")
     for task in sorted(tasks, key=lambda t: -t.seconds):

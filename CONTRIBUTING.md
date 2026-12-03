@@ -160,9 +160,9 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 - Concurrency tests use independent connections with explicit synchronization.
 - Mutation testing: `mutation_testing.py` applies curated source mutants and
   requires the targeted regression tests to fail (`python3 mutation_testing.py
-  NAME ...` runs selected mutants); it runs in the SQLite PR-gate jobs, next to
-  `test_oracle_mutation_sensitivity.py`, which checks that the differential
-  oracle itself detects injected faults.
+  NAME ...` runs selected mutants); it runs in the `sqlite-mutation` PR-gate
+  jobs. `test_oracle_mutation_sensitivity.py` (in the `sqlite` jobs) checks
+  that the differential oracle itself detects injected faults.
 - Static typing: `pyright` (version pinned in `requirements-dev.txt`, settings in
   `pyrightconfig.json`, `standard` mode, 0 errors) runs once in the oldest-Python
   SQLite cell of the PR gate and fails the required check;
@@ -174,9 +174,10 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 - PR gate ([`.github/workflows/ci.yml`](.github/workflows/ci.yml); runs on pull
   requests, pushes to the trunk, `merge_group` and on demand): the jobs in
   the [CI matrix](GUIDE.md#ci-matrix), aggregated into the required `CI success` check.
-  The jobs are `sqlite` (CPython 3.11 and 3.15; also runs the mutation, oracle
+  The jobs are `sqlite` (CPython 3.11 and 3.15; also runs the oracle
   mutation-sensitivity, executable-documentation, presubmit self-test and
-  pyright steps), `sqlite-compat` (APSW, SQLCipher and libSQL on Python 3.12),
+  pyright steps), `sqlite-mutation` (the curated mutants on the same two
+  CPythons), `sqlite-compat` (APSW, SQLCipher and libSQL on Python 3.12),
   `postgres` (15, 18), `mysql` (8.4, 9.7) and `mysql-compat` (MariaDB 10.11,
   11.8, 12.3), preceded by a `classify` job. `CI success` always runs, requires
   `classify` plus either `docs-only` or every matrix job to have succeeded, and
@@ -192,18 +193,34 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   settings: seeds 20261106 and 1337, scenarios 1-2, 70 views and 60 mutations
   per scenario, no random seeds), so a fuzz failure in the gate reproduces from
   the tested revision. A new push to a pull request cancels that PR's older run.
-- In-job parallelism: the `sqlite`, `postgres`, `mysql` and `mysql-compat` jobs
-  run `test_matview_sync.py` as shards (`--suites`, Suite 12 split with
-  `--seed-shard`) and, on the live-engine jobs, the native test modules through
-  [`scripts/ci_parallel.py`](scripts/ci_parallel.py) (`--jobs N`, `--task CMD`
-  for the parallel phase, `--serial CMD` for threaded or timing-sensitive
-  modules that run alone afterwards). Each task gets its own database on the
-  job's server, its own `TMPDIR` and its own fuzz manifest; a task is never
-  retried. `test_p2_ci_matrix_verification.py` checks that the shards run every
-  suite exactly once. Live-engine jobs set `MATVIEW_EMULATED_BACKENDS=skip`:
-  the engine-independent emulated (transpiled) batches run only in the SQLite
-  jobs. When adding a test module, add it to a `ci_parallel` task or to the
-  job's step list, and to the Makefile.
+- In-job parallelism: the `sqlite`, `sqlite-mutation`, `postgres`, `mysql` and
+  `mysql-compat` jobs run their work as a pool through
+  [`scripts/ci_parallel.py`](scripts/ci_parallel.py): `--jobs N`, `--task CMD`
+  for the parallel phase, `--one-at-a-time REGEX` for parallel tasks that must
+  not overlap each other (modules that read server-wide lock caches), and
+  `--serial CMD` for modules with deliberate timing (negative waits, wall-clock
+  or statistics-flush bounds), which run alone afterwards. Each task gets its
+  own database on the job's server, its own `TMPDIR` and its own fuzz manifest;
+  a task is never retried.
+- Scheduling: with `--durations FILE` the pool starts the longest task first,
+  by the wall times earlier runs recorded in `FILE` (`ci-durations.json`, kept
+  in the Actions cache per job and matrix cell). Unrecorded tasks start first,
+  in the order of a hash of their command. The file changes the start order
+  only; a missing or unreadable file is ignored.
+- Splits that must stay exact, all checked by
+  `test_p2_ci_matrix_verification.py`: `test_matview_sync.py` shards
+  (`--suites`, Suite 12 with `--seed-shard`) run every suite once; the
+  `mutation_testing.py --shard i/n` tasks run every mutant once; a pytest module
+  split between the phases uses `-k EXPR` and `-k 'not (EXPR)'`; and every gate
+  job's set of test programs is pinned (`GATE_JOB_PROGRAMS`; the `sqlite` job
+  runs every `test_*.py` except the PostgreSQL-only ones), so dropping a module
+  from one job fails even when another job still runs it.
+- Live-engine jobs set `MATVIEW_EMULATED_BACKENDS=skip`: the engine-independent
+  emulated (transpiled) batches run only in the SQLite jobs.
+- Dependencies are installed with a pinned `uv` (`UV_VERSION`); the MySQL and
+  MariaDB data directories are tmpfs mounts.
+- When adding a test module, add it to the `sqlite` pool and, if it uses a live
+  engine, to those jobs' pools and `GATE_JOB_PROGRAMS`; add it to the Makefile.
 - Extended random-seed fuzz
   ([`.github/workflows/ci-extended.yml`](.github/workflows/ci-extended.yml)):
   every push to master, nightly and on demand; the scale-2 campaign with fresh

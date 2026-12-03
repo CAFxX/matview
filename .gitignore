@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 .hypothesis/
 fuzz-campaign*.json
+ci-durations.json

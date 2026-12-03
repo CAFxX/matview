@@ -668,7 +668,8 @@ def verify_ci_and_docs_consistency(repo_root: Optional[Path | str] = None) -> Li
         try:
             ci_data = _load_yaml(ci_path.read_text(encoding="utf-8"))
             jobs = ci_data.get("jobs", {})
-            required_gate_jobs = {"classify", "sqlite", "sqlite-compat", "postgres", "mysql", "mysql-compat", "ci-success"}
+            required_gate_jobs = {"classify", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql",
+                                  "mysql-compat", "ci-success"}
             missing_jobs = required_gate_jobs - set(jobs.keys())
             if missing_jobs:
                 errors.append(f"ci.yml missing required PR-gate jobs: {sorted(missing_jobs)}")
@@ -693,7 +694,7 @@ def verify_ci_and_docs_consistency(repo_root: Optional[Path | str] = None) -> Li
 
             # Check ci-success aggregates gate jobs
             ci_success_needs = set(jobs.get("ci-success", {}).get("needs", []))
-            expected_needs = {"classify", "sqlite", "sqlite-compat", "postgres", "mysql", "mysql-compat"}
+            expected_needs = {"classify", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"}
             if not (expected_needs <= ci_success_needs):
                 errors.append(f"ci.yml ci-success job must aggregate PR-gate jobs, missing: {expected_needs - ci_success_needs}")
 

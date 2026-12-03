@@ -1045,7 +1045,7 @@ Open doubts from the README/GUIDE/CONTRIBUTING audit (verify each, then fix the 
 - [ ] **Run the Executable Documentation in Docs-Only PRs**:
   - The `classify` step in `.github/workflows/ci.yml` treats `docs/internal-api.md` as docs-only, but `test_readme_examples.py` executes its Python examples, so a docs-only PR can skip them. Either run the docs test for every docs change or keep the executed documents out of the docs-only whitelist.
 - [ ] **Fix Stale CI and Makefile Comments**:
-  - The `ci.yml` header says the `mysql` and `mysql-compat` jobs "stay serial", but both use `scripts/ci_parallel.py`; the Makefile `docker-test` comment says the AST suites run per engine, but they run on SQLite only; the Makefile `help` omits several targets.
+  - The Makefile `docker-test` comment says the AST suites run per engine, but they run on SQLite only; the Makefile `help` omits several targets.
 - [ ] **Verify `docs/research-ivm-strategies.md` Inventory and Prune `reviews/`**:
   - The inventory matrix is a snapshot of an old commit and its prototypes live outside the repository; re-verify or mark it as a historical snapshot.
   - The root `reviews/` directory (five old review files) looks stale; decide whether to keep it under `docs/` or delete it.
