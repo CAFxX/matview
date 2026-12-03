@@ -21,6 +21,7 @@ from ..engines import (
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
+from ..name_binding import pg_dollar_quote
 from ..logical_ir import (
     ColumnDef,
     IncrementalBackfillSpec,
@@ -56,10 +57,7 @@ class Tier3Mixin(MixinHost):
     def _pg_execute_fresh_plan_stmt(sql: str) -> str:
         """PL/pgSQL ``EXECUTE`` of ``sql`` (planned at every execution, never
         cached), dollar-quoted with a tag that does not occur in ``sql``."""
-        tag = "__mv_q"
-        while f"${tag}$" in sql:
-            tag += "_"
-        return f"EXECUTE ${tag}${sql}${tag}$;"
+        return f"EXECUTE {pg_dollar_quote(sql, '__mv_q')};"
 
     def _compile_tier3_atomic_sync(self) -> MaterializedViewPlan:
         view_name = self.view.view_name

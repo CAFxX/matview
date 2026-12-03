@@ -887,6 +887,49 @@ also supports other drivers (APSW, SQLCipher, libSQL on SQLite) and documents
 the per-driver behaviour: [Transactions and
 drivers](docs/internal-api.md#transactions-and-drivers).
 
+### Name resolution in maintenance code
+
+Triggers run in the writer's session, so that session must not decide which
+tables they use.
+
+- **PostgreSQL.** Every maintenance function records `SET search_path` as the
+  registering connection's effective schemas (`"$user"` already expanded) with
+  `pg_temp` listed last, and trigger bodies read source tables
+  schema-qualified. A writer's temporary tables, own schema or `search_path`
+  therefore cannot replace a source table or a matview object. Lifecycle
+  operations run under the same setting and restore the connection's own
+  afterwards; a script printed by the CLI sets and restores it too (apply the
+  whole script in one session). `--check-drift` reports a function whose
+  setting contains `"$user"` or does not end in `pg_temp` as
+  `"triggers_modified"`. Whoever can create tables or functions in a schema of
+  that setting is trusted: register from a connection whose `search_path` lists
+  only schemas you trust.
+- **MySQL and MariaDB.** A session's `TEMPORARY` table replaces a base table of
+  the same name in the triggers that session fires, even when
+  database-qualified. Every maintenance trigger therefore first checks each
+  table it names (sources and matview's own), and a write that would be
+  maintained through a temporary table fails. Drop or rename the temporary
+  table and repeat the write.
+  - MySQL: `ERROR 1137 ... Can't reopen table: 'mv1 temporary table hides
+    <table>'`.
+  - MariaDB 11.2 and later: `matview: a TEMPORARY table hides <table>`.
+  - **Not protected: MariaDB before 11.2** (10.11 included), where a trigger
+    cannot see the temporary table; the view then diverges without an error.
+    The `MYSQL_NO_TRUNCATE_TRIGGER` limitation every registration reports says
+    so there. Do not grant `CREATE TEMPORARY TABLES` to writers of the source
+    tables.
+  - Registration, `--repair` and bulk refreshes refuse a connection that has a
+    temporary table named like a source or a matview table.
+  - The check is chosen by the target engine: compile scripts with the engine
+    version they will run on (the manager detects it).
+- **SQLite** binds the objects a trigger names to the trigger's own database;
+  `TEMP` tables do not replace them.
+
+A view that names a source with a schema or database qualifier is accepted only
+when the bare name is the same table (on MySQL/MariaDB: the connected
+database); otherwise registration refuses it and says how to change the
+connection.
+
 ### Initial population and backfill
 
 By default `--apply` populates the view with one `INSERT ... SELECT` in the same
@@ -1391,9 +1434,9 @@ transition tables, its only mechanism: one `AFTER INSERT`, `AFTER UPDATE` and
   comparing the live partition tree against the OID-independent partition
   snapshot persisted in the catalog.
 - `TRUNCATE` of a source (or of one partition) recomputes the view.
-- The trigger functions run with the `search_path` of their creation
-  (`SET search_path FROM CURRENT`), so a writer's own `search_path` cannot
-  redirect the recomputes to other tables.
+- The trigger functions run with a pinned `search_path` ([Name resolution in
+  maintenance code](#name-resolution-in-maintenance-code)), so a writer's
+  session cannot redirect the recomputes to other tables.
 - One query that modifies two or more sources of a join view (a writable CTE,
   a multi-level FK cascade, `TRUNCATE ... CASCADE`, or a user trigger that
   writes another source) is maintained through a statement bracket: a `BEFORE`

@@ -43,6 +43,7 @@ from .connectivity import (
     unwrap_dbapi_connection,
     with_probed_pg_nondet_collations,
 )
+from .name_binding import mysql_creates_temporary_table, pg_pinned_search_path
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
     Dialect,
@@ -188,7 +189,9 @@ from .sql_frontend import (
 # 36: Backing column types of set-operation columns and scalar subqueries are
 #     resolved per query scope; plan-dependent floating-point aggregates are
 #     refused by default (opt-in maintains them by an exact full refresh).
-MATVIEW_GENERATOR_VERSION = "36"
+# 37: PostgreSQL functions record a pinned search_path and read sources
+#     schema-qualified; MySQL/MariaDB triggers read sources through views.
+MATVIEW_GENERATOR_VERSION = "37"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -851,9 +854,15 @@ class MaterializedViewManager:
                 restore_autocommit.append(physical)
         self._lifecycle_depth = 1
         succeeded = False
+        saved_search_path: Optional[str] = None
         try:
             if operation in self._CATALOG_CHANGING_OPERATIONS:
                 self._lock_catalog_for_change()
+            saved_search_path = self._pg_pin_search_path()
+            if saved_search_path is not None and operation not in self._CATALOG_CHANGING_OPERATIONS:
+                # No catalog lock to keep: leave the operation free to choose
+                # its transaction's isolation level before its first query.
+                self._commit()
             yield
             succeeded = True
         finally:
@@ -874,11 +883,132 @@ class MaterializedViewManager:
                             )
                     else:
                         self._rollback()
+                if saved_search_path is not None:
+                    self._pg_restore_search_path(saved_search_path)
             finally:
                 for layer in restore_autocommit:
                     if dbapi_transaction_state(self.conn) is not False:
                         self._rollback()
                     layer.autocommit = True
+
+    def _pg_pin_search_path(self) -> Optional[str]:
+        """PostgreSQL: run a lifecycle operation, and record in every function it
+        creates (``SET search_path FROM CURRENT``), the connection's effective
+        schemas followed by ``pg_temp`` (`pg_pinned_search_path`). The setting
+        is session-level, so it survives the operation's intermediate commits.
+        Returns the value to restore, or None when nothing was changed."""
+        if self.dialect != Dialect.POSTGRES:
+            return None
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT pg_catalog.current_setting('search_path'), "
+                "pg_catalog.current_schemas(false)::pg_catalog.text[]"
+            )
+            row = cur.fetchone()
+            if not row or not isinstance(row[1], (list, tuple)):
+                return None
+            pinned = pg_pinned_search_path([str(s) for s in row[1]])
+            if pinned is None:
+                return None
+            self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (pinned,))
+        return str(row[0])
+
+    def _pg_restore_search_path(self, value: str) -> None:
+        try:
+            with self._cursor() as cur:
+                self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (value,))
+            self._commit()
+        except Exception:
+            # A broken connection: the operation's own outcome is what matters.
+            self._rollback()
+
+    def _pg_with_source_schemas(self, schemas: Dict[str, TableSchema]) -> Dict[str, TableSchema]:
+        """``schemas`` with the schema each table resolves in, so maintenance can
+        read the sources schema-qualified."""
+        names = [ts.name for ts in schemas.values()]
+        if not names:
+            return schemas
+        found: Dict[str, str] = {}
+        with self._cursor() as cur:
+            self._execute_param(
+                cur,
+                "SELECT v.t, n.nspname FROM (VALUES "
+                + ", ".join("(?)" for _ in names)
+                + ") AS v(t) "
+                "JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(v.t)) "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+                tuple(names),
+            )
+            for row in cur.fetchall() or []:
+                if not str(row[1]).startswith("pg_temp"):
+                    found[str(row[0])] = str(row[1])
+        return {
+            key: replace(ts, db_schema=found[ts.name]) if ts.name in found else ts
+            for key, ts in schemas.items()
+        }
+
+    def _refuse_unresolvable_qualified_sources(self, plan: MaterializedViewPlan) -> None:
+        """Maintenance reads each source by one name. A schema- or
+        database-qualified source is supported only when the bare name is the
+        same relation; otherwise another table would silently be maintained."""
+        if self.dialect not in (Dialect.POSTGRES, Dialect.MYSQL):
+            return
+        try:
+            ast = parse_sql_ast(plan.view_spec.raw_select_sql, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return
+        refs = {
+            (str(t.db), str(t.name), sqlglot_exp.Table(this=t.this.copy(), db=t.args["db"].copy()).sql(
+                dialect="postgres" if self.dialect == Dialect.POSTGRES else "mysql"
+            ), t.this.copy())
+            for t in ast.find_all(sqlglot_exp.Table)
+            if t.db and t.name
+        }
+        for db, name, qualified, ident in sorted(refs, key=lambda r: r[2]):
+            with self._cursor() as cur:
+                if self.dialect == Dialect.POSTGRES:
+                    self._execute_param(
+                        cur,
+                        "SELECT pg_catalog.to_regclass(?) IS DISTINCT FROM pg_catalog.to_regclass(?)",
+                        (qualified, ident.sql(dialect="postgres")),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0] is True:
+                        raise UnsupportedMaterializedViewError(
+                            f"View '{plan.view_name}' reads {qualified}, but maintenance reads sources by "
+                            f"name and {ident.sql(dialect='postgres')} is a different relation (or none) under "
+                            f"this connection's search_path. Register with a search_path in which the bare name "
+                            f"resolves to {qualified}: list schema {db} before any other schema that has a table "
+                            f"of that name (SET search_path = ..., {db}, ...)."
+                        )
+                else:
+                    cur.execute("SELECT DATABASE()")
+                    row = cur.fetchone()
+                    if row and isinstance(row[0], str) and row[0] != db:
+                        raise UnsupportedMaterializedViewError(
+                            f"View '{plan.view_name}' reads {qualified}, a table of another database: only "
+                            f"tables of the connected database ({row[0]}) are maintained. Connect to database "
+                            f"{db}, or move the table."
+                        )
+
+    def _refuse_mysql_temporary_shadows(self, tables: Sequence[str]) -> None:
+        """MySQL/MariaDB: this session's ``TEMPORARY`` table replaces a base table
+        of the same name in every statement the manager runs, qualified or not."""
+        if self.dialect != Dialect.MYSQL:
+            return
+        for table in sorted({str(t) for t in tables}):
+            with self._cursor() as cur:
+                try:
+                    cur.execute("SHOW CREATE TABLE `" + table.replace("`", "``") + "`")
+                    row = cur.fetchone()
+                except Exception:
+                    continue  # No such table: compilation reports it.
+            if row and len(row) > 1 and mysql_creates_temporary_table(str(row[1])):
+                raise UnsupportedMaterializedViewError(
+                    f"This session has a TEMPORARY table `{table}`, which replaces the base table of that "
+                    f"name in every statement of the session: matview would read the temporary one. Run "
+                    f"DROP TEMPORARY TABLE `{table}`, or use another connection."
+                )
 
     # Lifecycle operations that add, replace, drop or repopulate views. On
     # PostgreSQL they take the catalog lock bulk_changes() holds, so they wait
@@ -2711,6 +2841,8 @@ class MaterializedViewManager:
         current_schema: Optional[str] = None,
     ) -> MaterializedViewPlan:
         view = self._classify_native_functions(schemas, view, plain_views=plain_views, current_schema=current_schema)
+        if self.dialect == Dialect.POSTGRES:
+            schemas = self._pg_with_source_schemas(schemas)
         eff_ev = (
             with_probed_pg_nondet_collations(self.conn, self.engine_version)
             if self.dialect == Dialect.POSTGRES
@@ -2744,6 +2876,7 @@ class MaterializedViewManager:
                 plan.view_name,
                 [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names],
             )
+        self._refuse_unresolvable_qualified_sources(plan)
         return plan
 
     def _classify_native_functions(
@@ -2909,6 +3042,7 @@ class MaterializedViewManager:
             # _lock_catalog_for_change).
             self._lock_catalog_for_change()
         catalog = self.get_catalog()
+        self._refuse_mysql_temporary_shadows(v_spec.referenced_tables)
         if compiled_plan is not None:
             plan = compiled_plan
         else:
@@ -3605,14 +3739,11 @@ class MaterializedViewManager:
         return out
 
     @staticmethod
-    def _pg_search_path_setting_is_valid(
-        sp_raw: Optional[str],
-        schema_name: str,
-        current_user: Optional[str] = None,
-    ) -> bool:
+    def _pg_search_path_setting_is_valid(sp_raw: Optional[str], schema_name: str) -> bool:
         """Return True iff the ``search_path`` value extracted from
-        ``pg_proc.proconfig`` is non-empty and resolves ``schema_name``
-        (either directly or via ``"$user"`` when ``schema_name == current_user``)."""
+        ``pg_proc.proconfig`` is pinned: it names ``schema_name``, has no
+        ``"$user"`` (expanded per writer) and lists ``pg_temp`` last (left out,
+        temporary objects are searched first)."""
         if sp_raw is None:
             return False
         sp_val = sp_raw.strip()
@@ -3639,17 +3770,15 @@ class MaterializedViewManager:
                 cur_tok.append(ch)
             i += 1
         tokens.append("".join(cur_tok).strip())
-        parsed: Set[str] = set()
+        parsed: List[str] = []
         for tok in tokens:
             if not tok:
                 continue
             if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
-                parsed.add(tok[1:-1].replace('""', '"'))
+                parsed.append(tok[1:-1].replace('""', '"'))
             else:
-                parsed.add(tok.lower())
-        return schema_name in parsed or (
-            current_user is not None and schema_name == current_user and "$user" in parsed
-        )
+                parsed.append(tok.lower())
+        return bool(parsed) and parsed[-1] == "pg_temp" and "$user" not in parsed and schema_name in parsed
 
     def _views_trigger_drift(
         self,
@@ -4039,7 +4168,7 @@ class MaterializedViewManager:
             # Resolve the catalog's own schema (and current_user) once so we
             # reject cross-schema decoy functions and validate "$user" strictly
             # against current_user.
-            expected_schema_oid, expected_schema_name, pg_current_user = (
+            expected_schema_oid, expected_schema_name, _current_user = (
                 self._pg_resolve_catalog_schema_meta(cur)
             )
 
@@ -4187,7 +4316,6 @@ class MaterializedViewManager:
                                     and not self._pg_search_path_setting_is_valid(
                                         None if live_sp_raw is None else str(live_sp_raw),
                                         sp_schema,
-                                        current_user=pg_current_user,
                                     )
                                 )
                             ):
@@ -4274,7 +4402,6 @@ class MaterializedViewManager:
                                 and not self._pg_search_path_setting_is_valid(
                                     None if live_sp_raw is None else str(live_sp_raw),
                                     sp_schema,
-                                    current_user=pg_current_user,
                                 )
                             )
                         ):
@@ -4490,6 +4617,9 @@ class MaterializedViewManager:
             entry = catalog[target_name]
             v_name = entry["view_name"]
             plan = self._stored_plan(schemas, entry, plain_views=plain_views, current_schema=cur_schema)
+            self._refuse_mysql_temporary_shadows(
+                [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names]
+            )
             sig = self._compute_signature(plan, schemas)
             extra_ddls = (
                 {target_name: plan.readonly_trigger_ddls}
@@ -4936,6 +5066,9 @@ class MaterializedViewManager:
                 plain_views=plain_views,
                 current_schema=cur_schema,
                 exclude_views=target_names_excl,
+            )
+            self._refuse_mysql_temporary_shadows(
+                [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names]
             )
             self._execute_param(
                 cur,

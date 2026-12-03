@@ -46,9 +46,10 @@ The rules every body follows:
    (direct partition writes fire only the partition's statement triggers). A
    source that is itself a partition or an inheritance child, or that has
    non-partition inheritance children, is refused at installation.
-6. The functions run with the search_path of their creation (``SET
-   search_path FROM CURRENT``): a writer's search_path cannot redirect the
-   recomputes to other tables.
+6. The functions run with the search_path pinned at their creation (concrete
+   schemas, then ``pg_temp``) and read the sources schema-qualified (see
+   `name_binding`): a writer's session cannot redirect the recomputes to other
+   tables.
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from .._host import MixinHost
 from ..engines import AggFunc, UnsupportedMaterializedViewError
 from ..logical_ir import SelectItem, TableSchema
+from ..name_binding import pg_dollar_quote
 from .templates import render_procedural_sql
 
 SIGN = "__mv_s"
@@ -106,6 +108,11 @@ def signed_rows_sql(event: str) -> str:
     if event == "UPDATE":
         return f"{old}\n        UNION ALL\n        {new}"
     raise ValueError(f"no transition tables for event {event!r}")
+
+
+def _format_text(name: str) -> str:
+    """``name`` written inside a single-quoted ``format()`` string."""
+    return name.replace("%", "%%").replace("'", "''")
 
 
 @dataclass(frozen=True)
@@ -371,12 +378,12 @@ class PgStatementMaintenanceMixin(MixinHost):
         for trg, timing, event, referencing, fn in installs:
             ref_sql = f" REFERENCING {referencing}" if referencing else ""
             stmt = (
-                f"CREATE TRIGGER {trg} {timing} {event} ON %s{ref_sql} "
-                f"FOR EACH STATEMENT EXECUTE FUNCTION {fn}()"
+                f"CREATE TRIGGER {_format_text(trg)} {timing} {event} ON %s{ref_sql} "
+                f"FOR EACH STATEMENT EXECUTE FUNCTION {_format_text(fn)}()"
             )
             creates.append(f"        EXECUTE format('{stmt}', __mv_child);")
             creates.append(
-                f"        EXECUTE format('ALTER TABLE %s ENABLE ALWAYS TRIGGER {trg}', __mv_child);"
+                f"        EXECUTE format('ALTER TABLE %s ENABLE ALWAYS TRIGGER {_format_text(trg)}', __mv_child);"
             )
         return render_procedural_sql(
             "pg_partition_trigger_install",
@@ -2184,9 +2191,8 @@ class PgStatementMaintenanceMixin(MixinHost):
         text_list = ",\n           ".join(f"'pg_catalog.{t}'::pg_catalog.regtype" for t in text_types)
         num = "pg_catalog.numeric"
         ivl = "v::pg_catalog.interval"
-        return (
-            f"CREATE OR REPLACE FUNCTION {fn}(v anyelement) RETURNS text\n"
-            "LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET search_path FROM CURRENT AS $mv_key$\n"
+        body = (
+            "\n"
             "DECLARE\n"
             "  t pg_catalog.regtype := pg_catalog.pg_typeof(v);\n"
             "  s pg_catalog.text;\n"
@@ -2309,7 +2315,11 @@ class PgStatementMaintenanceMixin(MixinHost):
             "  RAISE EXCEPTION 'matview: a grouping key of type % is not supported', pg_catalog.format_type(t, NULL)\n"
             "    USING ERRCODE = 'feature_not_supported';\n"
             "END\n"
-            "$mv_key$;"
+        )
+        return (
+            f"CREATE OR REPLACE FUNCTION {fn}(v anyelement) RETURNS text\n"
+            "LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET search_path FROM CURRENT AS "
+            f"{pg_dollar_quote(body, 'mv_key')};"
         )
 
     def _pg_probe_queries(
@@ -3257,9 +3267,6 @@ class PgStatementMaintenanceMixin(MixinHost):
         tables = sorted({t for t in self.view.referenced_tables})
         if not tables:
             return None
-        tag = "$mv_sql$"
-        while tag in sql:
-            tag = tag[:-1] + "x$"
         table_list = ", ".join("'" + self._q(t).replace("'", "''") + "'" for t in tables)
 
         probe_queries = self._pg_probe_queries(
@@ -3417,7 +3424,7 @@ class PgStatementMaintenanceMixin(MixinHost):
 
         body = (
             "DECLARE\n"
-            f"  q pg_catalog.text := {tag}{sql}{tag};\n"
+            f"  q pg_catalog.text := {pg_dollar_quote(sql, 'mv_sql')};\n"
             "  ver_num pg_catalog.int4 := pg_catalog.current_setting('server_version_num')::pg_catalog.int4;\n"
             "  r record;\n"
             "  probe_rec record;\n"
@@ -3432,7 +3439,4 @@ class PgStatementMaintenanceMixin(MixinHost):
             f"{legacy_scan_block}"
             "END\n"
         )
-        do_tag = "$mv_coll$"
-        while do_tag in body:
-            do_tag = do_tag[:-1] + "x$"
-        return f"DO {do_tag}\n{body}{do_tag};"
+        return f"DO {pg_dollar_quote(chr(10) + body, 'mv_coll')};"

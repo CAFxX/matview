@@ -5316,7 +5316,12 @@ class TestMySqlReadCommittedJoinGuardCodegen(unittest.TestCase):
                 schemas, view_sql, dialect=Dialect.MYSQL, engine_version="mariadb:11.8",
                 ignore_limitations=True,
             )
-            self.assertNotIn("SIGNAL SQLSTATE '45000'", "\n".join(maria.trigger_ddls))
+            # (MariaDB's temporary-table checks signal too; no other signal.)
+            maria_sql = "\n".join(maria.trigger_ddls)
+            self.assertEqual(
+                maria_sql.count("SIGNAL SQLSTATE '45000'"), maria_sql.count("'matview: a TEMPORARY table hides ")
+            )
+            self.assertNotIn("READ-COMMITTED", maria_sql)
             pg = generate_materialized_view(
                 schemas, view_sql, dialect=Dialect.POSTGRES, engine_version="postgres:18",
                 ignore_limitations=True,

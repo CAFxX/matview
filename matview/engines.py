@@ -195,6 +195,12 @@ class EngineVersion:
         return self.is_postgres and self.at_least((11, 0, 0))
 
     @property
+    def supports_mariadb_temporary_table_listing(self) -> bool:
+        """``information_schema.TABLES`` lists the session's temporary tables
+        (MariaDB 11.2), so a trigger can detect one hiding a table it names."""
+        return self.is_mariadb and self.at_least((11, 2, 0))
+
+    @property
     def supports_pg_nulls_not_distinct(self) -> bool:
         return self.is_postgres and self.at_least((15, 0, 0))
 

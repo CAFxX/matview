@@ -2673,6 +2673,14 @@ class TranspiledConnectionAdapter:
             # Logical-replication subscription probe: SQLite has none (emulation,
             # not evidence; native coverage is test_pg_logical_subscription.py).
             return [(0,)], 1
+        # search_path pinning around lifecycle operations: the emulation has one
+        # schema (native: test_generated_code_environment.py).
+        if self.dialect == Dialect.POSTGRES and "PG_CATALOG.CURRENT_SCHEMAS(FALSE)" in s_up:
+            return [('"$user", public', ["public"])], 1
+        if self.dialect == Dialect.POSTGRES and s_up.startswith("SELECT PG_CATALOG.SET_CONFIG('SEARCH_PATH'"):
+            return [("public, pg_temp",)], 1
+        if self.dialect == Dialect.POSTGRES and "PG_CATALOG.TO_REGCLASS(PG_CATALOG.QUOTE_IDENT(" in s_up:
+            return [], 0
         if self.dialect == Dialect.POSTGRES and s_up.startswith("SELECT TO_REGCLASS("):
             name = str((params or [None])[0])
             found = self._sq_conn.execute(
@@ -3044,6 +3052,16 @@ class TranspiledConnectionAdapter:
                     m_tr.group(2).upper(),
                     m_tr.group(3),
                     m_tr.group(4).strip(),
+                )
+                # The leading temporary-shadow checks: the emulation has no
+                # MySQL temporary tables (native: test_generated_code_environment.py).
+                body = re.sub(
+                    r"^(?:DO\s+\(SELECT 1 FROM `[^`]+` AS `mv1 temporary table hides [^`]*`, "
+                    r"`[^`]+` AS `mv2 temporary table hides [^`]*` WHERE FALSE\);\s*"
+                    r"|IF EXISTS \(SELECT 1 FROM information_schema\.TABLES [^\n]*?TABLE_TYPE = 'TEMPORARY'\) "
+                    r"THEN SIGNAL [^\n]*? END IF;\s*)+",
+                    "",
+                    body,
                 )
                 m_skip_wrap = re.match(
                     r"^IF\s+NOT\s+\(COALESCE\(@__matview_skip_triggers,\s*0\)\s*<>\s*0\s+AND\s+IS_USED_LOCK\("
@@ -8347,6 +8365,9 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 if statement == self.fail_on:
                     raise RuntimeError("isolation setup rejected")
 
+            def fetchone(self) -> None:
+                return None
+
         class FailingConnection:
             # A driver that reports its (idle) transaction state, as the
             # manager requires before owning the transaction.
@@ -8409,8 +8430,10 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                         f"Unable to establish snapshot isolation for {dialect.value} backfill",
                     ):
                         manager.backfill_incrementally(plan, snapshot_isolation=True)
+                    # PostgreSQL lifecycle operations first read the
+                    # connection's search_path to pin it.
                     self.assertEqual(
-                        failing_conn.cursor_instance.statements,
+                        [s for s in failing_conn.cursor_instance.statements if "current_schemas" not in s],
                         expected_statements,
                     )
                     self.assertEqual(failing_conn.rollback_calls, 1)

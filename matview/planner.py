@@ -12,6 +12,7 @@ import sqlglot.tokens
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
+from .name_binding import guard_mysql_temporary_tables, qualify_pg_sources
 from ._host import MixinHost
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
@@ -218,6 +219,16 @@ class PlannerMixin(MixinHost):
                 )
             )
         if self.dialect == Dialect.MYSQL and ref_tables:
+            # Every MySQL/MariaDB registration states this limitation, so the
+            # engine's other unguardable hole is announced with it.
+            undetected = (
+                f" Also, {self.engine_version.label} cannot show a trigger the writer's temporary tables: a TEMPORARY "
+                f"table named like a source or matview table silently replaces it in the maintenance triggers "
+                f"(MariaDB 11.2 and later fail such a write; until then, do not grant CREATE TEMPORARY TABLES "
+                f"to writers)."
+                if self._mariadb_cannot_see_temporary_tables()
+                else ""
+            )
             lims.append(
                 TransparencyLimitation(
                     code="MYSQL_NO_TRUNCATE_TRIGGER",
@@ -227,6 +238,7 @@ class PlannerMixin(MixinHost):
                     description=(
                         f"MySQL treats TRUNCATE TABLE on base table(s) ({', '.join(ref_tables)}) as a DDL "
                         f"operation that bypasses AFTER DELETE triggers, and MySQL does not support AFTER TRUNCATE triggers."
+                        f"{undetected}"
                     ),
                     mitigation="Use DELETE FROM <table>; instead of TRUNCATE TABLE, or run within manager.bulk_changes().",
                 )
@@ -5037,7 +5049,39 @@ class PlannerMixin(MixinHost):
         diags = list(getattr(getattr(self, "_context", None), "strategy_diagnostics", ()) or ())
         if diags:
             plan = replace(plan, strategy_diagnostics=[*plan.strategy_diagnostics, *diags])
-        return plan
+        return self._bind_source_relations(plan)
+
+    def _bind_source_relations(self, plan: MaterializedViewPlan) -> MaterializedViewPlan:
+        """Keep the writer's session from deciding which tables the maintenance
+        triggers use (see `name_binding`)."""
+        internal = tuple({p.lower() for p in (self.object_prefix, "__mv") if p})
+        sources = [ts for ts in self.schemas.values() if not ts.name.lower().startswith(internal)]
+        if self.dialect == Dialect.POSTGRES:
+            qualified = {ts.name: ts.db_schema for ts in sources if ts.db_schema}
+            if not qualified:
+                return plan
+            return replace(plan, trigger_ddls=[qualify_pg_sources(d, qualified) for d in plan.trigger_ddls])
+        if self.dialect != Dialect.MYSQL or self._mariadb_cannot_see_temporary_tables():
+            return plan
+        relations = [
+            *(ts.name for ts in sources),
+            plan.backing_table_name,
+            *plan.auxiliary_table_names,
+            self.watermark_catalog_table,
+            self.repair_fence_catalog_table,
+        ]
+        guarded = guard_mysql_temporary_tables(
+            plan.trigger_ddls,
+            [str(r).strip("`") for r in relations if r],
+            mariadb=self.subdialect == EngineSubdialect.MARIADB,
+        )
+        return replace(plan, trigger_ddls=guarded)
+
+    def _mariadb_cannot_see_temporary_tables(self) -> bool:
+        return (
+            self.subdialect == EngineSubdialect.MARIADB
+            and not self.engine_version.supports_mariadb_temporary_table_listing
+        )
 
     def compile(self) -> MaterializedViewPlan:
         first_plan = self._compile_single_plan()
