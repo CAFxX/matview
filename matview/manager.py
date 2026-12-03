@@ -190,7 +190,8 @@ from .sql_frontend import (
 #     resolved per query scope; plan-dependent floating-point aggregates are
 #     refused by default (opt-in maintains them by an exact full refresh).
 # 37: PostgreSQL functions record a pinned search_path and read sources
-#     schema-qualified; MySQL/MariaDB triggers read sources through views.
+#     schema-qualified; MySQL/MariaDB triggers first fail a write when a
+#     TEMPORARY table hides a table they name.
 MATVIEW_GENERATOR_VERSION = "37"
 
 
@@ -884,13 +885,15 @@ class MaterializedViewManager:
                             )
                     else:
                         self._rollback()
-                if saved_search_path is not None:
-                    self._pg_restore_search_path(saved_search_path)
             finally:
-                for layer in restore_autocommit:
-                    if dbapi_transaction_state(self.conn) is not False:
-                        self._rollback()
-                    layer.autocommit = True
+                try:
+                    if saved_search_path is not None:
+                        self._pg_restore_search_path(saved_search_path)
+                finally:
+                    for layer in restore_autocommit:
+                        if dbapi_transaction_state(self.conn) is not False:
+                            self._rollback()
+                        layer.autocommit = True
 
     def _pg_pin_search_path(self) -> Optional[str]:
         """PostgreSQL: run a lifecycle operation, and record in every function it
@@ -916,6 +919,8 @@ class MaterializedViewManager:
 
     def _pg_restore_search_path(self, value: str) -> None:
         try:
+            if dbapi_transaction_state(self.conn) is not False:
+                self._rollback()  # a failed commit left it open
             with self._cursor() as cur:
                 self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (value,))
             self._commit()
