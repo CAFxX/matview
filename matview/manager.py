@@ -2073,7 +2073,9 @@ class MaterializedViewManager:
 
         The exclusive catalog row lock is taken here, after the chunk's range
         lock and fold -- the same lock order as before ownership checks
-        existed -- so writers are not blocked for the whole batch.
+        existed -- so writers are not blocked for the whole batch. On
+        PostgreSQL a non-snapshot batch that has not excluded writers first
+        takes it without waiting (_lock_pg_watermark_nowait).
         upper_pk > cursor_pk, so a matching row is always changed (MySQL
         reports changed, not matched, rows). Engine deadlock/lock-wait-timeout
         errors propagate to the batch retry, which is exact because the
@@ -2175,6 +2177,35 @@ class MaterializedViewManager:
             return code in ("40P01", "40001")
         return False
 
+    class _ChunkWritersInFlight(Exception):
+        """Internal retry sentinel: a PostgreSQL chunk could not lock the
+        catalog watermark without waiting for in-flight writers."""
+
+    def _lock_pg_watermark_nowait(self, cur: Any, view_name: str) -> None:
+        """Lock the catalog watermark of a folded chunk, never waiting.
+
+        The fold holds group rows that writer transactions need, while a
+        writer that skipped an unprocessed row holds a shared lock on the
+        catalog row until it ends. Waiting here therefore deadlocks with that
+        writer's next write, and because new shared lockers join the old ones,
+        a steady stream of writers starves the chunk (and the writers that keep
+        deadlocking with it). On conflict the caller rolls the fold back and
+        re-runs the chunk with writers excluded before it holds anything they
+        need.
+        """
+        try:
+            cur.execute(f"LOCK TABLE {self.catalog_table} IN ROW EXCLUSIVE MODE NOWAIT;")
+            self._execute_param(
+                cur,
+                f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ? FOR UPDATE NOWAIT",
+                (view_name,),
+            )
+            cur.fetchall()
+        except Exception as exc:
+            if self._is_lock_timeout_error(exc):  # NOWAIT raises 55P03
+                raise self._ChunkWritersInFlight() from exc
+            raise
+
     class _PhantomChunkInsert(Exception):
         """Internal retry sentinel when a PostgreSQL concurrent INSERT lands in
         a PK gap inside (cursor_pk, upper_pk] between the chunk's FOR UPDATE
@@ -2240,14 +2271,16 @@ class MaterializedViewManager:
         for tmpl in spec.chunk_sql_templates:
             cur.execute(tmpl, (cursor_pk, upper_pk))
         still_active = 1 if upper_pk < max_pk else 0
+        if not snapshot_isolation and self.dialect == Dialect.POSTGRES and not pg_lock_table:
+            self._lock_pg_watermark_nowait(cur, plan.view_name)
         self._advance_backfill_watermark(cur, plan.view_name, cursor_pk, upper_pk, max_pk, still_active)
         if not snapshot_isolation and self.dialect == Dialect.POSTGRES and before_pks is not None:
             # Because PostgreSQL SELECT ... FOR UPDATE has no gap locks, a
             # concurrent INSERT whose PK falls in a gap inside (cursor_pk, upper_pk]
             # may have skipped trigger maintenance (taking FOR SHARE on the catalog
             # row) and committed after our fold scanned the range. Now that we hold
-            # the catalog row lock (waiting for all in-flight skippers and blocking
-            # new ones until COMMIT), verify no phantom PKs appeared in the chunk.
+            # the catalog row lock (no skipper is in flight, and new ones are
+            # blocked until COMMIT), verify no phantom PKs appeared in the chunk.
             self._execute_param(
                 cur,
                 f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ? AND {pk_col} <= ?",
@@ -2450,14 +2483,20 @@ class MaterializedViewManager:
                 upper_pk = min(max_pk, cursor_pk + batch_size)
                 attempt = 0
                 phantom_retries = 0
+                exclude_pg_writers = False
                 while True:
                     try:
                         self._run_pk_range_batch(
                             cur, plan, spec, base_t, pk_col,
                             cursor_pk, upper_pk, max_pk, snapshot_isolation,
-                            pg_lock_table=(phantom_retries >= 2),
+                            pg_lock_table=(exclude_pg_writers or phantom_retries >= 2),
                         )
                         break
+                    except self._ChunkWritersInFlight:
+                        # Only raised with writers not excluded, so at most
+                        # once per chunk.
+                        self._rollback()
+                        exclude_pg_writers = True
                     except self._PhantomChunkInsert:
                         phantom_retries += 1
                         if phantom_retries > 4:
@@ -2493,6 +2532,9 @@ class MaterializedViewManager:
                             raise
                         attempt += 1
                         self._rollback()
+                        if self.dialect == Dialect.POSTGRES and self._is_transient_lock_error(exc):
+                            # Deadlock/serialization victim: do not collide again.
+                            exclude_pg_writers = True
                         self._backfill_sleep(self._backfill_retry_delay(attempt))
                 batches_run += 1
                 cursor_pk = upper_pk

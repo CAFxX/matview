@@ -2941,6 +2941,78 @@ class NativeBackfillLockingTests(unittest.TestCase):
 
         self._for_each_engine(body)
 
+    def test_postgres_chunk_never_waits_for_writers_while_holding_its_fold(self) -> None:
+        # Writer A has skipped an unprocessed row, so its transaction holds a
+        # shared lock on the catalog row until it ends. A chunk that folded
+        # (locking group rows) and then *waited* for that catalog row
+        # deadlocked with A's next write to one of those groups, and writers
+        # arriving meanwhile joined the shared lock and starved the chunk (CI:
+        # one writer chosen as deadlock victim 50 times in a row). The chunk
+        # must instead give up its fold, wait holding nothing writers need,
+        # and queue new writers behind itself.
+        from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
+
+        if not os.environ.get("POSTGRES_DSN"):
+            self.skipTest("POSTGRES_DSN not set; native engine test only")
+        engine, dsn = Dialect.POSTGRES, os.environ["POSTGRES_DSN"]
+        fx = self._fixture(engine, dsn)
+        threads: List[threading.Thread] = []
+        try:
+            first = self._session(engine, dsn, fx)
+            second = self._session(engine, dsn, fx)
+            monitor = self._session(engine, dsn, fx)
+            backfill_sid = _session_id(engine, fx["conn"])
+            second_sid = _session_id(engine, second)
+            manager = fx["manager"]
+            retry_delays: List[float] = []
+            manager._backfill_sleep = retry_delays.append
+            errors: List[BaseException] = []
+            backfill_done = threading.Event()
+            second_done = threading.Event()
+            fc = first.cursor()
+
+            def on_progress(batch: int, _rows: int) -> None:
+                if batch == 1:  # row 30 is still unprocessed
+                    fc.execute(f"UPDATE {fx['table']} SET amt = amt + 1 WHERE id = 30")
+
+            def run(target, done: threading.Event) -> None:
+                def body() -> None:
+                    try:
+                        target()
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        done.set()
+
+                threads.append(threading.Thread(target=body, daemon=True))
+                threads[-1].start()
+
+            def write_second() -> None:
+                second.cursor().execute(f"UPDATE {fx['table']} SET amt = amt + 1 WHERE id = 31")
+                second.commit()
+
+            run(lambda: manager.backfill_incrementally(fx["plan"], batch_size=10, on_progress=on_progress), backfill_done)
+            first_sid = first.get_backend_pid()
+            _wait_until_lock_waiting(engine, monitor, backfill_sid, backfill_done, blocker_sid=first_sid)
+            # A group of the waiting chunk (processed key range: id > max_pk).
+            fc.execute(f"INSERT INTO {fx['table']} VALUES (100, 'G1', 5)")
+            run(write_second, second_done)
+            _wait_until_lock_waiting(engine, monitor, second_sid, second_done, blocker_sid=backfill_sid)
+            first.commit()
+            for th in threads:
+                th.join(timeout=60)
+                self.assertFalse(th.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(retry_delays, [], "the backfill was chosen as a deadlock victim")
+            self._assert_equal_live(fx)
+            self.assertEqual(manager.get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
+        finally:
+            if threads:  # after a failure: release the first writer's locks
+                fx["sessions"][0].rollback()
+            for th in threads:
+                th.join(timeout=60)
+            self._cleanup(engine, fx)
+
     def test_writer_holding_a_row_in_the_batch_range_does_not_deadlock(self) -> None:
         from test_avg_concurrent_maintenance import _is_lock_waiting, _session_id
 
