@@ -2687,6 +2687,9 @@ class TranspiledConnectionAdapter:
         if self.dialect == Dialect.POSTGRES and s_up.startswith("LOCK TABLE "):
             # SQLite serializes writers database-wide: table locks are implied.
             return [], 0
+        if self.dialect == Dialect.POSTGRES and "FROM PG_CATALOG.PG_SETTINGS WHERE NAME = 'DEADLOCK_TIMEOUT'" in s_up:
+            # The server default (ms); one emulated session never waits.
+            return [(1000,)], 1
 
         if s_up.startswith("DROP SCHEMA PUBLIC") or s_up.startswith("DROP DATABASE"):
             self._reset_sqlite()
