@@ -22,11 +22,12 @@ Statements are read as sqlglot tokens, never with regular expressions.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sqlglot.tokenizer_core import TokenType
 
-from .sql_frontend import _tokenize_sql
+from .sql_frontend import _command_free_tokenize, _tokenize_sql
 
 
 def pg_dollar_quote(body: str, tag: str = "") -> str:
@@ -139,8 +140,16 @@ def qualify_pg_sources(sql: str, source_schemas: Mapping[str, str]) -> str:
     lists, not column qualifiers, aliases or CTE references), including inside
     dollar-quoted function bodies, ``DO`` blocks and ``EXECUTE`` strings.
     """
-    names = {table: '"' + schema.replace('"', '""') + '".' for table, schema in source_schemas.items()}
-    tokens = _tokenize_sql(sql, read="postgres", commands=False)
+    return _qualify(sql, tuple(sorted(source_schemas.items())))
+
+
+# Cached: drift checks and repairs compile the same statements again, and
+# tokenizing a join view's functions costs more than generating them.
+@lru_cache(maxsize=1024)
+def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
+    names = {table: '"' + schema.replace('"', '""') + '".' for table, schema in source_schemas}
+    # PostgreSQL's own tokenizer reads dollar quotes: one pass per body.
+    tokens = _command_free_tokenize(sql, "postgres")
     lowered = {name.lower(): name for name in names}
     edits: List[Tuple[int, int, str]] = []
     frames = [_Frame()]
@@ -183,7 +192,7 @@ def qualify_pg_sources(sql: str, source_schemas: Mapping[str, str]) -> str:
                 text = sql[tok.start : tok.end + 1]
                 tag = text[1 : text.index("$", 1)]
                 body = text[len(tag) + 2 : -(len(tag) + 2)]
-                new_body = qualify_pg_sources(body, source_schemas)
+                new_body = _qualify(body, source_schemas)
                 if new_body != body:
                     edits.append((tok.start, tok.end + 1, pg_dollar_quote(new_body, tag)))
             expect = False
@@ -280,24 +289,27 @@ def _mariadb_shadow_check(table: str) -> str:
     )
 
 
+@lru_cache(maxsize=1024)
+def _guard_trigger(ddl: str, relations: Tuple[str, ...], mariadb: bool) -> str:
+    known = {name.lower(): name for name in relations}
+    check = _mariadb_shadow_check if mariadb else _mysql_shadow_check
+    tokens = _tokenize_sql(ddl, read="mysql", commands=False)
+    begin = next((t for t in tokens if _keyword(t, ddl) == "BEGIN"), None)
+    if begin is None:
+        raise ValueError(f"MySQL trigger without a BEGIN block: {ddl[:80]!r}")
+    words = {str(t.text).lower() for t in tokens if t.start > begin.end and _is_word(t, ddl)}
+    checks = "".join(f"\n    {check(table)}" for table in sorted(known[w] for w in words if w in known))
+    return ddl[: begin.end + 1] + checks + ddl[begin.end + 1 :]
+
+
 def guard_mysql_temporary_tables(
     trigger_ddls: Sequence[str], relations: Sequence[str], *, mariadb: bool = False
 ) -> List[str]:
     """``trigger_ddls`` each starting with a check, per table of ``relations`` it
     names, that fails the write when a ``TEMPORARY`` table of the writer's
     session hides it. ``mariadb`` selects the MariaDB (11.2+) form."""
-    known = {name.lower(): name for name in relations if name}
-    check = _mariadb_shadow_check if mariadb else _mysql_shadow_check
-    guarded: List[str] = []
-    for ddl in trigger_ddls:
-        tokens = _tokenize_sql(ddl, read="mysql", commands=False)
-        begin = next((t for t in tokens if _keyword(t, ddl) == "BEGIN"), None)
-        if begin is None:
-            raise ValueError(f"MySQL trigger without a BEGIN block: {ddl[:80]!r}")
-        words = {str(t.text).lower() for t in tokens if t.start > begin.end and _is_word(t, ddl)}
-        checks = "".join(f"\n    {check(table)}" for table in sorted(known[w] for w in words if w in known))
-        guarded.append(ddl[: begin.end + 1] + checks + ddl[begin.end + 1 :])
-    return guarded
+    named = tuple(sorted({name for name in relations if name}))
+    return [_guard_trigger(ddl, named, mariadb) for ddl in trigger_ddls]
 
 
 __all__: Tuple[str, ...] = (
