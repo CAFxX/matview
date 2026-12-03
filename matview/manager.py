@@ -2073,9 +2073,8 @@ class MaterializedViewManager:
 
         The exclusive catalog row lock is taken here, after the chunk's range
         lock and fold -- the same lock order as before ownership checks
-        existed -- so writers are not blocked for the whole batch. On
-        PostgreSQL a non-snapshot batch that has not excluded writers first
-        takes it without waiting (_lock_pg_watermark_nowait).
+        existed -- so writers are not blocked for the whole batch. A
+        PostgreSQL non-snapshot batch already holds it (_run_pk_range_batch).
         upper_pk > cursor_pk, so a matching row is always changed (MySQL
         reports changed, not matched, rows). Engine deadlock/lock-wait-timeout
         errors propagate to the batch retry, which is exact because the
@@ -2177,39 +2176,27 @@ class MaterializedViewManager:
             return code in ("40P01", "40001")
         return False
 
-    class _ChunkWritersInFlight(Exception):
-        """Internal retry sentinel: a PostgreSQL chunk could not lock the
-        catalog watermark without waiting for in-flight writers."""
+    class _ChunkFoldBlocked(Exception):
+        """Internal retry sentinel: a PostgreSQL chunk holding the catalog
+        watermark could not lock a store row within its fold lock timeout."""
 
-    def _lock_pg_watermark_nowait(self, cur: Any, view_name: str) -> None:
-        """Lock the catalog watermark of a folded chunk, never waiting.
+    # Upper bound of the fold's lock wait on PostgreSQL (see _run_pk_range_batch).
+    _PG_FOLD_LOCK_TIMEOUT_MAX_MS = 100
 
-        The fold holds group rows that writer transactions need, while a
-        writer that skipped an unprocessed row holds a shared lock on the
-        catalog row until it ends. Waiting here therefore deadlocks with that
-        writer's next write, and because new shared lockers join the old ones,
-        a steady stream of writers starves the chunk (and the writers that keep
-        deadlocking with it). On conflict the caller rolls the fold back and
-        re-runs the chunk with writers excluded before it holds anything they
-        need.
-        """
-        try:
-            cur.execute(f"LOCK TABLE {self.catalog_table} IN ROW EXCLUSIVE MODE NOWAIT;")
-            self._execute_param(
-                cur,
-                f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ? FOR UPDATE NOWAIT",
-                (view_name,),
-            )
-            cur.fetchall()
-        except Exception as exc:
-            if self._is_lock_timeout_error(exc):  # NOWAIT raises 55P03
-                raise self._ChunkWritersInFlight() from exc
-            raise
-
-    class _PhantomChunkInsert(Exception):
-        """Internal retry sentinel when a PostgreSQL concurrent INSERT lands in
-        a PK gap inside (cursor_pk, upper_pk] between the chunk's FOR UPDATE
-        and its watermark advance."""
+    def _pg_fold_lock_timeout_ms(self, cur: Any) -> int:
+        """How long a PostgreSQL chunk may wait for a store row while it holds
+        the watermark: well below ``deadlock_timeout``, so the chunk always
+        gives up before a writer that waits for the watermark could run its
+        deadlock check against it."""
+        cached = getattr(self, "_pg_fold_lock_timeout_cache", None)
+        if cached is not None:
+            return cached
+        cur.execute("SELECT setting::int FROM pg_catalog.pg_settings WHERE name = 'deadlock_timeout'")
+        row = cur.fetchone()
+        deadlock_ms = int(row[0]) if row and row[0] is not None else 1000
+        value = max(1, min(self._PG_FOLD_LOCK_TIMEOUT_MAX_MS, deadlock_ms // 4))
+        self._pg_fold_lock_timeout_cache = value
+        return value
 
     def _run_pk_range_batch(
         self,
@@ -2222,34 +2209,36 @@ class MaterializedViewManager:
         upper_pk: int,
         max_pk: int,
         snapshot_isolation: bool,
-        pg_lock_table: bool = False,
     ) -> None:
-        """Fold one (cursor_pk, upper_pk] range and advance the watermark."""
-        before_pks: Optional[Set[Any]] = None
+        """Fold one (cursor_pk, upper_pk] range and advance the watermark.
+
+        PostgreSQL (non-snapshot): the chunk first locks the view's catalog row
+        (FOR UPDATE), holding nothing else. Writer triggers take FOR SHARE on
+        that row exactly when they skip a row of the unprocessed range, so
+        this waits for every writer that skipped a row (whose change the fold
+        must read) and makes later skippers wait until the chunk commits
+        (they then see the advanced watermark and maintain their rows
+        themselves). The fold runs after that, at READ COMMITTED (pinned:
+        under REPEATABLE READ or SERIALIZABLE the snapshot would predate the
+        lock), so it reads every committed change of the range and no change
+        of the range commits between the fold and the watermark advance;
+        there is no gap to check for phantoms. The chunk never locks base
+        rows or tables. While it holds the watermark it waits for store rows
+        (held by writers that maintained processed rows) only briefly
+        (_pg_fold_lock_timeout_ms): such a writer may be about to wait for the
+        watermark, so the chunk rolls back instead (_ChunkFoldBlocked) and is
+        re-run.
+        """
         if not snapshot_isolation:
             if self.dialect == Dialect.POSTGRES:
-                if pg_lock_table:
-                    cur.execute(f"LOCK TABLE {self.catalog_table} IN ROW EXCLUSIVE MODE;")
-                    pg_lock_targets = _postgres_base_table_lock_targets(
-                        plan, object_prefix=self.object_prefix
-                    )
-                    if pg_lock_targets:
-                        cur.execute(
-                            f"LOCK TABLE {', '.join(pg_lock_targets)} IN SHARE MODE;"
-                        )
-                else:
-                    try:
-                        self._execute_param(
-                            cur,
-                            f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ? AND {pk_col} <= ? FOR UPDATE",
-                            (cursor_pk, upper_pk),
-                        )
-                        before_pks = {r[0] for r in (cur.fetchall() or [])}
-                    except Exception as exc:
-                        # A deadlock or lock timeout here has already rolled back
-                        # or invalidated the range lock; propagate for batch retry.
-                        if self._is_transient_lock_error(exc) or self._is_lock_timeout_error(exc):
-                            raise
+                cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")
+                self._execute_param(
+                    cur,
+                    f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ? FOR UPDATE",
+                    (plan.view_name,),
+                )
+                cur.fetchall()
+                cur.execute(f"SET LOCAL lock_timeout = '{self._pg_fold_lock_timeout_ms(cur)}ms';")
             elif self.dialect == Dialect.MYSQL:
                 # Explicitly force REPEATABLE READ for the batch transaction so
                 # SELECT ... FOR UPDATE acquires InnoDB next-key/gap locks on
@@ -2268,28 +2257,19 @@ class MaterializedViewManager:
                 cur.fetchall()
             elif self.dialect == Dialect.SQLITE:
                 self._reserve_sqlite_writer(cur)
-        for tmpl in spec.chunk_sql_templates:
-            cur.execute(tmpl, (cursor_pk, upper_pk))
         still_active = 1 if upper_pk < max_pk else 0
-        if not snapshot_isolation and self.dialect == Dialect.POSTGRES and not pg_lock_table:
-            self._lock_pg_watermark_nowait(cur, plan.view_name)
-        self._advance_backfill_watermark(cur, plan.view_name, cursor_pk, upper_pk, max_pk, still_active)
-        if not snapshot_isolation and self.dialect == Dialect.POSTGRES and before_pks is not None:
-            # Because PostgreSQL SELECT ... FOR UPDATE has no gap locks, a
-            # concurrent INSERT whose PK falls in a gap inside (cursor_pk, upper_pk]
-            # may have skipped trigger maintenance (taking FOR SHARE on the catalog
-            # row) and committed after our fold scanned the range. Now that we hold
-            # the catalog row lock (no skipper is in flight, and new ones are
-            # blocked until COMMIT), verify no phantom PKs appeared in the chunk.
-            self._execute_param(
-                cur,
-                f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ? AND {pk_col} <= ?",
-                (cursor_pk, upper_pk),
-            )
-            after_pks = {r[0] for r in (cur.fetchall() or [])}
-            if after_pks != before_pks:
-                self._rollback()
-                raise self._PhantomChunkInsert()
+        try:
+            for tmpl in spec.chunk_sql_templates:
+                cur.execute(tmpl, (cursor_pk, upper_pk))
+            self._advance_backfill_watermark(cur, plan.view_name, cursor_pk, upper_pk, max_pk, still_active)
+        except Exception as exc:
+            if (
+                not snapshot_isolation
+                and self.dialect == Dialect.POSTGRES
+                and self._is_lock_timeout_error(exc)
+            ):
+                raise self._ChunkFoldBlocked() from exc
+            raise
         if not snapshot_isolation:
             self._commit()
 
@@ -2482,28 +2462,21 @@ class MaterializedViewManager:
             while cursor_pk < max_pk:
                 upper_pk = min(max_pk, cursor_pk + batch_size)
                 attempt = 0
-                phantom_retries = 0
-                exclude_pg_writers = False
+                fold_blocked = 0
                 while True:
                     try:
                         self._run_pk_range_batch(
                             cur, plan, spec, base_t, pk_col,
                             cursor_pk, upper_pk, max_pk, snapshot_isolation,
-                            pg_lock_table=(exclude_pg_writers or phantom_retries >= 2),
                         )
                         break
-                    except self._ChunkWritersInFlight:
-                        # Only raised with writers not excluded, so at most
-                        # once per chunk.
+                    except self._ChunkFoldBlocked:
+                        # A writer holds a store row the fold needs: release
+                        # the watermark and wait as that writer would (as long
+                        # as it runs), never failing the backfill for it.
                         self._rollback()
-                        exclude_pg_writers = True
-                    except self._PhantomChunkInsert:
-                        phantom_retries += 1
-                        if phantom_retries > 4:
-                            raise RuntimeError(
-                                f"pk-range chunk ({cursor_pk}, {upper_pk}] for '{plan.view_name}' "
-                                f"repeatedly observed concurrent phantom inserts"
-                            )
+                        fold_blocked += 1
+                        self._backfill_sleep(self._backfill_retry_delay(min(fold_blocked, 8)))
                     except Exception as exc:
                         # A non-snapshot batch is its own transaction: the chunk
                         # fold and its watermark advance commit together. A
@@ -2532,9 +2505,6 @@ class MaterializedViewManager:
                             raise
                         attempt += 1
                         self._rollback()
-                        if self.dialect == Dialect.POSTGRES and self._is_transient_lock_error(exc):
-                            # Deadlock/serialization victim: do not collide again.
-                            exclude_pg_writers = True
                         self._backfill_sleep(self._backfill_retry_delay(attempt))
                 batches_run += 1
                 cursor_pk = upper_pk

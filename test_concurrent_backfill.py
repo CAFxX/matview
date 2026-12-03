@@ -2913,29 +2913,56 @@ class NativeBackfillLockingTests(unittest.TestCase):
                     self._cleanup(engine, fx)
 
     def test_writer_outside_the_batch_range_proceeds_during_a_batch(self) -> None:
+        # MySQL/MariaDB: a write outside the batch's key range proceeds while
+        # the batch holds its range locks. PostgreSQL: the batch holds the
+        # watermark instead, so a write to a processed row proceeds, while a
+        # write to a row the backfill has not reached waits for this batch
+        # only (it must read the advanced watermark) and then completes.
+        from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
+
         def body(engine, dsn, fx):
             writer = self._session(engine, dsn, fx)
-            timings = []
+            monitor = self._session(engine, dsn, fx)
+            backfill_sid = _session_id(engine, fx["conn"])
+            timings: List[Any] = []
+            waiter: List[Any] = []
+            outside_id = 5 if engine == Dialect.POSTGRES else 40
 
-            def write_outside() -> None:
+            def write(row_id: int, session: Any, done: Optional[threading.Event] = None) -> None:
                 started = time.monotonic()
-                c = writer.cursor()
-                c.execute(f"UPDATE {fx['table']} SET amt = amt + 1 WHERE id = 40")
-                writer.commit()
+                c = session.cursor()
+                c.execute(f"UPDATE {fx['table']} SET amt = amt + 1 WHERE id = {row_id}")
+                session.commit()
                 timings.append(time.monotonic() - started)
+                if done is not None:
+                    done.set()
 
             def hook(n: int) -> None:
-                if n == 2:  # batch (10, 20] holds its range locks
-                    th = threading.Thread(target=write_outside, daemon=True)
+                if n == 2:  # batch (10, 20] is folding
+                    th = threading.Thread(target=write, args=(outside_id, writer), daemon=True)
                     th.start()
                     th.join(timeout=3)
                     timings.append(("alive", th.is_alive()))
                     if th.is_alive():
                         th.join(timeout=60)
+                    if engine == Dialect.POSTGRES:
+                        skipper = self._session(engine, dsn, fx)
+                        skipper_sid = _session_id(engine, skipper)
+                        done = threading.Event()
+                        wt = threading.Thread(target=write, args=(40, skipper, done), daemon=True)
+                        wt.start()
+                        waiter.append(wt)
+                        _wait_until_lock_waiting(
+                            engine, monitor, skipper_sid, done, blocker_sid=backfill_sid
+                        )
 
             spec = fx["plan"].incremental_backfill_spec
             object.__setattr__(spec, "chunk_sql_templates", _HookedTemplates(spec.chunk_sql_templates, hook))
             fx["manager"].backfill_incrementally(fx["plan"], batch_size=10)
+            for wt in waiter:
+                wt.join(timeout=60)
+                self.assertFalse(wt.is_alive())
+            self.assertEqual(len(waiter), 1 if engine == Dialect.POSTGRES else 0)
             self.assertIn(("alive", False), timings, f"writer outside the batch was blocked: {timings!r}")
             self._assert_equal_live(fx)
 
@@ -2948,8 +2975,9 @@ class NativeBackfillLockingTests(unittest.TestCase):
         # deadlocked with A's next write to one of those groups, and writers
         # arriving meanwhile joined the shared lock and starved the chunk (CI:
         # one writer chosen as deadlock victim 50 times in a row). The chunk
-        # must instead give up its fold, wait holding nothing writers need,
-        # and queue new writers behind itself.
+        # must wait for A holding nothing: A's next write and other writers
+        # (also ones skipping unprocessed rows) proceed, nothing deadlocks,
+        # and the chunk folds once A has ended.
         from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
 
         if not os.environ.get("POSTGRES_DSN"):
@@ -2962,7 +2990,6 @@ class NativeBackfillLockingTests(unittest.TestCase):
             second = self._session(engine, dsn, fx)
             monitor = self._session(engine, dsn, fx)
             backfill_sid = _session_id(engine, fx["conn"])
-            second_sid = _session_id(engine, second)
             manager = fx["manager"]
             retry_delays: List[float] = []
             manager._backfill_sleep = retry_delays.append
@@ -2997,7 +3024,9 @@ class NativeBackfillLockingTests(unittest.TestCase):
             # A group of the waiting chunk (processed key range: id > max_pk).
             fc.execute(f"INSERT INTO {fx['table']} VALUES (100, 'G1', 5)")
             run(write_second, second_done)
-            _wait_until_lock_waiting(engine, monitor, second_sid, second_done, blocker_sid=backfill_sid)
+            # The waiting chunk holds nothing the second writer needs.
+            self.assertTrue(second_done.wait(30), "the second writer waited for the chunk")
+            self.assertFalse(backfill_done.is_set(), "the chunk did not wait for the first writer")
             first.commit()
             for th in threads:
                 th.join(timeout=60)
@@ -3034,7 +3063,9 @@ class NativeBackfillLockingTests(unittest.TestCase):
                         # writer holding row 3 (see _lock_wait_evidence).
                         return _is_lock_waiting(engine, monitor, backfill_sid, blocker_sid=writer_sid)
 
-                    while not blocked_on_range_lock():
+                    # PostgreSQL batches lock no base rows (they hold the
+                    # watermark instead): nothing to wait for there.
+                    while engine != Dialect.POSTGRES and not blocked_on_range_lock():
                         if time.monotonic() > deadline:
                             from test_avg_concurrent_maintenance import _lock_diagnostics
                             raise AssertionError(
@@ -3058,6 +3089,188 @@ class NativeBackfillLockingTests(unittest.TestCase):
             self._assert_equal_live(fx)
 
         self._for_each_engine(body)
+
+    def _pg_spaced_fixture(self, dsn: str, isolation: str = "READ COMMITTED"):
+        """PostgreSQL fixture with gaps between keys (10, 20, .., 400, plus
+        id 1 alone in group GL), its backfill connection at ``isolation``
+        and statement hooks on it (``fx["hooks"]``: (predicate, action))."""
+        import psycopg2.extensions
+
+        engine = Dialect.POSTGRES
+        fx = self._fixture(engine, dsn)
+        conn = fx["conn"]
+        cur = conn.cursor()
+        cur.execute(f"DELETE FROM {fx['table']}")
+        cur.executemany(
+            f"INSERT INTO {fx['table']} VALUES (%s, %s, %s)",
+            [(1, "GL", 1)] + [(i, f"G{(i // 10) % 4}", i) for i in range(10, 401, 10)],
+        )
+        conn.commit()
+        conn.set_session(isolation_level=isolation)
+        hooks: List[Any] = []
+        fx["hooks"] = hooks
+        seen: List[str] = []
+
+        class Hooked(psycopg2.extensions.cursor):
+            def execute(self, query, vars=None):  # type: ignore[override]
+                if isinstance(query, str):
+                    for rule in list(hooks):
+                        if rule[0](query, seen):
+                            hooks.remove(rule)
+                            rule[1]()
+                    seen.append(query)
+                return super().execute(query, vars)
+
+        conn.cursor_factory = Hooked
+        return fx
+
+    def _pg_writer(self, dsn: str, fx: Dict[str, Any], monitor: Any):
+        """An autocommit writer session; ``run(*sql)`` returns once the
+        statements finished or the session waits for a lock."""
+        from test_avg_concurrent_maintenance import _is_lock_waiting, _session_id
+
+        s = self._session(Dialect.POSTGRES, dsn, fx)
+        s.autocommit = True
+        sid = _session_id(Dialect.POSTGRES, s)
+        state: Dict[str, Any] = {"threads": [], "errors": []}
+
+        def body(statements) -> None:
+            try:
+                for stmt in statements:
+                    s.cursor().execute(stmt)
+            except BaseException as exc:
+                state["errors"].append(exc)
+
+        def run(*statements: str) -> None:
+            th = threading.Thread(target=body, args=(statements,), daemon=True)
+            th.start()
+            state["threads"].append(th)
+            deadline = time.monotonic() + 30
+            while th.is_alive() and not _is_lock_waiting(Dialect.POSTGRES, monitor, sid):
+                if time.monotonic() > deadline:
+                    raise AssertionError("writer neither finished nor waited for a lock")
+                th.join(0.02)
+
+        def join() -> None:
+            for th in state["threads"]:
+                th.join(timeout=60)
+                self.assertFalse(th.is_alive())
+            self.assertEqual(state["errors"], [])
+
+        return run, join
+
+    def test_postgres_range_changes_racing_a_chunk_are_counted_once(self) -> None:
+        # Changes to not-yet-backfilled keys that commit while a chunk runs
+        # (an insert into a key gap of the chunk's range when the fold starts,
+        # then deleted or moved above max_pk before the watermark advances)
+        # are counted exactly once, also when the backfill connection runs at
+        # REPEATABLE READ or SERIALIZABLE (the chunk must read at READ
+        # COMMITTED). Previously: the deleted gap row stayed in the view (a
+        # PK-set phantom check cannot see an insert+delete), and RR/SERIALIZABLE
+        # chunks lost a committed gap insert.
+        if not os.environ.get("POSTGRES_DSN"):
+            self.skipTest("POSTGRES_DSN not set; native engine test only")
+        dsn = os.environ["POSTGRES_DSN"]
+        scenarios = {
+            "insert": [],
+            "insert_then_delete": [("DELETE FROM {t} WHERE id = 15",)],
+            "insert_then_move_above_max": [("UPDATE {t} SET id = 1000 WHERE id = 15",)],
+        }
+        for isolation in ("READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"):
+            for name, after_fold in scenarios.items():
+                with self.subTest(isolation=isolation, scenario=name):
+                    fx = self._pg_spaced_fixture(dsn, isolation)
+                    try:
+                        monitor = self._session(Dialect.POSTGRES, dsn, fx)
+                        monitor.autocommit = True
+                        t = fx["table"]
+                        templates = set(fx["plan"].incremental_backfill_spec.chunk_sql_templates)
+                        run_a, join_a = self._pg_writer(dsn, fx, monitor)
+                        run_b, join_b = self._pg_writer(dsn, fx, monitor)
+                        fx["hooks"].append(
+                            (lambda q, seen: q in templates, lambda: run_a(f"INSERT INTO {t} VALUES (15, 'G1', 15)"))
+                        )
+                        for stmts in after_fold:
+                            fx["hooks"].append((
+                                lambda q, seen: q not in templates and bool(seen) and seen[-1] in templates,
+                                lambda stmts=stmts: run_b(*(x.format(t=t) for x in stmts)),
+                            ))
+                        fx["manager"].backfill_incrementally(fx["plan"], batch_size=100)
+                        join_a()
+                        join_b()
+                        self.assertEqual(fx["hooks"], [], "a hook point was never reached")
+                        self._assert_equal_live(fx)
+                    finally:
+                        self._cleanup(Dialect.POSTGRES, fx)
+
+    def test_postgres_long_writer_on_a_processed_row_does_not_stall_the_backfill(self) -> None:
+        # A long open transaction that updated an already-backfilled row (its
+        # own group) and a brief one that skipped an unprocessed row: the
+        # backfill completes while the long one is still open, and writes
+        # elsewhere are not blocked meanwhile (previously a redone chunk took
+        # SHARE on the source table, waited for the long transaction and
+        # queued every new writer behind it).
+        if not os.environ.get("POSTGRES_DSN"):
+            self.skipTest("POSTGRES_DSN not set; native engine test only")
+        dsn = os.environ["POSTGRES_DSN"]
+        fx = self._pg_spaced_fixture(dsn)
+        try:
+            t = fx["table"]
+            conn = fx["conn"]
+            conn.cursor().execute("SET lock_timeout = '10s'")
+            conn.commit()
+            from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
+
+            long_tx = self._session(Dialect.POSTGRES, dsn, fx)
+            brief = self._session(Dialect.POSTGRES, dsn, fx)
+            other = self._session(Dialect.POSTGRES, dsn, fx)
+            other.autocommit = True
+            monitor = self._session(Dialect.POSTGRES, dsn, fx)
+            monitor.autocommit = True
+            backfill_sid = _session_id(Dialect.POSTGRES, conn)
+            brief_sid = _session_id(Dialect.POSTGRES, brief)
+            inserted: List[float] = []
+            errors: List[BaseException] = []
+            backfill_done = threading.Event()
+            controller: List[threading.Thread] = []
+
+            def release_brief() -> None:
+                try:
+                    _wait_until_lock_waiting(
+                        Dialect.POSTGRES, monitor, backfill_sid, backfill_done,
+                        blocker_sid=brief_sid,
+                    )
+                    brief.commit()
+                    started = time.monotonic()
+                    other.cursor().execute(f"INSERT INTO {t} VALUES (1001, 'G2', 7)")
+                    inserted.append(time.monotonic() - started)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def progress(batch: int, _rows: int) -> None:
+                if batch == 1:  # keys up to 100 are processed
+                    long_tx.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 1")
+                    brief.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 400")
+                    controller.append(threading.Thread(target=release_brief, daemon=True))
+                    controller[-1].start()
+
+            started = time.monotonic()
+            try:
+                fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
+            finally:
+                backfill_done.set()
+                for th in controller:
+                    th.join(timeout=60)
+            elapsed = time.monotonic() - started
+            self.assertEqual(errors, [])
+            self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
+            self.assertLess(elapsed, 5, "the backfill waited for the long transaction")
+            self.assertEqual(len(inserted), 1)
+            self.assertLess(inserted[0], 5, "an unrelated insert waited during the backfill")
+            long_tx.commit()
+            self._assert_equal_live(fx)
+        finally:
+            self._cleanup(Dialect.POSTGRES, fx)
 
     def test_long_writer_transaction_does_not_break_a_healthy_backfill(self) -> None:
         def body(engine, dsn, fx):
