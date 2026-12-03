@@ -3172,6 +3172,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
             self.skipTest("POSTGRES_DSN not set; native engine test only")
         dsn = os.environ["POSTGRES_DSN"]
         scenarios = {
+            "committed_before_chunk_then_deleted": [("DELETE FROM {t} WHERE id = 115",)],
             "insert": [],
             "insert_then_delete": [("DELETE FROM {t} WHERE id = 15",)],
             "insert_then_move_above_max": [("UPDATE {t} SET id = 1000 WHERE id = 15",)],
@@ -3187,21 +3188,83 @@ class NativeBackfillLockingTests(unittest.TestCase):
                         templates = set(fx["plan"].incremental_backfill_spec.chunk_sql_templates)
                         run_a, join_a = self._pg_writer(dsn, fx, monitor)
                         run_b, join_b = self._pg_writer(dsn, fx, monitor)
-                        fx["hooks"].append(
-                            (lambda q, seen: q in templates, lambda: run_a(f"INSERT INTO {t} VALUES (15, 'G1', 15)"))
-                        )
-                        for stmts in after_fold:
+                        progress = None
+                        if name.startswith("committed_before_chunk"):
+                            # Committed between batches 1 and 2, so batch 2 folds it.
+                            def progress(batch: int, _rows: int, t=t, run_a=run_a) -> None:
+                                if batch == 1:
+                                    run_a(f"INSERT INTO {t} VALUES (115, 'G1', 115)")
+                                    fx["hooks"].extend(after_fold_hooks)  # batch 2's fold
+                        else:
                             fx["hooks"].append((
+                                lambda q, seen: q in templates,
+                                lambda: run_a(f"INSERT INTO {t} VALUES (15, 'G1', 15)"),
+                            ))
+                        after_fold_hooks = []
+                        for stmts in after_fold:
+                            after_fold_hooks.append((
                                 lambda q, seen: q not in templates and bool(seen) and seen[-1] in templates,
                                 lambda stmts=stmts: run_b(*(x.format(t=t) for x in stmts)),
                             ))
-                        fx["manager"].backfill_incrementally(fx["plan"], batch_size=100)
+                        if not name.startswith("committed_before_chunk"):
+                            fx["hooks"].extend(after_fold_hooks)
+                        fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
                         join_a()
                         join_b()
                         self.assertEqual(fx["hooks"], [], "a hook point was never reached")
                         self._assert_equal_live(fx)
                     finally:
                         self._cleanup(Dialect.POSTGRES, fx)
+
+    def test_postgres_chunk_blocked_on_a_store_row_releases_the_watermark(self) -> None:
+        # A writer transaction holds the store row of a group the next chunk
+        # folds (it updated a processed row of that group). The chunk must not
+        # keep the watermark while waiting for it: it rolls back and re-runs,
+        # skippers are not held behind it, and once the writer ends the
+        # backfill completes exactly.
+        if not os.environ.get("POSTGRES_DSN"):
+            self.skipTest("POSTGRES_DSN not set; native engine test only")
+        dsn = os.environ["POSTGRES_DSN"]
+        fx = self._pg_spaced_fixture(dsn)
+        try:
+            t = fx["table"]
+            holder = self._session(Dialect.POSTGRES, dsn, fx)
+            skipper = self._session(Dialect.POSTGRES, dsn, fx)
+            skipper.autocommit = True
+            # Bounds a chunk that would wait for the holder instead of re-running.
+            fx["conn"].cursor().execute("SET lock_timeout = '3s'")
+            fx["conn"].commit()
+            reruns: List[float] = []
+            skipped: List[float] = []
+            held_at: List[float] = []
+
+            def on_rerun(delay: float) -> None:
+                reruns.append(time.monotonic() - held_at[0])
+                if len(reruns) == 1:
+                    # The chunk has released the watermark: a write to an
+                    # unprocessed row proceeds now, then the holder ends.
+                    started = time.monotonic()
+                    skipper.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 390")
+                    skipped.append(time.monotonic() - started)
+                    holder.commit()
+
+            def progress(batch: int, _rows: int) -> None:
+                if batch == 1:  # keys up to 100 are processed; G1 also has keys 110, 150, ..
+                    holder.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 10")
+                    held_at.append(time.monotonic())
+
+            fx["manager"]._backfill_sleep = on_rerun
+            fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
+            self.assertGreaterEqual(len(reruns), 1, "the chunk never waited for the held store row")
+            # Released within a fraction of deadlock_timeout (100 ms), not after
+            # the session's 3 s lock_timeout.
+            self.assertLess(reruns[0], 1.5, f"the chunk held the watermark while waiting: {reruns!r}")
+            self.assertEqual(len(skipped), 1)
+            self.assertLess(skipped[0], 5, "a skipper waited for a chunk that was blocked")
+            self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
+            self._assert_equal_live(fx)
+        finally:
+            self._cleanup(Dialect.POSTGRES, fx)
 
     def test_postgres_long_writer_on_a_processed_row_does_not_stall_the_backfill(self) -> None:
         # A long open transaction that updated an already-backfilled row (its

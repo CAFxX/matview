@@ -902,7 +902,11 @@ session's isolation level). While a batch folds, writes to rows the backfill has
 not reached wait for that batch to commit; writes to processed rows and the
 source tables as a whole are never locked by the backfill. A batch that would
 wait for a store row held by an open writer rolls back and is re-run until that
-writer ends. View shapes that
+writer ends. `REPEATABLE READ` / `SERIALIZABLE` writers to the view's sources
+check the catalog row on every write (see Concurrency notes): one that arrives
+while a batch folds waits for it and then fails with `40001`, so such writers
+make little progress until the backfill ends (run it while they are idle, or
+use `READ COMMITTED` writers). View shapes that
 cannot use primary-key ranges (group-key or offset batches) run the backfill in
 a snapshot (`REPEATABLE READ` on PostgreSQL and MySQL/MariaDB, a savepoint on
 SQLite) instead. While a primary-key-range backfill runs, readers see a

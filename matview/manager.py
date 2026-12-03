@@ -2185,18 +2185,16 @@ class MaterializedViewManager:
 
     def _pg_fold_lock_timeout_ms(self, cur: Any) -> int:
         """How long a PostgreSQL chunk may wait for a store row while it holds
-        the watermark: well below ``deadlock_timeout``, so the chunk always
-        gives up before a writer that waits for the watermark could run its
-        deadlock check against it."""
-        cached = getattr(self, "_pg_fold_lock_timeout_cache", None)
-        if cached is not None:
-            return cached
+        the watermark: a tenth of this session's ``deadlock_timeout`` (at most
+        100 ms). A writer waiting for the watermark runs its deadlock check
+        ``deadlock_timeout`` after its own wait began, so it can still find
+        the chunk in a cycle when the chunk's wait starts within that last
+        tenth (or when the writer's role sets a lower ``deadlock_timeout``);
+        the writer then gets 40P01 and must retry. Narrowed, not closed."""
         cur.execute("SELECT setting::int FROM pg_catalog.pg_settings WHERE name = 'deadlock_timeout'")
         row = cur.fetchone()
         deadlock_ms = int(row[0]) if row and row[0] is not None else 1000
-        value = max(1, min(self._PG_FOLD_LOCK_TIMEOUT_MAX_MS, deadlock_ms // 4))
-        self._pg_fold_lock_timeout_cache = value
-        return value
+        return max(1, min(self._PG_FOLD_LOCK_TIMEOUT_MAX_MS, deadlock_ms // 10))
 
     def _run_pk_range_batch(
         self,
@@ -2232,6 +2230,11 @@ class MaterializedViewManager:
         if not snapshot_isolation:
             if self.dialect == Dialect.POSTGRES:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")
+                # Catalog table lock first (the mode the watermark advance
+                # needs), as the claim and every lifecycle operation order it,
+                # so a concurrent repair/drop/register cannot wedge between
+                # this row lock and the advance.
+                cur.execute(f"LOCK TABLE {self.catalog_table} IN ROW EXCLUSIVE MODE;")
                 self._execute_param(
                     cur,
                     f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ? FOR UPDATE",
