@@ -1242,6 +1242,28 @@ def gate_job_inventory_errors(workflows: Dict[str, Dict[str, Any]], root: Path =
     return errors
 
 
+def step_condition_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
+    """A step restricted to ``matrix.KEY == 'VALUE'`` must have a cell that runs
+    it: the job-level inventories would otherwise count a step that never runs.
+    In an axis used by such conditions, every value must be named by one."""
+    errors: List[str] = []
+    for jid, job in ((workflows.get("ci.yml") or {}).get("jobs") or {}).items():
+        matrix = ((job.get("strategy") or {}).get("matrix") or {})
+        used: Dict[str, set] = {}
+        for step in job.get("steps") or []:
+            for key, value in re.findall(r"matrix\.([\w-]+)\s*==\s*'([^']*)'", str(step.get("if") or "")):
+                values = [str(v) for v in matrix.get(key) or []]
+                values += [str(row.get(key)) for row in matrix.get("include") or [] if key in row]
+                if value not in values:
+                    errors.append(f"ci.yml {jid}: no matrix cell has {key} == {value!r}: {step.get('name')}")
+                used.setdefault(key, set()).add(value)
+        if jid == "postgres":
+            unused = {str(v) for v in matrix.get("part") or []} - used.get("part", set())
+            if unused or not used.get("part"):
+                errors.append(f"ci.yml postgres: matrix parts without their own step: {sorted(unused)}")
+    return errors
+
+
 def pytest_selection_errors(workflows: Dict[str, Dict[str, Any]], root: Path = REPO_ROOT) -> List[str]:
     """A gate job may deselect pytest tests only to split one module in two:
     ``-k EXPR`` together with ``-k 'not (EXPR)'`` (every test runs exactly once),
@@ -1559,6 +1581,17 @@ class TestWorkflowHygiene(unittest.TestCase):
                 self.assertTrue(
                     any(f"job {jid!r} no longer runs" in e and repr(program) in e for e in errors),
                     f"{jid}: dropping {program} went unnoticed: {errors}")
+
+    def test_every_conditional_step_runs_in_some_cell(self) -> None:
+        import copy
+
+        self.assertEqual(step_condition_errors(self.workflows), [])
+        for parts, needle in ((["suites"], "no matrix cell has part == 'modules'"),
+                              (["suites", "modules", "extra"], "without their own step: ['extra']")):
+            wfs = {"ci.yml": copy.deepcopy(self.workflows["ci.yml"])}
+            wfs["ci.yml"]["jobs"]["postgres"]["strategy"]["matrix"]["part"] = parts
+            errors = step_condition_errors(wfs)
+            self.assertTrue(any(needle in e for e in errors), errors)
 
     def test_pytest_selections_split_a_module_without_losing_tests(self) -> None:
         self.assertEqual(pytest_selection_errors(self.workflows), [])

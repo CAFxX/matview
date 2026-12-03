@@ -532,7 +532,7 @@ class ContainerRuntimeTests(TmpCase):
         self.assertIsNone(outcome.stamp)
         by = {r.key: r for r in outcome.results}
         native = [k for k in by if k.startswith(("postgres", "mysql"))]
-        self.assertEqual(len(native), 7)
+        self.assertEqual(len(native), 9)
         for k in native:
             self.assertEqual(by[k].status, "incomplete", k)
             self.assertIn("NOT verified", " ".join(by[k].reasons))
@@ -575,28 +575,28 @@ class ContainerRuntimeTests(TmpCase):
         outcome, text = run_fake(repo, runner, self.tmp, only=["postgres"])
         self.assertEqual(outcome.exit_code, ps.EXIT_INCOMPLETE)  # --only never yields green
         by = {r.key: r for r in outcome.results}
-        self.assertEqual(by["postgres[pg-version=15]"].status, "passed")
-        self.assertEqual(by["postgres[pg-version=15]"].servers, ["[NATIVE ENGINE VERIFIED] fake server 99.1"] * 1)
+        self.assertEqual(by["postgres[pg-version=15,part=suites]"].status, "passed")
+        self.assertEqual(by["postgres[pg-version=15,part=suites]"].servers, ["[NATIVE ENGINE VERIFIED] fake server 99.1"] * 1)
         runs = [c[1] for c in runner.calls if c[0] == "run"]
         starts = [a for a in runs if a[:3] == ["podman", "--remote", "run"]]
-        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(starts), 4)  # two versions x two parts
         self.assertIn("postgres:15", starts[0])
         self.assertTrue(any(re.fullmatch(r"127\.0\.0\.1:41\d\d\d:5432", x) for x in starts[0]))
         self.assertIn("POSTGRES_PASSWORD=password", starts[0])
         self.assertTrue(any(a[:3] == ["podman", "--remote", "pull"] for a in runs))
         names = [a[a.index("--name") + 1] for a in starts]
-        self.assertEqual(len(set(names)), 2)
+        self.assertEqual(len(set(names)), 4)
         for n in names:
             self.assertIn(["podman", "--remote", "rm", "-f", "-v", n], runs)
         dsns = {e.get("POSTGRES_DSN") for _, e in runner.scripts() if e.get("POSTGRES_DSN")}
-        self.assertEqual(len(dsns), 2)
+        self.assertEqual(len(dsns), 4)
         for d in dsns:
             self.assertRegex(d, r"^postgresql://postgres:password@127\.0\.0\.1:41\d\d\d/matview_test$")
 
     def test_docker_run_steps_are_rewritten_for_parallel_isolation(self) -> None:
-        for job, container, port, dsn_var in (
-            ("mysql", "mysql-srv", "3306", "MYSQL_DSN"),
-            ("postgres", "postgres-srv", "5432", "POSTGRES_DSN"),
+        for job, container, port, dsn_var, cells in (
+            ("mysql", "mysql-srv", "3306", "MYSQL_DSN", 2),
+            ("postgres", "postgres-srv", "5432", "POSTGRES_DSN", 4),
         ):
             with self.subTest(job=job):
                 (self.tmp / job).mkdir()
@@ -604,7 +604,7 @@ class ContainerRuntimeTests(TmpCase):
                 runner = FakeRunner()
                 outcome, _ = run_fake(repo, runner, self.tmp / job, only=[job])
                 starts = [s for s, _ in runner.scripts() if "docker run -d" in s]
-                self.assertEqual(len(starts), 2)
+                self.assertEqual(len(starts), cells)
                 for s in starts:
                     self.assertIn('docker() { docker "$@"; }', s)
                     self.assertNotIn(f"--name {container} ", s)
@@ -615,7 +615,7 @@ class ContainerRuntimeTests(TmpCase):
                 self.assertTrue(all(f":{port}/" not in e[dsn_var] for e in envs))
                 # every renamed container is removed
                 rms = [c[1][-1] for c in runner.calls if c[0] == "run" and c[1][:3] == ["docker", "rm", "-f"]]
-                self.assertEqual(len(rms), 2)
+                self.assertEqual(len(rms), cells)
                 self.assertTrue(all(n.startswith("presubmit-") for n in rms))
 
 
@@ -641,7 +641,7 @@ class StampTests(TmpCase):
         data = json.loads(outcome.stamp.read_text())
         self.assertEqual(data["tree"], git(repo, "rev-parse", "HEAD^{tree}").strip())
         self.assertEqual(data["head"], git(repo, "rev-parse", "HEAD").strip())
-        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 3 + 2 + 2 + 3)
+        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 3 + 2 * 2 + 2 + 3)
         self.assertTrue(data["not_covered"])
         self.assertTrue(str(outcome.stamp).startswith(str(repo / ".git")))
         self.assertEqual(git(repo, "status", "--porcelain").strip(), "")
@@ -670,7 +670,7 @@ class StampTests(TmpCase):
 
         for label, fn in {
             "missing job": lambda d: d["jobs"].pop("mysql-compat[label=MariaDB 12.3 LTS,image=mariadb:12.3,expected-product=mariadb,expected-version=12.3]"),
-            "incomplete job": lambda d: d["jobs"]["postgres[pg-version=18]"].__setitem__("status", "incomplete"),
+            "incomplete job": lambda d: d["jobs"]["postgres[pg-version=18,part=suites]"].__setitem__("status", "incomplete"),
             "substituted job": lambda d: d["jobs"]["sqlite[python-version=3.15]"].__setitem__("status", "substituted"),
             "wrong tree": lambda d: d.__setitem__("tree", "0" * 40),
             "fast tier": lambda d: d.__setitem__("tier", "fast"),
@@ -815,7 +815,7 @@ class FailureTests(TmpCase):
                 return super().run(argv, **kw)
 
         runner = Unhealthy()
-        outcome, text = run_fake(repo, runner, self.tmp, only=["postgres[pg-version=15]"], service_timeout=0)
+        outcome, text = run_fake(repo, runner, self.tmp, only=["postgres[pg-version=15,part=suites]"], service_timeout=0)
         self.assertEqual(outcome.exit_code, ps.EXIT_FAILED)
         self.assertIn("health command never succeeded", text)
         runs = [c[1] for c in runner.calls if c[0] == "run"]

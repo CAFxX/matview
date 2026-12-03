@@ -279,7 +279,7 @@ def _subst(value: Any, row: Dict[str, Any]) -> str:
 # Matrix axes that only split one job's work into parallel shards (for
 # example the scale-3 fuzz `--seed-shard` index). The README lists such a job
 # once, with the axis rendered as its value range ("0-10"), not once per shard.
-_WORK_SPLIT_AXES = frozenset({"shard"})
+_WORK_SPLIT_AXES = frozenset({"shard", "part"})
 
 
 def _split_axis_label(values: List[Any]) -> str:
@@ -752,7 +752,7 @@ class ReadmeMatrix(unittest.TestCase):
         before = render_matrix_rows(wf)
         wf["jobs"]["postgres"]["strategy"]["matrix"]["pg-version"] = ["15", "99"]
         after = render_matrix_rows(wf)
-        self.assertIn(("PostgreSQL 99", "3.12", "`postgres:99`"), after)
+        self.assertIn(("PostgreSQL 99 (suites,modules)", "3.12", "`postgres:99`"), after)
         self.assertNotEqual(before, after)
 
     def test_stdlib_parser_renders_the_same_matrix(self) -> None:

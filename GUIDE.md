@@ -821,8 +821,8 @@ PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fix
 | APSW SQLite | 3.12 | SQLite via `apsw` |
 | SQLCipher 4 | 3.12 | SQLite via `sqlcipher3-binary` |
 | Turso libSQL | 3.12 | SQLite via `libsql-experimental` |
-| PostgreSQL 15 | 3.12 | `postgres:15` |
-| PostgreSQL 18 | 3.12 | `postgres:18` |
+| PostgreSQL 15 (suites,modules) | 3.12 | `postgres:15` |
+| PostgreSQL 18 (suites,modules) | 3.12 | `postgres:18` |
 | MySQL 8.4 | 3.12 | `mysql:8.4` |
 | MySQL 9.7 | 3.12 | `mysql:9.7` |
 | MariaDB 10.11 LTS | 3.12 | `mariadb:10.11` |

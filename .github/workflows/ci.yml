@@ -118,7 +118,8 @@ name: CI — Multi-Engine Materialized View Tests
 # pool. The pool starts the longest task first, by the durations recorded in the
 # Actions cache (ci-durations.json; unrecorded tasks first, in hash order). The
 # runner never retries a task; it retries only its own database create/drop on
-# transient errors. Dependencies are installed with a pinned uv. The
+# transient errors. Each PostgreSQL version is two cells (matrix `part`): the
+# test_matview_sync.py shards, and the modules. Dependencies are installed with a pinned uv. The
 # MySQL/MariaDB data directory is a tmpfs (measured 1-11% per module).
 # Measured and not adopted: a tmpfs TMPDIR for SQLite and fsync=off for
 # PostgreSQL (no gain beyond runner noise).
@@ -536,13 +537,16 @@ jobs:
   postgres:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
-    name: PostgreSQL ${{ matrix.pg-version }}
+    name: PostgreSQL ${{ matrix.pg-version }} (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         pg-version: ["15", "18"]
+        # The two halves of one version's work, each on its own runner: one
+        # 4 vCPU runner is CPU-saturated by it and took up to 16.6 minutes.
+        part: ["suites", "modules"]
     steps:
       - name: Start PostgreSQL ${{ matrix.pg-version }} with prepared transactions enabled
         env:
@@ -594,7 +598,22 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
-      - name: Run the full test suite + live PostgreSQL ${{ matrix.pg-version }} modules in parallel (one database per task)
+      - name: Run the full test suite on live PostgreSQL ${{ matrix.pg-version }} in parallel (one database per task)
+        if: matrix.part == 'suites'
+        env:
+          POSTGRES_DSN: "postgresql://postgres:password@127.0.0.1:5432/matview_test"
+          MATVIEW_FUZZ_TARGET: "PostgreSQL ${{ matrix.pg-version }}"
+          MATVIEW_EMULATED_BACKENDS: skip
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_matview_sync.py --suites 2-8" \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+
+      - name: Run the live PostgreSQL ${{ matrix.pg-version }} modules in parallel (one database per task)
+        if: matrix.part == 'modules'
         env:
           POSTGRES_DSN: "postgresql://postgres:password@127.0.0.1:5432/matview_test"
           MATVIEW_FUZZ_TARGET: "PostgreSQL ${{ matrix.pg-version }}"
@@ -602,11 +621,6 @@ jobs:
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_p1_manager_safety.py" \
@@ -650,6 +664,7 @@ jobs:
           retention-days: 30
 
       - name: Test the logical-replication subscription refusal (PostgreSQL)
+        if: matrix.part == 'modules'
         # A real publication/subscription needs wal_level=logical. It runs after
         # the parallel suites (which keep the default wal_level): enable it and
         # restart the server container; publisher and subscriber are then two

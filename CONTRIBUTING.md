@@ -178,7 +178,8 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   mutation-sensitivity, executable-documentation, presubmit self-test and
   pyright steps), `sqlite-mutation` (the curated mutants on the same two
   CPythons), `sqlite-compat` (APSW, SQLCipher and libSQL on Python 3.12),
-  `postgres` (15, 18), `mysql` (8.4, 9.7) and `mysql-compat` (MariaDB 10.11,
+  `postgres` (15, 18, each split into a `suites` and a `modules` cell),
+  `mysql` (8.4, 9.7) and `mysql-compat` (MariaDB 10.11,
   11.8, 12.3), preceded by a `classify` job. `CI success` always runs, requires
   `classify` plus either `docs-only` or every matrix job to have succeeded, and
   is the only required check; a `BLOCKED` merge state while it is pending is not
