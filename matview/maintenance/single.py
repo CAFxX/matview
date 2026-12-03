@@ -1023,7 +1023,9 @@ class Tier1SingleMixin(MixinHost):
         placeholder row created by BEFORE INSERT can be orphaned when the
         INSERT turns into an UPDATE of another group (INSERT ... ON DUPLICATE
         KEY UPDATE, found by the native differential fuzzer); concurrent
-        creators of one new group can still deadlock (reported, retryable).
+        creators of one new group can still deadlock (reported, retryable),
+        as can UPDATE/DELETE, which lock their base row before any trigger
+        runs.
         """
         if self.dialect != Dialect.MYSQL or not self._pgmy_native_recompute_items():
             return None

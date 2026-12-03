@@ -862,101 +862,18 @@ class NativeInterleavings(_ExactCase):
 
 
 class NativeMysqlPrelock(_ExactCase):
-    # Measured on MySQL 9.7 with this workload, 3+3 runs: 2-6 deadlocks with
-    # the BEFORE-trigger pre-lock, 30-64 without it.
-    MAX_DEADLOCKS = 15
+    """MySQL/MariaDB BEFORE triggers lock the existing affected group rows
+    before the base row is written (``_mysql_group_prelock``).
 
-    def test_single_write_transactions_rarely_deadlock(self) -> None:
-        """4 independent writers, 300 single-row transactions each, on 6
-        indexed groups of a DOUBLE SUM/AVG view: the pre-lock keeps InnoDB
-        deadlocks (1213, retried here) rare, and the result stays exact.
+    Forced interleavings of independent sessions with observed lock waits.
+    Deadlock counts under random load are not asserted: they are timing
+    dependent and the distributions with and without the pre-lock overlap
+    (MySQL 8.4.13, client next to the server, 4 writers, 1200 single-row
+    transactions: 1-16 with it, 16-52 without)."""
 
-        A ratio threshold on a timing-dependent count (failed once at 17 > 15
-        under load): extended lane only (MATVIEW_TIMING_TESTS=1 in
-        ci-extended.yml), not the per-change gate."""
-        if os.environ.get("MATVIEW_TIMING_TESTS") != "1":
-            self.skipTest("timing-sensitive rate test: set MATVIEW_TIMING_TESTS=1 (extended lane)")
-        dsn = os.environ.get("MYSQL_DSN")
-        if not dsn:
-            self.skipTest("MYSQL_DSN not set")
-        fx = _Fixture(Dialect.MYSQL, dsn)
-        try:
-            t = fx.table("dl", "id BIGINT PRIMARY KEY, g INT NOT NULL, x DOUBLE", group_index="g")
-            rng0 = random.Random(5)
-            fx.conn.cursor().executemany(
-                f"INSERT INTO {t} VALUES (%s, %s, %s)",
-                [(i, rng0.randrange(6), rng0.choice([0.1, 0.2, 1e16, -1e16, 1.5])) for i in range(1, 200)],
-            )
-            fx.conn.commit()
-            live = f"SELECT g, COUNT(*) AS c, SUM(x) AS s, AVG(x) AS a FROM {t} GROUP BY g"
-            plan = fx.register(live)
-            deadlocks = [0]
-            lock = threading.Lock()
-            next_id = [10_000]
-            errors: List[BaseException] = []
+    SEED = [(1, "G1", 0.1), (2, "G1", 0.5), (3, "G2", 0.2), (4, "G2", 0.4)]
 
-            def worker(wi: int) -> None:
-                rng = random.Random(100 + wi)
-                s = fx.session()
-                try:
-                    for _ in range(300):
-                        kind = rng.random()
-                        if kind < 0.4:
-                            with lock:
-                                next_id[0] += 1
-                                nid = next_id[0]
-                            sql, params = f"INSERT INTO {t} VALUES (%s, %s, %s)", (nid, rng.randrange(6), rng.choice([0.1, 0.3, 1e16, 2.5]))
-                        elif kind < 0.6:
-                            sql, params = f"DELETE FROM {t} WHERE id = %s", (rng.randrange(1, next_id[0]),)
-                        elif kind < 0.8:
-                            sql, params = f"UPDATE {t} SET x = %s WHERE id = %s", (rng.choice([0.7, -1e16]), rng.randrange(1, next_id[0]))
-                        else:
-                            sql, params = f"UPDATE {t} SET g = %s WHERE id = %s", (rng.randrange(6), rng.randrange(1, next_id[0]))
-                        for _attempt in range(20):
-                            try:
-                                s.cursor().execute(sql, params)
-                                s.commit()
-                                break
-                            except Exception as exc:
-                                s.rollback()
-                                if "1213" not in str(exc):
-                                    raise
-                                with lock:
-                                    deadlocks[0] += 1
-                except BaseException as exc:
-                    errors.append(exc)
-                finally:
-                    s.close()
-
-            threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(4)]
-            for th in threads:
-                th.start()
-            for th in threads:
-                th.join(timeout=300)
-                self.assertFalse(th.is_alive())
-            if errors:
-                raise errors[0]
-            self.assertViewExact(fx.conn, plan, live, f"after {deadlocks[0]} retried deadlocks")
-            cur = fx.conn.cursor()
-            cur.execute("SELECT VERSION()")
-            is_mariadb = "mariadb" in cur.fetchone()[0].lower()
-            fx.conn.commit()
-            if is_mariadb:
-                # MariaDB 10.11, same workload, 3 runs: 20-27 with the pre-lock,
-                # 31-43 without: too close for a rate assertion; exactness is
-                # what this test establishes there.
-                return
-            self.assertLessEqual(deadlocks[0], self.MAX_DEADLOCKS, "pre-lock missing or ineffective")
-        finally:
-            fx.close()
-
-    def test_second_writer_queues_before_writing_its_base_row(self) -> None:
-        """Session 1 writes group G1 and stays open; session 2's insert into G1
-        waits (observed lock wait); session 1 then writes G1 again and both
-        commit without a deadlock, with an exact result. (Here the next-key
-        locks of session 1's locking recompute already block session 2 before
-        its base row is written; the pre-lock covers the remaining window,
-        measured by test_single_write_transactions_rarely_deadlock.)"""
+    def test_writers_queue_on_the_group_row_before_writing_the_base_row(self) -> None:
         dsn = os.environ.get("MYSQL_DSN")
         if not dsn:
             self.skipTest("MYSQL_DSN not set")
@@ -964,39 +881,111 @@ class NativeMysqlPrelock(_ExactCase):
         sessions: List[Any] = []
         try:
             t = fx.table("pl", f"id BIGINT PRIMARY KEY, grp {fx.grp_text()} NOT NULL, amt DOUBLE", group_index="grp")
-            fx.conn.cursor().executemany(f"INSERT INTO {t} VALUES (%s, %s, %s)", [(1, "G1", 0.1), (2, "G2", 0.2)])
+            fx.conn.cursor().executemany(f"INSERT INTO {t} VALUES (%s, %s, %s)", self.SEED)
             fx.conn.commit()
             live = f"SELECT grp, COUNT(*) AS c, SUM(amt) AS s, AVG(amt) AS a FROM {t} GROUP BY grp"
             plan = fx.register(live)
             self.assertNotEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
-            s1, s2, monitor = fx.session(), fx.session(), fx.session()
-            sessions = [s1, s2, monitor]
-            sid1, sid2 = _session_id(Dialect.MYSQL, s1), _session_id(Dialect.MYSQL, s2)
-            s1.cursor().execute(f"INSERT INTO {t} VALUES (101, 'G1', 0.7)")
-            done = threading.Event()
-            errors: List[BaseException] = []
+            sessions = [fx.session() for _ in range(3)]
+            first, second, monitor = sessions
+            # Read now: _session_id commits.
+            sids = {s: _session_id(Dialect.MYSQL, s) for s in (first, second)}
+            # ``monitor`` also reads the base table dirty and probes row locks.
+            monitor.cursor().execute("SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
 
-            def second() -> None:
+            def while_second_waits(sql: str, body: Callable[[], None]) -> None:
+                """Run ``sql`` on ``second``, wait until ``first`` blocks it,
+                run ``body``, then commit both."""
+                done = threading.Event()
+                errors: List[BaseException] = []
+
+                def run() -> None:
+                    try:
+                        second.cursor().execute(sql)
+                        second.commit()
+                    except BaseException as exc:
+                        errors.append(exc)
+                        second.rollback()
+                    finally:
+                        done.set()
+
+                th = threading.Thread(target=run, daemon=True)
+                th.start()
                 try:
-                    s2.cursor().execute(f"INSERT INTO {t} VALUES (201, 'G1', 1e16)")
-                    s2.commit()
-                except BaseException as exc:
-                    errors.append(exc)
-                    s2.rollback()
+                    _wait_until_lock_waiting(Dialect.MYSQL, monitor, sids[second], done, blocker_sid=sids[first])
+                    body()
                 finally:
-                    done.set()
+                    first.commit()
+                    th.join(timeout=LOCK_WAIT_TIMEOUT_S)
+                self.assertFalse(th.is_alive(), "second session did not finish after the first committed")
+                if errors:
+                    raise errors[0]
 
-            th = threading.Thread(target=second, daemon=True)
-            th.start()
-            _wait_until_lock_waiting(Dialect.MYSQL, monitor, sid2, done, blocker_sid=sid1)
-            # Session 2 waits on the group row and has not written row 201.
-            s1.cursor().execute(f"INSERT INTO {t} VALUES (102, 'G1', -1e16)")
-            s1.commit()
-            th.join(timeout=LOCK_WAIT_TIMEOUT_S)
-            self.assertFalse(th.is_alive())
-            if errors:
-                raise errors[0]
-            self.assertViewExact(fx.conn, plan, live, "prelock")
+            def base_rows() -> List[Tuple[Any, ...]]:
+                cur = monitor.cursor()
+                cur.execute(f"SELECT id, grp, amt FROM {t} ORDER BY id")
+                rows = _rows(cur.fetchall())
+                monitor.commit()
+                return rows
+
+            def locked(group: str) -> bool:
+                try:
+                    monitor.cursor().execute(
+                        f"SELECT grp FROM {plan.backing_table_name} WHERE grp = %s FOR UPDATE NOWAIT", (group,)
+                    )
+                    return False
+                except Exception as exc:
+                    # MySQL: 3572 (NOWAIT); MariaDB: 1205 (lock wait timeout).
+                    if exc.args[0] not in (3572, 1205):
+                        raise
+                    return True
+                finally:
+                    monitor.rollback()
+
+            # 1. ``first`` holds only G1's backing row (what a concurrent writer
+            # holds between its pre-lock and its base write): a DELETE or a
+            # move waits for it with the base table still unchanged (INSERT is
+            # covered by 2).
+            g2_locked: Dict[str, bool] = {}
+            for name, write in (
+                ("delete", f"DELETE FROM {t} WHERE id = 2"),
+                ("move into G1", f"UPDATE {t} SET grp = 'G1' WHERE id = 4"),
+                ("move out of G1", f"UPDATE {t} SET grp = 'G2' WHERE id = 1"),
+            ):
+                with self.subTest(blocked=name):
+                    before = base_rows()
+                    first.cursor().execute(f"SELECT grp FROM {plan.backing_table_name} WHERE grp = 'G1' FOR UPDATE")
+
+                    def unwritten() -> None:
+                        self.assertEqual(base_rows(), before, "base row written before the group row was locked")
+                        self.assertTrue(locked("G1"))
+                        g2_locked[name] = locked("G2")
+
+                    while_second_waits(write, unwritten)
+                    self.assertNotEqual(base_rows(), before)
+                    self.assertViewExact(fx.conn, plan, live, name)
+            # Whichever group key orders first, both move directions agree.
+            self.assertEqual(
+                g2_locked.get("move into G1"), g2_locked.get("move out of G1"),
+                "group rows are not locked in key order",
+            )
+
+            # 2. The deadlock itself, forced: ``first`` writes G1 and stays
+            # open, ``second`` inserts into G1 and waits, ``first`` writes G1
+            # again. Had ``second`` written its base row before waiting, the
+            # locking recompute of ``first`` would wait for it (1213). READ
+            # COMMITTED: under REPEATABLE READ the recompute's next-key locks
+            # would hold ``second`` back even without a pre-lock.
+            for session in (first, second):
+                session.cursor().execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                session.commit()
+            with self.subTest(deadlock="insert"):
+                first.cursor().execute(f"INSERT INTO {t} VALUES (101, 'G1', 0.7)")
+                while_second_waits(
+                    f"INSERT INTO {t} VALUES (201, 'G1', 1e16)",
+                    lambda: first.cursor().execute(f"INSERT INTO {t} VALUES (102, 'G1', -1e16)"),
+                )
+                self.assertViewExact(fx.conn, plan, live, "no deadlock")
         finally:
             for s in sessions:
                 try:
