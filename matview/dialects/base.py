@@ -5932,11 +5932,11 @@ class DialectBaseMixin(MixinHost):
             return True
         if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB:
             return False
-        key_types = self._group_key_output_types() or ()
         alias = item.alias.lower()
-        for g, t in zip(self._effective_group_by_exprs, key_types):
+        for i, g in enumerate(self._effective_group_by_exprs):
             if self._group_col_alias(g).lower() == alias:
-                return self._mysql_signed_zero_type(t)
+                # One key's type: typing every key per displayed item is quadratic.
+                return self._mysql_signed_zero_type(self._group_key_output_type(i, g))
         c_def = self._lookup_col_def(item.raw_expr)
         return self._mysql_signed_zero_type(
             self._normalize_dialect_type(c_def.data_type) if c_def is not None else self._infer_expr_storage_type_or_none(item)
@@ -7229,18 +7229,19 @@ class DialectBaseMixin(MixinHost):
         override = self._group_key_types_override
         if override is not None:
             return override
-        out: List[Optional[str]] = []
-        for g in self._effective_group_by_exprs:
-            c_def = self._lookup_col_def(g)
-            if c_def is not None:
-                out.append(self._normalize_dialect_type(c_def.data_type))
-            else:
-                out.append(
-                    self._infer_expr_storage_type_or_none(
-                        SelectItem(raw_expr=g, alias=self._group_col_alias(g), is_aggregate=False)
-                    )
-                )
-        return tuple(out)
+        return tuple(self._group_key_output_type(i, g) for i, g in enumerate(self._effective_group_by_exprs))
+
+    def _group_key_output_type(self, index: int, expr: str) -> Optional[str]:
+        """MySQL/MariaDB: ``_group_key_output_types()[index]``, the key ``expr``."""
+        override = self._group_key_types_override
+        if override is not None:
+            return override[index] if index < len(override) else None
+        c_def = self._lookup_col_def(expr)
+        if c_def is not None:
+            return self._normalize_dialect_type(c_def.data_type)
+        return self._infer_expr_storage_type_or_none(
+            SelectItem(raw_expr=expr, alias=self._group_col_alias(expr), is_aggregate=False)
+        )
 
     def _mysql_typed_key_value(self, expr: str, key_type: Optional[str]) -> Optional[str]:
         """MySQL/MariaDB: ``expr`` rewritten so that its character cast is the same

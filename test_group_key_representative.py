@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import random
 import sqlite3
+import threading
 import unittest
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -676,21 +677,12 @@ class TestMysqlGroupKeyRepresentative(_Case):
             self.assertEqual(exact(got), exact(eng.run(eng.views["gkr_ag_v"])), sql)
             eng.conn.rollback()
 
-    TABLES = ("fxkr_t", "fxkr_u")
+    TABLES = ("fxkr_t", "fxkr_u", "gkr_ag")
 
     def open(self, *ddl: str) -> _Engine:
-        import pymysql
-
         if getattr(self, "engine", None) is not None:  # a failed subtest left its views
             self._drop()
-
-        parsed = urlparse(os.environ["MYSQL_DSN"])
-        conn = pymysql.connect(
-            host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
-            password=parsed.password or "", database=parsed.path.lstrip("/") or None, charset="utf8mb4",
-            autocommit=False,
-        )
-        self.addCleanup(conn.close)
+        conn = self._connect()
         self.engine = eng = _Engine(conn, Dialect.MYSQL)
         self.mariadb = "mariadb" in str(eng.run("SELECT VERSION()")[0][0]).lower()
         self._drop(eng)
@@ -704,6 +696,18 @@ class TestMysqlGroupKeyRepresentative(_Case):
             eng.run(sql.replace("{ci}", "utf8mb4_uca1400_ai_ci" if self.mariadb else "utf8mb4_0900_ai_ci"))
         conn.commit()
         return eng
+
+    def _connect(self) -> Any:
+        import pymysql
+
+        parsed = urlparse(os.environ["MYSQL_DSN"])
+        conn = pymysql.connect(
+            host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+            password=parsed.password or "", database=parsed.path.lstrip("/") or None, charset="utf8mb4",
+            autocommit=False,
+        )
+        self.addCleanup(conn.close)
+        return conn
 
     def _drop(self, eng: Optional[_Engine] = None) -> None:
         eng = eng or self.engine
@@ -841,6 +845,61 @@ class TestMysqlGroupKeyRepresentative(_Case):
                 plan = self.fixed_row().register("fxkr_v", view.format(t="fxkr_t", u="fxkr_u"))
                 self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
                 self._drop()
+
+    def test_fixed_row_join_concurrent_rename_and_insert(self) -> None:
+        """Two connections, both orders: one respells the key's row while the
+        other adds a member of its group, each before the other commits."""
+        rename = "UPDATE fxkr_u SET name = 'A' WHERE id = 1"
+        insert = "INSERT INTO fxkr_t VALUES (9, 1, 5)"
+        for view in (_FIXED_ROW_VIEWS[0], _FIXED_ROW_VIEWS[3]):  # algebraic, group-scoped
+            for first, second in ((rename, insert), (insert, rename)):
+                with self.subTest(view=view, first=first):
+                    eng = self.fixed_row()
+                    eng.register("fxkr_v", view.format(t="fxkr_t", u="fxkr_u"))
+                    eng.run("INSERT INTO fxkr_u VALUES (1, 'a', 1)")
+                    eng.run("INSERT INTO fxkr_t VALUES (1, 1, 1)")
+                    eng.conn.commit()
+                    self._interleave(first, second)
+                    self.check(f"{first} || {second}")
+                    self._drop()
+
+    def _interleave(self, first: str, second: str) -> None:
+        """``second`` starts on its own connection while ``first`` is open on
+        another, both with a snapshot taken before either wrote."""
+        import pymysql
+
+        a, b = self._connect(), self._connect()
+        errors: List[BaseException] = []
+
+        def run(conn: Any, sql: str) -> None:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+
+        def other() -> None:
+            try:
+                try:
+                    run(b, second)
+                except pymysql.err.OperationalError as exc:
+                    # MariaDB snapshot isolation: the group's stored row changed
+                    # after this transaction's snapshot; a client retries.
+                    if not (self.mariadb and exc.args[0] == 1020):
+                        raise
+                    b.rollback()
+                    run(b, second)
+                b.commit()
+            except BaseException as exc:  # reported by the caller
+                errors.append(exc)
+
+        for conn in (a, b):
+            run(conn, "SELECT COUNT(*) FROM fxkr_t")
+        run(a, first)
+        thread = threading.Thread(target=other)
+        thread.start()
+        thread.join(0.5)  # until it finishes, or it waits for the first one's locks
+        a.commit()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
 
     def test_join_remedies_stay_incremental(self) -> None:
         """The remedies the join diagnostic names: selecting and grouping by a
