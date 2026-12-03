@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from matview import MaterializedViewManager
-from matview_sync import Dialect, MaintenanceStrategy
+from matview_sync import Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, generate_materialized_view
 
 MYSQL_ACCEPT = ["MYSQL_NO_TRUNCATE_TRIGGER"]
 
@@ -163,6 +163,29 @@ class _Case(unittest.TestCase):
                 self.fail(f"seed {seed}, step {len(history)}:\n  " + "\n  ".join(history) + "\n" + "\n".join(diff))
 
 
+class TestRefusalRemedies(unittest.TestCase):
+    def test_mariadb_statistics_refusal_names_the_key_remedy(self) -> None:
+        """A join key that forces the full refresh, which MariaDB cannot use for
+        statistics over exact arguments: the refusal names the change that keeps
+        the view incremental, and that change works."""
+        schema = (
+            "CREATE TABLE f (id INT PRIMARY KEY, g INT NOT NULL, x INT);"
+            "CREATE TABLE d (g INT PRIMARY KEY, label VARCHAR(8) COLLATE utf8mb4_general_ci NOT NULL);"
+        )
+        view = "CREATE VIEW v AS SELECT {k} AS label, VAR_SAMP(f.x) AS v FROM f JOIN d ON d.g = f.g GROUP BY {k}"
+        options: Dict[str, Any] = dict(
+            dialect=Dialect.MYSQL, engine_version="mariadb:11.8", ignore_limitations=True,
+            accept_limitations=["FLOAT_REASSOCIATION_ALLOWED", "ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE"],
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError,
+                                        "GROUP BY d.label COLLATE utf8mb4_nopad_bin"):
+                generate_materialized_view(schema, view.format(k="d.label"), **options)
+            plan = generate_materialized_view(schema, view.format(k="d.label COLLATE utf8mb4_nopad_bin"), **options)
+        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+
+
 # ---------------------------------------------------------------------------
 # SQLite
 # ---------------------------------------------------------------------------
@@ -206,6 +229,35 @@ class TestSqliteGroupKeyRepresentative(_Case):
             "DELETE FROM t WHERE id = 1",
             "UPDATE t SET id = 9 WHERE id = 2",
         )
+
+    def test_rereads_call_no_function_the_connection_lacks(self) -> None:
+        """matview maintains VAR_POP/STDDEV/BIT_OR/EVERY views without those
+        functions: the re-read of the representative, here beside MAX(), must
+        not call them."""
+        eng = self.open("CREATE TABLE t (id INTEGER PRIMARY KEY, g, x INTEGER);")
+        views = {
+            "v": "SELECT g, MAX(x) AS mx, VAR_POP(x) AS vp, STDDEV_SAMP(x) AS sd, BIT_OR(x) AS bo, "
+                 "EVERY(x > 0) AS ev, BOOL_OR(x > 5) AS an, COALESCE(BIT_AND(x), 0) AS ba FROM t GROUP BY g",
+            "vu": "SELECT g, MIN(x) AS mn, VAR_SAMP(x) AS vs FROM (SELECT g, x FROM t UNION ALL SELECT g, x FROM t) "
+                  "AS q GROUP BY g",
+        }
+        for name, select_sql in views.items():
+            eng.register(name, select_sql, accept=["FLOAT_REASSOCIATION_ALLOWED"])
+        eng.views.clear()  # the live statistics need the functions: compare the rest
+        for sql in (
+            "INSERT INTO t VALUES (2, 1.0, 5)",
+            "INSERT INTO t VALUES (1, 1, 7)",
+            "INSERT INTO t VALUES (3, 1.0, 9), (4, 2, 1)",
+            "UPDATE t SET x = 11 WHERE id = 1",
+            "DELETE FROM t WHERE id IN (1, 3)",
+        ):
+            eng.run(sql)
+            eng.conn.commit()
+            for name, agg, source in (("v", "MAX", "t"),
+                                      ("vu", "MIN", "(SELECT g, x FROM t UNION ALL SELECT g, x FROM t) AS q")):
+                got = eng.run(f"SELECT g, {'mx' if agg == 'MAX' else 'mn'} FROM {name}")
+                want = eng.run(f"SELECT g, {agg}(x) FROM {source} GROUP BY g")
+                self.assertEqual(exact(got), exact(want), f"{name} after {sql}")
 
     def test_covering_index_decides_the_order(self) -> None:
         self.nocase(extra="CREATE INDEX t_gx ON t (g, x);").register(
@@ -482,6 +534,33 @@ _MYSQL_TEXT = ("'a'", "'A'", "'b'", "'B'", "'a '", "'á'", "NULL")
 
 @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set (native MySQL/MariaDB only)")
 class TestMysqlGroupKeyRepresentative(_Case):
+    def test_rereads_use_the_engine_spelling_of_the_aggregates(self) -> None:
+        """TOTAL, FILTER, BOOL_AND and EVERY are not MySQL: the re-read of the
+        representative runs the same lowering as the population."""
+        eng = self.open()
+        # NO PAD: the group-scoped re-read, not the full refresh.
+        ci = "utf8mb4_uca1400_nopad_ai_ci" if self.mariadb else "utf8mb4_0900_ai_ci"
+        eng.run(f"CREATE TABLE gkr_ag (id INT PRIMARY KEY, g VARCHAR(8) COLLATE {ci}, x INT)")
+        eng.conn.commit()
+        plan = eng.register(
+            "gkr_ag_v",
+            "SELECT g, MAX(x) AS mx, TOTAL(x) AS tx, COUNT(*) FILTER (WHERE x > 0) AS cf, "
+            "BOOL_AND(x > 0) AS ba, EVERY(x > 1) AS ev, BIT_OR(x) AS bo FROM gkr_ag GROUP BY g",
+        )
+        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+        eng.views["gkr_ag_v"] = "SELECT g, MAX(x) AS mx FROM gkr_ag GROUP BY g"
+        for sql in (
+            "INSERT INTO gkr_ag VALUES (7, 'a', 1)",
+            "INSERT INTO gkr_ag VALUES (4, 'A', 2)",
+            "UPDATE gkr_ag SET x = 5 WHERE id = 7",
+            "DELETE FROM gkr_ag WHERE id = 4",
+        ):
+            eng.run(sql)
+            eng.conn.commit()
+            got = eng.run("SELECT g, mx FROM gkr_ag_v")
+            self.assertEqual(exact(got), exact(eng.run(eng.views["gkr_ag_v"])), sql)
+            eng.conn.rollback()
+
     TABLES = ("fxkr_t", "fxkr_u")
 
     def open(self, *ddl: str) -> _Engine:
@@ -502,6 +581,11 @@ class TestMysqlGroupKeyRepresentative(_Case):
         self._drop(eng)
         self.addCleanup(self._drop, eng)
         for sql in ddl:
+            if sql.startswith("CREATE TABLE"):
+                # Fixed statistics: a background recalculation changes the plan, and
+                # with it the representative the live view shows, without a write
+                # (TODO.md "execution-dependent representatives").
+                sql += " STATS_AUTO_RECALC=0"
             eng.run(sql.replace("{ci}", "utf8mb4_uca1400_ai_ci" if self.mariadb else "utf8mb4_0900_ai_ci"))
         conn.commit()
         return eng
@@ -661,6 +745,27 @@ class TestMysqlGroupKeyRepresentative(_Case):
             "SELECT g, GROUP_CONCAT(x ORDER BY x) AS xs FROM fxkr_t GROUP BY g",
         ), "")
 
+    @unittest.expectedFailure  # open: TODO.md "execution-dependent representatives"
+    def test_new_statistics_change_the_live_member_without_a_write(self) -> None:
+        """New statistics switch the live view to a loose index scan, which
+        reads another member: no trigger fires."""
+        eng = self.ci(extra=f", y INT{self._COVERING}")
+        if self.mariadb:
+            self.skipTest("MySQL only")
+        self._load(eng)
+
+        def plan() -> str:
+            return str(eng.run("EXPLAIN FORMAT=TREE " + self._LOOSE_SCAN_VIEWS[0])).lower()
+
+        eng.register("fxkr_v0", self._LOOSE_SCAN_VIEWS[0])
+        before = plan()
+        self.check("registration")
+        eng.run("ANALYZE TABLE fxkr_t")
+        eng.conn.commit()
+        if "skip scan" in before or "skip scan" not in plan():
+            self.skipTest("this server did not switch to a loose index scan")
+        self.check("ANALYZE TABLE")
+
     def test_mariadb_loose_scan_inside_triggers_is_still_open(self) -> None:
         """Known defect (TODO.md "execution-dependent representatives"): inside a
         trigger MariaDB can read another member than the same query at top level.
@@ -672,22 +777,28 @@ class TestMysqlGroupKeyRepresentative(_Case):
         with self.assertRaises(AssertionError):
             self._access_paths(self._LOOSE_SCAN_VIEWS, self._COVERING)
 
-    def _access_paths(self, views: Sequence[str], index: str) -> None:
-        def row(rng: random.Random) -> Dict[str, str]:
-            return {"g": rng.choice(_MYSQL_TEXT), "x": str(rng.randint(-3, 3)), "y": str(rng.randint(0, 2))}
+    @staticmethod
+    def _random_row(rng: random.Random) -> Dict[str, str]:
+        return {"g": rng.choice(_MYSQL_TEXT), "x": str(rng.randint(-3, 3)), "y": str(rng.randint(0, 2))}
 
+    def _load(self, eng: _Engine) -> None:
+        rng = random.Random(11)
+        rows = ", ".join(f"({i}, {', '.join(self._random_row(rng).values())})" for i in range(101, 161))
+        eng.run(f"INSERT INTO fxkr_t VALUES {rows}")
+        eng.conn.commit()
+
+    def _access_paths(self, views: Sequence[str], index: str) -> None:
         eng = self.open(
             "CREATE TABLE fxkr_t (id INT PRIMARY KEY, g VARCHAR(20) CHARACTER SET utf8mb4 COLLATE {ci},"
             f" x INT, y INT{index}) ENGINE=InnoDB"
         )
-        rng = random.Random(11)
-        rows = ", ".join(f"({i}, {', '.join(row(rng).values())})" for i in range(101, 161))
-        eng.run(f"INSERT INTO fxkr_t VALUES {rows}")
+        self._load(eng)
+        eng.run("ANALYZE TABLE fxkr_t")  # statistics of the loaded table, then fixed
         eng.conn.commit()
         for i, view in enumerate(views):
             eng.register(f"fxkr_v{i}", view)
         self.check("registration")
-        self.random_dml(11, 30, {"fxkr_t": row})
+        self.random_dml(11, 30, {"fxkr_t": self._random_row})
         for i in range(101, 161, 4):
             self.steps(f"DELETE FROM fxkr_t WHERE id = {i}")
 
@@ -698,6 +809,7 @@ class TestMysqlGroupKeyRepresentative(_Case):
                 rng = random.Random(3)
                 rows = ", ".join(f"({i}, {rng.choice(_MYSQL_TEXT)}, {rng.randint(-9, 9)})" for i in range(1, 31))
                 eng.run(f"INSERT INTO fxkr_t VALUES {rows}")
+                eng.run("ANALYZE TABLE fxkr_t")
                 eng.conn.commit()
                 for i, view in enumerate(_BACKFILL_VIEWS):
                     eng.register(f"fxkr_v{i}", view.format(t="fxkr_t"), incremental_backfill=True, batch_size=4)

@@ -1064,10 +1064,11 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
                             conn.exec_driver_sql(f"DROP TABLE IF EXISTS {t}")
                         for d in ddls:
                             if dialect == ms.Dialect.MYSQL:
-                                # Byte-exact text keys: MySQL PAD SPACE UCA server defaults (CI:
-                                # utf8mb4_unicode_ci) make them an announced full refresh
-                                # (test_group_key_collation.py), not the group-scoped path tested here.
-                                d = re.sub(r"VARCHAR\((\d+)\)", r"VARCHAR(\1) COLLATE utf8mb4_bin", d)
+                                # NO PAD binary text keys: a join grouped by a key whose equal values
+                                # can print differently (case, trailing spaces) is an announced full
+                                # refresh (test_group_key_representative.py), not the path tested here.
+                                binary = "utf8mb4_nopad_bin" if getattr(conn.dialect, "is_mariadb", False) else "utf8mb4_0900_bin"
+                                d = re.sub(r"VARCHAR\((\d+)\)", rf"VARCHAR(\1) COLLATE {binary}", d)
                             conn.exec_driver_sql(d)
                         for s in seeds:
                             conn.exec_driver_sql(s)

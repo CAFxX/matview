@@ -767,7 +767,11 @@ class Tier1SingleMixin(MixinHost):
             groups = [self._rewrite_expr_for_record(g, q_ref) for g in self._effective_group_by_exprs]
             if self.view.where_clause:
                 conds.append(f"({self._rewrite_expr_for_record(self.view.where_clause, q_ref)})")
-        aggs = [item_map.get(id(it), it).raw_expr for it in self._working_select_items if it.is_aggregate]
+        # Lowered as the population lowers them: TOTAL, FILTER, BOOL_AND, ...
+        aggs = [
+            self._representation_aggregate_sql(item_map.get(id(it), it))
+            for it in self._working_select_items if it.is_aggregate
+        ]
         if q_ref:
             aggs = [self._rewrite_expr_for_record(a, q_ref) for a in aggs]
         values = [f"__mv_v{i}" for i in range(len(sel_es))]
@@ -867,10 +871,29 @@ class Tier1SingleMixin(MixinHost):
         aggs = [it for it in items if it.is_aggregate]
         if not any(it.agg_func in (AggFunc.MIN, AggFunc.MAX) for it in aggs):
             return None
-        exprs = [
-            self._rewrite_expr_for_record(it.raw_expr, q_ref) if q_ref else it.raw_expr for it in aggs
-        ]
+        exprs = [self._sqlite_representation_aggregate_sql(it) for it in aggs]
+        if q_ref:
+            exprs = [self._rewrite_expr_for_record(e, q_ref) for e in exprs]
         return " AND ".join(f"(({e}) IS ({e}))" for e in exprs)
+
+    def _sqlite_representation_aggregate_sql(self, item: SelectItem) -> str:
+        """The view's aggregate as a re-read may call it. matview maintains
+        VAR_POP, STDDEV, BIT_OR, BOOL_AND, ... without those functions, so
+        maintenance counts the same argument instead: which member row MIN()
+        or MAX() picks does not depend on them."""
+        builtin = (
+            AggFunc.COUNT_STAR, AggFunc.COUNT_COL, AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG,
+            AggFunc.MIN, AggFunc.MAX, AggFunc.GROUP_CONCAT, AggFunc.JSON_GROUP_ARRAY, AggFunc.JSON_GROUP_OBJECT,
+        )
+        if item.agg_func is None or item.agg_func in builtin:
+            return item.raw_expr
+        return f"COUNT({self._effective_agg_value_expr(item, record_prefix=None)})"
+
+    def _representation_aggregate_sql(self, item: SelectItem) -> str:
+        """MySQL/MariaDB: the view's aggregate in the engine's own spelling."""
+        if item.agg_func is None:
+            return item.raw_expr
+        return self._sql_backfill_agg_expr(item)
 
     def _representation_resync_stmt(
         self, mv_table: str, pk_col: Optional[str] = None, batch_filter: Optional[str] = None
