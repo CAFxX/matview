@@ -65,8 +65,8 @@ name: CI — Multi-Engine Materialized View Tests
 #   only by the SQLite jobs: PyYAML for scripts/test_presubmit.py, pyright for the
 #   static type check, which runs once (the oldest-Python SQLite cell) against
 #   pythonVersion 3.11 in pyrightconfig.json and fails the required gate.
-# - Timeouts: 25 minutes per gate job (the slowest gate job measured 11 min
-#   after the fixed-seed gate, 30-34 min before it), 5 for bookkeeping jobs.
+# - Timeouts: 25 minutes per gate job (40 for mysql-compat), 5 for bookkeeping
+#   jobs. The budget is 15 minutes; `CI success` warns on every job above it.
 # - Optional SQLite drivers (apsw, apsw-sqlite3mc, sqlcipher3-binary,
 #   sqlean.py, libsql-experimental) have no declared lower bounds. CI therefore
 #   tests the newest installable release only; it makes no oldest-driver-version
@@ -102,25 +102,26 @@ name: CI — Multi-Engine Materialized View Tests
 # declared stdlib-SQLite gate dimension; ci-deferred.yml's live jobs (3.12,
 # no skip) still run them nightly.
 #
-# In-job parallelism (owner budget: every job within 15 minutes): the sqlite
-# and postgres jobs run test_matview_sync.py as shards (--suites, Suite 12
-# split by --seed-shard; test_p2_ci_matrix_verification.py checks that the
-# shards run every suite exactly once), the postgres job together with its
-# test modules, through scripts/ci_parallel.py. Each task gets its own database
-# on the job's server (created and dropped by the runner; the step DSN names
-# only the server), its own TMPDIR and its own fuzz manifest. Modules that use
-# threads, lock waits, server-wide caches or timing assertions run --serial,
-# alone, after the parallel phase. The sqlite job (both Python cells) runs one
-# pool of every independent test module, the five test_matview_sync.py shards and
-# six mutation_testing.py --shard i/6 tasks (shards partition the curated mutants,
-# each target test's baseline runs once); its modules with threads or timing
-# assertions stay separate steps after the pool, and test_presubmit.py,
-# pyright and the runtime-boundary/regex guards stay separate steps. The runner never retries a task; it retries
-# only its own database create/drop on transient errors. The mysql and
-# mysql-compat jobs stay serial until their server memory is bounded: one
-# full-suite fuzz batch spikes MySQL/MariaDB memory by ~4 GB and the server's
-# RSS ratchets up across batches (measured: MariaDB 11.8 is OOM-killed at a
-# 7 GiB cap even with one full-suite shard at a time).
+# In-job parallelism (owner budget: every job within 15 minutes). The sqlite,
+# sqlite-mutation, postgres, mysql and mysql-compat jobs run a pool,
+# scripts/ci_parallel.py: each task gets its own database on the job's server
+# (created and dropped by the runner; the step DSN names only the server), its
+# own TMPDIR and its own fuzz manifest. test_matview_sync.py runs as shards
+# (--suites, Suite 12 split by --seed-shard) and the curated mutants as
+# mutation_testing.py --shard i/12 tasks in sqlite-mutation
+# (test_p2_ci_matrix_verification.py checks that both partitions are exact, and
+# pins the test programs of every gate job). On the live-engine jobs
+# --one-at-a-time keeps modules that read server-wide lock caches from
+# overlapping each other, and modules with deliberate timing (negative waits,
+# wall-clock or statistics-flush bounds) run --serial, alone, after the parallel
+# phase. The sqlite job's modules of that kind stay separate steps after its
+# pool. The pool starts the longest task first, by the durations recorded in the
+# Actions cache (ci-durations.json; unrecorded tasks first, in hash order). The
+# runner never retries a task; it retries only its own database create/drop on
+# transient errors. Dependencies are installed with a pinned uv. The
+# MySQL/MariaDB data directory is a tmpfs (measured 1-11% per module).
+# Measured and not adopted: a tmpfs TMPDIR for SQLite and fsync=off for
+# PostgreSQL (no gain beyond runner noise).
 
 # A new push to a pull request supersedes (cancels) that PR's older run; the
 # group is keyed on the PR number. Every other event (push to master,
@@ -153,6 +154,8 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Stream test output so per-suite progress and timing are visible live.
   PYTHONUNBUFFERED: "1"
+  # Installer of every gate job (measured 0.9 s vs 9 s with pip on a runner).
+  UV_VERSION: "0.13.12"
   # Fixed-seed PR-gate fuzz campaign (see the matrix policy above). Do not
   # override these per job: test_p2_ci_matrix_verification.py checks that the
   # gate campaign stays a subset of the scale-2 fixed-seed campaign.
@@ -248,16 +251,15 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: requirements*.txt
 
       - name: Install Python dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install "uv==${UV_VERSION}"
+          uvi() { python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode "$@"; }
+          uvi -r requirements.txt
           # PyYAML: the presubmit self-test step parses this workflow file.
           # The type checker (requirements-dev.txt) is used by the static type check step below.
-          python3 -m pip install -r requirements-dev.txt
+          uvi -r requirements-dev.txt
 
       - name: Verify SQLite library version
         run: python3 -c "import sqlite3; print('SQLite version:', sqlite3.sqlite_version)"
@@ -277,20 +279,23 @@ jobs:
       - name: Guard against regex SQL parsing (ratchet allowlist)
         run: python3 test_no_regex_sql_parsing.py
 
-      - name: Run the full test suite, curated mutation sensitivity and the offline test modules in parallel (one TMPDIR per task)
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+
+      - name: Run the full test suite and the offline test modules in parallel (one TMPDIR per task)
         env:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
-          python3 scripts/ci_parallel.py --jobs 4 \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
             --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 mutation_testing.py --shard 0/6" \
-            --task "python3 mutation_testing.py --shard 1/6" \
-            --task "python3 mutation_testing.py --shard 2/6" \
-            --task "python3 mutation_testing.py --shard 3/6" \
-            --task "python3 mutation_testing.py --shard 4/6" \
-            --task "python3 mutation_testing.py --shard 5/6" \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 1" \
             --task "python3 test_sqlite_exact_float_aggregates.py" \
@@ -340,6 +345,13 @@ jobs:
             --task "python3 test_docker_test_env.py" \
             --task "python3 -m unittest -v test_schema_graph_minimizer"
 
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Archive fuzz campaign manifest
         if: always()
         uses: actions/upload-artifact@v4
@@ -379,6 +391,69 @@ jobs:
       - name: Test the local presubmit gate derived from this workflow
         run: python3 scripts/test_presubmit.py
 
+  # Curated mutation sensitivity, per Python end like the `sqlite` job. A job of
+  # its own because the two together do not fit one 4 vCPU runner within the
+  # 15-minute budget (both are CPU-bound).
+  sqlite-mutation:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    name: SQLite 3 mutation sensitivity (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.15"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install "uv==${UV_VERSION}"
+          uvi() { python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode "$@"; }
+          uvi -r requirements.txt
+          uvi -r requirements-dev.txt
+
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+
+      - name: Run the curated mutation sensitivity shards in parallel (one TMPDIR per shard)
+        env:
+          MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 mutation_testing.py --shard 0/12" \
+            --task "python3 mutation_testing.py --shard 1/12" \
+            --task "python3 mutation_testing.py --shard 2/12" \
+            --task "python3 mutation_testing.py --shard 3/12" \
+            --task "python3 mutation_testing.py --shard 4/12" \
+            --task "python3 mutation_testing.py --shard 5/12" \
+            --task "python3 mutation_testing.py --shard 6/12" \
+            --task "python3 mutation_testing.py --shard 7/12" \
+            --task "python3 mutation_testing.py --shard 8/12" \
+            --task "python3 mutation_testing.py --shard 9/12" \
+            --task "python3 mutation_testing.py --shard 10/12" \
+            --task "python3 mutation_testing.py --shard 11/12"
+
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
   # One representative build per distinct SQLite-compatible implementation.
   sqlite-compat:
     needs: classify
@@ -410,24 +485,23 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: requirements*.txt
 
       - name: Install Python dependencies and SQLite driver
         env:
           ENGINE: ${{ matrix.engine }}
           PIP_PACKAGE: ${{ matrix.pip-pkg }}
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install "uv==${UV_VERSION}"
+          uvi() { python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode "$@"; }
+          uvi -r requirements.txt
           if [ "$ENGINE" = "sqlcipher" ]; then
             sudo apt-get update
             sudo apt-get install -y libsqlcipher-dev sqlcipher
-            python3 -m pip install sqlcipher3-binary || python3 -m pip install sqlcipher3
+            uvi sqlcipher3-binary || uvi sqlcipher3
           elif [ "$ENGINE" = "libsql" ]; then
-            python3 -m pip install libsql-experimental || python3 -m pip install libsql
+            uvi libsql-experimental || uvi libsql
           else
-            python3 -m pip install "$PIP_PACKAGE"
+            uvi "$PIP_PACKAGE"
           fi
 
       - name: Run full test suite + live ${{ matrix.label }} integration tests
@@ -499,13 +573,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements*.txt
 
       - name: Install Python dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install "uv==${UV_VERSION}"
+          python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode -r requirements.txt
 
       - name: Verify actual PostgreSQL server version
         env:
@@ -513,13 +585,23 @@ jobs:
           EXPECTED_PG_MAJOR: ${{ matrix.pg-version }}
         run: python3 verify_engine_matrix.py
 
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+
       - name: Run the full test suite + live PostgreSQL ${{ matrix.pg-version }} modules in parallel (one database per task)
         env:
           POSTGRES_DSN: "postgresql://postgres:password@127.0.0.1:5432/matview_test"
           MATVIEW_FUZZ_TARGET: "PostgreSQL ${{ matrix.pg-version }}"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
-          python3 scripts/ci_parallel.py --jobs 3 \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
             --task "python3 test_matview_sync.py --suites 1" \
@@ -538,17 +620,25 @@ jobs:
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_p2_window_partition_scoping.py" \
             --task "python3 test_drop_view.py" \
+            --task "python3 test_minmax_group_arg_index.py" \
+            --task "python3 test_unrecognized_aggregates.py" \
+            --task "python3 test_pgmy_exact_float_aggregates.py" \
+            --task "pytest -v -rxXs -s test_pg_statement_maintenance.py -k 'not (single_row_cost_does_not_grow_with_view_size or group_lock_table_stays_bounded_hot_and_zero_multixacts)'" \
+            --task "python3 test_registration_replacement.py" \
+            --task "python3 test_registration_lifecycle.py" \
+            --task "python3 test_bulk_changes_safety.py" \
+            --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
-            --serial "python3 test_minmax_group_arg_index.py" \
-            --serial "python3 test_unrecognized_aggregates.py" \
             --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "python3 test_pgmy_exact_float_aggregates.py" \
             --serial "pytest -v -rxXs test_native_bulk_statements.py" \
-            --serial "pytest -v -rxXs -s test_pg_statement_maintenance.py" \
-            --serial "python3 test_registration_replacement.py" \
-            --serial "python3 test_registration_lifecycle.py" \
-            --serial "python3 test_bulk_changes_safety.py" \
-            --serial "python3 test_p1_engine_codegen.py"
+            --serial "pytest -v -rxXs -s test_pg_statement_maintenance.py -k 'single_row_cost_does_not_grow_with_view_size or group_lock_table_stays_bounded_hot_and_zero_multixacts'"
+
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Archive fuzz campaign manifests
         if: always()
@@ -609,6 +699,7 @@ jobs:
             -e MYSQL_ROOT_PASSWORD=password \
             -e MYSQL_DATABASE=matview_test \
             -p 3306:3306 \
+            --tmpfs /var/lib/mysql:rw,size=4g \
             "$MYSQL_IMAGE" \
             --character-set-server=utf8mb4 \
             --collation-server=utf8mb4_unicode_ci \
@@ -629,13 +720,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements*.txt
 
       - name: Install Python dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install "uv==${UV_VERSION}"
+          python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode -r requirements.txt
 
       - name: Verify actual MySQL server product and version
         env:
@@ -650,15 +739,26 @@ jobs:
       # Server memory is bounded by the native suites installing at most 16
       # views per base table (MySQL/MariaDB per-statement trigger memory grows
       # with the square of the views on a table; TODO.md "Share Float-Recompute
-      # Triggers Per Table on MySQL/MariaDB"): 3 workers peak at ~3.2 GiB on
-      # MariaDB 11.8 under a 7 GiB container cap.
+      # Triggers Per Table on MySQL/MariaDB"): 3 workers peaked at ~3.2 GiB on
+      # MariaDB 11.8, so 4 workers and the tmpfs data directory (~0.2 GiB) fit
+      # the 16 GB runner; a memory kill shows in the server-log dump below.
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+
       - name: Run the full test suite + live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MySQL ${{ matrix.mysql-version }}"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
-          python3 scripts/ci_parallel.py --jobs 3 \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
@@ -676,16 +776,24 @@ jobs:
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_p2_window_partition_scoping.py" \
             --task "python3 test_drop_view.py" \
+            --task "python3 test_minmax_group_arg_index.py" \
+            --task "python3 test_unrecognized_aggregates.py" \
+            --task "python3 test_pgmy_exact_float_aggregates.py" \
+            --task "python3 test_registration_replacement.py" \
+            --task "python3 test_registration_lifecycle.py" \
+            --task "python3 test_bulk_changes_safety.py" \
+            --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
-            --serial "python3 test_minmax_group_arg_index.py" \
-            --serial "python3 test_unrecognized_aggregates.py" \
             --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "python3 test_pgmy_exact_float_aggregates.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py" \
-            --serial "python3 test_registration_replacement.py" \
-            --serial "python3 test_registration_lifecycle.py" \
-            --serial "python3 test_bulk_changes_safety.py" \
-            --serial "python3 test_p1_engine_codegen.py"
+            --serial "pytest -v -rxXs test_native_bulk_statements.py"
+
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Archive fuzz campaign manifests
         if: always()
         uses: actions/upload-artifact@v4
@@ -751,6 +859,7 @@ jobs:
             -e MYSQL_DATABASE=matview_test \
             -e MARIADB_DATABASE=matview_test \
             -p 3306:3306 \
+            --tmpfs /var/lib/mysql:rw,size=4g \
             "$MYSQL_IMAGE" \
             --character-set-server=utf8mb4 \
             --collation-server=utf8mb4_unicode_ci \
@@ -773,13 +882,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements*.txt
 
       - name: Install Python dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install "uv==${UV_VERSION}"
+          python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode -r requirements.txt
 
       - name: Verify actual MariaDB product and version
         env:
@@ -794,15 +901,26 @@ jobs:
       # Server memory is bounded by the native suites installing at most 16
       # views per base table (MySQL/MariaDB per-statement trigger memory grows
       # with the square of the views on a table; TODO.md "Share Float-Recompute
-      # Triggers Per Table on MySQL/MariaDB"): 3 workers peak at ~3.2 GiB on
-      # MariaDB 11.8 under a 7 GiB container cap.
+      # Triggers Per Table on MySQL/MariaDB"): 3 workers peaked at ~3.2 GiB on
+      # MariaDB 11.8, so 4 workers and the tmpfs data directory (~0.2 GiB) fit
+      # the 16 GB runner; a memory kill shows in the server-log dump below.
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+
       - name: Run the full test suite + live ${{ matrix.label }} modules in parallel (one database per task)
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "${{ matrix.label }}"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
-          python3 scripts/ci_parallel.py --jobs 3 \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
@@ -820,16 +938,24 @@ jobs:
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_p2_window_partition_scoping.py" \
             --task "python3 test_drop_view.py" \
+            --task "python3 test_minmax_group_arg_index.py" \
+            --task "python3 test_unrecognized_aggregates.py" \
+            --task "python3 test_pgmy_exact_float_aggregates.py" \
+            --task "python3 test_registration_replacement.py" \
+            --task "python3 test_registration_lifecycle.py" \
+            --task "python3 test_bulk_changes_safety.py" \
+            --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
-            --serial "python3 test_minmax_group_arg_index.py" \
-            --serial "python3 test_unrecognized_aggregates.py" \
             --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "python3 test_pgmy_exact_float_aggregates.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py" \
-            --serial "python3 test_registration_replacement.py" \
-            --serial "python3 test_registration_lifecycle.py" \
-            --serial "python3 test_bulk_changes_safety.py" \
-            --serial "python3 test_p1_engine_codegen.py"
+            --serial "pytest -v -rxXs test_native_bulk_statements.py"
+
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Archive fuzz campaign manifests
         if: always()
         uses: actions/upload-artifact@v4
@@ -924,6 +1050,7 @@ jobs:
       - classify
       - docs-only
       - sqlite
+      - sqlite-mutation
       - sqlite-compat
       - postgres
       - mysql
@@ -945,7 +1072,7 @@ jobs:
           required_jobs = (
               ["classify", "docs-only"]
               if docs_only
-              else ["classify", "sqlite", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
+              else ["classify", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
           )
           unsuccessful = {
               name: results[name]["result"]

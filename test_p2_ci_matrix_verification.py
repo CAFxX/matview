@@ -1181,6 +1181,103 @@ def live_job_module_errors(
     return errors
 
 
+# Which test modules each PR-gate job runs. The "some workflow runs this file"
+# and "live modules run in their live jobs" checks above cannot see a module
+# dropped from one job's pool while another job still runs it, so every job's
+# inventory is exact. The sqlite job runs every test file except the listed
+# PostgreSQL-only ones; the other gate jobs are listed explicitly. Removing a
+# line here removes coverage: justify it in the pull request.
+SQLITE_JOB_EXCLUDED_TEST_FILES = frozenset({"test_pg_logical_subscription.py", "test_pg_statement_maintenance.py"})
+_MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
+    test_avg_concurrent_maintenance test_bulk_changes_safety test_concurrent_backfill test_drop_view
+    test_float_refresh_fail_closed test_group_key_collation test_matview_sync test_minmax_group_arg_index
+    test_native_bulk_statements test_native_dml_interactions test_native_function_classification
+    test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
+    test_p1_sqlalchemy_integration test_p2_index_intelligence test_p2_window_partition_scoping
+    test_pgmy_exact_float_aggregates test_query_ast_materialization test_registration_lifecycle
+    test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
+""".split())
+GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
+    "sqlite-mutation": frozenset({"mutation_testing"}),
+    "sqlite-compat": frozenset(
+        "test_matview_sync test_p1_manager_safety test_registration_lifecycle "
+        "test_sqlite_distinct_filtered_aggregates".split()),
+    "postgres": frozenset("""
+        test_avg_concurrent_maintenance test_bulk_changes_safety test_concurrent_backfill test_drop_view
+        test_float_refresh_fail_closed test_matview_sync test_minmax_group_arg_index test_native_bulk_statements
+        test_native_dml_interactions test_native_function_classification test_native_result_types
+        test_native_statistical_aggregates test_p0_pk_swap_and_collation test_p1_engine_codegen
+        test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration
+        test_p2_index_intelligence test_p2_window_partition_scoping test_pg_logical_subscription
+        test_pg_statement_maintenance test_pgmy_exact_float_aggregates test_query_ast_materialization
+        test_registration_lifecycle test_registration_replacement test_unrecognized_aggregates
+        verify_engine_matrix
+    """.split()),
+    "mysql": _MYSQL_FAMILY_JOB_PROGRAMS | {"test_p1_manager_safety"},
+    "mysql-compat": _MYSQL_FAMILY_JOB_PROGRAMS,
+}
+_PROGRAM_RE = re.compile(r"(?<![\w/.-])((?:scripts/)?(?:test_\w+|mutation_testing|verify_engine_matrix))\.py\b")
+_UNITTEST_RE = re.compile(r"-m unittest(?:\s+-v)?\s+(test_\w+)")
+
+
+def job_programs(workflow: Dict[str, Any], job_id: str) -> frozenset:
+    """The test programs (file names without ``.py``) the job's steps execute."""
+    text = _job_run_text(workflow, job_id)
+    return frozenset(_PROGRAM_RE.findall(text)) | frozenset(_UNITTEST_RE.findall(text))
+
+
+def gate_job_inventory_errors(workflows: Dict[str, Dict[str, Any]], root: Path = REPO_ROOT) -> List[str]:
+    ci = workflows.get("ci.yml") or {}
+    every = {p.relative_to(root).as_posix() for p in [*root.glob("test_*.py"), *root.glob("scripts/test_*.py")]}
+    expected = dict(GATE_JOB_PROGRAMS)
+    expected["sqlite"] = frozenset(f[:-3] for f in every - SQLITE_JOB_EXCLUDED_TEST_FILES)
+    errors: List[str] = []
+    for jid, want in sorted(expected.items()):
+        got = job_programs(ci, jid)
+        if want - got:
+            errors.append(f"ci.yml job {jid!r} no longer runs: {sorted(want - got)}")
+        if got - want:
+            errors.append(f"ci.yml job {jid!r} runs programs missing from its inventory "
+                          f"(add them to GATE_JOB_PROGRAMS): {sorted(got - want)}")
+    return errors
+
+
+def pytest_selection_errors(workflows: Dict[str, Dict[str, Any]], root: Path = REPO_ROOT) -> List[str]:
+    """A gate job may deselect pytest tests only to split one module in two:
+    ``-k EXPR`` together with ``-k 'not (EXPR)'`` (every test runs exactly once),
+    EXPR being an ``or`` of test names that exist in the module."""
+    import shlex
+
+    errors: List[str] = []
+    for jid, job in ((workflows.get("ci.yml") or {}).get("jobs") or {}).items():
+        selections: Dict[str, List[str]] = {}
+        for step in job.get("steps") or []:
+            words = shlex.split(str(step.get("run") or "").replace("\\\n", " "), comments=True) \
+                if "pytest" in str(step.get("run") or "") and "<<" not in str(step.get("run")) else []
+            commands = [shlex.split(w) for flag, w in zip(words, words[1:]) if flag in ("--task", "--serial")]
+            for cmd in commands or [words]:
+                if "pytest" not in cmd:
+                    continue
+                args = cmd[cmd.index("pytest") + 1:]
+                if any(a.startswith(("-m", "--deselect", "--ignore", "--lf", "--last-failed")) for a in args):
+                    errors.append(f"ci.yml {jid}: pytest must not deselect tests: {' '.join(args)}")
+                if any(a.startswith("-k") and a != "-k" for a in args):
+                    errors.append(f"ci.yml {jid}: write pytest selections as -k EXPR: {' '.join(args)}")
+                if "-k" in args:
+                    files = [a for a in args if a.endswith(".py")]
+                    selections.setdefault(" ".join(files), []).append(args[args.index("-k") + 1])
+        for module, exprs in selections.items():
+            plain = [e for e in exprs if not e.startswith("not (")]
+            if len(exprs) != 2 or len(plain) != 1 or f"not ({plain[0]})" not in exprs:
+                errors.append(f"ci.yml {jid}: -k selections of {module} are not EXPR plus 'not (EXPR)': {exprs}")
+                continue
+            source = (root / module).read_text(encoding="utf-8")
+            for name in plain[0].split(" or "):
+                if not re.search(rf"^def test_\w*{re.escape(name)}\w*\(", source, flags=re.MULTILINE):
+                    errors.append(f"ci.yml {jid}: -k term {name!r} names no test function of {module}")
+    return errors
+
+
 def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> List[str]:
     errors: List[str] = []
     triggers = _workflow_triggers(deferred)
@@ -1444,11 +1541,53 @@ class TestWorkflowHygiene(unittest.TestCase):
             self.assertTrue(any("test_nonexistent_allowlist_entry.py" in e for e in tmp_errors), tmp_errors)
             self.assertFalse(any("test_new_doc_only.py" in e for e in tmp_errors), tmp_errors)
 
+    def test_every_gate_job_runs_its_exact_module_inventory(self) -> None:
+        self.assertEqual(gate_job_inventory_errors(self.workflows), [])
+
+    def test_inventory_detects_every_dropped_pool_task(self) -> None:
+        """Dropping any single pooled module of any gate job is reported, also when another job runs it."""
+        import copy
+
+        ci = self.workflows["ci.yml"]
+        for jid in ("sqlite", "sqlite-compat", "postgres", "mysql", "mysql-compat"):
+            for program in sorted(job_programs(ci, jid)):
+                wfs = {"ci.yml": copy.deepcopy(ci)}
+                for step in wfs["ci.yml"]["jobs"][jid]["steps"]:
+                    if "run" in step:
+                        step["run"] = re.sub(rf"(?<![\w/.-]){re.escape(program)}(\.py)?\b", "removed", str(step["run"]))
+                errors = gate_job_inventory_errors(wfs)
+                self.assertTrue(
+                    any(f"job {jid!r} no longer runs" in e and repr(program) in e for e in errors),
+                    f"{jid}: dropping {program} went unnoticed: {errors}")
+
+    def test_pytest_selections_split_a_module_without_losing_tests(self) -> None:
+        self.assertEqual(pytest_selection_errors(self.workflows), [])
+
+    def test_selection_validator_detects_lossy_splits(self) -> None:
+        def wf(*commands: str) -> Dict[str, Dict[str, Any]]:
+            run = "python3 scripts/ci_parallel.py --jobs 2 " + " ".join(f'--task "{c}"' for c in commands)
+            return {"ci.yml": {"jobs": {"j": {"steps": [{"run": run}]}}}}
+
+        module = "test_pg_statement_maintenance.py"
+        name = "group_lock_table_stays_bounded"
+        ok = wf(f"pytest {module} -k '{name}'", f"pytest {module} -k 'not ({name})'")
+        self.assertEqual(pytest_selection_errors(ok), [])
+        for broken, needle in (
+            (wf(f"pytest {module} -k '{name}'"), "not EXPR plus"),
+            (wf(f"pytest {module} -k '{name}'", f"pytest {module} -k 'not ({name} or x)'"), "not EXPR plus"),
+            (wf(f"pytest {module} -k 'no_such'", f"pytest {module} -k 'not (no_such)'"), "names no test"),
+            (wf(f"pytest -m slow {module}"), "must not deselect"),
+            (wf(f"pytest --deselect {module}::x {module}"), "must not deselect"),
+            (wf(f"pytest -kfoo {module}"), "as -k EXPR"),
+        ):
+            errors = pytest_selection_errors(broken)
+            self.assertTrue(any(needle in e for e in errors), (needle, errors))
+
     def test_presubmit_selftest_runs_in_the_sqlite_gate_job_with_pyyaml(self) -> None:
         steps = self.workflows["ci.yml"]["jobs"]["sqlite"]["steps"]
         runs = [str(st.get("run", "")) for st in steps]
-        install = next(i for i, r in enumerate(runs) if "pip install -r requirements.txt" in r)
-        self.assertIn("pip install -r requirements-dev.txt", runs[install])
+        install = next(i for i, r in enumerate(runs) if re.search(r"\buvi -r requirements\.txt\b", r))
+        self.assertRegex(runs[install], r"\buvi -r requirements-dev\.txt\b")
         self.assertIn("python3 scripts/test_presubmit.py", runs)
         self.assertRegex((REPO_ROOT / "requirements-dev.txt").read_text(encoding="utf-8"), r"(?mi)^pyyaml>=")
 
@@ -1834,8 +1973,11 @@ class TestMutationSharding(unittest.TestCase):
     def test_ci_runs_every_mutant_exactly_once(self) -> None:
         wf = _all_workflows()["ci.yml"]
         self.assertEqual(mutation_shard_errors(wf), [])
-        runs = [str(st.get("run") or "") for st in wf["jobs"]["sqlite"]["steps"]]
-        self.assertTrue(any("mutation_testing.py" in r for r in runs), "the sqlite job must run mutation_testing.py")
+        job = wf["jobs"]["sqlite-mutation"]
+        runs = [str(st.get("run") or "") for st in job["steps"]]
+        self.assertTrue(any("mutation_testing.py" in r for r in runs), "sqlite-mutation must run mutation_testing.py")
+        self.assertEqual(job["strategy"]["matrix"], wf["jobs"]["sqlite"]["strategy"]["matrix"],
+                         "mutation sensitivity must run on every sqlite Python cell")
 
     def test_shard_check_detects_missing_doubled_and_mixed_shards(self) -> None:
         def wf(*runs: str) -> Dict[str, Any]:
@@ -1856,6 +1998,37 @@ class TestMutationSharding(unittest.TestCase):
             wf("python3 mutation_testing.py", "python3 mutation_testing.py"))))
         self.assertTrue(any("unexpected" in e for e in mutation_shard_errors(
             wf("python3 mutation_testing.py some-mutant-name"))))
+
+    def test_mutant_is_never_shadowed_by_the_pristine_bytecode(self) -> None:
+        """Copies get precompiled bytecode; writing a mutant removes it, even when
+        size and mtime of the mutated source equal the pristine ones."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        import mutation_testing as mt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, work = Path(tmp) / "root", Path(tmp) / "work"
+            root.mkdir()
+            work.mkdir()
+            (root / "probe.py").write_text("V = 1\n")
+            source = work / "probe.py"
+            shutil.copy2(root / "probe.py", source)
+            mt._install_bytecode(root, work, Path("probe.py"))
+            stat = source.stat()
+
+            def imported() -> str:
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+                return subprocess.run([sys.executable, "-B", "-c", "import probe; print(probe.V)"],
+                                      cwd=work, env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+            source.write_text("V = 2\n")
+            os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(imported(), "1", "the precompiled bytecode must be the one loaded")
+            mt._write_mutant(source, "V = 3\n")
+            os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(imported(), "3")
 
     def test_shards_partition_the_catalogue_and_keep_targets_together(self) -> None:
         import mutation_testing as mt
@@ -2002,6 +2175,55 @@ class TestCiParallelRunner(unittest.TestCase):
                     for cmd in parsed.task + parsed.serial:
                         self.assertRegex(cmd, r"^(python3|pytest) ", f"{fname} {jid}: odd task {cmd!r}")
         self.assertGreater(seen, 0)
+
+    def test_parallel_phase_starts_unrecorded_then_longest_recorded_tasks(self) -> None:
+        tasks = [self.cp.Task(i, cmd, False) for i, cmd in enumerate(["short", "new-a", "long", "mid", "new-b"])]
+        durations = {"short": 1.0, "mid": 5.0, "long": 9.0, "gone": 100.0}
+        order = [t.command for t in self.cp.longest_first(tasks, durations)]
+        self.assertEqual(order[2:], ["long", "mid", "short"])
+        self.assertEqual(sorted(order[:2]), ["new-a", "new-b"])
+        # Unrecorded tasks: the order depends on the commands only, not on the command line.
+        self.assertEqual([t.command for t in self.cp.longest_first(tasks[::-1], durations)], order)
+        self.assertEqual(len(self.cp.longest_first(tasks, {})), len(tasks))
+
+    def test_durations_file_orders_the_run_and_records_passing_tasks_only(self) -> None:
+        import json
+        import tempfile
+
+        py = sys.executable
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "durations.json"
+            quick, slow = f"{py} -c \"print('quick')\"", f"{py} -c \"print('slow')\""
+            bad = f"{py} -c \"raise SystemExit(1)\""
+            path.write_text(json.dumps({quick: 1.0, slow: 50.0, bad: 77.0, "gone": 3.0}))
+            rc, out = self._main("--jobs", "1", "--durations", str(path), "--task", quick, "--task", slow,
+                                 "--task", bad)
+            self.assertEqual(rc, 1)
+            headers = [line for line in out.splitlines() if line.startswith("===== ")]
+            self.assertEqual([h.split("  [")[0][6:] for h in headers], [bad, slow, quick])
+            data = json.loads(path.read_text())
+            self.assertEqual(set(data), {quick, slow, bad})
+            self.assertEqual(data[bad], 77.0)
+            self.assertLess(data[slow], 50.0)
+
+    def test_missing_or_corrupt_durations_file_never_drops_a_task(self) -> None:
+        import tempfile
+
+        py = sys.executable
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "durations.json"
+            for content in (None, "{not json", "[1, 2]", '{"a": "x"}'):
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(content)
+                rc, out = self._main("--jobs", "2", "--durations", str(path),
+                                     "--task", f"{py} -c \"print('one')\"",
+                                     "--task", f"{py} -c \"print('two')\"",
+                                     "--serial", f"{py} -c \"print('three')\"")
+                self.assertEqual(rc, 0, out)
+                for word in ("one", "two", "three"):
+                    self.assertIn(f"\n{word}\n", out, content)
 
     def test_task_dsn_names_the_task_database_only(self) -> None:
         self.assertEqual(self.cp._replace_db("postgresql://u:p@127.0.0.1:5432/matview_test", "mvw_task03"),

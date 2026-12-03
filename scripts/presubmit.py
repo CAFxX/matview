@@ -64,6 +64,10 @@ REQUIRED_CHECK_NAME = "CI success"
 # CI sqlite job, otherwise planning fails.
 FAST_CORE_TESTS = ("test_sqlite_runtime_boundaries.py",)
 FAST_PREFLIGHT_INDEX = 900  # synthetic fast-tier step; never part of a CI-equivalence claim
+# The fast tier also runs the pool of this job (the matching matrix cell), after
+# the sqlite job's own steps: CI splits it off only for runner time.
+FAST_COMPANION_JOB = "sqlite-mutation"
+FAST_COMPANION_INDEX = 901
 
 # Steps whose test file matches this pattern (by source content) are repeated
 # under ``--repeat N``.
@@ -384,7 +388,7 @@ class Service:
 class Step:
     index: int
     name: str
-    kind: str  # run | checkout | setup-python | upload-artifact
+    kind: str  # run | checkout | setup-python | upload-artifact | cache
     condition: str  # success | always | failure (only after a failed step) | never (matrix condition false for this cell)
     run: Optional[str] = None
     env: Dict[str, str] = dataclasses.field(default_factory=dict)  # merged workflow+job+step env
@@ -592,6 +596,12 @@ def build_jobs(workflow: Mapping[str, Any], job_ids: Sequence[str]) -> List[Job]
                     steps.append(Step(sidx, name, "setup-python", cond, env=env, python_version=pyver))
                 elif action == "actions/upload-artifact":
                     steps.append(Step(sidx, name, "upload-artifact", cond, env=env))
+                elif action in ("actions/cache/restore", "actions/cache/save"):
+                    # Only the pool's advisory duration records are cached; any
+                    # other cached path could change what a job tests.
+                    if str((s.get("with") or {}).get("path", "")) != "ci-durations.json":
+                        raise PlanError(f"{job_id} step {sidx}: only ci-durations.json may be cached")
+                    steps.append(Step(sidx, name, "cache", cond, env=env))
                 else:
                     raise PlanError(f"{job_id} step {sidx}: unsupported action {uses!r}")
             needs_containers = bool(services) or any(
@@ -1155,6 +1165,8 @@ class Executor:
             return StepResult(step.name, "emulated", "workspace = checkout of tested tree", log=None)
         if step.kind == "upload-artifact":
             return StepResult(step.name, "emulated", f"artifacts kept in {workspace}")
+        if step.kind == "cache":
+            return StepResult(step.name, "emulated", "no Actions cache locally: tasks start in unrecorded order")
         if step.kind == "setup-python":
             assert interp is not None
             venv = self._venv_dir(job, interp, job_dir)
@@ -1556,6 +1568,13 @@ def _fast_plan(ex: Executor, repo: Path, jobs: List[Job], files: Sequence[str], 
         return dataclasses.replace(step, run=run if run is not None else step.run)
 
     chosen = dataclasses.replace(chosen, steps=[narrow(s) for s in chosen.steps])
+    companion = [s for j in jobs if j.job_id == FAST_COMPANION_JOB and j.matrix == chosen.matrix
+                 for s in j.steps if s.kind == "run" and parse_ci_parallel(s.run or "") is not None]
+    if len(companion) != 1:
+        raise PlanError(f"fast tier requires one ci_parallel step in the '{FAST_COMPANION_JOB}' job for {chosen.key}")
+    chosen = dataclasses.replace(
+        chosen, steps=[*chosen.steps, dataclasses.replace(companion[0], index=FAST_COMPANION_INDEX)])
+    sel.add(FAST_COMPANION_INDEX)
     # Synthetic preflight (fast tier only): byte-compile every tracked Python
     # file and import each local module that some test file references.
     all_py = [p for p in listing.split("\0") if p.endswith(".py")]

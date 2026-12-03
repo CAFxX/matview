@@ -641,7 +641,7 @@ class StampTests(TmpCase):
         data = json.loads(outcome.stamp.read_text())
         self.assertEqual(data["tree"], git(repo, "rev-parse", "HEAD^{tree}").strip())
         self.assertEqual(data["head"], git(repo, "rev-parse", "HEAD").strip())
-        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 3 + 2 + 2 + 3)
+        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 3 + 2 + 2 + 3)
         self.assertTrue(data["not_covered"])
         self.assertTrue(str(outcome.stamp).startswith(str(repo / ".git")))
         self.assertEqual(git(repo, "status", "--porcelain").strip(), "")
@@ -963,6 +963,8 @@ class FastTierTests(TmpCase):
         run_fake(repo, runner, self.tmp, tier="fast")
         pools = [s for s, _ in runner.scripts() if "scripts/ci_parallel.py" in s]
         self.assertTrue(pools, "the sqlite job's parallel pool was not run in the fast tier")
+        self.assertEqual(sum("mutation_testing.py --shard 0/" in s for s in pools), 1,
+                         "the fast tier runs the mutation job's pool once")
         for script in pools:
             tasks = set(re.findall(r"(test_\w+\.py)", script))
             self.assertLessEqual(tasks, {"test_cli_diff.py", *ps.FAST_CORE_TESTS}, script)
