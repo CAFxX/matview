@@ -857,10 +857,10 @@ class MaterializedViewManager:
         saved_search_path: Optional[str] = None
         try:
             saved_search_path = self._pg_pin_search_path()
-            if saved_search_path is not None:
-                # Committed on its own: a rollback inside the operation (a
-                # retried repair) would otherwise undo the pin, and the
-                # operation stays free to choose its isolation level.
+            if self.dialect == Dialect.POSTGRES:
+                # The pin is committed on its own: a rollback inside the
+                # operation (a retried repair) would otherwise undo it, and the
+                # operation's transaction can still choose its isolation level.
                 self._commit()
             if operation in self._CATALOG_CHANGING_OPERATIONS:
                 self._lock_catalog_for_change()
