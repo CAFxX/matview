@@ -89,6 +89,10 @@ _BIND_CASES = [
     ("SELECT (WITH RECURSIVE a AS (SELECT * FROM t), t AS (SELECT 1) SELECT 1 FROM a) FROM t", "SELECT (WITH RECURSIVE a AS (SELECT * FROM t), t AS (SELECT 1) SELECT 1 FROM a) FROM <t>"),
     # A window is not a member of the WITH list.
     ("WITH RECURSIVE a AS (SELECT 1) SELECT 1 FROM t WINDOW w AS (), t AS ()", "WITH RECURSIVE a AS (SELECT 1) SELECT 1 FROM <t> WINDOW w AS (), t AS ()"),
+    # Quoted names keep their case: "T" is not t, "t" is.
+    ('WITH RECURSIVE a AS (SELECT * FROM t), "T" AS (SELECT 1) SELECT * FROM a, "T"', 'WITH RECURSIVE a AS (SELECT * FROM <t>), "T" AS (SELECT 1) SELECT * FROM a, "T"'),
+    ('WITH "t" AS (SELECT 1) SELECT * FROM T, u', 'WITH "t" AS (SELECT 1) SELECT * FROM T, <u>'),
+    ('SELECT * FROM "T", u', 'SELECT * FROM "T", <u>'),
     # A plain WITH list shows a name only to what follows it.
     ("WITH a AS (SELECT * FROM t), t AS (SELECT 1) SELECT * FROM t", "WITH a AS (SELECT * FROM <t>), t AS (SELECT 1) SELECT * FROM t"),
 ]
@@ -98,6 +102,11 @@ _BIND_CASES = [
 def test_only_reads_of_a_source_are_schema_qualified(sql: str, expected: str | None) -> None:
     want = (expected or sql).replace("<t>", '"sch".t').replace("<u>", '"sch".u')
     assert qualify_pg_sources(sql, {"t": "sch", "u": "sch"}) == want
+
+
+def test_sources_differing_only_in_case_keep_their_own_schema() -> None:
+    got = qualify_pg_sources('SELECT 1 FROM "T", t, T, "t"', {"T": "a", "t": "b"})
+    assert got == 'SELECT 1 FROM "a"."T", "b".t, "b".T, "b"."t"'
 
 
 def test_mysql_triggers_check_every_table_they_name_for_a_temporary_shadow() -> None:

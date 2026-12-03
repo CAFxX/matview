@@ -21,6 +21,8 @@ Statements are read as sqlglot tokens, never with regular expressions.
 
 from __future__ import annotations
 
+import string
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
@@ -136,6 +138,14 @@ def _keyword(tok: Any, sql: str) -> str:
     return str(tok.text).upper().split()[0]
 
 
+_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _pg_identifier(tok: Any, sql: str) -> str:
+    """The name PostgreSQL reads: quoted identifiers keep their case."""
+    return str(tok.text) if sql[tok.start] == '"' else str(tok.text).translate(_ASCII_FOLD)
+
+
 def qualify_pg_sources(sql: str, source_schemas: Mapping[str, str]) -> str:
     """``sql`` with every read of a table of ``source_schemas`` (``{table: schema}``)
     schema-qualified: references in relation position (``FROM``/``JOIN``/table
@@ -152,7 +162,9 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
     names = {table: '"' + schema.replace('"', '""') + '".' for table, schema in source_schemas}
     # PostgreSQL's own tokenizer reads dollar quotes: one pass per body.
     tokens = _command_free_tokenize(sql, "postgres")
-    lowered = {name.lower(): name for name in names}
+    # A schema parsed from unquoted DDL may keep the case it was written in.
+    cased = Counter(name.lower() for name in names)
+    unfolded = {name.lower(): name for name in names if cased[name.lower()] == 1}
     edits: List[Tuple[int, int, str]] = []
     frames = [_Frame()]
     expect = False
@@ -181,7 +193,7 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
         before = word_at(i - 1)
         if before not in ("WITH", "RECURSIVE") and type_at(i - 1) != TokenType.COMMA:
             return None
-        return str(tokens[i].text).lower()
+        return _pg_identifier(tokens[i], sql)
 
     def recursive_names(start: int) -> Set[str]:
         """Every name of the ``WITH RECURSIVE`` list following ``tokens[start]``:
@@ -245,14 +257,17 @@ def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
             continue
         if expect:
             expect = False
-            name = lowered.get(str(tok.text).lower()) if _is_word(tok, sql) else None
+            ident = _pg_identifier(tok, sql) if _is_word(tok, sql) else ""
+            name = ident if ident in names else None
+            if name is None and sql[tok.start] != '"':
+                name = unfolded.get(ident.lower())
             following = tokens[i + 1] if i + 1 < len(tokens) else None
             following_type = following.token_type if following is not None else None
             if (
                 name is not None
                 # A qualified or schema name, or a function call.
                 and following_type not in (TokenType.DOT, TokenType.L_PAREN)
-                and not any(name.lower() in f.shadowed for f in frames)
+                and not any(ident in f.shadowed for f in frames)
             ):
                 edits.append((tok.start, tok.start, names[name]))
             if word not in _LIST_END and word != "SELECT":
