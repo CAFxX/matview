@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -6083,14 +6083,56 @@ class DialectBaseMixin(MixinHost):
         if self.dialect == Dialect.SQLITE and not ts.without_rowid:
             pk = ts.columns[out[0]] if len(out) == 1 else None
             if pk is None or pk.data_type.strip().upper() != "INTEGER":
-                out.append("rowid")
+                # The first name of the rowid that no declared column takes.
+                out.extend([a for a in ("rowid", "_rowid_", "oid") if a not in known][:1])
         for idx in ts.indexes:
-            out.extend(known[str(c).lower()] for c in idx.columns if str(c).lower() in known)
+            for key in idx.columns:
+                out.extend(self._index_key_columns(str(key), known))
         return list(dict.fromkeys(out))
+
+    def _index_key_columns(self, key: str, known: Mapping[str, str]) -> List[str]:
+        """The table columns an index key orders by: the column itself, or those
+        an expression key reads (every column when it cannot be parsed)."""
+        if key.lower() in known:
+            return [known[key.lower()]]
+        try:
+            node = parse_sql_ast(key, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return list(known.values())
+        return [known[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in known]
 
     def _column_declared_type(self, expr: str) -> Optional[str]:
         col = self._lookup_col_def(expr)
         return col.data_type if col is not None else None
+
+    def _join_key_has_one_row_per_group(self, expr: str) -> bool:
+        """Whether the grouping keys fix the one base row the column ``expr``
+        comes from (its table's primary key is grouped, or an integer equi-join
+        binds that key to a grouped column): all members of a group then show
+        that row's representation, whatever order the join reads them in. Only a
+        plain column: an expression could give a NULL-extended row another
+        spelling of the same value."""
+        tables = [self._schemas_lower.get(j.table_name.lower()) for j in self.view.joins]
+
+        def _column(raw: str) -> Optional[sqlglot_exp.Expr]:
+            try:
+                node = parse_sql_ast(raw, dialect=self.dialect)
+                if not isinstance(node, sqlglot_exp.Column):
+                    return None
+                # An unqualified name several tables declare (USING) is not one table's.
+                name = node.name.lower()
+                if not node.table and sum(any(c.lower() == name for c in t.columns) for t in tables if t) != 1:
+                    return None
+                return parse_sql_ast(self._qualify_join_expr(raw), dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return None
+
+        column = _column(expr)
+        if not isinstance(column, sqlglot_exp.Column):
+            return False
+        keys = [k for k in (_column(g) for g in self._effective_group_by_exprs) if k is not None]
+        determined, _ = self._determined_sources(keys, keys_bind=True)
+        return column.table.lower() in determined
 
     def _join_representation_reason(self, label: str, expr: str, cls: key_collation.KeyClass) -> str:
         """Why a view reading two or more tables cannot keep a key whose equal
@@ -6111,7 +6153,7 @@ class DialectBaseMixin(MixinHost):
         return (
             f"{label}: equal values of it print differently, and the representation the view shows is that of the "
             "row its join reads first, which a query restricted to one group need not reproduce; to keep "
-            f"incremental maintenance, {remedy}"
+            f"incremental maintenance, also GROUP BY the primary key of the table {e} comes from, or {remedy}"
         )
 
     def _key_collation_fallback_reason(self, strategy: MaintenanceStrategy, mode: str) -> Optional[str]:
@@ -6255,6 +6297,7 @@ class DialectBaseMixin(MixinHost):
                     label not in argument_labels
                     and len(v.joins) > 1
                     and (self._key_spelling_sensitive(cp) or self._key_expr_signed_zero(expr, res_proper))
+                    and not (mode in ("join", "single") and self._join_key_has_one_row_per_group(expr))
                 ):
                     return self._join_representation_reason(label, expr, cp)
                 keeps_member_value = strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA or (

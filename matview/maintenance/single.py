@@ -878,16 +878,18 @@ class Tier1SingleMixin(MixinHost):
 
     def _sqlite_representation_aggregate_sql(self, item: SelectItem) -> str:
         """The view's aggregate as a re-read may call it. matview maintains
-        VAR_POP, STDDEV, BIT_OR, BOOL_AND, ... without those functions, so
-        maintenance counts the same argument instead: which member row MIN()
-        or MAX() picks does not depend on them."""
-        builtin = (
-            AggFunc.COUNT_STAR, AggFunc.COUNT_COL, AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG,
-            AggFunc.MIN, AggFunc.MAX, AggFunc.GROUP_CONCAT, AggFunc.JSON_GROUP_ARRAY, AggFunc.JSON_GROUP_OBJECT,
+        VAR_POP, STDDEV, BIT_OR, BOOL_AND, ... without those functions, and
+        SUM() raises on int64 overflow, which must fail the read of the view,
+        never the write: maintenance counts the same argument instead. Which
+        member row MIN() or MAX() picks does not depend on them."""
+        harmless = (
+            AggFunc.COUNT_STAR, AggFunc.COUNT_COL, AggFunc.TOTAL, AggFunc.AVG, AggFunc.MIN, AggFunc.MAX,
+            AggFunc.GROUP_CONCAT, AggFunc.JSON_GROUP_ARRAY, AggFunc.JSON_GROUP_OBJECT,
         )
-        if item.agg_func is None or item.agg_func in builtin:
+        if item.agg_func is None or item.agg_func in harmless:
             return item.raw_expr
-        return f"COUNT({self._effective_agg_value_expr(item, record_prefix=None)})"
+        distinct = "DISTINCT " if item.is_distinct else ""
+        return f"COUNT({distinct}{self._effective_agg_value_expr(item, record_prefix=None)})"
 
     def _representation_aggregate_sql(self, item: SelectItem) -> str:
         """MySQL/MariaDB: the view's aggregate in the engine's own spelling."""

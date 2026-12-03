@@ -160,12 +160,16 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
         self.assertIn("ON CONFLICT", "\n".join(pg14_dist.initial_populate_sqls))
 
         # MySQL 8.4 vs MariaDB 10.11 procedure templates (PK-range WHILE + offset REPEAT)
-        my_ts = ms.parse_table_schema(
-            # NO PAD binary: equal values are byte-identical, so DISTINCT stays incremental
-            # (a collation-sensitive text key takes the announced full refresh instead).
-            "CREATE TABLE items (id BIGINT PRIMARY KEY, cat VARCHAR(32) COLLATE utf8mb4_0900_bin, val INT); "
-            "CREATE TABLE cats (id BIGINT PRIMARY KEY, name VARCHAR(32) COLLATE utf8mb4_0900_bin);",
-            dialect="mysql",
+        # NO PAD binary: equal values are byte-identical, so DISTINCT stays incremental
+        # (a collation-sensitive text key takes the announced full refresh instead).
+        # MariaDB names that collation differently.
+        my_ts, m10_ts = (
+            ms.parse_table_schema(
+                f"CREATE TABLE items (id BIGINT PRIMARY KEY, cat VARCHAR(32) COLLATE {nopad_bin}, val INT); "
+                f"CREATE TABLE cats (id BIGINT PRIMARY KEY, name VARCHAR(32) COLLATE {nopad_bin});",
+                dialect="mysql",
+            )
+            for nopad_bin in ("utf8mb4_0900_bin", "utf8mb4_nopad_bin")
         )
         my_dist_vs = ms.parse_view_definition("CREATE VIEW v_d AS SELECT DISTINCT cat FROM items", dialect="mysql")
         my_pk_plan = ms.IncrementalViewCompiler(
@@ -187,7 +191,7 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
             incremental_backfill=True, batch_size=5, ignore_limitations=True,
         ).compile()
         m10_plan = ms.IncrementalViewCompiler(
-            my_ts, my_join_vs, dialect="mysql", engine_version="mariadb:10.11",
+            m10_ts, my_join_vs, dialect="mysql", engine_version="mariadb:10.11",
             incremental_backfill=True, batch_size=5, ignore_limitations=True,
         ).compile()
         my8_pop = my8_plan.initial_populate_sqls

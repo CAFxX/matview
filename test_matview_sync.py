@@ -1083,6 +1083,57 @@ def _paren_balanced_pattern(depth: int) -> str:
 _PAREN_BALANCED = _paren_balanced_pattern(5)
 
 
+def _transpile_representation_refresh(sql: str) -> str:
+    """The group-key representation refresh on SQLite, rewritten by token: the
+    representations a group's delta rows add and remove are JSON arrays here,
+    and the member re-read's derived table refers to the updated row only, so
+    LATERAL is not needed."""
+    from matview.sql_frontend import _tokenize_sql
+
+    def _close(toks: List[Any], open_i: int) -> int:
+        depth = 0
+        for k in range(open_i, len(toks)):
+            depth += {"(": 1, ")": -1}.get(toks[k].text, 0)
+            if depth == 0:
+                return k
+        raise AssertionError(f"unbalanced parentheses: {sql}")
+
+    def _delta_array(toks: List[Any], i: int) -> bool:
+        words = [t.text.lower() for t in toks[i:i + 3]]
+        return len(words) == 3 and words[:2] == ["__mv_r", "."] and words[2].startswith(("__mv_gd", "__mv_gi"))
+
+    def _first(toks: List[Any]) -> Optional[Tuple[int, int, str]]:
+        up = [t.text.upper() for t in toks]
+        for i, word in enumerate(up):
+            if up[i:i + 4] == ["PG_CATALOG", ".", "ARRAY_AGG", "("]:
+                return toks[i].start, toks[i + 3].end + 1, "json_group_array("
+            if up[i:i + 4] == ["LEFT", "JOIN", "LATERAL", "("]:
+                return toks[i + 2].start, toks[i + 3].start, ""
+            if up[i:i + 2] == ["PG_ROW_KEY", "("]:
+                c = _close(toks, i + 1)
+                if up[c + 1:c + 4] == ["=", "ANY", "("] and _delta_array(toks, c + 4):
+                    key = sql[toks[i].start:toks[c].end + 1]
+                    ref = sql[toks[c + 4].start:toks[c + 6].end + 1]
+                    return (toks[i].start, toks[_close(toks, c + 3)].end + 1,
+                            f"EXISTS (SELECT 1 FROM json_each({ref}) WHERE value = {key})")
+            if word == "ARRAY" and up[i + 1:i + 4] == ["[", "PG_ROW_KEY", "("]:
+                c = _close(toks, i + 3)
+                if up[c + 1:c + 3] == ["]", "@>"] and _delta_array(toks, c + 3):
+                    key = sql[toks[i + 2].start:toks[c].end + 1]
+                    ref = sql[toks[c + 3].start:toks[c + 5].end + 1]
+                    return (toks[i].start, toks[c + 5].end + 1,
+                            f"NOT EXISTS (SELECT 1 FROM json_each({ref}) WHERE value IS NOT {key})")
+        return None
+
+    while "__mv_r" in sql or "array_agg" in sql or "LATERAL" in sql:
+        found = _first(_tokenize_sql(sql, read="postgres", commands=False))
+        if found is None:
+            break
+        start, end, text = found
+        sql = sql[:start] + text + sql[end:]
+    return sql
+
+
 def _transpile_pg_expr_to_sqlite(sql: str) -> str:
     s = _strip_row_locking_clause(sql)
     # `AGG(x ORDER BY t.ctid)` pins PostgreSQL's accumulation to sequential-scan
@@ -1115,21 +1166,7 @@ def _transpile_pg_expr_to_sqlite(sql: str) -> str:
         flags=re.IGNORECASE,
     )
     s = re.sub(r"\bpg_catalog\s*\.\s*(?=text\b)", "", s, flags=re.IGNORECASE)
-    # The group-key representation refresh: the representations a group's delta
-    # rows add and remove (JSON arrays here), and a member re-read whose derived
-    # table refers to the updated row only, so LATERAL is not needed.
-    s = re.sub(r"\bpg_catalog\s*\.\s*array_agg\s*\(", "json_group_array(", s, flags=re.IGNORECASE)
-    s = re.sub(
-        rf"\bPG_ROW_KEY\(({_PAREN_BALANCED}+)\)\s*=\s*ANY\s*\(\s*(__mv_r\.__mv_g[di]\d+)\s*\)",
-        r"EXISTS (SELECT 1 FROM json_each(\2) WHERE value = PG_ROW_KEY(\1))",
-        s,
-    )
-    s = re.sub(
-        rf"\bARRAY\s*\[\s*PG_ROW_KEY\(({_PAREN_BALANCED}+)\)\s*\]\s*@>\s*(__mv_r\.__mv_g[di]\d+)\b",
-        r"NOT EXISTS (SELECT 1 FROM json_each(\2) WHERE value IS NOT PG_ROW_KEY(\1))",
-        s,
-    )
-    s = re.sub(r"\bLEFT\s+JOIN\s+LATERAL\s*\(", "LEFT JOIN (", s, flags=re.IGNORECASE)
+    s = _transpile_representation_refresh(s)
     # PostgreSQL numeric division never truncates; emulate a `(x)::NUMERIC`
     # operand with REAL arithmetic rather than SQLite integer division.
     s = re.sub(r"::\s*NUMERIC\b", " * 1.0", s, flags=re.IGNORECASE)
@@ -1324,6 +1361,14 @@ def _result_representation_mismatches(
                 f"materialized-only={sorted((mv_c - live_c).items())[:5]} "
                 f"live-only={sorted((live_c - mv_c).items())[:5]}"
             )
+    # Signed zeros can swap between rows and keep every column's multiset:
+    # compare rows holding one as a unit.
+    mv_z, live_z = (
+        Counter(repr(tuple(r)) for r in rows if any(isinstance(v, float) and v == 0.0 for v in r))
+        for rows in (mv_rows, live_rows)
+    )
+    if not out and mv_z != live_z:
+        out.append(f"rows with a signed zero differ: materialized={sorted(mv_z)[:5]} live={sorted(live_z)[:5]}")
     return out
 
 

@@ -80,6 +80,7 @@ from .sql_frontend import (
     parse_table_schema,
     parse_view_definition,
     parse_view_definitions,
+    rename_table_references,
     parse_view_index_spec,
     pg_offline_nondet_collations,
     pg_type_ref,
@@ -4807,73 +4808,36 @@ class MaterializedViewManager:
                 for stmt in plan.trigger_ddls:
                     cur.execute(stmt)
 
+    def _shadow_table_ddl(self, ddl: str, live: str, shadow: str) -> str:
+        """The ``CREATE TABLE`` of ``live``, creating ``shadow``."""
+        renamed = rename_table_references(
+            ddl, {live: (shadow, frozenset({"TABLE", "EXISTS"}))}, self.dialect, qualifiers=False
+        )
+        if renamed == ddl:
+            raise RuntimeError(f"cannot rename table {live} in its DDL: {ddl}")
+        return renamed
+
     def _bulk_shadow_swap(self, cur: Any, plan: MaterializedViewPlan, entry: Dict[str, Any]) -> None:
         shadow_tbl = self._shadow_name(plan.backing_table_name)
         cur.execute(f"DROP TABLE IF EXISTS {shadow_tbl};")
-        shadow_ddl = re.sub(
-            rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"{re.escape(plan.backing_table_name)}\"|`{re.escape(plan.backing_table_name)}`|{re.escape(plan.backing_table_name)})\b",
-            f"CREATE TABLE {shadow_tbl}",
-            plan.backing_table_ddl,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-        if shadow_ddl == plan.backing_table_ddl:
-            shadow_ddl = plan.backing_table_ddl.replace(
-                f"CREATE TABLE {plan.backing_table_name}",
-                f"CREATE TABLE {shadow_tbl}",
-                1,
-            )
-        cur.execute(shadow_ddl)
+        cur.execute(self._shadow_table_ddl(plan.backing_table_ddl, plan.backing_table_name, shadow_tbl))
 
         shadow_aux_map: Dict[str, str] = {}
         for aux_t, aux_ddl in zip(plan.auxiliary_table_names, plan.auxiliary_table_ddls):
             s_aux = self._shadow_name(aux_t)
             shadow_aux_map[aux_t] = s_aux
             cur.execute(f"DROP TABLE IF EXISTS {s_aux};")
-            s_aux_ddl = re.sub(
-                rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"{re.escape(aux_t)}\"|`{re.escape(aux_t)}`|{re.escape(aux_t)})\b",
-                f"CREATE TABLE {s_aux}",
-                aux_ddl,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            if s_aux_ddl == aux_ddl:
-                s_aux_ddl = aux_ddl.replace(f"CREATE TABLE {aux_t}", f"CREATE TABLE {s_aux}", 1)
-            cur.execute(s_aux_ddl)
+            cur.execute(self._shadow_table_ddl(aux_ddl, aux_t, s_aux))
 
-        def any_quoting(name: str) -> str:
-            n = re.escape(name)
-            return f'(?:"{n}"|`{n}`|{n})'
-
+        # Population writes (INTO, and UPDATE: the re-read of the displayed
+        # group keys) go to the shadow tables, and so do auxiliary reads and
+        # column references qualified by a live table name (e.g. SQLite's
+        # ON CONFLICT ... SET __mv_row_count = <store>.__mv_row_count + 1).
+        written = frozenset({"INTO", "UPDATE"})
+        renames = {aux_t: (s_aux, written | {"FROM", "JOIN"}) for aux_t, s_aux in shadow_aux_map.items()}
+        renames[plan.backing_table_name] = (shadow_tbl, written)
         for stmt in plan.get_populate_statements(incremental_backfill=False):
-            s_stmt = stmt
-            # UPDATE: the re-read of the displayed group keys after population.
-            for verb in ("INSERT INTO", "MERGE INTO", "UPDATE"):
-                verb_re = verb.replace(" ", r"\s+")
-                s_stmt = re.sub(
-                    rf"\b{verb_re}\s+{any_quoting(plan.backing_table_name)}\b",
-                    f"{verb} {shadow_tbl}",
-                    s_stmt,
-                    flags=re.IGNORECASE,
-                )
-            for aux_t, s_aux in shadow_aux_map.items():
-                for verb in ("INSERT INTO", "MERGE INTO", "UPDATE", "FROM", "JOIN"):
-                    verb_re = verb.replace(" ", r"\s+")
-                    s_stmt = re.sub(
-                        rf"\b{verb_re}\s+{any_quoting(aux_t)}\b",
-                        f"{verb} {s_aux}",
-                        s_stmt,
-                        flags=re.IGNORECASE,
-                    )
-            # Column references qualified by a live table name (e.g. SQLite's
-            # ON CONFLICT ... SET __mv_row_count = <store>.__mv_row_count + 1)
-            # must name the shadow table being populated, or the statement
-            # fails (or reads the live table).
-            for live_t, shadow_t in [(plan.backing_table_name, shadow_tbl), *shadow_aux_map.items()]:
-                s_stmt = re.sub(
-                    rf"(?<![\w.]){any_quoting(live_t)}\.", f"{shadow_t}.", s_stmt, flags=re.IGNORECASE
-                )
-            cur.execute(s_stmt)
+            cur.execute(rename_table_references(stmt, renames, self.dialect))
 
         # The maintenance functions/triggers reference the backing table by
         # name; they are re-created after the swap (see _bulk_refresh).

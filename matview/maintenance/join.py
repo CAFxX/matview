@@ -811,6 +811,17 @@ class Tier1JoinMixin(MixinHost):
                         f"{self._q(item.alias)} = {_build_join_recompute_subquery(item)}"
                     )
 
+        # A displayed key whose group is fixed to one base row (else the view is
+        # a full refresh, _join_representation_reason) takes the arriving row's
+        # representation: an UPDATE of that row to an equal value retracts and
+        # re-adds the group in place.
+        if self.dialect in (Dialect.SQLITE, Dialect.MYSQL) and self._representation_guards(work_items, grp_exprs):
+            for item in work_items:
+                if not item.is_aggregate and self._join_key_has_one_row_per_group(item.raw_expr):
+                    col = self._q(item.alias)
+                    arriving = f"excluded.{col}" if self.dialect == Dialect.SQLITE else f"VALUES({col})"
+                    plus_merge_assignments.append(f"{col} = {arriving}")
+
         # Build minus assignments from `__mv_delta`
         minus_assignments: List[str] = []
         minus_updated: Set[str] = set()

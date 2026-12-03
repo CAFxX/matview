@@ -198,6 +198,38 @@ _SQLITE_NUMBERS = (
 )
 
 
+# Joins grouped by a text key whose table the grouping keys fix (its primary key
+# is grouped, or an integer equi-join binds it to a grouped column): every member
+# of a group shows one base row, so they stay incremental.
+_FIXED_ROW_VIEWS = (
+    "SELECT u.id, u.name, COUNT(*) AS c, SUM(t.x) AS s FROM {t} AS t JOIN {u} AS u ON t.k = u.id GROUP BY u.id, u.name",
+    "SELECT u.name, MIN(t.x) AS mn, COUNT(*) AS c FROM {t} AS t JOIN {u} AS u ON t.k = u.id GROUP BY u.id, u.name",
+    "SELECT t.k, u.name, COUNT(*) AS c FROM {t} AS t JOIN {u} AS u ON t.k = u.id GROUP BY t.k, u.name",
+    "SELECT u.id, u.name, COUNT(t.id) AS c FROM {u} AS u LEFT JOIN {t} AS t ON t.k = u.id GROUP BY u.id, u.name",
+    "SELECT t.k, u.name, COUNT(*) AS c FROM {t} AS t LEFT JOIN {u} AS u ON t.k = u.id AND t.x > 0 GROUP BY t.k, u.name",
+    "SELECT a.id, a.name, b.id AS bid, b.name AS bn, COUNT(*) AS c FROM {u} AS a JOIN {u} AS b ON a.w = b.w "
+    "GROUP BY a.id, a.name, b.id, b.name",
+)
+# Several rows of the key's table can share a group: full refresh.
+_SHARED_ROW_VIEWS = (
+    "SELECT u.w, u.name, COUNT(*) AS c FROM {t} AS t JOIN {u} AS u ON t.k = u.id GROUP BY u.w, u.name",
+    "SELECT t.k, u.name, COUNT(*) AS c FROM {t} AS t JOIN {u} AS u ON t.k = u.w GROUP BY t.k, u.name",
+)
+# MySQL/MariaDB: COALESCE keeps the collation (SQLite drops it to BINARY), and
+# a NULL-extended member shows the constant's spelling.
+_MYSQL_NULL_EXTENDED_VIEW = (
+    "SELECT t.k, COALESCE(u.name, 'A') AS n, COUNT(*) AS c FROM {t} AS t LEFT JOIN {u} AS u "
+    "ON t.k = u.id AND t.x > 0 GROUP BY t.k, COALESCE(u.name, 'A')"
+)
+
+
+def _fixed_row_tables(t: str, u: str, names: Sequence[str]) -> Dict[str, Callable[[random.Random], Dict[str, str]]]:
+    return {
+        t: lambda r: {"k": r.choice(("1", "2", "3", "NULL")), "x": str(r.randint(-3, 3))},
+        u: lambda r: {"name": r.choice(names), "w": r.choice(("1", "2", "NULL"))},
+    }
+
+
 class TestSqliteGroupKeyRepresentative(_Case):
     def open(self, schema: str) -> _Engine:
         conn = sqlite3.connect(":memory:")
@@ -284,6 +316,41 @@ class TestSqliteGroupKeyRepresentative(_Case):
             "UPDATE t SET rowid = 1 WHERE rowid = 3",
         )
 
+    def test_hidden_rowid_move_beside_a_column_named_rowid(self) -> None:
+        eng = self.open("CREATE TABLE t (rowid TEXT, g TEXT COLLATE NOCASE) STRICT")
+        eng.register("v", "SELECT g, COUNT(*) AS c FROM t GROUP BY g")
+        self.steps(
+            "INSERT INTO t (_rowid_, rowid, g) VALUES (1, 'x', 'a'), (2, 'y', 'A')",
+            "UPDATE t SET _rowid_ = 3 WHERE _rowid_ = 1",
+            "UPDATE t SET oid = 1 WHERE oid = 3",
+        )
+
+    def test_expression_index_key_decides_the_order(self) -> None:
+        # The view reads neither z nor an indexed plain column but g: the index
+        # (g, lower(z)) still orders the members of a group by z.
+        self.nocase(extra="ALTER TABLE t ADD COLUMN z TEXT; CREATE INDEX t_gz ON t (g, lower(z));").register(
+            "v", "SELECT g, COUNT(g) AS c FROM t GROUP BY g"
+        )
+        self.steps(
+            "INSERT INTO t VALUES (1, 'a', 0, 'm'), (2, 'A', 0, 'n')",
+            "UPDATE t SET z = 'z' WHERE id = 1",
+            "UPDATE t SET z = 'a' WHERE id = 1",
+        )
+
+    def test_reread_does_not_raise_the_sum_overflow(self) -> None:
+        """SUM() over int64 limits fails the read of the view, never the write:
+        the re-read of the representative (beside MIN) must not evaluate it."""
+        eng = self.nocase()
+        eng.register("v", "SELECT g, SUM(x) AS s, MIN(id) AS mn FROM t GROUP BY g")
+        self.steps("INSERT INTO t VALUES (7, 'a', 9223372036854775807)")
+        eng.run("INSERT INTO t VALUES (4, 'A', 1)")
+        eng.conn.commit()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "integer overflow"):
+            eng.run(eng.views["v"])
+        eng.run("DELETE FROM t WHERE id = 7")
+        eng.conn.commit()
+        self.check("overflowing row removed")
+
     def test_min_max_pick_the_representative_row(self) -> None:
         # SQLite takes bare columns, group keys included, from the extreme row.
         self.nocase().register("v", "SELECT g, MIN(x) AS mn, MAX(x) AS mx, COUNT(*) AS c FROM t GROUP BY g")
@@ -342,6 +409,54 @@ class TestSqliteGroupKeyRepresentative(_Case):
             "UPDATE u SET name = 'A' WHERE id = 1",
             "DELETE FROM t WHERE id = 4",
         )
+
+    def fixed_row(self) -> _Engine:
+        return self.open(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT;"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, w INTEGER) STRICT"
+        )
+
+    def test_join_keys_fixed_to_one_row_stay_incremental(self) -> None:
+        for view in _FIXED_ROW_VIEWS:
+            for seed in range(2):
+                with self.subTest(view=view, seed=seed):
+                    plan = self.fixed_row().register("v", view.format(t="t", u="u"))
+                    self.assertNotEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                    self.steps(
+                        "INSERT INTO u VALUES (1, 'a', 1), (2, 'A', 1)",
+                        "INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, -1)",
+                        "UPDATE u SET name = 'A' WHERE id = 1",
+                        "UPDATE u SET name = 'a'",
+                    )
+                    self.engine.run("DELETE FROM t")
+                    self.engine.run("DELETE FROM u")
+                    self.engine.conn.commit()
+                    self.random_dml(seed, 70, _fixed_row_tables("t", "u", _SQLITE_TEXT), ids=4)
+
+    def test_join_keys_shared_by_several_rows_take_the_full_refresh(self) -> None:
+        for view in _SHARED_ROW_VIEWS:
+            with self.subTest(view=view):
+                plan = self.fixed_row().register("v", view.format(t="t", u="u"))
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                self.random_dml(1, 40, _fixed_row_tables("t", "u", _SQLITE_TEXT), ids=4)
+
+    @unittest.expectedFailure  # open: TODO.md "PRIMARY KEY collation finer than the column's"
+    def test_primary_key_collation_finer_than_the_column(self) -> None:
+        eng = self.open(
+            "CREATE TABLE t (name TEXT COLLATE NOCASE NOT NULL, w INTEGER, PRIMARY KEY (name COLLATE BINARY)) STRICT"
+        )
+        eng.register("v", "SELECT name, COUNT(*) AS c FROM t GROUP BY name")
+        self.steps("INSERT INTO t VALUES ('a', 1)", "INSERT INTO t VALUES ('A', 1)")
+
+    def test_fixed_row_join_incremental_backfill(self) -> None:
+        eng = self.fixed_row()
+        rng = random.Random(5)
+        eng.run("INSERT INTO u VALUES (1, 'a', 1), (2, 'A', 2), (3, 'b', 1)")
+        rows = ", ".join(f"({i}, {rng.randint(1, 3)}, {rng.randint(-9, 9)})" for i in range(1, 31))
+        eng.run(f"INSERT INTO t VALUES {rows}")
+        eng.conn.commit()
+        eng.register("v", _FIXED_ROW_VIEWS[0].format(t="t", u="u"), incremental_backfill=True, batch_size=4)
+        self.steps("UPDATE u SET name = 'A' WHERE id = 1", "DELETE FROM t WHERE id % 3 = 0")
 
     def test_join_remedies_stay_incremental(self) -> None:
         """The remedy the join diagnostic names: a binary grouping collation."""
@@ -695,6 +810,37 @@ class TestMysqlGroupKeyRepresentative(_Case):
             "UPDATE fxkr_u SET g = 'A' WHERE id = 1",
             "DELETE FROM fxkr_t WHERE id = 4",
         )
+
+    def fixed_row(self) -> _Engine:
+        return self.open(
+            "CREATE TABLE fxkr_t (id INT PRIMARY KEY, k INT, x INT) ENGINE=InnoDB",
+            "CREATE TABLE fxkr_u (id INT PRIMARY KEY, name VARCHAR(8) CHARACTER SET utf8mb4 COLLATE {ci}, w INT)"
+            " ENGINE=InnoDB",
+        )
+
+    def test_join_keys_fixed_to_one_row_stay_incremental(self) -> None:
+        for view in _FIXED_ROW_VIEWS:
+            with self.subTest(view=view):
+                plan = self.fixed_row().register("fxkr_v", view.format(t="fxkr_t", u="fxkr_u"))
+                self.assertNotEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                self.steps(
+                    "INSERT INTO fxkr_u VALUES (1, 'a', 1), (2, 'A', 1)",
+                    "INSERT INTO fxkr_t VALUES (1, 1, 1), (2, 1, 2), (3, 2, -1)",
+                    "UPDATE fxkr_u SET name = 'A' WHERE id = 1",
+                    "UPDATE fxkr_u SET name = 'a'",
+                )
+                self.engine.run("DELETE FROM fxkr_t")
+                self.engine.run("DELETE FROM fxkr_u")
+                self.engine.conn.commit()
+                self.random_dml(1, 50, _fixed_row_tables("fxkr_t", "fxkr_u", _MYSQL_TEXT), ids=4)
+                self._drop()
+
+    def test_join_keys_shared_by_several_rows_take_the_full_refresh(self) -> None:
+        for view in (*_SHARED_ROW_VIEWS, _MYSQL_NULL_EXTENDED_VIEW):
+            with self.subTest(view=view):
+                plan = self.fixed_row().register("fxkr_v", view.format(t="fxkr_t", u="fxkr_u"))
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                self._drop()
 
     def test_join_remedies_stay_incremental(self) -> None:
         """The remedies the join diagnostic names: selecting and grouping by a

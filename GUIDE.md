@@ -1483,11 +1483,16 @@ views, each key value is mapped to a canonical text by a per-view function
   A single-table or UNION ALL aggregate re-reads it with the engine's own query
   when it can have changed, which can cost a scan of the group (SQLite) or of the
   view's source (MySQL/MariaDB); such views add the group-key columns to the
-  base-index recommendations (reason `group_key_spelling_refresh`). A view
-  reading two or more tables with such a SQLite/MySQL/MariaDB key runs as a full
-  refresh: the value shown follows the join order. The diagnostic names the remedy
-  (select and `GROUP BY k COLLATE <binary collation>`, or `(k) + 0e0` for a signed
-  zero).
+  base-index recommendations (reason `group_key_spelling_refresh`). A grouped
+  view reading two or more tables stays incremental when the grouping keys fix the
+  one row such a key column comes from: its table's primary key is grouped
+  (`GROUP BY d.id, d.name`), or an integer equi-join binds that key to a grouped
+  column (`GROUP BY e.dept_id, d.name` with `d.id = e.dept_id`; SQLite: `d.id`
+  must be the `INTEGER PRIMARY KEY`). Every other such SQLite/MySQL/MariaDB view
+  reading two or more tables runs as a full refresh, once per written row: the
+  value shown follows the join order. The diagnostic names the remedies (group by
+  the primary key too, select and `GROUP BY k COLLATE <binary collation>`, or
+  `(k) + 0e0` for a signed zero).
   Keys whose equal values are byte-identical (MySQL `utf8mb4_0900_bin`, MariaDB
   `utf8mb4_nopad_bin`, SQLite `BINARY` text, integer keys of STRICT or MySQL
   tables) cost nothing. Which equal value a live query shows can depend on its

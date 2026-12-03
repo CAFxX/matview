@@ -218,60 +218,78 @@ class ExactAggregateRoutingMixin(MixinHost):
     def _order_keys_cover_every_primary_key(
         self, keys: Sequence[sqlglot_exp.Expr], call: Optional[sqlglot_exp.Expr] = None
     ) -> bool:
-        """Whether ORDER BY keys are a total order over the view's input rows.
+        """Whether ORDER BY keys are a total order over the view's input rows:
+        every source table is determined by them (``_determined_sources``), so
+        the keys identify each input row. ``X LEFT JOIN Y ON ...`` also binds
+        X's key to Y's columns when the aggregated arguments of ``call`` read
+        only Y: X rows without a match tie on Y's NULL keys but contribute
+        identical all-NULL elements."""
+        determined, sources = self._determined_sources(keys, call)
+        return bool(sources) and determined == sources
+
+    def _determined_sources(
+        self,
+        keys: Sequence[sqlglot_exp.Expr],
+        call: Optional[sqlglot_exp.Expr] = None,
+        *,
+        keys_bind: bool = False,
+    ) -> Tuple[Set[str], Set[str]]:
+        """``(determined, all)`` source occurrences (visible names): rows that
+        agree on ``keys`` use the same row (or no row) of a determined one.
 
         A source table is *determined* when its whole primary key is among the
         keys (qualified by its alias when the view joins several tables), or
         when an inner-join ON clause equates every one of its primary-key
         columns with a column of an already determined table (it then joins at
         most one row per determined row: ``t JOIN d ON t.g = d.g`` with
-        ``d.g`` the key of ``d``). The order is total when every source is
-        determined: the keys then identify each input row.
-
+        ``d.g`` the key of ``d``). With ``keys_bind`` (grouping keys, constant
+        within a group) a column among the keys binds like a determined one.
         ``X LEFT JOIN Y ON ...`` contributes its equalities too: binding Y's
-        (the NULL-extended side's) key to X's columns is always sound, and
-        binding X's key to Y's columns is sound when the aggregated arguments
-        of ``call`` read only Y: X rows without a match tie on Y's NULL keys
-        but contribute identical all-NULL elements."""
+        (the NULL-extended side's) key to X's columns is always sound; the
+        other direction only as ``_order_keys_cover_every_primary_key`` says."""
         v = self.view
         if v.has_cte or v.has_subquery_in_from or v.has_compound_set_op or not v.joins:
-            return False
+            return set(), set()
         key_cols = [k for k in keys if isinstance(k, sqlglot_exp.Column)]
         single = len(v.joins) == 1
-        sources: List[Tuple[str, Set[str], Tuple[str, ...]]] = []
+        every: Set[str] = set()
+        sources: List[Tuple[str, Tuple[str, ...]]] = []  # those with a usable primary key
         for j in v.joins:
-            ts = self._schemas_lower.get(j.table_name.lower())
-            if ts is None:
-                return False
-            pk_cols = tuple(c.lower() for c in ts.effective_pk_columns())
-            if not pk_cols:
-                return False
-            if self.dialect == Dialect.SQLITE:
-                # A non-STRICT SQLite PRIMARY KEY admits NULLs (rows tie on
-                # them) unless declared NOT NULL or an INTEGER PRIMARY KEY
-                # (the rowid alias).
-                defs = {k.lower(): cd for k, cd in ts.columns.items()}
-                for c in pk_cols:
-                    cd = defs.get(c)
-                    if cd is None or not (cd.not_null or cd.is_rowid_alias):
-                        return False
             # Only the name visible in the query identifies the occurrence
             # (FROM t JOIN t AS b: t.id orders t's rows, not b's).
             visible = (j.alias or j.table_name).lower()
-            sources.append((visible, {visible}, pk_cols))
+            every.add(visible)
+            ts = self._schemas_lower.get(j.table_name.lower())
+            if ts is None:
+                continue
+            pk_cols = tuple(c.lower() for c in ts.effective_pk_columns())
+            if not pk_cols:
+                continue
+            if self.dialect == Dialect.SQLITE:
+                # A non-STRICT SQLite PRIMARY KEY admits NULLs (rows tie on
+                # them) unless declared NOT NULL or an INTEGER PRIMARY KEY
+                # (the rowid alias). A grouping determination takes only the
+                # latter: the key's own collation (PRIMARY KEY (x COLLATE
+                # BINARY)) may be finer than the column's.
+                defs = {k.lower(): cd for k, cd in ts.columns.items()}
+                if not all(
+                    (cd := defs.get(c)) is not None and (cd.is_rowid_alias or (cd.not_null and not keys_bind))
+                    for c in pk_cols
+                ):
+                    continue
+            sources.append((visible, pk_cols))
 
         def _owner(col: sqlglot_exp.Column) -> Optional[str]:
             if col.table:
-                for alias, names, _pk in sources:
-                    if col.table.lower() in names:
-                        return alias
-                return None
-            return sources[0][0] if single else None
+                return col.table.lower() if col.table.lower() in every else None
+            return next(iter(every)) if single else None
 
-        determined: Set[str] = set()
-        for alias, _names, pk in sources:
-            if all(any(kc.name.lower() == c and _owner(kc) == alias for kc in key_cols) for c in pk):
-                determined.add(alias)
+        determined: Set[str] = {
+            alias
+            for alias, pk in sources
+            if all(any(kc.name.lower() == c and _owner(kc) == alias for kc in key_cols) for c in pk)
+        }
+        fixed = {(o, kc.name.lower()) for kc in key_cols if (o := _owner(kc)) is not None} if keys_bind else set()
         # Aggregated argument columns (outside the call's ORDER BY).
         arg_owners: Optional[Set[Optional[str]]] = None
         if call is not None:
@@ -312,13 +330,15 @@ class ExactAggregateRoutingMixin(MixinHost):
         changed = True
         while changed:
             changed = False
-            for alias, _names, pk in sources:
+            for alias, pk in sources:
                 if alias in determined:
                     continue
                 bound: Set[str] = set()
                 for a, b, nullable in equalities:
                     for mine, other in ((a, b), (b, a)):
-                        if _owner(mine) != alias or _owner(other) not in determined:
+                        if _owner(mine) != alias or not (
+                            _owner(other) in determined or (_owner(other), other.name.lower()) in fixed
+                        ):
                             continue
                         if nullable is not None and alias != nullable and (
                             arg_owners is None or arg_owners != {nullable}
@@ -330,7 +350,7 @@ class ExactAggregateRoutingMixin(MixinHost):
                 if all(c in bound for c in pk):
                     determined.add(alias)
                     changed = True
-        return all(alias in determined for alias, _n, _p in sources)
+        return determined, every
 
     def _equality_binds_key(self, mine: sqlglot_exp.Column, other: sqlglot_exp.Column) -> bool:
         """Whether ``mine = other`` matches at most one row per value of

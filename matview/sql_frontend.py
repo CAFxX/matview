@@ -533,6 +533,43 @@ def build_alter_rename_table_sql(
     return node.sql(dialect=_sqlglot_dialect(dialect)) + ";"
 
 
+def rename_table_references(
+    sql: str,
+    renames: Mapping[str, Tuple[str, FrozenSet[str]]],
+    dialect: Dialect,
+    *,
+    qualifiers: bool = True,
+) -> str:
+    """``sql`` with table names replaced, by token (literals and comments are
+    never touched). ``renames`` maps a table name to ``(new name, keywords)``:
+    the name (quoted or not, any case) is replaced where one of the upper-case
+    keywords introduces it and, with ``qualifiers``, where it qualifies a
+    column (``name.column``)."""
+    by_name = {old.lower(): target for old, target in renames.items()}
+    toks = _tokenize_sql(sql, read=_sqlglot_dialect(dialect))
+    out: List[str] = []
+    cursor = 0
+    for i, tok in enumerate(toks):
+        if not _is_word_or_ident_token(tok) or tok.text.lower() not in by_name:
+            continue
+        new, keywords = by_name[tok.text.lower()]
+        before = toks[i - 1] if i else None
+        introduced = before is not None and before.token_type != SQLGlotTokenType.IDENTIFIER and (
+            before.text.upper() in keywords
+        )
+        qualifies = (
+            qualifiers
+            and i + 1 < len(toks)
+            and toks[i + 1].token_type == SQLGlotTokenType.DOT
+            and (before is None or before.token_type != SQLGlotTokenType.DOT)
+        )
+        if introduced or qualifies:
+            out.append(sql[cursor:tok.start] + new)
+            cursor = tok.end + 1
+    out.append(sql[cursor:])
+    return "".join(out)
+
+
 def build_select_sql(
     select_exprs: Sequence[str],
     from_table: str,
