@@ -58,7 +58,6 @@ from matview_sync import (
     MaterializedViewManager,
     MaterializedViewPlan,
     StrictCompilationError,
-    UnsupportedMaterializedViewError,
     TableSchema,
     ViewIndexSpec,
     ViewSpec,

@@ -64,7 +64,6 @@ from matview_sync import (
     MaintenanceStrategy,
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
-    MaintenanceStrategy,
     generate_materialized_view,
     parse_table_schema,
 )
