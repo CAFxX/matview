@@ -84,6 +84,13 @@ _BIND_CASES = [
     ("WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT * FROM t) SELECT * FROM t", None),
     ("INSERT INTO s (t, u) SELECT 1, 2 FROM t WHERE 1 = 1", "INSERT INTO s (t, u) SELECT 1, 2 FROM <t> WHERE 1 = 1"),
     ("SELECT a FROM u UNION SELECT b, t FROM s", "SELECT a FROM <u> UNION SELECT b, t FROM s"),
+    # Every name of a WITH RECURSIVE list is visible in the whole list, forward references included.
+    ("WITH RECURSIVE a AS (SELECT * FROM t), t(x) AS (SELECT 1 FROM u) SELECT * FROM a, t", "WITH RECURSIVE a AS (SELECT * FROM t), t(x) AS (SELECT 1 FROM <u>) SELECT * FROM a, t"),
+    ("SELECT (WITH RECURSIVE a AS (SELECT * FROM t), t AS (SELECT 1) SELECT 1 FROM a) FROM t", "SELECT (WITH RECURSIVE a AS (SELECT * FROM t), t AS (SELECT 1) SELECT 1 FROM a) FROM <t>"),
+    # A window is not a member of the WITH list.
+    ("WITH RECURSIVE a AS (SELECT 1) SELECT 1 FROM t WINDOW w AS (), t AS ()", "WITH RECURSIVE a AS (SELECT 1) SELECT 1 FROM <t> WINDOW w AS (), t AS ()"),
+    # A plain WITH list shows a name only to what follows it.
+    ("WITH a AS (SELECT * FROM t), t AS (SELECT 1) SELECT * FROM t", "WITH a AS (SELECT * FROM <t>), t AS (SELECT 1) SELECT * FROM t"),
 ]
 
 
@@ -371,6 +378,61 @@ def test_pg_drift_reports_a_function_with_an_unpinned_search_path(pg: _Pg, setti
     _run(pg.admin, f"ALTER FUNCTION {fn} SET search_path = {setting}")
     assert pg.manager(conn).check_schema_drift() == {"v_agg": "triggers_modified"}
     conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "setting,pinned",
+    [("mv_env, pg_temp", True), ("pg_temp, mv_env, pg_temp", False), ('"pg_temp", mv_env, pg_temp', False)],
+)
+def test_only_a_final_pg_temp_counts_as_pinned(setting: str, pinned: bool) -> None:
+    # PostgreSQL searches a repeated entry where it is first listed.
+    assert MaterializedViewManager._pg_search_path_setting_is_valid(setting, "mv_env") is pinned
+
+
+@needs_pg
+def test_pg_with_recursive_forward_reference_is_not_read_from_a_source(pg: _Pg) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    # Inside the subquery ``t`` is the later CTE; outside it, the table.
+    body = (
+        "SELECT x.id FROM (WITH RECURSIVE a AS (SELECT id FROM t), t AS (SELECT id + 100 AS id FROM u) "
+        "SELECT id FROM a) x UNION ALL SELECT id FROM t"
+    )
+    pg.register(conn, "v_cte", body)
+    conn.commit()
+    _mutate(conn)
+    conn.commit()
+    _assert_live(conn, "mv_env.v_cte", body)
+
+
+@needs_pg
+def test_pg_repair_retried_after_a_rollback_keeps_the_pinned_path(pg: _Pg, monkeypatch: pytest.MonkeyPatch) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    _register_shapes(pg, conn)
+    _mutate(conn)
+    _run(conn, "CREATE TEMP TABLE t (LIKE mv_env.t INCLUDING ALL)")
+    _run(conn, "CREATE TEMP TABLE u (LIKE mv_env.u INCLUDING ALL)")
+    conn.commit()
+    manager = pg.manager(conn)
+    original = manager._pg_snapshot_partitions
+    failed: List[bool] = []
+
+    def deadlock_once(cur: Any, targets: Any) -> Any:
+        if not failed:
+            failed.append(True)
+            # A real server error: it aborts the repair's first transaction.
+            cur.execute("DO $x$ BEGIN RAISE EXCEPTION USING ERRCODE = 'deadlock_detected'; END $x$")
+        return original(cur, targets)
+
+    monkeypatch.setattr(manager, "_pg_snapshot_partitions", deadlock_once)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert set(manager.repair_view().values()) == {"repaired"}
+    conn.commit()
+    assert failed
+    _check_shapes(pg)
+    assert _run(conn, "SHOW search_path") == [("mv_env",)]
 
 
 @needs_pg

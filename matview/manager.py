@@ -856,13 +856,14 @@ class MaterializedViewManager:
         succeeded = False
         saved_search_path: Optional[str] = None
         try:
+            saved_search_path = self._pg_pin_search_path()
+            if saved_search_path is not None:
+                # Committed on its own: a rollback inside the operation (a
+                # retried repair) would otherwise undo the pin, and the
+                # operation stays free to choose its isolation level.
+                self._commit()
             if operation in self._CATALOG_CHANGING_OPERATIONS:
                 self._lock_catalog_for_change()
-            saved_search_path = self._pg_pin_search_path()
-            if saved_search_path is not None and operation not in self._CATALOG_CHANGING_OPERATIONS:
-                # No catalog lock to keep: leave the operation free to choose
-                # its transaction's isolation level before its first query.
-                self._commit()
             yield
             succeeded = True
         finally:
@@ -3742,8 +3743,8 @@ class MaterializedViewManager:
     def _pg_search_path_setting_is_valid(sp_raw: Optional[str], schema_name: str) -> bool:
         """Return True iff the ``search_path`` value extracted from
         ``pg_proc.proconfig`` is pinned: it names ``schema_name``, has no
-        ``"$user"`` (expanded per writer) and lists ``pg_temp`` last (left out,
-        temporary objects are searched first)."""
+        ``"$user"`` (expanded per writer) and lists ``pg_temp`` last and nowhere
+        else (left out, or listed earlier, temporary objects are searched first)."""
         if sp_raw is None:
             return False
         sp_val = sp_raw.strip()
@@ -3778,7 +3779,8 @@ class MaterializedViewManager:
                 parsed.append(tok[1:-1].replace('""', '"'))
             else:
                 parsed.append(tok.lower())
-        return bool(parsed) and parsed[-1] == "pg_temp" and "$user" not in parsed and schema_name in parsed
+        first_temp = parsed.index("pg_temp") if "pg_temp" in parsed else -1
+        return bool(parsed) and first_temp == len(parsed) - 1 and "$user" not in parsed and schema_name in parsed
 
     def _views_trigger_drift(
         self,
