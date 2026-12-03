@@ -505,8 +505,8 @@ MUTANTS = (
     Mutant(
         name="mysql-repair-skips-repeatable-read-base-locks",
         source_path="matview/manager.py",
-        original="                    if self.dialect == Dialect.MYSQL and mysql_lock_stmts:",
-        replacement="                    if False and self.dialect == Dialect.MYSQL and mysql_lock_stmts:",
+        original="                    self._run_lock_probes(cur, mysql_lock_stmts)\n                    self._clear_view_contents(cur, plan)",
+        replacement="                    self._clear_view_contents(cur, plan)",
         target_test=(
             "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
             "test_mysql_repair_view_contents_sets_repeatable_read_locks_base_tables_and_retries_on_deadlock"

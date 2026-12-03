@@ -1187,14 +1187,17 @@ def live_job_module_errors(
 # inventory is exact. The sqlite job runs every test file except the listed
 # PostgreSQL-only ones; the other gate jobs are listed explicitly. Removing a
 # line here removes coverage: justify it in the pull request.
-SQLITE_JOB_EXCLUDED_TEST_FILES = frozenset({"test_pg_logical_subscription.py", "test_pg_statement_maintenance.py"})
+SQLITE_JOB_EXCLUDED_TEST_FILES = frozenset({
+    "test_pg_logical_subscription.py", "test_pg_statement_maintenance.py",
+    "test_registration_concurrent_writers.py",  # native engines only
+})
 _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_avg_concurrent_maintenance test_bulk_changes_safety test_concurrent_backfill test_drop_view
     test_float_refresh_fail_closed test_group_key_collation test_matview_sync test_minmax_group_arg_index
     test_native_bulk_statements test_native_dml_interactions test_native_function_classification
     test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
     test_p1_sqlalchemy_integration test_p2_index_intelligence test_p2_window_partition_scoping
-    test_pgmy_exact_float_aggregates test_query_ast_materialization test_registration_lifecycle
+    test_pgmy_exact_float_aggregates test_query_ast_materialization test_registration_concurrent_writers test_registration_lifecycle
     test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
 """.split())
 GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
@@ -1210,7 +1213,7 @@ GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
         test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration
         test_p2_index_intelligence test_p2_window_partition_scoping test_pg_logical_subscription
         test_pg_statement_maintenance test_pgmy_exact_float_aggregates test_query_ast_materialization
-        test_registration_lifecycle test_registration_replacement test_unrecognized_aggregates
+        test_registration_concurrent_writers test_registration_lifecycle test_registration_replacement test_unrecognized_aggregates
         verify_engine_matrix
     """.split()),
     "mysql": _MYSQL_FAMILY_JOB_PROGRAMS | {"test_p1_manager_safety"},

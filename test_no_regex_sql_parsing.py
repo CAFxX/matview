@@ -428,7 +428,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     # matview/manager.py
     ('matview/manager.py', 'MaterializedViewManager', 're'): (9, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._backfill_incrementally_with_cursor', 'str'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_refresh', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 're'): (11, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 'str'): (2, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap.any_quoting', 're'): (1, SQL, ''),
@@ -439,7 +438,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_functions', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_triggers', 're'): (5, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._pg_subscription_targets', 'str'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._repair_view_contents', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift', 're'): (2, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.head_and_body', 're'): (3, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.reaches_source', 're'): (2, SQL, ''),

@@ -440,6 +440,8 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
                     if "CREATE ALGORITHM" in sql:
                         sql = sql.replace("ALGORITHM = TEMPTABLE ", "")
                     sql = sql.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
+                    if a:  # the pending catalog row (committed first on MySQL): pyformat -> qmark
+                        sql = sql.replace("%s", "?")
                     return self._real_cursor.execute(sql, *a, **kw)
 
             return InterceptingCursor(real_cur, tracked)
