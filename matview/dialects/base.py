@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -5750,22 +5750,6 @@ class DialectBaseMixin(MixinHost):
                 inner = m.group("inner")
         return inner, coll
 
-    def _spelled_group_aliases(self, grp_exprs: Sequence[str]) -> Set[str]:
-        """Lower-cased output aliases/names under which a spelling-sensitive GROUP BY
-        key may be projected: the key as written, its projected group alias and the
-        key without its explicit trailing ``COLLATE`` (so a view that spells the
-        collation in ``GROUP BY`` only still gets its displayed spelling refreshed)."""
-        out: Set[str] = set()
-        for g_raw in grp_exprs:
-            if not self._key_spelling_sensitive(self._key_class_for_key(g_raw)):
-                continue
-            out.add(self._group_col_alias(g_raw).lower())
-            g_no_coll = self._group_key_collation(g_raw)[0].strip()
-            if g_no_coll and g_no_coll != g_raw.strip():
-                out.add(self._group_col_alias(g_no_coll).lower())
-                out.add(_unquote_ident(g_no_coll, dialect=self.dialect).lower())
-        return out
-
     def _key_collation_refusal(self, cls: key_collation.KeyClass) -> Optional[str]:
         """Why a classified key cannot be keyed exactly, or None when it can."""
         if cls.kind == key_collation.KeyKind.UNKNOWN:
@@ -5925,6 +5909,14 @@ class DialectBaseMixin(MixinHost):
             node = parse_sql_ast(expr, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             node = None
+        inner = node
+        while isinstance(inner, sqlglot_exp.Paren):
+            inner = inner.this
+        if isinstance(inner, sqlglot_exp.Add) and any(
+            isinstance(side, sqlglot_exp.Literal) and not side.is_string and float(side.this) == 0.0
+            for side in (inner.this, inner.expression)
+        ):
+            return False  # IEEE: -0 + 0 is +0, the value has one form
         col = resolve(node) if isinstance(node, sqlglot_exp.Column) else None
         key_type = col.data_type if col is not None else self._infer_ast_expr_storage_type(expr)
         return self._mysql_signed_zero_type(key_type)
@@ -5940,14 +5932,228 @@ class DialectBaseMixin(MixinHost):
             return True
         if self.dialect != Dialect.MYSQL or self.subdialect == EngineSubdialect.MARIADB:
             return False
-        key_types = self._group_key_output_types() or ()
         alias = item.alias.lower()
-        for g, t in zip(self._effective_group_by_exprs, key_types):
+        for i, g in enumerate(self._effective_group_by_exprs):
             if self._group_col_alias(g).lower() == alias:
-                return self._mysql_signed_zero_type(t)
+                # One key's type: typing every key per displayed item is quadratic.
+                return self._mysql_signed_zero_type(self._group_key_output_type(i, g))
         c_def = self._lookup_col_def(item.raw_expr)
         return self._mysql_signed_zero_type(
             self._normalize_dialect_type(c_def.data_type) if c_def is not None else self._infer_expr_storage_type_or_none(item)
+        )
+
+    def _representation_guards(
+        self, items: Sequence[SelectItem], grp_exprs: Sequence[str]
+    ) -> List[Tuple[str, Callable[[str], str]]]:
+        """SQLite/MySQL/MariaDB: ``(expression, value SQL -> predicate)`` for
+        every grouped or displayed key expression whose group can hold values
+        that compare equal and print differently; the predicate is true for a
+        value that has such equals. Empty when the key values alone determine
+        what the view shows."""
+        if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL) or not grp_exprs:
+            return []
+        shown = [it for it in items if not it.is_aggregate]
+        out: Dict[str, Callable[[str], str]] = {}
+
+        def _add(expr: str, tag: str, template: str) -> None:
+            out.setdefault(f"{tag}\x00{expr}", lambda v, t=template: t.format(v=v))
+
+        for expr in (*grp_exprs, *(it.raw_expr for it in shown)):
+            if self._key_spelling_sensitive(self._key_class_for_key(expr)):
+                _add(expr, "text", "typeof({v}) = 'text'" if self.dialect == Dialect.SQLITE else "({v}) IS NOT NULL")
+        for it in shown:
+            if self.dialect == Dialect.MYSQL and self._key_item_spelling_sensitive(it):
+                if not any(k.endswith("\x00" + it.raw_expr) for k in out):
+                    _add(it.raw_expr, "item", "({v}) = 0" if self._key_expr_signed_zero(
+                        it.raw_expr, self._key_resolver_by_alias()) else "({v}) IS NOT NULL")
+        if self.dialect == Dialect.MYSQL:
+            for g, key_type in zip(grp_exprs, self._group_key_output_types() or ()):
+                if self._mysql_signed_zero_type(key_type):
+                    _add(g, "zero", "({v}) = 0")
+        else:
+            for expr in (*grp_exprs, *(it.raw_expr for it in shown)):
+                template = self._sqlite_numeric_variant_template(expr)
+                if template is not None:
+                    _add(expr, "number", template)
+        return [(k.split("\x00", 1)[1], guard) for k, guard in out.items()]
+
+    def _sqlite_numeric_variant_template(self, expr: str) -> Optional[str]:
+        """The SQLite storage-class variants a key expression can take: INTEGER
+        1 and REAL 1.0 (and -0.0/0.0) in a column without affinity or in an
+        expression; the INTEGER and REAL forms of -2^63 in an INTEGER/NUMERIC
+        column. None for TEXT and REAL columns (one storage class per value) and
+        for a STRICT INTEGER column."""
+        col = self._col_def(expr) if self._is_simple_col_ref(expr) else None
+        if col is not None and not col.generated:
+            declared = col.data_type.strip().upper()
+            strict = bool(self.primary_schema and self.primary_schema.strict)
+            if not (strict and declared == "ANY"):
+                affinity = _sqlite_type_affinity(col.data_type)
+                if affinity in ("TEXT", "REAL"):
+                    return None
+                if affinity in ("INTEGER", "NUMERIC"):
+                    if strict and declared in ("INT", "INTEGER"):
+                        return None
+                    return "({v}) = -9223372036854775808"
+        return "typeof({v}) IN ('integer', 'real')"
+
+    def _representation_items(
+        self, items: Sequence[SelectItem], grp_exprs: Sequence[str]
+    ) -> List[SelectItem]:
+        """The displayed key columns re-read from one member row: every
+        non-aggregate item (an expression over a re-spelled key changes with
+        it), except plain group-key columns that cannot differ within a group."""
+        guarded = {e for e, _ in self._representation_guards(items, grp_exprs)}
+        grouped = {g.strip().lower() for g in grp_exprs}
+        out: Dict[str, SelectItem] = {}
+        for it in items:
+            if it.is_aggregate or self._q(it.alias) in out:
+                continue
+            plain_key = self._is_simple_col_ref(it.raw_expr) and it.raw_expr.strip().lower() in grouped
+            if plain_key and it.raw_expr not in guarded:
+                continue
+            out[self._q(it.alias)] = it
+        return list(out.values())
+
+    def _columns_read_by_view(self, table_name: str) -> List[str]:
+        """The columns of ``table_name`` the view definition reads: what an
+        index must hold to cover the view's query. Unlike
+        ``_referenced_columns_for_table`` (conservative for triggers),
+        ``COUNT(*)`` reads none."""
+        ts = self._schemas_lower.get(table_name.lower())
+        if not ts:
+            return []
+        root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        if any(not isinstance(star.parent, sqlglot_exp.Count) for star in root.find_all(sqlglot_exp.Star)):
+            return list(ts.columns)
+        names = {c.name.lower() for c in root.find_all(sqlglot_exp.Column)}
+        return [c for c in ts.columns if c.lower() in names]
+
+    def _reads_variant_values(self) -> bool:
+        """SQLite/MySQL/MariaDB: the view reads values that can compare equal
+        and print differently (a collation with spelling variants, a column
+        without affinity, MySQL floating point, or an explicit ``COLLATE``)."""
+        root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        if root.find(sqlglot_exp.Collate):
+            return True
+        for name in self.view.referenced_tables or (self.view.base_table,):
+            ts = self._schemas_lower.get(name.lower())
+            if ts is None:
+                continue
+            for column in self._columns_read_by_view(name):
+                col = ts.columns[column]
+                declared = col.data_type.strip().upper()
+                if self.dialect == Dialect.SQLITE:
+                    if (col.effective_collation or "BINARY").upper() in ("NOCASE", "RTRIM"):
+                        return True
+                    if declared in ("", "ANY") or _sqlite_type_affinity(col.data_type) == "BLOB":
+                        return True
+                    continue
+                head = (type_head_word(col.data_type, self.dialect) or "").upper()
+                if head in ("FLOAT", "DOUBLE", "REAL"):
+                    return True
+                if head.endswith(("CHAR", "TEXT", "CHARACTER", "ENUM", "SET")) and (
+                    key_collation.mysql_collation_has_spelling_variants(col.effective_collation)
+                ):
+                    return True
+        return False
+
+    def _representation_position_columns(self, table_name: str) -> List[str]:
+        """The columns of ``table_name`` that move a row in the access paths a
+        query over it can read in: the row id / primary key and the columns of
+        every index. An UPDATE of one can change which member the engine reads
+        first, so the maintenance of a view reading values that print
+        differently when equal fires on them."""
+        ts = self._schemas_lower.get(table_name.lower())
+        if not ts or self.dialect not in (Dialect.SQLITE, Dialect.MYSQL):
+            return []
+        try:
+            guarded = bool(self._representation_guards(
+                getattr(self, "_working_select_items", None) or self.view.select_items,
+                getattr(self, "_effective_group_by_exprs", None) or (),
+            ))
+        except UnsupportedMaterializedViewError:
+            # A displayed expression of underivable collation (a window, an
+            # unsigned cast) in a full refresh: assume values with equals.
+            guarded = True
+        if not guarded and not self._reads_variant_values():
+            return []
+        known = {c.lower(): c for c in ts.columns}
+        out = [known[c.lower()] for c in ts.effective_pk_columns() if c.lower() in known]
+        if self.dialect == Dialect.SQLITE and not ts.without_rowid:
+            pk = ts.columns[out[0]] if len(out) == 1 else None
+            if pk is None or pk.data_type.strip().upper() != "INTEGER":
+                # The first name of the rowid that no declared column takes.
+                out.extend([a for a in ("rowid", "_rowid_", "oid") if a not in known][:1])
+        for idx in ts.indexes:
+            for key in idx.columns:
+                out.extend(self._index_key_columns(str(key), known))
+        return list(dict.fromkeys(out))
+
+    def _index_key_columns(self, key: str, known: Mapping[str, str]) -> List[str]:
+        """The table columns an index key orders by: the column itself, or those
+        an expression key reads (every column when it cannot be parsed)."""
+        if key.lower() in known:
+            return [known[key.lower()]]
+        try:
+            node = parse_sql_ast(key, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return list(known.values())
+        return [known[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in known]
+
+    def _column_declared_type(self, expr: str) -> Optional[str]:
+        col = self._lookup_col_def(expr)
+        return col.data_type if col is not None else None
+
+    def _join_key_has_one_row_per_group(self, expr: str) -> bool:
+        """Whether the grouping keys fix the one base row the column ``expr``
+        comes from (its table's primary key is grouped, or an integer equi-join
+        binds that key to a grouped column): all members of a group then show
+        that row's representation, whatever order the join reads them in. Only a
+        plain column: an expression could give a NULL-extended row another
+        spelling of the same value."""
+        tables = [self._schemas_lower.get(j.table_name.lower()) for j in self.view.joins]
+
+        def _column(raw: str) -> Optional[sqlglot_exp.Expr]:
+            try:
+                node = parse_sql_ast(raw, dialect=self.dialect)
+                if not isinstance(node, sqlglot_exp.Column):
+                    return None
+                # An unqualified name several tables declare (USING) is not one table's.
+                name = node.name.lower()
+                if not node.table and sum(any(c.lower() == name for c in t.columns) for t in tables if t) != 1:
+                    return None
+                return parse_sql_ast(self._qualify_join_expr(raw), dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return None
+
+        column = _column(expr)
+        if not isinstance(column, sqlglot_exp.Column):
+            return False
+        keys = [k for k in (_column(g) for g in self._effective_group_by_exprs) if k is not None]
+        determined, _ = self._determined_sources(keys, keys_bind=True)
+        return column.table.lower() in determined
+
+    def _join_representation_reason(self, label: str, expr: str, cls: key_collation.KeyClass) -> str:
+        """Why a view reading two or more tables cannot keep a key whose equal
+        values print differently: the original view shows the representation of
+        the row its join reads first, and a query restricted to one group need
+        not read the tables in that join order."""
+        e = expr.strip()
+        if not self._key_spelling_sensitive(cls):
+            remedy = f"group by ({e}) + 0e0, which folds -0 into +0"
+        elif self.dialect == Dialect.SQLITE:
+            remedy = f"select and GROUP BY {e} COLLATE BINARY (each spelling becomes its own group)"
+        else:
+            charset = (cls.collation or "utf8mb4_bin").lower().split("_", 1)[0]
+            binary = f"{charset}_bin"
+            if charset == "utf8mb4":
+                binary = "utf8mb4_nopad_bin" if self.subdialect == EngineSubdialect.MARIADB else "utf8mb4_0900_bin"
+            remedy = f"select and GROUP BY {e} COLLATE {binary} (each spelling becomes its own group)"
+        return (
+            f"{label}: equal values of it print differently, and the representation the view shows is that of the "
+            "row its join reads first, which a query restricted to one group need not reproduce; to keep "
+            f"incremental maintenance, also GROUP BY the primary key of the table {e} comes from, or {remedy}"
         )
 
     def _key_collation_fallback_reason(self, strategy: MaintenanceStrategy, mode: str) -> Optional[str]:
@@ -6087,6 +6293,13 @@ class DialectBaseMixin(MixinHost):
                         )
                 if (cp.kind, cp.collation) != (cn.kind, cn.collation):
                     return f"{label}: a column name is declared differently by several tables of the view"
+                if (
+                    label not in argument_labels
+                    and len(v.joins) > 1
+                    and (self._key_spelling_sensitive(cp) or self._key_expr_signed_zero(expr, res_proper))
+                    and not (mode in ("join", "single") and self._join_key_has_one_row_per_group(expr))
+                ):
+                    return self._join_representation_reason(label, expr, cp)
                 keeps_member_value = strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA or (
                     strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and mode in ("single", "join", "union_all_agg", "distinct")
                 )
@@ -6832,54 +7045,46 @@ class DialectBaseMixin(MixinHost):
             "CITEXT",
         )
 
-    @classmethod
-    def _pg_type_has_signed_zero(cls, data_type: str) -> bool:
-        """Whether a PostgreSQL floating-point type (or array thereof) has
-        distinct signed zeros (``-0.0`` vs ``0.0``) that compare equal."""
-        if not data_type or not data_type.strip():
-            return False
-        ref = pg_type_ref(data_type)
-        return ref is not None and ref.words in ("REAL", "FLOAT4", "FLOAT8", "DOUBLE PRECISION", "FLOAT")
-
-    def _pg_expr_has_signed_zero(self, expr: str) -> bool:
-        """Whether a PostgreSQL expression's type (or underlying domain/array
-        type) is floating-point and therefore signed-zero-sensitive."""
-        if self.dialect != Dialect.POSTGRES or not expr or not expr.strip():
-            return False
-        c_def = self._lookup_col_def(expr)
-        if c_def is not None:
-            dt = self._normalize_dialect_type(c_def.data_type)
-        else:
-            dt = self._infer_expr_storage_type(
-                SelectItem(raw_expr=expr, alias="__mv_g", is_aggregate=False)
-            )
-            dt = self._normalize_dialect_type(dt)
-        return self._pg_type_has_signed_zero(dt)
+    # PostgreSQL base types whose "=" holds only between values with one text
+    # form. Every other type is assumed to have equal values that print
+    # differently (float8 -0/0, jsonb 1.0/1, interval '1 day'/'24 hours',
+    # numeric 1.0/1.00, citext 'a'/'A', composites and unknown types).
+    _PG_ONE_FORM_TYPES: FrozenSet[str] = frozenset((
+        "SMALLINT", "INTEGER", "INT", "BIGINT", "INT2", "INT4", "INT8",
+        "SMALLSERIAL", "SERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8",
+        "BOOLEAN", "BOOL", "TEXT", "VARCHAR", "CHARACTER VARYING", "NAME", "UUID", "BYTEA", "OID",
+        "DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
+        "TIME", "TIMETZ", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+        "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "MONEY",
+        "INT4RANGE", "INT8RANGE", "DATERANGE", "TSRANGE", "TSTZRANGE",
+        "INT4MULTIRANGE", "INT8MULTIRANGE", "DATEMULTIRANGE", "TSMULTIRANGE", "TSTZMULTIRANGE",
+    ))
 
     @classmethod
-    def _pg_type_has_variable_numeric_scale(cls, data_type: str) -> bool:
-        """Whether a PostgreSQL type string can store equal values with
-        different display representations (unconstrained ``NUMERIC`` / ``NUMERIC[]``,
-        ``NUMRANGE`` / ``NUMMULTIRANGE``, or unconstrained ``BPCHAR`` / ``BPCHAR[]``
-        where trailing spaces compare equal yet display differently).
-        Fixed-scale ``NUMERIC(p, s)`` and fixed-width ``CHAR(n)`` return False."""
+    def _pg_type_prints_equal_values_differently(cls, data_type: str) -> bool:
+        """Whether a PostgreSQL type (or an array of it) has values that compare
+        equal and print differently, so a group key of it must be re-read from a
+        member row. Collations are judged separately
+        (``_pg_expr_has_nondet_collation``). Fails closed: only the listed
+        types, ``NUMERIC(p, s)`` and fixed-width ``CHAR(n)`` return False."""
         if not data_type or not data_type.strip():
             return False
         clean = split_trailing_collate(data_type, Dialect.POSTGRES)[0]
         elem, brackets = split_array_suffix(clean, Dialect.POSTGRES)
-        is_array = bool(brackets)
-        dt_u = collapse_type_spacing(elem, Dialect.POSTGRES).upper()
-        # PostgreSQL 15 format_type('bpchar[]', -1) returns 'character[]'.
-        return dt_u in ("NUMERIC", "DECIMAL", "DEC", "NUMRANGE", "NUMMULTIRANGE", "BPCHAR") or (
-            is_array and dt_u == "CHARACTER"
-        )
+        ref = pg_type_ref(elem)
+        if ref is None:
+            return True
+        spelled = collapse_type_spacing(elem, Dialect.POSTGRES).upper()
+        if ref.words in ("NUMERIC", "DECIMAL", "DEC"):
+            return "(" not in spelled  # no type modifier fixes the scale
+        if ref.words in ("CHARACTER", "CHAR"):
+            # PostgreSQL 15 format_type('bpchar[]', -1) returns 'character[]'.
+            return bool(brackets) and spelled == ref.words
+        return ref.words not in cls._PG_ONE_FORM_TYPES
 
-    def _pg_expr_has_variable_numeric_scale(self, expr: str) -> bool:
-        """Whether a PostgreSQL expression's type can store equal values with
-        different display scales (e.g. unconstrained ``NUMERIC`` 1.0 vs 1.00,
-        domains over unconstrained ``NUMERIC``, ``NUMERIC[]``/``NUMERIC[][]``,
-        ``NUMRANGE``/``NUMRANGE[]``, ``NUMMULTIRANGE``). Fixed-scale
-        ``NUMERIC(p, s)`` returns False."""
+    def _pg_expr_prints_equal_values_differently(self, expr: str) -> bool:
+        """``_pg_type_prints_equal_values_differently`` of an expression's type
+        (a domain is read as its base type)."""
         if self.dialect != Dialect.POSTGRES or not expr or not expr.strip():
             return False
         c_def = self._lookup_col_def(expr)
@@ -6889,7 +7094,7 @@ class DialectBaseMixin(MixinHost):
             dt = self._infer_expr_storage_type(
                 SelectItem(raw_expr=expr, alias="__mv_g", is_aggregate=False)
             )
-        return self._pg_type_has_variable_numeric_scale(dt)
+        return self._pg_type_prints_equal_values_differently(dt)
 
     def _minmax_result_type(self, arg_type: str, arg_expr: Optional[str] = None) -> str:
         """MIN/MAX result type for an argument type.
@@ -7024,18 +7229,19 @@ class DialectBaseMixin(MixinHost):
         override = self._group_key_types_override
         if override is not None:
             return override
-        out: List[Optional[str]] = []
-        for g in self._effective_group_by_exprs:
-            c_def = self._lookup_col_def(g)
-            if c_def is not None:
-                out.append(self._normalize_dialect_type(c_def.data_type))
-            else:
-                out.append(
-                    self._infer_expr_storage_type_or_none(
-                        SelectItem(raw_expr=g, alias=self._group_col_alias(g), is_aggregate=False)
-                    )
-                )
-        return tuple(out)
+        return tuple(self._group_key_output_type(i, g) for i, g in enumerate(self._effective_group_by_exprs))
+
+    def _group_key_output_type(self, index: int, expr: str) -> Optional[str]:
+        """MySQL/MariaDB: ``_group_key_output_types()[index]``, the key ``expr``."""
+        override = self._group_key_types_override
+        if override is not None:
+            return override[index] if index < len(override) else None
+        c_def = self._lookup_col_def(expr)
+        if c_def is not None:
+            return self._normalize_dialect_type(c_def.data_type)
+        return self._infer_expr_storage_type_or_none(
+            SelectItem(raw_expr=expr, alias=self._group_col_alias(expr), is_aggregate=False)
+        )
 
     def _mysql_typed_key_value(self, expr: str, key_type: Optional[str]) -> Optional[str]:
         """MySQL/MariaDB: ``expr`` rewritten so that its character cast is the same

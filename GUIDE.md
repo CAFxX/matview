@@ -1477,14 +1477,27 @@ views, each key value is mapped to a canonical text by a per-view function
   [Make SQLite Join SUM/TOTAL/AVG Recompute Visit Rows in the Original View's Order (or Reject)](TODO.md).
 - Group keys follow the grouped expression's collation: values the engine groups
   together (SQLite `COLLATE NOCASE`/`RTRIM`, MySQL/MariaDB case-/accent-insensitive
-  and PAD SPACE collations, including the servers' defaults) share one group, and the
-  displayed spelling is a spelling of a current member (SQL leaves which one open).
-  Keeping it so costs a read of the group's base rows by key value when a deleted
-  or updated row supplied the stored spelling, so such views add the group-key
-  columns to the base-index recommendations (reason `group_key_spelling_refresh`).
-  Only keys whose equal values are byte-identical (MySQL `binary`/`utf8mb4_0900_bin`,
-  MariaDB `*_nopad_bin`, SQLite `BINARY`, every PostgreSQL deterministic collation)
-  need no refresh and no index.
+  and PAD SPACE collations, including the servers' defaults) share one group.
+- Equal values that print differently (`'a'`/`'A'`, SQLite `1`/`1.0`, float
+  `0`/`-0`, PostgreSQL `jsonb` `1.0`/`1`) show the one the original view shows.
+  A single-table or UNION ALL aggregate re-reads it with the engine's own query
+  when it can have changed, which can cost a scan of the group (SQLite) or of the
+  view's source (MySQL/MariaDB); such views add the group-key columns to the
+  base-index recommendations (reason `group_key_spelling_refresh`). A grouped
+  view reading two or more tables stays incremental when the grouping keys fix the
+  one row such a key column comes from: its table's primary key is grouped
+  (`GROUP BY d.id, d.name`), or an integer equi-join binds that key to a grouped
+  column (`GROUP BY e.dept_id, d.name` with `d.id = e.dept_id`). On SQLite, in
+  both cases, that primary key must be a rowid-alias `INTEGER PRIMARY KEY`. Every
+  other such SQLite/MySQL/MariaDB view reading two or more tables runs as a full
+  refresh, once per written row: the value shown follows the join order. The diagnostic names the remedies (group by
+  the primary key too, select and `GROUP BY k COLLATE <binary collation>`, or
+  `(k) + 0e0` for a signed zero).
+  Keys whose equal values are byte-identical (MySQL `utf8mb4_0900_bin`, MariaDB
+  `utf8mb4_nopad_bin`, SQLite `BINARY` text, integer keys of STRICT or MySQL
+  tables) cost nothing. Which equal value a live query shows can depend on its
+  plan; the known cases not followed are listed in TODO.md ("Group Key
+  Representation").
   The collation of an expression is derived from the engine's rules (SQLite: columns,
   explicit `COLLATE`, `CAST`/unary `+`/parentheses; MySQL/MariaDB: the server's own
   `WEIGHT_STRING` of any character-valued expression, pad-normalised per engine).
@@ -1493,8 +1506,8 @@ views, each key value is mapped to a canonical text by a per-view function
   `COLLATION_KEY_FALLBACK` (`exact result required: falling back to strategy full
   refresh of the original query`): de-duplicating set operations (`UNION`, `INTERSECT`,
   `EXCEPT`) over collation-sensitive text columns (their displayed spelling is not
-  refreshed incrementally; `DISTINCT`, `COUNT(DISTINCT ...)` and `GROUP BY` keep the
-  spelling a current member row has), SQLite user-registered collations, expressions
+  refreshed incrementally), joins grouped by such a key (above), SQLite
+  user-registered collations, expressions
   whose character collation is not known, UNION ALL aggregates keyed by an
   expression, MariaDB's multi-level `uca1400_*_ai_cs/_as_ci/_as_cs` collations,
   MEDIUMTEXT/LONGTEXT group columns on MySQL/MariaDB, and **MySQL PAD SPACE UCA

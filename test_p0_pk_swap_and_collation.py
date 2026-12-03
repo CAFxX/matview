@@ -946,8 +946,11 @@ class TestFinding7CollationAndGroupPk(unittest.TestCase):
         # 2. Join view with nullable group key
         schema_join = """
         CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50));
-        CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, status VARCHAR(20), amount DECIMAL(10, 2));
+        CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, status VARCHAR(20) COLLATE utf8mb4_0900_bin,
+            amount DECIMAL(10, 2));
         """
+        # A NO PAD binary key: a join grouped by a key whose equal values can print
+        # differently takes the full refresh, which has no __mv_pk.
         plan_join = generate_materialized_view(
             schema_join,
             "CREATE VIEW v2 AS SELECT o.status, SUM(o.amount) AS total FROM customers c JOIN orders o ON c.id = o.cust_id GROUP BY o.status;",

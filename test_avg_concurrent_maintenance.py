@@ -617,13 +617,16 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
                 self.assertGreater(audited, 0, f"{name}: the audit found no base-table read to check")
 
     def test_mysql_join_union_tier2_tier3_triggers_use_locking_reads(self) -> None:
+        # NO PAD binary group keys on MySQL: a join grouped by a collation-sensitive text
+        # key takes the full refresh, and a union re-reads its representative at population.
+        binary = " COLLATE utf8mb4_0900_bin"
         join_ddl = (
-            "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL);"
+            f"CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16){binary} NOT NULL);"
             "CREATE TABLE t2 (id BIGINT PRIMARY KEY, t1_id BIGINT NOT NULL, amt BIGINT, d DOUBLE, KEY ix_fk (t1_id));"
         )
         uall_ddl = (
-            "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, d DOUBLE, KEY ix_g (grp));"
-            "CREATE TABLE t2 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, d DOUBLE, KEY ix_g (grp));"
+            f"CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16){binary} NOT NULL, amt BIGINT, d DOUBLE, KEY ix_g (grp));"
+            f"CREATE TABLE t2 (id BIGINT PRIMARY KEY, grp VARCHAR(16){binary} NOT NULL, amt BIGINT, d DOUBLE, KEY ix_g (grp));"
         )
         single_ddl = (
             "CREATE TABLE t1 (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, amt BIGINT, KEY ix_g (grp));"
@@ -643,7 +646,7 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_join_my.initial_populate_sqls))
 
         p_join_pg = self._compile(
-            join_ddl,
+            join_ddl.replace(binary, ""),
             "CREATE VIEW v_j AS SELECT a.grp, AVG(b.amt) AS av, MIN(b.amt) AS mn "
             "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp;",
             dialect=Dialect.POSTGRES,
@@ -665,6 +668,18 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
                 rf"SELECT {re.escape(agg)} FROM \(\(SELECT grp, amt, d FROM t1 LOCK IN SHARE MODE\)\s+UNION\s+ALL\s+\(SELECT grp, amt, d FROM t2 LOCK IN SHARE MODE\)\)",
             )
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_uall_my.initial_populate_sqls))
+
+        # A collation-sensitive union key: the representative re-read after population
+        # races writers like any trigger-side recompute, so it locks every branch.
+        p_uall_ci = self._compile(
+            uall_ddl.replace(binary, ""),
+            "CREATE VIEW v_uci AS SELECT grp, MIN(amt) AS mn "
+            "FROM (SELECT grp, amt FROM t1 UNION ALL SELECT grp, amt FROM t2) u GROUP BY grp;",
+            dialect=Dialect.MYSQL,
+        )
+        resync = [s for s in p_uall_ci.initial_populate_sqls if s.lstrip().startswith("UPDATE")]
+        self.assertEqual(len(resync), 1, p_uall_ci.initial_populate_sqls)
+        self.assertRegex(resync[0], r"FROM t1 LOCK IN SHARE MODE\)\s+UNION\s+ALL\s+\(SELECT [^()]*FROM t2 LOCK IN SHARE MODE\)")
 
         # 3. Tier 2 group_scoped_delta (single-table GROUP_CONCAT, Window, and multi-table JOIN EXISTS scope)
         p_t2_gc = self._compile(

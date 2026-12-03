@@ -477,29 +477,6 @@ BEGIN
     WHERE
         (__matview_store_customer_order_stats.customer_id = OLD.customer_id)
         AND __matview_store_customer_order_stats.order_count <= 0;
-    UPDATE __matview_store_customer_order_stats
-    SET
-        customer_id = COALESCE(
-            (
-                SELECT orders.customer_id
-                FROM orders
-                WHERE
-                    (orders.cancelled_at IS NULL)
-                    AND (orders.customer_id) = (
-                        __matview_store_customer_order_stats.customer_id
-                    )
-                LIMIT 1
-            ),
-            __matview_store_customer_order_stats.customer_id
-        )
-    WHERE
-        (__matview_store_customer_order_stats.customer_id = OLD.customer_id)
-        AND (
-            (OLD.customer_id) = -9223372036854775808
-            AND typeof(__matview_store_customer_order_stats.customer_id) = typeof(
-                OLD.customer_id
-            )
-        );
 END;
 ```
 
@@ -1580,9 +1557,10 @@ GROUP BY event_day;
 Each branch table gets its own triggers. A changed row is projected through
 its branch and added to or subtracted from its group, and a group whose
 count reaches zero is deleted; equal rows in the two branches stay separate
-contributions because UNION ALL keeps them. The last UPDATE of the DELETE
-trigger applies only to numeric group keys: it re-reads the stored key from a
-remaining row, as GROUP BY would return it.
+contributions because UNION ALL keeps them. The last UPDATE of each trigger
+applies only to numeric group keys, whose equal values can print differently
+(1 and 1.0): it re-reads the stored key from a member row, as GROUP BY would
+return it. A text key matches no row there.
 
 **Generated reader view**
 
@@ -1617,6 +1595,61 @@ BEGIN
     VALUES ((NEW.event_day), 1)
     ON CONFLICT (event_day) DO UPDATE SET
         event_count = __matview_store_daily_event_counts.event_count + 1;
+    UPDATE __matview_store_daily_event_counts
+    SET
+        event_day = (
+            SELECT event_day
+            FROM (
+                SELECT event_day
+                FROM web_events
+                UNION ALL
+                SELECT event_day
+                FROM mobile_events
+            ) AS events
+            WHERE +(event_day) IS (__matview_store_daily_event_counts.event_day)
+            LIMIT 1
+        )
+    WHERE
+        (__matview_store_daily_event_counts.event_day = (NEW.event_day))
+        AND (typeof((NEW.event_day)) IN ('integer', 'real'))
+        AND NOT (
+            (
+                __matview_store_daily_event_counts.event_day IS ((NEW.event_day))
+                    COLLATE BINARY
+                AND typeof(__matview_store_daily_event_counts.event_day) = typeof(
+                    ((NEW.event_day))
+                )
+                AND NOT (
+                    typeof(__matview_store_daily_event_counts.event_day) = 'real'
+                    AND __matview_store_daily_event_counts.event_day = 0.0
+                )
+            )
+        )
+        AND (
+            SELECT
+                (
+                    (
+                        __matview_store_daily_event_counts.event_day IS (event_day)
+                            COLLATE BINARY
+                        AND typeof(__matview_store_daily_event_counts.event_day)
+                            = typeof((event_day))
+                        AND NOT (
+                            typeof(__matview_store_daily_event_counts.event_day)
+                                = 'real'
+                            AND __matview_store_daily_event_counts.event_day = 0.0
+                        )
+                    )
+                )
+            FROM (
+                SELECT event_day
+                FROM web_events
+                UNION ALL
+                SELECT event_day
+                FROM mobile_events
+            ) AS events
+            WHERE +(event_day) IS (__matview_store_daily_event_counts.event_day)
+            LIMIT 1
+        ) = 0;
 END;
 ```
 
@@ -1636,29 +1669,54 @@ BEGIN
         AND __matview_store_daily_event_counts.event_count <= 0;
     UPDATE __matview_store_daily_event_counts
     SET
-        event_day = COALESCE(
-            (
+        event_day = (
+            SELECT event_day
+            FROM (
                 SELECT event_day
-                FROM (
-                    SELECT event_day
-                    FROM web_events
-                    UNION ALL
-                    SELECT event_day
-                    FROM mobile_events
-                ) AS events
-                WHERE (event_day) IS (__matview_store_daily_event_counts.event_day)
-                LIMIT 1
-            ),
-            __matview_store_daily_event_counts.event_day
+                FROM web_events
+                UNION ALL
+                SELECT event_day
+                FROM mobile_events
+            ) AS events
+            WHERE +(event_day) IS (__matview_store_daily_event_counts.event_day)
+            LIMIT 1
         )
     WHERE
         (__matview_store_daily_event_counts.event_day = (OLD.event_day))
+        AND (typeof((OLD.event_day)) IN ('integer', 'real'))
         AND (
-            typeof((OLD.event_day)) IN ('integer', 'real')
+            (__matview_store_daily_event_counts.event_day) IS (
+                ((OLD.event_day)) COLLATE BINARY
+            )
             AND typeof(__matview_store_daily_event_counts.event_day) = typeof(
                 (OLD.event_day)
             )
-        );
+        )
+        AND (
+            SELECT
+                (
+                    (
+                        __matview_store_daily_event_counts.event_day IS (event_day)
+                            COLLATE BINARY
+                        AND typeof(__matview_store_daily_event_counts.event_day)
+                            = typeof((event_day))
+                        AND NOT (
+                            typeof(__matview_store_daily_event_counts.event_day)
+                                = 'real'
+                            AND __matview_store_daily_event_counts.event_day = 0.0
+                        )
+                    )
+                )
+            FROM (
+                SELECT event_day
+                FROM web_events
+                UNION ALL
+                SELECT event_day
+                FROM mobile_events
+            ) AS events
+            WHERE +(event_day) IS (__matview_store_daily_event_counts.event_day)
+            LIMIT 1
+        ) = 0;
 END;
 ```
 

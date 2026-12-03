@@ -155,7 +155,7 @@ class PgAggregateSpec:
     recompute: Callable[[SelectItem], str]
     native_recompute: Callable[[SelectItem], bool]
     recompute_group_keys: Optional[Callable[[Sequence[str]], str]] = None
-    has_variable_numeric_scale: Optional[Callable[[str], bool]] = None
+    prints_equal_values_differently: Optional[Callable[[str], bool]] = None
     # PostgreSQL 15+: True when the backing table (and any DISTINCT auxiliary
     # tables) replace synthetic ``__mv_pk`` with ``UNIQUE NULLS NOT DISTINCT``
     # over the native group key columns (needed for nondeterministic collations).
@@ -1007,7 +1007,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         keys = [f"__mv_p.__mv_k{i}" for i in range(n_keys)]
 
         def _var_rep_check(expr_s: str) -> bool:
-            base_fn = spec.has_variable_numeric_scale or self._pg_expr_has_variable_numeric_scale
+            base_fn = spec.prints_equal_values_differently or self._pg_expr_prints_equal_values_differently
             if base_fn(expr_s):
                 return True
             return self._pg_expr_has_nondet_collation(expr_s, qualify_join=(getattr(self, "_alg_mode", None) == "join"))

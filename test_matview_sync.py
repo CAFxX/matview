@@ -860,6 +860,8 @@ def _register_sqlite_compat_udfs(conn: sqlite3.Connection, dialect: Dialect = Di
             bytes(v) if isinstance(v, (bytes, bytearray)) else str(v).encode("utf-8")
         ).hexdigest(),
     )
+    # Only used on key text, which is equal for every row of a group.
+    _create_scalar("ANY_VALUE", 1, lambda v: v)
     _create_scalar("RIGHT", 2, lambda v, n: None if v is None else str(v)[-int(n):] if int(n) > 0 else "")
     def _trim_trailing(v: Any, rem: Any) -> Any:
         if v is None or rem is None:
@@ -1081,6 +1083,57 @@ def _paren_balanced_pattern(depth: int) -> str:
 _PAREN_BALANCED = _paren_balanced_pattern(5)
 
 
+def _transpile_representation_refresh(sql: str) -> str:
+    """The group-key representation refresh on SQLite, rewritten by token: the
+    representations a group's delta rows add and remove are JSON arrays here,
+    and the member re-read's derived table refers to the updated row only, so
+    LATERAL is not needed."""
+    from matview.sql_frontend import _tokenize_sql
+
+    def _close(toks: List[Any], open_i: int) -> int:
+        depth = 0
+        for k in range(open_i, len(toks)):
+            depth += {"(": 1, ")": -1}.get(toks[k].text, 0)
+            if depth == 0:
+                return k
+        raise AssertionError(f"unbalanced parentheses: {sql}")
+
+    def _delta_array(toks: List[Any], i: int) -> bool:
+        words = [t.text.lower() for t in toks[i:i + 3]]
+        return len(words) == 3 and words[:2] == ["__mv_r", "."] and words[2].startswith(("__mv_gd", "__mv_gi"))
+
+    def _first(toks: List[Any]) -> Optional[Tuple[int, int, str]]:
+        up = [t.text.upper() for t in toks]
+        for i, word in enumerate(up):
+            if up[i:i + 4] == ["PG_CATALOG", ".", "ARRAY_AGG", "("]:
+                return toks[i].start, toks[i + 3].end + 1, "json_group_array("
+            if up[i:i + 4] == ["LEFT", "JOIN", "LATERAL", "("]:
+                return toks[i + 2].start, toks[i + 3].start, ""
+            if up[i:i + 2] == ["PG_ROW_KEY", "("]:
+                c = _close(toks, i + 1)
+                if up[c + 1:c + 4] == ["=", "ANY", "("] and _delta_array(toks, c + 4):
+                    key = sql[toks[i].start:toks[c].end + 1]
+                    ref = sql[toks[c + 4].start:toks[c + 6].end + 1]
+                    return (toks[i].start, toks[_close(toks, c + 3)].end + 1,
+                            f"EXISTS (SELECT 1 FROM json_each({ref}) WHERE value = {key})")
+            if word == "ARRAY" and up[i + 1:i + 4] == ["[", "PG_ROW_KEY", "("]:
+                c = _close(toks, i + 3)
+                if up[c + 1:c + 3] == ["]", "@>"] and _delta_array(toks, c + 3):
+                    key = sql[toks[i + 2].start:toks[c].end + 1]
+                    ref = sql[toks[c + 3].start:toks[c + 5].end + 1]
+                    return (toks[i].start, toks[c + 5].end + 1,
+                            f"NOT EXISTS (SELECT 1 FROM json_each({ref}) WHERE value IS NOT {key})")
+        return None
+
+    while "__mv_r" in sql or "array_agg" in sql or "LATERAL" in sql:
+        found = _first(_tokenize_sql(sql, read="postgres", commands=False))
+        if found is None:
+            break
+        start, end, text = found
+        sql = sql[:start] + text + sql[end:]
+    return sql
+
+
 def _transpile_pg_expr_to_sqlite(sql: str) -> str:
     s = _strip_row_locking_clause(sql)
     # `AGG(x ORDER BY t.ctid)` pins PostgreSQL's accumulation to sequential-scan
@@ -1113,6 +1166,7 @@ def _transpile_pg_expr_to_sqlite(sql: str) -> str:
         flags=re.IGNORECASE,
     )
     s = re.sub(r"\bpg_catalog\s*\.\s*(?=text\b)", "", s, flags=re.IGNORECASE)
+    s = _transpile_representation_refresh(s)
     # PostgreSQL numeric division never truncates; emulate a `(x)::NUMERIC`
     # operand with REAL arithmetic rather than SQLite integer division.
     s = re.sub(r"::\s*NUMERIC\b", " * 1.0", s, flags=re.IGNORECASE)
@@ -1278,7 +1332,9 @@ def _value_representation(value: Any) -> Tuple[str, Any]:
     """Python type plus, for Decimals, the exact digits and exponent."""
     if isinstance(value, Decimal):
         return ("Decimal", str(value))
-    return (type(value).__name__, None)
+    if isinstance(value, float) and value == 0.0:  # -0.0 == 0.0 prints differently
+        return ("float", str(value))
+    return (type(value).__name__, "")
 
 
 def _result_representation_mismatches(
@@ -1305,6 +1361,14 @@ def _result_representation_mismatches(
                 f"materialized-only={sorted((mv_c - live_c).items())[:5]} "
                 f"live-only={sorted((live_c - mv_c).items())[:5]}"
             )
+    # Signed zeros can swap between rows and keep every column's multiset:
+    # compare rows holding one as a unit.
+    mv_z, live_z = (
+        Counter(repr(tuple(r)) for r in rows if any(isinstance(v, float) and v == 0.0 for v in r))
+        for rows in (mv_rows, live_rows)
+    )
+    if not out and mv_z != live_z:
+        out.append(f"rows with a signed zero differ: materialized={sorted(mv_z)[:5]} live={sorted(live_z)[:5]}")
     return out
 
 
@@ -8638,6 +8702,76 @@ import random
 
 import secrets
 
+# Values that compare equal but print or type differently, and the int64 limits.
+_VARIANT_NAMES = ("'a'", "'A'", "'b'", "'B'", "'a '", "'ab'", "NULL")
+_VARIANT_PADDED = ("'a'", "'a '", "'a  '", "'A'", "'b '", "NULL")
+_VARIANT_MIXED = (
+    "1", "1.0", "0", "0.0", "-0.0", "-9223372036854775808", "-9223372036854775808.0",
+    "9223372036854775807", "'a'", "'A'", "NULL",
+)
+_VARIANT_FLOATS = ("0.0", "-0.0", "1.0", "NULL")
+_VARIANT_KEYS = ("-9223372036854775808", "-9223372036854775807", "9223372036854775807", "0", "1")
+
+
+def _sqlite_variant_workload(
+    seed: int, scenario_idx: int, prefix: str, other_table: str, strict: bool
+) -> Tuple[str, List[str], List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """``(table DDL, seed rows, views, mutations)`` over a table whose group keys
+    hold values that are equal but not identical (case and trailing-space
+    variants, integer/real forms, signed zeros) and the int64 limits. Its own rng:
+    the rest of the scenario does not depend on it."""
+    rng = random.Random(f"variants-{seed}-{scenario_idx}")
+    t = f"{prefix}_variants"
+    pools = {"name": _VARIANT_NAMES, "pad": _VARIANT_PADDED, "mixed": _VARIANT_MIXED,
+             "flt": _VARIANT_FLOATS, "k": _VARIANT_KEYS}
+    ddl = f"""
+        CREATE TABLE {t} (
+            id INTEGER PRIMARY KEY,
+            name TEXT COLLATE NOCASE,
+            pad TEXT COLLATE RTRIM,
+            mixed{" ANY" if strict else ""},
+            flt REAL,
+            k INTEGER NOT NULL
+        );
+        """
+
+    def row(rid: int) -> str:
+        return f"({rid}, " + ", ".join(rng.choice(pool) for pool in pools.values()) + ")"
+
+    seeds = [f"INSERT INTO {t} VALUES {row(rid)};" for rid in range(1, 13)]
+    selects = {
+        "name": f"SELECT name, COUNT(*) AS c FROM {t} GROUP BY name",
+        "name_minmax": f"SELECT name, MIN(k) AS mn, MAX(k) AS mx, COUNT(mixed) AS cm FROM {t} GROUP BY name",
+        "pad": f"SELECT pad, COUNT(*) AS c FROM {t} GROUP BY pad",
+        "mixed": f"SELECT mixed, COUNT(*) AS c FROM {t} GROUP BY mixed",
+        "distinct": f"SELECT DISTINCT mixed, name FROM {t}",
+        "flt": f"SELECT flt, COUNT(*) AS c FROM {t} GROUP BY flt",
+        "key": f"SELECT k, COUNT(*) AS c, MIN(id) AS first_id FROM {t} GROUP BY k",
+        "countd": f"SELECT k, COUNT(DISTINCT name) AS cd FROM {t} GROUP BY k",
+        "uall": f"SELECT name, COUNT(*) AS c FROM (SELECT name FROM {t} UNION ALL SELECT name FROM {t}) AS u GROUP BY name",
+        "join": f"SELECT v.name, COUNT(*) AS c FROM {t} v JOIN {other_table} d ON d.id = v.id GROUP BY v.name",
+    }
+    views = []
+    for i, (tag, select) in enumerate(selects.items()):
+        name = f"{prefix}_v{900 + i}_var_{tag}"
+        views.append((name, f"CREATE VIEW {name} AS {select};"))
+    mutations: List[Tuple[str, str]] = []
+    for step in range(30):
+        rid = rng.randint(1, 16)
+        kind = rng.choice(("insert", "update", "update", "delete", "replace", "move"))
+        if kind in ("insert", "replace"):
+            sql = f"INSERT OR REPLACE INTO {t} VALUES {row(rid)};"
+        elif kind == "update":
+            column = rng.choice(tuple(pools))
+            sql = f"UPDATE {t} SET {column} = {rng.choice(pools[column])} WHERE id % 5 = {rid % 5};"
+        elif kind == "delete":
+            sql = f"DELETE FROM {t} WHERE id = {rid};"
+        else:  # the row changes its place in the table
+            sql = f"UPDATE OR REPLACE {t} SET id = {rng.randint(1, 40)} WHERE id = {rid};"
+        mutations.append((f"var{step}_{kind}", sql))
+    return ddl, seeds, views, mutations
+
+
 class DifferentialSQLFuzzer:
     def __init__(self, seed: int = 20261106) -> None:
         self.seed = seed
@@ -9176,6 +9310,15 @@ class DifferentialSQLFuzzer:
         tx_fid3 = next_fact_id + 2
         next_fact_id += 3
 
+        if dialect == Dialect.SQLITE:
+            var_ddl, var_seeds, var_views, var_mutations = _sqlite_variant_workload(
+                self.seed, scenario_idx, p, t_dim, strict
+            )
+            schema_sql += var_ddl
+            seed_sqls.extend(var_seeds)
+            views.extend(var_views)
+            mutations.extend(var_mutations)
+
         mutations.extend([
             ("tx1_begin", begin_sql),
             ("tx1_ins", f"INSERT INTO {t_fact} VALUES ({tx_fid1}, 1, '{cats_a[0]}', '{cats_b[0]}', 42, 18.5, 9, 3, 1);"),
@@ -9206,7 +9349,7 @@ class DifferentialSQLFuzzer:
 
         if strict:
             schema_sql = re.sub(r"\n        \);", "\n        ) STRICT;", schema_sql)
-            assert schema_sql.count("STRICT;") == 5, "every generated source table must be STRICT"
+            assert schema_sql.count("STRICT;") == 6, "every generated source table must be STRICT"
         return schema_sql, views, seed_sqls, mutations
 
 

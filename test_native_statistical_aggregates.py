@@ -585,7 +585,13 @@ class NativeStatisticalAggregateTests(unittest.TestCase):
                 cur.execute(f'SET search_path TO "{schema}"')
             suffix = " ENGINE=InnoDB" if engine == Dialect.MYSQL else ""
             cur.execute(f"CREATE TABLE {t} (id INT PRIMARY KEY, g INT NOT NULL, x {col_type}){suffix}")
-            cur.execute(f"CREATE TABLE {t}_d (g INT PRIMARY KEY, label VARCHAR(8) NOT NULL){suffix}")
+            # NO PAD binary on MySQL/MariaDB: a join grouped by a text key whose equal
+            # values can print differently is a full refresh, which MariaDB cannot use
+            # for statistics over exact arguments.
+            binary = ""
+            if engine == Dialect.MYSQL:
+                binary = " COLLATE utf8mb4_nopad_bin" if is_mariadb else " COLLATE utf8mb4_0900_bin"
+            cur.execute(f"CREATE TABLE {t}_d (g INT PRIMARY KEY, label VARCHAR(8){binary} NOT NULL){suffix}")
             seed = _INT_SEED if "INT" in col_type.upper() else _SEED
             cur.executemany(f"INSERT INTO {t} (id, g, x) VALUES (%s, %s, %s)", seed)
             cur.executemany(

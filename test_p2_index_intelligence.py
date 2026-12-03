@@ -424,23 +424,26 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
         sa_url, _, connect_args = ms.normalize_sqlalchemy_url(dsn)
         eng = sa.create_engine(sa_url, **connect_args)
         title_index = "CREATE INDEX __matview_base_idx_p2_idx_depts__title ON p2_idx_depts (title);"
-        # (title column collation, expected recommendations). The join key is indexed
-        # (idx_p2_emps_dept), so only the displayed-spelling refresh of the group key
-        # can ask for an index: it reads the group's rows by key value when the row
-        # that supplied the stored spelling leaves, which is needed exactly when equal
-        # keys can be spelled differently ('Eng'/'eng'/'Eng ').
-        cases = [("", [])]
+        # (title column collation, grouped join view?, strategy, expected
+        # recommendations). The join key is indexed (idx_p2_emps_dept), so only the
+        # displayed-spelling refresh of a group key can ask for an index: it reads the
+        # group's rows by key value, which is needed exactly when equal keys can be
+        # spelled differently ('Eng'/'eng'/'Eng '). A join grouped by such a key takes
+        # the full refresh, which asks for none.
+        alg, full = ms.MaintenanceStrategy.ALGEBRAIC_DELTA, ms.MaintenanceStrategy.ATOMIC_QUERY_SYNC
+        cases = [("", True, alg, [])]
         if dialect == ms.Dialect.MYSQL:
             with eng.begin() as conn:
                 is_mariadb = "mariadb" in str(conn.exec_driver_sql("SELECT VERSION()").scalar()).lower()
             byte_exact = "utf8mb4_nopad_bin" if is_mariadb else "utf8mb4_0900_bin"
             cases = [
-                (f" COLLATE {byte_exact}", []),
-                (" COLLATE utf8mb4_general_ci", [title_index]),
+                (f" COLLATE {byte_exact}", True, alg, []),
+                (" COLLATE utf8mb4_general_ci", True, full, []),
+                (" COLLATE utf8mb4_general_ci", False, alg, [title_index]),
             ]
         try:
-            for title_collation, expected in cases:
-                with self.subTest(collation=title_collation.strip() or "default"):
+            for title_collation, joined, strategy, expected in cases:
+                with self.subTest(collation=title_collation.strip() or "default", joined=joined):
                     with eng.begin() as conn:
                         conn.exec_driver_sql("DROP VIEW IF EXISTS mv_p2_idx_test")
                         conn.exec_driver_sql("DROP TABLE IF EXISTS __matview_store_mv_p2_idx_test")
@@ -462,10 +465,15 @@ class TestRecommendedBaseIndexesAndAutoIndexes(unittest.TestCase):
                     INNER JOIN p2_idx_depts d ON e.dept_id = d.id
                     GROUP BY d.title;
                     """
+                    if not joined:
+                        view_sql = (
+                            "CREATE VIEW mv_p2_idx_test AS SELECT title, COUNT(*) AS cnt "
+                            "FROM p2_idx_depts GROUP BY title;"
+                        )
                     plan = ms.generate_materialized_view(
                         schemas, view_sql, dialect=dialect, ignore_limitations=(dialect == ms.Dialect.MYSQL)
                     )
-                    self.assertEqual(plan.strategy, ms.MaintenanceStrategy.ALGEBRAIC_DELTA)
+                    self.assertEqual(plan.strategy, strategy)
                     self.assertEqual(tuple(plan.recommended_base_indexes), tuple(expected))
         finally:
             with eng.begin() as conn:

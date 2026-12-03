@@ -62,6 +62,8 @@ class Tier3Mixin(MixinHost):
         return f"EXECUTE ${tag}${sql}${tag}$;"
 
     def _compile_tier3_atomic_sync(self) -> MaterializedViewPlan:
+        if self.view.group_by_cols:
+            self._refuse_mysql_grouped_full_outer_join()
         view_name = self.view.view_name
         mv_table = self._backing_table_name()
         col_defs_sql: List[str] = []

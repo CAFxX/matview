@@ -258,6 +258,9 @@ class MySQLDialectMixin(MixinHost):
         if issues:
             from ..engines import UnsupportedMaterializedViewError
 
+            # A key that forced the full refresh is the other way out: its reason
+            # names the change that keeps the view incremental.
+            key_reason = self._key_collation_fallback_reason(*self._natural_strategy_and_mode())
             raise UnsupportedMaterializedViewError(
                 f"View '{self.logical_view_name}' uses {', '.join(dict.fromkeys(issues))} on MariaDB, "
                 "whose result the materialized view cannot reproduce exactly: MariaDB fixes the "
@@ -267,6 +270,7 @@ class MySQLDialectMixin(MixinHost):
                 "FLOAT_REASSOCIATION_ALLOWED opt-in, project the statistic of an exact argument as its "
                 "own top-level column of a single-query view. Window VAR/STDDEV are not supported on "
                 "MariaDB, whatever the argument type."
+                + (f" The plan takes the full refresh because of a key: {key_reason}." if key_reason else "")
             )
 
 

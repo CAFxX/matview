@@ -206,10 +206,11 @@ SCHEMA = {
         "CONSTRAINT t_v_bound CHECK (v IS NULL OR v < 1000000))",
         "CREATE INDEX t_g_v ON t (g, v)",
     ],
-    # A byte-exact key collation: MySQL PAD SPACE UCA server defaults (CI: utf8mb4_unicode_ci)
-    # send text group keys to an announced full refresh (test_group_key_collation.py).
+    # A NO PAD binary key collation (named by product, see Env): a join grouped by a
+    # text key whose equal values can print differently, trailing spaces included, is
+    # an announced full refresh (test_group_key_representative.py).
     "mysql": [
-        "CREATE TABLE d (g INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_bin NOT NULL) ENGINE=InnoDB",
+        "CREATE TABLE d (g INT PRIMARY KEY, name VARCHAR(20) COLLATE {nopad_bin} NOT NULL) ENGINE=InnoDB",
         "CREATE TABLE t (id INT PRIMARY KEY, g INT, v BIGINT, w INT, m DECIMAL(12,3), "
         "CONSTRAINT t_v_bound CHECK (v IS NULL OR v < 1000000)) ENGINE=InnoDB",
         "CREATE INDEX t_g_v ON t (g, v)",
@@ -328,8 +329,9 @@ class Env:
             cur.execute("PRAGMA journal_mode=WAL")
             cur.fetchall()
         self.product, self.version = self._server()
+        nopad_bin = "utf8mb4_nopad_bin" if self.is_mariadb else "utf8mb4_0900_bin"
         for ddl in schema_sql if schema_sql is not None else SCHEMA[self.family]:
-            cur.execute(ddl)
+            cur.execute(ddl.replace("{nopad_bin}", nopad_bin))
         self.conn.commit()
         if seed:
             self.seed()

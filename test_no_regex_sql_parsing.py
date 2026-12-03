@@ -429,9 +429,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/manager.py', 'MaterializedViewManager', 're'): (9, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._backfill_incrementally_with_cursor', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_refresh', 'str'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 're'): (11, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 'str'): (2, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap.any_quoting', 're'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._join_source_order_drift', 're'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._make_replace_view_ddl', 're'): (5, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._mysql_maintenance_trigger_first', 're'): (1, SQL, ''),
@@ -554,7 +551,7 @@ class NoRegexSqlParsingTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 286
+SQL_CEILING = 272
 NON_SQL_CEILING = 20
 
 

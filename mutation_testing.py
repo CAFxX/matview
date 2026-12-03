@@ -1519,40 +1519,34 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="sqlite-join-spelling-refresh-left-collate-precedence",
-        source_path="matview/maintenance/join.py",
-        original='f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)"',
-        replacement='f"({e}) IS {mv_table}.{qc} COLLATE BINARY"',
+        name="sqlite-spelled-join-key-stays-incremental",
+        source_path="matview/dialects/base.py",
+        original="                    and len(v.joins) > 1\n",
+        replacement="                    and len(v.joins) > 99\n",
+        target_test="test_group_key_representative.TestSqliteGroupKeyRepresentative.test_join_key",
+    ),
+    Mutant(
+        name="sqlite-representation-compare-uses-column-collation",
+        source_path="matview/dialects/emitters.py",
+        original='eq = f"{old} IS {new} COLLATE BINARY" if is_nullable else f"{old} = {new} COLLATE BINARY"',
+        replacement='eq = f"{old} IS {new}" if is_nullable else f"{old} = {new}"',
+        target_test="test_group_key_representative.TestSqliteGroupKeyRepresentative.test_sem1_earlier_row_inserted_later",
+    ),
+    Mutant(
+        name="representation-triggers-skip-position-column-updates",
+        source_path="matview/dialects/emitters.py",
+        original="(*(update_key_columns or ()), *self._representation_position_columns(base_t))",
+        replacement="(update_key_columns or ())",
         target_test=(
-            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
-            "test_join_nocase_group_key_spelling_follows_parent_update"
+            "test_group_key_representative.TestSqliteGroupKeyRepresentative."
+            "test_rowid_move_reorders_the_members"
         ),
     ),
     Mutant(
-        name="sqlite-single-spelling-refresh-left-collate-precedence",
-        source_path="matview/maintenance/single.py",
-        original='                f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)" for qc, e in zip(q_cols, sel_es)',
-        replacement='                f"({e}) IS {mv_table}.{qc} COLLATE BINARY" for qc, e in zip(q_cols, sel_es)',
-        target_test=(
-            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
-            "test_join_nocase_group_key_spelling_follows_parent_update"
-        ),
-    ),
-    Mutant(
-        name="sqlite-join-groupby-only-collate-skips-spelling-refresh",
-        source_path="matview/maintenance/join.py",
-        original="                self._spelled_group_aliases(grp_exprs)\n",
-        replacement="                set()\n",
-        target_test=(
-            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
-            "test_join_nocase_group_key_spelling_follows_parent_update"
-        ),
-    ),
-    Mutant(
-        name="sqlite-single-groupby-only-collate-skips-spelling-refresh",
-        source_path="matview/maintenance/single.py",
-        original="spelled_grp_aliases = self._spelled_group_aliases(self._effective_group_by_exprs)",
-        replacement="spelled_grp_aliases = set()",
+        name="sqlite-groupby-only-collate-skips-representation-refresh",
+        source_path="matview/dialects/base.py",
+        original="        for expr in (*grp_exprs, *(it.raw_expr for it in shown)):\n            if self._key_spelling_sensitive(",
+        replacement="        for expr in tuple(it.raw_expr for it in shown):\n            if self._key_spelling_sensitive(",
         target_test=(
             "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
             "test_join_nocase_group_key_spelling_follows_parent_update"
