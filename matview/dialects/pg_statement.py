@@ -837,12 +837,12 @@ class PgStatementMaintenanceMixin(MixinHost):
         the snapshot started.
 
         Note on chunked ``backfill_incrementally(snapshot_isolation=False)``:
-        a chunk locks backing rows before updating the catalog watermark,
-        whereas a concurrent ``REPEATABLE READ`` / ``SERIALIZABLE`` writer
-        acquires ``FOR SHARE`` on the catalog row before locking backing rows,
-        so a concurrent overlap can resolve as ``40P01`` (deadlock) instead of
-        ``40001``; ``_run_pk_range_batch`` retries ``40P01`` and application
-        transactions must retry on both ``40001`` and ``40P01`` anyway.
+        a chunk holds the catalog row (``FOR UPDATE``) for its whole fold and
+        then advances the watermark, so a ``REPEATABLE READ`` /
+        ``SERIALIZABLE`` writer reaching this fence during a fold waits for
+        it and then fails with ``40001``; application transactions must
+        retry, and such writers make little progress while chunks run back
+        to back (see GUIDE.md, backfill).
         ``READ COMMITTED`` writers never enter this fence.
         """
         if not self.repair_fence_catalog_table:
