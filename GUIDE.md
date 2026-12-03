@@ -896,13 +896,19 @@ folds the existing rows in primary-key ranges, committing each batch. A
 watermark in the catalog makes the triggers ignore rows that the backfill has
 not reached yet, so writes can continue during the backfill. On PostgreSQL each
 batch first locks the view's catalog row: it waits for open transactions that
-wrote a row the backfill has not reached (it holds nothing while it waits, so
-other writers proceed), then folds its range at `READ COMMITTED` (whatever the
-session's isolation level). While a batch folds, writes to rows the backfill has
-not reached wait for that batch to commit; writes to processed rows and the
+wrote a row the backfill has not reached, and for open `REPEATABLE READ` /
+`SERIALIZABLE` transactions that wrote any source row (it holds nothing while
+it waits, so other writers proceed), then folds its range at `READ COMMITTED`
+(whatever the session's isolation level). While a batch folds, writes to rows
+the backfill has not reached wait for that batch to commit, and so does
+registering, repairing or dropping any view; writes to processed rows and the
 source tables as a whole are never locked by the backfill. A batch that would
-wait for a store row held by an open writer rolls back and is re-run until that
-writer ends. `REPEATABLE READ` / `SERIALIZABLE` writers to the view's sources
+wait for a store row held by an open writer rolls back and is re-run (a few
+times a second, each attempt briefly holding up writes to unprocessed rows)
+until that writer ends, with no limit: end idle or prepared transactions
+before a backfill. Writers that wait for a batch while holding store rows can
+deadlock with each other more often than without a backfill (one is the victim
+and must retry). `REPEATABLE READ` / `SERIALIZABLE` writers to the view's sources
 check the catalog row on every write (see Concurrency notes): one that arrives
 while a batch folds waits for it and then fails with `40001`, so such writers
 make little progress until the backfill ends (run it while they are idle, or
