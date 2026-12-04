@@ -928,6 +928,24 @@ _SHADOW_UNIT = [
         'SELECT (SELECT count(*) FROM <u> AS "T" WHERE "T".g = t.g) FROM <t>',
     ),
     ("SELECT db.s.t.g, db.s.t.* FROM t", "SELECT t.g, t.* FROM <t>"),
+    # Members of a parenthesized join without an alias are in scope outside it.
+    (
+        "SELECT (SELECT 1 FROM (v CROSS JOIN u AS t) WHERE t.g = s.t.g) FROM t",
+        'SELECT (SELECT 1 FROM (<v> CROSS JOIN <u> AS "mv_inner_t") WHERE "mv_inner_t".g = t.g) FROM <t>',
+    ),
+    (
+        "SELECT (SELECT 1 FROM ((v CROSS JOIN u AS t)) WHERE t.g = s.t.g) FROM t",
+        'SELECT (SELECT 1 FROM ((<v> CROSS JOIN <u> AS "mv_inner_t")) WHERE "mv_inner_t".g = t.g) FROM <t>',
+    ),
+    # Items without an alias that expose no name capture nothing.
+    (
+        "SELECT (SELECT 1 FROM (SELECT g FROM u) WHERE s.t.g = 1) FROM t",
+        "SELECT (SELECT 1 FROM (SELECT g FROM <u>) WHERE t.g = 1) FROM <t>",
+    ),
+    (
+        "SELECT (SELECT 1 FROM (VALUES (1)) WHERE s.t.g = 1) FROM t",
+        "SELECT (SELECT 1 FROM (VALUES (1)) WHERE t.g = 1) FROM <t>",
+    ),
 ]
 
 
@@ -952,6 +970,26 @@ def test_schema_qualified_columns_keep_their_relation_under_shadowing_aliases(sq
 def test_a_shadow_that_cannot_be_renamed_is_refused(sql: str) -> None:
     with pytest.raises(UnsupportedMaterializedViewError, match="rename"):
         qualify_pg_query(sql, {"t": "s", "u": "s", "generate_series": "s"})
+
+
+def test_a_shadow_refusal_names_the_view() -> None:
+    from matview.logical_ir import ViewSpec
+
+    sql = "SELECT (SELECT count(t) FROM u AS t WHERE t.g = s.t.g) AS c FROM t"
+    view = ViewSpec(
+        view_name="mv", raw_select_sql=sql, base_table="t", joins=[], referenced_tables=["t", "u"], select_items=[]
+    )
+    with pytest.raises(UnsupportedMaterializedViewError, match="View 'mv': .*rename"):
+        qualify_pg_view_sources(view, {"t": "s", "u": "s"})
+
+
+def test_the_new_alias_of_a_long_name_fits_an_identifier() -> None:
+    name = "y" * 60
+    sql = f"SELECT (SELECT 1 FROM u {name} WHERE {name}.g = s.{name}.g) FROM {name}"
+    out = qualify_pg_query(sql, {name: "s", "u": "s"})
+    alias = out.split('"s".u "', 1)[1].split('"', 1)[0]
+    assert alias.startswith("mv_inner_") and len(alias.encode()) <= 63
+    assert out == f'SELECT (SELECT 1 FROM "s".u "{alias}" WHERE "{alias}".g = {name}.g) FROM "s".{name}'
 
 
 # Every way an item of a subquery's FROM can expose the name of the outer table
