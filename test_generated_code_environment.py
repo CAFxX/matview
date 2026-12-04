@@ -32,6 +32,7 @@ from matview.name_binding import (
     qualify_pg_view_sources,
     view_relations,
 )
+from matview.sql_frontend import parse_table_schema, parse_view_definitions
 
 PG_DSN = os.environ.get("POSTGRES_DSN")
 MY_DSN = os.environ.get("MYSQL_DSN")
@@ -872,6 +873,9 @@ def test_pg_rendered_script_header_does_not_run_a_name(pg: _Pg) -> None:
 _SOURCES = {"t": "s", "u": "s", "v": "s", "w": "s", "generate_series": "s", "unnest": "s", "user": "s"}
 _QUALIFIED_REFUSAL = "written schema-qualified"
 _LONG = "y" * 63
+# sqlglot reads PostgreSQL's U&"..." identifiers from 30.34; before that it parses a bitwise AND.
+_SQLGLOT_READS_UNICODE_IDENTIFIERS = isinstance(sqlglot.parse_one('U&"a"', read="postgres"), sqlglot.exp.Column)
+_UNICODE_REFUSAL = 'Unicode-escaped identifier U&"'
 
 # Statements in which something besides ``schema.table`` is, or may be, named ``table``.
 _AMBIGUOUS = [
@@ -887,7 +891,6 @@ _AMBIGUOUS = [
     "SELECT (SELECT 1 FROM v CROSS JOIN generate_series(1, s.t.g) AS t(n)) FROM t",
     "SELECT (SELECT 1 FROM (v CROSS JOIN u) AS t WHERE s.t.g = 1) FROM t",
     "SELECT (SELECT 1 FROM u AS t, (SELECT t.g, s.t.v) x WHERE t.g = 1) FROM t",
-    'SELECT (SELECT 1 FROM u AS U&"\\0074" WHERE s.t.g = 1) FROM t',
     f"SELECT (SELECT 1 FROM u AS {_LONG}zzz) FROM {_LONG} WHERE s.{_LONG}.g = 1",
     # Joins hung on a parenthesised subquery or join, in any depth.
     "SELECT s.t.id, (SELECT count(*) FROM ((SELECT 1 a) q JOIN u AS t ON true) WHERE t.k = s.t.k) FROM s.t",
@@ -926,6 +929,32 @@ _AMBIGUOUS = [
 def test_a_schema_qualified_column_beside_an_item_of_that_name_is_refused(sql: str) -> None:
     with pytest.raises(UnsupportedMaterializedViewError, match=_QUALIFIED_REFUSAL + ".*reference the alias"):
         qualify_pg_query(sql, {**_SOURCES, _LONG: "s"})
+
+
+def test_a_unicode_escaped_alias_of_the_table_name_is_refused() -> None:
+    sql = 'SELECT (SELECT 1 FROM u AS U&"\\0074" WHERE s.t.g = 1) FROM t'
+    if _SQLGLOT_READS_UNICODE_IDENTIFIERS:
+        with pytest.raises(UnsupportedMaterializedViewError, match=_QUALIFIED_REFUSAL + ".*reference the alias"):
+            qualify_pg_query(sql, _SOURCES)
+    else:  # The view text is refused before anything is bound.
+        with pytest.raises(UnsupportedMaterializedViewError, match=_UNICODE_REFUSAL):
+            parse_view_definitions(f"CREATE VIEW mv AS {sql}", dialect=Dialect.POSTGRES)
+
+
+# The refusal names the table another item takes: an alias, a table, a function.
+@pytest.mark.parametrize(
+    "sql,name",
+    [
+        ("SELECT (SELECT 1 FROM u AS W WHERE s.w.g = 1) FROM w", "w"),
+        ("SELECT (SELECT s2.u.g FROM s.u) FROM s2.u", "u"),
+        ("SELECT (SELECT 1 FROM unnest(ARRAY[1])) FROM s.unnest WHERE s.unnest.g = 1", "unnest"),
+    ],
+)
+def test_the_refusal_names_the_table_another_item_takes(sql: str, name: str) -> None:
+    with pytest.raises(UnsupportedMaterializedViewError) as refusal:
+        qualify_pg_query(sql, _SOURCES)
+    assert f"is also named '{name}': maintenance code" in str(refusal.value)
+    assert "{" not in str(refusal.value)
 
 
 # Nothing but the table itself is named like it: only the schema is dropped.
@@ -1135,6 +1164,9 @@ def test_pg_schema_qualified_columns_are_refused_or_match_the_view(pg: _Pg) -> N
         _run(conn, written.format(s=""))  # the case must be a valid view
         conn.commit()
         refusal = _try_register(pg, conn, f"sh{n}", written.format(s=""))
+        if inner == "unicode_alias" and not _SQLGLOT_READS_UNICODE_IDENTIFIERS:
+            assert _UNICODE_REFUSAL in refusal, (case, refusal)  # The remedied text has it too.
+            continue
         if inner in _NOT_NAMED_T:
             assert not refusal, (case, refusal)
             registered.append((case, f"mv_env.sh{n}", written.format(s="mv_env.")))
@@ -1149,6 +1181,125 @@ def test_pg_schema_qualified_columns_are_refused_or_match_the_view(pg: _Pg) -> N
     # A few shapes are refused for reasons of their own even without the column.
     assert len(remedied_refused) <= 3, remedied_refused
     _write_and_compare(pg, registered)
+
+
+# --- U&"..." identifiers -----------------------------------------------------
+
+# As written, and with each identifier written as an ordinary quoted one.
+_UNICODE_VIEWS = [
+    ('SELECT id, U&"\\0067" AS x FROM t', 'SELECT id, "g" AS x FROM t'),
+    ('SELECT id, v + u&"\\0067" AS x FROM t', 'SELECT id, v + "g" AS x FROM t'),
+    ('SELECT id FROM t WHERE (U&"\\0067")::int = 1', 'SELECT id FROM t WHERE ("g")::int = 1'),
+    ('SELECT t.id, U&"\\0074".g AS x FROM t', 'SELECT t.id, "t".g AS x FROM t'),
+    ('SELECT DISTINCT U&"d\\0067" AS x FROM t', 'SELECT DISTINCT "dg" AS x FROM t'),
+    ('SELECT id, U&"\\0067" FROM t', 'SELECT id, "g" FROM t'),
+]
+
+
+def _refusal_of(parse: Any) -> str:
+    try:
+        parse()
+    except UnsupportedMaterializedViewError as exc:
+        return str(exc)
+    return ""
+
+
+@pytest.mark.parametrize("tokenizer", ["installed", "without U& support"])
+@pytest.mark.parametrize(
+    # UESCAPE is not maintained by any sqlglot yet (TODO.md), so it is not among the native cases.
+    "view", [written for written, _plain in _UNICODE_VIEWS] + ['SELECT U&"d!0067" UESCAPE \'!\' AS x FROM t']
+)
+def test_pg_unicode_identifiers_are_read_or_refused(view: str, tokenizer: str, monkeypatch: Any) -> None:
+    """A sqlglot that reads ``U&"x"`` as ``u & "x"`` would maintain another
+    query: refused, naming what was written and how to write it instead."""
+    reads = _SQLGLOT_READS_UNICODE_IDENTIFIERS
+    if tokenizer == "without U& support":
+        # sqlglot's generic tokenizer keeps U, & and the identifier apart in every version.
+        monkeypatch.setattr(
+            sqlglot, "tokenize", lambda sql, read=None, **_: sqlglot.tokens.Tokenizer(dialect=read).tokenize(sql)
+        )
+        reads = False
+    refusals = [
+        _refusal_of(lambda: parse_view_definitions(f"CREATE VIEW mv AS {view}", dialect=Dialect.POSTGRES)),
+        _refusal_of(
+            lambda: parse_view_definitions(
+                "CREATE VIEW mv AS SELECT id FROM t", indexes=['U&"\\0069d"'], dialect=Dialect.POSTGRES
+            )
+        ),
+        _refusal_of(
+            lambda: parse_table_schema(
+                'CREATE TABLE t (id int, g int, h int GENERATED ALWAYS AS (U&"\\0067") STORED)',
+                dialect=Dialect.POSTGRES,
+            )
+        ),
+    ]
+    if reads:
+        assert not any(_UNICODE_REFUSAL in r for r in refusals), refusals
+    else:
+        for refusal in refusals:
+            assert _UNICODE_REFUSAL in refusal and "ordinary quoted identifier" in refusal, refusals
+
+
+@pytest.mark.parametrize(
+    "view,dialect",
+    [
+        # Spaced, it is a bitwise AND in every engine; MySQL has no U& identifiers.
+        ('SELECT u & "g" AS x, u& "g" AS y, u &"g" AS z FROM t', Dialect.POSTGRES),
+        ('SELECT u&"g" AS x FROM t', Dialect.MYSQL),
+        ('SELECT u&"g" AS x FROM t', Dialect.SQLITE),
+        # In a literal or a comment, and U&'...' literals (sqlglot reads those).
+        ("""SELECT 'U&"g"' AS x, U&'d\\0061t' AS y /* U&"g" */ FROM t -- U&"g\"""", Dialect.POSTGRES),
+    ],
+)
+def test_text_that_is_no_unicode_identifier_is_not_refused_as_one(view: str, dialect: Dialect) -> None:
+    assert parse_view_definitions(f"CREATE VIEW mv AS {view}", dialect=dialect)
+
+
+@needs_pg
+def test_pg_unicode_identifier_views_are_refused_or_match_the_view(pg: _Pg) -> None:
+    """Tables that also have the columns a misreading would name (``u``,
+    ``"\\0067"``, ``"\\0074"``): what is registered matches the live view, and
+    so does the view written as the refusal advises."""
+    _run(
+        pg.admin,
+        'CREATE TABLE mv_env.t (id int PRIMARY KEY, g int NOT NULL, dg int NOT NULL DEFAULT 4, '
+        'u int NOT NULL DEFAULT 3, "\\0067" int NOT NULL DEFAULT 5, "\\0074" int DEFAULT 1, '
+        '"d!0067" int DEFAULT 2, v int NOT NULL DEFAULT 0);'
+        "INSERT INTO mv_env.t (id, g, v) VALUES (1, 1, 5), (2, 2, 9)",
+    )
+    conn = pg.connect(path="mv_env")
+    registered = []
+    for n, (written, plain) in enumerate(_UNICODE_VIEWS):
+        _run(conn, written)  # a valid view
+        conn.commit()
+        refusal = _try_register(pg, conn, f"uni{n}", written)
+        if _SQLGLOT_READS_UNICODE_IDENTIFIERS:
+            assert not refusal, (written, refusal)
+            registered.append((f"uni{n}", written))
+            continue
+        assert _UNICODE_REFUSAL in refusal, (written, refusal)
+        remedy_refusal = _try_register(pg, conn, f"plain{n}", plain)
+        assert not remedy_refusal, (plain, remedy_refusal)
+        registered.append((f"plain{n}", written))
+
+    def check(stage: str) -> None:
+        for name, live in registered:
+            got = _run(pg.admin, f"SELECT * FROM mv_env.{name}")
+            want = _run(conn, live)
+            conn.commit()
+            assert _bag(got) == _bag(want), f"{stage}: {live}: materialized {got} != live {want}"
+
+    check("populated")
+    for stmt in (
+        "INSERT INTO t (id, g, v) VALUES (3, 1, 4)",
+        "UPDATE t SET g = g + 10 WHERE id = 1",
+        "UPDATE t SET dg = 8, g = 1 WHERE id = 2",
+        "UPDATE t SET v = 20 WHERE id = 3",
+        "DELETE FROM t WHERE id = 2",
+    ):
+        _run(conn, stmt)
+        conn.commit()
+        check(stmt)
 
 
 _REVIEW_REPROS = [
