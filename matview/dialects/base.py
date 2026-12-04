@@ -1737,7 +1737,8 @@ class DialectBaseMixin(MixinHost):
         set-operation-level ``ORDER BY``/``LIMIT`` outside the arm parentheses.
         MySQL 8.0.19+ ``TABLE tbl`` set-operation arms are rewritten to
         ``(SELECT * FROM tbl LOCK IN SHARE MODE)``. Scopes with no ``FROM``,
-        unquoted pure ``FROM DUAL``, ``JSON_TABLE(...)`` (MySQL 8.4 error 3569),
+        unquoted pure ``FROM DUAL``, ``JSON_TABLE(...)`` even inside a parenthesized
+        join (MySQL 8.4 error 3569),
         existing or enclosing set-operation locking clauses, ``INTO``, or
         references to ``self.watermark_catalog_table`` are left unmodified.
         """
@@ -1855,6 +1856,25 @@ class DialectBaseMixin(MixinHost):
                     return False
             return True
 
+        def _is_json_table_call(pos: int) -> bool:
+            """An unquoted ``JSON_TABLE(...)`` call, not a quoted `json_table`
+            table, alias or column name."""
+            return (
+                sql[toks[pos].start : toks[pos].end + 1].upper() == "JSON_TABLE"
+                and pos + 1 < n
+                and toks[pos + 1].token_type == SQLGlotTokenType.L_PAREN
+                and (pos == 0 or toks[pos - 1].token_type not in (SQLGlotTokenType.DOT, SQLGlotTokenType.ALIAS))
+            )
+
+        def _in_block(pos: int, block_d: int) -> bool:
+            """No subquery starts between ``pos`` and the query block at ``block_d``."""
+            p = enclosing_open[pos]
+            while p >= 0 and depths[p] >= block_d:
+                if toks[p + 1].token_type in (SQLGlotTokenType.SELECT, SQLGlotTokenType.WITH):
+                    return False
+                p = enclosing_open[p]
+            return True
+
         # Collect (start_offset, end_offset, sort_key, replacement_text) edits; apply back-to-front.
         edits: List[Tuple[int, int, int, str]] = []
         for i, tk in enumerate(toks):
@@ -1952,6 +1972,9 @@ class DialectBaseMixin(MixinHost):
                 if depths[j] < d:
                     break
                 if depths[j] > d:
+                    # A parenthesized join belongs to this query block.
+                    if in_from_clause and _is_json_table_call(j) and _in_block(j, d):
+                        has_json_table = True
                     j += 1
                     continue
                 tt = toks[j].token_type
@@ -1972,18 +1995,7 @@ class DialectBaseMixin(MixinHost):
                 if in_from_clause:
                     if tt in (SQLGlotTokenType.JOIN, SQLGlotTokenType.COMMA):
                         has_join_or_comma = True
-                    # Only treat unquoted JSON_TABLE(...) function call as a JSON_TABLE
-                    # source (not quoted `json_table` table/alias/column names).
-                    if (
-                        raw_tok_up == "JSON_TABLE"
-                        and j + 1 < n
-                        and toks[j + 1].token_type == SQLGlotTokenType.L_PAREN
-                        and (
-                            j == 0
-                            or toks[j - 1].token_type
-                            not in (SQLGlotTokenType.DOT, SQLGlotTokenType.ALIAS)
-                        )
-                    ):
+                    if _is_json_table_call(j):
                         has_json_table = True
                     # Only treat unquoted bare DUAL (not `dual` or schema.dual) as dummy DUAL.
                     if (

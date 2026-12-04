@@ -18,7 +18,7 @@ import threading
 import time
 import warnings
 from collections import Counter
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -199,6 +199,7 @@ class _My(_Engine):
         self.run(f"CREATE DATABASE {self.DB}")
         self.run(f"USE {self.DB}")
         self.writer = self.connect(self.DB)
+        self.mariadb = "MariaDB" in self.run("SELECT VERSION()")[0][0]
         self.setup()
 
     def connect(self, db: Optional[str]) -> Any:
@@ -358,44 +359,69 @@ UNCAPTURED_VIEWS = {
 }
 
 
-def _register_cases(env: _Engine) -> List[Tuple[str, str]]:
+# Views registered in one database. A table's triggers grow with the views over it,
+# and MySQL keeps a compiled copy of them for every open instance of the table, so
+# its memory grows with the square of this.
+VIEWS_PER_DATABASE = 6
+# ``(name, body, the engines that refuse it)``.
+CASES: List[Tuple[str, str, str]] = [
+    *((f"m_{case}", body, "") for case, body in PAREN_VIEWS.items()),
+    *((f"c_{case}", body, refusing) for case, (body, refusing) in CAPTURE_VIEWS.items()),
+    *((f"n_{case}", body, "") for case, body in UNCAPTURED_VIEWS.items()),
+]
+CHUNKS = [CASES[i : i + VIEWS_PER_DATABASE] for i in range(0, len(CASES), VIEWS_PER_DATABASE)]
+
+
+def _register_cases(env: _Engine, cases: Sequence[Tuple[str, str, str]]) -> List[Tuple[str, str]]:
     registered = []
-    for case, body in PAREN_VIEWS.items():
-        assert env.register(f"m_{case}", body) == "", case
-        registered.append((f"m_{case}", body))
-    for case, (body, refusing) in CAPTURE_VIEWS.items():
-        env.run(body.format(s=env.schema))  # A valid view of the engine.
-        refusal = env.register(f"c_{case}", body.format(s=env.schema))
+    for name, template, refusing in cases:
+        body = template.format(s=env.schema)
+        env.run(body)  # A valid view of the engine.
+        refusal = env.register(name, body)
         if refusing in ("all", env.dialect.value):
-            assert CAPTURE in refusal and "pv_src" in refusal, (case, refusal)
+            assert CAPTURE in refusal and "pv_src" in refusal, (name, refusal)
         else:
-            assert refusal == "", (case, refusal)
-            registered.append((f"c_{case}", body.format(s=env.schema)))
-    for case, body in UNCAPTURED_VIEWS.items():
-        assert env.register(f"n_{case}", body.format(s=env.schema)) == "", case
-        registered.append((f"n_{case}", body.format(s=env.schema)))
+            assert refusal == "", (name, refusal)
+            registered.append((name, body))
     return registered
 
 
-def test_sqlite_from_shape_cases_match_the_view(lite: _Sqlite) -> None:
-    _write_and_compare(lite, _register_cases(lite))
+@pytest.mark.parametrize("cases", CHUNKS)
+def test_sqlite_from_shape_cases_match_the_view(lite: _Sqlite, cases: List[Tuple[str, str, str]]) -> None:
+    _write_and_compare(lite, _register_cases(lite, cases))
 
 
 @needs_pg
-def test_pg_from_shape_cases_match_the_view(pg: _Pg) -> None:
-    _write_and_compare(pg, _register_cases(pg))
+@pytest.mark.parametrize("cases", CHUNKS)
+def test_pg_from_shape_cases_match_the_view(pg: _Pg, cases: List[Tuple[str, str, str]]) -> None:
+    _write_and_compare(pg, _register_cases(pg, cases))
 
 
 @needs_my
-def test_mysql_from_shape_cases_match_the_view(my: _My) -> None:
-    registered = _register_cases(my)
-    # As typed: the refresh runs on writes to what only JSON_TABLE's argument reads.
-    body = (
-        "SELECT x.id, CAST(j.n AS SIGNED) AS n FROM x CROSS JOIN "
-        "JSON_TABLE((SELECT JSON_ARRAYAGG(g) FROM v), '$[*]' COLUMNS (n INT PATH '$')) AS j"
-    )
-    assert my.register("m_json_table", body) == ""
-    _write_and_compare(my, [*registered, ("m_json_table", body)])
+@pytest.mark.parametrize("cases", CHUNKS)
+def test_mysql_from_shape_cases_match_the_view(my: _My, cases: List[Tuple[str, str, str]]) -> None:
+    _write_and_compare(my, _register_cases(my, cases))
+
+
+@needs_my
+def test_mysql_json_table_views_match_the_view(my: _My) -> None:
+    registered = []
+    table = "JSON_TABLE({}, '$[*]' COLUMNS (n INT PATH '$')) AS j"
+    constants = table.format("'[1, 2]'")
+    bodies = {
+        # MySQL cannot lock a query block that reads JSON_TABLE (error 3569),
+        # also when it sits inside a parenthesized join.
+        "json_beside": f"SELECT x.id, CAST(j.n AS SIGNED) AS n FROM x JOIN {constants} ON CAST(j.n AS SIGNED) = x.g",
+        "json_in_parentheses": f"SELECT x.id, v.w FROM x JOIN (v JOIN {constants} ON CAST(j.n AS SIGNED) = v.g) ON v.g = x.g",
+        "json_nested": f"SELECT x.id, (SELECT COUNT(*) FROM ((v JOIN {constants} ON CAST(j.n AS SIGNED) = v.g)) WHERE v.g = x.g) AS c FROM x",
+    }
+    if my.mariadb:  # MySQL takes no subquery as JSON_TABLE's argument.
+        # As typed: the refresh runs on writes to what only the argument reads.
+        bodies["json_argument"] = f"SELECT x.id, CAST(j.n AS SIGNED) AS n FROM x CROSS JOIN {table.format('(SELECT JSON_ARRAYAGG(g) FROM v)')}"
+    for name, body in bodies.items():
+        assert my.register(f"m_{name}", body) == "", name
+        registered.append((f"m_{name}", body))
+    _write_and_compare(my, registered)
 
 
 # --- Functions in FROM ---------------------------------------------------------
@@ -630,21 +656,19 @@ _PRODUCTIONS = {
 }
 
 
-# Random views come in shards, each in its own database: the triggers of a table
-# grow with the views over it (and MySQL's memory with them), and the shards run
-# in parallel.
+# Random views come in shards, each in databases of its own, that run in parallel.
 SHARDS = range(4)
 
 
-def _random_views(env: _Engine, shard: int, count: int) -> List[Tuple[str, str]]:
-    """``count`` views of the shard's seeds that the engine accepts, the shapes in
-    turn: each is refused exactly when a capture demands it, the rest registered."""
+def _random_views(env: _Engine, first_seed: int, count: int, seen: Counter) -> List[Tuple[str, str]]:
+    """``count`` views from ``first_seed`` on that the engine accepts, the shapes
+    in turn: each is refused exactly when a capture demands it, the rest
+    registered. Counts the productions they used into ``seen``."""
     registered: List[Tuple[str, str]] = []
-    seen: Counter = Counter()
     refused = 0
-    for seed in range(1000 * shard, 1000 * shard + 4 * count):
+    for seed in range(first_seed, first_seed + 6 * count):
         gen = _Nesting(random.Random(seed), env.dialect, env.schema)
-        shape = _Nesting.SHAPES[(len(registered) + refused) % len(_Nesting.SHAPES)]
+        shape = _Nesting.SHAPES[sum(seen[s] for s in _Nesting.SHAPES) % len(_Nesting.SHAPES)]
         sql = gen.view(shape)
         if not gen.reads_a_table(sql):
             continue
@@ -661,32 +685,43 @@ def _random_views(env: _Engine, shard: int, count: int) -> List[Tuple[str, str]]
             assert refusal == "", (seed, sql, refusal)
             registered.append((f"r{seed}", sql))
         if len(registered) + refused == count:
-            break
-    assert len(registered) + refused == count, (shard, len(registered), refused)
+            return registered
+    raise AssertionError((first_seed, len(registered), refused))
+
+
+def _random_shard(connect: Callable[[], _Engine], shard: int, databases: int, count: int) -> None:
+    seen: Counter = Counter()
     expected = set(_PRODUCTIONS)
-    if env.dialect == Dialect.POSTGRES:
-        expected |= {"lateral", "unaliased_function"}
-    if env.dialect == Dialect.SQLITE:
-        expected |= {"unaliased_function"}
+    for part in range(databases):
+        env = connect()
+        try:
+            if env.dialect == Dialect.POSTGRES:
+                expected |= {"lateral", "unaliased_function"}
+            if env.dialect == Dialect.SQLITE:
+                expected |= {"unaliased_function"}
+            if isinstance(env, _My) and not env.mariadb:
+                expected -= {"function_reads_a_table"}  # No subquery as JSON_TABLE's argument.
+            _write_and_compare(env, _random_views(env, 1000 * shard + 500 * part, count, seen))
+        finally:
+            env.close()
     assert expected <= set(seen), expected - set(seen)
-    return registered
 
 
 @pytest.mark.parametrize("shard", SHARDS)
-def test_sqlite_random_nestings_match_the_view(lite: _Sqlite, shard: int) -> None:
-    _write_and_compare(lite, _random_views(lite, shard, 40))
+def test_sqlite_random_nestings_match_the_view(shard: int) -> None:
+    _random_shard(_Sqlite, shard, databases=1, count=40)
 
 
 @needs_pg
 @pytest.mark.parametrize("shard", SHARDS)
-def test_pg_random_nestings_match_the_view(pg: _Pg, shard: int) -> None:
-    _write_and_compare(pg, _random_views(pg, shard, 24))
+def test_pg_random_nestings_match_the_view(shard: int) -> None:
+    _random_shard(_Pg, shard, databases=1, count=24)
 
 
 @needs_my
 @pytest.mark.parametrize("shard", SHARDS)
-def test_mysql_random_nestings_match_the_view(my: _My, shard: int) -> None:
-    _write_and_compare(my, _random_views(my, shard, 24))
+def test_mysql_random_nestings_match_the_view(shard: int) -> None:
+    _random_shard(_My, shard, databases=2, count=VIEWS_PER_DATABASE)
 
 
 _ROW = st.tuples(st.sampled_from(TABLES), st.integers(1, 8), st.integers(1, 4), st.integers(0, 9))
