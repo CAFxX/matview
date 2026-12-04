@@ -25,10 +25,11 @@ words.
 
 from __future__ import annotations
 
+import hashlib
 import string
 from dataclasses import replace
 from functools import lru_cache
-from typing import AbstractSet, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -202,6 +203,164 @@ def _located(text: str, ident: sqlglot_exp.Identifier, offset: int) -> Tuple[int
     return start, end + 1
 
 
+# --- Schema-qualified columns --------------------------------------------------
+#
+# A column written ``schema.table.column`` loses its schema in generated code,
+# which reads the same columns from relations of that name that live in no
+# schema (transition tables, staged rows). Dropping it must not change which
+# relation the column names: PostgreSQL finds ``schema.table`` past any inner
+# item that merely exposes the name ``table`` (an alias, a CTE or derived table,
+# a function), while ``table`` alone stops at the first one. Such items are
+# given another alias, in their declaration and in every reference to them.
+
+
+def _from_members(item: sqlglot_exp.Expr) -> Iterator[sqlglot_exp.Expr]:
+    """The items ``item`` of a ``FROM`` list puts in scope: itself, or the
+    members of a parenthesized join without an alias."""
+    inner = item
+    while isinstance(inner, sqlglot_exp.Subquery) and inner.args.get("alias") is None:
+        inner = inner.this
+    if inner is not item and not isinstance(inner, (sqlglot_exp.Table, sqlglot_exp.Subquery)):
+        return  # A derived table without an alias exposes no name.
+    yield inner
+    for join in inner.args.get("joins") or () if isinstance(inner, sqlglot_exp.Table) else ():
+        yield from _from_members(join.this)
+
+
+def _exposed_name(item: sqlglot_exp.Expr) -> Optional[str]:
+    """The name a column qualifier finds ``item`` of a ``FROM`` list by."""
+    alias = item.args.get("alias")
+    if isinstance(alias, sqlglot_exp.TableAlias) and isinstance(alias.this, sqlglot_exp.Identifier):
+        return relation_name(alias.this, Dialect.POSTGRES)
+    if isinstance(item, sqlglot_exp.Table) and isinstance(item.this, sqlglot_exp.Identifier):
+        return relation_name(item.this, Dialect.POSTGRES)
+    function = item.this if isinstance(item, (sqlglot_exp.Table, sqlglot_exp.Lateral)) else item
+    if isinstance(function, (sqlglot_exp.Func, sqlglot_exp.Unnest)):
+        # A function without an alias is known by its own name.
+        return function.sql(dialect="postgres").partition("(")[0].strip().lower()
+    return None
+
+
+def _items_named(ref: sqlglot_exp.Expr, name: str) -> Iterator[sqlglot_exp.Expr]:
+    """The ``FROM`` items exposing ``name`` that the column ``ref`` can see,
+    those of the innermost query first."""
+    below, child, node = ref, ref, ref.parent
+    while node is not None:
+        if isinstance(node, sqlglot_exp.Table) and isinstance(child, sqlglot_exp.Join):
+            # An ON clause inside a parenthesized join sees the members up to its own.
+            joins = list(node.args.get("joins") or ())
+            at = next(i for i, j in enumerate(joins) if j is child) + 1
+            members = [node, *(m for j in joins[:at] for m in _from_members(j.this))]
+            yield from (m for m in members if _exposed_name(m) == name)
+        elif isinstance(node, sqlglot_exp.Select):
+            source = node.args.get("from_", node.args.get("from"))
+            joins = list(node.args.get("joins") or ())
+            items = [source.this] if isinstance(source, sqlglot_exp.From) else []
+            items += [j.this for j in joins]
+            if isinstance(child, (sqlglot_exp.With, sqlglot_exp.From)):
+                items = []
+            elif isinstance(child, sqlglot_exp.Join):
+                at = next(i for i, j in enumerate(joins) if j is child) + 1
+                body = below
+                while isinstance(body, sqlglot_exp.Subquery):
+                    body = body.this
+                if below.arg_key == "on" or isinstance(body, sqlglot_exp.Table):
+                    items = items[: at + 1]
+                elif isinstance(below, sqlglot_exp.Subquery):
+                    items = []  # A derived table sees no sibling.
+                else:
+                    items = items[:at]  # LATERAL and functions see earlier ones.
+            for item in items:
+                for member in _from_members(item):
+                    if _exposed_name(member) == name:
+                        yield member
+        below, child, node = child, node, node.parent
+
+
+def _is_relation(
+    item: sqlglot_exp.Expr, schema: str, name: str, source_schemas: Mapping[str, str], outer_ctes: AbstractSet[str]
+) -> bool:
+    """Whether ``item``, which exposes ``name``, is the table ``schema.name``
+    itself, without an alias."""
+    if not isinstance(item, sqlglot_exp.Table) or item.args.get("alias") is not None:
+        return False
+    if not isinstance(item.this, sqlglot_exp.Identifier):
+        return False
+    db = item.args.get("db")
+    if db is not None:
+        return relation_name(db, Dialect.POSTGRES) == schema
+    if name in outer_ctes or name in _visible_ctes(item, Dialect.POSTGRES):
+        return False
+    return source_schemas.get(name, schema) == schema
+
+
+def _inner_alias(name: str) -> str:
+    alias = f"mv_inner_{name}"
+    if len(alias.encode()) > 63:  # NAMEDATALEN - 1
+        alias = f"mv_inner_{hashlib.sha256(name.encode()).hexdigest()[:32]}"
+    return alias
+
+
+def _unshadow_edits(
+    root: sqlglot_exp.Expr,
+    text: str,
+    offset: int,
+    source_schemas: Mapping[str, str],
+    outer_ctes: AbstractSet[str],
+) -> List[Tuple[int, int, str]]:
+    """Edits of ``text`` that rename every ``FROM`` item standing between a
+    schema-qualified column of ``root`` and the relation it names."""
+    renamed: Dict[int, Tuple[sqlglot_exp.Expr, str]] = {}
+    for column in root.find_all(sqlglot_exp.Column):
+        db, tbl = column.args.get("db"), column.args.get("table")
+        if not isinstance(db, sqlglot_exp.Identifier) or not isinstance(tbl, sqlglot_exp.Identifier):
+            continue
+        name, schema = relation_name(tbl, Dialect.POSTGRES), relation_name(db, Dialect.POSTGRES)
+        for item in _items_named(column, name):
+            if _is_relation(item, schema, name, source_schemas, outer_ctes):
+                break
+            renamed[id(item)] = (item, name)
+    if not renamed:
+        return []
+    names = {name for _item, name in renamed.values()}
+    taken = {relation_name(i, Dialect.POSTGRES) for i in root.find_all(sqlglot_exp.Identifier)}
+
+    def refuse(name: str, why: str) -> UnsupportedMaterializedViewError:
+        return UnsupportedMaterializedViewError(
+            f"A column is written schema-qualified past an inner FROM item that also exposes the name "
+            f"'{name}', and that item cannot be renamed for maintenance ({why}). Give the inner item "
+            f"an alias of its own (e.g. AS {name}_inner) and use it in its references."
+        )
+
+    edits: List[Tuple[int, int, str]] = []
+    for item, name in renamed.values():
+        new = _inner_alias(name)
+        if new in taken:
+            raise refuse(name, f"the query already uses the name {new}")
+        quoted = '"' + new.replace('"', '""') + '"'
+        alias = item.args.get("alias")
+        if isinstance(alias, sqlglot_exp.TableAlias) and isinstance(alias.this, sqlglot_exp.Identifier):
+            edits.append((*_located(text, alias.this, offset), quoted))
+        elif isinstance(item, sqlglot_exp.Table) and isinstance(item.this, sqlglot_exp.Identifier) and not item.db:
+            end = _located(text, item.this, offset)[1]
+            edits.append((end, end, f" AS {quoted}"))
+        else:
+            raise refuse(name, "it has no alias to change")
+    for column in root.find_all(sqlglot_exp.Column):
+        tbl = column.args.get("table")
+        if tbl is None:
+            if isinstance(column.this, sqlglot_exp.Identifier) and relation_name(column.this, Dialect.POSTGRES) in names:
+                name = relation_name(column.this, Dialect.POSTGRES)
+                raise refuse(name, f"the bare word {name} may stand for its whole row")
+            continue
+        if column.args.get("db") is not None or not isinstance(tbl, sqlglot_exp.Identifier):
+            continue
+        name = relation_name(tbl, Dialect.POSTGRES)
+        if name in names and id(next(_items_named(column, name), None)) in renamed:
+            edits.append((*_located(text, tbl, offset), '"' + _inner_alias(name).replace('"', '""') + '"'))
+    return edits
+
+
 def _qualify_relations(
     sql: str, source_schemas: Mapping[str, str], outer_ctes: AbstractSet[str], prefix: str = ""
 ) -> str:
@@ -209,11 +368,8 @@ def _qualify_relations(
     (``{name: schema}``) prefixed with its schema, at the position sqlglot
     recorded for the name.
 
-    A column written ``schema.table.column`` loses its schema: the relation is
-    exposed under its bare name (PostgreSQL does not allow two same-named
-    relations without aliases in one FROM), and generated code reads the same
-    columns from relations of that name that live in no schema (transition
-    tables, staged rows)."""
+    A column written ``[database.]schema.table.column`` is left with the table
+    name only, after renaming whatever would capture it (see above)."""
     text = prefix + sql
     root = _ast_root(text, Dialect.POSTGRES)
     edits: List[Tuple[int, int, str]] = []
@@ -223,16 +379,13 @@ def _qualify_relations(
             continue
         at, _ = _located(text, ident, len(prefix))
         edits.append((at, at, '"' + schema.replace('"', '""') + '".'))
+    edits += _unshadow_edits(root, text, len(prefix), source_schemas, outer_ctes)
     for column in root.find_all(sqlglot_exp.Column):
         db, tbl = column.args.get("db"), column.args.get("table")
-        if (
-            isinstance(db, sqlglot_exp.Identifier)
-            and isinstance(tbl, sqlglot_exp.Identifier)
-            and column.args.get("catalog") is None
-        ):
-            db_at, _ = _located(text, db, len(prefix))
-            tbl_at, _ = _located(text, tbl, len(prefix))
-            edits.append((db_at, tbl_at, ""))
+        if isinstance(db, sqlglot_exp.Identifier) and isinstance(tbl, sqlglot_exp.Identifier):
+            catalog = column.args.get("catalog")
+            first = catalog if isinstance(catalog, sqlglot_exp.Identifier) else db
+            edits.append((_located(text, first, len(prefix))[0], _located(text, tbl, len(prefix))[0], ""))
     out = sql
     for start, end, new in sorted(edits, reverse=True):
         out = out[: start - len(prefix)] + new + out[end - len(prefix) :]
@@ -275,6 +428,8 @@ def qualify_pg_view_sources(view: ViewSpec, source_schemas: Mapping[str, str]) -
     sources = tuple(sorted(source_schemas.items()))
     try:
         raw = _qualify_query(view.raw_select_sql, sources) if view.raw_select_sql else view.raw_select_sql
+    except UnsupportedMaterializedViewError as exc:
+        raise UnsupportedMaterializedViewError(f"View '{view.view_name}': {exc}") from exc
     except (sqlglot.errors.SqlglotError, ValueError) as exc:
         # Fail closed: maintenance must not read a table the view did not.
         raise UnsupportedMaterializedViewError(
