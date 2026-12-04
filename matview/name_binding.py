@@ -400,6 +400,29 @@ def refuse_captured_view_columns(
     _refuse_shadowed_qualified_columns(root, sql, sources, columns=columns, dialect=dialect)
 
 
+def cte_reads_own_name(cte: sqlglot_exp.CTE, dialect: Dialect) -> bool:
+    """Whether the body of ``cte`` reads its own name, unqualified and not
+    hidden by a ``WITH`` inside the body."""
+    own = _cte_name(cte, dialect)
+    if own is None:
+        return False
+    for table in cte.this.find_all(sqlglot_exp.Table):
+        ident = table.this
+        if not isinstance(ident, sqlglot_exp.Identifier) or table.args.get("db") is not None:
+            continue
+        if relation_name(ident, dialect).lower() != own.lower():
+            continue
+        node = table.parent
+        while node is not None and node is not cte:
+            nested = _with_of(node)
+            if nested is not None and own in {_cte_name(m, dialect) for m in nested.expressions}:
+                break
+            node = node.parent
+        else:
+            return True
+    return False
+
+
 def _referenced_names(body: sqlglot_exp.Expr, dialect: Dialect) -> Set[str]:
     """Lower-cased names of the unqualified relations ``body`` reads, SQLite's
     ``x IN table`` included."""

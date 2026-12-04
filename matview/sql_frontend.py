@@ -3552,7 +3552,7 @@ def inline_plain_views(
         return select_sql, ()
 
     # name_binding reads this module's tokenizer, so it is imported here.
-    from .name_binding import hidden_by_ctes, refuse_captured_view_columns, rename_ctes
+    from .name_binding import cte_reads_own_name, hidden_by_ctes, refuse_captured_view_columns, rename_ctes
 
     sg_d = _sqlglot_dialect(dialect)
     try:
@@ -3758,6 +3758,16 @@ def inline_plain_views(
                             inner_ctes.add(cte.alias.lower())
                 for cte in with_node.expressions:
                     if isinstance(cte, sqlglot_exp.CTE):
+                        if (
+                            dialect == Dialect.SQLITE
+                            and not with_node.args.get("recursive")
+                            and cte.alias.lower() in pv_map
+                            and cte_reads_own_name(cte, dialect)
+                        ):
+                            raise UnsupportedMaterializedViewError(
+                                f"CTE {cte.alias!r} reads its own name, which SQLite rejects (circular "
+                                "reference) also when a plain view has that name. Rename the CTE."
+                            )
                         if isinstance(cte.this, sqlglot_exp.Expr):
                             _walk(cte.this, frozenset(inner_ctes), active_stack)
                         if not is_rec and cte.alias:
