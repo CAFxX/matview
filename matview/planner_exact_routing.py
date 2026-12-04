@@ -1335,8 +1335,6 @@ def _pg_drop_typmod(type_sql: str) -> str:
 
 
 def _is_star_item(node: Optional[sqlglot_exp.Expr]) -> bool:
-    while isinstance(node, sqlglot_exp.Alias):
-        node = node.this
     return isinstance(node, sqlglot_exp.Star) or (
         isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star)
     )

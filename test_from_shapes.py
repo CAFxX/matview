@@ -29,6 +29,7 @@ from hypothesis import strategies as st
 from matview import MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
 from matview.engines import Dialect
 from matview.from_shapes import function_items, group_members, has_parenthesized_join, is_join_group, reads_from_function
+from matview.name_binding import qualify_pg_query, refuse_captured_view_columns
 from matview.sql_frontend import inline_plain_views, parse_view_definition
 
 PG_DSN = os.environ.get("POSTGRES_DSN")
@@ -345,6 +346,7 @@ CAPTURE_VIEWS = {
     # so there the view as written already means what inlining makes of it.
     "table_alias": ("SELECT {s}pv.id, (SELECT COUNT(*) FROM u AS pv WHERE pv.g = {s}pv.g) AS c FROM {s}pv", "postgres"),
     "unqualified_from": ("SELECT {s}pv.id, (SELECT COUNT(*) FROM u AS pv WHERE pv.g = {s}pv.g) AS c FROM pv", "postgres"),
+    "qualified_table_alias": ("SELECT {s}pv.id, (SELECT COUNT(*) FROM {s}u AS pv WHERE pv.g = {s}pv.g) AS c FROM {s}pv", "postgres"),
 }
 # The remedy the refusal names, and qualified columns nothing can capture.
 UNCAPTURED_VIEWS = {
@@ -356,6 +358,7 @@ UNCAPTURED_VIEWS = {
     "cte_hides_join": "WITH u AS (SELECT 2 AS g) SELECT p.id, u.g AS ug FROM pvp AS p CROSS JOIN u",
     "cte_body_reads_it": "WITH u AS (SELECT p.g FROM pvp AS p) SELECT q.id, u.g AS ug FROM pv AS q JOIN u ON u.g = q.g",
     "cte_reads_its_own_name": "WITH v AS (SELECT t.g FROM {s}v AS t) SELECT p.id AS i, c.g AS g FROM x AS p JOIN v AS c ON c.g = p.g",
+    "cte_named_as_the_view_it_reads": "WITH pv AS (SELECT t.g FROM {s}pv AS t) SELECT p.id AS i, c.g AS g FROM x AS p JOIN pv AS c ON c.g = p.g",
     # An earlier member reads the real table a later member is named like.
     "cte_earlier_reads_real": "WITH c AS (SELECT t.g FROM u AS t), u AS (SELECT 1 AS g) SELECT p.id AS i, c.g AS g FROM x AS p JOIN c ON c.g = p.g JOIN u ON u.g <= c.g",
     "qualified_beside_a_cte": "WITH u AS (SELECT 1 AS g) SELECT t.id AS i, c.g AS g FROM {s}u AS t JOIN u AS c ON c.g = t.g",
@@ -574,6 +577,33 @@ def test_pg_writers_of_the_members_of_a_parenthesized_join_serialize(pg: _Pg) ->
 # --- Property: random nestings -------------------------------------------------
 
 
+def _parses(sql: str) -> bool:
+    try:
+        sqlglot.parse_one(sql, read="postgres")
+    except sqlglot.errors.ParseError:
+        return False
+    return True
+
+
+# The oldest supported sqlglot cannot read a parenthesized join that ``unnest`` leads.
+LEADING_UNNEST = "SELECT x.id AS i, a.g AS g FROM (unnest(ARRAY[1, 2]) AS a(g) JOIN x ON x.g = a.g)"
+LEADING_UNNEST_PARSES = _parses(LEADING_UNNEST)
+
+
+@needs_pg
+def test_pg_a_parenthesized_join_led_by_unnest_matches_or_fails_to_parse(pg: _Pg) -> None:
+    remedy = "SELECT x.id AS i, a.g AS g FROM x JOIN unnest(ARRAY[1, 2]) AS a(g) ON x.g = a.g"
+    views = [("remedy", remedy)]
+    if LEADING_UNNEST_PARSES:
+        views.append(("led_by_unnest", LEADING_UNNEST))
+    else:
+        with pytest.raises(sqlglot.errors.ParseError):
+            pg.register("led_by_unnest", LEADING_UNNEST)
+    for name, body in views:
+        assert pg.register(name, body) == "", name
+    _write_and_compare(pg, views)
+
+
 class _Nesting:
     """A random view over a random ``FROM`` tree. Every item exposes an ``id``
     and a ``g`` column expression. Productions are counted; ``capture`` is the
@@ -633,7 +663,7 @@ class _Nesting:
                 return call, "value", "value"
             a = self.alias("function")
             return f"{call} AS {a}", f"{a}.value", f"{a}.value"
-        name = self.r.choice(["generate_series", "unnest"])
+        name = self.r.choice(["generate_series", "unnest"] if LEADING_UNNEST_PARSES else ["generate_series"])
         if name == "generate_series":
             call = f"generate_series(1, {f'(SELECT count(*)::int FROM {table})' if reads else 3})"
         else:
@@ -905,17 +935,24 @@ def _offline(body: str, dialect: Dialect, **kwargs: Any) -> Any:
 
 
 @pytest.mark.parametrize(
-    "body",
+    "body, instances",
     [
-        "SELECT SUM(a.d) AS s FROM (a JOIN b ON a.g = b.g)",
-        "SELECT SUM(b.d) AS s FROM a JOIN (b CROSS JOIN b AS c) ON a.g = b.g",
-        "SELECT a.id, (SELECT SUM(b.d) FROM (b CROSS JOIN b AS c) WHERE b.g = a.g) AS s FROM a",
+        ("SELECT SUM(a.d) AS s FROM (a JOIN b ON a.g = b.g)", 2),
+        ("SELECT SUM(b.d) AS s FROM a JOIN (b CROSS JOIN b AS c) ON a.g = b.g", 3),
+        ("SELECT a.id, (SELECT SUM(b.d) FROM (b CROSS JOIN b AS c) WHERE b.g = a.g) AS s FROM a", 2),
+        ("WITH c AS (SELECT b.g FROM b) SELECT SUM(a.d) AS s FROM (a JOIN c ON a.g = c.g)", 2),
+        ("WITH c AS (SELECT a.g FROM a JOIN b ON a.g = b.g) SELECT SUM(a.d) AS s FROM (c JOIN a ON a.g = c.g)", 3),
+        ("WITH c AS (SELECT a.g, a.d FROM a) SELECT SUM(c.d) AS s FROM c", 1),
     ],
 )
-def test_mysql_float_sums_count_the_members_of_a_parenthesized_join(body: str) -> None:
-    """A refresh reading several table instances is plan dependent, parentheses or not."""
-    with pytest.raises(UnsupportedMaterializedViewError, match="FLOAT_PLAN_DEPENDENT"):
-        _offline(body, Dialect.MYSQL, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+def test_mysql_float_sums_count_the_table_instances_read(body: str, instances: int) -> None:
+    """A full refresh reading several table instances is plan dependent, parentheses or not."""
+    accepted = ["MYSQL_NO_TRUNCATE_TRIGGER", "FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
+    if instances == 1:
+        assert _offline(body, Dialect.MYSQL, accept_limitations=accepted)
+        return
+    with pytest.raises(UnsupportedMaterializedViewError, match=f"reads {instances} table instances"):
+        _offline(body, Dialect.MYSQL, accept_limitations=accepted)
 
 
 @pytest.mark.parametrize(
@@ -936,7 +973,7 @@ def test_pg_offline_function_views_need_types_the_text_fixes(body: str, refused:
 def test_pg_offline_function_views_compile_once_the_text_fixes_every_type() -> None:
     """The refusal's remedy: casts, and table columns qualified by their table."""
     plan = _offline(
-        "SELECT a.id, CAST(generate_series AS BIGINT) AS n, CAST(1 AS TEXT) AS t FROM a, generate_series(1, 2)",
+        "SELECT (a.id) AS id, CAST(generate_series AS BIGINT) AS n, CAST(1 AS TEXT) AS t FROM a, generate_series(1, 2)",
         Dialect.POSTGRES,
     )
     ddl = plan.backing_table_ddl.upper()
@@ -968,6 +1005,18 @@ def test_a_hiding_cte_is_renamed_and_keeps_its_name_as_alias(dialect: Dialect) -
     assert ("x_cte2", "x") in tables and ("x", "") in tables, out
 
 
+def test_a_cte_hiding_the_table_of_an_in_list_is_renamed() -> None:
+    """SQLite's ``x IN table`` in a plain view reads the table, not the CTE."""
+    out = _inline("WITH u AS (SELECT 1 AS g) SELECT pv.id FROM pv, u", Dialect.SQLITE, {"pv": "SELECT id FROM x WHERE g IN u"})
+    assert [c.alias for c in sqlglot.parse_one(out, read="sqlite").find_all(sqlglot.exp.CTE)] == ["u_cte"], out
+
+
+def test_a_query_that_does_not_parse_is_refused_or_reads_no_function() -> None:
+    assert not reads_from_function("SELECT (", Dialect.POSTGRES)
+    with pytest.raises(UnsupportedMaterializedViewError, match="could not be checked"):
+        refuse_captured_view_columns("SELECT (", Dialect.POSTGRES, "s")
+
+
 @pytest.mark.parametrize(
     "sql, views, why",
     [
@@ -989,6 +1038,4 @@ def test_a_hiding_cte_is_renamed_and_keeps_its_name_as_alias(dialect: Dialect) -
 def test_names_inlining_cannot_keep_are_refused(sql: str, views: Optional[Dict[str, str]], why: str) -> None:
     with pytest.raises(UnsupportedMaterializedViewError, match=why):
         compiled = _inline(sql, Dialect.SQLITE if " IN x" in sql else Dialect.POSTGRES, views)
-        from matview.name_binding import qualify_pg_query
-
         qualify_pg_query(compiled, {"u": "s", "x": "s"})

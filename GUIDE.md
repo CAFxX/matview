@@ -961,6 +961,10 @@ A function or join that only a condition reads (`WHERE`, `HAVING`, `ON`) has
 neither restriction. SQLite pragma table-valued functions (`pragma_*`) are
 refused: no table write reports what they read.
 
+The oldest supported sqlglot (30.32) fails to parse a parenthesized join that
+`unnest` leads, `FROM (unnest(..) AS a JOIN t ON ..)`: put another item first,
+drop the parentheses, or upgrade sqlglot.
+
 With sqlglot older than 30.34 a PostgreSQL `U&"..."` identifier is refused (that
 parser reads it as a bitwise AND): write it as an ordinary quoted identifier, or
 upgrade sqlglot.
