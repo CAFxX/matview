@@ -270,7 +270,7 @@ class DialectEmitMixin(MixinHost):
                 and not raw_plan.view_spec.group_by_cols
                 and not raw_plan.view_spec.has_top_level_distinct
             )
-            q_base_t = self._q(base_t)
+            q_base_t = self._q_source(base_t)
             q_pk_col = self._quote_pk_range_col(pk_col)
             q_table_ref = self._q(base_alias) if is_base_aliased else q_base_t
             q_cond_pk = f"{q_table_ref}.{q_pk_col}" if is_base_aliased else q_pk_col
@@ -931,7 +931,7 @@ class DialectEmitMixin(MixinHost):
         t_au_name = self._bounded_ident(f"{p}trg_", stem, "_au")
         t_bi_name = self._bounded_ident(f"{p}trg_", stem, "_bi")
         t_bu_name = self._bounded_ident(f"{p}trg_", stem, "_bu")
-        q_base_t = self._q(base_t)
+        q_base_t = self._q_source(base_t)
         ref_cols = self._referenced_columns_for_table(base_t)
         t_schema = self._schemas_lower.get(base_t.lower())
         schema_cols_by_lower = (

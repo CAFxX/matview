@@ -534,7 +534,7 @@ class Tier1SingleMixin(MixinHost):
         the alias in ``from_clause`` (``t AS a``) and returns ``a`` as
         ``table_ref`` so unqualified and alias-qualified expressions both resolve.
         """
-        q_base_t = self._q(self.view.base_table)
+        q_base_t = self._q_source(self.view.base_table)
         base_alias = (
             self.view.joins[0].alias
             if len(self.view.joins) == 1
@@ -2001,9 +2001,9 @@ class Tier1SingleMixin(MixinHost):
             else None
         )
         q_base_t = (
-            f"{self._q(self.view.base_table)} AS {self._q(base_alias)}"
+            f"{self._q_source(self.view.base_table)} AS {self._q(base_alias)}"
             if base_alias
-            else self._q(self.view.base_table)
+            else self._q_source(self.view.base_table)
         )
         pk_cols = self._tier1_pk_cols()
         work_items = self._working_select_items

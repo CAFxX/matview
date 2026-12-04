@@ -641,17 +641,18 @@ class MaterializedViewPlan:
         )
         bf_label = f"incremental (batch_size={eff_batch})" if use_inc else "full"
         eng_label = f" | Engine: {self.engine_version.label}" if self.engine_version else ""
+        c = _sql_comment_text
         lines: List[str] = [
             "-- =============================================================================",
-            f"-- Incremental Materialized View: {self.view_name} (logical: {self.logical_view_name})",
-            f"-- Backing Table: {self.backing_table_name}",
-            f"-- Base Tables: {', '.join(self.view_spec.referenced_tables)} | Dialect: {self.dialect.value}{eng_label} | Strategy: {self.strategy.value} | Backfill: {bf_label}",
+            f"-- Incremental Materialized View: {c(self.view_name)} (logical: {c(self.logical_view_name)})",
+            f"-- Backing Table: {c(self.backing_table_name)}",
+            f"-- Base Tables: {c(', '.join(self.view_spec.referenced_tables))} | Dialect: {self.dialect.value}{eng_label} | Strategy: {self.strategy.value} | Backfill: {bf_label}",
             "-- =============================================================================",
         ]
         if self.limitations:
             lines.append("-- WARNING (Ignored Engine/View Limitations):")
             for lim in self.limitations:
-                lines.append(f"--   * [{lim.code}] {lim.description}")
+                lines.append(f"--   * [{c(lim.code)}] {c(lim.description)}")
         lines.append("")
         from .name_binding import pg_script_pin_statements
 
@@ -690,6 +691,19 @@ class MaterializedViewPlan:
         if pin:
             lines.extend([pin[1], ""])
         return "\n".join(lines)
+
+
+def _sql_comment_text(text: str) -> str:
+    """``text`` for a ``--`` comment line: every character that could end the
+    line (names and messages may hold them, e.g. a quoted view name with a
+    newline) written as an escape, so nothing after it runs as SQL."""
+    out = []
+    for ch in text:
+        if ch == "\\" or len(("a" + ch + "a").splitlines()) > 1:
+            out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 @dataclass
@@ -922,6 +936,9 @@ class LogicalIR:
     # View-output type of each group key (aligned with effective_group_by_exprs)
     # where it differs from what the current context infers (UNION ALL branches).
     group_key_types: Optional[Tuple[Optional[str], ...]] = None
+    # ``{table: schema}`` of the source reads `name_binding.qualify_pg_view_sources`
+    # schema-qualified in ``raw_view``/``view`` (PostgreSQL); empty when none.
+    bound_sources: Tuple[Tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for name in (

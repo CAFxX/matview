@@ -613,7 +613,7 @@ class Tier1JoinMixin(MixinHost):
                         rec_proj = ", ".join(f"{rec_prefix}.{self._q(c)} AS {self._q(c)}" for c in ts.columns)
                         tbl_sql = f"(SELECT {rec_proj}{from_dual}) AS {self._q(j.alias)}"
                 else:
-                    tbl_sql = f"{self._q(j.table_name)} AS {self._q(j.alias)}"
+                    tbl_sql = f"{self._q_source(j.table_name)} AS {self._q(j.alias)}"
                 if idx == 0:
                     parts.append(tbl_sql)
                 else:
@@ -694,7 +694,7 @@ class Tier1JoinMixin(MixinHost):
 
             j_parts: List[str] = []
             for idx, j in enumerate(self.view.joins):
-                tbl_s = f"{self._q(j.table_name)} AS __mv_j_{idx}"
+                tbl_s = f"{self._q_source(j.table_name)} AS __mv_j_{idx}"
                 if idx == 0:
                     j_parts.append(tbl_s)
                 else:
@@ -1015,7 +1015,7 @@ class Tier1JoinMixin(MixinHost):
                     if jj.alias.lower() == delta_alias.lower():
                         tbl_sql = f"(\n        {signed}\n        ) AS {self._q(jj.alias)}"
                     else:
-                        tbl_sql = f"{self._q(jj.table_name)} AS {self._q(jj.alias)}"
+                        tbl_sql = f"{self._q_source(jj.table_name)} AS {self._q(jj.alias)}"
                     if idx == 0:
                         parts.append(tbl_sql)
                     else:
@@ -1155,7 +1155,7 @@ class Tier1JoinMixin(MixinHost):
                                             f"AS {self._q(jj.alias)}"
                                         )
                                     else:
-                                        tbl_sql = f"{self._q(jj.table_name)} AS {self._q(jj.alias)}"
+                                        tbl_sql = f"{self._q_source(jj.table_name)} AS {self._q(jj.alias)}"
                                     if j_idx == 0:
                                         parts.append(tbl_sql)
                                     else:
@@ -1446,7 +1446,7 @@ class Tier1JoinMixin(MixinHost):
                 if j_idx == 0 and other_joins[0][1].on_condition:
                     raw_extra_conds.append(self._qualify_join_expr(other_joins[0][1].on_condition))
                 other_parts: List[str] = [
-                    f"{self._q(other_joins[0][1].table_name)} AS {self._q(other_joins[0][1].alias)}"
+                    f"{self._q_source(other_joins[0][1].table_name)} AS {self._q(other_joins[0][1].alias)}"
                 ]
                 inline_ok = True
                 for _, oj in other_joins[1:]:
@@ -1462,15 +1462,15 @@ class Tier1JoinMixin(MixinHost):
                             # so SQLite's planner remains free to reorder joins
                             # when an indexed predicate from NEW/OLD targets `oj`.
                             other_parts.append(
-                                f"INNER JOIN {self._q(oj.table_name)} AS {self._q(oj.alias)} ON 1 = 1"
+                                f"INNER JOIN {self._q_source(oj.table_name)} AS {self._q(oj.alias)} ON 1 = 1"
                             )
                         else:
                             other_parts.append(
-                                f"{oj.join_type} {self._q(oj.table_name)} AS {self._q(oj.alias)} ON {q_on}"
+                                f"{oj.join_type} {self._q_source(oj.table_name)} AS {self._q(oj.alias)} ON {q_on}"
                             )
                     else:
                         other_parts.append(
-                            f"{oj.join_type} {self._q(oj.table_name)} AS {self._q(oj.alias)}"
+                            f"{oj.join_type} {self._q_source(oj.table_name)} AS {self._q(oj.alias)}"
                         )
                 if qual_where:
                     raw_extra_conds.append(qual_where)

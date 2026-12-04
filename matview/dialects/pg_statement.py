@@ -241,7 +241,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         # preventing multi-view AB-BA lock-order deadlocks across sources.
         view_order_key = hashlib.sha1(self.logical_view_name.encode("utf-8")).hexdigest()[:12]
         trg_prefix = f"{p}trg_{view_order_key}_"
-        q_base_t = self._q(base_t)
+        q_base_t = self._q_source(base_t)
         suffix = {"INSERT": "_ai", "UPDATE": "_au", "DELETE": "_ad"}
         referencing = {
             "INSERT": f"NEW TABLE AS {PG_NEW_TABLE}",
@@ -373,7 +373,7 @@ class PgStatementMaintenanceMixin(MixinHost):
     ) -> str:
         """``DO`` block: refuse inheritance shapes statement triggers cannot see,
         then create every trigger on each partition (all levels) of ``base_t``."""
-        reg = "'" + self._q(base_t).replace("'", "''") + "'"
+        reg = "'" + self._q_source(base_t).replace("'", "''") + "'"
         creates: List[str] = []
         for trg, timing, event, referencing, fn in installs:
             ref_sql = f" REFERENCING {referencing}" if referencing else ""
@@ -1747,7 +1747,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             stmts.append(
                 f"INSERT INTO {mv_table} ({', '.join(cols)})\n"
                 f"    SELECT {', '.join(val_exprs)}\n"
-                f"    FROM {q(base_t)} AS __mv_d\n"
+                f"    FROM {self._q_source(base_t)} AS __mv_d\n"
                 f"    WHERE {ins_where}\n"
                 f"    ORDER BY {ord_cols}\n"
                 f"    ON CONFLICT ({', '.join(q_mv_pks)}) {conflict};"

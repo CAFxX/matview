@@ -3058,7 +3058,7 @@ class TranspiledConnectionAdapter:
                 body = re.sub(
                     r"^(?:DO\s+\(SELECT 1 FROM `[^`]+` AS `mv1 temporary table hides [^`]*`, "
                     r"`[^`]+` AS `mv2 temporary table hides [^`]*` WHERE FALSE\);\s*"
-                    r"|IF EXISTS \(SELECT 1 FROM information_schema\.TABLES [^\n]*?TABLE_TYPE = 'TEMPORARY'\) "
+                    r"|IF EXISTS \(SELECT 1 FROM information_schema\.TABLES [^\n]*?TABLE_TYPE = 'TEMPORARY'[^\n]*?\) "
                     r"THEN SIGNAL [^\n]*? END IF;\s*)+",
                     "",
                     body,
