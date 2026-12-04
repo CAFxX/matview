@@ -1193,7 +1193,8 @@ SQLITE_JOB_EXCLUDED_TEST_FILES = frozenset({
 })
 _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_avg_concurrent_maintenance test_bulk_changes_safety test_concurrent_backfill test_drop_view
-    test_float_refresh_fail_closed test_generated_code_environment test_group_key_collation test_matview_sync test_minmax_group_arg_index
+    test_float_refresh_fail_closed test_from_shapes test_generated_code_environment test_group_key_collation test_matview_sync
+    test_minmax_group_arg_index
     test_native_bulk_statements test_native_dml_interactions test_native_function_classification
     test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
     test_p1_sqlalchemy_integration test_p2_index_intelligence test_p2_window_partition_scoping
@@ -1207,7 +1208,7 @@ GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
         "test_sqlite_distinct_filtered_aggregates".split()),
     "postgres": frozenset("""
         test_avg_concurrent_maintenance test_bulk_changes_safety test_concurrent_backfill test_drop_view
-        test_float_refresh_fail_closed test_generated_code_environment test_matview_sync test_minmax_group_arg_index
+        test_float_refresh_fail_closed test_from_shapes test_generated_code_environment test_matview_sync test_minmax_group_arg_index
         test_native_bulk_statements test_native_dml_interactions test_native_function_classification test_native_result_types
         test_native_statistical_aggregates test_p0_pk_swap_and_collation test_p1_engine_codegen
         test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration
