@@ -2945,6 +2945,9 @@ class PlannerMixin(MixinHost):
         return self._effective_group_by_exprs
 
     def _select_strategy_and_mode(self) -> Tuple[MaintenanceStrategy, str]:
+        # First: no limitation code lifts it, so the float default below (whose
+        # remedies are opt-in codes) must not be reported in its place.
+        self._enforce_nonstandard_statistics_refusal()
         self._refuse_conflicting_float_columns()
         self._refuse_plan_dependent_float_by_default()
         strategy, mode = self._select_strategy_and_mode_unchecked()
@@ -5030,8 +5033,6 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.MYSQL:
             self._enforce_mariadb_statistical_exactness(raw.reader_view_ddl or "")
             self._enforce_mysql_minmax_typing()
-        elif self.dialect == Dialect.SQLITE:
-            self._enforce_nonstandard_statistics_refusal()
         plan = self._finalize_plan_backfill(raw)
         diags = list(getattr(getattr(self, "_context", None), "strategy_diagnostics", ()) or ())
         if diags:

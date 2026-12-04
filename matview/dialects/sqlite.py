@@ -55,7 +55,8 @@ class SQLiteDialectMixin(MixinHost):
         accumulated), which that function does not reproduce (probed
         behaviourally, see probe_sqlite_nonstandard_statistics), so the
         materialized view could not equal the view. Not bypassable by
-        ignore_limitations (no relaxed guarantee covers it).
+        ignore_limitations or any accept_limitations code (no relaxed guarantee
+        covers it), so it runs before the default floating-point refusal.
         """
         flagged = self.engine_version.sqlite_nonstandard_statistics
         unprobed = self.engine_version.sqlite_statistics_unprobed
@@ -102,11 +103,15 @@ class SQLiteDialectMixin(MixinHost):
             f"View '{self.logical_view_name}' uses {shown}, but this SQLite connection defines "
             f"{', '.join(sorted(used))} (SQLite has none built in: sqlean's stats extension, a loaded "
             "extension or an application-defined function) with results that differ from the exact "
-            "definition matview maintains (e.g. a sample statistic of one value is NULL there, 0.0 in "
-            "sqlean), so the materialized view could not equal the original view. Use the connection's "
-            "own differently named functions (sqlean: stats_var_pop, stats_var_samp, stats_stddev_pop, "
-            "stats_stddev_samp), or a connection that does not define "
-            f"{', '.join(sorted(used))}, on which matview maintains the exact aggregate itself."
+            "definition matview maintains (probed on known values: e.g. another rounding, or another "
+            "result for one value or none), so the materialized view could not equal the original view. "
+            "No limitation code and not ignore_limitations lifts this refusal. Use the connection's own "
+            "differently named functions (sqlean: stats_var_pop, stats_var_samp, stats_stddev_pop, "
+            "stats_stddev_samp; maintained by a full refresh of the original query, and every connection "
+            "that writes the base tables must define them), or a connection that does not define "
+            f"{', '.join(sorted(used))}, on which matview computes the aggregate itself (floating point, "
+            "so it needs accept_limitations=['FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED'] or "
+            "['FLOAT_REASSOCIATION_ALLOWED'])."
         )
 
     def _sqlite_m2_agg_sql(

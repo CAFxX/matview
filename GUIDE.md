@@ -786,8 +786,9 @@ Support levels used here:
   differently), so a view using them on a connection that really exposes them
   (detected by probing the functions on known values, including a
   rounding-sensitive input, whatever the driver) is refused at registration, and
-  `--ignore-limitations` does not bypass it (so is a connection that cannot be
-  probed, for a view that uses them). The CLI's own SQLite connection defines
+  neither `--ignore-limitations` nor any `--accept-limitation` code bypasses it,
+  so it is reported instead of the default floating-point refusal (so is a
+  connection that cannot be probed, for a view that uses them). The CLI's own SQLite connection defines
   none of these functions, so this refusal applies to applications that
   register matview views from a connection with such an extension loaded (no
   CLI yet; Python API only, see [docs/internal-api.md](docs/internal-api.md)).

@@ -3279,18 +3279,23 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         from matview_sync import UnsupportedMaterializedViewError
 
         view = "CREATE VIEW sv AS SELECT g, var_pop(v) AS vp FROM t GROUP BY g;"
+        # No code lifts this refusal, so it is the one reported under the default
+        # too: the default float refusal would offer opt-ins that cannot help.
+        refusal = r"var_pop\(v\).*No limitation code.*stats_var_pop"
+        opt_ins = (None, SQLITE_FLOAT_OPT_IN, ("FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED",))
         for pin in ({}, {"engine_version": "sqlite:3.50.4"}, {"dialect": "sqlite:3.50.4"}):
             for ignore in (False, True):
-                with self.subTest(pin=pin, ignore_limitations=ignore):
-                    conn = self._connect(False)
-                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, r"var_pop\(v\).*stats_var_pop"):
-                        MaterializedViewManager(
-                            conn, **({"dialect": Dialect.SQLITE} if not pin else pin)
-                        ).register_view(view, ignore_limitations=ignore, accept_limitations=SQLITE_FLOAT_OPT_IN)
-                    with self.assertRaises(UnsupportedMaterializedViewError):
-                        generate_materialized_view(
-                            conn, view, ignore_limitations=ignore, accept_limitations=FLOAT_OPT_IN, **pin
-                        )
+                for accepted in opt_ins:
+                    with self.subTest(pin=pin, ignore_limitations=ignore, accepted=accepted):
+                        conn = self._connect(False)
+                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, refusal):
+                            MaterializedViewManager(
+                                conn, **({"dialect": Dialect.SQLITE} if not pin else pin)
+                            ).register_view(view, ignore_limitations=ignore, accept_limitations=accepted)
+                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, refusal):
+                            generate_materialized_view(
+                                conn, view, ignore_limitations=ignore, accept_limitations=accepted, **pin
+                            )
         # The conforming functions of the test harness / a correct UDF are accepted.
         conn = self._connect(True)
         MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
@@ -3432,13 +3437,16 @@ class TestNonstandardSqliteStatisticsRefusal(unittest.TestCase):
         foreign = holder["conn"]  # created in another thread: cursor() raises here
         with self.assertRaises(Exception):
             foreign.cursor()
-        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "could not be probed"):
-            generate_materialized_view(
-                parse_table_schema(self.SCHEMA), "CREATE VIEW v AS SELECT g, VAR_POP(v) AS s FROM t GROUP BY g",
-                dialect=Dialect.SQLITE,
-                engine_version=detect_version_for(foreign),
-                accept_limitations=SQLITE_FLOAT_OPT_IN,
-            )
+        for accepted in (None, SQLITE_FLOAT_OPT_IN):
+            with self.subTest(accepted=accepted), self.assertRaisesRegex(
+                UnsupportedMaterializedViewError, "could not be probed"
+            ):
+                generate_materialized_view(
+                    parse_table_schema(self.SCHEMA), "CREATE VIEW v AS SELECT g, VAR_POP(v) AS s FROM t GROUP BY g",
+                    dialect=Dialect.SQLITE,
+                    engine_version=detect_version_for(foreign),
+                    accept_limitations=accepted,
+                )
         generate_materialized_view(
             parse_table_schema(self.SCHEMA), "CREATE VIEW v AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
             dialect=Dialect.SQLITE, engine_version=detect_version_for(foreign),

@@ -5442,19 +5442,39 @@ class SqleanStatisticsRefusalNativeTests(unittest.TestCase):
             detect_engine_version(conn).sqlite_nonstandard_statistics,
             frozenset({"var_pop", "var_samp", "stddev_pop", "stddev_samp"}),
         )
+        # The statistics refusal is the reported one under the default AND under
+        # each floating-point opt-in: no code lifts it, so the default float
+        # refusal (whose remedies are those codes) must not hide it.
+        opt_ins: Tuple[Tuple[str, ...], ...] = (
+            (), ("FLOAT_REASSOCIATION_ALLOWED",), ("FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED",),
+        )
         for kwargs in ({"dialect": Dialect.SQLITE}, {"engine_version": "sqlite:3.50.4"}):
             mgr = MaterializedViewManager(conn, **kwargs)
             for fn in ("VAR_POP", "VAR_SAMP", "STDDEV_POP", "STDDEV_SAMP"):
                 for ignore in (False, True):
-                    with self.subTest(fn=fn, ignore_limitations=ignore, pinned=sorted(kwargs)):
-                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, rf"{fn}\(v\).*stats_"):
-                            mgr.register_view(
-                                f"CREATE VIEW sv_{fn.lower()} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;",
-                                ignore_limitations=ignore,
-                            )
+                    for accepted in opt_ins:
+                        with self.subTest(fn=fn, ignore_limitations=ignore, pinned=sorted(kwargs), accepted=accepted):
+                            with self.assertRaisesRegex(UnsupportedMaterializedViewError, rf"{fn}\(v\).*stats_"):
+                                mgr.register_view(
+                                    f"CREATE VIEW sv_{fn.lower()} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;",
+                                    ignore_limitations=ignore,
+                                    accept_limitations=accepted,
+                                )
+        # Nothing was created by the refused registrations.
+        # (sqlean and the manager's catalog have tables of their own.)
+        self.assertEqual(
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger') OR instr(name, 'sv_') > 0"
+            ).fetchall(),
+            [],
+        )
+        # Other views follow their own contract: SUM over REAL meets the default
+        # float refusal, and its opt-in registers.
         mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        # Nothing was created by the refused registrations; other views work.
-        mgr.register_view("CREATE VIEW sv_sum AS SELECT g, SUM(v) AS s FROM t GROUP BY g;")
+        sum_view = "CREATE VIEW sv_sum AS SELECT g, SUM(v) AS s FROM t GROUP BY g;"
+        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "FLOAT_PLAN_DEPENDENT_REFUSED"):
+            mgr.register_view(sum_view)
+        mgr.register_view(sum_view, accept_limitations=("FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED",))
         conn.execute("INSERT INTO t VALUES (1, 'a', 0.5)")
         self.assertEqual(conn.execute("SELECT g, s FROM sv_sum").fetchall(), [("a", 0.5)])
 
