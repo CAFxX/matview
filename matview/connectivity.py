@@ -275,6 +275,11 @@ def connect_database_via_sqlalchemy(
     """
     sa_url, eff_dialect, connect_args = normalize_sqlalchemy_url(conn_or_url, dialect=dialect)
     engine_kwargs: Dict[str, Any] = {"poolclass": _SANullPool}
+    if eff_dialect == Dialect.MYSQL:
+        # A connection matview opens itself is provably idle only with
+        # autocommit on (connection_provably_idle): the result-type probe may
+        # then run on it. Lifecycle operations open explicit transactions.
+        engine_kwargs["isolation_level"] = "AUTOCOMMIT"
     if connect_args:
         engine_kwargs["connect_args"] = connect_args
     engine = _sa_create_engine(sa_url, **engine_kwargs)
@@ -448,6 +453,37 @@ def dbapi_transaction_state(conn: Any) -> Optional[bool]:
     if not known:
         return None
     return any(known)
+
+
+def mysql_autocommit(conn: Any) -> Optional[bool]:
+    """Whether a MySQL/MariaDB connection runs in autocommit mode, as its
+    driver reports it (PyMySQL ``get_autocommit()``, mysql-connector's
+    ``autocommit`` property); None when no layer reports it."""
+    for layer in dbapi_connection_layers(conn):
+        try:
+            getter = getattr(layer, "get_autocommit", None)
+            if callable(getter):
+                return bool(getter())
+            flag = getattr(layer, "autocommit", None)
+        except Exception:
+            continue
+        if isinstance(flag, bool):
+            return flag
+    return None
+
+
+def connection_provably_idle(conn: Any, dialect: Dialect) -> bool:
+    """True only when no transaction can be open on ``conn``, so that
+    statements run now open (and may end) only transactions of their own.
+
+    The driver must report the connection idle. On MySQL/MariaDB autocommit
+    must also be on: with autocommit off the server does not report a
+    transaction opened by a plain read (its snapshot and metadata locks) or
+    by a write inside a function call, so an idle report proves nothing.
+    """
+    if dbapi_transaction_state(conn) is not False:
+        return False
+    return dialect != Dialect.MYSQL or mysql_autocommit(conn) is True
 
 
 class _NonClosingConnectionProxy:

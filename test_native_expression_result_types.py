@@ -32,6 +32,7 @@ from matview_sync import (
     Dialect,
     EngineLimitationError,
     MaterializedViewManager,
+    TransactionOwnershipError,
     UnsupportedMaterializedViewError,
 )
 from test_native_statistical_aggregates import _connect, _description, _exact, _metadata_mismatches, _native_engines
@@ -284,14 +285,79 @@ class StoredResultTypesTest(unittest.TestCase):
         # Neither driver exposes flags: signedness unknown, no type.
         self.assertIsNone(_mysql_type_from_metadata(("i", 3, None, 11, 11, 0, False), None))
 
-    def test_manager_helpers_off_mysql(self) -> None:
-        import sqlite3
+    def test_connection_provably_idle(self) -> None:
+        """Only a reported-idle connection is idle, and on MySQL/MariaDB only
+        with autocommit on (an autocommit-off connection may hold a
+        transaction its status flags do not report)."""
+        from matview.connectivity import connection_provably_idle, mysql_autocommit
 
-        conn = sqlite3.connect(":memory:")
-        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        self.assertFalse(manager._mysql_session_may_hold_read_trx())
-        self.assertTrue(manager._no_transaction_open())
-        conn.close()
+        class PyMySQLLike:  # server_status: IN_TRANS = 1, AUTOCOMMIT = 2
+            def __init__(self, status: int) -> None:
+                self.server_status = status
+
+            def get_autocommit(self) -> bool:
+                return bool(self.server_status & 2)
+
+        class ConnectorLike:
+            def __init__(self, in_transaction: bool, autocommit: bool) -> None:
+                self.in_transaction, self.autocommit = in_transaction, autocommit
+
+        class Unknown:
+            pass
+
+        for in_trans in (False, True):
+            for autocommit in (False, True):
+                status = int(in_trans) | (2 * int(autocommit))
+                for conn in (PyMySQLLike(status), ConnectorLike(in_trans, autocommit)):
+                    with self.subTest(driver=type(conn).__name__, in_trans=in_trans, autocommit=autocommit):
+                        self.assertEqual(mysql_autocommit(conn), autocommit)
+                        self.assertEqual(connection_provably_idle(conn, Dialect.MYSQL), autocommit and not in_trans)
+                        self.assertEqual(connection_provably_idle(conn, Dialect.POSTGRES), not in_trans)
+        self.assertIsNone(mysql_autocommit(Unknown()))
+        self.assertFalse(connection_provably_idle(Unknown(), Dialect.MYSQL))
+        self.assertFalse(connection_provably_idle(Unknown(), Dialect.POSTGRES))
+
+    def test_output_function_calls(self) -> None:
+        """The functions whose return types can reach an output column (the
+        fingerprint reads their signatures): projections at any depth, never
+        calls only in WHERE / JOIN ON / GROUP BY / HAVING / ORDER BY / a
+        window's PARTITION BY (user functions); modelled calls under every
+        alias of their class; unqualified MySQL built-ins are not stored
+        functions. And the type-affecting MySQL variables a query uses."""
+        from matview.native_functions import _mysql_type_variables_used, output_function_calls
+        from matview.sql_frontend import parse_view_definitions
+
+        cases = [
+            (Dialect.POSTGRES, "SELECT id, f1(v) AS a FROM t", ["F1"]),
+            (Dialect.POSTGRES, "SELECT id FROM t WHERE f1(v) > 0", []),
+            (Dialect.POSTGRES, "SELECT t.id FROM t JOIN u ON f1(t.v) = u.v", []),
+            (Dialect.POSTGRES, "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING f1(COUNT(*)) > 1", ["COUNT"]),
+            (Dialect.POSTGRES, "SELECT d.a FROM (SELECT f2(v) AS a FROM t WHERE f1(v) > 0) d", ["F2"]),
+            (Dialect.POSTGRES, "SELECT id, (SELECT f3(v) FROM u LIMIT 1) AS s FROM t", ["F3"]),
+            (Dialect.POSTGRES, "SELECT id, SUM(f4(v)) OVER (PARTITION BY f1(g)) AS w FROM t", ["F4", "SUM"]),
+            # Modelled names: a user-defined function of the same name may be
+            # the one the engine calls (every alias of the class is listed).
+            (Dialect.POSTGRES, "SELECT id, nvl(v, 1) AS a, median(v) AS m FROM t GROUP BY id, v",
+             ["COALESCE", "IFNULL", "MEDIAN", "NVL"]),
+            (Dialect.MYSQL, "SELECT id, initcap(h) AS a, levenshtein(h, h) AS l FROM t", ["INITCAP", "LEVENSHTEIN"]),
+            (Dialect.POSTGRES, "SELECT id, f5(v) AS a FROM t UNION ALL SELECT id, f6(v) FROM u", ["F5", "F6"]),
+            (Dialect.MYSQL, "SELECT id, CRC32(v) AS c, f7(v) AS a FROM t", ["F7"]),
+            (Dialect.MYSQL, "SELECT id, db.CRC32(v) AS c FROM t", ["CRC32"]),
+        ]
+        for dialect, select, want in cases:
+            with self.subTest(dialect=dialect.value, select=select):
+                (spec,) = parse_view_definitions(f"CREATE VIEW v AS {select};", dialect=dialect)
+                self.assertEqual(output_function_calls(spec, dialect), want)
+        for select, want in [
+            ("SELECT g, GROUP_CONCAT(h) AS c FROM t GROUP BY g", ["group_concat_max_len"]),
+            ("SELECT g, AVG(v) AS a FROM t GROUP BY g", ["div_precision_increment"]),
+            ("SELECT id, v / 3 AS q, GROUP_CONCAT(h) AS c FROM t GROUP BY id, v",
+             ["group_concat_max_len", "div_precision_increment"]),
+            ("SELECT id, v DIV 3 AS q FROM t", []),
+        ]:
+            with self.subTest(select=select):
+                (spec,) = parse_view_definitions(f"CREATE VIEW v AS {select};", dialect=Dialect.MYSQL)
+                self.assertEqual(_mysql_type_variables_used(spec), want)
 
 
 class NativeExpressionResultTypesTest(unittest.TestCase):
@@ -709,12 +775,30 @@ class ReviewFindingsTest(unittest.TestCase):
     def test_recompile_sees_changed_result_types(self) -> None:
         """A function whose return type widens, or a base column altered,
         after registration: the drift check reports it and the diff of the
-        unchanged definition plans the new type (not the registered one)."""
+        unchanged definition plans the new type (not the registered one). On
+        a MySQL/MariaDB autocommit-off connection the diff cannot read the new
+        types and refuses with the remedy (an autocommit connection), which
+        is then applied."""
         for engine, dsn in self._engines(Dialect.POSTGRES, Dialect.MYSQL):
             with self.subTest(engine=engine.value):
                 conn, cur, tag = self._fresh(engine, dsn)
                 t, f, mv = f"rc_{tag}", f"rcf_{tag}", f"mrc_{tag}"
                 manager = MaterializedViewManager(conn, dialect=engine)
+                diff_conn = _mysql_connect(dsn, True) if engine == Dialect.MYSQL else conn
+                differ = MaterializedViewManager(diff_conn, dialect=engine)
+
+                def changed_diff(widened: str) -> None:
+                    if engine == Dialect.MYSQL:
+                        with self.assertRaises(TransactionOwnershipError) as cm:
+                            manager.diff_view(view)
+                        self.assertIn("autocommit", str(cm.exception))
+                        conn.rollback()
+                    diff = differ.diff_view(view)
+                    self.assertEqual(diff.status, "REPLACE")
+                    self.assertTrue(
+                        any(widened in d for d in diff.pending_ddls if "CREATE TABLE" in d), diff.pending_ddls
+                    )
+                    conn.commit()
                 if engine == Dialect.POSTGRES:
                     ddl = [f"CREATE TABLE {t} (id int PRIMARY KEY, v int, h varchar(5))",
                            f"CREATE FUNCTION {f}(x int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select x'"]
@@ -744,10 +828,7 @@ class ReviewFindingsTest(unittest.TestCase):
                     cur.execute(alter)
                     conn.commit()
                     self.assertEqual(manager.check_schema_drift()[mv], "drifted", "base column altered")
-                    diff = manager.diff_view(view)
-                    self.assertEqual(diff.status, "REPLACE")
-                    self.assertTrue(any("500" in d for d in diff.pending_ddls if "CREATE TABLE" in d), diff.pending_ddls)
-                    conn.commit()
+                    changed_diff("500")
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
                         if engine == Dialect.MYSQL:  # no atomic replacement there (implicit commits)
@@ -763,9 +844,10 @@ class ReviewFindingsTest(unittest.TestCase):
                         cur.execute(d)
                     conn.commit()
                     self.assertEqual(manager.check_schema_drift()[mv], "drifted", "function return type widened")
-                    self.assertEqual(manager.diff_view(view).status, "REPLACE")
-                    conn.commit()
+                    changed_diff("100" if engine == Dialect.MYSQL else "bigint")
                 finally:
+                    if diff_conn is not conn:
+                        diff_conn.close()
                     self._drop(conn, cur, manager, [mv], [f"TABLE IF EXISTS {t}", drop_fn])
 
     def test_read_operations_leave_no_metadata_lock(self) -> None:
@@ -810,12 +892,16 @@ class ReviewFindingsTest(unittest.TestCase):
     def test_sync_unchanged_view_calling_string_function(self) -> None:
         """sync_views of an installed, unchanged view over a string-returning
         stored function (MariaDB: the probe must not leave the transaction
-        unable to take a SAVEPOINT)."""
+        unable to take a SAVEPOINT). Then, on the same autocommit-off
+        connection, sync_views creating a new such view and, after the
+        function's return type widens, drifted and recreated (the probe runs
+        right before the operation's own DDL)."""
         for engine, dsn in self._engines(Dialect.MYSQL):
             conn, cur, tag = self._fresh(engine, dsn)
-            t, f, mv = f"sf_{tag}", f"sff_{tag}", f"msf_{tag}"
+            t, f, mv, mv2 = f"sf_{tag}", f"sff_{tag}", f"msf_{tag}", f"msg_{tag}"
             manager = MaterializedViewManager(conn, dialect=engine)
             view = f"CREATE VIEW {mv} AS SELECT id, {f}(v) AS y FROM {t};"
+            view2 = f"CREATE VIEW {mv2} AS SELECT v, COUNT(*) AS n, MAX({f}(v)) AS y FROM {t} GROUP BY v;"
             try:
                 cur.execute(f"CREATE TABLE {t} (id INT PRIMARY KEY, v VARCHAR(100))")
                 cur.execute(f"CREATE FUNCTION {f}(x VARCHAR(100)) RETURNS VARCHAR(5) DETERMINISTIC NO SQL RETURN LEFT(x, 5)")
@@ -831,8 +917,37 @@ class ReviewFindingsTest(unittest.TestCase):
                 conn.commit()
                 cur.execute(f"INSERT INTO {t} VALUES (1, 'abcdefgh')")
                 self._check(conn, cur, mv, f"SELECT id, {f}(v) AS y FROM {t}", "insert")
+                conn.commit()
+                self.assertFalse(conn.get_autocommit())
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    self.assertEqual(
+                        manager.sync_views([view, view2], accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]),
+                        {mv: "unchanged", mv2: "created"},
+                    )
+                conn.commit()
+                cur.execute(f"DROP FUNCTION {f}")
+                cur.execute(f"CREATE FUNCTION {f}(x VARCHAR(100)) RETURNS VARCHAR(50) DETERMINISTIC NO SQL RETURN x")
+                conn.commit()
+                drift = manager.check_schema_drift()
+                self.assertEqual((drift[mv], drift[mv2]), ("drifted", "drifted"))
+                conn.commit()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    # No atomic replacement on MySQL/MariaDB (implicit commits).
+                    for name in (mv, mv2):
+                        manager.drop_view(name)
+                        conn.commit()
+                    self.assertEqual(
+                        manager.sync_views([view, view2], accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]),
+                        {mv: "created", mv2: "created"},
+                    )
+                conn.commit()
+                cur.execute(f"INSERT INTO {t} VALUES (2, 'abcdefghijklmnopqrstuvwxyz')")
+                self._check(conn, cur, mv, f"SELECT id, {f}(v) AS y FROM {t}", "widened insert")
+                self._check(conn, cur, mv2, f"SELECT v, COUNT(*) AS n, MAX({f}(v)) AS y FROM {t} GROUP BY v", "widened insert")
             finally:
-                self._drop(conn, cur, manager, [mv], [f"TABLE IF EXISTS {t}", f"FUNCTION IF EXISTS {f}"])
+                self._drop(conn, cur, manager, [mv, mv2], [f"TABLE IF EXISTS {t}", f"FUNCTION IF EXISTS {f}"])
 
     def test_session_dependent_result_type_uses_new_session_default(self) -> None:
         """GROUP_CONCAT's type depends on group_concat_max_len: a view
@@ -905,6 +1020,386 @@ class ReviewFindingsTest(unittest.TestCase):
                         self._check(conn, cur, mv, select, f"{mv} {step}")
             finally:
                 self._drop(conn, cur, manager, list(views), [f"TABLE IF EXISTS {t}"])
+
+
+def _mysql_connect(dsn: str, autocommit: bool) -> Any:
+    import pymysql
+    from urllib.parse import urlparse
+
+    p = urlparse(dsn)
+    return pymysql.connect(
+        host=p.hostname or "127.0.0.1",
+        port=p.port or 3306,
+        user=p.username or "root",
+        password=p.password or "",
+        database=p.path.lstrip("/") or None,
+        autocommit=autocommit,
+    )
+
+
+def _q(conn: Any, sql: str) -> Any:
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        return cur.fetchall() if cur.description else None
+    finally:
+        cur.close()
+
+
+# Caller connection states (MySQL/MariaDB): autocommit, statements run before
+# the operation, whether they leave a row lock / pending row / savepoint, and
+# the isolation level the caller's (next) transaction must have afterwards.
+# "hidden" states are not reported by the server status flags: only
+# autocommit on with no reported transaction is provably idle.
+_CALLER_STATES: Dict[str, Tuple[bool, Tuple[str, ...], bool, int, bool, Any]] = {
+    # name: (autocommit, pre, holds_lock, pending_rows, savepoint, isolation)
+    "ac0_hidden_trx": (
+        False,
+        ("SET SESSION group_concat_max_len = 100, div_precision_increment = 9",
+         "SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "SELECT {wr}()", "SAVEPOINT s1"),
+        True, 1, True, None,
+    ),
+    "ac0_hidden_write": (False, ("SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "SELECT {wr}()"), True, 1, False, None),
+    "ac0_pending_isolation": (False, ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",), False, 0, False, "SERIALIZABLE"),
+    "ac0_reported_trx": (
+        False, ("SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "INSERT INTO {l} VALUES (1)", "SAVEPOINT s1"),
+        True, 1, True, None,
+    ),
+    "ac1_explicit_trx": (
+        True, ("START TRANSACTION", "SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "INSERT INTO {l} VALUES (1)",
+               "SAVEPOINT s1"),
+        True, 1, True, None,
+    ),
+    "ac1_idle": (True, (), False, 0, False, None),
+}
+
+
+# Reads and no-ops: they reuse the stored result types and need neither a
+# probe nor a transaction of their own, so they never refuse.
+# Operations that read the catalog of the installed views (one calls a
+# stored function, so MariaDB reads mysql.proc inside the transaction).
+_READS_STORED_FUNCTION_CATALOG = frozenset({
+    "check_schema_drift", "get_diagnostics", "diff_unchanged", "diff_changed", "sync_unchanged",
+    "register_duplicate",
+})
+_NEVER_REFUSED_OPS = frozenset({
+    "check_schema_drift", "get_diagnostics", "get_catalog", "fetch_schema", "planned_drop", "diff_unchanged",
+})
+
+
+class CallerTransactionPreservationTest(unittest.TestCase):
+    """Property, exhaustive over (caller connection state) x (operation): a
+    manager operation that is a read, a no-op or a refusal leaves the
+    caller's transaction exactly as it was: pending rows uncommitted and
+    still visible to the caller, row locks held, savepoints usable (and new
+    ones possible: MariaDB refuses SAVEPOINT once a transaction touched a
+    non-transactional table), a pending SET TRANSACTION isolation level, the
+    session's type-affecting variables, and no metadata lock left on the
+    views' base tables. matview never commits or rolls back a transaction it
+    cannot prove it opened, and the result-type probe (temporary table,
+    session variables) runs only on a provably idle autocommit connection or
+    right before the operation's own DDL. Where result types must be read
+    but cannot be, the operation refuses (TransactionOwnershipError) rather
+    than use the static model or stale types; the remedy (an autocommit
+    connection) is exercised by the ac1_idle state. Review 2026-12-04 (PR
+    391, second review)."""
+
+    def test_mysql_states_by_operations(self) -> None:
+        engines = [(e, d) for e, d in _native_engines() if e == Dialect.MYSQL]
+        if not engines:
+            self.skipTest("set MYSQL_DSN")
+        (_, dsn), = engines
+        tag = uuid.uuid4().hex[:8]
+        b, o, l, c, wr, fs = (f"{p}_{tag}" for p in ("ctb", "cto", "ctl", "ctc", "ctwr", "ctfs"))
+        mv, mf, mc = f"mctv_{tag}", f"mctf_{tag}", f"mctc_{tag}"
+        views = {
+            mv: f"CREATE VIEW {mv} AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM {b} GROUP BY g;",
+            mf: f"CREATE VIEW {mf} AS SELECT id, {fs}(g) AS y FROM {b};",
+            mc: f"CREATE VIEW {mc} AS SELECT id, h FROM {c};",
+        }
+        admin = _mysql_connect(dsn, True)
+        observer = _mysql_connect(dsn, True)
+        setup = MaterializedViewManager(admin, dialect=Dialect.MYSQL)
+        try:
+            for ddl in (
+                f"CREATE TABLE {b} (id INT PRIMARY KEY, g VARCHAR(10) NOT NULL, v INT NOT NULL)",
+                f"INSERT INTO {b} VALUES (1, 'a', 1), (2, 'b', 2)",
+                f"CREATE TABLE {o} (id INT PRIMARY KEY, n INT)",
+                f"INSERT INTO {o} VALUES (1, 0)",
+                f"CREATE TABLE {l} (n INT)",
+                f"CREATE TABLE {c} (id INT PRIMARY KEY, h VARCHAR(5))",
+                # DETERMINISTIC only so that binary logging accepts it.
+                f"CREATE FUNCTION {wr}() RETURNS INT DETERMINISTIC MODIFIES SQL DATA "
+                f"BEGIN INSERT INTO {l} VALUES (1); RETURN 1; END",
+                f"CREATE FUNCTION {fs}(x VARCHAR(10)) RETURNS VARCHAR(5) DETERMINISTIC NO SQL RETURN LEFT(x, 5)",
+            ):
+                _q(admin, ddl)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plans = {
+                    name: setup.register_view(sql, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+                    for name, sql in views.items()
+                }
+            _q(admin, f"ALTER TABLE {c} MODIFY h VARCHAR(50)")  # mc drifts: its result type changed
+            new_view = f"CREATE VIEW mctn_{tag} AS SELECT g, COUNT(*) AS n FROM {b} GROUP BY g;"
+
+            def gen(m: Any, conn: Any) -> Any:
+                from matview_sync import generate_materialized_view
+
+                return generate_materialized_view(
+                    conn, new_view, dialect=Dialect.MYSQL, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]
+                ).backing_table_ddl
+
+            def gen_many(m: Any, conn: Any) -> Any:
+                from matview_sync import generate_materialized_views
+
+                (plan,) = generate_materialized_views(
+                    conn, new_view, dialect=Dialect.MYSQL, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]
+                )
+                self.assertEqual(dict(plan.view_spec.native_result_types)["n"], "BIGINT")
+                return plan.backing_table_ddl
+
+            ops: Dict[str, Any] = {
+                "check_schema_drift": lambda m, conn: self.assertEqual(
+                    {k: v for k, v in m.check_schema_drift().items() if k in views},
+                    {mv: "ok", mf: "ok", mc: "drifted"},
+                ),
+                "get_diagnostics": lambda m, conn: m.get_diagnostics(),
+                "get_catalog": lambda m, conn: m.get_catalog(),
+                "fetch_schema": lambda m, conn: m.fetch_schema(),
+                "planned_drop": lambda m, conn: m.planned_drop(mv),
+                "diff_unchanged": lambda m, conn: self.assertEqual(
+                    [d.status for d in m.diff_views([views[mv], views[mf]]).values()], ["NOOP", "NOOP"]
+                ),
+                "diff_changed": lambda m, conn: self.assertIn("50", " ".join(m.diff_view(views[mc]).pending_ddls)),
+                "generate_new": gen,
+                "generate_many": gen_many,
+                "sync_unchanged": lambda m, conn: self.assertEqual(
+                    m.sync_views([views[mv], views[mf]]), {mv: "unchanged", mf: "unchanged"}
+                ),
+                "sync_empty": lambda m, conn: m.sync_views([]),
+                "register_duplicate": lambda m, conn: m.register_view(views[mf]),
+                "register_unknown_column": lambda m, conn: m.register_view(
+                    f"CREATE VIEW mctr_{tag} AS SELECT nosuch FROM {b};"
+                ),
+                "register_unsupported": lambda m, conn: m.register_view(
+                    f"CREATE VIEW mctu_{tag} AS SELECT id, RAND() AS r FROM {b};"
+                ),
+                "drop_unknown": lambda m, conn: m.drop_view("nosuch"),
+                "repair_unknown": lambda m, conn: m.repair_view("nosuch"),
+                "backfill_complete_view": lambda m, conn: m.backfill_incrementally(plans[mv]),
+            }
+            for state, (autocommit, pre, holds_lock, pending, savepoint, isolation) in _CALLER_STATES.items():
+                for op_name, op in ops.items():
+                    with self.subTest(state=state, op=op_name):
+                        self._run_state_op(dsn, observer, state, op_name, op, autocommit, pre, holds_lock,
+                                           pending, savepoint, isolation, {"o": o, "l": l, "wr": wr}, (b, c))
+        finally:
+            for v in views:
+                try:
+                    setup.drop_view(v)
+                except Exception:
+                    pass
+            for obj in (f"TABLE IF EXISTS {b}, {o}, {l}, {c}", f"FUNCTION IF EXISTS {wr}", f"FUNCTION IF EXISTS {fs}"):
+                _q(admin, f"DROP {obj}")
+            observer.close()
+            admin.close()
+
+    def test_postgres_read_only_session_role_without_temp_and_caller_transaction(self) -> None:
+        """PostgreSQL: a read-only session (default_transaction_read_only) or
+        a role without the TEMPORARY privilege cannot create the probe's
+        temporary view. Unchanged views still check as "ok" and diff as NOOP
+        (stored result types, verified by the catalog fingerprint); a view
+        whose result types must be read again is refused with the remedy,
+        never planned with static or stale types; applying the remedy plans
+        the new type. A diff inside the caller's transaction is refused the
+        same way and leaves that transaction (and its snapshot) intact."""
+        engines = [(e, d) for e, d in _native_engines() if e == Dialect.POSTGRES]
+        if not engines:
+            self.skipTest("set POSTGRES_DSN")
+        (_, dsn), = engines
+        import psycopg2
+        from psycopg2.extensions import make_dsn, parse_dsn
+
+        tag = uuid.uuid4().hex[:8]
+        db, role = f"mvct_{tag}", f"mvct_r_{tag}"
+        root = psycopg2.connect(dsn)
+        root.autocommit = True
+        _q(root, f"CREATE DATABASE {db}")
+        try:
+            owner_dsn = make_dsn(dsn, dbname=db)
+            admin = psycopg2.connect(owner_dsn)
+            admin.autocommit = True
+            for ddl in (
+                f"REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC",
+                f"CREATE ROLE {role} LOGIN PASSWORD 'pw'",
+                "CREATE TABLE b (id int PRIMARY KEY, g varchar(10) NOT NULL, v int NOT NULL)",
+                "INSERT INTO b VALUES (1, 'a', 1), (2, 'b', 2)",
+                "CREATE TABLE c (id int PRIMARY KEY, h varchar(5))",
+                "CREATE FUNCTION fs(x varchar) RETURNS varchar IMMUTABLE LANGUAGE sql AS 'select left(x, 5)'",
+            ):
+                _q(admin, ddl)
+            views = {
+                "mv": "CREATE VIEW mv AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM b GROUP BY g;",
+                "mf": "CREATE VIEW mf AS SELECT id, fs(g) AS y FROM b;",
+                "mc": "CREATE VIEW mc AS SELECT id, h FROM c;",
+            }
+            setup = MaterializedViewManager(admin, dialect=Dialect.POSTGRES)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for sql in views.values():
+                    setup.register_view(sql)
+            _q(admin, "ALTER TABLE c ALTER h TYPE varchar(50)")
+            _q(admin, f"GRANT USAGE, CREATE ON SCHEMA public TO {role}")
+            _q(admin, f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}")
+            parsed = parse_dsn(owner_dsn)
+            role_dsn = make_dsn(owner_dsn, user=role, password="pw", host=parsed.get("host") or "127.0.0.1")
+            expected = {"mv": "ok", "mf": "ok", "mc": "drifted"}
+            for label, session_sql, remedy in (
+                ("role without TEMPORARY", (), f"GRANT TEMPORARY ON DATABASE {db} TO {role}"),
+                ("read-only session", ("SET default_transaction_read_only = on",), None),
+            ):
+                with self.subTest(case=label):
+                    conn = psycopg2.connect(role_dsn if remedy else owner_dsn)
+                    try:
+                        # Built first: its catalog check (CREATE TABLE IF NOT
+                        # EXISTS) is refused in a read-only transaction.
+                        m = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+                        conn.rollback()
+                        conn.autocommit = True
+                        for s in session_sql:
+                            _q(conn, s)
+                        conn.autocommit = False
+                        self.assertEqual(m.check_schema_drift(), expected)
+                        self.assertEqual([d.status for d in m.diff_views([views["mv"], views["mf"]]).values()], ["NOOP", "NOOP"])
+                        with self.assertRaises((UnsupportedMaterializedViewError, TransactionOwnershipError)) as cm:
+                            m.diff_view(views["mc"])
+                        self.assertIn(remedy or "default_transaction_read_only", str(cm.exception))
+                        conn.rollback()
+                        if remedy:
+                            _q(admin, remedy)
+                        else:
+                            conn.autocommit = True
+                            _q(conn, "SET default_transaction_read_only = off")
+                            conn.autocommit = False
+                        diff = m.diff_view(views["mc"])
+                        self.assertEqual(diff.status, "REPLACE")
+                        self.assertIn("character varying(50)", " ".join(diff.pending_ddls))
+                    finally:
+                        conn.close()
+            # A diff inside the caller's transaction: refused, and that
+            # transaction (pending row, snapshot) is untouched.
+            caller = psycopg2.connect(owner_dsn)
+            try:
+                m = MaterializedViewManager(caller, dialect=Dialect.POSTGRES)
+                caller.rollback()
+                _q(caller, "INSERT INTO b VALUES (3, 'c', 3)")
+                self.assertEqual([d.status for d in m.diff_views([views["mv"]]).values()], ["NOOP"])
+                with self.assertRaises(TransactionOwnershipError) as cm:
+                    m.diff_view(views["mc"])
+                self.assertIn("commit", str(cm.exception).lower())
+                self.assertEqual(_q(caller, "SELECT count(*) FROM b")[0][0], 3, "the caller's pending row")
+                self.assertEqual(_q(admin, "SELECT count(*) FROM b")[0][0], 2, "committed by the diff")
+                caller.rollback()
+                diff = m.diff_view(views["mc"])  # remedy: outside a transaction
+                self.assertIn("character varying(50)", " ".join(diff.pending_ddls))
+            finally:
+                caller.close()
+            for v in views:
+                setup.drop_view(v)
+            admin.close()
+        finally:
+            _q(root, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+            _q(root, f"DROP ROLE IF EXISTS {role}")
+            root.close()
+
+    def _run_state_op(
+        self, dsn: str, observer: Any, state: str, op_name: str, op: Any, autocommit: bool, pre: Sequence[str],
+        holds_lock: bool, pending: int, savepoint: bool, isolation: Any, names: Dict[str, str],
+        base_tables: Sequence[str],
+    ) -> None:
+        caller = _mysql_connect(dsn, autocommit)
+        try:
+            manager = MaterializedViewManager(caller, dialect=Dialect.MYSQL)
+            caller.rollback()
+            for sql in pre:
+                _q(caller, sql.format(**names))
+            outcome = "ok"
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    op(manager, caller)
+            except TransactionOwnershipError as exc:
+                # A refusal to probe (or to own the transaction) is allowed
+                # only where probing is not provably permitted, and never for
+                # a read or no-op that needs no new result types.
+                self.assertNotEqual(state, "ac1_idle", f"{op_name} refused on an idle autocommit connection: {exc}")
+                self.assertNotIn(op_name, _NEVER_REFUSED_OPS, f"{state} {op_name} refused: {exc}")
+                outcome = "refused"
+            except (UnsupportedMaterializedViewError, KeyError, ValueError, RuntimeError) as exc:
+                if op_name not in {"register_unknown_column", "register_unsupported", "drop_unknown",
+                                   "repair_unknown", "backfill_complete_view", "sync_empty"}:
+                    raise AssertionError(f"{state} {op_name}: unexpected {type(exc).__name__}: {exc}") from exc
+                outcome = "refused"
+            ctx = f"{state} {op_name} ({outcome})"
+            _q(observer, "SET SESSION innodb_lock_wait_timeout = 1, lock_wait_timeout = 1")
+            # The caller's row lock is still held.
+            try:
+                _q(observer, f"SELECT n FROM {names['o']} WHERE id = 1 FOR UPDATE NOWAIT")
+                lock_held = False
+            except Exception:
+                lock_held = True
+            _q(observer, "ROLLBACK")
+            self.assertEqual(lock_held, holds_lock, f"{ctx}: row lock")
+            # Pending rows: still the caller's, not committed.
+            self.assertEqual(_q(observer, f"SELECT COUNT(*) FROM {names['l']}")[0][0], 0, f"{ctx}: committed")
+            # No metadata lock on the base tables (another session's DDL waits).
+            try:
+                _q(observer, "LOCK TABLES " + ", ".join(f"{t} WRITE" for t in base_tables))
+                mdl_free = True
+            except Exception:
+                mdl_free = False
+            finally:
+                _q(observer, "UNLOCK TABLES")
+            self.assertTrue(mdl_free, f"{ctx}: metadata lock left on the base tables")
+            self.assertEqual(_q(caller, f"SELECT COUNT(*) FROM {names['l']}")[0][0], pending, f"{ctx}: pending rows")
+            if savepoint:
+                _q(caller, "ROLLBACK TO SAVEPOINT s1")
+            try:
+                _q(caller, "SAVEPOINT s2")
+            except Exception as exc:
+                # MariaDB refuses a new savepoint (1178) once the transaction
+                # read a non-transactional table: here mysql.proc, which any
+                # read of a view over a stored function needs (the catalog,
+                # its fingerprint). Engine semantics, not a matview write;
+                # master failed the operation itself with 1178 instead.
+                mariadb = "mariadb" in str(_q(caller, "SELECT VERSION()")[0][0]).lower()
+                if not (mariadb and getattr(exc, "args", (None,))[0] == 1178 and op_name in _READS_STORED_FUNCTION_CATALOG):
+                    raise
+            if pre and pre[0].startswith("SET SESSION"):
+                self.assertEqual(
+                    _q(caller, "SELECT @@SESSION.group_concat_max_len, @@SESSION.div_precision_increment")[0],
+                    (100, 9),
+                    f"{ctx}: session variables",
+                )
+            if isolation is not None:
+                # Under SERIALIZABLE a plain read takes a shared row lock
+                # (REPEATABLE READ, the default, does not).
+                _q(caller, f"SELECT n FROM {names['o']} WHERE id = 1")
+                try:
+                    _q(observer, f"SELECT n FROM {names['o']} WHERE id = 1 FOR UPDATE NOWAIT")
+                    serializable = False
+                except Exception:
+                    serializable = True
+                _q(observer, "ROLLBACK")
+                self.assertTrue(serializable, f"{ctx}: pending isolation level {isolation} lost")
+        finally:
+            try:
+                caller.rollback()
+            finally:
+                caller.close()
+                _q(observer, f"DELETE FROM {names['l']}")  # a wrongly committed row must not fail later cases
+
 
 if __name__ == "__main__":
     unittest.main()

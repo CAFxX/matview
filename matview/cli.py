@@ -523,19 +523,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hint_d = parse_engine_version(args.engine_version).dialect
 
         detected_ev: Optional[EngineVersion] = None
+        live_conn: Any = None
         if args.db and not schema_sql:
-            conn, conn_d = MaterializedViewManager._connect_database_url(args.db, hint_d)
+            # Kept open for generation: the stored column types are read from
+            # the engine (the connection is idle, with autocommit on for
+            # MySQL/MariaDB, so the result-type probe may run on it).
+            live_conn, conn_d = MaterializedViewManager._connect_database_url(args.db, hint_d)
             try:
                 detected_ev = (
                     parse_engine_version(args.engine_version, default_dialect=conn_d)
                     if args.engine_version
-                    else detect_engine_version(conn, hint_dialect=args.dialect or conn_d)
+                    else detect_engine_version(live_conn, hint_dialect=args.dialect or conn_d)
                 )
-                schemas = introspect_database_schemas(
-                    conn, dialect=detected_ev.dialect, object_prefix=args.object_prefix
-                )
-            finally:
-                conn.close()
+            except BaseException:
+                live_conn.close()
+                raise
+            schemas = live_conn
         elif schema_sql:
             detected_ev = _resolve_dialect_and_engine_version(
                 {}, args.dialect, args.engine_version
@@ -545,21 +548,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("ERROR: Either --schema or --db must be provided.", file=sys.stderr)
             return 2
 
-        plan = generate_materialized_view(
-            schemas,
-            view_sql,
-            dialect=detected_ev.dialect,
-            ignore_limitations=args.ignore_limitations,
-            accept_limitations=args.accept_limitations or (),
-            object_prefix=args.object_prefix,
-            indexes=args.indexes,
-            incremental_backfill=args.incremental_backfill,
-            batch_size=args.batch_size,
-            strict=args.strict,
-            sqlite_strict_backing=args.sqlite_strict_backing,
-            sqlite_without_rowid=not args.no_sqlite_without_rowid,
-            engine_version=detected_ev,
-        )
+        try:
+            plan = generate_materialized_view(
+                schemas,
+                view_sql,
+                dialect=detected_ev.dialect,
+                ignore_limitations=args.ignore_limitations,
+                accept_limitations=args.accept_limitations or (),
+                object_prefix=args.object_prefix,
+                indexes=args.indexes,
+                incremental_backfill=args.incremental_backfill,
+                batch_size=args.batch_size,
+                strict=args.strict,
+                sqlite_strict_backing=args.sqlite_strict_backing,
+                sqlite_without_rowid=not args.no_sqlite_without_rowid,
+                engine_version=detected_ev,
+            )
+        finally:
+            if live_conn is not None:
+                live_conn.close()
         _print_strategy_diagnostics(plan)
         _announce_recommendations(plan, args.json)
         _print_script(plan, args)
