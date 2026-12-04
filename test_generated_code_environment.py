@@ -900,10 +900,19 @@ _SHADOW_UNIT = [
         'SELECT (SELECT 1 FROM <u> AS "mv_inner_t", LATERAL (SELECT "mv_inner_t".g, t.v) x WHERE "mv_inner_t".g = 1) '
         "FROM <t>",
     ),
+    # A function's arguments see the items before it, not itself.
+    (
+        "SELECT (SELECT 1 FROM v CROSS JOIN generate_series(1, s.t.g) AS t(n)) FROM t",
+        "SELECT (SELECT 1 FROM <v> CROSS JOIN generate_series(1, t.g) AS t(n)) FROM <t>",
+    ),
+    (
+        "SELECT (SELECT 1 FROM u t CROSS JOIN generate_series(1, s.t.g) g) FROM t",
+        'SELECT (SELECT 1 FROM <u> "mv_inner_t" CROSS JOIN generate_series(1, t.g) g) FROM <t>',
+    ),
     # ON sees its own join, a parenthesized one included.
     (
         "SELECT (SELECT 1 FROM (v JOIN u AS t ON t.g = s.t.g) JOIN w ON true) FROM t",
-        'SELECT (SELECT 1 FROM (v JOIN <u> AS "mv_inner_t" ON "mv_inner_t".g = t.g) JOIN <w> ON true) FROM <t>',
+        'SELECT (SELECT 1 FROM (<v> JOIN <u> AS "mv_inner_t" ON "mv_inner_t".g = t.g) JOIN <w> ON true) FROM <t>',
     ),
     # Nothing between the column and its relation exposes the name: no alias changes.
     (
@@ -924,7 +933,7 @@ _SHADOW_UNIT = [
 
 @pytest.mark.parametrize("sql,expected", _SHADOW_UNIT)
 def test_schema_qualified_columns_keep_their_relation_under_shadowing_aliases(sql: str, expected: str) -> None:
-    sources = {"t": "s", "u": "s", "w": "s"}
+    sources = {"t": "s", "u": "s", "v": "s", "w": "s"}
     want = expected
     for name in sources:
         want = want.replace(f"<{name}>", f'"s".{name}')
@@ -1165,6 +1174,58 @@ def _refused_as_shadowed(conn: Any, statement: str) -> bool:
         assert code == 1137 or (code == 1644 and "TEMPORARY table hides" in message), exc
         return True
     return False
+
+
+# Table names and the sql_mode of the registering session (triggers keep it):
+# the check must name the same table however backslashes and quotes are read.
+_MY_NAMES = ["back\\slash", "trailing\\", "two\\\\slashes", "a\\'b", "a'b", 'a"b', "a`b", "pct%_x", "sp ace", "caf\u00e9"]
+
+
+def _my_quote(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
+@pytest.mark.parametrize("name", _MY_NAMES)
+def test_mariadb_shadow_check_literals_do_not_depend_on_sql_mode(name: str) -> None:
+    ddl = "CREATE TRIGGER x BEFORE INSERT ON u FOR EACH ROW BEGIN SELECT 1 FROM " + _my_quote(name) + "; END"
+    (guarded,) = guard_mysql_temporary_tables([ddl], [name], mariadb=True)
+    check = guarded[: guarded.index("END IF;")]
+    # Only backslash is read differently by the modes: none reaches a literal.
+    assert "\\" not in check
+
+
+@needs_my
+@pytest.mark.parametrize("mode", ["", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES,ANSI_QUOTES"])
+def test_mysql_temp_shadow_check_for_any_name_and_sql_mode(my: _My, mode: str) -> None:
+    my.require_temporary_detection()
+    conn = my.connect()
+    _run(conn, f"SET SESSION sql_mode = '{mode}'")
+    registered = []
+    for n, name in enumerate(_MY_NAMES):
+        source = _my_quote(name)
+        _run(my.admin, f"CREATE TABLE {source} (id int PRIMARY KEY, g int NOT NULL, v int NOT NULL, KEY (g))")
+        body = f"SELECT s.g, SUM(u.w) AS s, COUNT(*) AS c FROM {source} AS s JOIN u ON s.g = u.g GROUP BY s.g"
+        try:
+            my.register(conn, f"v_n{n}", body)
+        except UnsupportedMaterializedViewError:
+            conn.rollback()
+            continue
+        conn.commit()
+        registered.append((f"v_n{n}", source, body))
+    assert len(registered) >= len(_MY_NAMES) - 2, [r[1] for r in registered]
+    writer = my.connect(autocommit=True)
+    _run(writer, "INSERT INTO u VALUES (1, 1, 7), (2, 2, 8)")
+    for _view, source, _body in registered:
+        _run(writer, f"INSERT INTO {source} VALUES (1, 1, 5), (2, 2, 6)")
+    for view, _source, body in registered:
+        _assert_live(my.admin, view, body)
+    for n, (view, source, body) in enumerate(registered):
+        shadowing = my.connect(autocommit=True)
+        _run(shadowing, f"CREATE TEMPORARY TABLE {source} (id int PRIMARY KEY, g int, v int)")
+        assert _refused_as_shadowed(shadowing, f"INSERT INTO u VALUES ({100 + n}, 1, 100)"), (mode, source)
+        shadowing.close()
+        my.conns.remove(shadowing)
+        _assert_live(my.admin, view, body)
 
 
 @needs_my

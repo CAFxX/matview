@@ -237,7 +237,8 @@ def _exposed_name(item: sqlglot_exp.Expr) -> Optional[str]:
     function = item.this if isinstance(item, (sqlglot_exp.Table, sqlglot_exp.Lateral)) else item
     if isinstance(function, (sqlglot_exp.Func, sqlglot_exp.Unnest)):
         # A function without an alias is known by its own name.
-        return function.sql(dialect="postgres").partition("(")[0].strip().lower()
+        written = _tokenize_sql(function.sql(dialect="postgres"), read="postgres", commands=False)
+        return str(written[0].text).lower()
     return None
 
 
@@ -264,7 +265,8 @@ def _items_named(ref: sqlglot_exp.Expr, name: str) -> Iterator[sqlglot_exp.Expr]
                 body = below
                 while isinstance(body, sqlglot_exp.Subquery):
                     body = body.this
-                if below.arg_key == "on" or isinstance(body, sqlglot_exp.Table):
+                grouped = isinstance(below, sqlglot_exp.Subquery) and isinstance(body, sqlglot_exp.Table)
+                if below.arg_key == "on" or grouped:
                     items = items[: at + 1]
                 elif isinstance(below, sqlglot_exp.Subquery):
                     items = []  # A derived table sees no sibling.
@@ -490,7 +492,13 @@ def _mysql_shadow_check(table: str) -> str:
 
 
 def _mysql_literal(text: str) -> str:
-    return "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+    """``text`` as a literal a trigger reads the same under every ``sql_mode``
+    (it keeps the registering session's). A backslash is an escape or itself
+    depending on ``NO_BACKSLASH_ESCAPES``, so a text with one is written in hex;
+    doubled quotes mean one quote in every mode. ``utf8mb3`` holds every name."""
+    if "\\" in text:
+        return f"_utf8mb3 X'{text.encode().hex()}'"
+    return "'" + text.replace("'", "''") + "'"
 
 
 def _mariadb_shadow_check(table: str) -> str:
