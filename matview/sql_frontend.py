@@ -3218,7 +3218,12 @@ def _extract_all_referenced_tables(
     known_tables: Optional[Set[str]] = None,
     dialect: Dialect = Dialect.SQLITE,
 ) -> List[str]:
-    """Extracts all referenced base tables across CTEs, FROM/JOIN clauses, set operations, and subqueries via `sqlglot` AST."""
+    """Extracts all referenced base tables across CTEs, FROM/JOIN clauses, set operations, and subqueries via `sqlglot` AST.
+
+    ``cte_names`` hides names only in the token fallback: the AST walk scopes each
+    ``WITH`` list itself, so the real table a member or a qualified name reads is
+    kept even when some CTE has its name.
+    """
     cte_lower = {c.lower() for c in cte_names}
     found: List[str] = []
     seen_lower: Set[str] = set()
@@ -3254,7 +3259,9 @@ def _extract_all_referenced_tables(
             if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
                 with_node = node.args.get("with_") or node.args.get("with")
                 if isinstance(with_node, sqlglot_exp.With):
-                    is_rec = bool(with_node.args.get("recursive"))
+                    # SQLite resolves a name to any member of the list, itself
+                    # included; elsewhere only RECURSIVE does.
+                    is_rec = bool(with_node.args.get("recursive")) or dialect == Dialect.SQLITE
                     inner_ctes: Set[str] = set(scope_ctes)
                     if is_rec:
                         for cte in with_node.expressions:
@@ -3280,7 +3287,8 @@ def _extract_all_referenced_tables(
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
                 if isinstance(id_node, sqlglot_exp.Identifier):
-                    _add_candidate(node.name, was_quoted=id_node.quoted, scope_ctes=scope_ctes)
+                    # A schema-qualified name is never a CTE.
+                    _add_candidate(node.name, was_quoted=id_node.quoted, scope_ctes=frozenset() if node.db else scope_ctes)
             # Walked below an `exp.Table` too: the leading member of a
             # parenthesized join carries the others, and the arguments of a
             # function in FROM may hold subqueries.
@@ -3292,7 +3300,7 @@ def _extract_all_referenced_tables(
                         if isinstance(item, sqlglot_exp.Expr):
                             _walk_tables(item, scope_ctes)
 
-        _walk_tables(q_ast, frozenset(cte_lower))
+        _walk_tables(q_ast, frozenset())
     except sqlglot.errors.SqlglotError:
         pass
 
