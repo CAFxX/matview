@@ -39,7 +39,7 @@ from .aggregate_semantics import (
 )
 from .diagnostics import Diagnostic, DiagnosticSeverity, Strategy, exact_fallback_message, relaxed_message
 from .engines import AggFunc, Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, _sqlglot_dialect
-from .from_shapes import function_items, group_members, has_parenthesized_join, is_function_item, reads_from_function
+from .from_shapes import group_members, has_parenthesized_join, is_function_item, pragma_items, reads_from_function
 from .logical_ir import SelectItem
 from .native_functions import unclassified_calls
 from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast, rendered_call_head
@@ -906,7 +906,15 @@ class ExactAggregateRoutingMixin(MixinHost):
             root = parse_sql_ast(v.raw_select_sql, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return  # Nothing of the shape is known.
-        from_function = next(function_items(root), None) is not None
+        if self.dialect == Dialect.SQLITE:
+            pragma = next(pragma_items(root, self._schemas_lower.keys()), None)
+            if pragma is not None:
+                raise UnsupportedMaterializedViewError(
+                    f"View '{self.logical_view_name}' reads {pragma}, which reports schema or connection "
+                    "state that no table write changes, so no maintenance strategy can keep it equal. "
+                    "Keep the value in a table of your own and read that table."
+                )
+        from_function = reads_from_function(v.raw_select_sql, self.dialect)
         if not from_function and not has_parenthesized_join(root):
             return
         stars = [it.raw_expr for it in v.select_items if _is_star_item(self._item_ast(it.raw_expr))]

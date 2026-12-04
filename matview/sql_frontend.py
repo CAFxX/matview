@@ -3227,6 +3227,8 @@ def _extract_all_referenced_tables(
     cte_lower = {c.lower() for c in cte_names}
     found: List[str] = []
     seen_lower: Set[str] = set()
+    from .name_binding import cte_key
+
     sql_reserved = {
         "select", "from", "where", "group", "by", "having", "order", "limit", "offset",
         "union", "all", "intersect", "except", "join", "inner", "left", "right", "full",
@@ -3266,13 +3268,13 @@ def _extract_all_referenced_tables(
                     if is_rec:
                         for cte in with_node.expressions:
                             if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
-                                inner_ctes.add(cte.alias.lower())
+                                inner_ctes.add(cte_key(cte.args["alias"].this, dialect))
                     for cte in with_node.expressions:
                         if isinstance(cte, sqlglot_exp.CTE):
                             if isinstance(cte.this, sqlglot_exp.Expr):
                                 _walk_tables(cte.this, frozenset(inner_ctes))
                             if not is_rec and cte.alias:
-                                inner_ctes.add(cte.alias.lower())
+                                inner_ctes.add(cte_key(cte.args["alias"].this, dialect))
                     frozen_inner = frozenset(inner_ctes)
                     for key, val in node.args.items():
                         if key in ("with_", "with"):
@@ -3288,7 +3290,8 @@ def _extract_all_referenced_tables(
                 id_node = node.this
                 if isinstance(id_node, sqlglot_exp.Identifier):
                     # A schema-qualified name is never a CTE.
-                    _add_candidate(node.name, was_quoted=id_node.quoted, scope_ctes=frozenset() if node.db else scope_ctes)
+                    if node.db or cte_key(id_node, dialect) not in scope_ctes:
+                        _add_candidate(node.name, was_quoted=id_node.quoted)
             # Walked below an `exp.Table` too: the leading member of a
             # parenthesized join carries the others, and the arguments of a
             # function in FROM may hold subqueries.
@@ -3552,7 +3555,7 @@ def inline_plain_views(
         return select_sql, ()
 
     # name_binding reads this module's tokenizer, so it is imported here.
-    from .name_binding import cte_reads_own_name, hidden_by_ctes, refuse_captured_view_columns, rename_ctes
+    from .name_binding import cte_key, cte_reads_own_name, hidden_by_ctes, refuse_captured_view_columns, rename_ctes
 
     sg_d = _sqlglot_dialect(dialect)
     try:
@@ -3755,7 +3758,7 @@ def inline_plain_views(
                 if is_rec:
                     for cte in with_node.expressions:
                         if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
-                            inner_ctes.add(cte.alias.lower())
+                            inner_ctes.add(cte_key(cte.args["alias"].this, dialect))
                 for cte in with_node.expressions:
                     if isinstance(cte, sqlglot_exp.CTE):
                         if (
@@ -3771,7 +3774,7 @@ def inline_plain_views(
                         if isinstance(cte.this, sqlglot_exp.Expr):
                             _walk(cte.this, frozenset(inner_ctes), active_stack)
                         if not is_rec and cte.alias:
-                            inner_ctes.add(cte.alias.lower())
+                            inner_ctes.add(cte_key(cte.args["alias"].this, dialect))
                 frozen_inner = frozenset(inner_ctes)
                 for key, val in list(node.args.items()):
                     if key in ("with_", "with"):
@@ -3790,7 +3793,7 @@ def inline_plain_views(
             t_low = (node.name or "").lower()
             matched_entry: Optional[Tuple[str, str]] = None
             stack_key = t_low
-            if not tbl_cat and t_low and (tbl_db or t_low not in scope_ctes):
+            if not tbl_cat and t_low and (tbl_db or cte_key(node.this, dialect) not in scope_ctes):
                 if tbl_db:
                     q_key = f"{tbl_db.lower()}.{t_low}"
                     if q_key in pv_map:

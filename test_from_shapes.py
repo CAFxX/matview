@@ -280,6 +280,7 @@ def _writes(env: _Engine) -> List[str]:
         "UPDATE u SET g = 3 WHERE id = 2",
         "INSERT INTO x VALUES (4, 1, 4), (5, 9, 5)",
         "UPDATE x SET g = 2 WHERE id = 1",
+        "UPDATE x SET w = w + 100 WHERE id = 2",
         env.upsert("v", "(3, 7, 2)", 7),
         "UPDATE u SET w = w + 1",
         "DELETE FROM v WHERE id = 3",
@@ -330,6 +331,8 @@ PAREN_VIEWS = {
     "second_arm": "SELECT g FROM x UNION ALL SELECT v.g FROM (v JOIN u ON v.g = u.g)",
     "derived": "SELECT d.g, d.w FROM (SELECT v.g, v.w FROM (v JOIN u ON v.g = u.g)) AS d",
     "plain_view": "SELECT p.id, p.g FROM pvp AS p",
+    # A parenthesized join only a condition reads leaves ``*`` known.
+    "star_beside_a_condition": "SELECT * FROM x WHERE EXISTS (SELECT 1 FROM (u JOIN v ON v.g = u.g) WHERE u.g = x.g)",
 }
 
 # ``{s}`` is the schema a column or table may be qualified with.
@@ -429,6 +432,9 @@ def test_mysql_json_table_views_match_the_view(my: _My) -> None:
 # --- Functions in FROM ---------------------------------------------------------
 
 PG_FUNCTION_VIEWS = {
+    # Only a condition calls the function: ``*`` and the column types are the table's.
+    "condition_star": "SELECT * FROM x WHERE x.g IN (SELECT f.n FROM generate_series(1, 2) AS f(n))",
+    "condition_table_star": "SELECT x.* FROM x WHERE EXISTS (SELECT 1 FROM generate_series(1, x.g) AS f(n) WHERE f.n > 1)",
     "series": "SELECT x.id, generate_series FROM x, generate_series(1, 2)",
     "unnest": "SELECT x.id, unnest FROM x, unnest(ARRAY[1, 2])",
     "first": "SELECT x.id, generate_series FROM generate_series(1, 2), x",
@@ -471,6 +477,63 @@ def test_pg_star_over_a_function_is_refused_and_listing_the_columns_works(pg: _P
     body = "SELECT x.id, x.g, x.w, generate_series FROM x, generate_series(1, 2)"
     assert pg.register("s_listed", body) == ""
     _write_and_compare(pg, [("s_listed", body)])
+
+
+# A quoted name keeps its case: CTE "X" is not table x.
+PG_QUOTED_CTE_VIEWS = {
+    "beside_a_view_reading_the_table": (
+        'SELECT k.id, k.w FROM x k UNION ALL SELECT s.id, s.w FROM '
+        '(WITH "X" AS (SELECT id, w FROM u) SELECT a.id, a.w FROM x a JOIN pv ON pv.id = a.id) s'
+    ),
+    "beside_a_hiding_cte": (
+        'WITH "X" AS (SELECT id, g FROM u), x AS (SELECT id, w FROM v) '
+        'SELECT pv.id, x.w, "X".g FROM pv JOIN x ON x.id = pv.id JOIN "X" ON "X".id = pv.id'
+    ),
+    "beside_the_table": 'WITH "X" AS (SELECT id FROM u) SELECT x.id, x.w FROM x JOIN "X" k ON k.id = x.id',
+}
+
+
+@needs_pg
+def test_pg_a_quoted_cte_hides_no_table_of_another_case(pg: _Pg) -> None:
+    for name, body in PG_QUOTED_CTE_VIEWS.items():
+        assert pg.register(name, body) == "", name
+    _write_and_compare(pg, list(PG_QUOTED_CTE_VIEWS.items()))
+
+
+@pytest.mark.parametrize("item", ["pragma_page_count() AS p", "pragma_page_count AS p", "pragma_table_info('u') AS p"])
+def test_sqlite_pragma_functions_are_refused(lite: _Sqlite, item: str) -> None:
+    refusal = lite.register("m", f"SELECT x.id, p.* FROM x, {item}")
+    assert "no table write changes" in refusal, refusal
+
+
+def test_sqlite_a_table_named_like_a_pragma_function_is_a_table(lite: _Sqlite) -> None:
+    lite.run("CREATE TABLE pragma_log (id INTEGER PRIMARY KEY, g INTEGER NOT NULL)")
+    body = "SELECT l.id, l.g FROM pragma_log AS l"
+    assert lite.register("m", body) == ""
+    lite.run("INSERT INTO pragma_log VALUES (1, 2)")
+    _compare(lite, [("m", body)], "written")
+
+
+def test_sqlite_star_beside_a_function_only_a_condition_calls_matches(lite: _Sqlite) -> None:
+    body = "SELECT * FROM x WHERE x.g IN (SELECT value FROM json_each('[1, 2]'))"
+    assert lite.register("m", body) == ""
+    _write_and_compare(lite, [("m", body)])
+
+
+@pytest.mark.parametrize(
+    "sql, reaches",
+    [
+        ("SELECT 1 FROM a, generate_series(1, 2)", True),
+        ("SELECT (SELECT 1 FROM generate_series(1, 2)) FROM a", True),
+        ("WITH c AS (SELECT 1 FROM generate_series(1, 2)) SELECT * FROM c", True),
+        ("SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM generate_series(1, 2))", False),
+        ("SELECT a.g FROM a GROUP BY a.g HAVING a.g IN (SELECT 1 FROM generate_series(1, 2))", False),
+        ("SELECT 1 FROM a JOIN b ON b.g IN (SELECT 1 FROM generate_series(1, 2))", False),
+        ("SELECT 1 FROM a JOIN LATERAL generate_series(1, 2) AS z ON true", True),
+    ],
+)
+def test_a_function_only_a_condition_calls_reaches_no_output(sql: str, reaches: bool) -> None:
+    assert reads_from_function(sql, Dialect.POSTGRES) is reaches
 
 
 @needs_pg

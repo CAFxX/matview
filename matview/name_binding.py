@@ -126,6 +126,17 @@ def relation_name(ident: sqlglot_exp.Expr, dialect: Dialect) -> str:
     return name
 
 
+def cte_key(ident: sqlglot_exp.Expr, dialect: Dialect) -> str:
+    """``ident`` as CTE and relation names are compared: PostgreSQL keeps the
+    case of a quoted name and 63 bytes; elsewhere case does not count."""
+    return _key_of(relation_name(ident, dialect), dialect)
+
+
+def _key_of(name: str, dialect: Dialect) -> str:
+    """`cte_key` of a name already read as `relation_name` reads it."""
+    return name.encode()[:63].decode(errors="ignore") if dialect == Dialect.POSTGRES else name.lower()
+
+
 def _cte_name(cte: sqlglot_exp.Expr, dialect: Dialect) -> Optional[str]:
     alias = cte.args.get("alias")
     ident = alias.this if isinstance(alias, sqlglot_exp.TableAlias) else None
@@ -403,19 +414,20 @@ def refuse_captured_view_columns(
 def cte_reads_own_name(cte: sqlglot_exp.CTE, dialect: Dialect) -> bool:
     """Whether the body of ``cte`` reads its own name, unqualified and not
     hidden by a ``WITH`` inside the body."""
-    own = _cte_name(cte, dialect)
-    if own is None:
+    alias = cte.args.get("alias")
+    if not isinstance(alias, sqlglot_exp.TableAlias) or not isinstance(alias.this, sqlglot_exp.Identifier):
         return False
+    own = cte_key(alias.this, dialect)
     for table in cte.this.find_all(sqlglot_exp.Table):
         ident = table.this
         if not isinstance(ident, sqlglot_exp.Identifier) or table.args.get("db") is not None:
             continue
-        if relation_name(ident, dialect).lower() != own.lower():
+        if cte_key(ident, dialect) != own:
             continue
         node = table.parent
         while node is not None and node is not cte:
             nested = _with_of(node)
-            if nested is not None and own in {_cte_name(m, dialect) for m in nested.expressions}:
+            if nested is not None and own in {_key_of(_cte_name(m, dialect) or "", dialect) for m in nested.expressions}:
                 break
             node = node.parent
         else:
@@ -424,9 +436,9 @@ def cte_reads_own_name(cte: sqlglot_exp.CTE, dialect: Dialect) -> bool:
 
 
 def _referenced_names(body: sqlglot_exp.Expr, dialect: Dialect) -> Set[str]:
-    """Lower-cased names of the unqualified relations ``body`` reads, SQLite's
-    ``x IN table`` included."""
-    names = {name.lower() for table, _i, name in _relation_references(body, dialect) if table.args.get("db") is None}
+    """The unqualified relations ``body`` reads, as `cte_key` compares them,
+    SQLite's ``x IN table`` included."""
+    names = {cte_key(ident, dialect) for table, ident, _n in _relation_references(body, dialect) if table.args.get("db") is None}
     for node in body.find_all(sqlglot_exp.In):
         field = node.args.get("field")
         if isinstance(field, sqlglot_exp.Column) and not field.table:
@@ -436,14 +448,14 @@ def _referenced_names(body: sqlglot_exp.Expr, dialect: Dialect) -> Set[str]:
 
 def hidden_by_ctes(body: sqlglot_exp.Expr, ctes: AbstractSet[str], dialect: Dialect) -> Set[str]:
     """The relations a plain view's ``body`` reads that a CTE of ``ctes``
-    (lower-cased names visible where it is inlined) would stand in for."""
+    (`cte_key` of the names visible where it is inlined) would stand in for."""
     return _referenced_names(body, dialect) & ctes
 
 
 def rename_ctes(root: sqlglot_exp.Expr, names: AbstractSet[str], dialect: Dialect) -> None:
-    """Give every CTE of ``root`` whose lower-cased name is in ``names`` a name
-    nothing else in ``root`` has; references to it keep the old name as their
-    alias, so columns are written as before."""
+    """Give every CTE of ``root`` whose `cte_key` is in ``names`` a name nothing
+    else in ``root`` has; references to it keep the old name as their alias, so
+    columns are written as before."""
     for node in root.find_all(sqlglot_exp.In):
         field = node.args.get("field")
         if isinstance(field, sqlglot_exp.Column) and field.name.lower() in names:
@@ -455,29 +467,30 @@ def rename_ctes(root: sqlglot_exp.Expr, names: AbstractSet[str], dialect: Dialec
     fresh: Dict[str, str] = {}
     for name in sorted(names):
         new, n = f"{name}_cte", 1
-        while new in taken:
+        while new.lower() in taken:
             n += 1
             new = f"{name}_cte{n}"
+        taken.add(new.lower())
         fresh[name] = new
     references = [
-        (table, name)
+        (table, key)
         for table in root.find_all(sqlglot_exp.Table)
         if isinstance(table.this, sqlglot_exp.Identifier)
         and table.args.get("db") is None
-        and (name := relation_name(table.this, dialect)).lower() in names
-        and name.lower() in {v.lower() for v in _visible_ctes(table, dialect)}
+        and (key := cte_key(table.this, dialect)) in names
+        and key in {_key_of(v, dialect) for v in _visible_ctes(table, dialect)}
     ]
-    for table, name in references:
+    for table, key in references:
         if _alias_identifier(table) is None:
             table.set("alias", sqlglot_exp.TableAlias(this=table.this.copy()))
-        table.set("this", sqlglot_exp.to_identifier(fresh[name.lower()], quoted=bool(table.this.args.get("quoted"))))
+        table.set("this", sqlglot_exp.to_identifier(fresh[key], quoted=bool(table.this.args.get("quoted"))))
     for cte in root.find_all(sqlglot_exp.CTE):
         alias = cte.args.get("alias")
         if not isinstance(alias, sqlglot_exp.TableAlias):
             continue
         ident = alias.this
-        if isinstance(ident, sqlglot_exp.Identifier) and ident.name.lower() in fresh:
-            alias.set("this", sqlglot_exp.to_identifier(fresh[ident.name.lower()], quoted=ident.quoted))
+        if isinstance(ident, sqlglot_exp.Identifier) and cte_key(ident, dialect) in fresh:
+            alias.set("this", sqlglot_exp.to_identifier(fresh[cte_key(ident, dialect)], quoted=ident.quoted))
 
 
 def _qualify_relations(
@@ -690,6 +703,8 @@ def guard_mysql_temporary_tables(
 
 
 __all__: Tuple[str, ...] = (
+    "cte_key",
+    "cte_reads_own_name",
     "guard_mysql_temporary_tables",
     "hidden_by_ctes",
     "mysql_creates_temporary_table",

@@ -9,7 +9,7 @@ identifier, an `exp.Unnest` or an `exp.Lateral`. Code that stops at an
 
 from __future__ import annotations
 
-from typing import Iterator, Optional
+from typing import AbstractSet, Iterator, Optional
 
 import sqlglot
 import sqlglot.errors
@@ -23,6 +23,7 @@ __all__ = (
     "has_parenthesized_join",
     "is_function_item",
     "is_join_group",
+    "pragma_items",
     "reads_from_function",
 )
 
@@ -30,11 +31,14 @@ _QUERIES = (sqlglot_exp.Select, sqlglot_exp.SetOperation)
 
 
 def has_parenthesized_join(root: sqlglot_exp.Expr) -> bool:
-    """Whether any ``FROM`` item of ``root``, at any depth, is a parenthesized
-    table reference or join."""
+    """Whether the output of ``root`` can come from a parenthesized table
+    reference or join, at any depth outside conditions."""
     return any(
-        node.args.get("joins")  # Only the leading member of a group carries joins.
-        or (isinstance(node, sqlglot_exp.Subquery) and isinstance(node.this, sqlglot_exp.Table))
+        (
+            node.args.get("joins")  # Only the leading member of a group carries joins.
+            or (isinstance(node, sqlglot_exp.Subquery) and isinstance(node.this, sqlglot_exp.Table))
+        )
+        and not _only_filters(node)
         for node in root.find_all(sqlglot_exp.Subquery, sqlglot_exp.Table)
     )
 
@@ -83,10 +87,32 @@ def function_items(root: sqlglot_exp.Expr) -> Iterator[sqlglot_exp.Expr]:
                 yield item
 
 
+def _only_filters(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` sits in a ``WHERE``, ``HAVING`` or join condition, where
+    it can decide which rows there are but not what an output column holds."""
+    while node.parent is not None:
+        if isinstance(node.parent, (sqlglot_exp.Where, sqlglot_exp.Having)):
+            return True
+        if isinstance(node.parent, sqlglot_exp.Join) and node.arg_key == "on":
+            return True
+        node = node.parent
+    return False
+
+
+def pragma_items(root: sqlglot_exp.Expr, tables: AbstractSet[str]) -> Iterator[str]:
+    """The SQLite pragma table-valued functions ``root`` reads, called or not:
+    names starting with ``pragma_`` that are none of ``tables`` (lower-cased)."""
+    for node in root.find_all(sqlglot_exp.Table):
+        name = str(node.this.this if isinstance(node.this, sqlglot_exp.Anonymous) else node.name)
+        if name.lower().startswith("pragma_") and name.lower() not in tables:
+            yield name
+
+
 def reads_from_function(sql: str, dialect: Dialect) -> bool:
-    """Whether the query ``sql`` calls a function in a table position."""
+    """Whether the output of the query ``sql`` can come from a function in a
+    table position (one that only a condition calls cannot)."""
     try:
         root = sqlglot.parse_one(sql, read=dialect.value)
     except sqlglot.errors.SqlglotError:
         return False  # Refused where the query is parsed.
-    return next(function_items(root), None) is not None
+    return any(not _only_filters(f) for f in function_items(root))
