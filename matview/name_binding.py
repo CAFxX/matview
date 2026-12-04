@@ -450,7 +450,9 @@ def rename_ctes(root: sqlglot_exp.Expr, names: AbstractSet[str], dialect: Dialec
         table.set("this", sqlglot_exp.to_identifier(fresh[name.lower()], quoted=bool(table.this.args.get("quoted"))))
     for cte in root.find_all(sqlglot_exp.CTE):
         alias = cte.args.get("alias")
-        ident = alias.this if isinstance(alias, sqlglot_exp.TableAlias) else None
+        if not isinstance(alias, sqlglot_exp.TableAlias):
+            continue
+        ident = alias.this
         if isinstance(ident, sqlglot_exp.Identifier) and ident.name.lower() in fresh:
             alias.set("this", sqlglot_exp.to_identifier(fresh[ident.name.lower()], quoted=ident.quoted))
 
