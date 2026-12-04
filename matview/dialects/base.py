@@ -5559,7 +5559,9 @@ class DialectBaseMixin(MixinHost):
                 # runtime storage class; declaring any non-BLOB affinity would
                 # coerce values (e.g. REAL 4000.0 -> INTEGER 4000 or REAL -> TEXT).
                 return "BLOB"
-            c_def = self._lookup_col_def(item.arg_expr)
+            # (_lookup_source_col_def: a set-operation derived column has the
+            # branches' common type, not a same-named base column's.)
+            c_def = self._lookup_source_col_def(item.arg_expr)
             if c_def:
                 return self._minmax_result_type(self._normalize_dialect_type(c_def.data_type), item.arg_expr)
             arg_item = SelectItem(raw_expr=item.arg_expr, alias=item.alias, is_aggregate=False)

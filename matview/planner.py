@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -394,6 +394,8 @@ class PlannerMixin(MixinHost):
             common_type=lambda ts, has_null: self._common_storage_type(list(ts), has_null=has_null),
             literal_type=lambda lit: self._literal_storage_type(lit),
             expr_type=lambda e: self._float_resolver_expr_type(e),
+            int_arithmetic_type=lambda e: self._int_arithmetic_expr_type(e),
+            is_integer_type=lambda t: numeric_type_family(norm_type(t), _sqlglot_dialect(self.dialect)) == "int",
         )
         self._float_resolver = resolver
         self._float_root = root
@@ -1066,6 +1068,60 @@ class PlannerMixin(MixinHost):
             if isinstance(to, sqlglot_exp.DataType) and to.this in self._CAST_TYPED_DTYPES:
                 return norm_type(to.sql(dialect=_sqlglot_dialect(self.dialect)))
         return self._float_double_expr_type(e)
+
+    _INT_WIDTHS: ClassVar[Mapping[Any, int]] = {
+        sqlglot_exp.DataType.Type.TINYINT: 1, sqlglot_exp.DataType.Type.SMALLINT: 2,
+        sqlglot_exp.DataType.Type.MEDIUMINT: 3, sqlglot_exp.DataType.Type.INT: 4,
+        sqlglot_exp.DataType.Type.BIGINT: 8,
+    }
+
+    def _int_arithmetic_expr_type(self, e: Any) -> Optional[str]:
+        """The type a set-operation column gets from a branch that adds,
+        subtracts or multiplies signed integer base columns and integer
+        literals: BIGINT on MySQL/MariaDB, the widest operand type (at least
+        what holds each literal) on PostgreSQL. None otherwise: unsigned
+        operands (the result depends on sql_mode), division, other operand
+        types, and SQLite, whose integer arithmetic overflows into REAL."""
+        resolver: Optional[ScopeResolver] = getattr(self, "_float_resolver", None)
+        if resolver is None or self.dialect not in (Dialect.POSTGRES, Dialect.MYSQL):
+            return None
+        widths: List[int] = []
+        columns = 0
+        pending: List[Any] = [e]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, sqlglot_exp.Paren):
+                pending.append(node.this)
+            elif isinstance(node, (sqlglot_exp.Add, sqlglot_exp.Sub, sqlglot_exp.Mul)):
+                pending += [node.this, node.expression]
+            elif isinstance(node, sqlglot_exp.Literal):
+                if node.args.get("is_string") or not is_unsigned_int_literal(str(node.this)):
+                    return None
+                value = int(str(node.this))
+                if value >= 2**63:
+                    return None
+                widths.append(4 if value < 2**31 else 8)
+            elif isinstance(node, sqlglot_exp.Column):
+                res = resolver.resolve(node)
+                if not res.ok or res.column is None:
+                    return None
+                declared = parse_type_text(res.column.data_type, self.dialect)
+                if declared is None or len(declared.head_words) != 1 or declared.modifiers or declared.array_dims:
+                    return None  # UNSIGNED, ZEROFILL, int[]
+                dt = parse_data_type(norm_type(res.column.data_type), _sqlglot_dialect(self.dialect))
+                width = self._INT_WIDTHS.get(dt.this) if dt is not None else None
+                if width is None:
+                    return None
+                widths.append(width)
+                columns += 1
+            else:
+                return None
+        if not columns:
+            return None
+        if self.dialect == Dialect.MYSQL:
+            return "BIGINT"
+        widest = max(widths)
+        return "SMALLINT" if widest == 2 else "INTEGER" if widest == 4 else "BIGINT"
 
     def _float_double_expr_type(self, e: Any) -> Optional[str]:
         """The engine type of an arithmetic expression that provably yields a

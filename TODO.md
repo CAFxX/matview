@@ -87,6 +87,8 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 
 Semantics
 
+- [ ] **The float refresh type refusal suggests an opt-in already accepted** (`_refuse_unprovable_float_refresh_types`; found on MySQL 8.4): under `FLOAT_REASSOCIATION_ALLOWED` a view that still ends in a full refresh and has unprovable column types is refused with "or accept FLOAT_REASSOCIATION_ALLOWED". Fix: drop the hint there and name a CAST remedy.
+- [ ] **Bare-name column lookups ignore CTE and derived-table scope** (`_lookup_col_def`): a set-operation column resolves to a same-named base column, usually the first branch's. `MIN`/`MAX` use the scoped lookup now (stored types were narrower than the live view's; writes failed on MySQL 8.4). The other callers are not audited.
 - [ ] **PostgreSQL float, real and bytea text renderings use the writer's output settings** (SEM-F1; PG 15 and 18): stored values and filters silently diverge. Fix: classify every GUC-dependent output function (also xml) as session-dependent, preferably by allowlist (SEM-D1).
 - [ ] **MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`** (SEM-F6; MySQL 8.4, MariaDB 11.8): projections, keys and WHERE diverge silently. Fix: refuse as session-dependent with a remedy, or apply the function in the reader view.
 - [ ] **Drift reports ok after table swaps and partition maintenance** (SEM-F9, CON-F13; MySQL 8.4, MariaDB 11.8): RENAME swaps leave triggers on the old table; TRUNCATE, DROP and EXCHANGE PARTITION desync silently (EXCHANGE not concluded on MariaDB). Fix: compare each trigger's event table, timing and body and the partition or table identity with the catalog; explicit refused-by-default limitation for partitioned sources; swap tests on all engines.

@@ -172,6 +172,8 @@ class ScopeResolver:
         common_type: Optional[Callable[[List[str], bool], Optional[str]]] = None,
         literal_type: Optional[Callable[[Any], str]] = None,
         expr_type: Optional[Callable[[Any], Optional[str]]] = None,
+        int_arithmetic_type: Optional[Callable[[Any], Optional[str]]] = None,
+        is_integer_type: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self.root = root
         self.schemas = schemas_lower
@@ -181,6 +183,10 @@ class ScopeResolver:
         self.literal_type = literal_type  # the engine type of a numeric literal
         # The provable type of a branch expression (None: not provable).
         self.expr_type = expr_type
+        # The type of a branch expression doing integer arithmetic, accepted only
+        # when the whole set-operation column is then an integer (is_integer_type).
+        self.int_arithmetic_type = int_arithmetic_type
+        self.is_integer_type = is_integer_type
         self._ctes: Dict[str, Tuple[Any, bool]] = {}
         for cte in root.find_all(sqlglot_exp.CTE):
             if cte.alias:
@@ -334,6 +340,7 @@ class ScopeResolver:
         kind_txt = "a recursive CTE" if src.recursive else "a set-operation derived table"
         types: List[str] = []
         has_null = False
+        int_arithmetic = False
         for br in src.branches or []:
             if pos >= len(br.expressions):
                 return Resolution(UNKNOWN, reason=f"column {name} of a set-operation derived table (arity)")
@@ -359,6 +366,9 @@ class ScopeResolver:
                 continue
             if not isinstance(inner, sqlglot_exp.Column) or isinstance(inner.this, sqlglot_exp.Star):
                 et = self.expr_type(inner) if self.expr_type is not None else None
+                if not et and not src.recursive and self.int_arithmetic_type is not None:
+                    et = self.int_arithmetic_type(inner)
+                    int_arithmetic = int_arithmetic or bool(et)
                 if et:
                     types.append(et)
                     continue
@@ -370,6 +380,8 @@ class ScopeResolver:
                 return Resolution(UNKNOWN if r.status != CONFLICT else CONFLICT, reason=r.reason or f"a branch of column {name} is not a base column")
             types.append(r.column.data_type)
         common = self.common_type(types, has_null) if types else None
+        if int_arithmetic and not (common and self.is_integer_type is not None and self.is_integer_type(common)):
+            return Resolution(UNKNOWN, reason=f"column {name} of {kind_txt} is an expression in a branch")
         if not common:
             return Resolution(UNKNOWN, reason=f"column {name} of a set-operation derived table has no provable common type")
         return Resolution(BASE, ColumnDef(name=name, data_type=common), None)

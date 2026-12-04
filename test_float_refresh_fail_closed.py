@@ -765,6 +765,173 @@ class NativeDifferential(unittest.TestCase):
             conn.close()
 
 
+# Integer arithmetic in a set-operation branch (deferred scale-3 fuzz view
+# cte_union_agg_2) is provably integer: the view is not a floating-point view,
+# and its set-operation column has the branches' common type. Table ``a`` names
+# its column like the set-operation column ``v``, whose type is not a.v's.
+_INT_UNION = (
+    "WITH u AS (SELECT k, v FROM a UNION ALL SELECT k, {expr} AS v FROM b) "
+    "SELECT k, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi FROM u GROUP BY k"
+)
+# Group key: MySQL's PAD SPACE collation sends the view to the full refresh of
+# the original query (the failing fuzz path); an integer key stays incremental.
+_INT_UNION_KEYS = {
+    Dialect.POSTGRES: ("VARCHAR(20)", "INTEGER"),
+    Dialect.MYSQL: ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "INTEGER"),
+}
+# (engine, a.v type, b.c type, b's branch expression, large b.c, stored MIN/MAX type)
+_INT_UNION_CASES = [
+    (Dialect.POSTGRES, "INTEGER", "INTEGER", "c * 5", 10**8, "INTEGER"),
+    (Dialect.POSTGRES, "SMALLINT", "SMALLINT", "c + c", 10**4, "SMALLINT"),
+    (Dialect.POSTGRES, "SMALLINT", "SMALLINT", "(c + c) - 1", 10**4, "INTEGER"),  # the literal is int4
+    (Dialect.POSTGRES, "SMALLINT", "INTEGER", "c * 5000000000", 10**8, "BIGINT"),
+    (Dialect.POSTGRES, "SMALLINT", "BIGINT", "c", 10**12, "BIGINT"),
+    (Dialect.MYSQL, "INT", "INT", "c * 5", 10**9, "BIGINT"),
+    (Dialect.MYSQL, "SMALLINT", "SMALLINT", "(c * c) - 1", 3 * 10**4, "BIGINT"),
+    (Dialect.MYSQL, "TINYINT", "BIGINT", "c", 10**12, "BIGINT"),
+]
+# Not provably integer: (engine kind, b.c type, branch expression)
+_INT_UNION_UNPROVABLE = [
+    ("pg", "INTEGER", "c / 2"),
+    ("pg", "INTEGER", "c * 1.5"),
+    ("pg", "INTEGER", "c * 18446744073709551615"),
+    ("pg", "NUMERIC(10,2)", "c * 5"),
+    ("mysql", "INT UNSIGNED", "c * 5"),
+    ("mysql", "INT(10) ZEROFILL", "c * 5"),
+    ("mysql", "INT", "c / 2"),
+    ("mariadb", "BIGINT UNSIGNED", "c - 1"),
+]
+
+
+def _int_union_ddl(anchor: str, branch: str, key: str) -> str:
+    return (f"CREATE TABLE a (id INT PRIMARY KEY, k {key}, v {anchor});"
+            f"CREATE TABLE b (id INT PRIMARY KEY, k {key}, c {branch});")
+
+
+class IntegerSetOpArithmetic(unittest.TestCase):
+    def _compile(self, kind: str, ddl: str, select: str, accept: Sequence[str]) -> Any:
+        dialect, version, _ = _SCHEMAS[kind]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                parse_table_schema(ddl, dialect=dialect), f"CREATE VIEW m AS {select};", dialect=dialect,
+                engine_version=version, ignore_limitations=True, accept_limitations=tuple(accept))
+
+    def test_offline_provably_integer_views_need_no_float_opt_in(self) -> None:
+        for engine, anchor, branch, expr, _, stored in _INT_UNION_CASES:
+            kinds = ("pg",) if engine == Dialect.POSTGRES else ("mysql", "mariadb")
+            for kind in kinds:
+                for key in _INT_UNION_KEYS[engine]:
+                    for accept in ((), ("FLOAT_REASSOCIATION_ALLOWED",), REFRESH_OPT_IN):
+                        with self.subTest(engine=kind, expr=expr, anchor=anchor, key=key, accept=accept):
+                            plan = self._compile(kind, _int_union_ddl(anchor, branch, key),
+                                                 _INT_UNION.format(expr=expr), accept)
+                            self.assertFalse([x.code for x in plan.limitations if "FLOAT" in x.code])
+                            types = dict(_backing_columns(plan))
+                            expected = "INT" if stored == "INTEGER" else stored
+                            self.assertEqual((types["lo"], types["hi"]), (expected, expected))
+
+    def test_offline_unprovable_arithmetic_is_still_refused(self) -> None:
+        for kind, branch, expr in _INT_UNION_UNPROVABLE:
+            with self.subTest(engine=kind, type=branch, expr=expr):
+                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "is an expression in a branch"):
+                    self._compile(kind, _int_union_ddl("INT", branch, "INTEGER"),
+                                  _INT_UNION.format(expr=expr), REFRESH_OPT_IN)
+
+    def test_sqlite_integer_arithmetic_is_still_refused(self) -> None:
+        # SQLite integer arithmetic overflows into REAL, also in STRICT tables.
+        ddl = ("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER) STRICT;"
+               "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, c INTEGER) STRICT;")
+        with self.assertRaises(DiagnosedRefusal) as ctx:
+            generate_materialized_view(parse_table_schema(ddl, dialect=Dialect.SQLITE),
+                                       f"CREATE VIEW m AS {_INT_UNION.format(expr='c * 5')};", dialect=Dialect.SQLITE)
+        self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
+
+    def test_native_rows_and_column_types_equal_the_original_view(self) -> None:
+        engines = _native_engines()
+        if not engines:
+            self.skipTest("POSTGRES_DSN / MYSQL_DSN not set; native engine test only")
+        for engine, dsn in engines:
+            self._run_native(engine, dsn)
+
+    def _run_native(self, engine: Dialect, dsn: str) -> None:
+        import uuid
+
+        conn = _connect(engine, dsn)
+        cur = conn.cursor()
+        schema = f"mv_iu_{uuid.uuid4().hex[:8]}"
+        if engine == Dialect.POSTGRES:
+            cur.execute(f'CREATE SCHEMA "{schema}"')
+            cur.execute(f'SET search_path TO "{schema}"')
+        mgr = MaterializedViewManager(conn, dialect=engine)
+        created: List[Tuple[Any, List[str]]] = []
+
+        def rows(sql: str) -> List[Any]:
+            cur.execute(sql)
+            out = sorted((tuple(_exact(v) for v in r) for r in cur.fetchall()), key=repr)
+            conn.commit()
+            return out
+
+        def column_types(relation: str) -> List[Any]:
+            if engine == Dialect.POSTGRES:
+                cur.execute("SELECT attname, format_type(atttypid, NULL) FROM pg_attribute "
+                            "WHERE attrelid = %s::regclass AND attnum > 0 ORDER BY attnum", (relation,))
+            else:  # data type and scale: SUM's DECIMAL precision is not part of the value type
+                cur.execute("SELECT column_name, data_type, numeric_scale FROM information_schema.columns "
+                            "WHERE table_schema = DATABASE() AND table_name = %s ORDER BY ordinal_position",
+                            (relation,))
+            return [tuple(r) for r in cur.fetchall()]
+
+        try:
+            cases = [c for c in _INT_UNION_CASES if c[0] == engine]
+            for i, (_, anchor, branch, expr, big, _) in enumerate(cases):
+                for j, key in enumerate(_INT_UNION_KEYS[engine]):
+                    tag = f"{schema[-8:]}_{i}_{j}"
+                    a, b, view, ctas = f"a_{tag}", f"b_{tag}", f"m_{tag}", f"c_{tag}"
+                    ddl = _int_union_ddl(anchor, branch, key)
+                    created.append((None, [ctas, a, b]))
+                    for table, statement in zip((a, b), ddl.split(";")):
+                        cur.execute(statement.replace(f"TABLE {table[0]} ", f"TABLE {table} "))
+                        if engine == Dialect.MYSQL:
+                            cur.execute(f"CREATE INDEX {table}_k ON {table} (k)")
+                    k1, k2 = ("'x'", "'y'") if j == 0 else ("1", "2")
+                    cur.execute(f"INSERT INTO {a} VALUES (1, {k1}, 3), (2, {k2}, NULL)")
+                    cur.execute(f"INSERT INTO {b} VALUES (1, {k1}, 7), (2, {k2}, -4)")
+                    conn.commit()
+                    sql = (f"WITH u AS (SELECT k, v FROM {a} UNION ALL SELECT k, {expr} AS v FROM {b}) "
+                           "SELECT k, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi FROM u GROUP BY k")
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        # MySQL/MariaDB: the generic MYSQL_NO_TRUNCATE_TRIGGER needs the global override
+                        plan = mgr.register_view(f"CREATE VIEW {view} AS {sql};",
+                                                 ignore_limitations=engine == Dialect.MYSQL)
+                    conn.commit()
+                    created[-1] = (plan, [ctas, a, b])
+                    self.assertLessEqual({x.code for x in plan.limitations}, {"MYSQL_NO_TRUNCATE_TRIGGER"})
+                    for step in (None, f"INSERT INTO {b} VALUES (3, {k2}, {big})",
+                                 f"UPDATE {b} SET c = -{big} WHERE id = 1", f"DELETE FROM {b} WHERE id = 3"):
+                        if step:
+                            cur.execute(step)
+                            conn.commit()
+                        self.assertEqual(rows(f"SELECT * FROM {view}"), rows(sql), f"{engine.value} {expr}: {step}")
+                    cur.execute(f"CREATE TABLE {ctas} AS {sql}")
+                    self.assertEqual(column_types(view), column_types(ctas), f"{engine.value} {anchor} {branch} {expr}")
+                    conn.commit()
+        finally:
+            conn.rollback()
+            if engine == Dialect.POSTGRES:
+                cur.execute("SET search_path TO public")
+                cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            else:
+                for plan, tables in created:
+                    if plan is not None:
+                        mgr.drop_view(plan.view_name)
+                    for table in tables:
+                        cur.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.commit()
+            conn.close()
+
+
 class SqliteRefusalAndRemedies(unittest.TestCase):
     """SQLite (native, in-process): SUM/AVG/TOTAL over a value that can be
     REAL are refused by default (ANALYZE alone can change the plan's row
