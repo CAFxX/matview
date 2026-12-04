@@ -28,6 +28,7 @@ MariaDB 11.8).
 
 from __future__ import annotations
 
+import itertools
 import unittest
 import warnings
 from decimal import Decimal
@@ -769,10 +770,21 @@ class NativeDifferential(unittest.TestCase):
 # cte_union_agg_2) is provably integer: the view is not a floating-point view,
 # and its set-operation column has the branches' common type. Table ``a`` names
 # its column like the set-operation column ``v``, whose type is not a.v's.
-_INT_UNION = (
-    "WITH u AS (SELECT k, v FROM a UNION ALL SELECT k, {expr} AS v FROM b) "
-    "SELECT k, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi FROM u GROUP BY k"
+_INT_UNION_ARMS = "SELECT k, v FROM {a} UNION ALL SELECT k, {expr} AS v FROM {b}"
+_INT_UNION_SELECT = "SELECT k, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi FROM {source} GROUP BY k"
+_INT_UNION_FORMS = ("WITH u AS ({arms}) " + _INT_UNION_SELECT.format(source="u"),
+                    _INT_UNION_SELECT.format(source="({arms}) u"))
+# Only a view whose sole source is the set operation is accepted: elsewhere a
+# column name can be typed from the wrong relation, so these stay refused.
+_INT_UNION_OTHER_SHAPES = (
+    "SELECT k, SUM(w) AS s FROM (SELECT k, v AS w FROM u) t GROUP BY k",
+    "SELECT u.k, SUM(u.v) AS s FROM u JOIN a ON a.id = u.k GROUP BY u.k",
+    "SELECT k, SUM(v) AS s FROM u WHERE k IN (SELECT k FROM a) GROUP BY k",
 )
+
+
+def _int_union(expr: str, form: int = 0, a: str = "a", b: str = "b") -> str:
+    return _INT_UNION_FORMS[form].format(arms=_INT_UNION_ARMS.format(a=a, b=b, expr=expr))
 # Group key: MySQL's PAD SPACE collation sends the view to the full refresh of
 # the original query (the failing fuzz path); an integer key stays incremental.
 _INT_UNION_KEYS = {
@@ -821,11 +833,13 @@ class IntegerSetOpArithmetic(unittest.TestCase):
         for engine, anchor, branch, expr, _, stored in _INT_UNION_CASES:
             kinds = ("pg",) if engine == Dialect.POSTGRES else ("mysql", "mariadb")
             for kind in kinds:
-                for key in _INT_UNION_KEYS[engine]:
-                    for accept in ((), ("FLOAT_REASSOCIATION_ALLOWED",), REFRESH_OPT_IN):
-                        with self.subTest(engine=kind, expr=expr, anchor=anchor, key=key, accept=accept):
+                # The key type only changes the strategy on MySQL/MariaDB.
+                for key in _INT_UNION_KEYS[engine][:1 if engine == Dialect.POSTGRES else 2]:
+                    # default in both query forms; the fuzz harness's opt-in in the first
+                    for form, accept in ((0, ()), (1, ()), (0, ("FLOAT_REASSOCIATION_ALLOWED",))):
+                        with self.subTest(engine=kind, expr=expr, anchor=anchor, key=key, form=form, accept=accept):
                             plan = self._compile(kind, _int_union_ddl(anchor, branch, key),
-                                                 _INT_UNION.format(expr=expr), accept)
+                                                 _int_union(expr, form), accept)
                             self.assertFalse([x.code for x in plan.limitations if "FLOAT" in x.code])
                             types = dict(_backing_columns(plan))
                             expected = "INT" if stored == "INTEGER" else stored
@@ -835,8 +849,16 @@ class IntegerSetOpArithmetic(unittest.TestCase):
         for kind, branch, expr in _INT_UNION_UNPROVABLE:
             with self.subTest(engine=kind, type=branch, expr=expr):
                 with self.assertRaisesRegex(UnsupportedMaterializedViewError, "is an expression in a branch"):
-                    self._compile(kind, _int_union_ddl("INT", branch, "INTEGER"),
-                                  _INT_UNION.format(expr=expr), REFRESH_OPT_IN)
+                    self._compile(kind, _int_union_ddl("INT", branch, "INTEGER"), _int_union(expr), REFRESH_OPT_IN)
+
+    def test_offline_other_shapes_over_integer_arithmetic_stay_refused(self) -> None:
+        arms = _INT_UNION_ARMS.format(a="a", b="b", expr="c * 5")
+        for kind in _SCHEMAS:
+            for select in _INT_UNION_OTHER_SHAPES:
+                with self.subTest(engine=kind, select=select):
+                    with self.assertRaises(UnsupportedMaterializedViewError):
+                        self._compile(kind, _int_union_ddl("INT", "INT", "INTEGER"),
+                                      f"WITH u AS ({arms}) {select}", ())
 
     def test_sqlite_integer_arithmetic_is_still_refused(self) -> None:
         # SQLite integer arithmetic overflows into REAL, also in STRICT tables.
@@ -844,7 +866,7 @@ class IntegerSetOpArithmetic(unittest.TestCase):
                "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, c INTEGER) STRICT;")
         with self.assertRaises(DiagnosedRefusal) as ctx:
             generate_materialized_view(parse_table_schema(ddl, dialect=Dialect.SQLITE),
-                                       f"CREATE VIEW m AS {_INT_UNION.format(expr='c * 5')};", dialect=Dialect.SQLITE)
+                                       f"CREATE VIEW m AS {_int_union('c * 5')};", dialect=Dialect.SQLITE)
         self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
 
     def test_native_rows_and_column_types_equal_the_original_view(self) -> None:
@@ -863,6 +885,7 @@ class IntegerSetOpArithmetic(unittest.TestCase):
         if engine == Dialect.POSTGRES:
             cur.execute(f'CREATE SCHEMA "{schema}"')
             cur.execute(f'SET search_path TO "{schema}"')
+            conn.commit()
         mgr = MaterializedViewManager(conn, dialect=engine)
         created: List[Tuple[Any, List[str]]] = []
 
@@ -885,8 +908,10 @@ class IntegerSetOpArithmetic(unittest.TestCase):
         try:
             cases = [c for c in _INT_UNION_CASES if c[0] == engine]
             for i, (_, anchor, branch, expr, big, _) in enumerate(cases):
-                for j, key in enumerate(_INT_UNION_KEYS[engine]):
-                    tag = f"{schema[-8:]}_{i}_{j}"
+                # (the first case also in the derived-table form)
+                for (j, key), form in itertools.product(
+                        enumerate(_INT_UNION_KEYS[engine]), range(len(_INT_UNION_FORMS) if i == 0 else 1)):
+                    tag = f"{schema[-8:]}_{i}_{j}_{form}"
                     a, b, view, ctas = f"a_{tag}", f"b_{tag}", f"m_{tag}", f"c_{tag}"
                     ddl = _int_union_ddl(anchor, branch, key)
                     created.append((None, [ctas, a, b]))
@@ -898,8 +923,7 @@ class IntegerSetOpArithmetic(unittest.TestCase):
                     cur.execute(f"INSERT INTO {a} VALUES (1, {k1}, 3), (2, {k2}, NULL)")
                     cur.execute(f"INSERT INTO {b} VALUES (1, {k1}, 7), (2, {k2}, -4)")
                     conn.commit()
-                    sql = (f"WITH u AS (SELECT k, v FROM {a} UNION ALL SELECT k, {expr} AS v FROM {b}) "
-                           "SELECT k, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi FROM u GROUP BY k")
+                    sql = _int_union(expr, form, a, b)
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
                         # MySQL/MariaDB: the generic MYSQL_NO_TRUNCATE_TRIGGER needs the global override

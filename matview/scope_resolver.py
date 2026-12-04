@@ -164,6 +164,49 @@ def _src_alias(node: Any) -> str:
     return (getattr(alias, "name", "") or "").lower() if alias is not None else ""
 
 
+def reads_one_set_operation(root: Any, schemas_lower: Mapping[str, Any]) -> bool:
+    """True when ``root`` is a SELECT whose only source is one non-recursive set
+    operation (its sole CTE, named in FROM, or a derived table) of SELECTs that
+    each read one base table, with no other SELECT anywhere: a column name then
+    has exactly one possible meaning outside the branches."""
+    if not isinstance(root, sqlglot_exp.Select) or root.args.get("joins"):
+        return False
+    source = getattr(root.args.get("from_") or root.args.get("from"), "this", None)
+    with_node = root.args.get("with_") or root.args.get("with")
+    cte_name = ""
+    if with_node is None:
+        if not isinstance(source, sqlglot_exp.Subquery):
+            return False
+        body: Any = source.this
+    else:
+        if with_node.args.get("recursive") or len(with_node.expressions) != 1:
+            return False
+        cte_name = with_node.expressions[0].alias.lower()
+        if not isinstance(source, sqlglot_exp.Table) or source.args.get("db") or source.name.lower() != cte_name:
+            return False
+        body = with_node.expressions[0].this
+    if not isinstance(body, sqlglot_exp.SetOperation):
+        return False
+    branches = 0
+    pending: List[Any] = [body]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, sqlglot_exp.Subquery):
+            pending.append(node.this)
+        elif isinstance(node, sqlglot_exp.SetOperation):
+            pending += [node.this, node.expression]
+        else:
+            if not isinstance(node, sqlglot_exp.Select) or node.args.get("joins"):
+                return False
+            table = getattr(node.args.get("from_") or node.args.get("from"), "this", None)
+            if not isinstance(table, sqlglot_exp.Table):
+                return False
+            if table.name.lower() == cte_name or table.name.lower() not in schemas_lower:
+                return False
+            branches += 1
+    return len(list(root.find_all(sqlglot_exp.Select))) == branches + 1
+
+
 class ScopeResolver:
     def __init__(
         self,
@@ -183,8 +226,9 @@ class ScopeResolver:
         self.literal_type = literal_type  # the engine type of a numeric literal
         # The provable type of a branch expression (None: not provable).
         self.expr_type = expr_type
-        # The type of a branch expression doing integer arithmetic, accepted only
-        # when the whole set-operation column is then an integer (is_integer_type).
+        # The type of a branch expression doing integer arithmetic (None unless
+        # reads_one_set_operation), accepted only when the whole set-operation
+        # column is then an integer (is_integer_type).
         self.int_arithmetic_type = int_arithmetic_type
         self.is_integer_type = is_integer_type
         self._ctes: Dict[str, Tuple[Any, bool]] = {}
