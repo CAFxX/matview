@@ -946,6 +946,18 @@ alias (also when its name cannot be told, as for `trim(..)` or a cast). Give
 the table an alias in `FROM` and write the column with it: `FROM s.t AS t_src`,
 then `t_src.column`.
 
+A plain view the materialized view reads is inlined. A column written
+`schema.view.column` is refused when inlining would let another item named like
+the plain view (on PostgreSQL any such item; elsewhere a derived table or CTE)
+capture it: alias the view in `FROM` (`FROM s.pv AS pv_src`, then
+`pv_src.column`).
+
+`SELECT *` over a parenthesized join without an alias is refused (on PostgreSQL
+also over a function in `FROM`): list the columns. On PostgreSQL a view that
+calls a function in `FROM` is kept by a full refresh and its column types are
+asked from the server; compiling it without a connection needs every column's
+type fixed by the text (a `CAST`, or a table-qualified column).
+
 With sqlglot older than 30.34 a PostgreSQL `U&"..."` identifier is refused (that
 parser reads it as a bitwise AND): write it as an ordinary quoted identifier, or
 upgrade sqlglot.
