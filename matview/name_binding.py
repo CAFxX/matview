@@ -354,19 +354,18 @@ def _mariadb_shadow_check(tables: Sequence[str]) -> str:
 
 def _trigger_body_start(ddl: str) -> int:
     """Offset just after the ``BEGIN`` opening a generated trigger's body: the
-    first ``BEGIN`` keyword token. Only the header is tokenized, one more line
-    at a time (a line ending inside a quoted name is not yet a header), never
-    the body, whose view literals are not this function's concern."""
-    lines = ddl.split("\n")
-    for count in range(1, len(lines) + 1):
-        head = "\n".join(lines[:count])
-        try:
-            tokens = _tokenize_sql(head, read="mysql", commands=False)
-        except sqlglot.errors.TokenError:
-            continue
-        for tok in tokens:
-            if head[tok.start] not in "`'\"" and str(tok.text).upper() == "BEGIN":
-                return tok.end + 1
+    first ``BEGIN`` keyword token (the header before it holds only quoted
+    names and keywords). Generated text the tokenizer cannot read is refused
+    (view text it cannot read already was, at parsing)."""
+    try:
+        tokens = _tokenize_sql(ddl, read="mysql", commands=False)
+    except sqlglot.errors.TokenError as exc:
+        raise UnsupportedMaterializedViewError(
+            f"A generated MySQL trigger could not be tokenized to add its temporary-table check ({exc})."
+        ) from exc
+    for tok in tokens:
+        if ddl[tok.start] not in "`'\"" and str(tok.text).upper() == "BEGIN":
+            return tok.end + 1
     raise ValueError(f"MySQL trigger without a BEGIN block: {ddl[:80]!r}")
 
 

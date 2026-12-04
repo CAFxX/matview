@@ -203,7 +203,7 @@ def test_mysql_guards_only_the_tables_the_view_reads() -> None:
 
 def test_mysql_trigger_guard_goes_after_the_begin_of_the_body_only() -> None:
     """A quoted trigger name holding a line ``BEGIN`` is part of the header."""
-    ddl = "CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    SET @a = \"a\\\"b\";\nEND;"
+    ddl = "CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    SET @a = 'BEGIN';\nEND;"
     (guarded,) = guard_mysql_temporary_tables([ddl], ["s"])
     assert guarded.startswith("CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    DO (SELECT 1 FROM `s`")
 
