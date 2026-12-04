@@ -84,7 +84,8 @@ name: CI — Multi-Engine Materialized View Tests
 # Python 3.13–3.14; PostgreSQL 16–17 and Percona PostgreSQL 18; MySQL 26.10
 # Innovation; MariaDB 11.4 and 13.0 rolling; Percona MySQL 8.4 and 9.7;
 # SQLite3MC and sqlean (sqlean's own VAR_*/STDDEV_* views are refused: see
-# ci-deferred.yml); minimum declared Python
+# ci-deferred.yml; matview's two sqlean behaviour tests also run in the PR
+# gate's APSW cell); minimum declared Python
 # dependency versions. Extensions without feature tests are excluded, not
 # deferred.
 #
@@ -524,6 +525,21 @@ jobs:
         env:
           SQLITE_COMPAT_ENGINE: ${{ matrix.engine }}
         run: python3 test_sqlite_distinct_filtered_aggregates.py
+
+      # The full sqlean lane is nightly (ci-deferred.yml); matview's own behaviour
+      # on sqlean (its VAR_*/STDDEV_* refused, stats_* maintained) costs seconds,
+      # so it also gates every PR, in one cell. The canary on sqlean's own
+      # arithmetic stays nightly: a new sqlean release must not block merges.
+      - name: Test sqlean statistics refusal and stats_* alternative (native sqlean)
+        if: matrix.engine == 'apsw'
+        env:
+          SQLITE_COMPAT_ENGINE: sqlean
+        run: |
+          python3 -m uv pip install --python "$(command -v python3)" sqlean.py
+          python3 -m unittest -v \
+            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_registration_refuses_sqlean_statistics_and_accepts_the_rest \
+            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_prefixed_functions_are_maintained_equal_to_the_view
+
       - name: Archive fuzz campaign manifest
         if: always()
         uses: actions/upload-artifact@v4
