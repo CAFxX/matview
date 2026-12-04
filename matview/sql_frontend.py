@@ -24,6 +24,7 @@ from .engines import (
     parse_engine_version,
 )
 from .aggregate_semantics import known_aggregate_names
+from .from_shapes import is_function_item
 from .logical_ir import (
     ColumnDef,
     JoinSpec,
@@ -3153,7 +3154,7 @@ def _parse_from_and_joins(
     has_subquery = False
 
     first_target = from_node.this
-    if isinstance(first_target, sqlglot_exp.Table):
+    if isinstance(first_target, sqlglot_exp.Table) and not is_function_item(first_target):
         t_name = first_target.name or "t"
         al = first_target.alias or t_name
         joins.append(JoinSpec(join_type="FROM", table_name=t_name, alias=al))
@@ -3185,7 +3186,7 @@ def _parse_from_and_joins(
             has_subquery = True
 
         j_target = j_node.this
-        if isinstance(j_target, sqlglot_exp.Table):
+        if isinstance(j_target, sqlglot_exp.Table) and not is_function_item(j_target):
             t_name = j_target.name or f"t_{idx}"
             al = j_target.alias or t_name
         else:
@@ -3278,9 +3279,11 @@ def _extract_all_referenced_tables(
                     return
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
-                was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
-                _add_candidate(node.name, was_quoted=was_q, scope_ctes=scope_ctes)
-                return
+                if isinstance(id_node, sqlglot_exp.Identifier):
+                    _add_candidate(node.name, was_quoted=id_node.quoted, scope_ctes=scope_ctes)
+            # Walked below an `exp.Table` too: the leading member of a
+            # parenthesized join carries the others, and the arguments of a
+            # function in FROM may hold subqueries.
             for val in node.args.values():
                 if isinstance(val, sqlglot_exp.Expr):
                     _walk_tables(val, scope_ctes)
@@ -3540,6 +3543,9 @@ def inline_plain_views(
     if not pv_map:
         return select_sql, ()
 
+    # name_binding reads this module's tokenizer, so it is imported here.
+    from .name_binding import hidden_by_ctes, refuse_captured_view_columns, rename_ctes
+
     sg_d = _sqlglot_dialect(dialect)
     try:
         root_ast = parse_sql_ast(select_sql, dialect=dialect).copy()
@@ -3684,6 +3690,11 @@ def inline_plain_views(
             body = ast
         if not isinstance(body, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
             raise ValueError(f"Plain SQL view {view_name!r} does not have a SELECT body: {def_sql!r}")
+        if cur_schema_low:
+            try:
+                refuse_captured_view_columns(cleaned, dialect, cur_schema_low)
+            except UnsupportedMaterializedViewError as exc:
+                raise UnsupportedMaterializedViewError(f"Plain SQL view {view_name!r}: {exc}") from exc
         _strip_current_schema_qualifiers(body)
         return body, view_cols
 
@@ -3723,12 +3734,15 @@ def inline_plain_views(
 
     used_views: Dict[str, str] = {}
     expansions = [0]
+    captured: Set[str] = set()  # CTE names that hide a table of an inlined view.
 
     def _walk(node: sqlglot_exp.Expr, scope_ctes: FrozenSet[str], active_stack: Tuple[str, ...]) -> None:
         if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
             with_node = node.args.get("with_") or node.args.get("with")
             if isinstance(with_node, sqlglot_exp.With):
-                is_rec = bool(with_node.args.get("recursive"))
+                # SQLite resolves a name to any member of the list, itself
+                # included; elsewhere only RECURSIVE does.
+                is_rec = bool(with_node.args.get("recursive")) or dialect == Dialect.SQLITE
                 inner_ctes: Set[str] = set(scope_ctes)
                 if is_rec:
                     for cte in with_node.expressions:
@@ -3784,6 +3798,14 @@ def inline_plain_views(
                 body, view_cols = _parse_plain_view_body(canon_name, raw_def)
                 _walk(body, frozenset(), active_stack + (stack_key,))
                 _reject_foreign_table_qualifiers(body, canon_name)
+                hidden = hidden_by_ctes(body, scope_ctes, dialect)
+                if hidden and active_stack:
+                    raise UnsupportedMaterializedViewError(
+                        f"A CTE of plain SQL view {active_stack[-1]!r} is named like table "
+                        f"{min(hidden)!r}, which plain view {canon_name!r} reads: inlined there, "
+                        f"{canon_name!r} would read the CTE. Rename that CTE."
+                    )
+                captured.update(hidden)
                 if view_cols:
                     body = _apply_explicit_view_columns(body, canon_name, view_cols)
                 used_views[canon_name] = body.sql(dialect=sg_d).strip()
@@ -3801,8 +3823,16 @@ def inline_plain_views(
                     )
                     sub_alias = sqlglot_exp.TableAlias(this=id_node)
                     eff_alias_low = unqual_canon.lower()
-                if tbl_db:
-                    _strip_enclosing_view_col_db(node, tbl_db.lower(), eff_alias_low)
+                # An alias hides ``schema.view``; without one the view is
+                # also what a column written with its schema names.
+                view_schema = tbl_db.lower() or cur_schema_low
+                # (MySQL, MariaDB and SQLite also read ``schema.view.column``
+                # for a view aliased by its own name.)
+                if view_schema and (
+                    not isinstance(existing_alias, sqlglot_exp.TableAlias)
+                    or (dialect != Dialect.POSTGRES and eff_alias_low == unqual_canon.lower())
+                ):
+                    _strip_enclosing_view_col_db(node, view_schema, eff_alias_low)
                 # Parenthesized joins (`FROM (pv1 a JOIN pv2 b ON ...)`) attach the
                 # sibling JOIN list directly to the leading Table node in SQLGlot;
                 # walk and preserve those joins so they are never dropped on replace.
@@ -3828,6 +3858,19 @@ def inline_plain_views(
     _walk(root_ast, frozenset(), ())
     if not used_views:
         return select_sql, ()
+    if captured:
+        # The CTEs that would stand in for a table of a view are renamed.
+        renamed_ast = parse_sql_ast(select_sql, dialect=dialect).copy()
+        rename_ctes(renamed_ast, captured, dialect)
+        return inline_plain_views(
+            renamed_ast.sql(dialect=sg_d),
+            plain_views,
+            dialect=dialect,
+            known_tables=known_tables,
+            current_schema=current_schema,
+            schemas=schemas,
+        )
+    refuse_captured_view_columns(select_sql, dialect, cur_schema_low, frozenset(pv_map))
     inlined_sql = root_ast.sql(dialect=sg_d).strip()
     return inlined_sql, tuple(sorted(used_views.items(), key=lambda kv: kv[0].lower()))
 

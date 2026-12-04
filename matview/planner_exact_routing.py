@@ -39,6 +39,7 @@ from .aggregate_semantics import (
 )
 from .diagnostics import Diagnostic, DiagnosticSeverity, Strategy, exact_fallback_message, relaxed_message
 from .engines import AggFunc, Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, _sqlglot_dialect
+from .from_shapes import function_items, group_members, has_parenthesized_join, is_function_item, reads_from_function
 from .logical_ir import SelectItem
 from .native_functions import unclassified_calls
 from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast, rendered_call_head
@@ -895,6 +896,68 @@ class ExactAggregateRoutingMixin(MixinHost):
             ),
         )
 
+    # ---------------------------------------------------------- FROM shapes
+    def _enforce_from_shape_columns(self) -> None:
+        """Refuse output columns a parenthesized join or a function in ``FROM``
+        leaves unknown: ``*`` over them is not expanded into columns, and only
+        PostgreSQL itself knows what a function in ``FROM`` returns."""
+        v = self.view
+        try:
+            root = parse_sql_ast(v.raw_select_sql, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return  # Nothing of the shape is known.
+        from_function = next(function_items(root), None) is not None
+        if not from_function and not has_parenthesized_join(root):
+            return
+        stars = [it.raw_expr for it in v.select_items if _is_star_item(self._item_ast(it.raw_expr))]
+        if stars:
+            raise UnsupportedMaterializedViewError(
+                f"View '{self.logical_view_name}': {stars[0]!r} over a parenthesized join or a function in "
+                f"FROM is not expanded into columns. List the columns explicitly."
+            )
+        if not from_function or self.dialect != Dialect.POSTGRES:
+            return
+        server = dict(v.native_result_types)
+        unknown = [it for it in v.select_items if it.alias.lower() not in server and not self._typed_by_text(it, root)]
+        if unknown:
+            raise UnsupportedMaterializedViewError(
+                f"View '{self.logical_view_name}': the type of {unknown[0].raw_expr!r} is not known without "
+                f"asking the server, because the view calls a function in FROM. Register it through "
+                f"MaterializedViewManager on a live connection, or cast each such column "
+                f"(CAST({unknown[0].raw_expr} AS <type>)) and qualify table columns with their table."
+            )
+
+    def _pg_server_typed_every_column(self) -> bool:
+        """Whether a view with a function in ``FROM`` on PostgreSQL has the
+        server's type for each of its output columns."""
+        if self.dialect != Dialect.POSTGRES or not reads_from_function(self.view.raw_select_sql, self.dialect):
+            return False
+        server = dict(self.view.native_result_types)
+        return all(it.alias.lower() in server for it in self.view.select_items)
+
+    def _typed_by_text(self, item: SelectItem, root: sqlglot_exp.Expr) -> bool:
+        """Whether the type of ``item`` is fixed by the query text and the
+        schema alone: a cast, ``COUNT``, or a column qualified by a table of
+        the outermost ``FROM`` that declares it."""
+        node = self._item_ast(item.raw_expr)
+        while isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Alias)):
+            node = node.this
+        if isinstance(node, (sqlglot_exp.Cast, sqlglot_exp.Count)):
+            return True
+        if not isinstance(node, sqlglot_exp.Column) or not node.table or node.args.get("db"):
+            return False
+        if not isinstance(root, sqlglot_exp.Select) or _with_clause(root) is not None:
+            return False
+        from_ = root.args.get("from_") or root.args.get("from")
+        items = ([from_.this] if from_ is not None else []) + [j.this for j in root.args.get("joins") or ()]
+        for source in (member for it in items for member in group_members(it)):
+            if source.alias_or_name.lower() == node.table.lower():
+                if not isinstance(source, sqlglot_exp.Table) or is_function_item(source):
+                    return False
+                schema = self._schemas_lower.get(source.name.lower())
+                return schema is not None and node.name.lower() in {c.lower() for c in schema.columns}
+        return False
+
     # ---------------------------------------------------------------- types
     def _exact_routing_storage_type(self, item: SelectItem) -> Optional[str]:
         """Backing-column type for an item that contains an unrecognized
@@ -948,7 +1011,9 @@ class ExactAggregateRoutingMixin(MixinHost):
         # which stores what the server computes. PostgreSQL format_type()
         # describes every output exactly; MySQL/MariaDB metadata is exact only
         # for the protocol types decoded below (not character lengths/collations).
-        all_server = self.dialect == Dialect.POSTGRES and bool(self.view.unclassified_functions)
+        all_server = self.dialect == Dialect.POSTGRES and (
+            bool(self.view.unclassified_functions) or reads_from_function(self.view.raw_select_sql, self.dialect)
+        )
         mysql_server_type_is_complete = (
             self.dialect == Dialect.MYSQL
             and bool(self.view.unclassified_functions)
@@ -1259,3 +1324,15 @@ def _pg_drop_typmod(type_sql: str) -> str:
     base = "BPCHAR" if up in ("CHAR", "CHARACTER", "BPCHAR") else tt.head
     tz_tail = "".join(" " + w for w in tt.modifiers)
     return f"{base}{tz_tail}{dims}"
+
+
+def _is_star_item(node: Optional[sqlglot_exp.Expr]) -> bool:
+    while isinstance(node, sqlglot_exp.Alias):
+        node = node.this
+    return isinstance(node, sqlglot_exp.Star) or (
+        isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star)
+    )
+
+
+def _with_clause(select: sqlglot_exp.Expr) -> Optional[sqlglot_exp.Expr]:
+    return select.args.get("with_") or select.args.get("with")

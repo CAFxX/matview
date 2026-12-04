@@ -204,7 +204,9 @@ class Tier3Mixin(MixinHost):
             # storage type across all branches rather than using only branch 0.
             setop_col_types: Optional[List[str]] = None
             try:
-                parsed = _parse_and_expand_setop_branches()
+                # Where the server named every column's type (a function in
+                # FROM on PostgreSQL), its union types are taken as they are.
+                parsed = None if self._pg_server_typed_every_column() else _parse_and_expand_setop_branches()
             except UnsupportedMaterializedViewError:
                 raise
             except Exception:

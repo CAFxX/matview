@@ -113,7 +113,7 @@ def pg_script_pin_statements() -> Tuple[str, str]:
 
 
 def _ast_root(sql: str, dialect: Dialect) -> sqlglot_exp.Expr:
-    return sqlglot.parse_one(sql, read="postgres" if dialect == Dialect.POSTGRES else "mysql")
+    return sqlglot.parse_one(sql, read=dialect.value)
 
 
 def relation_name(ident: sqlglot_exp.Expr, dialect: Dialect) -> str:
@@ -140,14 +140,14 @@ def _with_of(node: sqlglot_exp.Expr) -> Optional[sqlglot_exp.With]:
 def _visible_ctes(table: sqlglot_exp.Table, dialect: Dialect) -> Set[str]:
     """CTE names a relation reference at ``table`` resolves to: every name of an
     enclosing query's ``WITH`` list, but inside the list only the earlier
-    members (all of them under ``WITH RECURSIVE``)."""
+    members (all of them under ``WITH RECURSIVE``, and always on SQLite)."""
     names: Set[str] = set()
     child: sqlglot_exp.Expr = table
     node = table.parent
     while node is not None:
         if isinstance(node, sqlglot_exp.With):
             members = list(node.expressions)
-            visible = members if node.args.get("recursive") else members[: next(
+            visible = members if node.args.get("recursive") or dialect == Dialect.SQLITE else members[: next(
                 (i for i, m in enumerate(members) if m is child), len(members)
             )]
             names.update(n for n in (_cte_name(m, dialect) for m in visible) if n is not None)
@@ -267,31 +267,65 @@ def _function_item_name(item: sqlglot_exp.Expr, tokens: Sequence[Any]) -> Option
     return None
 
 
+def _compared_identifier(ident: sqlglot_exp.Identifier, dialect: Dialect) -> str:
+    """The name compared with others: PostgreSQL's (see `_compared_name`);
+    elsewhere without regard to case, which can only refuse more."""
+    return _compared_name(ident) if dialect == Dialect.POSTGRES else str(ident.this).lower()
+
+
 def _is_the_relation(
-    table: sqlglot_exp.Table, schema: str, name: str, source_schemas: Mapping[str, str]
+    table: sqlglot_exp.Table, schema: str, name: str, source_schemas: Mapping[str, str], dialect: Dialect
 ) -> bool:
     """Whether ``table``, a reference without an alias that is named ``name``,
     is the table ``schema.name`` (a CTE of that name is found by its own)."""
     db = table.args.get("db")
     if isinstance(db, sqlglot_exp.Identifier):
-        return _compared_name(db) == schema
-    if not table.this.args.get("quoted") and name in _PG_VALUE_FUNCTIONS:
+        return _compared_identifier(db, dialect) == schema
+    if dialect == Dialect.POSTGRES and not table.this.args.get("quoted") and name in _PG_VALUE_FUNCTIONS:
         return False
     # With no catalog at hand (nothing is bound), the bare name is taken to be it.
     return not source_schemas or source_schemas.get(name) == schema
 
 
-def _refuse_shadowed_qualified_columns(
-    root: sqlglot_exp.Expr, text: str, source_schemas: Mapping[str, str]
-) -> None:
-    """Refuse ``root`` (parsed from ``text``) when a column written
-    ``schema.table.column`` could name something else once the schema is
-    dropped (see above)."""
-    wanted: Dict[str, Set[str]] = {}
+def _schema_qualified_columns(
+    root: sqlglot_exp.Expr, dialect: Dialect
+) -> Iterator[Tuple[str, str]]:
+    """``(schema, table)``, as compared, of every column of ``root`` written
+    ``[database.]schema.table.column``."""
     for column in root.find_all(sqlglot_exp.Column):
         db, tbl = column.args.get("db"), column.args.get("table")
         if isinstance(db, sqlglot_exp.Identifier) and isinstance(tbl, sqlglot_exp.Identifier):
-            wanted.setdefault(_compared_name(tbl), set()).add(_compared_name(db))
+            yield _compared_identifier(db, dialect), _compared_identifier(tbl, dialect)
+
+
+def _engine_captures_itself(item: Optional[sqlglot_exp.Expr], schemas: AbstractSet[str], dialect: Dialect) -> bool:
+    """Whether ``item`` (an aliased ``FROM`` item) is a stored table to whose
+    alias MySQL, MariaDB and SQLite already resolve ``schema.alias.column``, so
+    dropping the schema changes nothing. PostgreSQL never does."""
+    if not isinstance(item, sqlglot_exp.Table) or not isinstance(item.this, sqlglot_exp.Identifier):
+        return False
+    db = item.args.get("db")
+    if isinstance(db, sqlglot_exp.Identifier):
+        return all(_compared_identifier(db, dialect) == schema for schema in schemas)
+    ctes = {name.lower() for name in _visible_ctes(item, dialect)}
+    return relation_name(item.this, dialect).lower() not in ctes
+
+
+def _refuse_shadowed_qualified_columns(
+    root: sqlglot_exp.Expr,
+    text: str,
+    source_schemas: Mapping[str, str],
+    *,
+    columns: Optional[Sequence[Tuple[str, str]]] = None,
+    dialect: Dialect = Dialect.POSTGRES,
+) -> None:
+    """Refuse ``root`` (parsed from ``text``) when a column written
+    ``schema.table.column`` could name something else once the schema is
+    dropped (see above). ``columns`` limits the check to these
+    ``(schema, table)`` pairs."""
+    wanted: Dict[str, Set[str]] = {}
+    for db, tbl in _schema_qualified_columns(root, dialect) if columns is None else columns:
+        wanted.setdefault(tbl, set()).add(db)
     if not wanted:
         return
 
@@ -306,16 +340,20 @@ def _refuse_shadowed_qualified_columns(
     taken = "another FROM item (table, alias, subquery, join, function or CTE) is also named '{}'"
     # Every alias, of whatever kind of item, and every CTE name.
     for alias in root.find_all(sqlglot_exp.TableAlias):
-        if isinstance(alias.this, sqlglot_exp.Identifier) and _compared_name(alias.this) in wanted:
-            name = _compared_name(alias.this)
-            raise refuse(name, taken.format(name))
+        if isinstance(alias.this, sqlglot_exp.Identifier) and _compared_identifier(alias.this, dialect) in wanted:
+            name = _compared_identifier(alias.this, dialect)
+            if dialect == Dialect.POSTGRES or not _engine_captures_itself(alias.parent, wanted[name], dialect):
+                raise refuse(name, taken.format(name))
     # Tables and CTE references known by their own name.
     for table in root.find_all(sqlglot_exp.Table):
         if isinstance(table.this, sqlglot_exp.Identifier) and _alias_identifier(table) is None:
-            name = _compared_name(table.this)
-            if not all(_is_the_relation(table, schema, name, source_schemas) for schema in wanted.get(name, ())):
+            name = _compared_identifier(table.this, dialect)
+            if not all(
+                _is_the_relation(table, schema, name, source_schemas, dialect) for schema in wanted.get(name, ())
+            ):
                 raise refuse(name, taken.format(name))
-    functions = list(_unaliased_functions(root))
+    # Elsewhere a function in FROM needs an alias, or is named by its text.
+    functions = list(_unaliased_functions(root)) if dialect == Dialect.POSTGRES else []
     if not functions:
         return
     tokens = _tokenize_sql(text, read="postgres", commands=False)
@@ -326,6 +364,95 @@ def _refuse_shadowed_qualified_columns(
             raise refuse(name, f"a function in FROM without an alias may also be named '{name}' (or give it an alias)")
         if found in wanted:
             raise refuse(found, taken.format(found))
+
+
+# --- Plain-view inlining -------------------------------------------------------
+#
+# A referenced plain view becomes a derived table named like it, which no
+# schema qualifies: a column written ``schema.view.column`` loses its schema,
+# and the relations the view reads move to where the outer query's CTEs are
+# visible.
+
+
+def refuse_captured_view_columns(
+    sql: str, dialect: Dialect, current_schema: Optional[str], views: Optional[AbstractSet[str]] = None
+) -> None:
+    """Refuse ``sql``, before the schemas of its columns are dropped, when one
+    could then name another item. ``views``: the lower-cased names (``view`` of
+    ``current_schema``, or ``schema.view``) of the plain views to be inlined;
+    None for a plain view's own body, which loses every ``current_schema``."""
+    try:
+        root = _ast_root(sql, dialect)
+    except sqlglot.errors.SqlglotError as exc:
+        raise UnsupportedMaterializedViewError(
+            f"The names of the query could not be checked before inlining its plain views ({exc})."
+        ) from exc
+    current = current_schema.lower() if current_schema else None
+
+    def stripped(db: str, table: str) -> bool:
+        if views is None:
+            return db.lower() == current
+        return f"{db}.{table}".lower() in views or (db.lower() == current and table.lower() in views)
+
+    columns = [(db, tbl) for db, tbl in _schema_qualified_columns(root, dialect) if stripped(db, tbl)]
+    # With a current schema, a bare name is the relation of that schema.
+    sources = {tbl: db for db, tbl in columns if db.lower() == current} if current else {}
+    _refuse_shadowed_qualified_columns(root, sql, sources, columns=columns, dialect=dialect)
+
+
+def _referenced_names(body: sqlglot_exp.Expr, dialect: Dialect) -> Set[str]:
+    """Lower-cased names of the unqualified relations ``body`` reads, SQLite's
+    ``x IN table`` included."""
+    names = {name.lower() for table, _i, name in _relation_references(body, dialect) if table.args.get("db") is None}
+    for node in body.find_all(sqlglot_exp.In):
+        field = node.args.get("field")
+        if isinstance(field, sqlglot_exp.Column) and not field.table:
+            names.add(field.name.lower())
+    return names
+
+
+def hidden_by_ctes(body: sqlglot_exp.Expr, ctes: AbstractSet[str], dialect: Dialect) -> Set[str]:
+    """The relations a plain view's ``body`` reads that a CTE of ``ctes``
+    (lower-cased names visible where it is inlined) would stand in for."""
+    return _referenced_names(body, dialect) & ctes
+
+
+def rename_ctes(root: sqlglot_exp.Expr, names: AbstractSet[str], dialect: Dialect) -> None:
+    """Give every CTE of ``root`` whose lower-cased name is in ``names`` a name
+    nothing else in ``root`` has; references to it keep the old name as their
+    alias, so columns are written as before."""
+    for node in root.find_all(sqlglot_exp.In):
+        field = node.args.get("field")
+        if isinstance(field, sqlglot_exp.Column) and field.name.lower() in names:
+            raise UnsupportedMaterializedViewError(
+                f"CTE {field.name!r} hides a table that an inlined plain view reads, and is used as "
+                f"`IN {field.name}`; rename the CTE."
+            )
+    taken = {str(i.this).lower() for i in root.find_all(sqlglot_exp.Identifier)}
+    fresh: Dict[str, str] = {}
+    for name in sorted(names):
+        new, n = f"{name}_cte", 1
+        while new in taken:
+            n += 1
+            new = f"{name}_cte{n}"
+        fresh[name] = new
+    references = [
+        (table, name)
+        for table in root.find_all(sqlglot_exp.Table)
+        if isinstance(table.this, sqlglot_exp.Identifier)
+        and table.args.get("db") is None
+        and (name := relation_name(table.this, dialect)).lower() in names
+        and name.lower() in {v.lower() for v in _visible_ctes(table, dialect)}
+    ]
+    for table, name in references:
+        if _alias_identifier(table) is None:
+            table.set("alias", sqlglot_exp.TableAlias(this=table.this.copy()))
+        table.set("this", sqlglot_exp.to_identifier(fresh[name.lower()], quoted=bool(table.this.args.get("quoted"))))
+    for cte in root.find_all(sqlglot_exp.CTE):
+        alias = cte.args.get("alias")
+        ident = alias.this if isinstance(alias, sqlglot_exp.TableAlias) else None
+        if isinstance(ident, sqlglot_exp.Identifier) and ident.name.lower() in fresh:
+            alias.set("this", sqlglot_exp.to_identifier(fresh[ident.name.lower()], quoted=ident.quoted))
 
 
 def _qualify_relations(
@@ -539,11 +666,14 @@ def guard_mysql_temporary_tables(
 
 __all__: Tuple[str, ...] = (
     "guard_mysql_temporary_tables",
+    "hidden_by_ctes",
     "mysql_creates_temporary_table",
     "pg_dollar_quote",
     "pg_pinned_search_path",
     "pg_script_pin_statements",
     "qualify_pg_query",
     "qualify_pg_view_sources",
+    "refuse_captured_view_columns",
+    "rename_ctes",
     "view_relations",
 )
