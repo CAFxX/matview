@@ -37,6 +37,7 @@ from sqlglot import exp as sqlglot_exp
 from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
+from .connectivity import dbapi_transaction_state
 from .logical_ir import SelectItem, ViewSpec
 from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
 
@@ -431,10 +432,83 @@ def query_has_unmodelled_call(spec: ViewSpec, dialect: Dialect) -> bool:
     return node is not None and node.find(sqlglot_exp.Anonymous) is not None
 
 
+def attach_probed_result_types(conn: Any, dialect: Dialect, spec: ViewSpec) -> ViewSpec:
+    """``spec`` (and its UNION arms) with ``native_result_types`` set to what
+    the server reports for its query (see probe_ordered_result_types). Types
+    are matched to the select items by position when the counts agree (the
+    server names unaliased expressions differently, e.g. by the expression
+    text or ``?column?``, and case-distinct aliases collide by name), else by
+    name. SQLite has no static column types: unchanged."""
+    additional = tuple(attach_probed_result_types(conn, dialect, a) for a in spec.additional_views)
+    if additional != spec.additional_views:
+        spec = replace(spec, additional_views=additional)
+    if dialect == Dialect.SQLITE:
+        return spec
+    probed = probe_ordered_result_types(conn, dialect, spec.raw_select_sql)
+    if not probed:
+        # The whole query does not run on the server (e.g. a matview-portable
+        # aggregate such as TOTAL that the engine lacks): type each output
+        # column the server can evaluate on its own, keeping the query's
+        # FROM / WHERE / GROUP BY; the rest keep the static inference.
+        probed = _probe_items_separately(conn, dialect, spec.raw_select_sql)
+    if not probed:
+        return spec
+    items = list(spec.select_items)
+    if len(probed) == len(items) and len({it.alias for it in items}) == len(items):
+        pairs = [(it.alias, t) for it, (_, t) in zip(items, probed) if t is not None]
+    else:
+        pairs = [(n, t) for n, t in probed if t is not None]
+    return replace(spec, native_result_types=tuple(pairs))
+
+
+def result_types_record(spec: Any) -> Dict[str, Any]:
+    """JSON record of the engine result types a view was compiled with (its
+    own and those of its UNION arms), stored with the catalog entry."""
+    return {
+        "types": [[n, t] for n, t in getattr(spec, "native_result_types", ()) or ()],
+        "arms": [result_types_record(a) for a in getattr(spec, "additional_views", ()) or ()],
+    }
+
+
+def _probe_items_separately(conn: Any, dialect: Dialect, select_sql: str) -> List[Tuple[str, Optional[str]]]:
+    """(name, type or None) of each projection of a single SELECT, probed one
+    projection at a time; [] when the query is not a plain SELECT."""
+    try:
+        tree = sqlglot.parse_one(select_sql, read=_sqlglot_dialect(dialect))
+    except sqlglot.errors.SqlglotError:
+        return []
+    if not isinstance(tree, sqlglot_exp.Select) or any(
+        isinstance(p, sqlglot_exp.Star) or (isinstance(p, sqlglot_exp.Column) and p.is_star) for p in tree.expressions
+    ):
+        return []
+    out: List[Tuple[str, Optional[str]]] = []
+    for proj in tree.expressions:
+        one = tree.copy()
+        one.set("expressions", [proj.copy()])
+        got = probe_ordered_result_types(conn, dialect, one.sql(dialect=_sqlglot_dialect(dialect)))
+        out.append((proj.alias_or_name, got[0][1] if len(got) == 1 else None))
+    return out if any(t is not None for _, t in out) else []
+
+
 def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str, str]:
-    """Output column -> native type of ``select_sql``, asked from the server
-    without reading data; {} when the probe fails (the caller keeps the
-    static inference). The probe leaves no object behind."""
+    """Output column (lower case) -> native type of ``select_sql``; see
+    probe_ordered_result_types."""
+    return {n.lower(): t for n, t in probe_ordered_result_types(conn, dialect, select_sql) if t is not None}
+
+
+# MySQL/MariaDB session variables that change a result's type (GROUP_CONCAT
+# is VARCHAR(n) up to 512 characters, else TEXT/BLOB; a division's scale
+# grows by div_precision_increment). The probe types results as a new
+# session (the global value) sees them: the sessions that write the base
+# tables, whose maintenance fills the stored columns, start with it.
+_MYSQL_TYPE_SESSION_VARIABLES = ("group_concat_max_len", "div_precision_increment")
+
+
+def probe_ordered_result_types(conn: Any, dialect: Dialect, select_sql: str) -> List[Tuple[str, Optional[str]]]:
+    """(output column name, native type or None) of ``select_sql`` in output
+    order, asked from the server without reading data; [] when the probe
+    fails (the caller keeps the static inference). The probe leaves no
+    object behind and restores any session variable it changes."""
     name = f"__matview_probe_{uuid.uuid4().hex[:12]}"
     body = select_sql.strip().rstrip(";")
     try:
@@ -504,29 +578,123 @@ def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str
                         cur.execute(f"RELEASE SAVEPOINT {name}")
             finally:
                 cur.close()
-            return {str(r[0]).lower(): str(r[1]) for r in rows}
+            return [(str(n), str(t)) for n, t in rows]
         # MySQL/MariaDB: the result-set metadata of the query itself (a
         # CREATE TABLE ... AS SELECT widens INT results to BIGINT, so its
         # column types differ from what the live view returns).
-        cur = conn.cursor()
+        restore = _mysql_use_global_type_variables(conn)
         try:
-            cur.execute(f"SELECT * FROM ({body}) AS __mv_probe_q LIMIT 0")
-            desc = list(cur.description or ())
-            fields = list(getattr(getattr(cur, "_result", None), "fields", None) or ())
-            cur.fetchall()
+            return _mysql_probe(conn, body, name)
         finally:
-            cur.close()
-        out: Dict[str, str] = {}
-        for i, d in enumerate(desc):
-            f = fields[i] if i < len(fields) else None
-            typ = _mysql_type_from_metadata(d, f)
-            if typ is not None:
-                out[str(d[0]).lower()] = typ
-        return out
+            if restore:
+                cur = conn.cursor()
+                try:
+                    cur.execute(restore)
+                finally:
+                    cur.close()
     except UnsupportedMaterializedViewError:
         raise
     except Exception:
-        return {}
+        return []
+
+
+def _mysql_use_global_type_variables(conn: Any) -> Optional[str]:
+    """Set the session's type-affecting variables to their global values;
+    the statement restoring the previous values, or None when none differs."""
+    cur = conn.cursor()
+    try:
+        cols = ", ".join(f"@@SESSION.{v}, @@GLOBAL.{v}" for v in _MYSQL_TYPE_SESSION_VARIABLES)
+        cur.execute(f"SELECT {cols}")
+        row = cur.fetchone()
+        if row is None:
+            return None
+        changed = [
+            (v, row[2 * i], row[2 * i + 1])
+            for i, v in enumerate(_MYSQL_TYPE_SESSION_VARIABLES)
+            if row[2 * i] != row[2 * i + 1]
+        ]
+        if not changed:
+            return None
+        cur.execute("SET " + ", ".join(f"SESSION {v} = {int(g)}" for v, _, g in changed))
+        return "SET " + ", ".join(f"SESSION {v} = {int(cur_v)}" for v, cur_v, _ in changed)
+    finally:
+        cur.close()
+
+
+def _mysql_probe(conn: Any, body: str, name: str) -> List[Tuple[str, Optional[str]]]:
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT * FROM ({body}) AS __mv_probe_q LIMIT 0")
+        desc = list(cur.description or ())
+        fields = list(getattr(getattr(cur, "_result", None), "fields", None) or ())
+        cur.fetchall()
+    finally:
+        cur.close()
+    wire = [_mysql_type_from_metadata(d, fields[i] if i < len(fields) else None) for i, d in enumerate(desc)]
+    # Character/binary strings, ENUM/SET, BIT and spatial results, and
+    # results whose metadata the driver does not report in full: the wire
+    # metadata carries neither the declared length nor the collation (it
+    # reports the connection's result character set), so the column
+    # definition the server derives for the result is read from a temporary
+    # table created from it (no data is read; a temporary table does not
+    # commit the transaction). When the temporary table is refused, the
+    # wire-metadata type (if any) is kept for that column.
+    needs_catalog = [t is None or d[1] in _MYSQL_STRING_CODES for d, t in zip(desc, wire)]
+    catalog = _mysql_catalog_result_types(conn, body, name) if any(needs_catalog) else {}
+    return [
+        (str(d[0]), catalog.get(str(d[0]).lower(), t) if need else t)
+        for d, t, need in zip(desc, wire, needs_catalog)
+    ]
+
+
+def _mysql_column_flags(desc: Sequence[Any], field: Any) -> Optional[int]:
+    """Column flags of a result column: PyMySQL keeps them on the field
+    packet, mysql-connector appends them to the description; None when the
+    driver exposes neither."""
+    if field is not None and getattr(field, "flags", None) is not None:
+        return int(field.flags)
+    if len(desc) > 7 and isinstance(desc[7], int):
+        return int(desc[7])
+    return None
+
+
+# Wire type codes of character/binary string results (VARCHAR, ENUM, SET,
+# TINY/MEDIUM/LONG/BLOB, VAR_STRING, STRING).
+_MYSQL_STRING_CODES = frozenset({15, 247, 248, 249, 250, 251, 252, 253, 254})
+
+
+def _mysql_catalog_result_types(conn: Any, body: str, name: str) -> Dict[str, str]:
+    """Output column -> column definition (type with length, plus COLLATE for
+    character types) that MySQL/MariaDB derive for ``body``'s result, from
+    ``SHOW FULL COLUMNS`` of an empty temporary table created from it; {} when
+    the server refuses the temporary table."""
+    # The temporary table makes the server report a transaction. When none
+    # was reported before (no write pending), it is ended again afterwards:
+    # otherwise a later SAVEPOINT in it fails on MariaDB once the transaction
+    # has read a non-transactional table (mysql.proc, read for a stored
+    # function), and an idle-looking connection would keep it open.
+    was_in_transaction = dbapi_transaction_state(conn)
+    cur = conn.cursor()
+    out: Dict[str, str] = {}
+    try:
+        try:
+            cur.execute(f"CREATE TEMPORARY TABLE {name} AS SELECT * FROM ({body}) AS __mv_probe_q LIMIT 0")
+        except Exception:
+            return {}
+        try:
+            cur.execute(f"SHOW FULL COLUMNS FROM {name}")
+            for row in cur.fetchall() or ():
+                field = row[0].decode() if isinstance(row[0], bytes) else str(row[0])
+                typ = row[1].decode() if isinstance(row[1], bytes) else str(row[1])
+                coll = row[2].decode() if isinstance(row[2], bytes) else row[2]
+                out[field.lower()] = f"{typ} COLLATE {coll}" if coll else typ
+        finally:
+            cur.execute(f"DROP TEMPORARY TABLE IF EXISTS {name}")
+    finally:
+        cur.close()
+    if was_in_transaction is False and dbapi_transaction_state(conn) is True:
+        conn.rollback()
+    return out
 
 
 _MYSQL_UNSIGNED_FLAG = 32
@@ -538,7 +706,10 @@ def _mysql_type_from_metadata(desc: Sequence[Any], field: Any) -> Optional[str]:
     """DDL type reproducing a MySQL/MariaDB result column's protocol type, or
     None when not modelled (the static inference then applies)."""
     code = desc[1]
-    unsigned = bool(field is not None and int(getattr(field, "flags", 0)) & _MYSQL_UNSIGNED_FLAG)
+    flags = _mysql_column_flags(desc, field)
+    if flags is None:
+        return None  # signedness unknown: the temporary-table step decides
+    unsigned = bool(flags & _MYSQL_UNSIGNED_FLAG)
     if code in _MYSQL_INT_CODES:
         return _MYSQL_INT_CODES[code] + (" UNSIGNED" if unsigned else "")
     if code == 4:
@@ -553,6 +724,8 @@ def _mysql_type_from_metadata(desc: Sequence[Any], field: Any) -> Optional[str]:
         return f"DECIMAL({min(max(digits, int(scale)), 65)}, {int(scale)})"
     if code == 10:
         return "DATE"
+    if code in (7, 11, 12) and desc[5] is None:
+        return None  # fractional precision not reported (mysql-connector)
     if code in (7, 12):
         fsp = int(desc[5] or 0)
         base = "TIMESTAMP" if code == 7 else "DATETIME"

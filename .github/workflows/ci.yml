@@ -302,6 +302,7 @@ jobs:
             --task "python3 test_matview_sync.py --suites 1" \
             --task "python3 test_sqlite_exact_float_aggregates.py" \
             --task "python3 test_native_result_types.py" \
+            --task "python3 test_native_expression_result_types.py" \
             --task "python3 test_p1_static_typing_gate.py" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_readme_examples.py" \
@@ -335,6 +336,7 @@ jobs:
             --task "python3 test_sqlite_strict_diagnostics.py" \
             --task "python3 test_p1_quote_identifiers.py" \
             --task "python3 test_p1_expr_storage_types.py" \
+            --task "python3 test_mysql_index_keys.py" \
             --task "python3 test_p0_pk_swap_and_collation.py" \
             --task "python3 test_p0_compiler_alias_aux_pk_safety.py" \
             --task "python3 test_sqlite_strict_integer_aggregates.py" \
@@ -643,6 +645,7 @@ jobs:
             --task "python3 test_p1_manager_safety.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_native_result_types.py" \
+            --task "python3 test_native_expression_result_types.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_query_ast_materialization.py" \
@@ -804,6 +807,7 @@ jobs:
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
+            --task "python3 test_native_expression_result_types.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "python3 test_query_ast_materialization.py" \
@@ -968,6 +972,7 @@ jobs:
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
+            --task "python3 test_native_expression_result_types.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \

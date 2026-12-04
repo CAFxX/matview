@@ -20,6 +20,7 @@ REGRESSION_TESTS = \
 	test_generated_code_environment.py \
 	test_sqlite_runtime_boundaries.py \
 	test_native_result_types.py \
+	test_native_expression_result_types.py \
 	test_native_statistical_aggregates.py \
 	test_avg_concurrent_maintenance.py \
 	test_native_bulk_statements.py \
@@ -47,6 +48,7 @@ REGRESSION_TESTS = \
 	test_p1_quote_identifiers.py \
 	test_p1_pg_transition_vectorization.py \
 	test_p1_expr_storage_types.py \
+	test_mysql_index_keys.py \
 	test_p1_sqlglot_builders.py \
 	test_p1_jinja2_templates.py \
 	test_p1_sqlalchemy_integration.py \

@@ -940,7 +940,8 @@ class ExactAggregateRoutingMixin(MixinHost):
         not model (matview.native_functions.probe_result_types)."""
         if self.dialect == Dialect.SQLITE or not self.view.native_result_types:
             return None
-        native_t = dict(self.view.native_result_types).get(item.alias.lower())
+        native_types = dict(self.view.native_result_types)
+        native_t = native_types.get(item.alias) or native_types.get(item.alias.lower())
         if native_t is None:
             return None
         node = self._item_ast(item.raw_expr)

@@ -267,12 +267,8 @@ class Tier1ZSetMixin(MixinHost):
                 types_match = True
                 for i in range(k_pks):
                     dt_i = self._normalize_dialect_type(branch_pk_defs_list[0][i].data_type)
-                    if self.dialect == Dialect.MYSQL and dt_i.upper() == "TEXT":
-                        dt_i = "VARCHAR(255)"
                     for other_pks in branch_pk_defs_list[1:]:
                         other_dt = self._normalize_dialect_type(other_pks[i].data_type)
-                        if self.dialect == Dialect.MYSQL and other_dt.upper() == "TEXT":
-                            other_dt = "VARCHAR(255)"
                         if other_dt.upper() != dt_i.upper():
                             types_match = False
                             break
@@ -324,7 +320,6 @@ class Tier1ZSetMixin(MixinHost):
         elif not use_pg_setop_nnd:
             col_defs_sql.append(f"__mv_pk {pk_type} NOT NULL PRIMARY KEY")
 
-        indexed_cols_lower = self._indexed_column_names_lower()
         merged_col_types: List[str] = []
         for col_idx, it in enumerate(first_bs.select_items):
             if self.dialect == Dialect.SQLITE:
@@ -335,8 +330,6 @@ class Tier1ZSetMixin(MixinHost):
             else:
                 mc = merged_cols.get(it.alias)
                 dt = mc.data_type if mc is not None else self._infer_expr_storage_type(it)
-            if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and it.alias.lower() in indexed_cols_lower:
-                dt = "VARCHAR(255)"
             merged_col_types.append(dt)
             col_defs_sql.append(f"{self._q(it.alias)} {dt}")
         # MySQL/MariaDB: de-duplicating set operations key each row in the widened
@@ -1306,8 +1299,6 @@ class Tier1ZSetMixin(MixinHost):
             else:
                 hid_col = f"__mv_pk_{_sanitize_ident(c_def.name)}"
                 dt = self._normalize_dialect_type(c_def.data_type)
-                if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT":
-                    dt = "VARCHAR(255)"
                 hidden_pk_defs.append((hid_col, c_def.name, dt))
                 mv_pk_cols.append(hid_col)
 
@@ -1337,16 +1328,11 @@ class Tier1ZSetMixin(MixinHost):
         extra_auto_cols = self._auto_backing_extra_index_cols(
             excluded_leading_cols=(mv_pk_cols[0],) if (uses_native_pk and mv_pk_cols) else ("__mv_pk",)
         )
-        indexed_cols_lower = self._indexed_column_names_lower(
-            list(mv_pk_cols if uses_native_pk else ()) + list(extra_auto_cols)
-        )
         for it in self.view.select_items:
             if self.dialect == Dialect.SQLITE and self._lookup_col_def(it.raw_expr) is None:
                 dt = "BLOB"
             else:
                 dt = self._infer_expr_storage_type(it)
-            if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and it.alias.lower() in indexed_cols_lower:
-                dt = "VARCHAR(255)"
             nn = " NOT NULL" if (uses_native_pk and it.alias.lower() in pk_col_set_lower) else ""
             col_defs_sql.append(f"{self._q(it.alias)} {dt}{nn}")
 

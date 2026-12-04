@@ -28,7 +28,8 @@ from .native_functions import (
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     items_with_unmodelled_calls,
-    probe_result_types,
+    attach_probed_result_types,
+    result_types_record as _result_types_record,
     query_has_unmodelled_call,
     overridden_modelled_functions,
     unclassified_calls,
@@ -654,12 +655,29 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
             return fn(self, *args, **kwargs)
         owned = dbapi_transaction_state(self.conn) is False
         self._lifecycle_depth = 1
+        self._in_read_operation = True
+        self._read_operation_probed = False
+        # Whether no transaction at all is open (a MySQL/MariaDB connection
+        # with autocommit off may hold a read-only one the server does not
+        # report): only then may the operation probe the view queries (which
+        # read their base tables) and end what that opened.
+        self._read_operation_owns_transaction = owned and self._no_transaction_open()
         try:
             return fn(self, *args, **kwargs)
         finally:
             self._lifecycle_depth = 0
-            if owned and dbapi_transaction_state(self.conn) is True:
+            self._in_read_operation = False
+            if owned and (
+                dbapi_transaction_state(self.conn) is True
+                # The result-type probe read the view's base tables: on a
+                # MySQL/MariaDB connection with autocommit off that opened a
+                # read-only transaction the server does not report, whose
+                # metadata locks would block DDL on those tables from other
+                # sessions. It probes only when no transaction was open.
+                or (self._read_operation_probed and self._mysql_session_may_hold_read_trx())
+            ):
                 self._rollback()
+            self._read_operation_owns_transaction = False
 
     return wrapper
 
@@ -739,6 +757,9 @@ class MaterializedViewManager:
         # and the pinned one.
         self._pg_caller_search_path: Optional[str] = None
         self._pg_pinned_search_path: Optional[str] = None
+        self._in_read_operation = False
+        self._read_operation_probed = False
+        self._read_operation_owns_transaction = False
         self._owned_sa_engine: Optional[_SAEngine] = None
         self.sa_connection: Optional[_SAConnection] = None
         if isinstance(conn_or_url, str):
@@ -876,7 +897,11 @@ class MaterializedViewManager:
         finally:
             self._lifecycle_depth = 0
             try:
-                if dbapi_transaction_state(self.conn) is not False:
+                # MySQL/MariaDB report a read-only transaction (opened by a
+                # plain SELECT with autocommit=0, e.g. the result-type probe)
+                # as idle, yet it holds metadata locks until it ends: an owned
+                # operation always ends the transaction it ran in.
+                if dbapi_transaction_state(self.conn) is not False or self._mysql_session_may_hold_read_trx():
                     if succeeded:
                         self._commit()
                         if dbapi_transaction_state(self.conn) is not False:
@@ -1139,24 +1164,27 @@ class MaterializedViewManager:
                 except Exception:
                     self._rollback()
             if not catalog_exists:
+                # MySQL/MariaDB TEXT holds 64 KiB: a longer trigger DDL list
+                # would fail (strict mode) or be cut silently (non-strict).
+                text_t = "LONGTEXT" if self.dialect == Dialect.MYSQL else "TEXT"
                 cur.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS {self.catalog_table} (
                         view_name VARCHAR(255) NOT NULL PRIMARY KEY,
-                        view_sql TEXT NOT NULL,
+                        view_sql {text_t} NOT NULL,
                         strategy VARCHAR(64) NOT NULL,
                         signature_hash VARCHAR(64) NOT NULL,
                         backing_table VARCHAR(255) NOT NULL,
-                        aux_tables_json TEXT NOT NULL,
-                        trigger_names_json TEXT NOT NULL,
-                        function_names_json TEXT NOT NULL,
-                        trigger_ddls_json TEXT NOT NULL,
+                        aux_tables_json {text_t} NOT NULL,
+                        trigger_names_json {text_t} NOT NULL,
+                        function_names_json {text_t} NOT NULL,
+                        trigger_ddls_json {text_t} NOT NULL,
                         backfill_cursor_pk BIGINT DEFAULT NULL,
                         backfill_max_pk BIGINT DEFAULT NULL,
                         backfill_active INTEGER NOT NULL DEFAULT 0,
                         backfill_owner VARCHAR(64) DEFAULT NULL,
-                        accepted_limitations_json TEXT DEFAULT NULL,
-                        partitions_json TEXT DEFAULT NULL
+                        accepted_limitations_json {text_t} DEFAULT NULL,
+                        partitions_json {text_t} DEFAULT NULL
                     );
                     """
                 )
@@ -1513,6 +1541,9 @@ class MaterializedViewManager:
                 else:
                     mismatch = True
             out[row[0]]["accepted_limitations"] = codes
+            out[row[0]]["result_types"] = (
+                rec.get("result_types") if isinstance(rec, dict) and not mismatch and codes is not None else None
+            )
             out[row[0]]["accepted_definition"] = rec.get("definition") if isinstance(rec, dict) else None
             out[row[0]]["accepted_limitations_mismatch"] = mismatch
             out[row[0]]["partitions"] = partitions_by_view.get(row[0])
@@ -2883,8 +2914,15 @@ class MaterializedViewManager:
         watermark_catalog_table: Optional[str] = None,
         plain_views: Optional[Mapping[str, str]] = None,
         current_schema: Optional[str] = None,
+        stored_result_types: Any = None,
     ) -> MaterializedViewPlan:
-        view = self._classify_native_functions(schemas, view, plain_views=plain_views, current_schema=current_schema)
+        view = self._classify_native_functions(
+            schemas,
+            view,
+            plain_views=plain_views,
+            current_schema=current_schema,
+            stored_result_types=stored_result_types,
+        )
         if self.dialect == Dialect.POSTGRES:
             schemas = self._pg_with_source_schemas(schemas)
         eff_ev = (
@@ -2930,6 +2968,7 @@ class MaterializedViewManager:
         *,
         plain_views: Optional[Mapping[str, str]] = None,
         current_schema: Optional[str] = None,
+        stored_result_types: Any = None,
     ) -> Any:
         """Ask the engine catalog whether unmodelled function calls are
         aggregates (see matview.native_functions); refuse when it cannot tell.
@@ -2967,34 +3006,77 @@ class MaterializedViewManager:
                 )
             )
         ):
-            return self._with_server_result_types(spec) if spec.unclassified_functions else view
+            return self._with_server_result_types(spec, stored_result_types)
         is_mariadb = self.subdialect == EngineSubdialect.MARIADB
         spec = apply_catalog_classification(
             spec,
             self.dialect,
             lambda calls: classify_native_functions(self.conn, self.dialect, is_mariadb, calls),
         )
-        return self._with_server_result_types(spec)
+        return self._with_server_result_types(spec, stored_result_types)
 
-    def _with_server_result_types(self, spec: ViewSpec) -> ViewSpec:
-        """Attach the server-reported result types of select items that call
-        functions sqlglot does not model (their type cannot be derived from
-        the SQL text). PostgreSQL: a temporary view's pg_attribute types,
-        typmod included; MySQL/MariaDB: a temporary ``CREATE TABLE ... AS
-        SELECT ... LIMIT 0``. SQLite stores such columns without affinity."""
-        additional = tuple(self._with_server_result_types(a) for a in spec.additional_views)
-        if additional != spec.additional_views:
-            spec = replace(spec, additional_views=additional)
-        if self.dialect == Dialect.SQLITE or not (
-            items_with_unmodelled_calls(spec, self.dialect)
-            or spec.unclassified_functions
-            or (self.dialect == Dialect.POSTGRES and query_has_unmodelled_call(spec, self.dialect))
-        ):
-            return spec
-        types = probe_result_types(self.conn, self.dialect, spec.raw_select_sql)
-        if not types:
-            return spec
-        return replace(spec, native_result_types=tuple(sorted(types.items())))
+    def _with_server_result_types(self, spec: ViewSpec, stored: Any = None) -> ViewSpec:
+        """Attach the server-reported result type of every output column of
+        the original query: the backing columns are typed from what the engine
+        says the live view returns, never from a per-function typing table.
+        PostgreSQL: a temporary view's pg_attribute types (typmod and
+        collation included); MySQL/MariaDB: the result-set metadata plus, for
+        character/binary/ENUM/SET columns, a temporary ``CREATE TEMPORARY
+        TABLE ... AS SELECT ... LIMIT 0`` (length, character set, collation).
+        SQLite has no static column types (dynamic typing).
+
+        Every compile probes afresh, so a recompile of an installed view (drift
+        check, diff, repair) sees a changed function return type or base
+        column. ``stored`` is the record the view was installed with
+        (result_types_record); it is used instead of a probe only by a read
+        operation running inside a transaction it does not own (or may not
+        own: a MySQL/MariaDB connection whose open transaction cannot be
+        ruled out): probing there would add locks on the view's base tables to
+        the caller's transaction (and the MySQL temporary-table step would
+        end a read-only one), which a read operation never does. Such a
+        recompile does not see result-type changes the base table signature
+        does not cover (a stored function's return type)."""
+        if getattr(self, "_in_read_operation", False):
+            if not getattr(self, "_read_operation_owns_transaction", False):
+                # No record (a definition not installed): the static model.
+                applied = _apply_result_types_record(spec, stored)
+                return applied if applied is not None else spec
+            self._read_operation_probed = True
+        return attach_probed_result_types(self.conn, self.dialect, spec)
+
+    def _mysql_session_may_hold_read_trx(self) -> bool:
+        """MySQL/MariaDB connection with autocommit off (its idle-looking
+        state may hide a read-only transaction holding metadata locks)."""
+        if self.dialect != Dialect.MYSQL:
+            return False
+        physical = dbapi_connection_layers(self.conn)[-1]
+        get_autocommit = getattr(physical, "get_autocommit", None)  # PyMySQL
+        if callable(get_autocommit):
+            return not bool(get_autocommit())
+        autocommit = getattr(physical, "autocommit", None)  # mysql-connector
+        return autocommit is False
+
+    def _no_transaction_open(self) -> bool:
+        """True only when the connection positively has no open transaction.
+        A MySQL/MariaDB connection with autocommit off does not report a
+        read-only transaction in its status flags: MariaDB's
+        ``@@in_transaction`` and MySQL's performance_schema transaction event
+        of the session tell; when neither can be read the answer is False."""
+        if not self._mysql_session_may_hold_read_trx():
+            return True
+        query = (
+            "SELECT @@in_transaction"
+            if self.subdialect == EngineSubdialect.MARIADB
+            else "SELECT COUNT(*) FROM performance_schema.events_transactions_current "
+            "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'"
+        )
+        try:
+            with self._cursor() as cur:
+                cur.execute(query)
+                row = cur.fetchone()
+        except Exception:
+            return False
+        return row is not None and int(row[0] or 0) == 0
 
     def _stored_plan(
         self,
@@ -3018,6 +3100,7 @@ class MaterializedViewManager:
             ignore=self.ignore_limitations,
             plain_views=plain_views,
             current_schema=current_schema,
+            stored_result_types=entry.get("result_types"),
         )
 
     def _stored_accept(self, entry: Dict[str, Any]) -> Tuple[str, ...]:
@@ -3178,6 +3261,10 @@ class MaterializedViewManager:
                         plan.view_spec.original_select_sql or plan.view_spec.raw_select_sql
                     ),
                     "codes": sorted({lim.code for lim in plan.limitations}),
+                    # The engine's result types the view was installed with
+                    # (see _with_server_result_types): recompiling the installed
+                    # view reuses them instead of probing again.
+                    "result_types": _result_types_record(plan.view_spec),
                 })
 
                 def _make_catalog_params(parts_json: Optional[str]) -> Tuple[Any, ...]:
@@ -5617,6 +5704,22 @@ class MaterializedViewManager:
             # schemas), so an unchanged view compares equal.
             schemas = self._pg_with_source_schemas(schemas)
         for v_spec in all_specs:
+            # Same spec preparation as registration (_compile_view): native
+            # function classification and the engine's own result types, so an
+            # unchanged view diffs as NOOP.
+            stored_types = None
+            entry = catalog.get(self._resolve_catalog_name(v_spec.view_name, catalog))
+            if entry is not None and entry.get("accepted_definition") == _definition_digest(
+                v_spec.original_select_sql or v_spec.raw_select_sql
+            ):
+                stored_types = entry.get("result_types")
+            v_spec = self._classify_native_functions(
+                schemas,
+                v_spec,
+                plain_views=plain_views,
+                current_schema=cur_schema,
+                stored_result_types=stored_types,
+            )
             compiled_plans.append(
                 generate_materialized_view(
                     schemas,
@@ -6178,6 +6281,14 @@ def generate_materialized_view(
         )
     else:
         view_spec = view_sql_or_spec
+    if (
+        (hasattr(schema_sql_or_dict, "cursor") or isinstance(schema_sql_or_dict, sqlite3.Connection))
+        and isinstance(view_spec, ViewSpec)
+        and not view_spec.native_result_types
+    ):
+        # A live connection: the stored columns take the engine's own result
+        # types, as registration through MaterializedViewManager does.
+        view_spec = attach_probed_result_types(schema_sql_or_dict, eff_dialect, view_spec)
 
     try:
         compiler = IncrementalViewCompiler(
@@ -6333,3 +6444,19 @@ def install_materialized_view_sqlite(
         strict=strict,
     )
 
+
+def _apply_result_types_record(spec: ViewSpec, stored: Any) -> Optional[ViewSpec]:
+    """``spec`` (and its UNION arms) typed from a stored result_types_record;
+    None when the record is missing or malformed."""
+    if not isinstance(stored, dict) or not isinstance(stored.get("types"), list):
+        return None
+    raw_arms = stored.get("arms")
+    arms: List[Any] = raw_arms if isinstance(raw_arms, list) else []
+    additional = []
+    for i, arm in enumerate(spec.additional_views):
+        typed = _apply_result_types_record(arm, arms[i] if i < len(arms) else None)
+        additional.append(typed if typed is not None else arm)
+    pairs = tuple(
+        (str(p[0]), str(p[1])) for p in stored["types"] if isinstance(p, (list, tuple)) and len(p) == 2
+    )
+    return replace(spec, additional_views=tuple(additional), native_result_types=pairs)

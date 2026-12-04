@@ -418,10 +418,10 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
 
         # Create base table in SQLite
         with raw_conn:
-            raw_conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT, score REAL);")
+            raw_conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, status VARCHAR(40), score REAL);")
 
         view_sql = "CREATE VIEW mv_users AS SELECT status, SUM(score) as tot FROM users GROUP BY status;"
-        schemas = parse_table_schema("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT, score REAL);")
+        schemas = parse_table_schema("CREATE TABLE users (id INTEGER PRIMARY KEY, status VARCHAR(40), score REAL);")
         manager.fetch_schema = lambda extra_schema_sql=None: schemas
         manager._fetch_plain_views = lambda **_kw: ({}, None)
 
