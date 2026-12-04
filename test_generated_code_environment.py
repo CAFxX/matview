@@ -803,6 +803,197 @@ def test_pg_rendered_script_header_does_not_run_a_name(pg: _Pg) -> None:
     assert _run(pg.admin, "SELECT to_regclass('mv_env.pwned')") == [(None,)]
 
 
+# --- schema-qualified columns under shadowing aliases ----------------------------
+
+_SHADOW_UNIT = [
+    # An inner alias named like the table of a schema-qualified column is renamed,
+    # so the column still names the outer relation once its schema is dropped.
+    (
+        "SELECT (SELECT count(*) FROM u AS t WHERE t.g = s.t.g) FROM s.t",
+        'SELECT (SELECT count(*) FROM <u> AS "mv_inner_t" WHERE "mv_inner_t".g = t.g) FROM s.t',
+    ),
+    (
+        'SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u "t" WHERE T.g = "s".t.g)',
+        'SELECT 1 FROM <t> WHERE EXISTS (SELECT 1 FROM <u> "mv_inner_t" WHERE "mv_inner_t".g = t.g)',
+    ),
+    (
+        "SELECT (SELECT max(t.g) FROM (SELECT g FROM u) t WHERE t.g = s.t.g) FROM t",
+        'SELECT (SELECT max("mv_inner_t".g) FROM (SELECT g FROM <u>) "mv_inner_t" WHERE "mv_inner_t".g = t.g) FROM <t>',
+    ),
+    # A CTE reference exposes its name too: it gets an alias.
+    (
+        "WITH x AS (SELECT 1) SELECT (WITH t AS (SELECT g FROM u) SELECT count(t.*) FROM t WHERE s.t.g > 0) FROM t",
+        'WITH x AS (SELECT 1) SELECT (WITH t AS (SELECT g FROM <u>) SELECT count("mv_inner_t".*) '
+        'FROM t AS "mv_inner_t" WHERE t.g > 0) FROM <t>',
+    ),
+    # Shadowing aliases at two depths; a derived table's body cannot see its siblings.
+    (
+        "SELECT (SELECT 1 FROM u t WHERE EXISTS (SELECT 1 FROM w AS t WHERE t.g = s.t.g) AND t.g = 1) FROM t",
+        'SELECT (SELECT 1 FROM <u> "mv_inner_t" WHERE EXISTS (SELECT 1 FROM <w> AS "mv_inner_t" '
+        'WHERE "mv_inner_t".g = t.g) AND "mv_inner_t".g = 1) FROM <t>',
+    ),
+    (
+        "SELECT (SELECT 1 FROM u AS t, (SELECT t.g, s.t.v) x WHERE t.g = 1) FROM t",
+        "SELECT (SELECT 1 FROM <u> AS t, (SELECT t.g, t.v) x WHERE t.g = 1) FROM <t>",
+    ),
+    # A LATERAL one can.
+    (
+        "SELECT (SELECT 1 FROM u AS t, LATERAL (SELECT t.g, s.t.v) x WHERE t.g = 1) FROM t",
+        'SELECT (SELECT 1 FROM <u> AS "mv_inner_t", LATERAL (SELECT "mv_inner_t".g, t.v) x WHERE "mv_inner_t".g = 1) '
+        "FROM <t>",
+    ),
+    # ON sees its own join, a parenthesized one included.
+    (
+        "SELECT (SELECT 1 FROM (v JOIN u AS t ON t.g = s.t.g) JOIN w ON true) FROM t",
+        'SELECT (SELECT 1 FROM (v JOIN <u> AS "mv_inner_t" ON "mv_inner_t".g = t.g) JOIN <w> ON true) FROM <t>',
+    ),
+    # Nothing between the column and its relation exposes the name: no alias changes.
+    (
+        "SELECT s.t.g, (SELECT count(*) FROM u AS t WHERE t.g = 1) FROM t",
+        "SELECT t.g, (SELECT count(*) FROM <u> AS t WHERE t.g = 1) FROM <t>",
+    ),
+    (
+        "SELECT (SELECT s.t.g FROM s.t WHERE t.id = 1) FROM u AS t",
+        "SELECT (SELECT t.g FROM s.t WHERE t.id = 1) FROM <u> AS t",
+    ),
+    (
+        'SELECT (SELECT count(*) FROM u AS "T" WHERE "T".g = s.t.g) FROM t',
+        'SELECT (SELECT count(*) FROM <u> AS "T" WHERE "T".g = t.g) FROM <t>',
+    ),
+    ("SELECT db.s.t.g, db.s.t.* FROM t", "SELECT t.g, t.* FROM <t>"),
+]
+
+
+@pytest.mark.parametrize("sql,expected", _SHADOW_UNIT)
+def test_schema_qualified_columns_keep_their_relation_under_shadowing_aliases(sql: str, expected: str) -> None:
+    sources = {"t": "s", "u": "s", "w": "s"}
+    want = expected
+    for name in sources:
+        want = want.replace(f"<{name}>", f'"s".{name}')
+    assert qualify_pg_query(sql, sources) == want
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The shadowing item cannot be given another name, or a bare word could be its whole row.
+        "SELECT (SELECT count(*) FROM generate_series(1, 2) WHERE s.generate_series.g > 0) FROM s.generate_series",
+        "SELECT (SELECT count(t) FROM u AS t WHERE t.g = s.t.g) FROM t",
+        'SELECT (SELECT count(*) FROM u AS t WHERE t.g = s.t.g AND 1 = "mv_inner_t".x) FROM t',
+    ],
+)
+def test_a_shadow_that_cannot_be_renamed_is_refused(sql: str) -> None:
+    with pytest.raises(UnsupportedMaterializedViewError, match="rename"):
+        qualify_pg_query(sql, {"t": "s", "u": "s", "generate_series": "s"})
+
+
+# Every way an item of a subquery's FROM can expose the name of the outer table
+# (``{o}`` is the outer relation's column, schema-qualified), plus items that do not.
+_INNER = {
+    "alias": "SELECT count(*) FROM {s}u AS t WHERE t.g = {o}",
+    "bare_alias": "SELECT count(*) FROM {s}u t WHERE t.g = {o}",
+    "quoted_alias": 'SELECT count(*) FROM {s}u AS "t" WHERE T.g = {o}',
+    "folded_alias": "SELECT count(*) FROM {s}u AS T WHERE t.g = {o}",
+    "star": "SELECT count(t.*) FROM {s}u t WHERE t.g = {o} AND t.w > 0",
+    "derived": "SELECT count(*) FROM (SELECT g, w FROM {s}u) AS t WHERE t.g = {o}",
+    "lateral": "SELECT count(*) FROM {s}v, LATERAL (SELECT g FROM {s}u WHERE u.g = v.g) t WHERE t.g = {o}",
+    "values": "SELECT count(*) FROM (VALUES (1), (2)) AS t(g) WHERE t.g = {o}",
+    "function": "SELECT count(*) FROM generate_series(1, 2) AS t(g) WHERE t.g = {o}",
+    "unnest": "SELECT count(*) FROM unnest(ARRAY[1, 2, 2]) t(g) WHERE t.g = {o}",
+    "cte": "WITH t AS (SELECT g FROM {s}u) SELECT count(*) FROM t WHERE t.g = {o}",
+    "joined": "SELECT count(*) FROM {s}v JOIN {s}u AS t ON t.g = v.g WHERE t.g = {o}",
+    "in_on": "SELECT count(*) FROM {s}u AS t JOIN {s}v ON v.g = {o} AND t.g = v.g",
+    "nested": "SELECT count(*) FROM {s}v WHERE v.g = 9 OR EXISTS (SELECT 1 FROM {s}u t WHERE t.g = {o})",
+    "two_deep": "SELECT count(*) FROM {s}u t WHERE EXISTS (SELECT 1 FROM {s}v AS t WHERE t.g = {o}) AND t.g > 0",
+    "sibling": "SELECT count(*) FROM {s}u AS t, (SELECT {o} AS og) x WHERE t.g = x.og",
+    "union": "SELECT count(*) FROM (SELECT g FROM {s}u t WHERE t.g = {o} UNION ALL SELECT g FROM {s}v t WHERE t.g = {o}) y",
+    "no_shadow": "SELECT count(*) FROM {s}u AS x WHERE x.g = {o}",
+    "other_case": 'SELECT count(*) FROM {s}u AS "T" WHERE "T".g = {o}',
+    "self": "SELECT count(*) FROM {s}t WHERE {o} = 1",
+    "unaliased": "SELECT count(*) FROM {s}u WHERE u.g = {o}",
+}
+_QUALIFIED = {
+    "plain": "mv_env.t.g",
+    "quoted": '"mv_env"."t".g',
+    "folded": "MV_ENV.T.G",
+    "catalog": "{db}.mv_env.t.g",
+}
+_OUTER = {
+    "select": "SELECT t.id, ({q}) AS c FROM {s}t",
+    "exists": "SELECT t.id, t.g FROM {s}t WHERE EXISTS ({q} HAVING count(*) > 0)",
+    "not_exists": "SELECT t.id, t.g FROM {s}t WHERE NOT EXISTS ({q} HAVING count(*) > 0)",
+    "grouped": "SELECT t.g, SUM(t.v) AS s, COUNT(*) AS c FROM {s}t WHERE t.v >= ({q}) GROUP BY t.g",
+}
+
+
+def _shadow_cases(db: str, schema: str) -> List[tuple]:
+    """Every inner shape under one outer shape and spelling (both rotated), and
+    every outer shape and spelling with the plain shadowing alias."""
+    picks = []
+    for i, inner in enumerate(_INNER):
+        picks.append((list(_OUTER)[i % len(_OUTER)], inner, list(_QUALIFIED)[i % len(_QUALIFIED)]))
+    picks += [(o, "alias", q) for o in _OUTER for q in _QUALIFIED]
+    picks += [(o, "two_deep", "plain") for o in _OUTER]
+    cases = []
+    for outer, inner, spelled in dict.fromkeys(picks):
+        o = _QUALIFIED[spelled].format(db=db).replace("mv_env", schema).replace("MV_ENV", schema.upper())
+        q = _INNER[inner].format(o=o, s="{s}")
+        cases.append((f"{outer}-{inner}-{spelled}", _OUTER[outer].format(q=q, s="{s}")))
+    return cases
+
+
+@needs_pg
+def test_pg_schema_qualified_columns_under_shadowing_aliases_match_the_view(pg: _Pg) -> None:
+    """Every shape of the table above, after population and after writes, on one
+    set of base tables (all the views are maintained by the same writes)."""
+    _tables(pg)
+    _run(
+        pg.admin,
+        "CREATE TABLE mv_env.v (id int PRIMARY KEY, g int NOT NULL);"
+        "INSERT INTO mv_env.t VALUES (101, 1, 3, 'a'), (102, 2, 1, 'b'), (103, 7, 2, 'c');"
+        "INSERT INTO mv_env.u VALUES (101, 1, 1); INSERT INTO mv_env.v VALUES (1, 1), (2, 9)",
+    )
+    conn = pg.connect(path="mv_env")
+    db = str(_run(pg.admin, "SELECT current_database()")[0][0])
+    registered, refused = [], []
+    for n, (case, body) in enumerate(_shadow_cases(db, "mv_env")):
+        sql = body.format(s="")
+        _run(conn, sql)  # the case must be a valid view
+        conn.commit()
+        try:
+            pg.register(conn, f"sh{n}", sql)
+            conn.commit()
+            registered.append((case, f"mv_env.sh{n}", body.format(s="mv_env.")))
+        except UnsupportedMaterializedViewError as exc:
+            conn.rollback()
+            refused.append((case, str(exc)))
+    # Shapes refused for reasons of their own (never the shadowing itself).
+    assert not [r for r in refused if "-alias-" in r[0] or "rename" in r[1]], refused
+    assert len(registered) >= len(_INNER), refused
+
+    def check(stage: str) -> None:
+        wrong = []
+        for case, mv, live in registered:
+            got, want = _run(pg.admin, f"SELECT * FROM {mv}"), _run(pg.admin, live)
+            if _bag(got) != _bag(want):
+                wrong.append((case, got, want))
+        assert not wrong, f"{stage}: {len(wrong)} diverge: {wrong[:4]}"
+
+    check("populated")
+    writer = pg.connect(autocommit=True, path="mv_env")
+    for stmt in (
+        "INSERT INTO mv_env.u VALUES (1, 7, 2), (2, 2, 3)",
+        "INSERT INTO mv_env.t VALUES (1, 1, 5, 'a'), (2, 9, 9, 'b')",
+        "UPDATE mv_env.t SET g = 2 WHERE id = 101",
+        "UPDATE mv_env.u SET g = 9 WHERE id = 101",
+        "INSERT INTO mv_env.v VALUES (3, 2), (4, 7)",
+        "DELETE FROM mv_env.u WHERE id = 1",
+        "DELETE FROM mv_env.t WHERE id = 102",
+    ):
+        _run(writer, stmt)
+        check(stmt)
+
+
 # --- MySQL / MariaDB -------------------------------------------------------------
 
 MY_SHAPES = {
