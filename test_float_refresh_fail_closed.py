@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import unittest
 import warnings
+from types import SimpleNamespace
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import sqlglot
+from hypothesis import HealthCheck, given, settings, strategies as st
 import sqlglot.tokens
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
@@ -56,7 +58,9 @@ from matview.diagnostics import (
     DiagnosedRefusal,
 )
 from matview.engines import _sqlglot_dialect
-from matview.scope_resolver import BASE, CONFLICT, UNKNOWN, ScopeResolver
+from matview.dialects.base import DialectBaseMixin
+from matview.scope_resolver import (BASE, CONFLICT, UNKNOWN, ScopeResolver, integer_arithmetic_type,
+                                    reads_one_set_operation)
 from matview.sql_frontend import parse_sql_ast
 from test_avg_concurrent_maintenance import _connect, _native_engines
 
@@ -761,6 +765,347 @@ class NativeDifferential(unittest.TestCase):
                         conn.rollback()
                 for n in names.values():
                     cur.execute(f"DROP TABLE IF EXISTS {n}")
+            conn.commit()
+            conn.close()
+
+
+# Integer arithmetic in a set-operation branch (deferred scale-3 fuzz view
+# cte_union_agg_2) is provably integer: the view is not a floating-point view,
+# and its set-operation columns have the branches' common type.
+_PG, _MY = Dialect.POSTGRES, Dialect.MYSQL
+# (dialect, expression, declared column types, type or None if not provable)
+_INT_ARITHMETIC = [
+    (_PG, "a + b", {"a": "SMALLINT", "b": "INT2"}, "SMALLINT"),
+    (_PG, "(a - b) * a", {"a": "SMALLINT", "b": "INTEGER"}, "INTEGER"),
+    (_PG, "a + 1", {"a": "SMALLINT"}, "INTEGER"),  # an integer literal is int4
+    (_PG, "a * 5000000000", {"a": "SMALLINT"}, "BIGINT"),
+    (_PG, "a * b", {"a": "SMALLINT", "b": "INT8"}, "BIGINT"),
+    (_MY, "a * 5", {"a": "INT"}, "BIGINT"),
+    (_MY, "a + b", {"a": "MEDIUMINT", "b": "INT(11)"}, "BIGINT"),
+    (_MY, "a - b", {"a": "TINYINT", "b": "BIGINT"}, "BIGINT"),
+    (_MY, "a * 5", {"a": "TINYINT"}, None),  # MariaDB: INT
+    (_MY, "a * a", {"a": "MEDIUMINT"}, None),
+    (_MY, "a * 5", {"a": "INT(3)"}, None),  # MariaDB sizes the result by display width
+    (Dialect.SQLITE, "a * 5", {"a": "INTEGER"}, None),  # overflows into REAL
+    (_PG, "a / 2", {"a": "INTEGER"}, None),
+    (_PG, "a % 2", {"a": "INTEGER"}, None),
+    (_PG, "-a", {"a": "INTEGER"}, None),
+    (_PG, "a * 1.5", {"a": "INTEGER"}, None),
+    (_PG, "a * '5'", {"a": "INTEGER"}, None),
+    (_PG, "a + ABS(a)", {"a": "INTEGER"}, None),
+    (_PG, "1 + 2", {}, None),
+    (_MY, "((a))", {"a": "TINYINT"}, None),  # no arithmetic: not BIGINT
+    (_PG, "a * 18446744073709551615", {"a": "INTEGER"}, None),
+    (_PG, "a + missing", {"a": "INTEGER"}, None),
+    (_PG, "a * 5", {"a": "NUMERIC(10,2)"}, None),
+    (_PG, "a * 5", {"a": "DOUBLE PRECISION"}, None),
+    (_PG, "a * 5", {"a": "INTEGER[]"}, None),
+    (_PG, "a * 5", {"a": "TEXT"}, None),
+    (_PG, "a * 5", {"a": ""}, None),
+    (_MY, "a * 5", {"a": "INT UNSIGNED"}, None),
+    (_MY, "a * 5", {"a": "INT(10) ZEROFILL"}, None),
+    (_MY, "a - 1", {"a": "BIGINT UNSIGNED"}, None),
+]
+# column types of the property test, and which columns make arithmetic provable
+_INT_TYPES = {_PG: ("SMALLINT", "INTEGER", "BIGINT"),
+              _MY: ("TINYINT", "SMALLINT", "MEDIUMINT", "INT(3)", "INT", "INT(11)", "BIGINT")}
+_INT_PROVING = {_PG: ("p0", "p1", "p2"), _MY: ("p4", "p5", "p6")}
+
+
+def _int_trees(columns: int) -> Any:
+    """+ - * trees over columns p0..p<n-1> and small/large literals, also bare
+    parenthesized columns. The left operand always reads a column, so no engine
+    folds (and overflows) literals."""
+    return st.recursive(
+        st.integers(0, columns - 1).map("p{}".format) | st.integers(0, columns - 1).map("(p{})".format),
+        lambda tree: st.builds(
+            lambda left, op, right, paren: f"({left} {op} {right})" if paren else f"{left} {op} {right}",
+            tree, st.sampled_from("+-*"), tree | st.sampled_from(("0", "1", "3", "40000", "3000000000")),
+            st.booleans()),
+        max_leaves=5)
+
+
+_ARMS = "SELECT k FROM a UNION ALL SELECT k FROM b"
+# (query over tables a and b, reads_one_set_operation)
+_SOLE_SOURCE_SHAPES = [
+    (f"WITH u AS ({_ARMS}) SELECT k FROM u", True),
+    (f"WITH u AS ({_ARMS}) SELECT x.k FROM u AS x WHERE x.k > 0", True),
+    (f"SELECT k FROM ({_ARMS}) u", True),
+    (f"SELECT k FROM (({_ARMS}) UNION SELECT k FROM a) u", True),
+    (_ARMS, False),
+    ("SELECT k FROM a", False),
+    ("SELECT k FROM (SELECT k FROM a) u", False),
+    ("WITH u AS (SELECT k FROM a) SELECT k FROM u", False),
+    (f"WITH u AS ({_ARMS}) SELECT u.k FROM u JOIN a ON a.k = u.k", False),
+    (f"WITH u AS ({_ARMS}) SELECT k FROM a", False),
+    (f"WITH u AS ({_ARMS}) SELECT k FROM s.u", False),
+    (f"WITH u AS ({_ARMS}), t AS (SELECT k FROM u) SELECT k FROM u", False),
+    (f"WITH RECURSIVE u AS ({_ARMS}) SELECT k FROM u", False),
+    (f"WITH u AS ({_ARMS}) SELECT k FROM u WHERE k IN (SELECT k FROM a)", False),
+    ("SELECT k FROM (SELECT a.k FROM a JOIN b ON a.k = b.k UNION ALL SELECT k FROM b) u", False),
+    ("SELECT k FROM (SELECT k FROM (SELECT k FROM a) z UNION ALL SELECT k FROM b) u", False),
+    ("SELECT k FROM (SELECT 1 AS k UNION ALL SELECT k FROM b) u", False),
+    ("SELECT k FROM (SELECT k FROM missing UNION ALL SELECT k FROM b) u", False),
+    ("WITH a AS (SELECT k FROM a UNION ALL SELECT k FROM b) SELECT k FROM a", False),
+]
+# End to end: column v<i> is read from a.v<i> in the first branch (a base column
+# named like the set-operation column, of another type) and from the case's
+# expression over b.c<i> in the second.
+_INT_UNION_ARMS = "SELECT k, {left} FROM {a} UNION ALL SELECT k, {right} FROM {b}"
+_INT_UNION_FORMS = ("WITH u AS ({arms}) SELECT k, {items} FROM u GROUP BY k",
+                    "SELECT k, {items} FROM ({arms}) u GROUP BY k")
+# Group key: MySQL's PAD SPACE collation sends the view to the full refresh of
+# the original query (the failing fuzz path); an integer key stays incremental.
+_INT_UNION_KEYS = {_PG: ("VARCHAR(20)", "INTEGER"), _MY: ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "INTEGER")}
+# (a.v type, b.c type, b's branch expression, large value of c, stored MIN/MAX type)
+_INT_UNION_CASES = {
+    _PG: [
+        ("INTEGER", "INTEGER", "{c} * 5", 10**8, "INT"),
+        ("SMALLINT", "SMALLINT", "{c} + {c}", 10**4, "SMALLINT"),
+        ("SMALLINT", "INTEGER", "{c} * 5000000000", 10**8, "BIGINT"),
+        ("SMALLINT", "BIGINT", "{c}", 10**12, "BIGINT"),
+    ],
+    _MY: [
+        ("INT", "INT", "{c} * 5", 10**9, "BIGINT"),
+        ("SMALLINT", "INT", "({c} * {c}) - 1", 3 * 10**4, "BIGINT"),
+        ("TINYINT", "BIGINT", "{c}", 10**12, "BIGINT"),
+    ],
+}
+
+
+def _int_union_ddl(engine: Dialect, key: str, a: str = "a", b: str = "b") -> List[str]:
+    cases = _INT_UNION_CASES[engine]
+    return [f"CREATE TABLE {a} (id INT PRIMARY KEY, k {key}, "
+            + ", ".join(f"v{i} {c[0]}" for i, c in enumerate(cases)) + ")",
+            f"CREATE TABLE {b} (id INT PRIMARY KEY, k {key}, "
+            + ", ".join(f"c{i} {c[1]}" for i, c in enumerate(cases)) + ")"]
+
+
+def _int_union(exprs: Sequence[str], form: int = 0, a: str = "a", b: str = "b") -> str:
+    arms = _INT_UNION_ARMS.format(
+        a=a, b=b, left=", ".join(f"v{i}" for i in range(len(exprs))),
+        right=", ".join(f"{e} AS v{i}" for i, e in enumerate(exprs)))
+    items = ", ".join(f"SUM(v{i}) AS s{i}, MIN(v{i}) AS lo{i}, MAX(v{i}) AS hi{i}" for i in range(len(exprs)))
+    return _INT_UNION_FORMS[form].format(arms=arms, items=f"COUNT(*) AS n, {items}")
+
+
+def _case_exprs(engine: Dialect) -> List[str]:
+    return [c[2].format(c=f"c{i}") for i, c in enumerate(_INT_UNION_CASES[engine])]
+
+
+class IntegerSetOpArithmetic(unittest.TestCase):
+    def _compile(self, kind: str, ddl: Sequence[str], select: str, accept: Sequence[str] = ()) -> Any:
+        dialect, version, _ = _SCHEMAS[kind]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                parse_table_schema(";".join(ddl), dialect=dialect), f"CREATE VIEW m AS {select};",
+                dialect=dialect, engine_version=version, ignore_limitations=True, accept_limitations=tuple(accept))
+
+    def test_integer_arithmetic_type_table(self) -> None:
+        for dialect, text, columns, expected in _INT_ARITHMETIC:
+            with self.subTest(dialect=dialect.value, expr=text, columns=columns):
+                node = sqlglot.parse_one(f"SELECT {text}", read=_sqlglot_dialect(dialect)).selects[0]
+                self.assertEqual(integer_arithmetic_type(node, lambda c: columns.get(c.name), dialect), expected)
+
+    def test_sole_set_operation_source_shapes(self) -> None:
+        schemas = parse_table_schema("CREATE TABLE a (k INT); CREATE TABLE b (k INT);", dialect=_PG)
+        for sql, expected in _SOLE_SOURCE_SHAPES:
+            with self.subTest(sql=sql):
+                self.assertEqual(reads_one_set_operation(sqlglot.parse_one(sql, read="postgres"), schemas), expected)
+
+    def test_sole_set_operation_column_lookup_of_unparseable_sql_is_none(self) -> None:
+        stub: Any = SimpleNamespace(view=SimpleNamespace(raw_select_sql="SELECT ("), dialect=_PG)
+        self.assertIsNone(DialectBaseMixin._sole_setop_col_def(stub, "v"))
+
+    def test_offline_provably_integer_views_need_no_float_opt_in(self) -> None:
+        # (engine, group key, query form, accepted codes): both query forms, the
+        # default and the fuzz harness's opt-in
+        for kind, key, form, accept in (("pg", 0, 0, ()), ("mysql", 0, 1, ()),
+                                        ("mariadb", 0, 0, ("FLOAT_REASSOCIATION_ALLOWED",))):
+            dialect = _SCHEMAS[kind][0]
+            with self.subTest(engine=kind, form=form, accept=accept):
+                ddl = _int_union_ddl(dialect, _INT_UNION_KEYS[dialect][key])
+                plan = self._compile(kind, ddl, _int_union(_case_exprs(dialect), form), accept)
+                self.assertFalse([x.code for x in plan.limitations if "FLOAT" in x.code])
+                types = dict(_backing_columns(plan))
+                for i, case in enumerate(_INT_UNION_CASES[dialect]):
+                    self.assertEqual((types[f"lo{i}"], types[f"hi{i}"]), (case[4], case[4]), case)
+
+    def test_offline_unprovable_or_mixed_columns_are_still_refused(self) -> None:
+        # division in the branch; integer arithmetic in a column another branch makes DOUBLE
+        for anchor, expr in (("INT", "c / 2"), ("DOUBLE PRECISION", "c * 5")):
+            with self.subTest(anchor=anchor, expr=expr):
+                ddl = [f"CREATE TABLE a (id INT PRIMARY KEY, k INT, v0 {anchor})",
+                       "CREATE TABLE b (id INT PRIMARY KEY, k INT, c INT)"]
+                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "is an expression in a branch"):
+                    self._compile("pg", ddl, _int_union([expr]), REFRESH_OPT_IN)
+
+    def test_offline_other_shapes_over_integer_arithmetic_stay_refused(self) -> None:
+        # Elsewhere a column name can be typed from the wrong relation.
+        arms = "SELECT k, v FROM a UNION ALL SELECT k, c * 5 AS v FROM b"
+        ddl = ["CREATE TABLE a (id INT PRIMARY KEY, k INT, v INT)", "CREATE TABLE b (id INT PRIMARY KEY, k INT, c INT)"]
+        for kind, select in (("pg", "SELECT k, SUM(w) AS s FROM (SELECT k, v AS w FROM u) t GROUP BY k"),
+                             ("mysql", "SELECT u.k, SUM(u.v) AS s FROM u JOIN a ON a.id = u.k GROUP BY u.k"),
+                             ("mariadb", "SELECT k, SUM(v) AS s FROM u WHERE k IN (SELECT k FROM a) GROUP BY k")):
+            with self.subTest(engine=kind, select=select):
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    self._compile(kind, ddl, f"WITH u AS ({arms}) {select}")
+
+    def test_sqlite_integer_arithmetic_is_still_refused(self) -> None:
+        # SQLite integer arithmetic overflows into REAL, also in STRICT tables.
+        ddl = ("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, v0 INTEGER) STRICT;"
+               "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, c INTEGER) STRICT;")
+        with self.assertRaises(DiagnosedRefusal) as ctx:
+            generate_materialized_view(parse_table_schema(ddl, dialect=Dialect.SQLITE),
+                                       f"CREATE VIEW m AS {_int_union(['c * 5'])};", dialect=Dialect.SQLITE)
+        self.assertEqual(ctx.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
+
+    def test_native_arithmetic_type_equals_the_engine(self) -> None:
+        """Property: a random integer + - * tree is provable exactly when it
+        does arithmetic (on MySQL/MariaDB: over a full-width INT or BIGINT), and
+        its type is then the one the engine itself gives the branch inside a set
+        operation."""
+        engines = _native_engines()
+        if not engines:
+            self.skipTest("POSTGRES_DSN / MYSQL_DSN not set; native engine test only")
+        for engine, dsn in engines:
+            self._check_types_against_engine(engine, dsn)
+
+    def _check_types_against_engine(self, engine: Dialect, dsn: str) -> None:
+        import uuid
+
+        types = _INT_TYPES[engine]
+        declared = {f"p{i}": t for i, t in enumerate(types)}
+        conn = _connect(engine, dsn)
+        cur = conn.cursor()
+        # not TEMPORARY: MySQL cannot read a temporary table twice in one query
+        source, result = (f"mv_iu_{x}_{uuid.uuid4().hex[:8]}" for x in "pr")
+        cur.execute(f"CREATE TABLE {source} (" + ", ".join(f"{n} {t}" for n, t in declared.items()) + ")")
+        conn.commit()
+
+        @settings(derandomize=True, database=None, deadline=None, max_examples=10,
+                  suppress_health_check=[HealthCheck.too_slow])
+        @given(st.lists(_int_trees(len(types)), min_size=1, max_size=30))
+        def check(exprs: List[str]) -> None:
+            proven = [integer_arithmetic_type(sqlglot.parse_one(f"SELECT {e}", read=_sqlglot_dialect(engine)).selects[0],
+                                              lambda c: declared.get(c.name), engine) for e in exprs]
+            # the other branch is the narrowest column, so the union's type is the expression's
+            cur.execute(f"CREATE TABLE {result} AS SELECT "
+                        + ", ".join(f"{e} AS x{i}" for i, e in enumerate(exprs))
+                        + f" FROM {source} UNION ALL SELECT " + ", ".join(["p0"] * len(exprs)) + f" FROM {source}")
+            if engine == _PG:
+                cur.execute("SELECT format_type(atttypid, NULL) FROM pg_attribute "
+                            "WHERE attrelid = %s::regclass AND attnum > 0 ORDER BY attnum", (result,))
+                native = [str(r[0]).upper() for r in cur.fetchall()]
+            else:
+                cur.execute(f"SHOW COLUMNS FROM {result}")
+                native = [str(r[1]).partition("(")[0].upper() for r in cur.fetchall()]
+            cur.execute(f"DROP TABLE {result}")
+            conn.commit()
+            expected = [t if any(op in e for op in "+-*") and any(c in e for c in _INT_PROVING[engine]) else None
+                        for e, t in zip(exprs, native)]
+            self.assertEqual(proven, expected, exprs)
+
+        try:
+            check()
+        finally:
+            conn.rollback()
+            cur.execute(f"DROP TABLE IF EXISTS {result}")
+            cur.execute(f"DROP TABLE {source}")
+            conn.commit()
+            conn.close()
+
+    def test_native_rows_and_column_types_equal_the_original_view(self) -> None:
+        engines = _native_engines()
+        if not engines:
+            self.skipTest("POSTGRES_DSN / MYSQL_DSN not set; native engine test only")
+        for engine, dsn in engines:
+            self._run_native(engine, dsn)
+
+    def _run_native(self, engine: Dialect, dsn: str) -> None:
+        import uuid
+
+        conn = _connect(engine, dsn)
+        cur = conn.cursor()
+        suffix = uuid.uuid4().hex[:8]
+        schema = f"mv_iu_{suffix}"
+        if engine == _PG:
+            cur.execute(f'CREATE SCHEMA "{schema}"')
+            cur.execute(f'SET search_path TO "{schema}"')
+            conn.commit()
+        mgr = MaterializedViewManager(conn, dialect=engine)
+        views: List[str] = []
+        tables: List[str] = []
+
+        def rows(sql: str) -> List[Any]:
+            cur.execute(sql)
+            out = sorted((tuple(_exact(v) for v in r) for r in cur.fetchall()), key=repr)
+            conn.commit()
+            return out
+
+        def column_types(relation: str) -> List[Any]:
+            if engine == _PG:
+                cur.execute("SELECT attname, format_type(atttypid, NULL) FROM pg_attribute "
+                            "WHERE attrelid = %s::regclass AND attnum > 0 ORDER BY attnum", (relation,))
+            else:  # data type and scale: SUM's DECIMAL precision is not part of the value type
+                cur.execute("SELECT column_name, data_type, numeric_scale FROM information_schema.columns "
+                            "WHERE table_schema = DATABASE() AND table_name = %s ORDER BY ordinal_position",
+                            (relation,))
+            return [tuple(r) for r in cur.fetchall()]
+
+        cases = _INT_UNION_CASES[engine]
+        names = ", ".join(f"c{i}" for i in range(len(cases)))
+
+        try:
+            for key, form in ((0, 0), (1, 1)):
+                a, b, view, ctas = (f"{x}_{suffix}_{key}" for x in "abmc")
+                tables += [ctas, a, b]
+                for statement in _int_union_ddl(engine, _INT_UNION_KEYS[engine][key], a, b):
+                    cur.execute(statement)
+                if engine == _MY:
+                    for table in (a, b):
+                        cur.execute(f"CREATE INDEX {table}_k ON {table} (k)")
+                k1, k2 = ("'x'", "'y'") if key == 0 else ("1", "2")
+                lead = ", ".join(f"v{i}" for i in range(len(cases)))
+
+                def b_row(ident: int, k: str, values: Sequence[int]) -> str:
+                    return f"INSERT INTO {b} (id, k, {names}) VALUES ({ident}, {k}, {', '.join(map(str, values))})"
+
+                for ident, k, value in ((1, k1, "3"), (2, k2, "NULL")):
+                    cur.execute(f"INSERT INTO {a} (id, k, {lead}) VALUES ({ident}, {k}, "
+                                f"{', '.join([value] * len(cases))})")
+                cur.execute(b_row(1, k1, [3] * len(cases)))
+                cur.execute(b_row(2, k2, [-3] * len(cases)))
+                conn.commit()
+                sql = _int_union(_case_exprs(engine), form, a, b)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    # MySQL/MariaDB: the generic MYSQL_NO_TRUNCATE_TRIGGER needs the global override
+                    plan = mgr.register_view(f"CREATE VIEW {view} AS {sql};", ignore_limitations=engine == _MY)
+                conn.commit()
+                views.append(plan.view_name)
+                self.assertLessEqual({x.code for x in plan.limitations}, {"MYSQL_NO_TRUNCATE_TRIGGER"})
+                large = ", ".join(f"c{i} = -{c[3]}" for i, c in enumerate(cases))
+                for step in (None, b_row(3, k2, [c[3] for c in cases]), f"UPDATE {b} SET {large} WHERE id = 1",
+                             f"DELETE FROM {b} WHERE id = 3"):
+                    if step:
+                        cur.execute(step)
+                        conn.commit()
+                    self.assertEqual(rows(f"SELECT * FROM {view}"), rows(sql), f"{engine.value} {sql}: {step}")
+                cur.execute(f"CREATE TABLE {ctas} AS {sql}")
+                self.assertEqual(column_types(view), column_types(ctas), f"{engine.value} {sql}")
+                conn.commit()
+        finally:
+            conn.rollback()
+            if engine == _PG:
+                cur.execute("SET search_path TO public")
+                cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            else:
+                for view in views:
+                    mgr.drop_view(view)
+                for table in tables:
+                    cur.execute(f"DROP TABLE IF EXISTS {table}")
             conn.commit()
             conn.close()
 

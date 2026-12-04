@@ -26,7 +26,12 @@ from ..engines import (
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
-from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
+from ..scope_resolver import (
+    BASE as SCOPE_BASE,
+    CONFLICT as SCOPE_CONFLICT,
+    ScopeResolver,
+    reads_one_set_operation,
+)
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -721,6 +726,17 @@ class DialectBaseMixin(MixinHost):
                 # Derived/CTE expression shadows any same-named base column.
                 return None
         return self._lookup_col_def(expr)
+
+    def _sole_setop_col_def(self, expr: str) -> Optional[ColumnDef]:
+        """``expr`` typed as a column of the set operation that is the view's
+        only source (reads_one_set_operation), or None."""
+        try:
+            root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return None
+        if not reads_one_set_operation(root, self._schemas_lower):
+            return None
+        return self._lookup_source_col_def(expr)
 
     def _sum_result_storage_type(self, item: SelectItem) -> str:
         """Preserve the engine's native SUM result type for direct numeric columns."""
@@ -5559,7 +5575,9 @@ class DialectBaseMixin(MixinHost):
                 # runtime storage class; declaring any non-BLOB affinity would
                 # coerce values (e.g. REAL 4000.0 -> INTEGER 4000 or REAL -> TEXT).
                 return "BLOB"
-            c_def = self._lookup_col_def(item.arg_expr)
+            # A column of the view's sole set-operation source has the branches'
+            # common type, not a same-named base column's.
+            c_def = self._sole_setop_col_def(item.arg_expr) or self._lookup_col_def(item.arg_expr)
             if c_def:
                 return self._minmax_result_type(self._normalize_dialect_type(c_def.data_type), item.arg_expr)
             arg_item = SelectItem(raw_expr=item.arg_expr, alias=item.alias, is_aggregate=False)
