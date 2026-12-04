@@ -353,6 +353,8 @@ UNCAPTURED_VIEWS = {
     "cte_hides_join": "WITH u AS (SELECT 2 AS g) SELECT p.id, u.g AS ug FROM pvp AS p CROSS JOIN u",
     "cte_body_reads_it": "WITH u AS (SELECT p.g FROM pvp AS p) SELECT q.id, u.g AS ug FROM pv AS q JOIN u ON u.g = q.g",
     "cte_reads_its_own_name": "WITH v AS (SELECT t.g FROM {s}v AS t) SELECT p.id AS i, c.g AS g FROM x AS p JOIN v AS c ON c.g = p.g",
+    # An earlier member reads the real table a later member is named like.
+    "cte_earlier_reads_real": "WITH c AS (SELECT t.g FROM u AS t), u AS (SELECT 1 AS g) SELECT p.id AS i, c.g AS g FROM x AS p JOIN c ON c.g = p.g JOIN u ON u.g <= c.g",
     "qualified_beside_a_cte": "WITH u AS (SELECT 1 AS g) SELECT t.id AS i, c.g AS g FROM {s}u AS t JOIN u AS c ON c.g = t.g",
     "nested_cte_hides": "SELECT p.id, (WITH x AS (SELECT g FROM v) SELECT COUNT(*) FROM x, pv AS p2 WHERE x.g = p2.g) AS c FROM pv AS p",
     "recursive_cte_hides": "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT p.id, x.n FROM pv AS p JOIN x ON x.n = p.g",
