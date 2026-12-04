@@ -21,7 +21,7 @@ import pytest
 
 from matview import MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
 from matview.engines import Dialect
-from matview.name_binding import guard_mysql_temporary_tables, pg_dollar_quote, qualify_pg_sources
+from matview.name_binding import guard_mysql_temporary_tables, pg_dollar_quote, qualify_pg_query, view_relations
 
 PG_DSN = os.environ.get("POSTGRES_DSN")
 MY_DSN = os.environ.get("MYSQL_DSN")
@@ -82,7 +82,6 @@ _BIND_CASES = [
     ("SELECT 1 FROM (t JOIN u ON u.a = t.a), t AS t2", "SELECT 1 FROM (<t> JOIN <u> ON u.a = t.a), <t> AS t2"),
     ("WITH t AS (SELECT * FROM t) SELECT * FROM t, u", "WITH t AS (SELECT * FROM <t>) SELECT * FROM t, <u>"),
     ("WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT * FROM t) SELECT * FROM t", None),
-    ("INSERT INTO s (t, u) SELECT 1, 2 FROM t WHERE 1 = 1", "INSERT INTO s (t, u) SELECT 1, 2 FROM <t> WHERE 1 = 1"),
     ("SELECT a FROM u UNION SELECT b, t FROM s", "SELECT a FROM <u> UNION SELECT b, t FROM s"),
     # Every name of a WITH RECURSIVE list is visible in the whole list, forward references included.
     ("WITH RECURSIVE a AS (SELECT * FROM t), t(x) AS (SELECT 1 FROM u) SELECT * FROM a, t", "WITH RECURSIVE a AS (SELECT * FROM t), t(x) AS (SELECT 1 FROM <u>) SELECT * FROM a, t"),
@@ -95,41 +94,146 @@ _BIND_CASES = [
     ('SELECT * FROM "T", u', 'SELECT * FROM "T", <u>'),
     # A plain WITH list shows a name only to what follows it.
     ("WITH a AS (SELECT * FROM t), t AS (SELECT 1) SELECT * FROM t", "WITH a AS (SELECT * FROM <t>), t AS (SELECT 1) SELECT * FROM t"),
+    # Names of other kinds that equal a source's: columns in expression lists,
+    # keywords used as names, functions in FROM, qualified tables of other schemas.
+    ("SELECT s.id, o.w FROM t s JOIN u o ON ARRAY[o.sid, w] @> ARRAY[s.id]", "SELECT s.id, o.w FROM <t> s JOIN <u> o ON ARRAY[o.sid, w] @> ARRAY[s.id]"),
+    ("SELECT current, errcode, w FROM t WHERE x IS DISTINCT FROM (SELECT 1 FROM u)", "SELECT current, errcode, w FROM <t> WHERE x IS DISTINCT FROM (SELECT 1 FROM <u>)"),
+    ("SELECT * FROM ONLY t, LATERAL (SELECT * FROM u) l, generate_series(1, 2) w", "SELECT * FROM ONLY <t>, LATERAL (SELECT * FROM <u>) l, generate_series(1, 2) w"),
+    ("SELECT x.t FROM sch2.t x, \nT\n", "SELECT x.t FROM sch2.t x, \n<T>\n"),
 ]
+_BIND_SOURCES = {"t": "sch", "u": "sch", "w": "sch", "current": "sch", "errcode": "sch"}
 
 
 @pytest.mark.parametrize("sql,expected", _BIND_CASES)
 def test_only_reads_of_a_source_are_schema_qualified(sql: str, expected: str | None) -> None:
-    want = (expected or sql).replace("<t>", '"sch".t').replace("<u>", '"sch".u')
-    assert qualify_pg_sources(sql, {"t": "sch", "u": "sch"}) == want
+    want = (expected or sql).replace("<t>", '"sch".t').replace("<u>", '"sch".u').replace("<T>", '"sch".T')
+    assert qualify_pg_query(sql, _BIND_SOURCES) == want
 
 
 def test_sources_differing_only_in_case_keep_their_own_schema() -> None:
-    got = qualify_pg_sources('SELECT 1 FROM "T", t, T, "t"', {"T": "a", "t": "b"})
+    got = qualify_pg_query('SELECT 1 FROM "T", t, T, "t"', {"T": "a", "t": "b"})
     assert got == 'SELECT 1 FROM "a"."T", "b".t, "b".T, "b"."t"'
 
 
-def test_mysql_triggers_check_every_table_they_name_for_a_temporary_shadow() -> None:
+_PG_UNRELATED = (
+    "CREATE TABLE src (id int PRIMARY KEY, g int, v int); CREATE TABLE oth (id int PRIMARY KEY, sid int, w int);"
+    'CREATE TABLE "current" (i int); CREATE TABLE errcode (i int); CREATE TABLE w (i int);'
+)
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "SELECT g, SUM(v) AS s, COUNT(*) AS n FROM src GROUP BY g",
+        "SELECT g, MIN(v) AS lo FROM src GROUP BY g",
+        "SELECT s.id, o.w FROM src s JOIN oth o ON ARRAY[o.sid, w] @> ARRAY[s.id]",
+    ],
+)
+def test_pg_generated_code_qualifies_only_the_tables_the_view_reads(view: str) -> None:
+    """Tables the view does not read are never qualified, however their names
+    occur in generated code (SET search_path FROM CURRENT, USING ERRCODE, a
+    column w)."""
+    from dataclasses import replace
+
+    from matview.sql_frontend import parse_table_schema
+
+    schemas = {
+        k: replace(ts, db_schema="app") for k, ts in parse_table_schema(_PG_UNRELATED, dialect=Dialect.POSTGRES).items()
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        plan = generate_materialized_view(schemas, f"CREATE VIEW v AS {view}", dialect="postgres:18")
+    code = "\n".join([*plan.trigger_ddls, *plan.get_populate_statements(incremental_backfill=False)])
+    assert '"app".src' in code
+    for other in ("current", "CURRENT", "errcode", "ERRCODE", "w"):
+        assert f'"app".{other}' not in code and f'"app"."{other}"' not in code
+    assert "SET search_path FROM CURRENT" in code
+    # The catalog and messages show the definition as written.
+    assert plan.view_spec.original_select_sql == view
+
+
+def test_view_relations_are_the_tables_it_reads() -> None:
+    sql = (
+        "WITH c AS (SELECT * FROM t) SELECT status, `end`, v FROM c JOIN u ON u.id = c.id "
+        "WHERE EXISTS (SELECT 1 FROM db.w) AND v IN (SELECT 1 FROM c)"
+    )
+    assert view_relations(sql, Dialect.MYSQL) == ("t", "u", "w")
+
+
+def test_mysql_triggers_check_the_given_tables_for_a_temporary_shadow() -> None:
     long_name = "x" * 64
     (guarded,) = guard_mysql_temporary_tables(
-        [f"CREATE TRIGGER g AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM u, `{long_name}`;\nEND;"],
-        ["t", "u", "s", long_name, "unnamed"],
+        [f"CREATE TRIGGER `begin` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM u, `{long_name}`;\nEND;"],
+        ["u", "s", long_name, "S"],
     )
     head, body = guarded.split("BEGIN", 1)
+    assert "`begin`" in head
     checks = [line.strip() for line in body.split("\n") if line.strip().startswith("DO ")]
     assert checks[0] == "DO (SELECT 1 FROM `s` AS `mv1 temporary table hides s`, `s` AS `mv2 temporary table hides s` WHERE FALSE);"
-    # The trigger's own table is only named in the header and NEW.
+    # Exactly the given tables (case-insensitively distinct), never words of the body.
     assert [c.split("FROM ")[1].split(" ")[0] for c in checks] == ["`s`", "`u`", f"`{long_name}`"]
     assert all(len(part) <= 64 + 2 for part in checks[2].split("`") if part.startswith("mv"))
     assert body.index("DO ") < body.index("INSERT INTO s")
 
 
-def test_mariadb_triggers_check_the_listed_temporary_tables_from_11_2() -> None:
+def test_mariadb_triggers_check_the_listed_temporary_tables_from_11_2_in_one_lookup() -> None:
     ddl = "CREATE TRIGGER g AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM `o'u`;\nEND;"
     (guarded,) = guard_mysql_temporary_tables([ddl], ["s", "o'u"], mariadb=True)
-    assert guarded.count("information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()") == 2
-    assert "TABLE_NAME = 'o''u' AND TABLE_TYPE = 'TEMPORARY'" in guarded
-    assert "SET MESSAGE_TEXT = 'matview: a TEMPORARY table hides o''u'" in guarded
+    assert guarded.count("information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()") == 1
+    assert "AND TABLE_TYPE = 'TEMPORARY' AND TABLE_NAME IN ('o''u', 's')" in guarded
+    assert "SET MESSAGE_TEXT = 'matview: a TEMPORARY table hides one of o''u, s'" in guarded
+
+
+def test_mysql_guards_only_the_tables_the_view_reads() -> None:
+    """A trigger word (a column ``status``, ``v``, ``end``) that is also the
+    name of an unrelated table is not checked: dropping that table later must
+    not break writes."""
+    plan = generate_materialized_view(
+        "CREATE TABLE src (id INT PRIMARY KEY, g INT, v INT, status INT, `end` INT);"
+        "CREATE TABLE status (i INT); CREATE TABLE v (i INT); CREATE TABLE `end` (i INT);",
+        "CREATE VIEW mv AS SELECT g, status, SUM(v) AS s, MIN(`end`) AS e, COUNT(*) AS n FROM src GROUP BY g, status",
+        dialect="mysql:8.4",
+        ignore_limitations=True,
+    )
+    code = "\n".join(plan.trigger_ddls)
+    checked = {c.split("FROM ")[1].split(" ")[0] for c in code.split("\n") if c.strip().startswith("DO (SELECT 1 FROM")}
+    assert "`src`" in checked
+    assert not checked & {"`status`", "`v`", "`end`"}, checked
+
+
+def test_mysql_trigger_guard_goes_after_the_begin_of_the_body_only() -> None:
+    """A quoted trigger name holding a line ``BEGIN`` is part of the header."""
+    ddl = "CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    SET @a = \"a\\\"b\";\nEND;"
+    (guarded,) = guard_mysql_temporary_tables([ddl], ["s"])
+    assert guarded.startswith("CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    DO (SELECT 1 FROM `s`")
+
+
+@pytest.mark.parametrize("dialect", ["postgres:18", "mysql:8.4"])
+def test_sources_whose_names_differ_only_in_case_are_refused(dialect: str) -> None:
+    q = '"' if dialect.startswith("postgres") else "`"
+    ddl = f"CREATE TABLE {q}Src{q} (id int PRIMARY KEY, g int, v int); CREATE TABLE src (id int PRIMARY KEY, g int, w int);"
+    for view in ("SELECT g, SUM(w) AS s FROM src GROUP BY g", f"SELECT g, SUM(v) AS s FROM {q}Src{q} GROUP BY g"):
+        with pytest.raises(UnsupportedMaterializedViewError, match="differ only in case"):
+            generate_materialized_view(ddl, f"CREATE VIEW mv AS {view}", dialect=dialect, ignore_limitations=True)
+    # Renaming one of them is the remedy.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        generate_materialized_view(
+            ddl.replace(f"{q}Src{q}", f"{q}src_2{q}"),
+            "CREATE VIEW mv AS SELECT g, SUM(w) AS s FROM src GROUP BY g",
+            dialect=dialect,
+            ignore_limitations=True,
+        )
+
+
+def test_view_text_the_tokenizer_cannot_read_is_refused_explicitly() -> None:
+    with pytest.raises(UnsupportedMaterializedViewError, match="single-quoted"):
+        generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10));",
+            'CREATE VIEW mv AS SELECT id FROM t WHERE s <> "a\\"b"',
+            dialect="mysql:8.4",
+            ignore_limitations=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -162,7 +266,7 @@ class _Pg:
         self.dsn = PG_DSN
         self.conns: List[Any] = []
         self.admin = self.connect(autocommit=True)
-        _run(self.admin, "DROP SCHEMA IF EXISTS mv_env, mv_env2, mv_env_early CASCADE")
+        _run(self.admin, "DROP SCHEMA IF EXISTS mv_env, mv_env2, mv_env_early, mv_env_app CASCADE")
         self._drop_role()
         _run(self.admin, "CREATE SCHEMA mv_env; CREATE SCHEMA mv_env2")
 
@@ -192,7 +296,7 @@ class _Pg:
     def close(self) -> None:
         for conn in self.conns[1:]:
             conn.close()
-        _run(self.admin, "DROP SCHEMA IF EXISTS mv_env, mv_env2, mv_env_early CASCADE")
+        _run(self.admin, "DROP SCHEMA IF EXISTS mv_env, mv_env2, mv_env_early, mv_env_app CASCADE")
         self._drop_role()
         self.admin.close()
 
@@ -544,6 +648,103 @@ def test_pg_rendered_script_pins_the_search_path(pg: _Pg) -> None:
     _assert_live(pg.admin, "mv_env.v_agg", SHAPES["agg"].format(s="mv_env."))
 
 
+@needs_pg
+def test_pg_tables_the_view_does_not_read_are_never_bound(pg: _Pg) -> None:
+    """Tables named like words of generated code (SET search_path FROM CURRENT,
+    USING ERRCODE) or like a column the view reads (w) change nothing."""
+    _tables(pg)
+    _run(pg.admin, 'CREATE TABLE mv_env."current" (i int); CREATE TABLE mv_env.errcode (i int); CREATE TABLE mv_env.w (i int)')
+    conn = pg.connect(path="mv_env")
+    _register_shapes(pg, conn)
+    body = "SELECT s.id, o.w FROM t s JOIN u o ON ARRAY[o.g, w] @> ARRAY[s.g]"
+    pg.register(conn, "v_arr", body)
+    conn.commit()
+    _mutate(conn)
+    conn.commit()
+    _check_shapes(pg)
+    _assert_live(conn, "mv_env.v_arr", body)
+
+
+@needs_pg
+def test_pg_schema_qualified_column_references_are_maintained(pg: _Pg) -> None:
+    _tables(pg)
+    conn = pg.connect(path="mv_env")
+    bodies = {
+        "v_cols": "SELECT mv_env.t.id, mv_env.t.v FROM mv_env.t WHERE mv_env.t.g > 0",
+        "v_aggcols": "SELECT mv_env.t.g, SUM(mv_env.t.v) AS s, COUNT(*) AS c FROM mv_env.t GROUP BY mv_env.t.g",
+    }
+    for name, body in bodies.items():
+        pg.register(conn, name, body)
+        conn.commit()
+    _mutate(conn)
+    conn.commit()
+    for name, body in bodies.items():
+        _assert_live(conn, f"mv_env.{name}", body)
+
+
+@needs_pg
+def test_pg_apply_schema_ddl_runs_under_the_callers_search_path(pg: _Pg) -> None:
+    """A schema the script creates first is where its unqualified tables go,
+    as when the caller ran it."""
+    conn = pg.connect(path="mv_env_app, mv_env")
+    manager = pg.manager(conn)
+    conn.commit()
+    manager.apply_schema_ddl("CREATE SCHEMA mv_env_app; CREATE TABLE orders (id int PRIMARY KEY)")
+    assert _run(pg.admin, "SELECT to_regclass('mv_env_app.orders') IS NOT NULL, to_regclass('mv_env.orders')") == [
+        (True, None)
+    ]
+    assert _run(conn, "SHOW search_path") == [("mv_env_app, mv_env",)]
+
+
+@needs_pg
+@pytest.mark.parametrize("operation_fails", [False, True])
+def test_pg_search_path_that_cannot_be_restored_is_reported(
+    pg: _Pg, monkeypatch: pytest.MonkeyPatch, operation_fails: bool
+) -> None:
+    conn = pg.connect(path='"$user", mv_env')
+    manager = pg.manager(conn)
+    conn.rollback()
+    original = manager._execute_param
+
+    def refuse_restore(cur: Any, sql: str, params: Any = ()) -> Any:
+        if "set_config('search_path'" in sql and params == ('"$user", mv_env',):
+            raise RuntimeError("canceling statement due to user request")
+        return original(cur, sql, params)
+
+    monkeypatch.setattr(manager, "_execute_param", refuse_restore)
+    if operation_fails:
+        with pytest.warns(RuntimeWarning, match="could not restore"), pytest.raises(ValueError, match="op failed"):
+            with manager._owned_transaction("probe"):
+                raise ValueError("op failed")
+    else:
+        with pytest.raises(RuntimeError, match=r"could not restore .*SET search_path"):
+            with manager._owned_transaction("probe"):
+                _run(conn, "SELECT 1")
+    monkeypatch.undo()
+    conn.rollback()
+    assert _run(conn, "SHOW search_path") == [("mv_env, pg_temp",)]
+
+
+@needs_pg
+def test_pg_rendered_script_header_does_not_run_a_name(pg: _Pg) -> None:
+    """A view name with a line break stays inside the script's comment header."""
+    _tables(pg)
+    name = '"v\nCREATE TABLE mv_env.pwned (x int); --"'
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        plan = generate_materialized_view(
+            "CREATE TABLE t (id int PRIMARY KEY, g int NOT NULL, v int NOT NULL, note text);",
+            f"CREATE VIEW {name} AS {SHAPES['agg'].format(s='')}",
+            dialect="postgres:18",
+        )
+    script = plan.render_sql_script()
+    header = script.split("\n\n", 1)[0]
+    assert all(line.startswith("--") for line in header.split("\n")), header
+    conn = pg.connect(autocommit=True, path="mv_env")
+    _run(conn, script)
+    assert _run(pg.admin, "SELECT to_regclass('mv_env.pwned')") == [(None,)]
+
+
 # --- MySQL / MariaDB -------------------------------------------------------------
 
 MY_SHAPES = {
@@ -771,3 +972,24 @@ def test_mysql_source_in_another_database_is_refused(my: _My) -> None:
     conn.commit()
     _my_mutate(my.admin)
     _assert_live(my.admin, "v_ok", body)
+
+
+@needs_my
+def test_mysql_unrelated_table_named_like_a_word_of_the_trigger_is_not_checked(my: _My) -> None:
+    """Only tables the view reads are checked: dropping a table named like a
+    column (status, v, end) later does not break writes."""
+    _run(my.admin, "CREATE TABLE src (id int PRIMARY KEY, g int NOT NULL, v int NOT NULL, status int, `end` int)")
+    for table in ("status", "v", "`end`"):
+        _run(my.admin, f"CREATE TABLE {table} (i int)")
+    conn = my.connect()
+    body = "SELECT g, status, SUM(v) AS s, MIN(`end`) AS e, COUNT(*) AS c FROM src GROUP BY g, status"
+    my.register(conn, "v_s", body)
+    conn.commit()
+    _run(my.admin, "DROP TABLE status, v, `end`")
+    for stmt in (
+        "INSERT INTO src VALUES (1, 1, 5, 1, 3), (2, 1, 7, NULL, 2), (3, 2, 1, 1, NULL)",
+        "UPDATE src SET v = v + 1, status = 2 WHERE id = 2",
+        "DELETE FROM src WHERE id = 1",
+    ):
+        _run(my.admin, stmt)
+    _assert_live(my.admin, "v_s", body)

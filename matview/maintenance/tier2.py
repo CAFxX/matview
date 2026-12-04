@@ -142,7 +142,7 @@ class Tier2Mixin(MixinHost):
         """Extract raw table SQL (preserving schema qualification and quoting)
         and exact outer alias Identifiers for each join from ``raw_select_sql``."""
         sg_d = _sqlglot_dialect(self.dialect)
-        fallback_tables = [self._q(j.table_name) for j in self.view.joins]
+        fallback_tables = [self._q_source(j.table_name) for j in self.view.joins]
         fallback_aliases = [self._tier2_ident_expr(j.alias) for j in self.view.joins]
         try:
             q_ast = parse_sql_ast(self.view.raw_select_sql.strip().rstrip(";"), dialect=self.dialect)

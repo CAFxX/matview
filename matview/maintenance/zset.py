@@ -422,9 +422,9 @@ class Tier1ZSetMixin(MixinHost):
                 b_alias = bs.joins[0].alias if bs.joins else bs.base_table
                 is_aliased = b_alias.lower() != bs.base_table.lower()
                 from_tbl = (
-                    f"{self._q(bs.base_table)} AS {self._q(b_alias)}"
+                    f"{self._q_source(bs.base_table)} AS {self._q(b_alias)}"
                     if is_aliased
-                    else self._q(bs.base_table)
+                    else self._q_source(bs.base_table)
                 )
                 q_alias_prefix = f"{self._q(b_alias)}." if is_aliased else ""
                 q_pk_names = [f"{q_alias_prefix}{self._q(c)}" for c in pk_names]
@@ -467,9 +467,9 @@ class Tier1ZSetMixin(MixinHost):
                 w_sql = f" WHERE {bs.where_clause}" if bs.where_clause else ""
                 b_alias = bs.joins[0].alias if bs.joins else bs.base_table
                 from_tbl = (
-                    f"{self._q(bs.base_table)} AS {self._q(b_alias)}"
+                    f"{self._q_source(bs.base_table)} AS {self._q(b_alias)}"
                     if b_alias.lower() != bs.base_table.lower()
-                    else self._q(bs.base_table)
+                    else self._q_source(bs.base_table)
                 )
                 u_parts.append(f"    SELECT {sel_aliased} FROM {from_tbl}{w_sql}")
             if use_pg_setop_nnd:
@@ -511,9 +511,9 @@ class Tier1ZSetMixin(MixinHost):
                 w_sql = f" WHERE {bs.where_clause}" if bs.where_clause else ""
                 b_alias = bs.joins[0].alias if bs.joins else bs.base_table
                 from_tbl = (
-                    f"{self._q(bs.base_table)} AS {self._q(b_alias)}"
+                    f"{self._q_source(bs.base_table)} AS {self._q(b_alias)}"
                     if b_alias.lower() != bs.base_table.lower()
-                    else self._q(bs.base_table)
+                    else self._q_source(bs.base_table)
                 )
                 u_parts.append(
                     f"    SELECT {sel_aliased}, {b0} AS __mv_b0, {b1} AS __mv_b1 FROM {from_tbl}{w_sql}"
@@ -966,7 +966,7 @@ class Tier1ZSetMixin(MixinHost):
                             pg_nonnative_uall_stmts.append(
                                 f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
                                 f"    SELECT {pk_expr_d}, {', '.join(b_vals)}, 1\n"
-                                f"    FROM {self._q(base_t)} AS {rec}\n"
+                                f"    FROM {self._q_source(base_t)} AS {rec}\n"
                                 f"    WHERE {ins_where}\n"
                                 f"    ORDER BY {', '.join(src_refs)}\n"
                                 f"    ON CONFLICT (__mv_pk) DO UPDATE SET {upd_set};"
@@ -1322,7 +1322,7 @@ class Tier1ZSetMixin(MixinHost):
         view_name = self.view.view_name
         mv_table = self._backing_table_name()
         base_t = self.view.base_table
-        q_base_t = self._q(base_t)
+        q_base_t = self._q_source(base_t)
         user_columns = [it.alias for it in self.view.select_items]
         pk_type = self._canonical_group_pk_type()
 

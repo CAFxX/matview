@@ -15,6 +15,7 @@ from .engines import (
     MaintenanceStrategy,
     StrictCompilationError,
     TransparencyLimitation,
+    UnsupportedMaterializedViewError,
     parse_engine_version,
 )
 from .logical_ir import (
@@ -27,6 +28,7 @@ from .logical_ir import (
     ViewSpec,
 )
 from .maintenance import MaintenanceMixin
+from .name_binding import qualify_pg_view_sources, view_relations
 from .native_functions import mark_native_aggregates
 from .planner import PlannerMixin
 from .planner_exact_routing import ExactAggregateRoutingMixin
@@ -131,6 +133,21 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         eff_batch = max(1, int(batch_size)) if batch_size else 1000
 
         view_spec = resolve_statistical_aggregate_aliases(view_spec, resolved_dialect)
+        cls._refuse_sources_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)
+        bound_sources: Tuple[Tuple[str, str], ...] = ()
+        if resolved_dialect == Dialect.POSTGRES:
+            # Generated code reads each source schema-qualified, as the view read
+            # it at registration: a table created later in an earlier schema of
+            # the search_path does not replace it (see `name_binding`).
+            internal = tuple({p.lower() for p in (object_prefix, "__mv") if p})
+            bound_sources = tuple(
+                sorted(
+                    (ts.name, ts.db_schema)
+                    for ts in schemas_ro.values()
+                    if ts.db_schema and not ts.name.lower().startswith(internal)
+                )
+            )
+            view_spec = qualify_pg_view_sources(view_spec, dict(bound_sources))
 
         raw_vname = view_spec.view_name
         logical_view_name = (
@@ -155,6 +172,7 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
             decomposed_ok=False,
             effective_group_by_exprs=(),
             user_indexes=tuple(view_spec.user_indexes),
+            bound_sources=bound_sources,
         )
         stage_ctx = CompilationContext(
             schemas=schemas_ro,
@@ -262,6 +280,33 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
 
         final_ir = stage5.ir.with_updates(**ir_extra) if ir_extra else stage5.ir
         return stage5.context.with_updates(strategy=strategy, alg_mode=alg_mode, ir=final_ir)
+
+    @staticmethod
+    def _refuse_sources_differing_only_in_case(
+        view_spec: ViewSpec, schemas: Mapping[str, TableSchema], dialect: Dialect
+    ) -> None:
+        """PostgreSQL (quoted names) and MySQL/MariaDB (case-sensitive table
+        names) can hold tables whose names differ only in case. Maintenance
+        looks tables up case-insensitively, so it could read the other one:
+        refused, never maintained from the wrong table."""
+        if dialect not in (Dialect.POSTGRES, Dialect.MYSQL) or not view_spec.raw_select_sql:
+            return
+        try:
+            read = view_relations(view_spec.raw_select_sql, dialect)
+        except Exception:
+            return  # Unparseable here: compilation reports it.
+        names = [ts.name for ts in schemas.values()]
+        for rel in read:
+            twins = sorted({n for n in names if n.lower() == rel.lower() and n != rel} | ({rel} if rel in names else set()))
+            if len(twins) > 1:
+                q = '"' if dialect == Dialect.POSTGRES else "`"
+                shown = ", ".join(q + n.replace(q, q + q) + q for n in twins)
+                raise UnsupportedMaterializedViewError(
+                    f"View '{view_spec.view_name}' reads {q}{rel}{q}, and the tables {shown} differ only in "
+                    f"case: matview identifies tables case-insensitively, so it could maintain the view from "
+                    f"the wrong one. Rename all but one of them (ALTER TABLE {q}{twins[0]}{q} RENAME TO "
+                    f"{q}{twins[0].lower()}_{len(twins)}{q}, or another name differing in more than case)."
+                )
 
     # Read-only accessors backed by immutable CompilationContext / LogicalIR
     @property

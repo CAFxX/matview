@@ -12,7 +12,7 @@ import sqlglot.tokens
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
-from .name_binding import guard_mysql_temporary_tables, qualify_pg_sources
+from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
@@ -1386,7 +1386,7 @@ class PlannerMixin(MixinHost):
         if not self._remedy_text_is_the_definition():
             return remedies  # the definition was rewritten (inlined views, flattened derived tables)
         try:
-            root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+            root = parse_sql_ast(self._remedy_select_sql(), dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return remedies
         sensitive_ids = {id(n.fn_node) for n in self._float_audit_nodes() if n.order_sensitive}
@@ -1446,11 +1446,23 @@ class PlannerMixin(MixinHost):
         if not original:
             return True
         try:
+            bound = dict(self.ir.bound_sources)
+            if bound:
+                # The view's reads were schema-qualified for generated code only.
+                original = qualify_pg_query(original, bound)
             a = parse_sql_ast(original, dialect=self.dialect).sql(dialect=_sqlglot_dialect(self.dialect))
             b = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect).sql(dialect=_sqlglot_dialect(self.dialect))
         except sqlglot.errors.SqlglotError:
             return False
         return a == b
+
+    def _remedy_select_sql(self) -> str:
+        """The text a suggested rewrite edits: the definition as written (its
+        source reads unqualified), which `_remedy_text_is_the_definition` found
+        to be the view's query."""
+        if self.ir.bound_sources and self.view.original_select_sql:
+            return self.view.original_select_sql
+        return self.view.raw_select_sql
 
     @staticmethod
     def _attach_view_sql(rewrites: List[Dict[str, str]], view_sql: str, left_out: List[str]) -> None:
@@ -1908,9 +1920,9 @@ class PlannerMixin(MixinHost):
         dist_kw = "DISTINCT " if v.has_top_level_distinct else ""
         from_j = v.joins[0]
         from_str = (
-            f"{self._q(from_j.table_name)} AS {self._q(from_j.alias)}"
+            f"{self._q_source(from_j.table_name)} AS {self._q(from_j.alias)}"
             if from_j.alias and from_j.alias.lower() != from_j.table_name.lower()
-            else self._q(from_j.table_name)
+            else self._q_source(from_j.table_name)
         )
         rebuilt_sql = f"SELECT {dist_kw}{sel_str} FROM {from_str}"
         if v.where_clause:
@@ -2053,7 +2065,12 @@ class PlannerMixin(MixinHost):
             return v
         inner_from = inner_ast_check.args.get("from_") or inner_ast_check.args.get("from")
         if isinstance(inner_from, sqlglot_exp.From) and isinstance(inner_from.this, sqlglot_exp.Table):
-            if inner_from.this.db or inner_from.this.catalog:
+            inner_t = inner_from.this
+            # A schema this compilation bound the table to (PostgreSQL,
+            # `name_binding`) is kept by the rebuilt query (`_q_source`); a
+            # qualifier written in the view is not, so such views stay as they are.
+            bound_here = (relation_name(inner_t.this, self.dialect), inner_t.db) in set(self.ir.bound_sources)
+            if (inner_t.db and not bound_here) or inner_t.catalog:
                 return v
 
         if (
@@ -2238,6 +2255,8 @@ class PlannerMixin(MixinHost):
         )
         Dist = "DISTINCT " if v.has_top_level_distinct else ""
         q_inner_base = quote_sql_identifier(inner_base, self.dialect, allow_qualified=False)
+        if self.ir.bound_sources:
+            q_inner_base = self._q_source(inner_base)  # keeps the schema it was bound to
         rebuilt_sql = f"SELECT {Dist}{sel_str} FROM {q_inner_base}"
         if comb_w:
             rebuilt_sql += f" WHERE {comb_w}"
@@ -5053,29 +5072,36 @@ class PlannerMixin(MixinHost):
 
     def _bind_source_relations(self, plan: MaterializedViewPlan) -> MaterializedViewPlan:
         """Keep the writer's session from deciding which tables the maintenance
-        triggers use (see `name_binding`)."""
-        internal = tuple({p.lower() for p in (self.object_prefix, "__mv") if p})
-        sources = [ts for ts in self.schemas.values() if not ts.name.lower().startswith(internal)]
-        if self.dialect == Dialect.POSTGRES:
-            qualified = {ts.name: ts.db_schema for ts in sources if ts.db_schema}
-            if not qualified:
-                return plan
-            return replace(plan, trigger_ddls=[qualify_pg_sources(d, qualified) for d in plan.trigger_ddls])
+        triggers use (see `name_binding`). PostgreSQL code already reads the
+        sources schema-qualified (bound when the compilation context was built);
+        MySQL/MariaDB triggers check that no ``TEMPORARY`` table hides a table
+        the view reads or a matview table."""
         if self.dialect != Dialect.MYSQL or self._mariadb_cannot_see_temporary_tables():
             return plan
-        relations = [
-            *(ts.name for ts in sources),
+        guarded = guard_mysql_temporary_tables(
+            plan.trigger_ddls,
+            self._maintained_relations(plan),
+            mariadb=self.subdialect == EngineSubdialect.MARIADB,
+        )
+        return replace(plan, trigger_ddls=guarded)
+
+    def _maintained_relations(self, plan: MaterializedViewPlan) -> List[str]:
+        """The stored tables the plan's code reads or writes: the base tables the
+        view reads (from its AST, CTE references excluded) and the matview's own
+        tables. Only names of known tables: a name that is no table cannot be
+        hidden."""
+        by_lower = {ts.name.lower(): ts.name for ts in self.schemas.values()}
+        read: List[str] = []
+        for sql in (self.raw_view.raw_select_sql, self.view.raw_select_sql):
+            if sql:
+                read += [by_lower[n.lower()] for n in view_relations(sql, self.dialect) if n.lower() in by_lower]
+        own = [
             plan.backing_table_name,
             *plan.auxiliary_table_names,
             self.watermark_catalog_table,
             self.repair_fence_catalog_table,
         ]
-        guarded = guard_mysql_temporary_tables(
-            plan.trigger_ddls,
-            [str(r).strip("`") for r in relations if r],
-            mariadb=self.subdialect == EngineSubdialect.MARIADB,
-        )
-        return replace(plan, trigger_ddls=guarded)
+        return [*read, *(str(r).strip("`") for r in own if r)]
 
     def _mariadb_cannot_see_temporary_tables(self) -> bool:
         return (

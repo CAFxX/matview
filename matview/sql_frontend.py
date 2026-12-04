@@ -4052,7 +4052,32 @@ def parse_view_definitions(
     """
     Parses one or more CREATE VIEW statements (and optional inline `CREATE [UNIQUE] INDEX`
     statements or programmatic `indexes`) into a list of `ViewSpec` objects.
+
+    Text the SQL tokenizer cannot read (an unterminated literal, or a construct
+    it does not know such as a MySQL double-quoted string with a backslash
+    escape) is refused with `UnsupportedMaterializedViewError`.
     """
+    try:
+        return _parse_view_definitions(
+            view_sql_or_list, known_tables, indexes, dialect, plain_views, current_schema, schemas
+        )
+    except sqlglot.errors.TokenError as exc:
+        raise UnsupportedMaterializedViewError(
+            f"The view definition could not be read as {dialect.value} SQL ({exc}). If the engine accepts "
+            f"it, rewrite the construct: for example a double-quoted string literal as a single-quoted one "
+            f"('...', with '' for a quote)."
+        ) from exc
+
+
+def _parse_view_definitions(
+    view_sql_or_list: Sequence[ViewSpec | str] | ViewSpec | str,
+    known_tables: Optional[Set[str]],
+    indexes: Optional[Sequence[ViewIndexSpec | str | Sequence[str] | Dict[str, Any]]],
+    dialect: Dialect,
+    plain_views: Optional[Mapping[str, str]],
+    current_schema: Optional[str],
+    schemas: Optional[Mapping[str, TableSchema]],
+) -> List[ViewSpec]:
     raw_inputs: List[ViewSpec | str]
     if isinstance(view_sql_or_list, (str, ViewSpec)):
         raw_inputs = [view_sql_or_list]

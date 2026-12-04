@@ -894,25 +894,32 @@ tables they use.
 
 - **PostgreSQL.** Every maintenance function records `SET search_path` as the
   registering connection's effective schemas (`"$user"` already expanded) with
-  `pg_temp` listed last, and trigger bodies read source tables
-  schema-qualified. A writer's temporary tables, own schema or `search_path`
-  therefore cannot replace a source table or a matview object. Lifecycle
-  operations run under the same setting and restore the connection's own
-  afterwards; a script printed by the CLI sets and restores it too (apply the
-  whole script in one session). `--check-drift` reports a function whose
+  `pg_temp` listed last, and trigger bodies read the tables the view reads
+  schema-qualified, with the schema each resolved in at registration (only
+  those tables, found in the view's parsed query). A writer's temporary
+  tables, own schema or `search_path`, and a table created later in an earlier
+  schema of the path, therefore cannot replace a source table or a matview
+  object. Lifecycle operations run under the same setting and restore the
+  connection's own afterwards (if that fails, the operation raises, or warns
+  when it already failed, naming the `SET search_path` to run);
+  `apply_schema_ddl()` runs your DDL under your own `search_path`. A script
+  printed by the CLI sets and restores it too (apply the whole script in one
+  session). `--check-drift` reports a function whose
   setting contains `"$user"` or does not end in `pg_temp` as
   `"triggers_modified"`. Whoever can create tables or functions in a schema of
   that setting is trusted: register from a connection whose `search_path` lists
   only schemas you trust.
 - **MySQL and MariaDB.** A session's `TEMPORARY` table replaces a base table of
   the same name in the triggers that session fires, even when
-  database-qualified. Every maintenance trigger therefore first checks each
-  table it names (sources and matview's own), and a write that would be
-  maintained through a temporary table fails. Drop or rename the temporary
-  table and repeat the write.
+  database-qualified. Every maintenance trigger therefore first checks the
+  tables the view reads (found in its parsed query) and matview's own tables,
+  and a write that would be maintained through a temporary table fails. Drop
+  or rename the temporary table and repeat the write. Other tables, even when
+  named like a column of the view, are not checked.
   - MySQL: `ERROR 1137 ... Can't reopen table: 'mv1 temporary table hides
     <table>'`.
-  - MariaDB 11.2 and later: `matview: a TEMPORARY table hides <table>`.
+  - MariaDB 11.2 and later: `matview: a TEMPORARY table hides one of <tables>`
+    (one `information_schema` lookup per row for all of them).
   - **Not protected: MariaDB before 11.2** (10.11 included), where a trigger
     cannot see the temporary table; the view then diverges without an error.
     The `MYSQL_NO_TRUNCATE_TRIGGER` limitation every registration reports says
@@ -928,7 +935,8 @@ tables they use.
 A view that names a source with a schema or database qualifier is accepted only
 when the bare name is the same table (on MySQL/MariaDB: the connected
 database); otherwise registration refuses it and says how to change the
-connection.
+connection. A view reading a table whose name differs only in case from
+another table's (PostgreSQL `"Src"` and `src`) is refused: rename one of them.
 
 ### Initial population and backfill
 

@@ -59,7 +59,10 @@ def _print_strategy_diagnostics(plan: Any) -> None:
     (the Python warning goes to stderr as well)."""
     for d in getattr(plan, "strategy_diagnostics", None) or []:
         if d.severity != DiagnosticSeverity.NOTE:  # NOTEs are announced on stderr (_announce_recommendations)
-            print(f"-- {d}")
+            # Every line a comment: a name or message holding a line break
+            # must not end the comment and run the rest as SQL.
+            for line in str(d).splitlines() or [""]:
+                print(f"-- {line}")
 
 
 

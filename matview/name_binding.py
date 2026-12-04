@@ -6,30 +6,39 @@ that session may change what it does:
 * every PostgreSQL body is dollar-quoted with a delimiter its text cannot contain
   (`pg_dollar_quote`);
 * PostgreSQL functions run with a concrete ``search_path`` ending in ``pg_temp``
-  (`pg_pinned_search_path`), and their reads of source tables are
-  schema-qualified;
+  (`pg_pinned_search_path`), and their reads of the tables the view reads are
+  schema-qualified where the code is generated: the view's query and the
+  fragments derived from it by `qualify_pg_view_sources`, the generator's own
+  references by ``_q_source``;
 * MySQL and MariaDB resolve a name in a trigger to the writer session's
   ``TEMPORARY`` table, even when it is database-qualified, so every trigger
-  first fails the write when a table it names is hidden by one
-  (`guard_mysql_temporary_tables`). Reading through views instead, which would
-  maintain such writes, changes plans: MySQL loses its single-row ``MIN``/``MAX``
-  lookup, and MariaDB 11.8 returns wrong rows for a correlated ``HAVING``
-  subquery.
+  first fails the write when a table the view reads, or a matview table, is
+  hidden by one (`guard_mysql_temporary_tables`). Reading through views
+  instead, which would maintain such writes, changes plans: MySQL loses its
+  single-row ``MIN``/``MAX`` lookup, and MariaDB 11.8 returns wrong rows for a
+  correlated ``HAVING`` subquery.
 
-Statements are read as sqlglot tokens, never with regular expressions.
+Which names are relations is decided on sqlglot's AST of the view (table
+references that are not visible CTEs), never by scanning generated text for
+words.
 """
 
 from __future__ import annotations
 
 import string
-from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import replace
 from functools import lru_cache
-from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-from sqlglot.tokenizer_core import TokenType
+import sqlglot
+import sqlglot.errors
+from sqlglot import exp as sqlglot_exp
 
-from .sql_frontend import _command_free_tokenize, _tokenize_sql
+from .engines import Dialect, UnsupportedMaterializedViewError
+from .logical_ir import ViewSpec
+from .sql_frontend import _tokenize_sql
+
+_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 def pg_dollar_quote(body: str, tag: str = "") -> str:
@@ -96,204 +105,216 @@ def pg_script_pin_statements() -> Tuple[str, str]:
 
 
 # --- Relation references -------------------------------------------------------
+#
+# Only the relations a view reads are bound, and only where sqlglot's AST has a
+# table reference (`exp.Table` with a plain name, not a reference to a visible
+# CTE). The generated statements are never scanned for words.
 
 
-@dataclass
-class _Frame:
-    """One parenthesis level of a statement."""
-
-    from_list: bool = False  # a comma at this level starts another relation
-    argument_from: bool = False  # EXTRACT(x FROM y) and friends
-    cte: Optional[str] = None  # the plain-``WITH`` CTE this parenthesis defines
-    shadowed: Set[str] = field(default_factory=set)  # CTE names visible here
+def _ast_root(sql: str, dialect: Dialect) -> sqlglot_exp.Expr:
+    return sqlglot.parse_one(sql, read="postgres" if dialect == Dialect.POSTGRES else "mysql")
 
 
-_FUNCTIONS_WITH_FROM = frozenset({"EXTRACT", "TRIM", "SUBSTRING", "OVERLAY"})
-_LIST_END = frozenset(
-    {
-        "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT",
-        "SET", "SELECT", "VALUES", "WINDOW", "FOR", "RETURNING", "INTO", "THEN", "LOOP", "KEY",
-        "DUPLICATE", "CONFLICT", "BEGIN", "DECLARE",
-    }
-)
-# The first of these after a ``WITH`` list begins the statement that follows it.
-_AFTER_WITH_LIST = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"})
-# ``UPDATE`` after these words is a clause, not a statement naming a table.
-_UPDATE_CLAUSE_AFTER = frozenset({"KEY", "DO", "FOR", "ON", "AFTER", "BEFORE", "OR", "NO"})
+def relation_name(ident: sqlglot_exp.Expr, dialect: Dialect) -> str:
+    """The name the engine looks up: PostgreSQL folds unquoted names to lower
+    case (ASCII only); MySQL/MariaDB names are compared case-insensitively by
+    the callers."""
+    name = str(ident.this)
+    if dialect == Dialect.POSTGRES and not ident.args.get("quoted"):
+        return name.translate(_ASCII_FOLD)
+    return name
 
 
-def _is_word(tok: Any, sql: str) -> bool:
-    """A bare or quoted identifier or keyword (not a literal, number or operator)."""
-    if tok.token_type in (TokenType.STRING, TokenType.NUMBER, TokenType.HEREDOC_STRING, TokenType.NATIONAL_STRING):
-        return False
-    first = sql[tok.start]
-    return first in '"`_' or first.isalpha() or not first.isascii()
+def _cte_name(cte: sqlglot_exp.Expr, dialect: Dialect) -> Optional[str]:
+    alias = cte.args.get("alias")
+    ident = alias.this if isinstance(alias, sqlglot_exp.TableAlias) else None
+    return relation_name(ident, dialect) if isinstance(ident, sqlglot_exp.Identifier) else None
 
 
-def _keyword(tok: Any, sql: str) -> str:
-    """The upper-cased (first) word of an unquoted token, else ``""``."""
-    if tok is None or not _is_word(tok, sql) or sql[tok.start] in '"`':
-        return ""
-    # sqlglot reads some clauses (``GROUP BY``, ``ORDER BY``) as one token.
-    return str(tok.text).upper().split()[0]
+def _with_of(node: sqlglot_exp.Expr) -> Optional[sqlglot_exp.With]:
+    w = node.args.get("with_", node.args.get("with"))
+    return w if isinstance(w, sqlglot_exp.With) else None
 
 
-_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+def _visible_ctes(table: sqlglot_exp.Table, dialect: Dialect) -> Set[str]:
+    """CTE names a relation reference at ``table`` resolves to: every name of an
+    enclosing query's ``WITH`` list, but inside the list only the earlier
+    members (all of them under ``WITH RECURSIVE``)."""
+    names: Set[str] = set()
+    child: sqlglot_exp.Expr = table
+    node = table.parent
+    while node is not None:
+        if isinstance(node, sqlglot_exp.With):
+            members = list(node.expressions)
+            visible = members if node.args.get("recursive") else members[: next(
+                (i for i, m in enumerate(members) if m is child), len(members)
+            )]
+            names.update(n for n in (_cte_name(m, dialect) for m in visible) if n is not None)
+        else:
+            w = _with_of(node)
+            if w is not None and child is not w:
+                names.update(n for n in (_cte_name(m, dialect) for m in w.expressions) if n is not None)
+        child, node = node, node.parent
+    return names
 
 
-def _pg_identifier(tok: Any, sql: str) -> str:
-    """The name PostgreSQL reads: quoted identifiers keep their case."""
-    return str(tok.text) if sql[tok.start] == '"' else str(tok.text).translate(_ASCII_FOLD)
+def _relation_references(
+    root: sqlglot_exp.Expr, dialect: Dialect, outer_ctes: AbstractSet[str] = frozenset()
+) -> Iterator[Tuple[sqlglot_exp.Table, sqlglot_exp.Identifier, str]]:
+    """``(table, name identifier, name)`` of every reference to a stored relation
+    (not a CTE, not a function in ``FROM``) in ``root``."""
+    for table in root.find_all(sqlglot_exp.Table):
+        ident = table.this
+        if not isinstance(ident, sqlglot_exp.Identifier):
+            continue  # A function call in FROM (generate_series(...), unnest(...)).
+        name = relation_name(ident, dialect)
+        if table.args.get("db") is None and (name in outer_ctes or name in _visible_ctes(table, dialect)):
+            continue
+        yield table, ident, name
 
 
-def qualify_pg_sources(sql: str, source_schemas: Mapping[str, str]) -> str:
-    """``sql`` with every read of a table of ``source_schemas`` (``{table: schema}``)
-    schema-qualified: references in relation position (``FROM``/``JOIN``/table
-    lists, not column qualifiers, aliases or CTE references), including inside
-    dollar-quoted function bodies, ``DO`` blocks and ``EXECUTE`` strings.
-    """
-    return _qualify(sql, tuple(sorted(source_schemas.items())))
+def view_relations(sql: str, dialect: Dialect) -> Tuple[str, ...]:
+    """Names of the stored relations ``sql`` (a query) reads, as the engine looks
+    them up (see `_relation_name`); CTE references excluded."""
+    return tuple(sorted({name for _t, _i, name in _relation_references(_ast_root(sql, dialect), dialect)}))
 
 
-# Cached: drift checks and repairs compile the same statements again, and
-# tokenizing a join view's functions costs more than generating them.
-@lru_cache(maxsize=1024)
-def _qualify(sql: str, source_schemas: Tuple[Tuple[str, str], ...]) -> str:
-    names = {table: '"' + schema.replace('"', '""') + '".' for table, schema in source_schemas}
-    # PostgreSQL's own tokenizer reads dollar quotes: one pass per body.
-    tokens = _command_free_tokenize(sql, "postgres")
-    # A schema parsed from unquoted DDL may keep the case it was written in.
-    cased = Counter(name.lower() for name in names)
-    unfolded = {name.lower(): name for name in names if cased[name.lower()] == 1}
+def _written_identifier(ident: sqlglot_exp.Identifier, dialect: Dialect) -> str:
+    q = '"' if dialect == Dialect.POSTGRES else "`"
+    name = str(ident.this)
+    return q + name.replace(q, q + q) + q if ident.args.get("quoted") else name
+
+
+def _located(text: str, ident: sqlglot_exp.Identifier, offset: int) -> Tuple[int, int]:
+    """``(start, end)`` (end exclusive) of ``ident`` in ``text``, as sqlglot
+    recorded it; ValueError when that position does not hold the name (an edit
+    would not be where the AST says)."""
+    start, end = ident.meta.get("start"), ident.meta.get("end")
+    written = _written_identifier(ident, Dialect.POSTGRES)
+    quoted = bool(ident.args.get("quoted"))
+    if (
+        not isinstance(start, int)
+        or not isinstance(end, int)
+        or start < offset
+        or (text[start : end + 1] if quoted else text[start : end + 1].lower()) != (written if quoted else written.lower())
+    ):
+        raise ValueError(f"cannot locate {written} in {text[offset : offset + 200]!r}")
+    return start, end + 1
+
+
+def _qualify_relations(
+    sql: str, source_schemas: Mapping[str, str], outer_ctes: AbstractSet[str], prefix: str = ""
+) -> str:
+    """``sql`` with each unqualified reference to a relation of ``source_schemas``
+    (``{name: schema}``) prefixed with its schema, at the position sqlglot
+    recorded for the name.
+
+    A column written ``schema.table.column`` loses its schema: the relation is
+    exposed under its bare name (PostgreSQL does not allow two same-named
+    relations without aliases in one FROM), and generated code reads the same
+    columns from relations of that name that live in no schema (transition
+    tables, staged rows)."""
+    text = prefix + sql
+    root = _ast_root(text, Dialect.POSTGRES)
     edits: List[Tuple[int, int, str]] = []
-    frames = [_Frame()]
-    expect = False
-    words = [_keyword(tok, sql) for tok in tokens]  # upper-cased keyword, or ""
-
-    def word_at(i: int) -> str:
-        return words[i] if 0 <= i < len(words) else ""
-
-    def type_at(i: int) -> Any:
-        return tokens[i].token_type if 0 <= i < len(tokens) else None
-
-    def cte_defined_at(paren: int) -> Optional[str]:
-        """The name, when ``tokens[paren]`` opens ``name [(cols)] AS (``."""
-        i = paren - 1
-        while word_at(i) in ("MATERIALIZED", "NOT"):
-            i -= 1
-        if word_at(i) != "AS":
-            return None
-        i -= 1
-        if type_at(i) == TokenType.R_PAREN:
-            while i >= 0 and type_at(i) != TokenType.L_PAREN:
-                i -= 1
-            i -= 1
-        if i < 1 or not _is_word(tokens[i], sql):
-            return None
-        before = word_at(i - 1)
-        if before not in ("WITH", "RECURSIVE") and type_at(i - 1) != TokenType.COMMA:
-            return None
-        return _pg_identifier(tokens[i], sql)
-
-    def recursive_names(start: int) -> Set[str]:
-        """Every name of the ``WITH RECURSIVE`` list following ``tokens[start]``:
-        each is visible in the whole list, before its own definition too."""
-        found: Set[str] = set()
-        depth = 0
-        for i in range(start + 1, len(tokens)):
-            kind = type_at(i)
-            if kind == TokenType.L_PAREN:
-                name = cte_defined_at(i) if depth == 0 else None
-                if name is not None:
-                    found.add(name)
-                depth += 1
-            elif kind == TokenType.R_PAREN:
-                if depth == 0:
-                    break
-                depth -= 1
-            elif depth == 0 and (kind == TokenType.SEMICOLON or words[i] in _AFTER_WITH_LIST):
-                break
-        return found
-
-    for i, tok in enumerate(tokens):
-        kind = tok.token_type
-        word = words[i]
-        frame = frames[-1]
-        if kind == TokenType.HEREDOC_STRING:
-            if word_at(i - 1) in ("AS", "DO", "EXECUTE"):
-                text = sql[tok.start : tok.end + 1]
-                tag = text[1 : text.index("$", 1)]
-                body = text[len(tag) + 2 : -(len(tag) + 2)]
-                new_body = _qualify(body, source_schemas)
-                if new_body != body:
-                    edits.append((tok.start, tok.end + 1, pg_dollar_quote(new_body, tag)))
-            expect = False
+    for table, ident, name in _relation_references(root, Dialect.POSTGRES, outer_ctes):
+        schema = source_schemas.get(name)
+        if schema is None or table.args.get("db") is not None:
             continue
-        if kind == TokenType.L_PAREN:
-            argument_from = word_at(i - 1) in _FUNCTIONS_WITH_FROM
-            frames.append(_Frame(from_list=expect, argument_from=argument_from, cte=cte_defined_at(i)))
-            continue
-        if kind == TokenType.R_PAREN:
-            expect = False
-            if len(frames) > 1:
-                closed = frames.pop()
-                if closed.cte is not None:
-                    frames[-1].shadowed.add(closed.cte)
-            continue
-        if kind == TokenType.SEMICOLON:
-            frames[-1] = _Frame()
-            expect = False
-            continue
-        if kind == TokenType.COMMA:
-            expect = frame.from_list
-            continue
-        if word == "WITH" and word_at(i + 1) != "ORDINALITY":
-            # ``FROM (WITH ...`` opens a query, not a parenthesised table list.
-            expect = frame.from_list = False
-            if word_at(i + 1) == "RECURSIVE":
-                frame.shadowed |= recursive_names(i + 1)
-            continue
-        if expect and word in ("ONLY", "LATERAL", "TABLE", "IGNORE", "LOW_PRIORITY"):
-            continue
-        if expect:
-            expect = False
-            ident = _pg_identifier(tok, sql) if _is_word(tok, sql) else ""
-            name = ident if ident in names else None
-            if name is None and sql[tok.start] != '"':
-                name = unfolded.get(ident.lower())
-            following = tokens[i + 1] if i + 1 < len(tokens) else None
-            following_type = following.token_type if following is not None else None
-            if (
-                name is not None
-                # A qualified or schema name, or a function call.
-                and following_type not in (TokenType.DOT, TokenType.L_PAREN)
-                and not any(ident in f.shadowed for f in frames)
-            ):
-                edits.append((tok.start, tok.start, names[name]))
-            if word not in _LIST_END and word != "SELECT":
-                continue
-        if not word:
-            continue
-        if word == "FROM":
-            distinct = word_at(i - 1) == "DISTINCT" and word_at(i - 2) in ("IS", "NOT")
-            if not frame.argument_from and not distinct:
-                expect = frame.from_list = True
-        elif word in ("JOIN", "STRAIGHT_JOIN", "TRUNCATE"):
-            expect = True
-            frame.from_list = frame.from_list or word == "TRUNCATE"
-        elif word == "LOCK" and word_at(i - 1) != "FOR":
-            expect = frame.from_list = True
-        elif word == "UPDATE" and word_at(i - 1) not in _UPDATE_CLAUSE_AFTER:
-            expect = frame.from_list = True
-        elif word == "USING":
-            expect = i + 1 < len(tokens) and tokens[i + 1].token_type != TokenType.L_PAREN
-        elif word in _LIST_END:
-            frame.from_list = False
-
+        at, _ = _located(text, ident, len(prefix))
+        edits.append((at, at, '"' + schema.replace('"', '""') + '".'))
+    for column in root.find_all(sqlglot_exp.Column):
+        db, tbl = column.args.get("db"), column.args.get("table")
+        if (
+            isinstance(db, sqlglot_exp.Identifier)
+            and isinstance(tbl, sqlglot_exp.Identifier)
+            and column.args.get("catalog") is None
+        ):
+            db_at, _ = _located(text, db, len(prefix))
+            tbl_at, _ = _located(text, tbl, len(prefix))
+            edits.append((db_at, tbl_at, ""))
     out = sql
-    for start, end, text in sorted(edits, reverse=True):
-        out = out[:start] + text + out[end:]
+    for start, end, new in sorted(edits, reverse=True):
+        out = out[: start - len(prefix)] + new + out[end - len(prefix) :]
     return out
+
+
+def qualify_pg_query(sql: str, source_schemas: Mapping[str, str]) -> str:
+    """``sql`` (one statement) with every unqualified read of a relation of
+    ``source_schemas`` (``{name: schema}``, exact catalog names) prefixed with
+    its schema; nothing else changes."""
+    return _qualify_query(sql, tuple(sorted(source_schemas.items())))
+
+
+@lru_cache(maxsize=4096)
+def _qualify_query(sql: str, sources: Tuple[Tuple[str, str], ...]) -> str:
+    return _qualify_relations(sql, dict(sources), frozenset())
+
+
+@lru_cache(maxsize=4096)
+def _qualify_fragment(sql: str, sources: Tuple[Tuple[str, str], ...], outer_ctes: FrozenSet[str]) -> str:
+    try:
+        return _qualify_relations(sql, dict(sources), outer_ctes, prefix="SELECT ")
+    except sqlglot.errors.SqlglotError:
+        # Not an expression (a bare column list item): it reads no relation.
+        return sql
+
+
+def qualify_pg_view_sources(view: ViewSpec, source_schemas: Mapping[str, str]) -> ViewSpec:
+    """``view`` with every read of a table of ``source_schemas``
+    (``{table: schema}``, exact catalog names) schema-qualified, in the query
+    text and in every fragment derived from it, so all code generated from it
+    reads the tables the view read at registration. ``original_select_sql``
+    keeps the definition as written.
+
+    Decided on sqlglot's AST: only table references (``FROM``/``JOIN``/derived
+    and subquery sources), never column qualifiers, aliases, CTE references or
+    names of other kinds of objects."""
+    if not source_schemas:
+        return view
+    sources = tuple(sorted(source_schemas.items()))
+    try:
+        raw = _qualify_query(view.raw_select_sql, sources) if view.raw_select_sql else view.raw_select_sql
+    except (sqlglot.errors.SqlglotError, ValueError) as exc:
+        # Fail closed: maintenance must not read a table the view did not.
+        raise UnsupportedMaterializedViewError(
+            f"View '{view.view_name}': the tables its query reads could not be located in its text ({exc}), "
+            f"so its maintenance cannot be bound to them. Simplify the construct named."
+        ) from exc
+    try:
+        top = _with_of(_ast_root(view.raw_select_sql, Dialect.POSTGRES)) if view.raw_select_sql else None
+    except sqlglot.errors.SqlglotError:
+        top = None
+    outer = frozenset(
+        n for n in (_cte_name(m, Dialect.POSTGRES) for m in (top.expressions if top else ())) if n is not None
+    )
+
+    def frag(text: Optional[str]) -> Optional[str]:
+        return _qualify_fragment(text, sources, outer) if text else text
+
+    items = tuple(
+        replace(
+            it,
+            raw_expr=frag(it.raw_expr) or it.raw_expr,
+            arg_expr=frag(it.arg_expr),
+            extra_args=frag(it.extra_args),
+            filter_where=frag(it.filter_where),
+        )
+        for it in view.select_items
+    )
+    bound = replace(
+        view,
+        raw_select_sql=raw,
+        select_items=items,
+        where_clause=frag(view.where_clause),
+        having_clause=frag(view.having_clause),
+        group_by_cols=tuple(frag(g) or g for g in view.group_by_cols),
+        joins=tuple(replace(j, on_condition=frag(j.on_condition)) for j in view.joins),
+    )
+    if bound == view:
+        return view
+    # What the catalog, plans and suggested rewrites show: the definition as written.
+    return replace(bound, original_select_sql=view.original_select_sql or view.raw_select_sql)
 
 
 def _mysql_quote(name: str) -> str:
@@ -315,38 +336,64 @@ def _mysql_shadow_check(table: str) -> str:
     return f"DO (SELECT 1 FROM {quoted} AS {first}, {quoted} AS {second} WHERE FALSE);"
 
 
-def _mariadb_shadow_check(table: str) -> str:
+def _mysql_literal(text: str) -> str:
+    return "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def _mariadb_shadow_check(tables: Sequence[str]) -> str:
     # MariaDB 11.2+ lists the session's temporary tables. ``DATABASE()`` is the
     # trigger's database, whatever the writer's current one is.
-    literal = "'" + table.replace("\\", "\\\\").replace("'", "''") + "'"
-    message = f"matview: a TEMPORARY table hides {table}"[:128].replace("\\", "\\\\").replace("'", "''")
+    names = ", ".join(_mysql_literal(t) for t in tables)
+    message = "matview: a TEMPORARY table hides one of " + ", ".join(tables)
     return (
-        "IF EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
-        f"AND TABLE_NAME = {literal} AND TABLE_TYPE = 'TEMPORARY') THEN "
-        f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}'; END IF;"
+        "\n    IF EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+        f"AND TABLE_TYPE = 'TEMPORARY' AND TABLE_NAME IN ({names})) THEN "
+        f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = {_mysql_literal(message[:128])}; END IF;"
     )
+
+
+def _trigger_body_start(ddl: str) -> int:
+    """Offset just after the ``BEGIN`` opening a generated trigger's body: the
+    first ``BEGIN`` keyword token. Only the header is tokenized, one more line
+    at a time (a line ending inside a quoted name is not yet a header), never
+    the body, whose view literals are not this function's concern."""
+    lines = ddl.split("\n")
+    for count in range(1, len(lines) + 1):
+        head = "\n".join(lines[:count])
+        try:
+            tokens = _tokenize_sql(head, read="mysql", commands=False)
+        except sqlglot.errors.TokenError:
+            continue
+        for tok in tokens:
+            if head[tok.start] not in "`'\"" and str(tok.text).upper() == "BEGIN":
+                return tok.end + 1
+    raise ValueError(f"MySQL trigger without a BEGIN block: {ddl[:80]!r}")
 
 
 @lru_cache(maxsize=1024)
 def _guard_trigger(ddl: str, relations: Tuple[str, ...], mariadb: bool) -> str:
-    known = {name.lower(): name for name in relations}
-    check = _mariadb_shadow_check if mariadb else _mysql_shadow_check
-    tokens = _tokenize_sql(ddl, read="mysql", commands=False)
-    begin = next((t for t in tokens if _keyword(t, ddl) == "BEGIN"), None)
-    if begin is None:
-        raise ValueError(f"MySQL trigger without a BEGIN block: {ddl[:80]!r}")
-    words = {str(t.text).lower() for t in tokens if t.start > begin.end and _is_word(t, ddl)}
-    checks = "".join(f"\n    {check(table)}" for table in sorted(known[w] for w in words if w in known))
-    return ddl[: begin.end + 1] + checks + ddl[begin.end + 1 :]
+    if not relations:
+        return ddl
+    at = _trigger_body_start(ddl)
+    checks = _mariadb_shadow_check(relations) if mariadb else "".join(
+        f"\n    {_mysql_shadow_check(t)}" for t in relations
+    )
+    return ddl[:at] + checks + ddl[at:]
 
 
 def guard_mysql_temporary_tables(
     trigger_ddls: Sequence[str], relations: Sequence[str], *, mariadb: bool = False
 ) -> List[str]:
-    """``trigger_ddls`` each starting with a check, per table of ``relations`` it
-    names, that fails the write when a ``TEMPORARY`` table of the writer's
-    session hides it. ``mariadb`` selects the MariaDB (11.2+) form."""
-    named = tuple(sorted({name for name in relations if name}))
+    """``trigger_ddls`` each starting with a check that fails the write when a
+    ``TEMPORARY`` table of the writer's session hides one of ``relations``: the
+    tables the view reads and the matview's own tables, as decided when the
+    plan was generated (never read from the trigger text). ``mariadb`` selects
+    the MariaDB (11.2+) form: one lookup for all of them."""
+    seen: dict[str, str] = {}
+    for name in relations:
+        if name:
+            seen.setdefault(name.lower(), name)
+    named = tuple(sorted(seen.values()))
     return [_guard_trigger(ddl, named, mariadb) for ddl in trigger_ddls]
 
 
@@ -356,5 +403,7 @@ __all__: Tuple[str, ...] = (
     "pg_dollar_quote",
     "pg_pinned_search_path",
     "pg_script_pin_statements",
-    "qualify_pg_sources",
+    "qualify_pg_query",
+    "qualify_pg_view_sources",
+    "view_relations",
 )

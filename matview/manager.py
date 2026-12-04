@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import time
 import uuid
+import warnings
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -734,6 +735,8 @@ class MaterializedViewManager:
                 engine_version = parsed_d
 
         self._lifecycle_depth = 0
+        # The caller's search_path while a lifecycle operation pins it (PostgreSQL).
+        self._pg_caller_search_path: Optional[str] = None
         self._owned_sa_engine: Optional[_SAEngine] = None
         self.sa_connection: Optional[_SAConnection] = None
         if isinstance(conn_or_url, str):
@@ -858,6 +861,7 @@ class MaterializedViewManager:
         saved_search_path: Optional[str] = None
         try:
             saved_search_path = self._pg_pin_search_path()
+            self._pg_caller_search_path = saved_search_path
             if self.dialect == Dialect.POSTGRES:
                 # The pin is committed on its own: a rollback inside the
                 # operation (a retried repair) would otherwise undo it, and the
@@ -887,8 +891,9 @@ class MaterializedViewManager:
                         self._rollback()
             finally:
                 try:
+                    self._pg_caller_search_path = None
                     if saved_search_path is not None:
-                        self._pg_restore_search_path(saved_search_path)
+                        self._pg_restore_search_path(saved_search_path, operation, raise_on_failure=succeeded)
                 finally:
                     for layer in restore_autocommit:
                         if dbapi_transaction_state(self.conn) is not False:
@@ -917,16 +922,34 @@ class MaterializedViewManager:
             self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (pinned,))
         return str(row[0])
 
-    def _pg_restore_search_path(self, value: str) -> None:
-        try:
-            if dbapi_transaction_state(self.conn) is not False:
-                self._rollback()  # a failed commit left it open
-            with self._cursor() as cur:
-                self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (value,))
-            self._commit()
-        except Exception:
-            # A broken connection: the operation's own outcome is what matters.
-            self._rollback()
+    def _pg_restore_search_path(self, value: str, operation: str, *, raise_on_failure: bool) -> None:
+        """Give the connection back the ``search_path`` it had before
+        ``operation`` pinned it. A failure is never silent: it raises when the
+        operation succeeded, and warns when the operation's own error is already
+        propagating (which it must not replace)."""
+        failure: Optional[BaseException] = None
+        for _attempt in range(2):
+            try:
+                if dbapi_transaction_state(self.conn) is not False:
+                    self._rollback()  # a failed commit left it open
+                with self._cursor() as cur:
+                    self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (value,))
+                self._commit()
+                return
+            except Exception as exc:  # A cancelled statement, a broken connection.
+                failure = exc
+                try:
+                    self._rollback()
+                except Exception:
+                    pass
+        message = (
+            f"{operation}: could not restore this connection's search_path to {value!r} ({failure}); "
+            f"the session keeps the path pinned for generated code. Run SET search_path = {value} or "
+            f"close the connection."
+        )
+        if raise_on_failure:
+            raise RuntimeError(message) from failure
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
 
     def _pg_with_source_schemas(self, schemas: Dict[str, TableSchema]) -> Dict[str, TableSchema]:
         """``schemas`` with the schema each table resolves in, so maintenance can
@@ -1294,6 +1317,13 @@ class MaterializedViewManager:
                     f"again (readers see them disappear and fill)."
                 )
         with self._cursor() as cur:
+            caller_path = self._pg_caller_search_path
+            if caller_path is not None:
+                # The caller's DDL resolves and creates objects under the
+                # caller's own search_path (a schema it creates first included);
+                # only generated code runs with the pinned one. Transaction-local:
+                # the commit below returns to the pinned path.
+                self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, true)", (caller_path,))
             for stmt in statements:
                 cur.execute(stmt)
             self._commit()
@@ -5574,6 +5604,10 @@ class MaterializedViewManager:
         )
 
         compiled_plans: List[MaterializedViewPlan] = []
+        if self.dialect == Dialect.POSTGRES:
+            # Compiled as registration compiles them (sources bound to their
+            # schemas), so an unchanged view compares equal.
+            schemas = self._pg_with_source_schemas(schemas)
         for v_spec in all_specs:
             compiled_plans.append(
                 generate_materialized_view(
