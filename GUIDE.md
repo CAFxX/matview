@@ -939,6 +939,13 @@ database); otherwise registration refuses it and says how to change the
 connection. A view reading a table whose name differs only in case from
 another table's (PostgreSQL `"Src"` and `src`) is refused: rename one of them.
 
+On PostgreSQL a column written `schema.table.column` is refused when anything
+else anywhere in the view is also named `table`: another table, an alias of a
+table, subquery, join or function, a CTE, or a function in `FROM` without an
+alias (also when its name cannot be told, as for `trim(..)` or a cast). Give
+the table an alias in `FROM` and write the column with it: `FROM s.t AS t_src`,
+then `t_src.column`.
+
 ### Initial population and backfill
 
 By default `--apply` populates the view with one `INSERT ... SELECT` in the same
