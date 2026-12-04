@@ -16,6 +16,7 @@ import random
 import sqlite3
 import threading
 import time
+import uuid
 import warnings
 from collections import Counter
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -38,7 +39,8 @@ needs_pg = pytest.mark.skipif(not PG_DSN, reason="needs POSTGRES_DSN (native Pos
 needs_my = pytest.mark.skipif(not MY_DSN, reason="needs MYSQL_DSN (native MySQL/MariaDB)")
 
 # One schema (database) per process: the tests run in parallel against one server.
-NAMESPACE = f"mv_shapes_{os.getpid()}"
+# Unique per process, also across hosts that share a server.
+NAMESPACE = f"mv_shapes_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 TABLES = ("u", "v", "x")
 PLAIN_VIEWS = {
     "pv": "SELECT id, g, w FROM x",
@@ -548,9 +550,12 @@ def test_pg_writers_of_the_members_of_a_parenthesized_join_serialize(pg: _Pg) ->
     first.autocommit = second.autocommit = False
     with first.cursor() as cur:
         cur.execute("INSERT INTO u VALUES (30, 77, 1)")
-    with second.cursor() as cur:
-        cur.execute("SELECT pg_backend_pid()")
-        pid = cur.fetchone()[0]
+    pids = []
+    for conn in (first, second):
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid()")
+            pids.append(cur.fetchone()[0])
+    holder, waiter = pids
     errors: List[BaseException] = []
 
     def write() -> None:
@@ -564,11 +569,14 @@ def test_pg_writers_of_the_members_of_a_parenthesized_join_serialize(pg: _Pg) ->
     thread = threading.Thread(target=write)
     thread.start()
     deadline = time.monotonic() + 30
-    while thread.is_alive() and not pg.run(f"SELECT 1 FROM pg_locks WHERE pid = {pid} AND NOT granted"):
-        assert time.monotonic() < deadline, "the second writer neither finished nor blocked"
-        thread.join(0.01)
-    first.commit()
-    thread.join(30)
+    try:
+        while not pg.run(f"SELECT 1 WHERE {holder} = ANY (pg_catalog.pg_blocking_pids({waiter}))"):
+            assert thread.is_alive(), f"the second writer did not wait for the first: {errors}"
+            assert time.monotonic() < deadline, "the second writer neither finished nor blocked"
+            thread.join(0.01)
+    finally:
+        first.commit()
+        thread.join(30)
     assert not thread.is_alive() and not errors, errors
     _compare(pg, [("m", body)], "both committed")
     assert (("int", "1"), ("int", "2")) in _bag(pg.run("SELECT * FROM m"))
@@ -976,8 +984,13 @@ def test_pg_offline_function_views_compile_once_the_text_fixes_every_type() -> N
         "SELECT (a.id) AS id, CAST(generate_series AS BIGINT) AS n, CAST(1 AS TEXT) AS t FROM a, generate_series(1, 2)",
         Dialect.POSTGRES,
     )
-    ddl = plan.backing_table_ddl.upper()
-    assert "ID INT" in ddl and "N BIGINT" in ddl and "T TEXT" in ddl, ddl
+    types = {
+        column.name.lower(): column.args["kind"].sql("postgres")
+        for statement in sqlglot.parse(plan.backing_table_ddl, read="postgres")
+        if statement is not None
+        for column in statement.find_all(sqlglot.exp.ColumnDef)
+    }
+    assert {name: types.get(name) for name in ("id", "n", "t")} == {"id": "INT", "n": "BIGINT", "t": "TEXT"}, types
     counted = _offline("SELECT a.g, COUNT(*) AS c FROM a, generate_series(1, 2) GROUP BY a.g", Dialect.POSTGRES)
     assert counted.view_spec.referenced_tables == ("a",)
 
@@ -1015,6 +1028,23 @@ def test_a_query_that_does_not_parse_is_refused_or_reads_no_function() -> None:
     assert not reads_from_function("SELECT (", Dialect.POSTGRES)
     with pytest.raises(UnsupportedMaterializedViewError, match="could not be checked"):
         refuse_captured_view_columns("SELECT (", Dialect.POSTGRES, "s")
+
+
+@pytest.mark.parametrize("name", ["x" * 63, "x" * 59, "\u00e9" * 31 + "x"])
+def test_a_renamed_cte_stays_distinct_within_postgres_name_length(name: str) -> None:
+    """PostgreSQL compares 63 bytes, so a suffix past them renames nothing."""
+    out = _inline(f"WITH {name} AS (SELECT 1 AS g) SELECT pv.id FROM pv, {name}", views={"pv": f"SELECT id FROM {name}"})
+    renamed = [c.alias for c in sqlglot.parse_one(out, read="postgres").find_all(sqlglot.exp.CTE)]
+    assert len(renamed) == 1 and len(renamed[0].encode()) <= 63 and renamed[0] != name, out
+
+
+def test_sqlite_a_cte_named_like_a_pragma_function_is_a_cte(lite: _Sqlite) -> None:
+    for name, body in {
+        "outer_cte": "WITH pragma_rows AS (SELECT id, g FROM x) SELECT p.id, p.g FROM pragma_rows AS p",
+        "inner_cte": "WITH pragma_rows AS (SELECT id, g FROM x), c AS (SELECT id, g FROM pragma_rows) SELECT c.id, c.g FROM c",
+    }.items():
+        assert lite.register(name, body) == "", name
+        _write_and_compare(lite, [(name, body)]) if name == "outer_cte" else _compare(lite, [(name, body)], "written")
 
 
 @pytest.mark.parametrize(

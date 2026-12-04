@@ -101,11 +101,29 @@ def _only_filters(node: sqlglot_exp.Expr) -> bool:
 
 def pragma_items(root: sqlglot_exp.Expr, tables: AbstractSet[str]) -> Iterator[str]:
     """The SQLite pragma table-valued functions ``root`` reads, called or not:
-    names starting with ``pragma_`` that are none of ``tables`` (lower-cased)."""
+    names starting with ``pragma_`` that are no CTE and none of ``tables``
+    (lower-cased)."""
     for node in root.find_all(sqlglot_exp.Table):
-        name = str(node.this.this if isinstance(node.this, sqlglot_exp.Anonymous) else node.name)
-        if name.lower().startswith("pragma_") and name.lower() not in tables:
+        called = isinstance(node.this, sqlglot_exp.Anonymous)
+        name = str(node.this.this if called else node.name)
+        if not name.lower().startswith("pragma_"):
+            continue
+        if called or not (name.lower() in tables or _names_a_sqlite_cte(node)):
             yield name
+
+
+def _names_a_sqlite_cte(table: sqlglot_exp.Table) -> bool:
+    """Whether the unqualified ``table`` is a CTE: SQLite resolves a name to any
+    member of an enclosing ``WITH`` list."""
+    if table.args.get("db") is not None:
+        return False
+    node = table.parent
+    while node is not None:
+        with_ = node.args.get("with_", node.args.get("with"))
+        if isinstance(with_, sqlglot_exp.With) and table.name.lower() in {c.alias.lower() for c in with_.expressions}:
+            return True
+        node = node.parent
+    return False
 
 
 def reads_from_function(sql: str, dialect: Dialect) -> bool:

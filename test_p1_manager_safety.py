@@ -1460,7 +1460,7 @@ class TestPlainViewAsSource(unittest.TestCase):
             self_reading = "WITH pv AS (SELECT g, v * 10 AS v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g"
             with self.assertRaisesRegex(sqlite3.OperationalError, "circular reference"):
                 conn.execute(self_reading)
-            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "circular\s+reference.*Rename the CTE"):
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, r"circular\s+reference.*Rename the CTE"):
                 mgr.register_view(f"CREATE VIEW mv_self_cte AS {self_reading};")
             # A CTE inside the body that takes the name over is read instead: no circle.
             nested = "WITH pv AS (WITH pv AS (SELECT g, v FROM t) SELECT g, v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g"

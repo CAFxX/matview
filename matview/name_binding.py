@@ -463,13 +463,17 @@ def rename_ctes(root: sqlglot_exp.Expr, names: AbstractSet[str], dialect: Dialec
                 f"CTE {field.name!r} hides a table that an inlined plain view reads, and is used as "
                 f"`IN {field.name}`; rename the CTE."
             )
-    taken = {str(i.this).lower() for i in root.find_all(sqlglot_exp.Identifier)}
+    taken = {_key_of(str(i.this), dialect).lower() for i in root.find_all(sqlglot_exp.Identifier)}
     fresh: Dict[str, str] = {}
     for name in sorted(names):
-        new, n = f"{name}_cte", 1
-        while new.lower() in taken:
+        suffix, n = "_cte", 1
+        while True:
+            # The suffix stays within the 63 bytes PostgreSQL compares.
+            new = name.encode()[: 63 - len(suffix)].decode(errors="ignore") + suffix
+            if new.lower() not in taken:
+                break
             n += 1
-            new = f"{name}_cte{n}"
+            suffix = f"_cte{n}"
         taken.add(new.lower())
         fresh[name] = new
     references = [
