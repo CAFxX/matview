@@ -12,6 +12,7 @@ import sqlglot.tokens
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
+from .from_shapes import group_members
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
 from .diagnostics import (
@@ -817,7 +818,7 @@ class PlannerMixin(MixinHost):
         sources: Dict[str, Any] = {}
         from_ = sel.args.get("from_") or sel.args.get("from")
         nodes = ([from_.this] if from_ is not None else []) + [j.this for j in sel.args.get("joins") or []]
-        for n in nodes:
+        for n in (member for item in nodes for member in group_members(item)):
             if isinstance(n, sqlglot_exp.Table):
                 name = n.name.lower()
                 ts = None if name in ctes or n.args.get("db") else self._schemas_lower.get(name)
@@ -898,16 +899,19 @@ class PlannerMixin(MixinHost):
                 return max(cnt(n.this, d + 1), cnt(n.expression, d + 1))
             if isinstance(n, (sqlglot_exp.With, sqlglot_exp.CTE)):
                 return 0  # a CTE body counts where it is referenced
+            below = sum(cnt(c, d + 1) for c in n.iter_expressions())
             if isinstance(n, sqlglot_exp.Table):
+                # ``below``: the other members of a parenthesized join the
+                # table leads, or the subqueries of a function's arguments.
                 cte = ctes.get(n.name.lower()) if n.name and not n.args.get("db") else None
                 if cte is None or id(cte) in active:
-                    return 1
+                    return 1 + below
                 active.add(id(cte))
                 try:
-                    return max(1, cnt(cte.this, d + 1))
+                    return below + max(1, cnt(cte.this, d + 1))
                 finally:
                     active.discard(id(cte))
-            return sum(cnt(c, d + 1) for c in n.iter_expressions())
+            return below
 
         return cnt(node, depth)
 
@@ -3273,6 +3277,7 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             self._enforce_pg_no_whole_row_or_system_columns()
             self._enforce_pg_no_stable_or_session_dependent_exprs()
+        self._enforce_from_shape_columns()
 
         if (
             len(v.joins) == 1

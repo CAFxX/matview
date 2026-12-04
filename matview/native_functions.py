@@ -99,6 +99,8 @@ def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
                 continue
             name = str(anon.name).upper()
             parent = anon.parent
+            if isinstance(parent, sqlglot_exp.Table) and parent.this is anon:
+                continue  # A table function in FROM: neither aggregate nor scalar.
             schema = (
                 str(parent.this.name) if isinstance(parent, sqlglot_exp.Dot) and parent.expression is anon
                 and isinstance(parent.this, (sqlglot_exp.Identifier, sqlglot_exp.Column)) else None
@@ -527,6 +529,20 @@ def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str
         raise
     except Exception:
         return {}
+
+
+def probe_result_types_by_position(
+    conn: Any, dialect: Dialect, select_sql: str, aliases: Sequence[str]
+) -> Dict[str, str]:
+    """`probe_result_types` of a PostgreSQL query, keyed by ``aliases``, the
+    names of its output columns in order, whatever the server calls them
+    (``?column?`` repeats); {} unless the query has exactly that many columns."""
+    names = [f"__mv_p{i}" for i in range(len(aliases))]
+    body = select_sql.strip().rstrip(";")
+    types = probe_result_types(conn, dialect, f"SELECT * FROM (\n{body}\n) AS __mv_probe_q({', '.join(names)})")
+    if len(types) != len(names) or any(n not in types for n in names):
+        return {}
+    return {alias.lower(): types[name] for alias, name in zip(aliases, names)}
 
 
 _MYSQL_UNSIGNED_FLAG = 32

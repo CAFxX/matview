@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
 
+from .from_shapes import group_members
 from .logical_ir import ColumnDef
 
 BASE = "base"
@@ -272,9 +273,7 @@ class ScopeResolver:
         from_clause = select.args.get("from_") or select.args.get("from")
         srcs: List[Any] = [getattr(from_clause, "this", None)] if from_clause is not None else []
         srcs += [getattr(j, "this", None) for j in (select.args.get("joins") or ())]
-        for src in srcs:
-            if src is None:
-                continue
+        for src in (member for item in srcs if item is not None for member in group_members(item)):
             made = self._make_source(src)
             if made is not None:
                 out.append(made)

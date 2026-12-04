@@ -26,6 +26,7 @@ from typing import Any, List, Optional, Set, Tuple
 from unittest.mock import MagicMock
 
 from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN
+from matview import UnsupportedMaterializedViewError
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     DEFAULT_OBJECT_PREFIX,
@@ -1441,8 +1442,8 @@ class TestPlainViewAsSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nesting/expansion limit"):
             inline_plain_views("SELECT * FROM v0", deep_chain, dialect=Dialect.SQLITE, known_tables={"t"})
 
-        # 3. CTE shadowing: CTE of the same name shadows plain view; non-recursive CTE body
-        #    can read the plain view of the same name while the outer query reads the CTE.
+        # 3. CTE shadowing: CTE of the same name shadows a plain view. A non-recursive CTE
+        #    body reading its own name is a circular reference to SQLite itself.
         conn = sqlite3.connect(":memory:")
         try:
             conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, v INTEGER NOT NULL);")
@@ -1456,10 +1457,15 @@ class TestPlainViewAsSource(unittest.TestCase):
             )
             self.assertEqual(conn.execute("SELECT g, s FROM mv_shadow").fetchall(), [("B", 20)])
 
-            mgr.register_view(
-                "CREATE VIEW mv_self_cte AS WITH pv AS (SELECT g, v * 10 AS v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g;"
-            )
-            self.assertEqual(conn.execute("SELECT g, s FROM mv_self_cte").fetchall(), [("A", 100)])
+            self_reading = "WITH pv AS (SELECT g, v * 10 AS v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g"
+            with self.assertRaisesRegex(sqlite3.OperationalError, "circular reference"):
+                conn.execute(self_reading)
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, r"circular\s+reference.*Rename the CTE"):
+                mgr.register_view(f"CREATE VIEW mv_self_cte AS {self_reading};")
+            # A CTE inside the body that takes the name over is read instead: no circle.
+            nested = "WITH pv AS (WITH pv AS (SELECT g, v FROM t) SELECT g, v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g"
+            mgr.register_view(f"CREATE VIEW mv_nested_cte AS {nested};")
+            self.assertEqual(sorted(conn.execute("SELECT g, s FROM mv_nested_cte")), sorted(conn.execute(nested)))
 
             # 4. Referencing another registered materialized view (directly or via a plain view) is refused.
             with self.assertRaisesRegex(ValueError, "does not reference any known base tables"):

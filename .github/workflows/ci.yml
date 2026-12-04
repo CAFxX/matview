@@ -315,6 +315,7 @@ jobs:
             --task "python3 test_p1_manager_safety.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
+            --task "pytest -v -rxXs test_from_shapes.py" \
             --task "python3 test_sqlite_strict_sources.py" \
             --task "python3 test_strength_reporting.py" \
             --task "python3 test_unrecognized_aggregates.py" \
@@ -645,6 +646,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
+            --task "pytest -v -rxXs test_from_shapes.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_p1_pg_transition_vectorization.py" \
@@ -806,6 +808,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
+            --task "pytest -v -rxXs test_from_shapes.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_p1_manager_safety.py" \
@@ -971,6 +974,7 @@ jobs:
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
+            --task "pytest -v -rxXs test_from_shapes.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_p1_manager_safety.py" \

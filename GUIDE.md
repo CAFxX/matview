@@ -946,6 +946,26 @@ alias (also when its name cannot be told, as for `trim(..)` or a cast). Give
 the table an alias in `FROM` and write the column with it: `FROM s.t AS t_src`,
 then `t_src.column`.
 
+A plain view the materialized view reads is inlined. A column written
+`schema.view.column` is refused when inlining could let another item named like
+the plain view capture it (on PostgreSQL any such item; elsewhere a derived
+table or CTE, also where MySQL 8.4 itself reads the column that way): alias the view in `FROM` (`FROM s.pv AS pv_src`, then
+`pv_src.column`).
+
+`SELECT *` over a parenthesized join without an alias or over a function in
+`FROM` is refused: list the columns. On PostgreSQL a view whose output can come
+from a function in `FROM` is kept by a full refresh and its column types are
+asked from the server; compiling it without a connection needs every column's
+type fixed by the text (a `CAST`, or a table-qualified column).
+A function or join that only a condition reads (`WHERE`, `HAVING`, `ON`) has
+neither restriction. SQLite pragma table-valued functions (`pragma_*`) are
+refused: no table write reports what they read.
+
+The oldest supported sqlglot (30.32) fails to parse a parenthesized join that
+`unnest` leads, `FROM (unnest(..) AS a JOIN t ON ..)`: where that keeps the
+meaning (inner joins), put another item first or drop the parentheses;
+otherwise upgrade sqlglot.
+
 With sqlglot older than 30.34 a PostgreSQL `U&"..."` identifier is refused (that
 parser reads it as a bitwise AND): write it as an ordinary quoted identifier, or
 upgrade sqlglot.

@@ -23,12 +23,14 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlalchemy.engine import Connection as _SAConnection, Engine as _SAEngine
 
 from .compiler import IncrementalViewCompiler
+from .from_shapes import reads_from_function
 from .native_functions import (
     apply_catalog_classification,
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     items_with_unmodelled_calls,
     probe_result_types,
+    probe_result_types_by_position,
     query_has_unmodelled_call,
     overridden_modelled_functions,
     unclassified_calls,
@@ -2958,6 +2960,7 @@ class MaterializedViewManager:
                 spec = replace(spec, unclassified_functions=tuple(overridden), functions_classified=True)
         if (
             not spec.additional_views
+            and not self._pg_reads_from_function(spec)
             and not unclassified_calls(spec, self.dialect)
             and (
                 self.dialect == Dialect.SQLITE
@@ -2976,6 +2979,9 @@ class MaterializedViewManager:
         )
         return self._with_server_result_types(spec)
 
+    def _pg_reads_from_function(self, spec: ViewSpec) -> bool:
+        return self.dialect == Dialect.POSTGRES and reads_from_function(spec.raw_select_sql, self.dialect)
+
     def _with_server_result_types(self, spec: ViewSpec) -> ViewSpec:
         """Attach the server-reported result types of select items that call
         functions sqlglot does not model (their type cannot be derived from
@@ -2985,6 +2991,13 @@ class MaterializedViewManager:
         additional = tuple(self._with_server_result_types(a) for a in spec.additional_views)
         if additional != spec.additional_views:
             spec = replace(spec, additional_views=additional)
+        if self._pg_reads_from_function(spec):
+            # Only the server knows what a function in FROM returns: every
+            # output column takes the type it reports.
+            types = probe_result_types_by_position(
+                self.conn, self.dialect, spec.raw_select_sql, [it.alias for it in spec.select_items]
+            )
+            return replace(spec, native_result_types=tuple(sorted(types.items())))
         if self.dialect == Dialect.SQLITE or not (
             items_with_unmodelled_calls(spec, self.dialect)
             or spec.unclassified_functions
