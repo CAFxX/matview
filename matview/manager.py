@@ -1318,14 +1318,20 @@ class MaterializedViewManager:
                 )
         with self._cursor() as cur:
             caller_path = self._pg_caller_search_path
+            pinned_path: Optional[str] = None
             if caller_path is not None:
                 # The caller's DDL resolves and creates objects under the
                 # caller's own search_path (a schema it creates first included);
-                # only generated code runs with the pinned one. Transaction-local:
-                # the commit below returns to the pinned path.
+                # only generated code runs with the pinned one.
+                cur.execute("SELECT pg_catalog.current_setting('search_path')")
+                pinned_path = str(cur.fetchone()[0])
                 self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, true)", (caller_path,))
             for stmt in statements:
                 cur.execute(stmt)
+            if pinned_path is not None:
+                # Whatever the script set (SET search_path, set_config, RESET),
+                # views are synchronized under the pinned path again.
+                self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (pinned_path,))
             self._commit()
         if auto_sync_views:
             catalog = self.get_catalog()
