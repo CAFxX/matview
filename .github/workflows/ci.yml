@@ -785,6 +785,9 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
+      # test_generated_code_environment runs serially here: its triggers name a
+      # table with a backtick, which MySQL's information_schema garbles, and
+      # drop_view() on the shared server then refuses in other tasks (TODO.md).
       - name: Run the full test suite + live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
@@ -803,7 +806,6 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
-            --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_p1_manager_safety.py" \
@@ -821,7 +823,8 @@ jobs:
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
             --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py"
+            --serial "pytest -v -rxXs test_native_bulk_statements.py" \
+            --serial "pytest -v -rxXs test_generated_code_environment.py"
 
       - name: Save recorded task durations
         if: always()

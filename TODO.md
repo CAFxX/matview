@@ -101,6 +101,12 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 Semantics
 
 - [ ] **PostgreSQL `drop_view()` fails for a view in a schema whose name contains a dot** (found reviewing PR 388, predates it; PG 18 reproduced: `InvalidSchemaName: schema "b" does not exist` for schema `"a.b"`): a quoted schema name is split at the dot.
+- [ ] **MySQL `drop_view()` dependency analysis is unreliable** (found reviewing PR 388, predates it; MySQL 9.7 unless stated; its own PR, with review):
+  - One trigger anywhere on the server whose body names a table containing a backtick makes every `drop_view()` refuse (8.4 and 9.7: `information_schema` garbles the doubled backtick; MariaDB 11.8 does not). This is why the MySQL CI job runs `test_generated_code_environment.py` serially.
+  - A garbled body that still tokenizes hides names: a user trigger `SELECT .. FROM <backtick table> AS x, mv, <backtick table> AS y` does not stop `DROP` of `mv`.
+  - A string such as `"\""` is read without its backslash escape and swallows the names after it (analyzer reproduced offline; end to end by review).
+  - A user without the `TRIGGER` privilege on another database does not see its triggers, so they do not stop the drop (reported by review).
+  - Fix: analyze `SHOW CREATE TRIGGER` text tokenized under the trigger's `sql_mode`, and refuse on any doubt (unreadable, hidden, or not enumerable); check views, routines and events for the same.
 - [ ] **PostgreSQL float, real and bytea text renderings use the writer's output settings** (SEM-F1; PG 15 and 18): stored values and filters silently diverge. Fix: classify every GUC-dependent output function (also xml) as session-dependent, preferably by allowlist (SEM-D1).
 - [ ] **MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`** (SEM-F6; MySQL 8.4, MariaDB 11.8): projections, keys and WHERE diverge silently. Fix: refuse as session-dependent with a remedy, or apply the function in the reader view.
 - [ ] **Drift reports ok after table swaps and partition maintenance** (SEM-F9, CON-F13; MySQL 8.4, MariaDB 11.8): RENAME swaps leave triggers on the old table; TRUNCATE, DROP and EXCHANGE PARTITION desync silently (EXCHANGE not concluded on MariaDB). Fix: compare each trigger's event table, timing and body and the partition or table identity with the catalog; explicit refused-by-default limitation for partitioned sources; swap tests on all engines.
