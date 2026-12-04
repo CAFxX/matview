@@ -2296,118 +2296,127 @@ def test_stage4_reader_derived_avg_and_same_group_update_exactness(make_env, tar
     env.check("savepoint_rollback_same_group")
 
 
-@pytest.mark.parametrize("target", _params(("sqlite",)))
-def test_stage4_sqlite_join_delete_index_and_cost_budget(target: Target) -> None:
-    """Stage 4: SQLite join empty-group deletes use PK index lookups (no SCAN),
-    scale independently of total group count, and lean agg/ds row triggers stay
-    within a bounded per-row budget relative to the measured trigger floor."""
+def _sqlite_vm_steps(con: sqlite3.Connection, *statements: str) -> int:
+    """SQLite virtual-machine instructions (to the nearest 10), trigger programs
+    included, that ``statements`` and their commit execute. The same on every run
+    of one SQLite version, unlike elapsed time."""
+    ticks = 0
+
+    def tick() -> int:
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    con.set_progress_handler(tick, 10)
+    try:
+        for statement in statements:
+            con.execute(statement)
+        con.commit()
+    finally:
+        con.set_progress_handler(None, 0)
+    return ticks * 10
+
+
+def _stage4_agg_cost(n_rows: int) -> tuple[float, float, float, float]:
+    """Per-row VM steps of a bulk insert and update: (floor insert, floor
+    update, lean agg insert, lean agg update). Checks exactness on the way."""
     con = sqlite3.connect(":memory:")
     try:
         MaterializedViewManager.configure_sqlite_connection(con)
         con.executescript(
-            "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
             "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL, w INTEGER NOT NULL);"
             "CREATE INDEX t_g ON t (g);"
-        )
-        # 1. Measure empty trigger floor on 4,000 rows.
-        con.executescript(
+            # The empty-trigger floor.
             "CREATE TABLE floor_t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL);"
             "CREATE TRIGGER floor_ai AFTER INSERT ON floor_t FOR EACH ROW BEGIN SELECT 1; END;"
             "CREATE TRIGGER floor_au AFTER UPDATE ON floor_t FOR EACH ROW BEGIN SELECT 1; END;"
         )
-        n_rows = 4000
-        t0 = time.perf_counter()
-        con.execute(
-            f"INSERT INTO floor_t (id, g, v) WITH RECURSIVE s(i) AS "
-            f"(SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n_rows}) "
-            f"SELECT i, i % 100, i FROM s"
-        )
-        con.commit()
-        floor_ins = max(time.perf_counter() - t0, 1e-4)
-        t0 = time.perf_counter()
-        con.execute("UPDATE floor_t SET v = v + 1")
-        con.commit()
-        floor_upd = max(time.perf_counter() - t0, 1e-4)
+        series = f"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n_rows}) "
+        floor_ins = _sqlite_vm_steps(con, f"INSERT INTO floor_t (id, g, v) {series}SELECT i, i % 100, i FROM s")
+        floor_upd = _sqlite_vm_steps(con, "UPDATE floor_t SET v = v + 1")
 
-        # 2. Lean single-table agg view cost relative to trigger floor.
         mgr = MaterializedViewManager(con, dialect="sqlite")
         agg_plan = mgr.register_view(
             "CREATE VIEW mv_s4_agg AS SELECT g, SUM(v) AS s, COUNT(*) AS c, AVG(v) AS a FROM t GROUP BY g;",
             accept_limitations=SQLITE_FLOAT_OPT_IN,
         )
         con.commit()
-        t0 = time.perf_counter()
-        con.execute(
-            f"INSERT INTO t (id, g, v, w) WITH RECURSIVE s(i) AS "
-            f"(SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n_rows}) "
-            f"SELECT i, i % 100, (i * 7919) % 100003, i % 5 FROM s"
+        assert "\n    a " not in agg_plan.backing_table_ddl
+        agg_ins = _sqlite_vm_steps(
+            con, f"INSERT INTO t (id, g, v, w) {series}SELECT i, i % 100, (i * 7919) % 100003, i % 5 FROM s"
         )
-        con.commit()
-        agg_ins = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        con.execute("UPDATE t SET v = v + 1")
-        con.commit()
-        agg_upd_v = time.perf_counter() - t0
+        agg_upd = _sqlite_vm_steps(con, "UPDATE t SET v = v + 1")
         # Exactness vs live view.
         mv_rows = con.execute("SELECT g, s, c, a FROM mv_s4_agg ORDER BY g").fetchall()
         live_rows = con.execute("SELECT g, SUM(v), COUNT(*), AVG(v) FROM t GROUP BY g ORDER BY g").fetchall()
         assert mv_rows == live_rows
-        # Generous CI-safe budget catching O(group)/O(table) regressions while
-        # tolerating noisy runners (floor is ~2-5ms for 4k rows; lean agg is ~15-25ms).
-        assert agg_ins < max(floor_ins * 25.0, 0.25), f"agg ins={agg_ins:.4f}s floor={floor_ins:.4f}s"
-        assert agg_upd_v < max(floor_upd * 25.0, 0.25), f"agg upd_v={agg_upd_v:.4f}s floor={floor_upd:.4f}s"
-        assert "\n    a " not in agg_plan.backing_table_ddl
-
-        # 3. Join empty-group DELETE scaling: 1,500 groups vs 50 groups, plus
-        #    composite-PK EQP proving no table SCAN on mv_table.
-        def _measure_join_del(n_groups: int) -> float:
-            c2 = sqlite3.connect(":memory:")
-            try:
-                MaterializedViewManager.configure_sqlite_connection(c2)
-                c2.executescript(
-                    "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
-                    "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, w INTEGER NOT NULL);"
-                )
-                c2.executemany("INSERT INTO d VALUES (?, ?)", [(i, f"g_{i}") for i in range(n_groups)])
-                c2.executemany("INSERT INTO t VALUES (?, ?, ?)", [(i, i % n_groups, i % 3) for i in range(1500)])
-                c2.commit()
-                m2 = MaterializedViewManager(c2, dialect="sqlite")
-                jp = m2.register_view(
-                    "CREATE VIEW mv_jc AS SELECT d.name, t.w, COUNT(*) AS c "
-                    "FROM t JOIN d ON t.g = d.g GROUP BY d.name, t.w;"
-                )
-                c2.commit()
-                for tr in jp.trigger_ddls:
-                    if "_ad" not in tr:
-                        continue
-                    for stmt in tr.split("BEGIN", 1)[1].rsplit("END", 1)[0].split(";"):
-                        st = stmt.strip()
-                        if st.upper().startswith("DELETE"):
-                            probe = st.replace("OLD.g", "1").replace("OLD.name", "'g_1'").replace("OLD.w", "1")
-                            eqp = "\n".join(r[3] for r in c2.execute("EXPLAIN QUERY PLAN " + probe).fetchall())
-                            assert f"SCAN {jp.backing_table_name}" not in eqp, eqp
-                            assert f"SEARCH {jp.backing_table_name}" in eqp, eqp
-                ts = time.perf_counter()
-                c2.execute("DELETE FROM t WHERE id < 1000")
-                c2.commit()
-                dt = time.perf_counter() - ts
-                assert (
-                    c2.execute("SELECT name, w, c FROM mv_jc ORDER BY name, w").fetchall()
-                    == c2.execute(
-                        "SELECT d.name, t.w, COUNT(*) FROM t JOIN d ON t.g = d.g GROUP BY d.name, t.w ORDER BY d.name, t.w"
-                    ).fetchall()
-                )
-                return dt
-            finally:
-                c2.close()
-
-        dt_50 = _measure_join_del(50)
-        dt_1500 = _measure_join_del(1500)
-        # With an O(groups) full-table scan, 30x more groups slows deletes by
-        # ~15-30x; with O(1) indexed deletes, 1,500 groups stays within ~4x.
-        assert dt_1500 < max(dt_50 * 6.0, 0.10), f"dt_50={dt_50:.4f}s dt_1500={dt_1500:.4f}s"
+        return floor_ins / n_rows, floor_upd / n_rows, agg_ins / n_rows, agg_upd / n_rows
     finally:
         con.close()
+
+
+@pytest.mark.parametrize("target", _params(("sqlite",)))
+def test_stage4_sqlite_join_delete_index_and_cost_budget(target: Target) -> None:
+    """Stage 4: SQLite join empty-group deletes use PK index lookups (no SCAN),
+    scale independently of total group count, and lean agg/ds row triggers stay
+    within a bounded per-row budget relative to the measured trigger floor.
+    Costs are counted in VM steps, never timed."""
+    # 1. Lean single-table agg view cost relative to the empty-trigger floor
+    #    (measured with SQLite 3.53: insert 6.6x, update 14.6x) ...
+    _, _, small_ins, small_upd = _stage4_agg_cost(1000)
+    floor_ins, floor_upd, agg_ins, agg_upd = _stage4_agg_cost(4000)
+    assert agg_ins < floor_ins * 10, f"agg insert {agg_ins:.1f} steps/row, floor {floor_ins:.1f}"
+    assert agg_upd < floor_upd * 22, f"agg update {agg_upd:.1f} steps/row, floor {floor_upd:.1f}"
+    # ... and independent of the table and group size, both 4x here: an
+    # O(group) or O(table) row trigger costs more per row.
+    assert agg_ins < small_ins * 1.1, f"insert steps/row grew with size: {small_ins:.1f} -> {agg_ins:.1f}"
+    assert agg_upd < small_upd * 1.1, f"update steps/row grew with size: {small_upd:.1f} -> {agg_upd:.1f}"
+
+    # 3. Join empty-group DELETE scaling: 1,500 groups vs 50 groups, plus
+    #    composite-PK EQP proving no table SCAN on mv_table.
+    def _measure_join_del(n_groups: int) -> int:
+        c2 = sqlite3.connect(":memory:")
+        try:
+            MaterializedViewManager.configure_sqlite_connection(c2)
+            c2.executescript(
+                "CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, w INTEGER NOT NULL);"
+            )
+            c2.executemany("INSERT INTO d VALUES (?, ?)", [(i, f"g_{i}") for i in range(n_groups)])
+            c2.executemany("INSERT INTO t VALUES (?, ?, ?)", [(i, i % n_groups, i % 3) for i in range(1500)])
+            c2.commit()
+            m2 = MaterializedViewManager(c2, dialect="sqlite")
+            jp = m2.register_view(
+                "CREATE VIEW mv_jc AS SELECT d.name, t.w, COUNT(*) AS c "
+                "FROM t JOIN d ON t.g = d.g GROUP BY d.name, t.w;"
+            )
+            c2.commit()
+            for tr in jp.trigger_ddls:
+                if "_ad" not in tr:
+                    continue
+                for stmt in tr.split("BEGIN", 1)[1].rsplit("END", 1)[0].split(";"):
+                    st = stmt.strip()
+                    if st.upper().startswith("DELETE"):
+                        probe = st.replace("OLD.g", "1").replace("OLD.name", "'g_1'").replace("OLD.w", "1")
+                        eqp = "\n".join(r[3] for r in c2.execute("EXPLAIN QUERY PLAN " + probe).fetchall())
+                        assert f"SCAN {jp.backing_table_name}" not in eqp, eqp
+                        assert f"SEARCH {jp.backing_table_name}" in eqp, eqp
+            steps = _sqlite_vm_steps(c2, "DELETE FROM t WHERE id < 1000")
+            assert (
+                c2.execute("SELECT name, w, c FROM mv_jc ORDER BY name, w").fetchall()
+                == c2.execute(
+                    "SELECT d.name, t.w, COUNT(*) FROM t JOIN d ON t.g = d.g GROUP BY d.name, t.w ORDER BY d.name, t.w"
+                ).fetchall()
+            )
+            return steps
+        finally:
+            c2.close()
+
+    few = _measure_join_del(50)
+    many = _measure_join_del(1500)
+    # Indexed deletes cost the same with 30x the groups (measured 1.1x, as
+    # more groups empty); one O(groups) scan per row makes it about 6x.
+    assert many < few * 1.5, f"delete steps with 50 groups {few}, with 1500 groups {many}"
 
 
 # ---------------------------------------------------------------------------

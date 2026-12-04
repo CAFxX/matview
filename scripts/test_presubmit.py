@@ -881,15 +881,14 @@ class RealProcessTests(TmpCase):
         rcs: List[int] = []
         t = threading.Thread(target=lambda: rcs.append(runner.run(["bash", "-c", "sleep 30"], env=None, cwd=None,
                                                                   log_path=self.tmp / "k", timeout=60)))
-        start = time.monotonic()
+        deadline = time.monotonic() + 30  # hang guards, not a speed budget
         t.start()
-        while not runner._active and time.monotonic() - start < 5:
+        while not runner._active and time.monotonic() < deadline:
             time.sleep(0.01)
         runner.kill_all()
-        t.join(10)
+        t.join(60)
         self.assertFalse(t.is_alive())
-        self.assertEqual(rcs, [-9])
-        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(rcs, [-9])  # killed: a completed "sleep 30" returns 0
 
     def test_process_runner_propagates_exit_code(self) -> None:
         rc = ps.ProcessRunner().run(["bash", "-c", "exit 7"], env=None, cwd=None, log_path=self.tmp / "l", timeout=10)

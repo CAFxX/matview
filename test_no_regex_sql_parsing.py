@@ -43,10 +43,12 @@ from __future__ import annotations
 
 import ast
 import collections
+import gc
 import sys
-import time
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 PACKAGE = ROOT / "matview"
@@ -165,83 +167,104 @@ def _is_sql_text(node: ast.AST) -> bool:
     return any(fragment in lowered for fragment in SQL_NAME_FRAGMENTS)
 
 
-class _Scanner(ast.NodeVisitor):
-    def __init__(self, rel: str) -> None:
+_Key = tuple[str, str, str]  # (file, enclosing function, kind)
+
+
+class _ModuleScan:
+    """Everything one traversal of a module collects.
+
+    ``re`` imports and SQL string inspection are decided on the spot. Attribute
+    uses depend on the module's regex aliases (an import may follow the use) and
+    on the patterns compiled in *any* module, so they are kept as candidates and
+    resolved after every module has been read: no tree is traversed twice.
+    """
+
+    def __init__(self, rel: str, tree: ast.Module) -> None:
         self.rel = rel
-        self.scope: list[str] = []
-        self.regex_aliases: set[str] = set()
-        self.regex_names: set[str] = set()
-        self.compiled: set[str] = set()
-        self.sites: collections.Counter[tuple[str, str, str]] = collections.Counter()
-        self.lines: dict[tuple[str, str, str], list[int]] = collections.defaultdict(list)
+        self.aliases: set[str] = set()
+        self.names: set[str] = set()
+        self.bindings: list[ast.AST] = []  # assignments of a call result
+        self.hits: list[tuple[_Key, int]] = []
+        # (scope, base is a bare name, base identifier, attribute, line)
+        self.attributes: list[tuple[str, bool, str, str, int]] = []
+        self._traverse(tree)
 
-    # -- bookkeeping ------------------------------------------------------
-    def _add(self, kind: str, node: ast.AST) -> None:
-        key = (self.rel, ".".join(self.scope) or "<module>", kind)
-        self.sites[key] += 1
-        self.lines[key].append(getattr(node, "lineno", 0))
+    def _add(self, scope: str, kind: str, node: ast.AST) -> None:
+        self.hits.append(((self.rel, scope or "<module>", kind), getattr(node, "lineno", 0)))
 
-    def _scoped(self, name: str, node: ast.AST) -> None:
-        self.scope.append(name)
-        self.generic_visit(node)
-        self.scope.pop()
+    def _traverse(self, tree: ast.Module) -> None:
+        """Pre-order walk: a ``from re import x`` name counts from its import on."""
+        node_type = ast.AST
+        stack: list[tuple[ast.AST, str]] = [(tree, "")]
+        while stack:
+            node, scope = stack.pop()
+            kind = node.__class__
+            if kind is ast.Name:  # a leaf: its only child is the load/store context
+                self._name(node, scope)
+                continue
+            if kind is ast.Attribute:
+                self._attribute(node, scope)
+            elif kind is ast.Call:
+                func = node.func
+                if func.__class__ is ast.Attribute and func.attr in STR_METHODS and _is_sql_text(func.value):
+                    self._add(scope, "str", node)
+            elif kind is ast.Compare:
+                self._compare(node, scope)
+            elif kind is ast.Assign or kind is ast.AnnAssign:
+                if node.value.__class__ is ast.Call:
+                    self.bindings.append(node)
+            elif kind is ast.Import:
+                self.aliases.update(
+                    a.asname or a.name for a in node.names if a.name.split(".")[0] in REGEX_MODULES
+                )
+            elif kind is ast.ImportFrom:
+                if (node.module or "").split(".")[0] in REGEX_MODULES:
+                    self.names.update(a.asname or a.name for a in node.names)
+                    for _alias in node.names:
+                        self._add(scope, "re", node)
+            elif kind is ast.FunctionDef or kind is ast.AsyncFunctionDef or kind is ast.ClassDef:
+                scope = f"{scope}.{node.name}" if scope else node.name
+            children: list[ast.AST] = []
+            for field in node._fields:
+                if field == "ctx":
+                    continue
+                value = getattr(node, field, None)
+                if value.__class__ is list:
+                    children += [item for item in value if isinstance(item, node_type)]
+                elif isinstance(value, node_type):
+                    children.append(value)
+            for child in reversed(children):
+                stack.append((child, scope))
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._scoped(node.name, node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._scoped(node.name, node)
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._scoped(node.name, node)
-
-    # -- regex module -----------------------------------------------------
-    def visit_Import(self, node: ast.Import) -> None:
-        for alias in node.names:
-            if alias.name.split(".")[0] in REGEX_MODULES:
-                self.regex_aliases.add(alias.asname or alias.name)
-        self.generic_visit(node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if (node.module or "").split(".")[0] in REGEX_MODULES:
-            for alias in node.names:
-                self.regex_names.add(alias.asname or alias.name)
-                self._add("re", node)
-        self.generic_visit(node)
-
-    def visit_Attribute(self, node: ast.Attribute) -> None:
+    def _name(self, node: ast.Name, scope: str) -> None:
         if (
-            isinstance(node.value, ast.Name)
-            and node.value.id in self.regex_aliases
-            and node.attr not in REGEX_NON_OPERATIONS
-        ):
-            self._add("re", node)
-        elif _identifier_plain(node.value) in self.compiled and not node.attr.startswith("__"):
-            # ``_PAT.search(...)`` / ``self._PAT.sub(...)`` on a compiled pattern.
-            self._add("re", node)
-        self.generic_visit(node)
-
-    def visit_Name(self, node: ast.Name) -> None:
-        if (
-            node.id in self.regex_names
+            node.id in self.names
             and node.id not in REGEX_NON_OPERATIONS
             and isinstance(node.ctx, ast.Load)
         ):
-            self._add("re", node)
+            self._add(scope, "re", node)
 
-    # -- str inspection of SQL text -------------------------------------
-    def visit_Call(self, node: ast.Call) -> None:
-        func = node.func
-        if isinstance(func, ast.Attribute) and func.attr in STR_METHODS and _is_sql_text(func.value):
-            self._add("str", node)
-        self.generic_visit(node)
+    def _attribute(self, node: ast.Attribute, scope: str) -> None:
+        base = _identifier_plain(node.value)
+        if base is not None:
+            self.attributes.append((scope, node.value.__class__ is ast.Name, base, node.attr, node.lineno))
 
-    def visit_Compare(self, node: ast.Compare) -> None:
+    def _compare(self, node: ast.Compare, scope: str) -> None:
         for op, right in zip(node.ops, node.comparators):
             if isinstance(op, (ast.In, ast.NotIn)) and _is_sql_text(right):
                 if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
-                    self._add("str", node)
-        self.generic_visit(node)
+                    self._add(scope, "str", node)
+
+    def resolve(self, compiled: set[str]) -> list[tuple[_Key, int]]:
+        """All hits, once the patterns compiled anywhere are known."""
+        hits = list(self.hits)
+        for scope, bare, base, attr, line in self.attributes:
+            if (bare and base in self.aliases and attr not in REGEX_NON_OPERATIONS) or (
+                # ``_PAT.search(...)`` / ``self._PAT.sub(...)`` on a compiled pattern.
+                base in compiled and not attr.startswith("__")
+            ):
+                hits.append(((self.rel, scope or "<module>", "re"), line))
+        return hits
 
 
 def _compiled_names(nodes: list[ast.AST], aliases: set[str], names: set[str]) -> set[str]:
@@ -272,38 +295,31 @@ def _compiled_names(nodes: list[ast.AST], aliases: set[str], names: set[str]) ->
     return out
 
 
-def scan(package: Path = PACKAGE) -> tuple[collections.Counter[tuple[str, str, str]], dict]:
-    """Return per-(file, function, kind) site counts and their line numbers."""
-    total: collections.Counter[tuple[str, str, str]] = collections.Counter()
-    lines: dict[tuple[str, str, str], list[int]] = {}
-    parsed: list[tuple[str, ast.Module, set[str]]] = []
+def scan(package: Path = PACKAGE) -> tuple[collections.Counter[_Key], dict[_Key, list[int]]]:
+    """Return per-(file, function, kind) site counts and their line numbers.
+
+    Each module is parsed once and traversed once (``ScanWorkTest`` holds the
+    scan to that, by counting work instead of timing it).
+    """
+    modules: list[_ModuleScan] = []
     compiled_anywhere: set[str] = set()
     for path in sorted(package.rglob("*.py")):
         rel = path.relative_to(package.parent).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        # Pass 1: regex module aliases and module-level compiled patterns.
-        aliases: set[str] = set()
-        names: set[str] = set()
-        nodes = list(ast.walk(tree))  # walked once for both passes: the larger part of the scan
-        for node in nodes:
-            if isinstance(node, ast.Import):
-                aliases.update(
-                    a.asname or a.name for a in node.names if a.name.split(".")[0] in REGEX_MODULES
-                )
-            elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in REGEX_MODULES:
-                names.update(a.asname or a.name for a in node.names)
-        compiled_anywhere |= _compiled_names(nodes, aliases, names)
-        parsed.append((rel, tree, aliases))
-    # Pass 2: count. A compiled pattern is tracked in every module that uses
-    # (imports) it under the same name.
-    for rel, tree, aliases in parsed:
-        scanner = _Scanner(rel)
-        scanner.regex_aliases = aliases
-        scanner.compiled = compiled_anywhere
-        scanner.visit(tree)
-        total.update(scanner.sites)
-        lines.update(scanner.lines)
-    return total, lines
+        module = _ModuleScan(rel, ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+        compiled_anywhere |= _compiled_names(module.bindings, module.aliases, module.names)
+        module.bindings.clear()  # lets the tree go before the next module is read
+        modules.append(module)
+    # A compiled pattern is tracked in every module that uses (imports) it
+    # under the same name.
+    total: collections.Counter[_Key] = collections.Counter()
+    lines: dict[_Key, list[int]] = collections.defaultdict(list)
+    for module in modules:
+        for key, line in module.resolve(compiled_anywhere):
+            total[key] += 1
+            lines[key].append(line)
+    for found in lines.values():
+        found.sort()
+    return total, dict(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -463,9 +479,12 @@ def _format(key: tuple[str, str, str], lines: dict) -> str:
 class NoRegexSqlParsingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        start = time.process_time()
-        cls.sites, cls.lines = scan()
-        cls.elapsed = time.process_time() - start
+        with mock.patch.object(ast, "parse", wraps=ast.parse) as parse:
+            cls.sites, cls.lines = scan()
+        cls.parsed = sorted(call.kwargs["filename"] for call in parse.call_args_list)
+
+    def test_each_module_is_parsed_once(self) -> None:
+        self.assertEqual(self.parsed, sorted(str(path) for path in PACKAGE.rglob("*.py")))
 
     def test_no_new_sites(self) -> None:
         new = []
@@ -518,8 +537,6 @@ class NoRegexSqlParsingTest(unittest.TestCase):
 
     def test_scanner_detects_representative_faults(self) -> None:
         # Fault injection: the guard itself must flag each forbidden shape.
-        import tempfile
-
         samples = {
             "a.py": "import re\ndef f(sql):\n    return re.sub(r'x', '', sql)\n",
             "b.py": "import re as _re\n_P = _re.compile('x')\ndef g(q):\n    return _P.search(q)\n",
@@ -546,9 +563,157 @@ class NoRegexSqlParsingTest(unittest.TestCase):
         self.assertEqual(found[("matview/b.py", "<module>", "re")], 1)
         self.assertEqual(found[("matview/i.py", "C.w", "re")], 1)
 
-    def test_fast(self) -> None:
-        # CPU time, not wall time: a loaded CI host must not make the budget flaky.
-        self.assertLess(self.elapsed, 2.0, f"scan took {self.elapsed:.2f}s of CPU")
+
+# ---------------------------------------------------------------------------
+# Cost of the scan. The gate must stay fast, but a wall or CPU time budget
+# flakes with the host. These tests count executed Python lines and calls in
+# this file and ``ast.py`` instead: the same on every run of one interpreter.
+# Work done entirely inside C (e.g. a membership test on a long list) is not
+# counted.
+# ---------------------------------------------------------------------------
+
+GROWTH = 4
+# Allowed excess over proportional growth. A quadratic term makes the factor
+# approach GROWTH ** 2.
+SLACK = 1.02  # proportional or better measures 0.96 to 0.9993
+# Ceiling on events per AST node of the synthetic corpus.
+EVENTS_PER_NODE = 28.0  # measured 20.9 (3.14, 3.15) to 22.2 (3.11); a second walk adds 30
+_SHAPE = {"modules": 2, "blocks": 2, "depth": 2}  # small: tracing is slow
+# Dimension: the shape it is grown GROWTH times from. Many small modules, so that
+# work between pairs of modules is not drowned by the work inside each one.
+_BASES = {"modules": {"modules": 8, "blocks": 1, "depth": 1}, "blocks": _SHAPE, "depth": _SHAPE}
+
+
+def _corpus(modules: int, blocks: int, depth: int) -> dict[str, str]:
+    """Modules exercising every detector, scalable along three dimensions."""
+    sources = {}
+    for m in range(modules):
+        out = ["import re", "from re import sub", f"_P{m} = re.compile('x')"]
+        for b in range(blocks):
+            out += [f"class C{b}:", "    def f(self, sql, rows):"]
+            for d in range(depth):
+                pad = "    " * (d + 2)
+                out += [
+                    f"{pad}a = re.sub('x', '', sql) + sub('x', '', sql)",
+                    f"{pad}b = _P{(m + 1) % modules}.search(sql.upper().split(' ')[0])",
+                    f"{pad}c = 'UNION' in sql and [r.name for r in rows if r.kind == 'x']",
+                    f"{pad}def g{d}(self, sql, rows):",
+                ]
+            out.append("    " * (depth + 2) + "return None")
+        sources[f"m{m}.py"] = "\n".join(out) + "\n"
+    return sources
+
+
+def _count_events(action) -> int:
+    """Python line and call events ``action`` executes in this file and ``ast``."""
+    files = {_count_events.__code__.co_filename, ast.walk.__code__.co_filename}
+    events = 0
+
+    def trace(frame, _event, _arg):
+        nonlocal events
+        if frame.f_code.co_filename not in files:
+            return None
+        events += 1
+        return trace
+
+    previous = sys.gettrace()
+    collecting = gc.isenabled()
+    gc.disable()  # finalizers run by a collection would be counted at random
+    sys.settrace(trace)
+    try:
+        action()
+    finally:
+        sys.settrace(previous)
+        if collecting:
+            gc.enable()
+    return events
+
+
+def _measure(scanner, **shape: int) -> tuple[int, int]:
+    """(events, AST nodes) of ``scanner`` over a corpus of the given shape."""
+    sources = _corpus(**shape)
+    nodes = sum(1 for src in sources.values() for _ in ast.walk(ast.parse(src)))
+    with tempfile.TemporaryDirectory() as tmp:
+        package = Path(tmp) / "matview"
+        package.mkdir()
+        for name, src in sources.items():
+            (package / name).write_text(src)
+        return _count_events(lambda: scanner(package)), nodes
+
+
+def _superlinear(scanner, dimensions=tuple(_BASES)) -> list[str]:
+    """Those of ``dimensions`` along which ``scanner``'s work outgrows its input."""
+    bad = []
+    for dimension in dimensions:
+        shape = _BASES[dimension]
+        base, base_nodes = _measure(scanner, **shape)
+        work, nodes = _measure(scanner, **{**shape, dimension: shape[dimension] * GROWTH})
+        if work * base_nodes > base * nodes * SLACK:
+            bad.append(dimension)
+    return bad
+
+
+class ScanWorkTest(unittest.TestCase):
+    def test_work_is_linear(self) -> None:
+        self.assertEqual(_superlinear(scan), [])
+
+    def test_work_per_node_is_bounded(self) -> None:
+        # Linear but wasteful: e.g. a second traversal of every tree.
+        work, nodes = _measure(scan, **_SHAPE)
+        self.assertLessEqual(work / nodes, EVENTS_PER_NODE, f"{work} events for {nodes} nodes")
+
+    def test_bounds_detect_planted_regressions(self) -> None:
+        # Fault injection: the two bounds above must be able to fail.
+        def walk_per_function(package: Path) -> None:
+            scan(package)
+            for path in package.rglob("*.py"):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.FunctionDef):
+                        for _ in ast.walk(tree):
+                            pass
+
+        def walk_per_module_pair(package: Path) -> None:
+            scan(package)
+            trees = [ast.parse(p.read_text(encoding="utf-8")) for p in package.rglob("*.py")]
+            for _module in trees:
+                for tree in trees:
+                    for _ in ast.walk(tree):
+                        pass
+
+        def walk_per_nested_function(package: Path) -> None:
+            scan(package)
+            for path in package.rglob("*.py"):
+                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                    if isinstance(node, ast.FunctionDef):
+                        for _ in ast.walk(node):
+                            pass
+
+        def rescan_earlier_modules(package: Path) -> None:
+            sites, _lines = scan(package)
+            seen: list[str] = []
+            for path in package.rglob("*.py"):
+                for _earlier in seen:
+                    for _site in sites:
+                        pass
+                seen.append(path.name)
+
+        def second_traversal(package: Path) -> None:
+            scan(package)
+            for path in package.rglob("*.py"):
+                for _ in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                    pass
+
+        for planted, dimension in (
+            (walk_per_function, "blocks"),
+            (walk_per_module_pair, "modules"),
+            (rescan_earlier_modules, "modules"),
+            (walk_per_nested_function, "depth"),
+        ):
+            with self.subTest(planted.__name__):
+                self.assertEqual(_superlinear(planted, (dimension,)), [dimension])
+        work, nodes = _measure(second_traversal, **_SHAPE)
+        self.assertGreater(work / nodes, EVENTS_PER_NODE)
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
