@@ -735,8 +735,10 @@ class MaterializedViewManager:
                 engine_version = parsed_d
 
         self._lifecycle_depth = 0
-        # The caller's search_path while a lifecycle operation pins it (PostgreSQL).
+        # The caller's search_path while a lifecycle operation pins it (PostgreSQL),
+        # and the pinned one.
         self._pg_caller_search_path: Optional[str] = None
+        self._pg_pinned_search_path: Optional[str] = None
         self._owned_sa_engine: Optional[_SAEngine] = None
         self.sa_connection: Optional[_SAConnection] = None
         if isinstance(conn_or_url, str):
@@ -920,6 +922,7 @@ class MaterializedViewManager:
             if pinned is None:
                 return None
             self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (pinned,))
+        self._pg_pinned_search_path = pinned
         return str(row[0])
 
     def _pg_restore_search_path(self, value: str, operation: str, *, raise_on_failure: bool) -> None:
@@ -1318,20 +1321,19 @@ class MaterializedViewManager:
                 )
         with self._cursor() as cur:
             caller_path = self._pg_caller_search_path
-            pinned_path: Optional[str] = None
             if caller_path is not None:
                 # The caller's DDL resolves and creates objects under the
                 # caller's own search_path (a schema it creates first included);
                 # only generated code runs with the pinned one.
-                cur.execute("SELECT pg_catalog.current_setting('search_path')")
-                pinned_path = str(cur.fetchone()[0])
                 self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, true)", (caller_path,))
             for stmt in statements:
                 cur.execute(stmt)
-            if pinned_path is not None:
+            if caller_path is not None:
                 # Whatever the script set (SET search_path, set_config, RESET),
                 # views are synchronized under the pinned path again.
-                self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (pinned_path,))
+                self._execute_param(
+                    cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (self._pg_pinned_search_path,)
+                )
             self._commit()
         if auto_sync_views:
             catalog = self.get_catalog()
