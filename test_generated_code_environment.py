@@ -21,7 +21,15 @@ import pytest
 
 from matview import MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
 from matview.engines import Dialect
-from matview.name_binding import guard_mysql_temporary_tables, pg_dollar_quote, qualify_pg_query, view_relations
+from matview.name_binding import (
+    guard_mysql_temporary_tables,
+    mysql_creates_temporary_table,
+    pg_dollar_quote,
+    pg_pinned_search_path,
+    qualify_pg_query,
+    qualify_pg_view_sources,
+    view_relations,
+)
 
 PG_DSN = os.environ.get("POSTGRES_DSN")
 MY_DSN = os.environ.get("MYSQL_DSN")
@@ -100,6 +108,8 @@ _BIND_CASES = [
     ("SELECT current, errcode, w FROM t WHERE x IS DISTINCT FROM (SELECT 1 FROM u)", "SELECT current, errcode, w FROM <t> WHERE x IS DISTINCT FROM (SELECT 1 FROM <u>)"),
     ("SELECT * FROM ONLY t, LATERAL (SELECT * FROM u) l, generate_series(1, 2) w", "SELECT * FROM ONLY <t>, LATERAL (SELECT * FROM <u>) l, generate_series(1, 2) w"),
     ("SELECT x.t FROM sch2.t x, \nT\n", "SELECT x.t FROM sch2.t x, \n<T>\n"),
+    # A schema.table.column reference loses its schema: the table is bound in FROM.
+    ("SELECT sch.t.a, u.b FROM t, u WHERE sch.t.a = 1", "SELECT t.a, u.b FROM <t>, <u> WHERE t.a = 1"),
 ]
 _BIND_SOURCES = {"t": "sch", "u": "sch", "w": "sch", "current": "sch", "errcode": "sch"}
 
@@ -164,24 +174,29 @@ def test_mysql_triggers_check_the_given_tables_for_a_temporary_shadow() -> None:
     long_name = "x" * 64
     (guarded,) = guard_mysql_temporary_tables(
         [f"CREATE TRIGGER `begin` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM u, `{long_name}`;\nEND;"],
-        ["u", "s", long_name, "S"],
+        ["u", "s", long_name, "S", "w"],
     )
     head, body = guarded.split("BEGIN", 1)
     assert "`begin`" in head
     checks = [line.strip() for line in body.split("\n") if line.strip().startswith("DO ")]
     assert checks[0] == "DO (SELECT 1 FROM `s` AS `mv1 temporary table hides s`, `s` AS `mv2 temporary table hides s` WHERE FALSE);"
-    # Exactly the given tables (case-insensitively distinct), never words of the body.
+    # The given tables (case-insensitively distinct) that the body names: never
+    # another word of the body, nor a given table the body does not open (`w`).
     assert [c.split("FROM ")[1].split(" ")[0] for c in checks] == ["`s`", "`u`", f"`{long_name}`"]
     assert all(len(part) <= 64 + 2 for part in checks[2].split("`") if part.startswith("mv"))
     assert body.index("DO ") < body.index("INSERT INTO s")
 
 
-def test_mariadb_triggers_check_the_listed_temporary_tables_from_11_2_in_one_lookup() -> None:
-    ddl = "CREATE TRIGGER g AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM `o'u`;\nEND;"
-    (guarded,) = guard_mysql_temporary_tables([ddl], ["s", "o'u"], mariadb=True)
-    assert guarded.count("information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()") == 1
-    assert "AND TABLE_TYPE = 'TEMPORARY' AND TABLE_NAME IN ('o''u', 's')" in guarded
-    assert "SET MESSAGE_TEXT = 'matview: a TEMPORARY table hides one of o''u, s'" in guarded
+def test_mariadb_triggers_check_each_listed_table_from_11_2() -> None:
+    ddl = "CREATE TRIGGER g AFTER INSERT ON `t`\nFOR EACH ROW\nBEGIN\n    INSERT INTO s SELECT NEW.a FROM `o'u`;\nEND;"
+    (guarded,) = guard_mysql_temporary_tables([ddl], ["s", "o'u", "T"], mariadb=True)
+    # One equality lookup per table (an IN list makes MariaDB list the whole database).
+    assert guarded.count("information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()") == 2
+    assert "TABLE_NAME = 'o''u' AND TABLE_TYPE = 'TEMPORARY'" in guarded
+    assert "TABLE_NAME = 's' AND TABLE_TYPE = 'TEMPORARY'" in guarded
+    assert "SET MESSAGE_TEXT = 'matview: a TEMPORARY table hides o''u'" in guarded
+    # The table the trigger is on is not opened by this body, so it is not checked.
+    assert "TABLE_NAME = 'T'" not in guarded
 
 
 def test_mysql_guards_only_the_tables_the_view_reads() -> None:
@@ -197,13 +212,56 @@ def test_mysql_guards_only_the_tables_the_view_reads() -> None:
     )
     code = "\n".join(plan.trigger_ddls)
     checked = {c.split("FROM ")[1].split(" ")[0] for c in code.split("\n") if c.strip().startswith("DO (SELECT 1 FROM")}
-    assert "`src`" in checked
+    assert "`__matview_store_mv`" in checked
     assert not checked & {"`status`", "`v`", "`end`"}, checked
+
+
+def test_mysql_trigger_guard_edge_cases() -> None:
+    plain = "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SET @a = 1; END;"
+    # No given table is opened by the body (and an empty name is ignored): unchanged.
+    assert guard_mysql_temporary_tables([plain], ["t", ""]) == [plain]
+    with pytest.raises(ValueError, match="without a BEGIN block"):
+        guard_mysql_temporary_tables(["CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW SET @a = 1;"], ["t"])
+    with pytest.raises(UnsupportedMaterializedViewError, match="could not be tokenized"):
+        guard_mysql_temporary_tables(["CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SET @a = 'x; END;"], ["t"])
+
+
+@pytest.mark.parametrize(
+    "ddl, temporary",
+    [("CREATE TEMPORARY TABLE `t` (a int)", True), ("CREATE TABLE `temporary` (a int)", False), ("create temporary table t (a int)", True)],
+)
+def test_mysql_creates_temporary_table_reads_the_ddl_tokens(ddl: str, temporary: bool) -> None:
+    assert mysql_creates_temporary_table(ddl) is temporary
+
+
+def test_pg_pinned_search_path_quotes_and_ends_in_pg_temp() -> None:
+    assert pg_pinned_search_path(["public", "My S", "user", "app"]) == 'public, "My S", "user", app, pg_temp'
+    # A path of only temporary schemas would create every object as a temporary one.
+    assert pg_pinned_search_path(["pg_temp_3"]) is None
+
+
+def test_pg_view_sources_unchanged_or_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from matview import name_binding
+    from matview.logical_ir import ViewSpec
+
+    def spec(sql: str) -> ViewSpec:
+        return ViewSpec(view_name="mv", raw_select_sql=sql, base_table="src", joins=[], referenced_tables=["src"], select_items=[])
+
+    view = spec("SELECT 1 AS a")
+    # Nothing to bind: the very same spec.
+    assert qualify_pg_view_sources(view, {"src": "public"}) is view
+
+    def unlocatable(sql: str, sources: Any) -> str:
+        raise ValueError("cannot locate src")
+
+    monkeypatch.setattr(name_binding, "_qualify_query", unlocatable)
+    with pytest.raises(UnsupportedMaterializedViewError, match="could not be located"):
+        qualify_pg_view_sources(spec("SELECT a FROM src"), {"src": "public"})
 
 
 def test_mysql_trigger_guard_goes_after_the_begin_of_the_body_only() -> None:
     """A quoted trigger name holding a line ``BEGIN`` is part of the header."""
-    ddl = "CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    SET @a = 'BEGIN';\nEND;"
+    ddl = "CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    INSERT INTO s VALUES ('BEGIN');\nEND;"
     (guarded,) = guard_mysql_temporary_tables([ddl], ["s"])
     assert guarded.startswith("CREATE TRIGGER `x\nBEGIN\ny` AFTER INSERT ON t\nFOR EACH ROW\nBEGIN\n    DO (SELECT 1 FROM `s`")
 

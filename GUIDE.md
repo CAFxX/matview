@@ -912,14 +912,14 @@ tables they use.
 - **MySQL and MariaDB.** A session's `TEMPORARY` table replaces a base table of
   the same name in the triggers that session fires, even when
   database-qualified. Every maintenance trigger therefore first checks the
-  tables the view reads (found in its parsed query) and matview's own tables,
-  and a write that would be maintained through a temporary table fails. Drop
+  tables the view reads (found in its parsed query) and matview's own tables
+  that its body opens, and a write that would be maintained through a temporary table fails. Drop
   or rename the temporary table and repeat the write. Other tables, even when
   named like a column of the view, are not checked.
   - MySQL: `ERROR 1137 ... Can't reopen table: 'mv1 temporary table hides
     <table>'`.
-  - MariaDB 11.2 and later: `matview: a TEMPORARY table hides one of <tables>`
-    (one `information_schema` lookup per row for all of them).
+  - MariaDB 11.2 and later: `matview: a TEMPORARY table hides <table>` (one
+    `information_schema` lookup per checked table per row).
   - **Not protected: MariaDB before 11.2** (10.11 included), where a trigger
     cannot see the temporary table; the view then diverges without an error.
     The `MYSQL_NO_TRUNCATE_TRIGGER` limitation every registration reports says
