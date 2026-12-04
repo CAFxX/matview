@@ -902,7 +902,8 @@ tables they use.
   object. Lifecycle operations run under the same setting and restore the
   connection's own afterwards (if that fails, the operation raises, or warns
   when it already failed, naming the `SET search_path` to run);
-  `apply_schema_ddl()` runs your DDL under your own `search_path`. A script
+  `apply_schema_ddl()` runs your DDL under your own `search_path` (a
+  `search_path` the DDL itself sets does not outlive it). A script
   printed by the CLI sets and restores it too (apply the whole script in one
   session). `--check-drift` reports a function whose
   setting contains `"$user"` or does not end in `pg_temp` as
