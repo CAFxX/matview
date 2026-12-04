@@ -755,6 +755,64 @@ def test_pg_apply_schema_ddl_runs_under_the_callers_search_path(pg: _Pg) -> None
 
 
 @needs_pg
+@pytest.mark.parametrize("autocommit", [True, False])
+@pytest.mark.parametrize(
+    "path,set_path",
+    [
+        ("mv_env", "SET search_path = mv_env"),
+        ("mv_env", "SET SESSION search_path TO mv_env, public"),
+        ("mv_env", "SELECT pg_catalog.set_config('search_path', 'mv_env', false)"),
+        ("mv_env", "SET SCHEMA 'mv_env'"),
+        ("mv_env", "SET LOCAL search_path = mv_env"),
+        ("mv_env, public", "RESET search_path; SET search_path = mv_env"),
+        ('"$user", mv_env', "SET search_path = public, mv_env"),
+    ],
+)
+def test_pg_schema_ddl_that_sets_the_search_path_leaves_functions_pinned(
+    pg: _Pg, autocommit: bool, path: str, set_path: str
+) -> None:
+    _tables(pg)
+    pg.register(pg.connect(autocommit=True, path="mv_env"), "v_agg", SHAPES["agg"].format(s=""))
+    conn = pg.connect(autocommit=autocommit, path=path)
+    manager = pg.manager(conn)
+    before = _run(conn, "SHOW search_path")
+    conn.rollback()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        # Retypes a column the view reads, so the view and its functions are rebuilt.
+        manager.apply_schema_ddl(f"{set_path}; ALTER TABLE mv_env.t ALTER COLUMN v TYPE bigint")
+    if not autocommit:
+        assert conn.status == 1, "the operation must leave no transaction open"  # STATUS_READY
+    assert _run(conn, "SHOW search_path") == before
+    conn.rollback()
+    configs = _run(
+        pg.admin,
+        "SELECT p.proname, p.proconfig FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n "
+        "ON n.oid = p.pronamespace WHERE n.nspname = 'mv_env' AND p.proname NOT LIKE '%readonly%'",
+    )
+    assert configs
+    unpinned = [(n, c) for n, c in configs if not any(x.endswith(", pg_temp") for x in c or ())]
+    assert not unpinned
+    _assert_pg_temp_cannot_capture(pg, "mv_env")
+    _mutate(pg.admin)
+    _assert_live(pg.admin, "mv_env.v_agg", SHAPES["agg"].format(s="mv_env."))
+
+
+def _assert_pg_temp_cannot_capture(pg: _Pg, schema: str) -> None:
+    """A writer with temporary tables named like every table of ``schema``
+    still maintains the views from the real ones."""
+    writer = pg.connect(autocommit=True)
+    names = _run(
+        pg.admin,
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        f"WHERE n.nspname = '{schema}' AND c.relkind = 'r'",
+    )
+    for (name,) in names:
+        _run(writer, f'CREATE TEMPORARY TABLE "{name}" (LIKE {schema}."{name}" INCLUDING ALL)')
+    _run(writer, f"INSERT INTO {schema}.t VALUES (900, 1, 10, 'w')")
+
+
+@needs_pg
 @pytest.mark.parametrize("operation_fails", [False, True])
 def test_pg_search_path_that_cannot_be_restored_is_reported(
     pg: _Pg, monkeypatch: pytest.MonkeyPatch, operation_fails: bool
