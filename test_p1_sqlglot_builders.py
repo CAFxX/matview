@@ -739,10 +739,15 @@ class TestSqlFrontendTokenRegressions(unittest.TestCase):
             self.assertFalse(qualified(sql), sql)
 
     def test_pg_default_column_name_of_unicode_quoted_function(self) -> None:
-        from matview.sql_frontend import _pg_default_function_col_name
+        from matview import UnsupportedMaterializedViewError
+        from matview.sql_frontend import _pg_default_function_col_name, parse_view_definitions
 
         for sql, expected in (('U&"MyAgg"(x)', "MyAgg"), ('"a""b"(x)', 'a"b'), ("MyAgg(x)", "myagg")):
             node = sqlglot.parse_one(sql, read="postgres")
+            if isinstance(node, sqlglot.exp.BitwiseAnd):  # sqlglot < 30.34: no U&"..." identifiers
+                with self.assertRaisesRegex(UnsupportedMaterializedViewError, 'Unicode-escaped identifier U&"MyAgg"'):
+                    parse_view_definitions(f"CREATE VIEW v AS SELECT {sql} FROM t", dialect=Dialect.POSTGRES)
+                continue
             self.assertEqual(_pg_default_function_col_name(node, sql), expected, sql)
 
     def test_unparseable_index_key_is_matched_to_its_view_by_quoted_name(self) -> None:

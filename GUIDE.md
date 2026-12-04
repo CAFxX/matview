@@ -946,6 +946,10 @@ alias (also when its name cannot be told, as for `trim(..)` or a cast). Give
 the table an alias in `FROM` and write the column with it: `FROM s.t AS t_src`,
 then `t_src.column`.
 
+With sqlglot older than 30.34 a PostgreSQL `U&"..."` identifier is refused (that
+parser reads it as a bitwise AND): write it as an ordinary quoted identifier, or
+upgrade sqlglot.
+
 ### Initial population and backfill
 
 By default `--apply` populates the view with one `INSERT ... SELECT` in the same

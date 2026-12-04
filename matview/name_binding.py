@@ -303,7 +303,7 @@ def _refuse_shadowed_qualified_columns(
             f"and reference the alias (FROM {schema}.{name} AS {name}_src, then {name}_src.column)."
         )
 
-    taken = "another FROM item (table, alias, subquery, join, function or CTE) is also named '{{}}'"
+    taken = "another FROM item (table, alias, subquery, join, function or CTE) is also named '{}'"
     # Every alias, of whatever kind of item, and every CTE name.
     for alias in root.find_all(sqlglot_exp.TableAlias):
         if isinstance(alias.this, sqlglot_exp.Identifier) and _compared_name(alias.this) in wanted:

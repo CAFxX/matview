@@ -251,6 +251,31 @@ def _tokenize_sql(
     return out
 
 
+def _refuse_unreadable_unicode_identifiers(sql: str, dialect: Dialect) -> None:
+    """Refuse a PostgreSQL ``U&"..."`` identifier that the installed sqlglot
+    cannot read: before 30.34 its tokens are ``U``, ``&`` and a quoted name,
+    which parse as a bitwise AND, so another query would be maintained."""
+    if dialect != Dialect.POSTGRES:
+        return
+    try:
+        tokens = _tokenize_sql(sql, read=dialect)
+    except sqlglot.errors.SqlglotError:
+        return  # The parser reports text that cannot be tokenized.
+    for u, amp, name in zip(tokens, tokens[1:], tokens[2:]):
+        if (
+            u.token_type == SQLGlotTokenType.VAR
+            and u.text in ("u", "U")
+            and amp.token_type == SQLGlotTokenType.AMP
+            and name.token_type == SQLGlotTokenType.IDENTIFIER
+            and (amp.start, name.start) == (u.end + 1, amp.end + 1)  # Spaced, PostgreSQL reads the AND too.
+        ):
+            raise UnsupportedMaterializedViewError(
+                f"The installed sqlglot cannot read the Unicode-escaped identifier "
+                f"U&{sql[name.start : name.end + 1]}: it parses a bitwise AND. Write it as an ordinary quoted "
+                f"identifier (the characters themselves in double quotes), or install sqlglot 30.34 or newer."
+            )
+
+
 
 def _fresh_internal_prefix(
     sql_texts: Sequence[str],
@@ -1838,6 +1863,7 @@ def parse_table_schema(
         raw_stmt_s = raw_stmt.strip()
         if not raw_stmt_s:
             continue
+        _refuse_unreadable_unicode_identifiers(raw_stmt_s, eff_dialect)
         parsed_idx = parse_table_index_def(raw_stmt_s, dialect=eff_dialect)
         if parsed_idx is not None:
             if not parsed_idx.table_name.startswith(("__matview_", "__mv_")):
@@ -3449,6 +3475,7 @@ def parse_plain_views(
         stmt_s = raw_stmt.strip()
         if not stmt_s:
             continue
+        _refuse_unreadable_unicode_identifiers(stmt_s, eff_dialect)
         try:
             stmt_ast = parse_sql_ast(stmt_s, dialect=eff_dialect)
         except sqlglot.errors.SqlglotError:
@@ -4108,6 +4135,7 @@ def _parse_view_definitions(
             for av in item.additional_views:
                 initial_specs.append(_maybe_inline_spec(av))
             continue
+        _refuse_unreadable_unicode_identifiers(item, dialect)
         clean = _strip_sql_comments(item, dialect=dialect).strip()
         stmts = [st.strip() for st in _split_top_level(clean, ";", dialect=dialect) if st.strip()]
         if not stmts:
@@ -4136,6 +4164,8 @@ def _parse_view_definitions(
     if indexes:
         default_v = initial_specs[0].view_name if len(initial_specs) == 1 else None
         for raw_idx in indexes:
+            if isinstance(raw_idx, str):
+                _refuse_unreadable_unicode_identifiers(raw_idx, dialect)
             pending_index_specs.append(parse_view_index_spec(raw_idx, default_view_name=default_v, dialect=dialect))
 
     if not pending_index_specs:
