@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -19,6 +19,7 @@ from ..engines import (
     EngineSubdialect,
     EngineVersion,
     MaintenanceStrategy,
+    UnsupportedMaterializedViewError,
     _SIMPLE_IDENT_RE,
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
@@ -37,6 +38,193 @@ from ..sql_frontend import (
     tokenize_sql,
 )
 from .templates import render_procedural_sql
+
+
+_COMPARISON_NODES = (
+    sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
+)
+_COMPARISON_TOKENS = frozenset({"=", "<>", "!=", "<", ">", "<=", ">="})
+_QUANTIFIERS = frozenset({"ANY", "SOME", "ALL"})
+
+
+class _Predicate(NamedTuple):
+    """Token indexes of one ``lhs [NOT] IN (..)`` / ``lhs <op> ANY|ALL (..)``."""
+
+    node: sqlglot_exp.Expr
+    first: int  # first token of lhs
+    op: int  # first token of the operator
+    open: int  # "(" of the subquery
+    close: int
+    true_when_empty: bool  # NOT IN and ALL are TRUE over no rows, IN and ANY FALSE
+
+
+def _is_subquery_predicate(node: sqlglot_exp.Expr) -> bool:
+    if isinstance(node, sqlglot_exp.In):
+        return node.args.get("query") is not None
+    return isinstance(node, _COMPARISON_NODES) and isinstance(node.expression, (sqlglot_exp.Any, sqlglot_exp.All))
+
+
+def _null_filters_like_false(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` (an IN or ANY, never TRUE for a NULL left side) is only
+    combined with AND/OR up to a WHERE, HAVING or ON, where the cached NULL or
+    FALSE of the MariaDB defect select the same rows."""
+    if isinstance(node.args.get("expression"), sqlglot_exp.All):
+        return False
+    child, parent = node, node.parent
+    while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):
+        child, parent = parent, parent.parent
+    if isinstance(parent, sqlglot_exp.Join):
+        return child.arg_key == "on"
+    return isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having))
+
+
+def _is_stored_value(expr: sqlglot_exp.Expr) -> bool:
+    """A column, an integer or string literal, NULL, or a row of these."""
+    if isinstance(expr, sqlglot_exp.Paren):
+        return _is_stored_value(expr.this)
+    if isinstance(expr, sqlglot_exp.Tuple):
+        return all(_is_stored_value(e) for e in expr.expressions)
+    if isinstance(expr, sqlglot_exp.Literal):
+        return expr.is_string or expr.this.isdigit()
+    return isinstance(expr, (sqlglot_exp.Column, sqlglot_exp.Null))
+
+
+def _refuse_grouped_computed_membership(node: sqlglot_exp.Expr) -> None:
+    """MariaDB (11.8) answers subquery predicates wrongly over grouped or
+    windowed rows: an aggregate left side already in the live query (a member is
+    reported as absent), any computed left side in the select list when a cached
+    trigger statement re-evaluates it. No exact guard is known."""
+    child, block = node, node.parent
+    while block is not None and not isinstance(block, sqlglot_exp.Select):
+        child, block = block, block.parent
+    if block is None or not (
+        block.args.get("group") or any(e.find(sqlglot_exp.Window) for e in block.expressions)
+    ):
+        return
+    if (child.arg_key == "expressions" and not _is_stored_value(node.this)) or (
+        child.arg_key == "having" and node.this.find(sqlglot_exp.AggFunc)
+    ):
+        raise UnsupportedMaterializedViewError(
+            f"MariaDB returns wrong results for {node.sql('mysql')!r} over grouped or windowed rows. Compute the "
+            f"left side in a derived table and test it outside: SELECT d.k, d.s IN (SELECT ...) FROM "
+            f"(SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d (or WHERE d.s IN (SELECT ...) for a HAVING)."
+        )
+
+
+def guard_mariadb_in_subqueries(sql: str) -> str:
+    """Keep a NULL left side away from MariaDB's ``[NOT] IN (subquery)`` and
+    quantified comparisons.
+
+    MariaDB (seen on 10.11, 11.4 and 11.8) remembers the result an
+    uncorrelated subquery predicate gave for an all-NULL left side and reuses
+    it in every later execution of the same cached trigger statement, whatever
+    the subquery returns by then. Such a predicate is evaluated here only for a
+    left side that is not all NULL; for an all-NULL one SQL leaves just two
+    answers, NULL if the subquery has rows and the predicate's value over no
+    rows otherwise. The text outside the predicate is untouched; a predicate
+    that cannot be located in it is refused."""
+    root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
+    found_predicates = [n for n in root.walk() if _is_subquery_predicate(n)]
+    for node in found_predicates:
+        _refuse_grouped_computed_membership(node)
+    wanted = [n for n in found_predicates if not _null_filters_like_false(n)]
+    if not wanted:
+        return sql
+    toks = sqlglot.tokenize(sql, read="mysql")
+    close_of: Dict[int, int] = {}
+    stack: List[int] = []
+    for i, tok in enumerate(toks):
+        if tok.token_type == SQLGlotTokenType.L_PAREN:
+            stack.append(i)
+        elif tok.token_type == SQLGlotTokenType.R_PAREN and stack:
+            close_of[stack.pop()] = i
+
+    def locate(op: int, open_: int) -> Optional[Tuple[sqlglot_exp.Expr, int]]:
+        """The longest text ending at ``open_``'s ")" that parses to a wanted predicate."""
+        found: Optional[Tuple[sqlglot_exp.Expr, int]] = None
+        depth = 0
+        for first in range(op - 1, -1, -1):
+            depth += {SQLGlotTokenType.R_PAREN: 1, SQLGlotTokenType.L_PAREN: -1}.get(toks[first].token_type, 0)
+            if depth < 0:
+                break
+            if depth:
+                continue
+            try:
+                node = parse_sql_ast(sql[toks[first].start : toks[close_of[open_]].end + 1], dialect=Dialect.MYSQL)
+            except sqlglot.errors.SqlglotError:
+                continue
+            if toks[op].token_type == SQLGlotTokenType.NOT and isinstance(node, sqlglot_exp.Not):
+                node = node.this
+            if node in wanted:
+                found = (node, first)
+        return found
+
+    predicates: List[_Predicate] = []
+    for i, tok in enumerate(toks):
+        if i == 0 or i + 1 not in close_of:
+            continue
+        word = tok.text.upper()
+        if tok.token_type == SQLGlotTokenType.IN:
+            op = i - 1 if toks[i - 1].token_type == SQLGlotTokenType.NOT else i
+            true_when_empty = op != i
+        elif word in _QUANTIFIERS and toks[i - 1].text in _COMPARISON_TOKENS:
+            op, true_when_empty = i - 1, word == "ALL"
+        else:
+            continue
+        found = locate(op, i + 1)
+        if found is not None:
+            predicates.append(_Predicate(found[0], found[1], op, i + 1, close_of[i + 1], true_when_empty))
+    if any(all(p.node != node for p in predicates) for node in wanted):
+        raise UnsupportedMaterializedViewError(
+            "MariaDB caches the result of an IN/ANY/ALL subquery for a NULL left side across trigger "
+            "executions, and this view's predicate could not be located to guard it. Write it as a "
+            "correlated [NOT] EXISTS (SELECT 1 FROM ... WHERE ...) instead."
+        )
+
+    def render(first: int, last: int) -> str:
+        """Tokens ``first..last`` with every predicate inside them guarded."""
+        out: List[str] = []
+        cursor = toks[first].start
+        inside = [p for p in predicates if first <= p.first and p.close <= last]
+        for p in sorted(inside, key=lambda p: (p.first, -p.close)):
+            if toks[p.first].start < cursor:
+                continue  # nested in the predicate just rendered
+            out.append(sql[cursor : toks[p.first].start])
+            out.append(guard(p))
+            cursor = toks[p.close].end + 1
+        out.append(sql[cursor : toks[last].end + 1])
+        return "".join(out)
+
+    def row_items(p: _Predicate) -> List[str]:
+        """The left side's values: the members of a row ``(a, b)`` / ``ROW(a, b)``, else itself."""
+        lhs = p.node.this
+        while isinstance(lhs, sqlglot_exp.Paren):
+            lhs = lhs.this
+        if not (isinstance(lhs, sqlglot_exp.Tuple) or (isinstance(lhs, sqlglot_exp.Anonymous) and lhs.name.upper() == "ROW")):
+            return [render(p.first, p.op - 1)]
+        for open_ in range(p.first, p.op):
+            if open_ not in close_of:
+                continue
+            cuts, depth = [open_], 0
+            for i in range(open_ + 1, close_of[open_]):
+                depth += {SQLGlotTokenType.L_PAREN: 1, SQLGlotTokenType.R_PAREN: -1}.get(toks[i].token_type, 0)
+                if depth == 0 and toks[i].token_type == SQLGlotTokenType.COMMA:
+                    cuts.append(i)
+            if len(cuts) > 1:
+                cuts.append(close_of[open_])
+                return [render(a + 1, b - 1) for a, b in zip(cuts, cuts[1:])]
+        raise AssertionError(f"row value without members: {sql[toks[p.first].start : toks[p.op - 1].end + 1]!r}")
+
+    def guard(p: _Predicate) -> str:
+        all_null = " AND ".join(f"({item}) IS NULL" for item in row_items(p))
+        subquery = render(p.open, p.close)
+        predicate = render(p.first, p.op - 1) + sql[toks[p.op - 1].end + 1 : toks[p.open].start] + subquery
+        return (
+            f"(CASE WHEN {all_null} THEN IF(EXISTS {subquery}, NULL, {int(p.true_when_empty)}) "
+            f"ELSE {predicate} END)"
+        )
+
+    return render(0, len(toks) - 1)
 
 
 class MySQLDialectMixin(MixinHost):
@@ -268,72 +456,3 @@ class MySQLDialectMixin(MixinHost):
                 "own top-level column of a single-query view. Window VAR/STDDEV are not supported on "
                 "MariaDB, whatever the argument type."
             )
-
-
-    def _rewrite_mysql_not_in_subquery(self, sql: str) -> str:
-        toks = sqlglot.tokenize(sql, read="mysql")
-        n = len(toks)
-        outer_tbl = ""
-        for i, t in enumerate(toks):
-            if t.token_type == SQLGlotTokenType.FROM and i + 1 < n:
-                outer_tbl = toks[i + 1].text
-                if i + 2 < n and toks[i + 2].token_type == SQLGlotTokenType.VAR and toks[i + 2].text.upper() != "WHERE":
-                    outer_tbl = toks[i + 2].text
-                break
-        i = 0
-        while i < n - 4:
-            if (
-                toks[i + 1].token_type == SQLGlotTokenType.NOT
-                and toks[i + 2].token_type == SQLGlotTokenType.IN
-                and toks[i + 3].token_type == SQLGlotTokenType.L_PAREN
-                and toks[i + 4].token_type == SQLGlotTokenType.SELECT
-            ):
-                start_i = i
-                if i >= 2 and toks[i - 1].token_type == SQLGlotTokenType.DOT:
-                    start_i = i - 2
-                    lhs = f"{toks[i - 2].text}.{toks[i].text}"
-                else:
-                    lhs = toks[i].text
-                depth = 0
-                rp_idx = -1
-                for j in range(i + 3, n):
-                    if toks[j].token_type == SQLGlotTokenType.L_PAREN:
-                        depth += 1
-                    elif toks[j].token_type == SQLGlotTokenType.R_PAREN:
-                        depth -= 1
-                        if depth == 0:
-                            rp_idx = j
-                            break
-                if rp_idx != -1:
-                    inner_sql = sql[toks[i + 3].end + 1 : toks[rp_idx].start].strip()
-                    try:
-                        sub_ast = parse_sql_ast(inner_sql, dialect=Dialect.MYSQL)
-                    except sqlglot.errors.SqlglotError:
-                        sub_ast = None
-                    from_node = (
-                        (sub_ast.args.get("from_") or sub_ast.args.get("from"))
-                        if isinstance(sub_ast, sqlglot_exp.Select)
-                        else None
-                    )
-                    if isinstance(sub_ast, sqlglot_exp.Select) and from_node:
-                        in_from = from_node.this
-                        in_tbl = in_from.name
-                        in_alias = in_from.alias or "__mv_not_in"
-                        rhs_col = sub_ast.expressions[0].name if sub_ast.expressions else "id"
-                        w_node = sub_ast.args.get("where")
-                        in_w = w_node.this.sql("mysql").strip() if w_node and w_node.this else ""
-                        lhs_q = lhs if "." in lhs else f"{outer_tbl}.{lhs}"
-                        rhs_q = f"{in_alias}.{rhs_col}"
-                        w_empty = f" WHERE ({in_w})" if in_w else ""
-                        w_corr = f" WHERE ({in_w}) AND ({rhs_q} IS NULL OR {rhs_q} = {lhs_q})" if in_w else f" WHERE ({rhs_q} IS NULL OR {rhs_q} = {lhs_q})"
-                        replacement = (
-                            f"(NOT EXISTS (SELECT 1 FROM {in_tbl} AS {in_alias}{w_empty}) "
-                            f"OR ({lhs_q} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {in_tbl} AS {in_alias}{w_corr})))"
-                        )
-                        sql = sql[: toks[start_i].start] + replacement + sql[toks[rp_idx].end + 1 :]
-                        toks = sqlglot.tokenize(sql, read="mysql")
-                        n = len(toks)
-                        i = 0
-                        continue
-            i += 1
-        return sql

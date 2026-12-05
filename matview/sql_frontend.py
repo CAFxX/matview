@@ -3586,6 +3586,40 @@ def _is_materialized_view_create(stmt_ast: sqlglot_exp.Create) -> bool:
     return False
 
 
+def _spell_sqlite_in_relation(sql: str, dialect: Dialect) -> str:
+    """SQLite reads ``x [NOT] IN name`` -- a table, view, CTE or table-valued
+    function call -- as ``x [NOT] IN (SELECT * FROM name)``. Spell it that way,
+    so that every reader of the view text (relation discovery, plain-view
+    inlining, maintenance routing) sees the relation it reads."""
+    if dialect != Dialect.SQLITE:
+        return sql
+    toks = _tokenize_sql(sql, read="sqlite")
+    out: List[str] = []
+    cursor = 0
+    for i, tok in enumerate(toks[:-1]):
+        if tok.token_type != SQLGlotTokenType.IN or tok.start < cursor or toks[i + 1].token_type == SQLGlotTokenType.L_PAREN:
+            continue
+        last = i + 1
+        if last + 2 < len(toks) and toks[last + 1].token_type == SQLGlotTokenType.DOT:
+            last += 2
+        # A string literal names a relation here; FROM needs it as an identifier.
+        name = ".".join(
+            '"' + t.text.replace('"', '""') + '"' if t.token_type == SQLGlotTokenType.STRING else sql[t.start : t.end + 1]
+            for t in toks[i + 1 : last + 1 : 2]
+        )
+        if last + 1 < len(toks) and toks[last + 1].token_type == SQLGlotTokenType.L_PAREN:
+            end, depth = last + 1, 1
+            while depth and end + 1 < len(toks):
+                end += 1
+                depth += {SQLGlotTokenType.L_PAREN: 1, SQLGlotTokenType.R_PAREN: -1}.get(toks[end].token_type, 0)
+            name += _spell_sqlite_in_relation(sql[toks[last + 1].start : toks[end].end + 1], dialect)
+            last = end
+        out += [sql[cursor : toks[i + 1].start], f"(SELECT * FROM {name})"]
+        cursor = toks[last].end + 1
+    out.append(sql[cursor:])
+    return "".join(out)
+
+
 def parse_plain_views(
     schema_sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -3832,7 +3866,7 @@ def inline_plain_views(
         cleaned = _strip_sql_comments(def_sql, dialect=dialect).strip().rstrip(";").strip()
         _refuse_pg_join_using_alias(cleaned, dialect)
         try:
-            ast = parse_sql_ast(cleaned, dialect=dialect).copy()
+            ast = parse_sql_ast(_spell_sqlite_in_relation(cleaned, dialect), dialect=dialect).copy()
         except sqlglot.errors.SqlglotError as exc:
             raise ValueError(f"Unable to parse plain SQL view {view_name!r}: {def_sql!r}") from exc
         view_cols: List[str] = []
@@ -4028,9 +4062,9 @@ def _parse_single_create_view_stmt(
 
     sg_d = _sqlglot_dialect(dialect)
     as_tok = _find_top_level_token(clean, (SQLGlotTokenType.ALIAS,), dialect=dialect)
-    raw_select = clean[as_tok.end + 1 :].strip() if as_tok is not None else query_ast.sql(sg_d).strip()
+    user_select = clean[as_tok.end + 1 :].strip() if as_tok is not None else query_ast.sql(sg_d).strip()
 
-    original_select: Optional[str] = None
+    raw_select = _spell_sqlite_in_relation(user_select, dialect)
     ref_plain_views: Tuple[Tuple[str, str], ...] = ()
     if plain_views:
         inlined_select, ref_plain_views = inline_plain_views(
@@ -4042,9 +4076,11 @@ def _parse_single_create_view_stmt(
             schemas=schemas,
         )
         if ref_plain_views:
-            original_select = raw_select
             raw_select = inlined_select
-            query_ast = parse_sql_ast(raw_select, dialect=dialect)
+    original_select: Optional[str] = None
+    if raw_select != user_select:
+        original_select = user_select
+        query_ast = parse_sql_ast(raw_select, dialect=dialect)
 
     cte_names, main_select_body, has_cte = _extract_cte_names_and_strip_with(raw_select, dialect=dialect)
 

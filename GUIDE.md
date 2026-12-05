@@ -560,13 +560,16 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   results to them). Some exact shapes are refused conservatively too (`SELECT
   DISTINCT`, `ORDER BY ... LIMIT`, a parenthesized `(VARIANCE(x))`). Cast the
   argument to `DOUBLE` to keep such shapes.
+- On MariaDB, an `IN`/`ANY`/`ALL` subquery predicate over grouped or windowed
+  rows whose left side is computed (the server answers it wrongly). Compute the
+  left side in a derived table and test it outside.
 - An engine limitation: the view or the engine has a known limitation that
   would break the guarantee (`WARNING: Refusing to create materialized view
   ...`). Each limitation has a code:
 
 | Code | Raised when | Why |
 | --- | --- | --- |
-| `NONDETERMINISTIC_EXPR` | The view uses `RANDOM()`, `NOW()`, `CURRENT_TIMESTAMP`, `UUID()` and similar. | The value would be frozen at write time. |
+| `NONDETERMINISTIC_EXPR` | The view uses `RANDOM()`, `NOW()`, `CURRENT_TIMESTAMP`, `UUID()` and similar; on SQLite also `changes()`, `total_changes()`, `last_insert_rowid()`, `randomblob()`, and date functions that read the clock (`date()`, `datetime('now')`). | The value would be frozen at write time, or belongs to the calling connection. |
 | `MYSQL_NO_TRUNCATE_TRIGGER` | Every view on MySQL/MariaDB. | `TRUNCATE TABLE` bypasses triggers there. |
 | `MYSQL_FK_CASCADE_NO_TRIGGER` | A source table on MySQL/MariaDB has `ON DELETE`/`ON UPDATE` cascading foreign keys. | InnoDB cascades do not fire triggers. |
 | `SQLITE_VERSION_NO_WINDOW_FUNC`, `MYSQL_VERSION_NO_WINDOW_FUNC` | Window functions on an engine version without them. | The query cannot run there. |
