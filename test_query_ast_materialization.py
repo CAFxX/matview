@@ -27,6 +27,7 @@ from matview_sync import (
     generate_materialized_view,
     parse_engine_version,
 )
+from matview.sql_frontend import _spell_sqlite_in_relation
 from test_matview_sync import (
     DifferentialSQLFuzzer,
     NumericTolerance,
@@ -1004,6 +1005,7 @@ class MembershipPredicateTests(unittest.TestCase):
             "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)": 1,
             "SELECT x.id FROM x WHERE NOT (x.g IN (SELECT v.g FROM v))": 1,
             "SELECT x.id, x.g IN (SELECT v.g FROM v) AS f FROM x WHERE x.g NOT IN (SELECT v.g FROM v)": 2,
+            "SELECT x.id, x.g IN (1, 2) AS a, x.g IN (SELECT v.g FROM v) AS b FROM x": 1,
         }
         for sql, guards in views.items():
             for version, expected in (("mariadb-11.8", guards), ("mysql-8.4", 0)):
@@ -1041,6 +1043,18 @@ class MembershipPredicateTests(unittest.TestCase):
             with self.subTest(item=item), self.assertRaisesRegex(UnsupportedMaterializedViewError, remedy):
                 generate(item)
         generate(f"(SELECT MAX(v.g) FROM v) IN {subquery}")  # the subquery's own aggregate
+
+    def test_sqlite_in_relation_spellings(self) -> None:
+        """The spellings this SQLite build cannot run: table-valued functions of one column."""
+        spelled = {
+            "SELECT g IN series(1, (2)) FROM t": "SELECT g IN (SELECT * FROM series(1, (2))) FROM t",
+            "SELECT g NOT IN main.f((SELECT x IN s1), 2) FROM t":
+                "SELECT g NOT IN (SELECT * FROM main.f((SELECT x IN (SELECT * FROM s1)), 2)) FROM t",
+            "SELECT 'a IN s1', g IN (1) FROM t -- g IN s1": "SELECT 'a IN s1', g IN (1) FROM t -- g IN s1",
+        }
+        for written, read in spelled.items():
+            self.assertEqual(_spell_sqlite_in_relation(written, Dialect.SQLITE), read, written)
+        self.assertEqual(_spell_sqlite_in_relation("SELECT g IN s1", Dialect.POSTGRES), "SELECT g IN s1")
 
     def test_sqlite_in_table_keeps_the_rewrite_remedies(self) -> None:
         def remedies(where: str) -> str:
