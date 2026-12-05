@@ -249,7 +249,9 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
         "changes()", "total_changes()", "last_insert_rowid()", '"changes"()', "CHANGES ()",
         "random()", "[random]()", "randomblob(2)",
         "date()", "time('NOW')", "datetime('now', '+1 day')", "julianday()", "unixepoch('now')",
-        "strftime('%s')", "strftime('%s', 'now')", "timediff('now', v)",
+        "strftime('%s')", "strftime('%s', 'now')", "timediff('now', v)", "timediff(v, 'NOW')",
+        "unixepoch('subsec')", "julianday('SubSecond')", "strftime('%s', 'subsec')",
+        "date(('now'))", "datetime(((+'now')) COLLATE nocase)",
     )
     POSITIONS = (
         "SELECT id, {c} AS a FROM t",
@@ -287,6 +289,7 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
         views = (
             "SELECT id, date(v, 'unixepoch') AS d, time(v) AS tm, strftime('%Y', v, 'unixepoch') AS y FROM t",
             "SELECT id, datetime(v, 'unixepoch') AS d, julianday(v) AS j, changes FROM t",
+            "SELECT id, datetime(v, 'unixepoch', 'subsec') AS d, date(v || 'now') AS e, strftime('now', v) AS f FROM t",
             "SELECT id, 'changes() now' AS s FROM t",
             "WITH changes(a) AS (SELECT v FROM t) SELECT a FROM changes",
         )
