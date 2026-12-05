@@ -678,7 +678,10 @@ _MEMBERSHIP_ROW_SUBQUERIES = {
 }
 # SQLite's `IN name`: a table, a quoted/qualified spelling of it, a plain view.
 _MEMBERSHIP_RELATIONS = {"table": "s1", "quoted": '"s1"', "qualified": "main.s1", "string": "'s1'", "view": "pv"}
-_MEMBERSHIP_LHS = ("x.g", "x.w + x.g", "COALESCE(x.g, x.w)", "(x.g)", "NULL")
+_MEMBERSHIP_UNCORRELATED_LHS = "(SELECT MAX(u.g) FROM u)"
+_MEMBERSHIP_INPUT_LHS = ("x.g", "x.w + x.g", "COALESCE(x.g, x.w)", "(x.g)", "NULL")
+# Aggregates in subqueries: not inside the projection of an aggregated view.
+_MEMBERSHIP_LHS = _MEMBERSHIP_INPUT_LHS + ("(SELECT MAX(u.g) FROM u WHERE u.id <= x.id)", _MEMBERSHIP_UNCORRELATED_LHS)
 _MEMBERSHIP_ROW_LHS = ("(x.g, x.w)", "(x.g, NULL)", "(x.g, x.id)")
 # Left sides over the rows of `GROUP BY x.w`, and of a single global group.
 _MEMBERSHIP_GROUP_LHS = {
@@ -761,6 +764,14 @@ _MEMBERSHIP_REGRESSIONS = (
      "GROUP BY d.f", False),
     # Group-scoped delta could not name an unaliased expression.
     ("SELECT x.w, COUNT(*) FROM x WHERE x.g IN (SELECT v.g FROM v) GROUP BY x.w", False),
+    # MariaDB: the value of an uncorrelated scalar left side was kept; derived tables are the remedy.
+    ("SELECT x.id, (SELECT MAX(u.g) FROM u) IN (SELECT v.g FROM v) AS f FROM x", True),
+    ("SELECT x.id, d.m NOT IN (SELECT v.g FROM v) AS f FROM x CROSS JOIN (SELECT (SELECT MAX(u.g) FROM u) AS m) AS d", False),
+    ("SELECT x.id, d.m IN (SELECT v.g FROM v) AS f FROM x "
+     "CROSS JOIN (SELECT (SELECT u.g FROM u ORDER BY u.id LIMIT 1) AS m) AS d", False),
+    # A bare COUNT over the implicit group is answered correctly.
+    ("SELECT COUNT(*) IN (SELECT v.g FROM v) AS f, COUNT(x.g) NOT IN (SELECT v.g FROM v) AS h FROM x", False),
+    ("SELECT SUM(x.w) AS s FROM x HAVING COUNT(*) IN (SELECT v.g FROM v)", False),
 )
 # SQLite: writes to the relation of `IN name` were missed, also through plain views.
 _MEMBERSHIP_SQLITE_REGRESSIONS = (
@@ -771,6 +782,9 @@ _MEMBERSHIP_SQLITE_REGRESSIONS = (
     ("SELECT id FROM pin", False),
     ("SELECT x.w, COUNT(*) AS n FROM x WHERE x.g IN s1 GROUP BY x.w", False),
     ("SELECT x.id FROM x WHERE x.g IN s1 UNION SELECT v.g FROM v WHERE v.g NOT IN 's1'", False),
+    # The FROM of IS [NOT] DISTINCT FROM was taken as the end of the select list.
+    ("SELECT x.w, MAX(x.g) IS DISTINCT FROM 1 AS q FROM x WHERE x.g IN s1 GROUP BY x.w", False),
+    ("SELECT COUNT(*), MAX(x.g) IS NOT DISTINCT FROM 2 FROM x WHERE x.g IN s1 GROUP BY x.w", False),
 )
 
 
@@ -794,11 +808,19 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id, (x.g BETWEEN 0 AND 3) IN (SELECT v.g FROM v) AS f, x.g BETWEEN 0 AND (3 IN (SELECT v.g FROM v)) AS h, "
      "x.g LIKE ('1' NOT IN (SELECT v.g FROM v)) AS i, (x.g NOT BETWEEN 5 AND x.w) = ANY (SELECT v.g FROM v) AS j FROM x",
      False),
+    ("SELECT x.id, (x.g = x.w) < ALL (SELECT v.g FROM v) AS f, x.g = (x.w < ALL (SELECT v.g FROM v)) AS h, "
+     "x.g = x.w IN (SELECT v.g FROM v) AS i, x.g < x.w = ANY (SELECT v.g FROM v) AS j, "
+     "x.g REGEXP '1' = ANY (SELECT v.g FROM v) AS k FROM x", False),
+    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m > ALL (SELECT v.g FROM v)", False),
 )
 
 
 # Spellings only MariaDB's grammar accepts.
-_MEMBERSHIP_MARIADB_SYNTAX = (("SELECT x.id, x.g IN (SELECT v.g FROM v) IN (SELECT u.g FROM u) AS f FROM x", False),)
+_MEMBERSHIP_MARIADB_SYNTAX = (
+    ("SELECT x.id, x.g IN (SELECT v.g FROM v) IN (SELECT u.g FROM u) AS f FROM x", False),
+    ("SELECT x.id, x.g LIKE '1' IN (SELECT v.g FROM v) AS f, x.g NOT LIKE x.w IN (SELECT v.g FROM v) AS h, "
+     "x.g REGEXP '1' IN (SELECT v.g FROM v) AS i FROM x", False),
+)
 
 
 def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[str, bool]], Set[str]]:
@@ -830,7 +852,10 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
             if sqlite and deal("row_target", ("subquery", "relation")) == "relation":
                 return f"{lhs} {operator} s2"
             return f"{lhs} {operator} ({_MEMBERSHIP_ROW_SUBQUERIES[deal('row_sub', list(_MEMBERSHIP_ROW_SUBQUERIES))]})"
-        lhs = deal(f"{grouping}_lhs", _MEMBERSHIP_GROUP_LHS[grouping][0]) if grouping else deal("lhs", _MEMBERSHIP_LHS)
+        if grouping:
+            lhs = deal(f"{grouping}_lhs", _MEMBERSHIP_GROUP_LHS[grouping][0])
+        else:
+            lhs = deal("input_lhs", _MEMBERSHIP_INPUT_LHS) if groupable else deal("lhs", _MEMBERSHIP_LHS)
         if shape == "relation":
             return f"{lhs} {operator} {_MEMBERSHIP_RELATIONS[deal('relation', list(_MEMBERSHIP_RELATIONS))]}"
         # An aggregate inside a subquery of an aggregated projection is an explicit refusal.
@@ -846,11 +871,13 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
         template = _MEMBERSHIP_CONTEXTS[context]
         if "{a}" not in template:
             rows = predicate(None, groupable="{r}" in template)
-            views.append((template.format(p=rows, r=rows), False))
+            # MariaDB also refuses an uncorrelated scalar left side.
+            views.append((template.format(p=rows, r=rows), rows.startswith(_MEMBERSHIP_UNCORRELATED_LHS)))
             continue
         p = predicate("global" if context == "global" else "grouped")
-        # MariaDB refuses an aggregate left side.
-        views.append((template.format(a=p), p.lstrip("(").startswith(_MEMBERSHIP_AGGREGATE_CALLS)))
+        # MariaDB refuses an aggregate left side, except a bare COUNT over the implicit group.
+        refused = p.lstrip("(").startswith(_MEMBERSHIP_AGGREGATE_CALLS) and not (context == "global" and p.startswith("COUNT("))
+        views.append((template.format(a=p), refused))
     return views, used
 
 
@@ -1027,7 +1054,12 @@ class MembershipPredicateTests(unittest.TestCase):
             f"x.g BETWEEN 0 AND 3 IN {subquery}": "Parenthesize",
             f"x.g NOT BETWEEN 5 AND x.id NOT IN {subquery}": "Parenthesize",
             f"x.g LIKE '1' NOT IN {subquery}": "Parenthesize",
-            f"(x.g) REGEXP '1' = ANY {subquery}": "Parenthesize",
+            f"x.g = x.id < ALL {subquery}": "Parenthesize",
+            f"x.g <=> x.id >= ANY {subquery}": "Parenthesize",
+            f"x.g <> x.id + 1 <= SOME {subquery}": "Parenthesize",
+            f"(SELECT MAX(v.g) FROM v) IN {subquery}": "derived table",
+            f"((SELECT v.g FROM v ORDER BY v.id LIMIT 1)) > ALL {subquery}": "derived table",
+            f"COUNT(*) + 1 IN {subquery}": "derived table",
             f"JSON_ARRAYAGG(x.g) IN {subquery}": "derived table",
             f"(SELECT SUM(x.g)) IN {subquery}": "derived table",
             nested: "nested more than 6 deep",
@@ -1042,7 +1074,15 @@ class MembershipPredicateTests(unittest.TestCase):
         for item, remedy in refused.items():
             with self.subTest(item=item), self.assertRaisesRegex(UnsupportedMaterializedViewError, remedy):
                 generate(item)
-        generate(f"(SELECT MAX(v.g) FROM v) IN {subquery}")  # the subquery's own aggregate
+        for item in (
+            f"(SELECT MAX(v.g) FROM v WHERE v.id = x.id) IN {subquery}",  # correlated, with its own aggregate
+            f"COUNT(*) IN {subquery}",
+            f"x.g = x.id IN {subquery}",
+            f"x.g < x.id = ANY {subquery}",
+            f"x.g LIKE '1' IN {subquery}",
+        ):
+            with self.subTest(item=item):
+                generate(item)
 
     def test_sqlite_in_relation_spellings(self) -> None:
         """The spellings this SQLite build cannot run: table-valued functions of one column."""
