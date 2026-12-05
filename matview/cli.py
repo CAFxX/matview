@@ -535,6 +535,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if args.engine_version
                     else detect_engine_version(live_conn, hint_dialect=args.dialect or conn_d)
                 )
+                # The connection is the CLI's own: end the read transaction
+                # version detection opened (PostgreSQL), so that generation
+                # finds it idle and may read the engine's result types.
+                live_conn.rollback()
             except BaseException:
                 live_conn.close()
                 raise

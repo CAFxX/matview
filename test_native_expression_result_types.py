@@ -1103,6 +1103,53 @@ _NEVER_REFUSED_OPS = frozenset({
 })
 
 
+class CliGenerateReadsEngineTypesTest(unittest.TestCase):
+    """The CLI's `generate --db` connection may run the result-type probe
+    (MySQL/MariaDB: autocommit on; nothing left open by version detection):
+    a column only the engine can type (a user function's return type) is
+    generated with that type instead of being refused."""
+
+    def test_generate_db_types_user_function_column(self) -> None:
+        import contextlib
+        import io
+
+        from matview.cli import main
+
+        engines = _native_engines()
+        if not engines:
+            self.skipTest("set POSTGRES_DSN and/or MYSQL_DSN")
+        for engine, dsn in engines:
+            with self.subTest(engine=engine.value):
+                tag = uuid.uuid4().hex[:8]
+                t, fn = f"cg_{tag}", f"cgf_{tag}"
+                conn = _connect(engine, dsn)
+                if engine == Dialect.POSTGRES:
+                    ddl = (f"CREATE TABLE {t} (id int PRIMARY KEY, v int)",
+                           f"CREATE FUNCTION {fn}(x int) RETURNS bigint IMMUTABLE LANGUAGE sql AS 'select x::bigint'")
+                    want, drops = "BIGINT", (f"DROP TABLE {t}", f"DROP FUNCTION {fn}")
+                else:
+                    ddl = (f"CREATE TABLE {t} (id INT PRIMARY KEY, v INT)",
+                           f"CREATE FUNCTION {fn}(x INT) RETURNS VARCHAR(7) DETERMINISTIC NO SQL RETURN LEFT(x, 7)")
+                    want, drops = "VARCHAR(7)", (f"DROP TABLE {t}", f"DROP FUNCTION {fn}")
+                for s in ddl:
+                    _q(conn, s)
+                conn.commit()
+                try:
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                        code = main([
+                            "--db", dsn, "--view", f"CREATE VIEW v_{tag} AS SELECT id, {fn}(v) AS y FROM {t};",
+                            *(["--accept-limitation", "MYSQL_NO_TRUNCATE_TRIGGER"] if engine == Dialect.MYSQL else []),
+                        ])
+                    self.assertEqual(code, 0)
+                    self.assertIn(want, out.getvalue().upper())
+                finally:
+                    for s in drops:
+                        _q(conn, s)
+                    conn.commit()
+                    conn.close()
+
+
 class CallerTransactionPreservationTest(unittest.TestCase):
     """Property, exhaustive over (caller connection state) x (operation): a
     manager operation that is a read, a no-op or a refusal leaves the
