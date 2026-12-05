@@ -704,16 +704,18 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
         )
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_join.initial_populate_sqls))
 
-        # JOIN with EXISTS subquery in ON clause locks the inner EXISTS subquery too
+        # JOIN with EXISTS subquery in ON clause: writes to its table are maintained,
+        # and the inner EXISTS subquery is locked too
         p_join_on_subq = self._compile(
             join_ddl + "CREATE TABLE bl (id BIGINT PRIMARY KEY);",
             "CREATE VIEW v_jons AS SELECT a.grp, AVG(b.amt) AS av "
             "FROM t1 a JOIN t2 b ON b.t1_id = a.id AND EXISTS (SELECT 1 FROM bl WHERE bl.id = a.id) GROUP BY a.grp;",
             dialect=Dialect.MYSQL,
         )
+        self.assertEqual(sum("__bl_" in name for name in p_join_on_subq.trigger_names), 3, p_join_on_subq.trigger_names)
         self.assertRegex(
             "\n".join(p_join_on_subq.trigger_ddls),
-            r"EXISTS \(SELECT 1 FROM bl WHERE bl\.id = __mv_j_0\.id LOCK IN SHARE MODE\)",
+            r"EXISTS \(SELECT 1 FROM bl WHERE bl\.id = a\.id LOCK IN SHARE MODE\)",
         )
 
         # 4. Tier 3 atomic_query_sync (full refresh including top-level UNION ALL ORDER BY LIMIT)
