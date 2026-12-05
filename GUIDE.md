@@ -561,10 +561,12 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   DISTINCT`, `ORDER BY ... LIMIT`, a parenthesized `(VARIANCE(x))`). Cast the
   argument to `DOUBLE` to keep such shapes.
 - On MariaDB, an `IN`/`ANY`/`ALL` subquery predicate whose left side is an
-  aggregate or window result (the server answers it wrongly; compute it in a
-  derived table and test it outside), or an unparenthesized `BETWEEN`, `LIKE`
-  or `REGEXP` (the server binds them differently; add parentheses), and guarded
-  predicates nested more than six deep.
+  aggregate or window result (other than a bare `COUNT` without `GROUP BY`) or
+  an uncorrelated scalar subquery (the server answers it wrongly; compute it in
+  a derived table and test it outside); one the server binds differently from
+  what it looks like (`BETWEEN` before it, `LIKE`/`REGEXP` before `NOT IN`, `=`
+  or `<>` before `< ALL` and the like; add parentheses); and guarded predicates
+  nested more than six deep.
 - An engine limitation: the view or the engine has a known limitation that
   would break the guarantee (`WARNING: Refusing to create materialized view
   ...`). Each limitation has a code:

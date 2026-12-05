@@ -1221,12 +1221,15 @@ def _find_top_level_token(
     target_types: Sequence[SQLGlotTokenType],
     dialect: Dialect = Dialect.SQLITE,
 ) -> Optional[Any]:
-    """Finds the first top-level (depth == 0) `sqlglot` token matching `target_types`."""
+    """Finds the first top-level (depth == 0) `sqlglot` token matching `target_types`.
+    The ``FROM`` of ``IS [NOT] DISTINCT FROM`` opens no clause and never matches."""
     toks = _tokenize_sql(sql, read=_sqlglot_dialect(dialect))
     depth = 0
     bracket_depth = 0
     target_set = set(target_types)
-    for tk in toks:
+    for i, tk in enumerate(toks):
+        if tk.token_type == SQLGlotTokenType.FROM and i and toks[i - 1].token_type == SQLGlotTokenType.DISTINCT:
+            continue
         if tk.token_type == SQLGlotTokenType.L_PAREN:
             depth += 1
         elif tk.token_type == SQLGlotTokenType.R_PAREN and depth > 0:

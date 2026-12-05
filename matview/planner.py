@@ -207,7 +207,10 @@ class PlannerMixin(MixinHost):
         m_nd = _first_nondeterministic_call(self.view.raw_select_sql, self.dialect)
         if m_nd:
             mitigation = "Pass timestamps or random values as explicit columns on the base table."
-            if m_nd.split("(")[0].strip(' "`[]').upper() in _SQLITE_CONNECTION_STATE_CALLS:
+            called = m_nd.split("(")[0].strip(' "`[]').upper()
+            if self.dialect == Dialect.SQLITE and called in _SQLITE_CLOCK_CALLS:
+                mitigation += ' A column called "now" must be qualified: SQLite may read the bare quoted word as the clock.'
+            if called in _SQLITE_CONNECTION_STATE_CALLS:
                 mitigation = (
                     f"'{m_nd})' reports the state of whichever connection calls it: have the writer store the "
                     f"value in a column of the base table and select that column."
@@ -5193,7 +5196,7 @@ def _is_bare_word_token(tok: Any) -> bool:
     return tok.token_type != SQLGlotTokenType.IDENTIFIER and _is_word_or_ident_token(tok)
 
 
-def _sqlite_nondeterministic_call(name: str, toks: Sequence[Any]) -> bool:
+def _sqlite_nondeterministic_call(name: str, sql: str, toks: Sequence[Any]) -> bool:
     """Whether calling SQLite's ``name`` with the tokens after its ``(`` is non-deterministic."""
     if name in _SQLITE_CONNECTION_STATE_CALLS:
         return bool(toks) and toks[0].token_type == SQLGlotTokenType.R_PAREN
@@ -5213,10 +5216,10 @@ def _sqlite_nondeterministic_call(name: str, toks: Sequence[Any]) -> bool:
             args[-1].append(tok)
     first = 1 if name == "STRFTIME" else 0
     time_values = [a for a in args[first : first + (2 if name == "TIMEDIFF" else 1)] if a]
-    return not time_values or any(_is_sqlite_now_literal(a) for a in time_values)
+    return not time_values or any(_is_sqlite_now_literal(sql, a) for a in time_values)
 
 
-def _is_sqlite_now_literal(toks: Sequence[Any]) -> bool:
+def _is_sqlite_now_literal(sql: str, toks: Sequence[Any]) -> bool:
     """Whether a time-value argument is a literal that reads the clock, also
     behind parentheses, a unary ``+`` or ``COLLATE``."""
     while len(toks) > 1:
@@ -5228,8 +5231,16 @@ def _is_sqlite_now_literal(toks: Sequence[Any]) -> bool:
             toks = toks[:-2]
         else:
             return False
+    if not toks:
+        return False
+    tok = toks[0]
+    value, opening = tok.text, sql[tok.start]
+    if tok.token_type == SQLGlotTokenType.HEX_STRING and opening in "xX":  # a blob is read as its text
+        value = bytes.fromhex(value).decode("latin-1")
+    elif tok.token_type != SQLGlotTokenType.STRING and opening != '"':
+        return False  # SQLite reads a double-quoted word that names no column as a string
     # A subsecond modifier in the time value's place means "now".
-    return bool(toks) and toks[0].token_type == SQLGlotTokenType.STRING and toks[0].text.lower() in _SQLITE_NOW_VALUES
+    return value.lower() in _SQLITE_NOW_VALUES
 
 
 def _first_nondeterministic_call(sql: str, dialect: Dialect) -> Optional[str]:
@@ -5246,7 +5257,7 @@ def _first_nondeterministic_call(sql: str, dialect: Dialect) -> Optional[str]:
         called = idx + 1 < len(toks) and toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN
         word = tok.text.upper()
         if called and dialect == Dialect.SQLITE and _is_word_or_ident_token(tok):
-            if _sqlite_nondeterministic_call(word, toks[idx + 2 :]):
+            if _sqlite_nondeterministic_call(word, sql, toks[idx + 2 :]):
                 return sql[tok.start : toks[idx + 1].end + 1]
         if not _is_bare_word_token(tok):
             continue

@@ -251,7 +251,7 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
         "date()", "time('NOW')", "datetime('now', '+1 day')", "julianday()", "unixepoch('now')",
         "strftime('%s')", "strftime('%s', 'now')", "timediff('now', v)", "timediff(v, 'NOW')",
         "unixepoch('subsec')", "julianday('SubSecond')", "strftime('%s', 'subsec')",
-        "date(('now'))", "datetime(((+'now')) COLLATE nocase)",
+        "date(('now'))", "datetime(((+'now')) COLLATE nocase)", 'date("NOW")', "time(x'6e6f77')", "date(X'4E4F57')",
     )
     POSITIONS = (
         "SELECT id, {c} AS a FROM t",
@@ -267,6 +267,7 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, changes INTEGER)")
         conn.execute(f"CREATE VIEW pv_state AS SELECT id, {call} AS a FROM t")
+        conn.execute('CREATE TABLE w (k INTEGER PRIMARY KEY, "now" INTEGER)')
         conn.execute("INSERT INTO t VALUES (1, 0, 5), (2, 86400, NULL)")
         conn.commit()
         return conn
@@ -291,6 +292,8 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
             "SELECT id, datetime(v, 'unixepoch') AS d, julianday(v) AS j, changes FROM t",
             "SELECT id, datetime(v, 'unixepoch', 'subsec') AS d, date(v || 'now') AS e, strftime('now', v) AS f FROM t",
             "SELECT id, 'changes() now' AS s FROM t",
+            """SELECT id, date("v", 'unixepoch') AS d, date(x'323032362d30312d3031') AS e FROM t""",
+            """SELECT k, date(w."now", 'unixepoch') AS d FROM w""",
             "WITH changes(a) AS (SELECT v FROM t) SELECT a FROM changes",
         )
         conn = self._conn()
