@@ -24,6 +24,7 @@ from .diagnostics import (
     emit as emit_diagnostics,
     exact_fallback_message,
 )
+from .mysql_index_keys import prefix_unindexable_index_ddls, unrepresentable_unique_key
 from .scope_resolver import (
     BASE,
     CONFLICT,
@@ -103,6 +104,7 @@ from .sql_frontend import (
 # Diagnostic code of the HAVING scalar-subquery-aggregate fallback.
 HAVING_SUBQUERY_AGGREGATE_FALLBACK = "HAVING_SUBQUERY_AGGREGATE_FALLBACK"
 COLLATION_KEY_FALLBACK = "COLLATION_KEY_FALLBACK"
+MYSQL_UNINDEXABLE_KEY_FULL_REFRESH = "MYSQL_UNINDEXABLE_KEY_FULL_REFRESH"
 SQLITE_FK_CASCADE_JOIN_FULL_REFRESH = "SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"
 
 # SQLite FK referential actions (as recorded in TableSchema.fk_cascade_edges):
@@ -3417,14 +3419,6 @@ class PlannerMixin(MixinHost):
                         f"does not reference any view column. Available view columns: {exposed}"
                     )
 
-    def _indexed_column_names_lower(self, auto_group_cols: Sequence[str] = ()) -> Set[str]:
-        out: Set[str] = {c.lower() for c in auto_group_cols}
-        for idx_spec in self.user_indexes:
-            for col_spec in idx_spec.columns:
-                base_c = self._extract_index_col_base_ident(col_spec)
-                out.add(base_c.lower())
-        return out
-
     def _build_aux_dist_index_ddls(
         self,
         aux_tbl: str,
@@ -5015,6 +5009,43 @@ class PlannerMixin(MixinHost):
                     "(in any case or quoting) would resolve to the changed row. Rename the alias."
                 )
 
+    def _mysql_unindexable_key_fallback_plan(self, reason: str) -> MaterializedViewPlan:
+        """The exact full refresh of the original query, announced, for a view
+        whose incremental strategy would key exactly-typed values that InnoDB
+        cannot hold in a unique key (see matview.mysql_index_keys)."""
+        if getattr(self.context, "strict", False):
+            raise StrictCompilationError(
+                f"View '{self.logical_view_name}' cannot be compiled with Tier 1 ALGEBRAIC_DELTA maintenance "
+                f"under strict=True: {reason}."
+            )
+        diag = Diagnostic(
+            code=MYSQL_UNINDEXABLE_KEY_FULL_REFRESH,
+            severity=DiagnosticSeverity.INFO,
+            view=self.logical_view_name,
+            strategy=Strategy.FULL_REFRESH,
+            columns=(),
+            expressions=(reason,),
+            message=exact_fallback_message(
+                Strategy.FULL_REFRESH,
+                f"incremental maintenance would key values InnoDB cannot index exactly: {reason}.",
+                "every write to a table the view reads recomputes the whole view from the original query "
+                "(O(table) once per changed row on MySQL and MariaDB).",
+                "key on a bounded type: CAST the DISTINCT/key expression to a VARCHAR/VARBINARY short enough "
+                "for a 3072-byte InnoDB key (for example CAST(x AS CHAR(255))), when that keeps every value.",
+            ),
+            details={"maintenance_strategy": MaintenanceStrategy.ATOMIC_QUERY_SYNC.value, "natural_strategy": self.strategy.value},
+        )
+        existing = tuple(getattr(self.context, "strategy_diagnostics", ()) or ())
+        fallback = self._with_context(
+            self.context.with_updates(
+                strategy=MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+                alg_mode="single",
+                strategy_diagnostics=(*existing, diag),
+            )
+        )
+        emit_diagnostics((diag,), self.context.silence_diagnostics)
+        return fallback._compile_single_plan()
+
     def _compile_single_plan(self) -> MaterializedViewPlan:
         self._refuse_trigger_record_aliases()
         if self.dialect == Dialect.POSTGRES and self.raw_view.raw_select_sql:
@@ -5062,8 +5093,26 @@ class PlannerMixin(MixinHost):
         else:
             raw = self._compile_tier3_atomic_sync()
         if self.dialect == Dialect.MYSQL:
+            key_reason = (
+                unrepresentable_unique_key([raw.backing_table_ddl, *raw.auxiliary_table_ddls], raw.index_ddls)
+                if self.strategy != MaintenanceStrategy.ATOMIC_QUERY_SYNC
+                else None
+            )
+            if key_reason is not None:
+                # The values the incremental strategy keys on (stored with their
+                # exact types) do not fit an InnoDB unique key; a prefix would
+                # merge distinct values. The full refresh keys nothing by value.
+                return self._mysql_unindexable_key_fallback_plan(key_reason)
             self._enforce_mariadb_statistical_exactness(raw.reader_view_ddl or "")
             self._enforce_mysql_minmax_typing()
+            idx_ddls, dropped_idx = prefix_unindexable_index_ddls(
+                [raw.backing_table_ddl, *raw.auxiliary_table_ddls], raw.index_ddls
+            )
+            raw = replace(
+                raw,
+                index_ddls=idx_ddls,
+                index_names=[n for n in raw.index_names if n not in dropped_idx],
+            )
         plan = self._finalize_plan_backfill(raw)
         diags = list(getattr(getattr(self, "_context", None), "strategy_diagnostics", ()) or ())
         if diags:

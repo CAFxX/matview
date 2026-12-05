@@ -25,6 +25,7 @@ consult a catalog and keeps the text-based classification.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from dataclasses import dataclass, replace
@@ -36,7 +37,8 @@ from sqlglot import exp as sqlglot_exp
 
 from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
-from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
+from .builtin_functions import MYSQL_BUILTIN_AGGREGATE_AND_WINDOW_FUNCTIONS, MYSQL_BUILTIN_SCALAR_FUNCTIONS
+from .connectivity import dbapi_transaction_state
 from .logical_ir import SelectItem, ViewSpec
 from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
 
@@ -154,30 +156,43 @@ def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, 
     Without the catalog matview can tell neither whether a call is an
     aggregate nor whether it is STABLE/VOLATILE, and maintenance (full refresh
     included) equals the live view only for IMMUTABLE calls, so the view is
-    refused explicitly (fail closed) rather than guessed. A failed SELECT
-    aborts the caller's PostgreSQL transaction, so the read runs in a
-    savepoint that is rolled back before the refusal is raised; autocommit
-    connections roll the failed statement back themselves.
+    refused explicitly (fail closed) rather than guessed (_pg_catalog_read).
     """
-    savepoint = f"__mv_pg_proc_{uuid.uuid4().hex[:12]}"
-    use_savepoint = not bool(getattr(conn, "autocommit", False))
+    try:
+        return _pg_catalog_read(conn, sql, (list(names),))
+    except Exception as exc:
+        raise UnsupportedMaterializedViewError(
+            f"cannot read pg_catalog.pg_proc for {', '.join(names)} ({str(exc).strip()}): without it "
+            f"matview cannot tell whether these calls are aggregates or scalar functions, nor whether "
+            f"they are IMMUTABLE, so it cannot guarantee that the materialized view equals the view. "
+            f"Grant SELECT on pg_catalog.pg_proc to this role and register again."
+        ) from exc
+
+
+def _pg_catalog_read(conn: Any, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
+    """Rows of a PostgreSQL catalog query; a failure is re-raised with the
+    connection's transaction as it was. A failed SELECT aborts the caller's
+    PostgreSQL transaction, so inside one the read runs in a savepoint that is
+    rolled back before the error propagates; autocommit connections roll the
+    failed statement back themselves, and on an idle connection the read
+    opens (and the failure aborts) only a transaction of its own. The
+    server's report decides, not the driver's: psycopg2 believes it is still
+    in the transaction a ``COMMIT`` statement ended, where a SAVEPOINT would
+    fail outside a transaction block."""
+    savepoint = f"__mv_pg_catalog_{uuid.uuid4().hex[:12]}"
+    use_savepoint = not bool(getattr(conn, "autocommit", False)) and dbapi_transaction_state(conn) is not False
     cur = conn.cursor()
     try:
         if use_savepoint:
             cur.execute(f"SAVEPOINT {savepoint}")
         try:
-            cur.execute(sql, (list(names),))
+            cur.execute(sql, tuple(params)) if params else cur.execute(sql)
             rows = [tuple(r) for r in cur.fetchall()]
-        except Exception as exc:
+        except Exception:
             if use_savepoint:
                 cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 cur.execute(f"RELEASE SAVEPOINT {savepoint}")
-            raise UnsupportedMaterializedViewError(
-                f"cannot read pg_catalog.pg_proc for {', '.join(names)} ({str(exc).strip()}): without it "
-                f"matview cannot tell whether these calls are aggregates or scalar functions, nor whether "
-                f"they are IMMUTABLE, so it cannot guarantee that the materialized view equals the view. "
-                f"Grant SELECT on pg_catalog.pg_proc to this role and register again."
-            ) from exc
+            raise
         if use_savepoint:
             cur.execute(f"RELEASE SAVEPOINT {savepoint}")
         return rows
@@ -431,10 +446,339 @@ def query_has_unmodelled_call(spec: ViewSpec, dialect: Dialect) -> bool:
     return node is not None and node.find(sqlglot_exp.Anonymous) is not None
 
 
+def probe_view_result_types(conn: Any, dialect: Dialect, spec: ViewSpec) -> ViewSpec:
+    """``spec`` typed by the server (attach_probed_result_types).
+
+    The probe creates a temporary view (PostgreSQL) or table and may set
+    session variables (MySQL/MariaDB), so the caller must have established
+    that it may run here: on a provably idle connection, in a transaction
+    matview owns, or right before the operation's own DDL (see
+    MaterializedViewManager._probe_permitted). On PostgreSQL a transaction
+    the probe itself opened is rolled back, and a probe that cannot run (a
+    read-only transaction, no TEMPORARY privilege) is refused with the remedy
+    instead of leaving the columns to the static model."""
+    if dialect != Dialect.POSTGRES:
+        return attach_probed_result_types(conn, dialect, spec)
+    opened = not getattr(conn, "autocommit", False) and dbapi_transaction_state(conn) is False
+    try:
+        _require_pg_probe_capability(conn)
+        return attach_probed_result_types(conn, dialect, spec)
+    finally:
+        if opened and dbapi_transaction_state(conn) is True:
+            conn.rollback()
+
+
+def _require_pg_probe_capability(conn: Any) -> None:
+    """Refuse, with the remedy, a probe PostgreSQL would reject. A server
+    that cannot answer the check (a PostgreSQL-compatible engine without
+    these functions) leaves the outcome to the probe itself."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT current_setting('transaction_read_only') = 'on', "
+            "has_database_privilege(current_database(), 'TEMPORARY'), current_database(), current_user"
+        )
+        row = cur.fetchone()
+    except Exception:  # every PostgreSQL server has these functions
+        return
+    finally:
+        close = getattr(cur, "close", None)
+        if close is not None:
+            close()
+    if row is None:
+        return
+    read_only, may_temp, database, user = row
+    if read_only:
+        from .manager import TransactionOwnershipError
+
+        raise TransactionOwnershipError(
+            "matview reads the stored column types of a materialized view from PostgreSQL itself, "
+            "through a temporary view, and this transaction is read-only. Run the operation in a "
+            "read-write transaction (SET default_transaction_read_only = off, or connect to a "
+            "writable server)."
+        )
+    if not may_temp:
+        raise UnsupportedMaterializedViewError(
+            f"matview reads the stored column types of a materialized view from PostgreSQL itself, "
+            f"through a temporary view, and role {user} may not create temporary objects in "
+            f"database {database}. GRANT TEMPORARY ON DATABASE {database} TO {user} and run the "
+            f"operation again."
+        )
+
+
+def attach_probed_result_types(conn: Any, dialect: Dialect, spec: ViewSpec) -> ViewSpec:
+    """``spec`` (and its UNION arms) with ``native_result_types`` set to what
+    the server reports for its query (see probe_ordered_result_types). Types
+    are matched to the select items by position when the counts agree (the
+    server names unaliased expressions differently, e.g. by the expression
+    text or ``?column?``, and case-distinct aliases collide by name), else by
+    name. SQLite has no static column types: unchanged."""
+    additional = tuple(attach_probed_result_types(conn, dialect, a) for a in spec.additional_views)
+    if additional != spec.additional_views:
+        spec = replace(spec, additional_views=additional)
+    if dialect == Dialect.SQLITE:
+        return spec
+    probed = probe_ordered_result_types(conn, dialect, spec.raw_select_sql)
+    if not probed:
+        # The whole query does not run on the server (e.g. a matview-portable
+        # aggregate such as TOTAL that the engine lacks): type each output
+        # column the server can evaluate on its own, keeping the query's
+        # FROM / WHERE / GROUP BY; the rest keep the static inference.
+        probed = _probe_items_separately(conn, dialect, spec.raw_select_sql)
+    if not probed:
+        return spec
+    items = list(spec.select_items)
+    if len(probed) == len(items) and len({it.alias for it in items}) == len(items):
+        pairs = [(it.alias, t) for it, (_, t) in zip(items, probed) if t is not None]
+    else:
+        pairs = [(n, t) for n, t in probed if t is not None]
+    return replace(spec, native_result_types=tuple(pairs))
+
+
+def result_types_record(spec: Any, fingerprint: Optional[str] = None) -> Dict[str, Any]:
+    """JSON record of the engine result types a view was compiled with (its
+    own and those of its UNION arms), stored with the catalog entry, with
+    the result_types_fingerprint they were read under (top level only)."""
+    record: Dict[str, Any] = {
+        "types": [[n, t] for n, t in getattr(spec, "native_result_types", ()) or ()],
+        "arms": [result_types_record(a) for a in getattr(spec, "additional_views", ()) or ()],
+    }
+    if fingerprint is not None:
+        record["fingerprint"] = fingerprint
+    return record
+
+
+# Clauses whose expressions never reach an output column: a function called
+# only there cannot change a result type.
+_NON_OUTPUT_ARGS = frozenset({"where", "group", "having", "order", "qualify", "on", "using", "limit", "offset", "partition_by"})
+_MYSQL_BUILTIN_FUNCTIONS = MYSQL_BUILTIN_SCALAR_FUNCTIONS | MYSQL_BUILTIN_AGGREGATE_AND_WINDOW_FUNCTIONS
+# PostgreSQL SQLSTATE classes of failures caused by the session or server
+# state rather than by the query: connection (08), transaction rollback (40),
+# insufficient resources (53), object not in prerequisite state such as lock
+# not available (55), operator intervention such as a statement timeout or a
+# cancel (57), system error (58), internal error (XX).
+_PG_ENVIRONMENT_ERROR_CLASSES = frozenset({"08", "40", "53", "55", "57", "58", "XX"})
+
+
+def output_function_calls(spec: ViewSpec, dialect: Dialect) -> List[str]:
+    """Upper-case names of the functions whose results can reach an output
+    column of the view's query: projections at any depth (derived tables,
+    CTEs, scalar subqueries, set-operation arms), never calls only inside
+    WHERE, JOIN ON, GROUP BY, HAVING, ORDER BY or a window's PARTITION BY.
+    A call sqlglot models (e.g. ``nvl``, ``median``) contributes every name
+    of its function class, since a user-defined function of that name may be
+    the one the engine calls. MySQL/MariaDB resolve an unqualified built-in
+    name (scalar, aggregate or window) before any stored function, so those
+    are left out there: a view calling only built-ins reads no routine
+    catalog (on MariaDB that read is of the non-transactional mysql.proc,
+    after which the caller's transaction refuses SAVEPOINT, error 1178)."""
+    names: Set[str] = set()
+    for sql in (spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views)):
+        tree = _parse(sql, dialect)
+        if tree is None:
+            continue
+        for call in tree.find_all(sqlglot_exp.Func):
+            node: Optional[sqlglot_exp.Expr] = call
+            reaches_output = True
+            while node is not None and node.parent is not None:
+                if node.arg_key in _NON_OUTPUT_ARGS:
+                    reaches_output = False
+                    break
+                node = node.parent
+            if not reaches_output:
+                continue
+            if isinstance(call, sqlglot_exp.Anonymous):
+                candidates = [str(call.name).upper()]
+                qualified = isinstance(call.parent, sqlglot_exp.Dot) and call.parent.expression is call
+            elif dialect == Dialect.MYSQL:
+                # MySQL/MariaDB call the function as spelled, which the token
+                # scan below adds unless it is a built-in name.
+                continue
+            else:
+                candidates = [n.upper() for n in type(call).sql_names()]
+                qualified = False
+            for name in candidates:
+                if not name or name in _ROW_VALUE_CONSTRUCTORS:
+                    continue
+                if dialect == Dialect.MYSQL and not qualified and name in _MYSQL_BUILTIN_FUNCTIONS:
+                    continue
+                names.add(name)
+        # sqlglot keeps no spelling of a modelled call (MySQL ``to_char`` is
+        # parsed as a date-format node): every name written before an opening
+        # parenthesis that is not a user-function call seen above is added,
+        # wherever it appears (over-inclusion only adds catalog rows).
+        anonymous = {str(a.name).upper() for a in tree.find_all(sqlglot_exp.Anonymous)}
+        tokens = sqlglot.Dialect.get_or_raise(_sqlglot_dialect(dialect)).tokenize(sql)
+        for tok, nxt in zip(tokens, tokens[1:]):
+            name = tok.text.upper()
+            if tok.token_type != sqlglot.TokenType.VAR or nxt.token_type != sqlglot.TokenType.L_PAREN:
+                continue
+            if name in anonymous or (dialect == Dialect.MYSQL and name in _MYSQL_BUILTIN_FUNCTIONS):
+                continue
+            names.add(name)
+    return sorted(names)
+
+
+def result_types_fingerprint(
+    conn: Any, dialect: Dialect, spec: ViewSpec, source_columns: Sequence[str]
+) -> str:
+    """Digest of the catalog state a view's engine result types derive from,
+    read with plain catalog queries (no temporary object, no session change,
+    so it may run inside any transaction): the definitions of its source
+    columns (``source_columns``: type, collation), the signatures of the
+    functions it calls that can reach an output column (return type,
+    character set and collation; MySQL/MariaDB loadable functions too), on
+    PostgreSQL the domains it may cast to and the user-defined operators and
+    casts, on MySQL/MariaDB the global value of a type-affecting variable the
+    query depends on, and the definition itself as the parser normalizes it
+    (string literals intact: two definitions that differ only inside a
+    literal type differently, though the acceptance digest folds them).
+    Equal digests mean the result types read at registration are still the
+    engine's result types, so a recompile reuses them instead of probing
+    again; a different digest means the view drifted. A catalog that cannot
+    be read is part of the digest (fails towards "drifted")."""
+    h = hashlib.sha256()
+    for col in source_columns:
+        h.update(f"col:{col}\n".encode("utf-8"))
+    sqls = (spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views))
+    trees = [_parse(sql, dialect) for sql in sqls]
+    for sql, tree in zip(sqls, trees):
+        h.update(f"def:{tree.sql(dialect=_sqlglot_dialect(dialect)) if tree is not None else sql}\n".encode("utf-8"))
+    names = output_function_calls(spec, dialect)
+    reads: List[Tuple[str, str, Tuple[Any, ...]]] = []
+    if dialect == Dialect.POSTGRES:
+        if names:
+            reads.append((
+                "fn",
+                "SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), "
+                "pg_catalog.pg_get_function_result(p.oid), p.prokind "
+                "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE upper(p.proname) = ANY(%s) ORDER BY 1, 2, 3",
+                (names,),
+            ))
+        if any(t is None or t.find(sqlglot_exp.Cast, sqlglot_exp.Binary, sqlglot_exp.Unary) for t in trees):
+            # A domain's base type (a cast target dropped and recreated) and
+            # user-defined operators and casts (oid >= 16384, the first
+            # non-system oid) decide output types the columns do not show.
+            words = sorted({
+                tok.text.upper()
+                for sql in sqls
+                for tok in sqlglot.Dialect.get_or_raise(_sqlglot_dialect(dialect)).tokenize(sql)
+                if tok.token_type in (sqlglot.TokenType.VAR, sqlglot.TokenType.IDENTIFIER)
+            })
+            reads += [
+                ("domain",
+                 "SELECT n.nspname, t.typname, pg_catalog.format_type(t.typbasetype, t.typtypmod), t.typcollation "
+                 "FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+                 "WHERE t.typtype = 'd' AND upper(t.typname) = ANY(%s) ORDER BY 1, 2",
+                 (words,)),
+                ("operator",
+                 "SELECT o.oprnamespace::regnamespace::text, o.oprname, o.oprleft::regtype::text, "
+                 "o.oprright::regtype::text, o.oprresult::regtype::text FROM pg_catalog.pg_operator o "
+                 "WHERE o.oid >= 16384 ORDER BY 1, 2, 3, 4", ()),
+                ("cast",
+                 "SELECT c.castsource::regtype::text, c.casttarget::regtype::text, c.castfunc::regprocedure::text, "
+                 "c.castcontext FROM pg_catalog.pg_cast c WHERE c.oid >= 16384 ORDER BY 1, 2", ()),
+            ]
+        for label, sql, params in reads:
+            try:
+                rows: List[Any] = _pg_catalog_read(conn, sql, params)
+            except Exception as exc:
+                rows = [("unreadable", type(exc).__name__)]
+            for r in rows:
+                h.update(f"{label}:{r!r}\n".encode("utf-8"))
+    elif names and dialect == Dialect.MYSQL:
+        ph = ", ".join(["%s"] * len(names))
+        # Stored functions, then loadable functions (which MySQL resolves
+        # before stored ones): the tables classification reads.
+        for label, alternatives in (
+            ("fn", ("SELECT ROUTINE_SCHEMA, ROUTINE_NAME, DTD_IDENTIFIER, CHARACTER_SET_NAME, COLLATION_NAME "
+                    f"FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND UPPER(ROUTINE_NAME) IN ({ph}) "
+                    "ORDER BY 1, 2",)),
+            ("udf", (f"SELECT UDF_NAME, UDF_TYPE, UDF_RETURN_TYPE FROM performance_schema.user_defined_functions "
+                     f"WHERE UPPER(UDF_NAME) IN ({ph}) ORDER BY 1",
+                     f"SELECT name, type, ret FROM mysql.func WHERE UPPER(name) IN ({ph}) ORDER BY 1")),
+        ):
+            rows = [("unreadable",)]
+            for sql in alternatives:
+                try:
+                    rows = _rows(conn, sql, names)
+                    break
+                except Exception as exc:
+                    rows = [("unreadable", type(exc).__name__)]
+            for r in rows:
+                h.update(f"{label}:{tuple(_text(v) for v in r)!r}\n".encode("utf-8"))
+    if dialect == Dialect.MYSQL:
+        variables = _mysql_type_variables_used(spec)
+        if variables:
+            try:
+                row: Any = _rows(conn, "SELECT " + ", ".join(f"@@GLOBAL.{v}" for v in variables))
+            except Exception as exc:  # unreadable is part of the digest, as for the routines
+                row = [("unreadable", type(exc).__name__)]
+            h.update(f"globals:{list(zip(variables, row[0] if row else ()))!r}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _text(value: Any) -> Any:
+    return bytes(value).decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else value
+
+
+def _mysql_type_variables_used(spec: ViewSpec) -> List[str]:
+    """The _MYSQL_TYPE_SESSION_VARIABLES ``spec``'s query depends on:
+    group_concat_max_len for GROUP_CONCAT, div_precision_increment for the
+    division operator and AVG."""
+    used: Set[str] = set()
+    for sql in (spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views)):
+        tree = _parse(sql, Dialect.MYSQL)
+        if tree is None:
+            # Unparsable here: depend on both (fails towards "drifted").
+            return list(_MYSQL_TYPE_SESSION_VARIABLES)
+        if tree.find(sqlglot_exp.GroupConcat) is not None:
+            used.add("group_concat_max_len")
+        if tree.find(sqlglot_exp.Div, sqlglot_exp.Avg) is not None:
+            used.add("div_precision_increment")
+    return [v for v in _MYSQL_TYPE_SESSION_VARIABLES if v in used]
+
+
+def _probe_items_separately(conn: Any, dialect: Dialect, select_sql: str) -> List[Tuple[str, Optional[str]]]:
+    """(name, type or None) of each projection of a single SELECT, probed one
+    projection at a time; [] when the query is not a plain SELECT."""
+    try:
+        tree = sqlglot.parse_one(select_sql, read=_sqlglot_dialect(dialect))
+    except sqlglot.errors.SqlglotError:
+        return []
+    if not isinstance(tree, sqlglot_exp.Select) or any(
+        isinstance(p, sqlglot_exp.Star) or (isinstance(p, sqlglot_exp.Column) and p.is_star) for p in tree.expressions
+    ):
+        return []
+    out: List[Tuple[str, Optional[str]]] = []
+    for proj in tree.expressions:
+        one = tree.copy()
+        one.set("expressions", [proj.copy()])
+        got = probe_ordered_result_types(conn, dialect, one.sql(dialect=_sqlglot_dialect(dialect)))
+        out.append((proj.alias_or_name, got[0][1] if len(got) == 1 else None))
+    return out if any(t is not None for _, t in out) else []
+
+
 def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str, str]:
-    """Output column -> native type of ``select_sql``, asked from the server
-    without reading data; {} when the probe fails (the caller keeps the
-    static inference). The probe leaves no object behind."""
+    """Output column (lower case) -> native type of ``select_sql``; see
+    probe_ordered_result_types."""
+    return {n.lower(): t for n, t in probe_ordered_result_types(conn, dialect, select_sql) if t is not None}
+
+
+# MySQL/MariaDB session variables that change a result's type (GROUP_CONCAT
+# is VARCHAR(n) up to 512 characters, else TEXT/BLOB; a division's scale
+# grows by div_precision_increment). The probe types results as a new
+# session (the global value) sees them: the sessions that write the base
+# tables, whose maintenance fills the stored columns, start with it.
+_MYSQL_TYPE_SESSION_VARIABLES = ("group_concat_max_len", "div_precision_increment")
+
+
+def probe_ordered_result_types(conn: Any, dialect: Dialect, select_sql: str) -> List[Tuple[str, Optional[str]]]:
+    """(output column name, native type or None) of ``select_sql`` in output
+    order, asked from the server without reading data; [] when the probe
+    fails (the caller keeps the static inference). The probe leaves no
+    object behind and restores any session variable it changes."""
     name = f"__matview_probe_{uuid.uuid4().hex[:12]}"
     body = select_sql.strip().rstrip(";")
     try:
@@ -498,35 +842,137 @@ def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str
                             f"PostgreSQL does not allow pseudo-type columns in tables or views. "
                             f"Cast the expression to a named composite type or to TEXT."
                         ) from exc
+                    if str(pgcode or "")[:2] in _PG_ENVIRONMENT_ERROR_CLASSES:
+                        # The query itself may be fine: the server could not
+                        # run the probe now (a lock or statement timeout, a
+                        # cancel, resources), and typing it statically would
+                        # store guessed types. A query the server rejects (a
+                        # function it lacks, such as the matview-portable
+                        # TOTAL, or a definition it refuses) keeps the static
+                        # model, whose compile refuses what it cannot keep.
+                        raise UnsupportedMaterializedViewError(
+                            f"PostgreSQL could not report the result types of the view's query "
+                            f"({str(exc).strip()}); matview stores the engine's own result types and "
+                            f"does not guess them. Remove the cause (e.g. a lock_timeout or "
+                            f"statement_timeout too short for CREATE TEMPORARY VIEW) and run the "
+                            f"operation again."
+                        ) from exc
                     raise
                 finally:
                     if savepoint:
                         cur.execute(f"RELEASE SAVEPOINT {name}")
             finally:
                 cur.close()
-            return {str(r[0]).lower(): str(r[1]) for r in rows}
+            return [(str(n), str(t)) for n, t in rows]
         # MySQL/MariaDB: the result-set metadata of the query itself (a
         # CREATE TABLE ... AS SELECT widens INT results to BIGINT, so its
         # column types differ from what the live view returns).
-        cur = conn.cursor()
+        restore = _mysql_use_global_type_variables(conn)
         try:
-            cur.execute(f"SELECT * FROM ({body}) AS __mv_probe_q LIMIT 0")
-            desc = list(cur.description or ())
-            fields = list(getattr(getattr(cur, "_result", None), "fields", None) or ())
-            cur.fetchall()
+            return _mysql_probe(conn, body, name)
         finally:
-            cur.close()
-        out: Dict[str, str] = {}
-        for i, d in enumerate(desc):
-            f = fields[i] if i < len(fields) else None
-            typ = _mysql_type_from_metadata(d, f)
-            if typ is not None:
-                out[str(d[0]).lower()] = typ
-        return out
+            if restore:
+                cur = conn.cursor()
+                try:
+                    cur.execute(restore)
+                finally:
+                    cur.close()
     except UnsupportedMaterializedViewError:
         raise
     except Exception:
-        return {}
+        return []
+
+
+def _mysql_use_global_type_variables(conn: Any) -> Optional[str]:
+    """Set the session's type-affecting variables to their global values;
+    the statement restoring the previous values, or None when none differs."""
+    cur = conn.cursor()
+    try:
+        cols = ", ".join(f"@@SESSION.{v}, @@GLOBAL.{v}" for v in _MYSQL_TYPE_SESSION_VARIABLES)
+        cur.execute(f"SELECT {cols}")
+        row = cur.fetchone()
+        if row is None:
+            return None
+        changed = [
+            (v, row[2 * i], row[2 * i + 1])
+            for i, v in enumerate(_MYSQL_TYPE_SESSION_VARIABLES)
+            if row[2 * i] != row[2 * i + 1]
+        ]
+        if not changed:
+            return None
+        cur.execute("SET " + ", ".join(f"SESSION {v} = {int(g)}" for v, _, g in changed))
+        return "SET " + ", ".join(f"SESSION {v} = {int(cur_v)}" for v, cur_v, _ in changed)
+    finally:
+        cur.close()
+
+
+def _mysql_probe(conn: Any, body: str, name: str) -> List[Tuple[str, Optional[str]]]:
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT * FROM ({body}) AS __mv_probe_q LIMIT 0")
+        desc = list(cur.description or ())
+        fields = list(getattr(getattr(cur, "_result", None), "fields", None) or ())
+        cur.fetchall()
+    finally:
+        cur.close()
+    wire = [_mysql_type_from_metadata(d, fields[i] if i < len(fields) else None) for i, d in enumerate(desc)]
+    # Character/binary strings, ENUM/SET, BIT and spatial results, and
+    # results whose metadata the driver does not report in full: the wire
+    # metadata carries neither the declared length nor the collation (it
+    # reports the connection's result character set), so the column
+    # definition the server derives for the result is read from a temporary
+    # table created from it (no data is read; a temporary table does not
+    # commit the transaction). When the temporary table is refused, the
+    # wire-metadata type (if any) is kept for that column.
+    needs_catalog = [t is None or d[1] in _MYSQL_STRING_CODES for d, t in zip(desc, wire)]
+    catalog = _mysql_catalog_result_types(conn, body, name) if any(needs_catalog) else {}
+    return [
+        (str(d[0]), catalog.get(str(d[0]).lower(), t) if need else t)
+        for d, t, need in zip(desc, wire, needs_catalog)
+    ]
+
+
+def _mysql_column_flags(desc: Sequence[Any], field: Any) -> Optional[int]:
+    """Column flags of a result column: PyMySQL keeps them on the field
+    packet, mysql-connector appends them to the description; None when the
+    driver exposes neither."""
+    if field is not None and getattr(field, "flags", None) is not None:
+        return int(field.flags)
+    if len(desc) > 7 and isinstance(desc[7], int):
+        return int(desc[7])
+    return None
+
+
+# Wire type codes of character/binary string results (VARCHAR, ENUM, SET,
+# TINY/MEDIUM/LONG/BLOB, VAR_STRING, STRING).
+_MYSQL_STRING_CODES = frozenset({15, 247, 248, 249, 250, 251, 252, 253, 254})
+
+
+def _mysql_catalog_result_types(conn: Any, body: str, name: str) -> Dict[str, str]:
+    """Output column -> column definition (type with length, plus COLLATE for
+    character types) that MySQL/MariaDB derive for ``body``'s result, from
+    ``SHOW FULL COLUMNS`` of an empty temporary table created from it; {} when
+    the server refuses the temporary table. Runs only where the probe is
+    permitted (see probe_view_result_types): it never ends a transaction."""
+    cur = conn.cursor()
+    out: Dict[str, str] = {}
+    try:
+        try:
+            cur.execute(f"CREATE TEMPORARY TABLE {name} AS SELECT * FROM ({body}) AS __mv_probe_q LIMIT 0")
+        except Exception:
+            return {}
+        try:
+            cur.execute(f"SHOW FULL COLUMNS FROM {name}")
+            for row in cur.fetchall() or ():
+                field = row[0].decode() if isinstance(row[0], bytes) else str(row[0])
+                typ = row[1].decode() if isinstance(row[1], bytes) else str(row[1])
+                coll = row[2].decode() if isinstance(row[2], bytes) else row[2]
+                out[field.lower()] = f"{typ} COLLATE {coll}" if coll else typ
+        finally:
+            cur.execute(f"DROP TEMPORARY TABLE IF EXISTS {name}")
+    finally:
+        cur.close()
+    return out
 
 
 _MYSQL_UNSIGNED_FLAG = 32
@@ -538,7 +984,10 @@ def _mysql_type_from_metadata(desc: Sequence[Any], field: Any) -> Optional[str]:
     """DDL type reproducing a MySQL/MariaDB result column's protocol type, or
     None when not modelled (the static inference then applies)."""
     code = desc[1]
-    unsigned = bool(field is not None and int(getattr(field, "flags", 0)) & _MYSQL_UNSIGNED_FLAG)
+    flags = _mysql_column_flags(desc, field)
+    if flags is None:
+        return None  # signedness unknown: the temporary-table step decides
+    unsigned = bool(flags & _MYSQL_UNSIGNED_FLAG)
     if code in _MYSQL_INT_CODES:
         return _MYSQL_INT_CODES[code] + (" UNSIGNED" if unsigned else "")
     if code == 4:
@@ -553,6 +1002,8 @@ def _mysql_type_from_metadata(desc: Sequence[Any], field: Any) -> Optional[str]:
         return f"DECIMAL({min(max(digits, int(scale)), 65)}, {int(scale)})"
     if code == 10:
         return "DATE"
+    if code in (7, 11, 12) and desc[5] is None:
+        return None  # fractional precision not reported (mysql-connector)
     if code in (7, 12):
         fsp = int(desc[5] or 0)
         base = "TIMESTAMP" if code == 7 else "DATETIME"

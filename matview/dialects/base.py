@@ -28,6 +28,7 @@ from ..engines import (
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
+from ..mysql_index_keys import INNODB_MAX_KEY_BYTES, column_key_width
 from ..sql_frontend import (
     _find_top_level_token,
     _has_subquery_ast,
@@ -1651,7 +1652,8 @@ class DialectBaseMixin(MixinHost):
             if u == "DOUBLE":
                 return "DOUBLE PRECISION"
             if u == "CHARACTER VARYING":
-                return "VARCHAR(255)"
+                # Unbounded (no length declared): never invent one.
+                return "CHARACTER VARYING"
             if u in ("SMALLSERIAL", "SERIAL2"):
                 return "SMALLINT"
             if u in ("SERIAL", "SERIAL4"):
@@ -1661,8 +1663,10 @@ class DialectBaseMixin(MixinHost):
         if self.dialect == Dialect.MYSQL:
             if u == "DOUBLE PRECISION":
                 return "DOUBLE"
-            if u in ("VARCHAR", "CHAR", "CHARACTER VARYING", "CHARACTER", "TEXT"):
-                return "VARCHAR(191)"
+            # Never invent a length: a declared type is kept as the server
+            # reports it (TEXT stays TEXT; a CHAR without length is CHAR(1)).
+            if u in ("CHAR", "CHARACTER"):
+                return "CHAR(1)"
         return dt
 
     def _mysql_has_timestamp_minmax_groupby(self) -> bool:
@@ -1713,10 +1717,11 @@ class DialectBaseMixin(MixinHost):
         tok_sel = _find_top_level_token(sql, (SQLGlotTokenType.SELECT,), dialect=self.dialect)
         if tok_sel is None:
             return sql
-        tail = sql[tok_sel.end:]
+        # sqlglot token ends are inclusive.
+        tail = sql[tok_sel.end + 1:]
         if re.match(r"^\s*SQL_BIG_RESULT\b", tail, flags=re.IGNORECASE):
             return sql
-        return f"{sql[:tok_sel.end]} SQL_BIG_RESULT{tail}"
+        return f"{sql[:tok_sel.end + 1]} SQL_BIG_RESULT{tail}"
 
     def _mysql_apply_locking_read(self, sql: str) -> str:
         """Append ``LOCK IN SHARE MODE`` to every table-reading ``SELECT`` scope
@@ -5187,6 +5192,19 @@ class DialectBaseMixin(MixinHost):
                     ) from exc
             else:
                 common_dt = "VARCHAR(255)" if self.dialect == Dialect.MYSQL else "TEXT"
+            # Only when the compound query IS the view's output (a UNION over
+            # the view's own columns); an aggregate over a UNION derived table
+            # (union_all_agg) widens arm columns that are not output columns.
+            top_items = self.view.select_items
+            is_view_output = len(top_items) == len(first_b.select_items) and all(
+                not t.is_aggregate and t.alias == b.alias for t, b in zip(top_items, first_b.select_items)
+            )
+            native_t = self._native_output_storage_type(top_items[col_i]) if is_view_output else None
+            if native_t is not None:
+                # The engine's own type of the compound query's column (the
+                # widening above is only the offline model of it).
+                common_dt = native_t
+                col_b_exp_colls = [native_t] if self.dialect == Dialect.POSTGRES else col_b_exp_colls
             col_is_nondet = any_nondet_coll
             if self.dialect == Dialect.POSTGRES and any(col_b_exp_colls):
                 # Explicit COLLATE on any arm overrides implicit arm collations
@@ -5319,7 +5337,38 @@ class DialectBaseMixin(MixinHost):
         inferred = self._infer_expr_storage_type_or_none_base(item)
         return None if inferred is None else self._pg_with_expr_collation(item, inferred)
 
+    def _native_output_storage_type(self, item: SelectItem) -> Optional[str]:
+        """The type the engine itself reports for this output column of the
+        original query (``ViewSpec.native_result_types``, read from the server
+        at registration: matview.native_functions.probe_result_types), or None
+        when the item is not an output column of the probed query or nothing
+        was probed (offline compilation, SQLite). The server's type is the live
+        view's result type by definition (length, precision, collation
+        included), so no per-function typing rule is consulted for it."""
+        if self.dialect == Dialect.SQLITE or not self.view.native_result_types or not item.alias:
+            return None
+        exact = dict(self.view.native_result_types)
+        native_t = exact.get(item.alias)
+        if native_t is None:
+            folded = [t for n, t in self.view.native_result_types if n.lower() == item.alias.lower()]
+            if len(folded) != 1:
+                return None
+            native_t = folded[0]
+        raw = item.raw_expr.strip()
+        if not any(
+            o.alias == item.alias and o.raw_expr.strip() == raw and o.is_aggregate == item.is_aggregate
+            for o in self.view.select_items
+        ):
+            return None
+        if self.dialect == Dialect.MYSQL and "'" not in native_t:
+            # Keyword case only (ENUM/SET member literals are kept verbatim).
+            return native_t.upper()
+        return native_t
+
     def _infer_expr_storage_type_or_none_base(self, item: SelectItem) -> Optional[str]:
+        native_t = self._native_output_storage_type(item)
+        if native_t is not None:
+            return native_t
         routed_type = self._exact_routing_storage_type(item)
         if routed_type is not None:
             return routed_type
@@ -5875,8 +5924,8 @@ class DialectBaseMixin(MixinHost):
             # under an IF) made the MariaDB CI jobs about 1.3-1.45x slower. An empty
             # unit trims nothing, so the weight string is then kept whole.
             unit = f"IF({spc} = '', HEX(WEIGHT_STRING({spc})), 'G')"
-            return f"IF({expr} IS NULL, 'N', CONCAT('W', SHA2(TRIM(TRAILING {unit} FROM {w}), 256)))"
-        return f"IF({expr} IS NULL, 'N', CONCAT('W', SHA2(IF({spc} = '', {padded}, {w}), 256)))"
+            return f"IF(({expr}) IS NULL, 'N', CONCAT('W', SHA2(TRIM(TRAILING {unit} FROM {w}), 256)))"
+        return f"IF(({expr}) IS NULL, 'N', CONCAT('W', SHA2(IF({spc} = '', {padded}, {w}), 256)))"
 
     def _sqlite_collation_folded(self, expr: str) -> str:
         """``expr`` rewritten so that values equal under the group key's
@@ -7005,9 +7054,38 @@ class DialectBaseMixin(MixinHost):
             return f"({a} ^ {b})"
         return f"(({a} | {b}) - ({a} & {b}))"
 
+    # MySQL/MariaDB __mv_pk length (characters), and the longest text of one
+    # key part: 'W' plus a SHA-256 hex digest, or 'V' plus a typed rendering
+    # (DECIMAL(65, s) with sign and point, DOUBLE, DATETIME(6), BIT as UNSIGNED).
+    _MYSQL_PK_CHARS = 512
+    _MYSQL_KEY_DIGEST_PART_CHARS = 65
+    _MYSQL_KEY_TYPED_PART_CHARS = 68
+    _MYSQL_INT_KEY_TYPES = frozenset(
+        {
+            sqlglot_exp.DataType.Type.TINYINT, sqlglot_exp.DataType.Type.UTINYINT,
+            sqlglot_exp.DataType.Type.SMALLINT, sqlglot_exp.DataType.Type.USMALLINT,
+            sqlglot_exp.DataType.Type.MEDIUMINT, sqlglot_exp.DataType.Type.UMEDIUMINT,
+            sqlglot_exp.DataType.Type.INT, sqlglot_exp.DataType.Type.UINT,
+            sqlglot_exp.DataType.Type.BIGINT, sqlglot_exp.DataType.Type.UBIGINT,
+            sqlglot_exp.DataType.Type.YEAR, sqlglot_exp.DataType.Type.DATE,
+        }
+    )
+
+    def _mysql_untyped_key_part_bound(self, key_type: Optional[str]) -> Optional[int]:
+        """Longest text of an untyped key part ('V', length, ':', value) whose
+        value has output type ``key_type``: integers and dates render in at most
+        20 characters; None (unbounded) for any other or unknown type."""
+        if not key_type:
+            return None
+        try:
+            dt = sqlglot_exp.DataType.build(key_type, dialect=_sqlglot_dialect(self.dialect))
+        except (sqlglot.errors.SqlglotError, ValueError):
+            return None
+        return 1 + 2 + 1 + 20 if dt.this in self._MYSQL_INT_KEY_TYPES else None
+
     def _canonical_group_pk_type(self) -> str:
         if self.dialect == Dialect.MYSQL:
-            return "VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+            return f"VARCHAR({self._MYSQL_PK_CHARS}) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
         return "TEXT"
 
     _MYSQL_KEY_DECIMAL_TYPES = frozenset({sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL})
@@ -7015,6 +7093,13 @@ class DialectBaseMixin(MixinHost):
         {sqlglot_exp.DataType.Type.FLOAT, sqlglot_exp.DataType.Type.DOUBLE, sqlglot_exp.DataType.Type.UDOUBLE}
     )
     # sqlglot's MySQL dialect reads TIMESTAMP as TIMESTAMPTZ (an absolute instant).
+    _MYSQL_KEY_BINARY_TYPES = frozenset(
+        {
+            sqlglot_exp.DataType.Type.VARBINARY, sqlglot_exp.DataType.Type.BINARY,
+            sqlglot_exp.DataType.Type.BLOB, sqlglot_exp.DataType.Type.TINYBLOB,
+            sqlglot_exp.DataType.Type.MEDIUMBLOB, sqlglot_exp.DataType.Type.LONGBLOB,
+        }
+    )
     _MYSQL_KEY_INSTANT_TYPES = frozenset(
         {
             sqlglot_exp.DataType.Type.TIMESTAMP,
@@ -7052,7 +7137,7 @@ class DialectBaseMixin(MixinHost):
         """MySQL/MariaDB: ``expr`` rewritten so that its character cast is the same
         text exactly when ``GROUP BY`` / ``DISTINCT`` over the key's output type
         ``key_type`` considers two values equal; None when the plain character cast
-        already is (integers, dates, bit strings, ...) or the type is unknown.
+        already is (integers, dates, ...) or the type is unknown.
 
         ``CAST(... AS CHAR)`` renders a value in the type of the expression it is
         applied to, which differs between the branches feeding one key (each UNION
@@ -7088,6 +7173,16 @@ class DialectBaseMixin(MixinHost):
             return f"CAST({expr} AS TIME(6))"
         if t in self._MYSQL_KEY_INSTANT_TYPES:
             return f"CAST(UNIX_TIMESTAMP({expr}) AS DECIMAL(65, 6))"
+        if t == sqlglot_exp.DataType.Type.BIT:
+            # A bit string's character cast is its raw bytes (not valid UTF-8 for
+            # most values, so equal values may render differently); its unsigned
+            # integer value is one exact text per value.
+            return f"CAST({expr} AS UNSIGNED)"
+        if t in self._MYSQL_KEY_BINARY_TYPES:
+            # Byte strings group by their bytes, which a character cast does not
+            # preserve (invalid UTF-8 sequences such as 0x00FF are mangled); a
+            # digest of the bytes is one bounded text per distinct value.
+            return f"SHA2({expr}, 256)"
         return None
 
     def _canonical_group_pk_expr(
@@ -7144,6 +7239,9 @@ class DialectBaseMixin(MixinHost):
                     f"internal error: {len(key_types)} key types for {len(cleaned_exprs)} group key expressions"
                 )
             parts = []
+            # Upper bound (characters) of each part's text, None when unbounded.
+            bounds: List[Optional[int]] = []
+            untyped: List[int] = []
             for i, e in enumerate(cleaned_exprs):
                 # Character key: values that compare equal under the expression's
                 # collation must share one key text (see _mysql_text_key_part).
@@ -7155,15 +7253,39 @@ class DialectBaseMixin(MixinHost):
                 )
                 if text_part is not None:
                     parts.append(text_part)
+                    bounds.append(self._MYSQL_KEY_DIGEST_PART_CHARS)
                 elif typed is not None:
                     # A numeric/temporal rendering never contains the '|' separator,
                     # so it needs no length prefix.
-                    parts.append(f"IF({e} IS NULL, 'N', CONCAT('V', CAST({typed} AS CHAR CHARACTER SET utf8mb4)))")
+                    parts.append(f"IF(({e}) IS NULL, 'N', CONCAT('V', CAST({typed} AS CHAR CHARACTER SET utf8mb4)))")
+                    bounds.append(self._MYSQL_KEY_TYPED_PART_CHARS)
                 else:
                     parts.append(
-                        f"IF({e} IS NULL, 'N', CONCAT('V', OCTET_LENGTH(CAST({e} AS CHAR CHARACTER SET utf8mb4)), ':', CAST({e} AS CHAR CHARACTER SET utf8mb4)))"
+                        f"IF(({e}) IS NULL, 'N', CONCAT('V', OCTET_LENGTH(CAST({e} AS CHAR CHARACTER SET utf8mb4)), ':', CAST({e} AS CHAR CHARACTER SET utf8mb4)))"
                     )
-            return f"CONCAT_WS('|', {', '.join(parts)}) COLLATE utf8mb4_bin"
+                    bounds.append(self._mysql_untyped_key_part_bound(key_types[i] if key_types is not None else None))
+                    untyped.append(i)
+            key = f"CONCAT_WS('|', {', '.join(parts)})"
+            # The text must never be cut to the __mv_pk column (strict mode
+            # rejects the write, non-strict mode silently merges distinct keys):
+            # a text that may be longer is replaced by 'H' and its SHA-256 digest
+            # (no unhashed text starts with 'H': each part starts with N, V or W).
+            if all(b is not None for b in bounds):
+                if sum(b or 0 for b in bounds) + len(bounds) - 1 <= self._MYSQL_PK_CHARS:
+                    return f"{key} COLLATE utf8mb4_bin"
+                if len(untyped) == 0:
+                    # Weight-string digests and typed renderings only: the form
+                    # follows from how the parts render, which every statement
+                    # keying the view does alike (an untyped part's bound comes
+                    # from its type, which not every caller passes).
+                    return f"CAST(CONCAT('H', SHA2({key}, 256)) AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin"
+            # A part of unknown length: chosen per row (by bytes, which are never
+            # fewer than characters), so every statement computing the key of
+            # one value agrees, whatever form another uses.
+            return (
+                f"IF(OCTET_LENGTH({key}) <= {self._MYSQL_PK_CHARS}, {key}, "
+                f"CAST(CONCAT('H', SHA2({key}, 256)) AS CHAR CHARACTER SET utf8mb4)) COLLATE utf8mb4_bin"
+            )
         return " || '|' || ".join(self._sqlite_canonical_pk_term(e) for e in cleaned_exprs)
 
     def _group_by_exprs_for_query(
@@ -7281,6 +7403,7 @@ class DialectBaseMixin(MixinHost):
                 return bool(uall_flag)
             return True
         seen_aliases: Set[str] = set()
+        key_bytes = 0
         for g in grp_exprs:
             c_def = (
                 (self._lookup_col_def(self._qualify_join_expr(g)) or self._lookup_col_def(g))
@@ -7293,7 +7416,15 @@ class DialectBaseMixin(MixinHost):
             if al in seen_aliases:
                 return True
             seen_aliases.add(al)
-        return False
+            if self.dialect == Dialect.MYSQL:
+                width = column_key_width(self._normalize_dialect_type(c_def.data_type), c_def.collation)
+                if width is None:
+                    # TEXT/BLOB/JSON: not a primary key column without a prefix
+                    # (which would merge distinct values); key on __mv_pk.
+                    return True
+                key_bytes += width
+        # Wider than an InnoDB key: key on the canonical __mv_pk text instead.
+        return self.dialect == Dialect.MYSQL and key_bytes > INNODB_MAX_KEY_BYTES
 
     def _tier1_pk_cols(self) -> List[str]:
         grp_exprs = self._effective_group_by_exprs

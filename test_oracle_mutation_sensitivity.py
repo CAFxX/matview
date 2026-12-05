@@ -87,8 +87,8 @@ def _mutant_ignore_type_code(original: Callable[..., Any]) -> Callable[..., Any]
     def strip(desc: Any) -> Any:
         return None if desc is None else [(c[0], None) + tuple(c[2:]) for c in desc]
 
-    def mutant(family: str, mv: Any, live: Any) -> list[str]:
-        return original(family, strip(mv), strip(live))
+    def mutant(family: str, mv: Any, live: Any, **kwargs: Any) -> list[str]:
+        return original(family, strip(mv), strip(live), **kwargs)
     return mutant
 
 
@@ -106,17 +106,17 @@ def _mutant_mysql_without_type_code(original: Callable[..., Any]) -> Callable[..
     def strip(desc: Any) -> Any:
         return None if desc is None else [(c[0], None) + tuple(c[2:]) for c in desc]
 
-    def mutant(family: str, mv: Any, live: Any) -> list[str]:
+    def mutant(family: str, mv: Any, live: Any, **kwargs: Any) -> list[str]:
         if family == "mysql":
-            return original(family, strip(mv), strip(live))
-        return original(family, mv, live)
+            return original(family, strip(mv), strip(live), **kwargs)
+        return original(family, mv, live, **kwargs)
     return mutant
 
 
 def _mutant_one_sided_fields_equal(original: Callable[..., Any]) -> Callable[..., Any]:
-    def mutant(family: str, mv: Any, live: Any) -> list[str]:
+    def mutant(family: str, mv: Any, live: Any, **kwargs: Any) -> list[str]:
         if mv is None or live is None or len(mv) != len(live):
-            return original(family, mv, live)
+            return original(family, mv, live, **kwargs)
         a, b = [], []
         for x, y in zip(mv, live):
             x, y = list(x), list(y)
@@ -125,7 +125,7 @@ def _mutant_one_sided_fields_equal(original: Callable[..., Any]) -> Callable[...
                     x[pos] = y[pos] = None
             a.append(tuple(x))
             b.append(tuple(y))
-        return original(family, a, b)
+        return original(family, a, b, **kwargs)
     return mutant
 
 

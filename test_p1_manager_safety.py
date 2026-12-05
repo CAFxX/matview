@@ -418,10 +418,10 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
 
         # Create base table in SQLite
         with raw_conn:
-            raw_conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT, score REAL);")
+            raw_conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, status VARCHAR(40), score REAL);")
 
         view_sql = "CREATE VIEW mv_users AS SELECT status, SUM(score) as tot FROM users GROUP BY status;"
-        schemas = parse_table_schema("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT, score REAL);")
+        schemas = parse_table_schema("CREATE TABLE users (id INTEGER PRIMARY KEY, status VARCHAR(40), score REAL);")
         manager.fetch_schema = lambda extra_schema_sql=None: schemas
         manager._fetch_plain_views = lambda **_kw: ({}, None)
 
@@ -2029,6 +2029,9 @@ class TestPgPartitionDropAndTruncateTriggerDrift(unittest.TestCase):
         pref_mgr._fetch_plain_views = lambda **_kw: ({}, "app")  # type: ignore[method-assign]
         pref_mgr._get_live_table_names = lambda: {compiled.backing_table_name.lower(), "mv_pref"}  # type: ignore[method-assign]
         pref_mgr._get_live_trigger_names = lambda: {t.lower() for t in compiled.trigger_names}  # type: ignore[method-assign]
+        # The fake connection has no catalog to fingerprint or probe: the
+        # result types stay the offline ones the fabricated signature used.
+        pref_mgr._with_result_types = lambda spec, _schemas, _record, *, probe: (spec, "", False)  # type: ignore[method-assign]
 
         def _spy_pg_drift(cat_arg: Any, extra_ddls_by_view: Any = None) -> dict[str, str]:
             seen_extra_keys.append(sorted(extra_ddls_by_view.keys()) if extra_ddls_by_view else [])

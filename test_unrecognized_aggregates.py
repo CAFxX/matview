@@ -254,7 +254,11 @@ class _Fixture:
         cur = self.conn.cursor()
         for name, (case, view_name, _plan) in self.views.items():
             mv_rows, mv_types = _snapshot(cur, f"SELECT * FROM {view_name}")
-            live_rows, live_types = _snapshot(cur, self.sql(case))
+            # The live view is read as a view is (SELECT * FROM the
+            # definition): MySQL types a view's / derived table's columns as
+            # it stores them (GROUP BY g WITH ROLLUP: g is BIGINT through a
+            # view, INT in the bare SELECT).
+            live_rows, live_types = _snapshot(cur, f"SELECT * FROM ({self.sql(case)}) AS live_view")
             test.assertEqual(mv_rows, live_rows, f"[{self.engine}] {name} ({context}): materialized != live view")
             if self.engine != "sqlite":
                 cols = [d[0] for d in cur.description]

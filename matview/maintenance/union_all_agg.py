@@ -165,8 +165,6 @@ class Tier1UnionAllAggMixin(MixinHost):
                 else:
                     fake_it = SelectItem(raw_expr=g_expr, alias=mv_col, is_aggregate=False)
                     dt = merged_ctx._infer_expr_storage_type(fake_it)
-                    if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT":
-                        dt = "VARCHAR(255)"
                 if self.dialect == Dialect.MYSQL:
                     dt = dt + self._key_col_collate_suffix(g_expr, dt)
                 nn = " NOT NULL" if not has_nullable_grp else ""
@@ -204,7 +202,6 @@ class Tier1UnionAllAggMixin(MixinHost):
             mc = self._group_col_alias(g)
             if mc not in group_mv_cols:
                 group_mv_cols.append(mc)
-        indexed_cols_lower = self._indexed_column_names_lower(group_mv_cols)
 
         for item in work_items:
             if not item.is_aggregate:
@@ -212,8 +209,6 @@ class Tier1UnionAllAggMixin(MixinHost):
                     dt = "BLOB" + self._sqlite_key_collate_suffix(item.raw_expr)
                 else:
                     dt = merged_ctx._infer_expr_storage_type(item)
-                    if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
-                        dt = "VARCHAR(255)"
                 if self.dialect == Dialect.MYSQL:
                     dt = dt + self._key_col_collate_suffix(item.raw_expr, dt)
                 nn = " NOT NULL" if (grp_exprs and not has_nullable_grp) else ""
@@ -221,8 +216,6 @@ class Tier1UnionAllAggMixin(MixinHost):
             else:
                 # Derive aggregate storage type from the widened common branch schema.
                 storage_type = merged_ctx._infer_expr_storage_type(item)
-                if self.dialect == Dialect.MYSQL and storage_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
-                    storage_type = "VARCHAR(255)"
                 if item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL):
                     col_defs_sql.append(f"{self._q(item.alias)} {storage_type} NOT NULL DEFAULT 0")
                 elif item.agg_func == AggFunc.TOTAL:

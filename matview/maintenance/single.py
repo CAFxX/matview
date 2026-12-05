@@ -1327,8 +1327,6 @@ class Tier1SingleMixin(MixinHost):
                     else:
                         fake_it = SelectItem(raw_expr=g_expr, alias=mv_col, is_aggregate=False)
                         dt = self._infer_expr_storage_type(fake_it)
-                    if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT":
-                        dt = "VARCHAR(255)"
                 if self.dialect == Dialect.MYSQL:
                     dt = dt + self._key_col_collate_suffix(g_expr, dt)
                 nn = " NOT NULL" if not has_nullable_grp else ""
@@ -1379,8 +1377,6 @@ class Tier1SingleMixin(MixinHost):
                             is_aggregate=False,
                         )
                         val_dt = self._infer_expr_storage_type(fake_val)
-                    if self.dialect == Dialect.MYSQL and val_dt.upper() == "TEXT":
-                        val_dt = "VARCHAR(255)"
                     if self.dialect == Dialect.MYSQL:
                         # DISTINCT compares under the argument's collation: so must the store
                         val_dt = val_dt + self._key_col_collate_suffix(item.arg_expr or "", val_dt)
@@ -1391,7 +1387,6 @@ class Tier1SingleMixin(MixinHost):
             mc = self._group_col_alias(g)
             if mc not in group_mv_cols:
                 group_mv_cols.append(mc)
-        indexed_cols_lower = self._indexed_column_names_lower(group_mv_cols)
 
         stored_work_aliases_lower = {it.alias.lower() for it in work_items if it.alias}
         backing_col_map = {
@@ -1467,8 +1462,6 @@ class Tier1SingleMixin(MixinHost):
                         if c_def
                         else self._infer_expr_storage_type(item)
                     )
-                    if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
-                        dt = "VARCHAR(255)"
                 if self.dialect == Dialect.MYSQL:
                     dt = dt + self._key_col_collate_suffix(item.raw_expr, dt)
                 nn = " NOT NULL" if (grp_exprs and not has_nullable_grp) else ""
@@ -1479,8 +1472,6 @@ class Tier1SingleMixin(MixinHost):
                 continue
             else:
                 storage_type = self._infer_expr_storage_type(item)
-                if self.dialect == Dialect.MYSQL and storage_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
-                    storage_type = "VARCHAR(255)"
                 if item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL):
                     col_defs_sql.append(f"{self._q(item.alias)} {storage_type} NOT NULL DEFAULT 0")
                     # A COUNT output only ever holds an integer: provable for STRICT backing tables.
@@ -1647,8 +1638,6 @@ class Tier1SingleMixin(MixinHost):
                         else:
                             fake_grp = SelectItem(raw_expr=g_expr, alias=mc, is_aggregate=False)
                             dt = self._infer_expr_storage_type(fake_grp)
-                        if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT":
-                            dt = "VARCHAR(255)"
                         if self.dialect == Dialect.MYSQL:
                             dt = dt + self._key_col_collate_suffix(g_expr, dt)
                     nn_aux = "" if use_pg_nnd else " NOT NULL"

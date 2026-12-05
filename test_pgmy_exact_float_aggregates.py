@@ -2078,6 +2078,10 @@ class NativeMysqlGroupIndexRecognition(_ExactCase):
                     if ddl:
                         fx.conn.cursor().execute(ddl.format(s=fx.suffix, t=t))
                         fx.conn.commit()
+                    # generate_materialized_view reads the stored column types
+                    # from the engine only on an autocommit connection (one with
+                    # autocommit off may hold the caller's transaction).
+                    fx.conn.autocommit(True)
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", EngineLimitationWarning)
                         plan = generate_materialized_view(
