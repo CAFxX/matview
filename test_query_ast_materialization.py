@@ -752,11 +752,11 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.w, COUNT(CASE WHEN COALESCE(x.g, 0) IN (SELECT v.g FROM v) THEN 1 END) AS s FROM x GROUP BY x.w", False),
     ("SELECT x.w, 1 IN (SELECT v.g FROM v) AS f, COUNT(*) AS n FROM x GROUP BY x.w", False),
     # Subqueries the algebraic strategies did not read: arm items, JOIN ON, join HAVING.
-    ("SELECT x.id, x.g IN (SELECT v.g FROM v) AS f FROM x UNION ALL SELECT u.id, u.g FROM u", False),
+    ("SELECT x.id, x.g IN (SELECT v.g FROM v) AS f FROM x UNION ALL SELECT u.id, u.g > 1 FROM u", False),
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id = x.id AND x.g IN (SELECT v.g FROM v) GROUP BY x.w", False),
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id = x.id GROUP BY x.w "
      "HAVING COUNT(*) > (SELECT COUNT(*) FROM v)", False),
-    ("SELECT d.f, COUNT(*) AS n FROM (SELECT x.g IN (SELECT v.g FROM v) AS f FROM x UNION ALL SELECT u.g FROM u) AS d "
+    ("SELECT d.f, COUNT(*) AS n FROM (SELECT x.g IN (SELECT v.g FROM v) AS f FROM x UNION ALL SELECT u.g > 1 FROM u) AS d "
      "GROUP BY d.f", False),
     # Group-scoped delta could not name an unaliased expression.
     ("SELECT x.w, COUNT(*) FROM x WHERE x.g IN (SELECT v.g FROM v) GROUP BY x.w", False),
@@ -778,7 +778,7 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id, ROW(x.g, x.w) NOT IN (SELECT v.g, v.id FROM v) AS f, ((x.g, x.w)) IN (SELECT v.g, v.id FROM v) AS h "
      "FROM x", False),
     ("SELECT x.id, ! x.g IN (SELECT v.g FROM v) AS f, x.g = x.w IN (SELECT v.g FROM v) AS h, "
-     "x.g IN (SELECT v.g FROM v) IN (SELECT u.g FROM u) AS i FROM x", False),
+     "(x.g IN (SELECT v.g FROM v)) IN (SELECT u.g FROM u) AS i FROM x", False),
     ("SELECT x.id, x.g /* a ( */ NOT /* b */ IN (SELECT v.g FROM v WHERE v.g <> LENGTH('))')) AS f, "
      "x.g IN ((SELECT v.g FROM v) UNION (SELECT u.g FROM u)) AS h, x.g NOT IN (((SELECT v.g FROM v WHERE v.g > 100))) AS i "
      "FROM x", False),
@@ -794,6 +794,10 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
      "x.g LIKE ('1' NOT IN (SELECT v.g FROM v)) AS i, (x.g NOT BETWEEN 5 AND x.w) = ANY (SELECT v.g FROM v) AS j FROM x",
      False),
 )
+
+
+# Spellings only MariaDB's grammar accepts.
+_MEMBERSHIP_MARIADB_SYNTAX = (("SELECT x.id, x.g IN (SELECT v.g FROM v) IN (SELECT u.g FROM u) AS f FROM x", False),)
 
 
 def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[str, bool]], Set[str]]:
@@ -974,16 +978,23 @@ class MembershipPredicateTests(unittest.TestCase):
                 password=parsed.password or "", autocommit=False,
             )
             cur = conn.cursor()
-            cur.execute(f"CREATE DATABASE {prefix}_{batch}")
-            cur.execute(f"USE {prefix}_{batch}")
+            cur.execute(f"CREATE DATABASE {prefix}_{batch + 1}")
+            cur.execute(f"USE {prefix}_{batch + 1}")
             self._tables(cur)
             conn.commit()
             return conn
 
         def drop(conn: Any, batch: int) -> None:
-            conn.cursor().execute(f"DROP DATABASE {prefix}_{batch}")
+            conn.cursor().execute(f"DROP DATABASE {prefix}_{batch + 1}")
 
-        self._run_generated(connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=_MEMBERSHIP_MYSQL_SYNTAX)
+        probe = connect(-1)
+        try:
+            mariadb = "mariadb" in probe.server_version.lower()
+        finally:
+            drop(probe, -1)
+            probe.close()
+        extra = _MEMBERSHIP_MYSQL_SYNTAX + (_MEMBERSHIP_MARIADB_SYNTAX if mariadb else ())
+        self._run_generated(connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra)
 
     def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:
         """Only MariaDB gets the guard, and not where NULL and FALSE filter alike."""
