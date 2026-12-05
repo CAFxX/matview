@@ -1029,9 +1029,10 @@ class MembershipPredicateTests(unittest.TestCase):
     def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:
         """Only MariaDB gets the guard, and not where NULL and FALSE filter alike."""
         schema = "CREATE TABLE x (id INT PRIMARY KEY, g INT, __mv_probe INT); CREATE TABLE v (id INT PRIMARY KEY, g INT);"
+        # Guarded as a condition, also beside a column named like the guard's probe.
+        condition = "SELECT x.__mv_probe FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT v.g FROM v)"
         views = {
-            # A view's own column named like the guard's probe leaves the filter a filter.
-            "SELECT x.__mv_probe FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT v.g FROM v)": 0,
+            condition: 0,
             "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v) AND (x.id = ANY (SELECT v.id FROM v) OR x.id = 1)": 0,
             "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)": 1,
             "SELECT x.id FROM x WHERE NOT (x.g IN (SELECT v.g FROM v))": 1,
@@ -1045,6 +1046,8 @@ class MembershipPredicateTests(unittest.TestCase):
                     engine_version=parse_engine_version(version), ignore_limitations=True,
                 )
                 self.assertEqual(plan.initial_populate_sql.count("CASE WHEN ("), expected, f"{version} {sql}")
+                if sql == condition:
+                    self.assertEqual("OR (NOT ((x.g) IS NULL) AND" in plan.initial_populate_sql, version == "mariadb-11.8")
 
     def test_mariadb_refuses_predicates_it_reads_or_bounds_differently(self) -> None:
         """Operands MariaDB binds differently than the parser, and unbounded guard
