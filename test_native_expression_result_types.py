@@ -343,6 +343,14 @@ class StoredResultTypesTest(unittest.TestCase):
             (Dialect.POSTGRES, "SELECT id, f5(v) AS a FROM t UNION ALL SELECT id, f6(v) FROM u", ["F5", "F6"]),
             (Dialect.MYSQL, "SELECT id, CRC32(v) AS c, f7(v) AS a FROM t", ["F7"]),
             (Dialect.MYSQL, "SELECT id, db.CRC32(v) AS c FROM t", ["CRC32"]),
+            # Built-in aggregates and window functions are no stored-function
+            # calls either: such a view reads no routine catalog (MariaDB's
+            # mysql.proc would then make the caller's SAVEPOINT fail, 1178).
+            (Dialect.MYSQL, "SELECT g, SUM(v) AS s, COUNT(*) AS n, GROUP_CONCAT(h) AS c, "
+             "AVG(v) AS a, ROW_NUMBER() OVER (ORDER BY g) AS r FROM t GROUP BY g, h", []),
+            # MEDIAN is MariaDB's only: a MySQL stored function may have that name.
+            (Dialect.MYSQL, "SELECT g, MEDIAN(v) OVER (PARTITION BY g) AS m FROM t", ["MEDIAN"]),
+            (Dialect.MYSQL, "SELECT id, db.SUM(v) AS s FROM t", ["SUM"]),
         ]
         for dialect, select, want in cases:
             with self.subTest(dialect=dialect.value, select=select):
@@ -1047,30 +1055,36 @@ def _q(conn: Any, sql: str) -> Any:
 
 
 # Caller connection states (MySQL/MariaDB): autocommit, statements run before
-# the operation, whether they leave a row lock / pending row / savepoint, and
-# the isolation level the caller's (next) transaction must have afterwards.
-# "hidden" states are not reported by the server status flags: only
+# the operation, whether they leave a row lock / pending row / savepoint, the
+# isolation level the caller's (next) transaction must have afterwards, and
+# whether the caller holds a consistent-read snapshot (of {o}) that must
+# survive. "hidden" states are not reported by the server status flags: only
 # autocommit on with no reported transaction is provably idle.
-_CALLER_STATES: Dict[str, Tuple[bool, Tuple[str, ...], bool, int, bool, Any]] = {
-    # name: (autocommit, pre, holds_lock, pending_rows, savepoint, isolation)
+_CALLER_STATES: Dict[str, Tuple[bool, Tuple[str, ...], bool, int, bool, Any, bool]] = {
+    # name: (autocommit, pre, holds_lock, pending_rows, savepoint, isolation, snapshot)
     "ac0_hidden_trx": (
         False,
         ("SET SESSION group_concat_max_len = 100, div_precision_increment = 9",
          "SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "SELECT {wr}()", "SAVEPOINT s1"),
-        True, 1, True, None,
+        True, 1, True, None, False,
     ),
-    "ac0_hidden_write": (False, ("SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "SELECT {wr}()"), True, 1, False, None),
-    "ac0_pending_isolation": (False, ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",), False, 0, False, "SERIALIZABLE"),
+    "ac0_hidden_write": (False, ("SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "SELECT {wr}()"), True, 1, False, None, False),
+    "ac0_hidden_snapshot": (False, ("SELECT n FROM {o} WHERE id = 1",), False, 0, False, None, True),
+    "ac0_savepoint_only": (False, ("SAVEPOINT s1",), False, 0, True, None, False),
+    "ac0_pending_isolation": (False, ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",), False, 0, False, "SERIALIZABLE", False),
     "ac0_reported_trx": (
         False, ("SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "INSERT INTO {l} VALUES (1)", "SAVEPOINT s1"),
-        True, 1, True, None,
+        True, 1, True, None, False,
     ),
     "ac1_explicit_trx": (
         True, ("START TRANSACTION", "SELECT n FROM {o} WHERE id = 1 FOR UPDATE", "INSERT INTO {l} VALUES (1)",
                "SAVEPOINT s1"),
-        True, 1, True, None,
+        True, 1, True, None, False,
     ),
-    "ac1_idle": (True, (), False, 0, False, None),
+    "ac1_read_only_snapshot": (
+        True, ("START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT", "SAVEPOINT s1"), False, 0, True, None, True,
+    ),
+    "ac1_idle": (True, (), False, 0, False, None, False),
 }
 
 
@@ -1171,7 +1185,10 @@ class CallerTransactionPreservationTest(unittest.TestCase):
                 "diff_unchanged": lambda m, conn: self.assertEqual(
                     [d.status for d in m.diff_views([views[mv], views[mf]]).values()], ["NOOP", "NOOP"]
                 ),
-                "diff_changed": lambda m, conn: self.assertIn("50", " ".join(m.diff_view(views[mc]).pending_ddls)),
+                # Built-in calls only: no routine catalog read (MariaDB
+                # mysql.proc), so even a new SAVEPOINT must keep working.
+                "diff_builtin_only": lambda m, conn: self.assertEqual(m.diff_view(views[mv]).status, "NOOP"),
+                "diff_changed": lambda m, conn:self.assertIn("50", " ".join(m.diff_view(views[mc]).pending_ddls)),
                 "generate_new": gen,
                 "generate_many": gen_many,
                 "sync_unchanged": lambda m, conn: self.assertEqual(
@@ -1189,11 +1206,11 @@ class CallerTransactionPreservationTest(unittest.TestCase):
                 "repair_unknown": lambda m, conn: m.repair_view("nosuch"),
                 "backfill_complete_view": lambda m, conn: m.backfill_incrementally(plans[mv]),
             }
-            for state, (autocommit, pre, holds_lock, pending, savepoint, isolation) in _CALLER_STATES.items():
+            for state, (autocommit, pre, holds_lock, pending, savepoint, isolation, snapshot) in _CALLER_STATES.items():
                 for op_name, op in ops.items():
                     with self.subTest(state=state, op=op_name):
                         self._run_state_op(dsn, observer, state, op_name, op, autocommit, pre, holds_lock,
-                                           pending, savepoint, isolation, {"o": o, "l": l, "wr": wr}, (b, c))
+                                           pending, savepoint, isolation, snapshot, {"o": o, "l": l, "wr": wr}, (b, c))
         finally:
             for v in views:
                 try:
@@ -1315,7 +1332,7 @@ class CallerTransactionPreservationTest(unittest.TestCase):
 
     def _run_state_op(
         self, dsn: str, observer: Any, state: str, op_name: str, op: Any, autocommit: bool, pre: Sequence[str],
-        holds_lock: bool, pending: int, savepoint: bool, isolation: Any, names: Dict[str, str],
+        holds_lock: bool, pending: int, savepoint: bool, isolation: Any, snapshot: bool, names: Dict[str, str],
         base_tables: Sequence[str],
     ) -> None:
         caller = _mysql_connect(dsn, autocommit)
@@ -1363,6 +1380,11 @@ class CallerTransactionPreservationTest(unittest.TestCase):
                 _q(observer, "UNLOCK TABLES")
             self.assertTrue(mdl_free, f"{ctx}: metadata lock left on the base tables")
             self.assertEqual(_q(caller, f"SELECT COUNT(*) FROM {names['l']}")[0][0], pending, f"{ctx}: pending rows")
+            if snapshot:
+                # A change committed now is invisible to the caller's snapshot
+                # unless the operation ended the caller's transaction.
+                _q(observer, f"UPDATE {names['o']} SET n = n + 1 WHERE id = 1")
+                self.assertEqual(_q(caller, f"SELECT n FROM {names['o']} WHERE id = 1")[0][0], 0, f"{ctx}: snapshot")
             if savepoint:
                 _q(caller, "ROLLBACK TO SAVEPOINT s1")
             try:
@@ -1399,6 +1421,7 @@ class CallerTransactionPreservationTest(unittest.TestCase):
             finally:
                 caller.close()
                 _q(observer, f"DELETE FROM {names['l']}")  # a wrongly committed row must not fail later cases
+                _q(observer, f"UPDATE {names['o']} SET n = 0 WHERE id = 1")
 
 
 if __name__ == "__main__":

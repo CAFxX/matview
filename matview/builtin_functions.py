@@ -94,3 +94,16 @@ MYSQL_BUILTIN_SCALAR_FUNCTIONS = frozenset(
         "_ROWID",
     }
 )
+
+# Built-in aggregate and window functions of both MySQL 8.4 and MariaDB 11.8
+# (an engine-specific one, e.g. MariaDB MEDIAN, is a valid stored-function
+# name on the other engine). Like the scalar ones, an unqualified call always
+# resolves to the built-in.
+MYSQL_BUILTIN_AGGREGATE_AND_WINDOW_FUNCTIONS = frozenset(
+    {
+        "AVG", "BIT_AND", "BIT_OR", "BIT_XOR", "COUNT", "CUME_DIST", "DENSE_RANK", "FIRST_VALUE",
+        "GROUP_CONCAT", "JSON_ARRAYAGG", "JSON_OBJECTAGG", "LAG", "LAST_VALUE", "LEAD", "MAX", "MIN",
+        "NTH_VALUE", "NTILE", "PERCENT_RANK", "RANK", "ROW_NUMBER", "STD", "STDDEV", "STDDEV_POP",
+        "STDDEV_SAMP", "SUM", "VARIANCE", "VAR_POP", "VAR_SAMP",
+    }
+)

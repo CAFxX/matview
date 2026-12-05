@@ -37,7 +37,7 @@ from sqlglot import exp as sqlglot_exp
 
 from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
-from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
+from .builtin_functions import MYSQL_BUILTIN_AGGREGATE_AND_WINDOW_FUNCTIONS, MYSQL_BUILTIN_SCALAR_FUNCTIONS
 from .connectivity import dbapi_transaction_state
 from .logical_ir import SelectItem, ViewSpec
 from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
@@ -538,6 +538,7 @@ def result_types_record(spec: Any, fingerprint: Optional[str] = None) -> Dict[st
 # Clauses whose expressions never reach an output column: a function called
 # only there cannot change a result type.
 _NON_OUTPUT_ARGS = frozenset({"where", "group", "having", "order", "qualify", "on", "using", "limit", "offset", "partition_by"})
+_MYSQL_BUILTIN_FUNCTIONS = MYSQL_BUILTIN_SCALAR_FUNCTIONS | MYSQL_BUILTIN_AGGREGATE_AND_WINDOW_FUNCTIONS
 
 
 def output_function_calls(spec: ViewSpec, dialect: Dialect) -> List[str]:
@@ -548,7 +549,10 @@ def output_function_calls(spec: ViewSpec, dialect: Dialect) -> List[str]:
     A call sqlglot models (e.g. ``nvl``, ``median``) contributes every name
     of its function class, since a user-defined function of that name may be
     the one the engine calls. MySQL/MariaDB resolve an unqualified built-in
-    name before any stored function, so those are left out there."""
+    name (scalar, aggregate or window) before any stored function, so those
+    are left out there: a view calling only built-ins reads no routine
+    catalog (on MariaDB that read is of the non-transactional mysql.proc,
+    after which the caller's transaction refuses SAVEPOINT, error 1178)."""
     names: Set[str] = set()
     for sql in (spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views)):
         tree = _parse(sql, dialect)
@@ -567,13 +571,17 @@ def output_function_calls(spec: ViewSpec, dialect: Dialect) -> List[str]:
             if isinstance(call, sqlglot_exp.Anonymous):
                 candidates = [str(call.name).upper()]
                 qualified = isinstance(call.parent, sqlglot_exp.Dot) and call.parent.expression is call
+            elif dialect == Dialect.MYSQL:
+                # MySQL/MariaDB call the function as spelled, which the token
+                # scan below adds unless it is a built-in name.
+                continue
             else:
                 candidates = [n.upper() for n in type(call).sql_names()]
                 qualified = False
             for name in candidates:
                 if not name or name in _ROW_VALUE_CONSTRUCTORS:
                     continue
-                if dialect == Dialect.MYSQL and not qualified and name in MYSQL_BUILTIN_SCALAR_FUNCTIONS:
+                if dialect == Dialect.MYSQL and not qualified and name in _MYSQL_BUILTIN_FUNCTIONS:
                     continue
                 names.add(name)
         # sqlglot keeps no spelling of a modelled call (MySQL ``to_char`` is
@@ -586,7 +594,7 @@ def output_function_calls(spec: ViewSpec, dialect: Dialect) -> List[str]:
             name = tok.text.upper()
             if tok.token_type != sqlglot.TokenType.VAR or nxt.token_type != sqlglot.TokenType.L_PAREN:
                 continue
-            if name in anonymous or (dialect == Dialect.MYSQL and name in MYSQL_BUILTIN_SCALAR_FUNCTIONS):
+            if name in anonymous or (dialect == Dialect.MYSQL and name in _MYSQL_BUILTIN_FUNCTIONS):
                 continue
             names.add(name)
     return sorted(names)
