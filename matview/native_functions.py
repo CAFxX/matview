@@ -156,34 +156,43 @@ def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, 
     Without the catalog matview can tell neither whether a call is an
     aggregate nor whether it is STABLE/VOLATILE, and maintenance (full refresh
     included) equals the live view only for IMMUTABLE calls, so the view is
-    refused explicitly (fail closed) rather than guessed. A failed SELECT
-    aborts the caller's PostgreSQL transaction, so the read runs in a
-    savepoint that is rolled back before the refusal is raised; autocommit
-    connections roll the failed statement back themselves, and on an idle
-    connection the read opens (and the failure aborts) only a transaction of
-    its own. The server's report decides, not the driver's: psycopg2 believes
-    it is still in the transaction a ``COMMIT`` statement ended, where a
-    SAVEPOINT would fail outside a transaction block.
+    refused explicitly (fail closed) rather than guessed (_pg_catalog_read).
     """
-    savepoint = f"__mv_pg_proc_{uuid.uuid4().hex[:12]}"
+    try:
+        return _pg_catalog_read(conn, sql, (list(names),))
+    except Exception as exc:
+        raise UnsupportedMaterializedViewError(
+            f"cannot read pg_catalog.pg_proc for {', '.join(names)} ({str(exc).strip()}): without it "
+            f"matview cannot tell whether these calls are aggregates or scalar functions, nor whether "
+            f"they are IMMUTABLE, so it cannot guarantee that the materialized view equals the view. "
+            f"Grant SELECT on pg_catalog.pg_proc to this role and register again."
+        ) from exc
+
+
+def _pg_catalog_read(conn: Any, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
+    """Rows of a PostgreSQL catalog query; a failure is re-raised with the
+    connection's transaction as it was. A failed SELECT aborts the caller's
+    PostgreSQL transaction, so inside one the read runs in a savepoint that is
+    rolled back before the error propagates; autocommit connections roll the
+    failed statement back themselves, and on an idle connection the read
+    opens (and the failure aborts) only a transaction of its own. The
+    server's report decides, not the driver's: psycopg2 believes it is still
+    in the transaction a ``COMMIT`` statement ended, where a SAVEPOINT would
+    fail outside a transaction block."""
+    savepoint = f"__mv_pg_catalog_{uuid.uuid4().hex[:12]}"
     use_savepoint = not bool(getattr(conn, "autocommit", False)) and dbapi_transaction_state(conn) is not False
     cur = conn.cursor()
     try:
         if use_savepoint:
             cur.execute(f"SAVEPOINT {savepoint}")
         try:
-            cur.execute(sql, (list(names),))
+            cur.execute(sql, tuple(params)) if params else cur.execute(sql)
             rows = [tuple(r) for r in cur.fetchall()]
-        except Exception as exc:
+        except Exception:
             if use_savepoint:
                 cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 cur.execute(f"RELEASE SAVEPOINT {savepoint}")
-            raise UnsupportedMaterializedViewError(
-                f"cannot read pg_catalog.pg_proc for {', '.join(names)} ({str(exc).strip()}): without it "
-                f"matview cannot tell whether these calls are aggregates or scalar functions, nor whether "
-                f"they are IMMUTABLE, so it cannot guarantee that the materialized view equals the view. "
-                f"Grant SELECT on pg_catalog.pg_proc to this role and register again."
-            ) from exc
+            raise
         if use_savepoint:
             cur.execute(f"RELEASE SAVEPOINT {savepoint}")
         return rows
@@ -612,41 +621,87 @@ def result_types_fingerprint(
     so it may run inside any transaction): the definitions of its source
     columns (``source_columns``: type, collation), the signatures of the
     functions it calls that can reach an output column (return type,
-    character set and collation), and on MySQL/MariaDB the global value of a
-    type-affecting variable the query depends on. Equal digests mean the
-    result types read at registration are still the engine's result types,
-    so a recompile reuses them instead of probing again; a different digest
-    means the view drifted. A catalog that cannot be read is part of the
-    digest (fails towards "drifted")."""
+    character set and collation; MySQL/MariaDB loadable functions too), on
+    PostgreSQL the domains it may cast to and the user-defined operators and
+    casts, on MySQL/MariaDB the global value of a type-affecting variable the
+    query depends on, and the definition itself as the parser normalizes it
+    (string literals intact: two definitions that differ only inside a
+    literal type differently, though the acceptance digest folds them).
+    Equal digests mean the result types read at registration are still the
+    engine's result types, so a recompile reuses them instead of probing
+    again; a different digest means the view drifted. A catalog that cannot
+    be read is part of the digest (fails towards "drifted")."""
     h = hashlib.sha256()
     for col in source_columns:
         h.update(f"col:{col}\n".encode("utf-8"))
+    sqls = (spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views))
+    trees = [_parse(sql, dialect) for sql in sqls]
+    for sql, tree in zip(sqls, trees):
+        h.update(f"def:{tree.sql(dialect=_sqlglot_dialect(dialect)) if tree is not None else sql}\n".encode("utf-8"))
     names = output_function_calls(spec, dialect)
-    if names and dialect == Dialect.POSTGRES:
-        rows = _pg_proc_rows(
-            conn,
-            "SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), "
-            "pg_catalog.pg_get_function_result(p.oid), p.prokind "
-            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE upper(p.proname) = ANY(%s) ORDER BY 1, 2, 3",
-            names,
-        )
-        for r in rows:
-            h.update(f"fn:{r!r}\n".encode("utf-8"))
+    reads: List[Tuple[str, str, Tuple[Any, ...]]] = []
+    if dialect == Dialect.POSTGRES:
+        if names:
+            reads.append((
+                "fn",
+                "SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), "
+                "pg_catalog.pg_get_function_result(p.oid), p.prokind "
+                "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE upper(p.proname) = ANY(%s) ORDER BY 1, 2, 3",
+                (names,),
+            ))
+        if any(t is None or t.find(sqlglot_exp.Cast, sqlglot_exp.Binary, sqlglot_exp.Unary) for t in trees):
+            # A domain's base type (a cast target dropped and recreated) and
+            # user-defined operators and casts (oid >= 16384, the first
+            # non-system oid) decide output types the columns do not show.
+            words = sorted({
+                tok.text.upper()
+                for sql in sqls
+                for tok in sqlglot.Dialect.get_or_raise(_sqlglot_dialect(dialect)).tokenize(sql)
+                if tok.token_type in (sqlglot.TokenType.VAR, sqlglot.TokenType.IDENTIFIER)
+            })
+            reads += [
+                ("domain",
+                 "SELECT n.nspname, t.typname, pg_catalog.format_type(t.typbasetype, t.typtypmod), t.typcollation "
+                 "FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+                 "WHERE t.typtype = 'd' AND upper(t.typname) = ANY(%s) ORDER BY 1, 2",
+                 (words,)),
+                ("operator",
+                 "SELECT o.oprnamespace::regnamespace::text, o.oprname, o.oprleft::regtype::text, "
+                 "o.oprright::regtype::text, o.oprresult::regtype::text FROM pg_catalog.pg_operator o "
+                 "WHERE o.oid >= 16384 ORDER BY 1, 2, 3, 4", ()),
+                ("cast",
+                 "SELECT c.castsource::regtype::text, c.casttarget::regtype::text, c.castfunc::regprocedure::text, "
+                 "c.castcontext FROM pg_catalog.pg_cast c WHERE c.oid >= 16384 ORDER BY 1, 2", ()),
+            ]
+        for label, sql, params in reads:
+            try:
+                rows: List[Any] = _pg_catalog_read(conn, sql, params)
+            except Exception as exc:
+                rows = [("unreadable", type(exc).__name__)]
+            for r in rows:
+                h.update(f"{label}:{r!r}\n".encode("utf-8"))
     elif names and dialect == Dialect.MYSQL:
         ph = ", ".join(["%s"] * len(names))
-        try:
-            rows = _rows(
-                conn,
-                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, DTD_IDENTIFIER, CHARACTER_SET_NAME, COLLATION_NAME "
-                f"FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND UPPER(ROUTINE_NAME) IN ({ph}) "
-                "ORDER BY 1, 2",
-                names,
-            )
-        except Exception as exc:
-            rows = [("unreadable", type(exc).__name__)]
-        for r in rows:
-            h.update(f"fn:{tuple(_text(v) for v in r)!r}\n".encode("utf-8"))
+        # Stored functions, then loadable functions (which MySQL resolves
+        # before stored ones): the tables classification reads.
+        for label, alternatives in (
+            ("fn", ("SELECT ROUTINE_SCHEMA, ROUTINE_NAME, DTD_IDENTIFIER, CHARACTER_SET_NAME, COLLATION_NAME "
+                    f"FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND UPPER(ROUTINE_NAME) IN ({ph}) "
+                    "ORDER BY 1, 2",)),
+            ("udf", (f"SELECT UDF_NAME, UDF_TYPE, UDF_RETURN_TYPE FROM performance_schema.user_defined_functions "
+                     f"WHERE UPPER(UDF_NAME) IN ({ph}) ORDER BY 1",
+                     f"SELECT name, type, ret FROM mysql.func WHERE UPPER(name) IN ({ph}) ORDER BY 1")),
+        ):
+            rows = [("unreadable",)]
+            for sql in alternatives:
+                try:
+                    rows = _rows(conn, sql, names)
+                    break
+                except Exception as exc:
+                    rows = [("unreadable", type(exc).__name__)]
+            for r in rows:
+                h.update(f"{label}:{tuple(_text(v) for v in r)!r}\n".encode("utf-8"))
     if dialect == Dialect.MYSQL:
         variables = _mysql_type_variables_used(spec)
         if variables:
@@ -780,6 +835,18 @@ def probe_ordered_result_types(conn: Any, dialect: Dialect, select_sql: str) -> 
                             f"PostgreSQL view output has a pseudo-type column ({str(exc).strip()}); "
                             f"PostgreSQL does not allow pseudo-type columns in tables or views. "
                             f"Cast the expression to a named composite type or to TEXT."
+                        ) from exc
+                    if pgcode != "42883":
+                        # Only a function the server lacks (a matview-portable
+                        # aggregate such as TOTAL) leaves columns to the
+                        # static model; any other failure (a lock or statement
+                        # timeout, a cancel) would store guessed types.
+                        raise UnsupportedMaterializedViewError(
+                            f"PostgreSQL could not report the result types of the view's query "
+                            f"({str(exc).strip()}); matview stores the engine's own result types and "
+                            f"does not guess them. Remove the cause (e.g. a lock_timeout or "
+                            f"statement_timeout too short for CREATE TEMPORARY VIEW) and run the "
+                            f"operation again."
                         ) from exc
                     raise
                 finally:

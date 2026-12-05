@@ -369,6 +369,86 @@ class StoredResultTypesTest(unittest.TestCase):
                 (spec,) = parse_view_definitions(f"CREATE VIEW v AS {select};", dialect=Dialect.MYSQL)
                 self.assertEqual(_mysql_type_variables_used(spec), want)
 
+    def test_fingerprint_sees_every_catalog_input(self) -> None:
+        """Metamorphic: changing any catalog row a result type derives from
+        (stored or loadable function, PostgreSQL domain, user operator or
+        cast), or the definition inside a string literal, changes the
+        fingerprint; changing an unrelated row or the definition's spacing
+        does not. A catalog that cannot be read is a distinct digest."""
+        from matview.native_functions import result_types_fingerprint
+        from matview.sql_frontend import parse_view_definitions
+
+        class Catalog:
+            """Answers each catalog query from ``rows`` by the first key
+            contained in its SQL; ``fail`` keys raise."""
+
+            def __init__(self, rows: Dict[str, List[Tuple[Any, ...]]], fail: Sequence[str] = ()) -> None:
+                self.rows, self.fail, self.autocommit = rows, fail, True
+
+            def cursor(self) -> Any:
+                outer = self
+
+                class Cur:
+                    result: List[Tuple[Any, ...]] = []
+
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        key = next((k for k in outer.rows if k in sql), None)
+                        if key in outer.fail:
+                            raise RuntimeError(f"denied: {key}")
+                        self.result = list(outer.rows.get(key, [])) if key else []
+
+                    def fetchall(self) -> List[Tuple[Any, ...]]:
+                        return self.result
+
+                    def close(self) -> None:
+                        pass
+
+                return Cur()
+
+        def fp(dialect: Dialect, select: str, rows: Dict[str, List[Tuple[Any, ...]]], fail: Sequence[str] = ()) -> str:
+            (spec,) = parse_view_definitions(f"CREATE VIEW v AS {select};", dialect=dialect)
+            return result_types_fingerprint(Catalog(rows, fail), dialect, spec, ["t.v:INT:"])
+
+        my_rows = {"ROUTINES": [("db", "f", "varchar(5)", "utf8mb4", "utf8mb4_0900_ai_ci")],
+                   "user_defined_functions": [("u", "function", "string")], "mysql.func": [("u", 0, 0)]}
+        my = "SELECT id, f(v) AS a, u(v) AS b FROM t"
+        base = fp(Dialect.MYSQL, my, my_rows)
+        for label, change in (
+            ("stored function return type", {"ROUTINES": [("db", "f", "varchar(9)", "utf8mb4", "utf8mb4_0900_ai_ci")]}),
+            ("loadable function return type", {"user_defined_functions": [("u", "function", "real")]}),
+        ):
+            with self.subTest(mysql=label):
+                self.assertNotEqual(fp(Dialect.MYSQL, my, {**my_rows, **change}), base)
+        with self.subTest(mysql="loadable functions from mysql.func when performance_schema is unreadable"):
+            fallback = fp(Dialect.MYSQL, my, my_rows, fail=("user_defined_functions",))
+            self.assertNotEqual(fp(Dialect.MYSQL, my, {**my_rows, "mysql.func": [("u", 0, 1)]},
+                                   fail=("user_defined_functions",)), fallback)
+        with self.subTest(mysql="unreadable catalog"):
+            self.assertNotEqual(fp(Dialect.MYSQL, my, my_rows, fail=("ROUTINES",)), base)
+        with self.subTest(mysql="string literal"):
+            lit = "SELECT id, CONCAT(v, '  x') AS c FROM t"
+            self.assertNotEqual(fp(Dialect.MYSQL, lit, my_rows), fp(Dialect.MYSQL, lit.replace("'  x'", "' x'"), my_rows))
+            self.assertEqual(fp(Dialect.MYSQL, lit, my_rows), fp(Dialect.MYSQL, lit.replace(", ", ",   "), my_rows))
+
+        pg_rows = {"pg_proc": [("public", "f", "x integer", "bigint", "f")],
+                   "pg_type": [("public", "d", "numeric(10,2)", 0)],
+                   "pg_operator": [("public", "+", "money2", "money2", "money2")],
+                   "pg_cast": [("money2", "numeric", "-", "e")]}
+        pg = "SELECT id, f(v) AS a, v::d + 1 AS b FROM t"
+        base = fp(Dialect.POSTGRES, pg, pg_rows)
+        for label, change in (
+            ("function", {"pg_proc": [("public", "f", "x integer", "numeric", "f")]}),
+            ("domain base type", {"pg_type": [("public", "d", "numeric(12,4)", 0)]}),
+            ("user operator", {"pg_operator": [("public", "+", "money2", "money2", "numeric")]}),
+            ("user cast", {"pg_cast": [("money2", "numeric", "public.m2n(money2)", "i")]}),
+        ):
+            with self.subTest(postgres=label):
+                self.assertNotEqual(fp(Dialect.POSTGRES, pg, {**pg_rows, **change}), base)
+        with self.subTest(postgres="no operator or cast: those catalogs are not read"):
+            plain = "SELECT id, v FROM t"
+            self.assertEqual(fp(Dialect.POSTGRES, plain, pg_rows),
+                             fp(Dialect.POSTGRES, plain, {**pg_rows, "pg_operator": [], "pg_type": []}))
+
 
 class NativeExpressionResultTypesTest(unittest.TestCase):
     def test_expression_result_types_match_live_view(self) -> None:
@@ -1148,6 +1228,63 @@ class CliGenerateReadsEngineTypesTest(unittest.TestCase):
                         _q(conn, s)
                     conn.commit()
                     conn.close()
+
+
+class PostgresTypeInputsTest(unittest.TestCase):
+    """PostgreSQL: a domain dropped and recreated with another base type
+    (the backing column holds the base type) makes the view drift instead
+    of keeping stored types the live view no longer returns; a probe the
+    server cannot run (here a lock timeout) refuses instead of storing the
+    static model's types."""
+
+    def test_domain_change_drifts_and_failed_probe_refuses(self) -> None:
+        engines = [(e, d) for e, d in _native_engines() if e == Dialect.POSTGRES]
+        if not engines:
+            self.skipTest("set POSTGRES_DSN")
+        (_, dsn), = engines
+        import psycopg2
+
+        tag = uuid.uuid4().hex[:8]
+        t, d, mv, ml = f"pd_{tag}", f"pdd_{tag}", f"pdv_{tag}", f"pdl_{tag}"
+        admin = psycopg2.connect(dsn)
+        admin.autocommit = True
+        _q(admin, f"CREATE DOMAIN {d} AS numeric(10,2)")
+        _q(admin, f"CREATE TABLE {t} (id int PRIMARY KEY, amt numeric)")
+        _q(admin, f"INSERT INTO {t} VALUES (1, 1.23456)")
+        m = MaterializedViewManager(admin, dialect=Dialect.POSTGRES)
+        locker = psycopg2.connect(dsn)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                m.register_view(f"CREATE VIEW {mv} AS SELECT id, amt::{d} AS a FROM {t};")
+            self.assertEqual(m.check_schema_drift()[mv], "ok")
+            _q(admin, f"ALTER TABLE {t} ADD COLUMN z int")  # unrelated: drift comes from the domain only
+            _q(admin, f"ALTER TABLE {t} DROP COLUMN z")
+            _q(admin, f"DROP DOMAIN {d} CASCADE")
+            _q(admin, f"CREATE DOMAIN {d} AS numeric(12,4)")
+            self.assertEqual(m.check_schema_drift()[mv], "drifted")
+            # A probe that cannot run is refused, never typed statically.
+            locker.autocommit = False
+            _q(locker, f"LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE")
+            _q(admin, "SET lock_timeout = '200ms'")
+            with self.assertRaises(UnsupportedMaterializedViewError) as cm:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    m.register_view(f"CREATE VIEW {ml} AS SELECT id, amt * 2 AS a FROM {t};")
+            self.assertIn("could not report the result types", str(cm.exception))
+            locker.rollback()
+            _q(admin, "RESET lock_timeout")
+            self.assertNotIn(ml, m.get_catalog())
+        finally:
+            locker.close()
+            for v in (mv, ml):
+                try:
+                    m.drop_view(v)
+                except Exception:
+                    pass
+            _q(admin, f"DROP TABLE IF EXISTS {t} CASCADE")
+            _q(admin, f"DROP DOMAIN IF EXISTS {d} CASCADE")
+            admin.close()
 
 
 class CallerTransactionPreservationTest(unittest.TestCase):

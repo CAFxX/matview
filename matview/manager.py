@@ -3759,7 +3759,16 @@ class MaterializedViewManager:
                     raise refusal
 
         # About to execute DDL for the created and updated views: read their
-        # result types now if they are pending.
+        # result types now if they are pending, after the last refusal that
+        # needs no plan (registration refuses a shadowing TEMPORARY table).
+        self._refuse_mysql_temporary_shadows([
+            t
+            for v_spec in [
+                *untyped,
+                *(s for s, p, sig in planned if (catalog.get(p.view_name) or {}).get("signature_hash") != sig),
+            ]
+            for t in getattr(v_spec, "referenced_tables", ())
+        ])
         for v_spec in untyped:
             plan = self._probe_compile(functools.partial(compile_, v_spec, True))
             planned.append((v_spec, plan, self._compute_signature(plan, schemas)))
@@ -5879,31 +5888,29 @@ class MaterializedViewManager:
                 v_spec, fingerprint, pending = self._with_result_types(
                     v_spec, introspected, self._installed_result_types(v_spec, catalog), probe=probe
                 )
-            try:
-                compiled = generate_materialized_view(
-                    schemas,
-                    v_spec,
-                    dialect=self.dialect,
-                    ignore_limitations=effective_ignore,
-                    accept_limitations=self._effective_accept(v_spec, catalog, accept_limitations),
-                    object_prefix=self.object_prefix,
-                    strict=effective_strict,
-                    engine_version=self.engine_version,
-                    pg_fillfactor=getattr(self, "pg_fillfactor", 80),
-                    sqlite_strict_backing=getattr(self, "sqlite_strict_backing", False),
-                    sqlite_without_rowid=getattr(self, "sqlite_without_rowid", True),
-                    watermark_catalog_table=self.catalog_table if incremental_backfill else None,
-                    repair_fence_catalog_table=self.catalog_table if self.dialect == Dialect.POSTGRES else None,
-                    plain_views=plain_views,
-                    current_schema=cur_schema,
-                )
-            except ResultTypeUnknownError:
-                if not pending:
-                    raise
-                raise self._result_types_unavailable("diff_views", getattr(v_spec, "view_name", "?")) from None
-            compiled_plans.append(
-                replace(compiled, result_types_fingerprint=fingerprint, result_types_pending=pending)
+            if pending:
+                # Types to read again mean a new or changed definition or a
+                # changed catalog fingerprint: never NOOP, and the stand-in
+                # plan (and its announcements) must not be shown.
+                raise self._result_types_unavailable("diff_views", v_spec.view_name)
+            compiled = generate_materialized_view(
+                schemas,
+                v_spec,
+                dialect=self.dialect,
+                ignore_limitations=effective_ignore,
+                accept_limitations=self._effective_accept(v_spec, catalog, accept_limitations),
+                object_prefix=self.object_prefix,
+                strict=effective_strict,
+                engine_version=self.engine_version,
+                pg_fillfactor=getattr(self, "pg_fillfactor", 80),
+                sqlite_strict_backing=getattr(self, "sqlite_strict_backing", False),
+                sqlite_without_rowid=getattr(self, "sqlite_without_rowid", True),
+                watermark_catalog_table=self.catalog_table if incremental_backfill else None,
+                repair_fence_catalog_table=self.catalog_table if self.dialect == Dialect.POSTGRES else None,
+                plain_views=plain_views,
+                current_schema=cur_schema,
             )
+            compiled_plans.append(replace(compiled, result_types_fingerprint=fingerprint))
 
         pg_trigger_drift: Dict[str, str] = {}
         if self.dialect == Dialect.POSTGRES and catalog:
@@ -5927,8 +5934,6 @@ class MaterializedViewManager:
 
             resolved_cat_name = self._resolve_catalog_name(v_name, catalog)
             existing = catalog.get(resolved_cat_name)
-            if plan.result_types_pending and (existing is None or existing["signature_hash"] != sig):
-                raise self._result_types_unavailable("diff_views", v_name)
 
             if existing is None:
                 pending_changes = {
@@ -6492,9 +6497,11 @@ def generate_materialized_view(
         )
     else:
         view_spec = view_sql_or_spec
-    if isinstance(view_spec, ViewSpec):
-        view_spec = entry_state.result_types(schema_sql_or_dict, eff_dialect, view_spec, "generate_materialized_view")
-    entry_state.end_own_transaction(schema_sql_or_dict, eff_dialect)
+    try:
+        if isinstance(view_spec, ViewSpec):
+            view_spec = entry_state.result_types(schema_sql_or_dict, eff_dialect, view_spec, "generate_materialized_view")
+    finally:
+        entry_state.end_own_transaction(schema_sql_or_dict, eff_dialect)
 
     try:
         compiler = IncrementalViewCompiler(
@@ -6590,8 +6597,10 @@ def generate_materialized_views(
         current_schema=eff_current_schema,
         schemas=schemas,
     )
-    specs = [entry_state.result_types(schema_sql_or_dict, eff_dialect, vs, "generate_materialized_views") for vs in specs]
-    entry_state.end_own_transaction(schema_sql_or_dict, eff_dialect)
+    try:
+        specs = [entry_state.result_types(schema_sql_or_dict, eff_dialect, vs, "generate_materialized_views") for vs in specs]
+    finally:
+        entry_state.end_own_transaction(schema_sql_or_dict, eff_dialect)
     plans: List[MaterializedViewPlan] = []
     for vs in specs:
         comp = IncrementalViewCompiler(
