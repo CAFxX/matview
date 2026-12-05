@@ -646,7 +646,9 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
         accept = ["MYSQL_NO_TRUNCATE_TRIGGER"] if engine == Dialect.MYSQL else []
         failures: List[str] = []
         refused: Dict[str, str] = {}
-        pairs: List[Tuple[str, str, str, str, str]] = []  # (expr, shape, mv, live, select)
+        # (expr, shape, mv, live, select, catalog types of mv and live): the
+        # catalog types are fixed by the DDL, so they are read once.
+        pairs: List[Tuple[str, str, str, str, str, Tuple[Any, Any]]] = []
         tables: List[str] = []
         lives: List[str] = []
         if engine == Dialect.POSTGRES:
@@ -706,7 +708,7 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
                 conn.commit()
                 if mv_cat != live_cat and not _catalog_quirk(engine, mv_cat, live_cat):
                     failures.append(f"{shape} {expr}: catalog {mv_cat} != live {live_cat}")
-                pairs.append((expr, shape, mv, live, select))
+                pairs.append((expr, shape, mv, live, select, (mv_cat, live_cat)))
 
             for expr in sorted(_MUST_REGISTER[engine]):
                 for shape, _ in _SHAPES:
@@ -714,7 +716,7 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
                         failures.append(f"{shape} {expr}: refused ({refused[f'{shape} {expr}']})")
 
             def check(step: str) -> None:
-                for expr, shape, mv, live, _ in pairs:
+                for expr, shape, mv, live, _, cats in pairs:
                     cur.execute(f"SELECT * FROM {mv}")
                     a = sorted((tuple(_exact(x) for x in r) for r in cur.fetchall()), key=repr)
                     da = _description(cur)
@@ -725,8 +727,6 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
                     if a != b:
                         failures.append(f"{step} {shape} {expr}: rows {a} != live {b}")
                         continue
-                    cats = (_catalog(engine, cur, mv, mariadb), _catalog(engine, cur, live, mariadb))
-                    conn.commit()
                     meta = _wire_mismatches(engine, da, db, *cats)
                     if meta:
                         failures.append(f"{step} {shape} {expr}: {meta}")
@@ -747,7 +747,7 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
                 if engine == Dialect.POSTGRES:
                     cur.execute(f'DROP SCHEMA "{schema}" CASCADE')
                 else:
-                    for _, _, mv, _, _ in pairs:
+                    for _, _, mv, _, _, _ in pairs:
                         manager.drop_view(mv)
                     for live in lives:
                         cur.execute(f"DROP VIEW IF EXISTS {live}")
