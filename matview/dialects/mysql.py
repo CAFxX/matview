@@ -147,12 +147,6 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     aggregate or window result of its own query block (11.8: the live query
     already reports a member as absent, or a cached trigger statement does)."""
     block = node.find_ancestor(sqlglot_exp.Select)
-    lhs = node.this
-    while isinstance(lhs, sqlglot_exp.Paren):
-        lhs = lhs.this
-    # A bare COUNT over the one implicit group is answered correctly.
-    if isinstance(lhs, sqlglot_exp.Count) and block is not None and not block.args.get("group"):
-        return
     for call in node.this.walk():
         if not (isinstance(call, sqlglot_exp.Window) or is_aggregate_call(call, frozenset(aggregates), "mysql")):
             continue

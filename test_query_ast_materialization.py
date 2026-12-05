@@ -769,9 +769,8 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.id, d.m NOT IN (SELECT v.g FROM v) AS f FROM x CROSS JOIN (SELECT (SELECT MAX(u.g) FROM u) AS m) AS d", False),
     ("SELECT x.id, d.m IN (SELECT v.g FROM v) AS f FROM x "
      "CROSS JOIN (SELECT (SELECT u.g FROM u ORDER BY u.id LIMIT 1) AS m) AS d", False),
-    # A bare COUNT over the implicit group is answered correctly.
-    ("SELECT COUNT(*) IN (SELECT v.g FROM v) AS f, COUNT(x.g) NOT IN (SELECT v.g FROM v) AS h FROM x", False),
-    ("SELECT SUM(x.w) AS s FROM x HAVING COUNT(*) IN (SELECT v.g FROM v)", False),
+    # A COUNT is no exception, though never NULL and without GROUP BY: over a join it goes stale.
+    ("SELECT COUNT(x.g) NOT IN (SELECT v.g FROM v) AS f, SUM(x.g) AS s FROM x JOIN u ON u.id = x.id", True),
 )
 # SQLite: writes to the relation of `IN name` were missed, also through plain views.
 _MEMBERSHIP_SQLITE_REGRESSIONS = (
@@ -875,9 +874,8 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
             views.append((template.format(p=rows, r=rows), rows.startswith(_MEMBERSHIP_UNCORRELATED_LHS)))
             continue
         p = predicate("global" if context == "global" else "grouped")
-        # MariaDB refuses an aggregate left side, except a bare COUNT over the implicit group.
-        refused = p.lstrip("(").startswith(_MEMBERSHIP_AGGREGATE_CALLS) and not (context == "global" and p.startswith("COUNT("))
-        views.append((template.format(a=p), refused))
+        # MariaDB refuses an aggregate left side.
+        views.append((template.format(a=p), p.lstrip("(").startswith(_MEMBERSHIP_AGGREGATE_CALLS)))
     return views, used
 
 
@@ -1059,7 +1057,7 @@ class MembershipPredicateTests(unittest.TestCase):
             f"x.g <> x.id + 1 <= SOME {subquery}": "Parenthesize",
             f"(SELECT MAX(v.g) FROM v) IN {subquery}": "derived table",
             f"((SELECT v.g FROM v ORDER BY v.id LIMIT 1)) > ALL {subquery}": "derived table",
-            f"COUNT(*) + 1 IN {subquery}": "derived table",
+            f"COUNT(*) IN {subquery}": "derived table",
             f"JSON_ARRAYAGG(x.g) IN {subquery}": "derived table",
             f"(SELECT SUM(x.g)) IN {subquery}": "derived table",
             nested: "nested more than 6 deep",
@@ -1076,7 +1074,6 @@ class MembershipPredicateTests(unittest.TestCase):
                 generate(item)
         for item in (
             f"(SELECT MAX(v.g) FROM v WHERE v.id = x.id) IN {subquery}",  # correlated, with its own aggregate
-            f"COUNT(*) IN {subquery}",
             f"x.g = x.id IN {subquery}",
             f"x.g < x.id = ANY {subquery}",
             f"x.g LIKE '1' IN {subquery}",
