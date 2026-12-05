@@ -1275,6 +1275,22 @@ class Tier2Mixin(MixinHost):
             return False
         return parsed.this in self._MYSQL_NATURAL_GROUP_KEY_TYPES
 
+    def _name_unaliased_projections(self, sql: str, names: Sequence[str]) -> str:
+        """``sql`` with every unaliased expression of its outer SELECT list
+        given its backing column's name, so that maintenance can select it."""
+        select = _find_top_level_token(sql, (SQLGlotTokenType.SELECT,), dialect=self.dialect)
+        end = _find_top_level_token(sql, (SQLGlotTokenType.FROM,), dialect=self.dialect)
+        assert select is not None and end is not None, sql
+        items = _split_top_level(sql[select.end + 1 : end.start], ",", dialect=self.dialect)
+        if len(items) != len(names):
+            return sql  # an expanded star: its columns carry their own names
+        for i, (item, name) in enumerate(zip(items, names)):
+            node = parse_sql_ast(f"SELECT {item}", dialect=self.dialect).expressions[0]
+            named = isinstance(node, sqlglot_exp.Alias) or (isinstance(node, sqlglot_exp.Column) and node.name == name)
+            if not named and not node.is_star:
+                items[i] = f"{item}\nAS {self._q(name)}"
+        return f"{sql[: select.end + 1]} " + "\n, ".join(items) + f"\n{sql[end.start :]}"
+
     def _compile_tier2_group_scoped(self) -> MaterializedViewPlan:
         if self.dialect == Dialect.MYSQL and any(
             "FULL" in j.join_type.upper() for j in self.view.joins
@@ -1418,6 +1434,8 @@ class Tier2Mixin(MixinHost):
         )
 
         raw_q = self._rewrite_sqlite_total_in_sql(self.view.raw_select_sql.strip().rstrip(";"))
+        if self.dialect != Dialect.POSTGRES:  # which renames them by an alias list below
+            raw_q = self._name_unaliased_projections(raw_q, user_columns)
         if hidden_grp_defs:
             tok_from = _find_top_level_token(raw_q, (SQLGlotTokenType.FROM,), dialect=self.dialect)
             assert tok_from is not None

@@ -99,8 +99,9 @@ class Tier1ZSetMixin(MixinHost):
                 or bs.base_table.lower() not in self._schemas_lower
             ):
                 return None
-            if bs.where_clause and _has_subquery_ast(bs.where_clause, dialect=self.dialect):
-                return None
+            filters = (bs.where_clause, *(it.raw_expr for it in bs.select_items))
+            if any(f and _has_subquery_ast(f, dialect=self.dialect) for f in filters):
+                return None  # writes to the subquery's tables would go unseen
             if col_count is None:
                 col_count = len(bs.select_items)
             elif len(bs.select_items) != col_count:

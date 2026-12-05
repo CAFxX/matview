@@ -33,6 +33,7 @@ import warnings
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from matview_sync import (
+    EngineLimitationError,
     EngineLimitationWarning,
     MaintenanceStrategy,
     MaterializedViewManager,
@@ -237,6 +238,102 @@ class SqliteTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE '%v_nope%'").fetchone(), (0,))
             finally:
                 conn.close()
+
+
+class SqliteNondeterministicCallTests(unittest.TestCase):
+    """SQLite calls that answer from the calling connection, the clock or the
+    random generator cannot be maintained: every spelling is refused wherever it
+    is written, and look-alikes keep matching the live view."""
+
+    CALLS = (
+        "changes()", "total_changes()", "last_insert_rowid()", '"changes"()', "CHANGES ()",
+        "random()", "[random]()", "randomblob(2)",
+        "date()", "time('NOW')", "datetime('now', '+1 day')", "julianday()", "unixepoch('now')",
+        "strftime('%s')", "strftime('%s', 'now')", "timediff('now', v)", "timediff(v, 'NOW')",
+        "unixepoch('subsec')", "julianday('SubSecond')", "strftime('%s', 'subsec')",
+        "date(('now'))", "datetime(((+'now')) COLLATE nocase)", 'date("NOW")', "time(x'6e6f77')", "date(X'4E4F57')",
+    )
+    POSITIONS = (
+        "SELECT id, {c} AS a FROM t",
+        "SELECT id FROM t WHERE v IS NOT {c}",
+        "SELECT id, (SELECT MAX({c}) FROM t) AS a FROM t",
+        "WITH c AS (SELECT id, {c} AS a FROM t) SELECT * FROM c",
+        "SELECT id FROM t UNION ALL SELECT {c} FROM t",
+        "SELECT t.id FROM t, json_each(json_array({c})) AS j",
+        "SELECT * FROM pv_state",
+    )
+
+    def _conn(self, call: str = "1") -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, changes INTEGER)")
+        conn.execute(f"CREATE VIEW pv_state AS SELECT id, {call} AS a FROM t")
+        conn.execute('CREATE TABLE w (k INTEGER PRIMARY KEY, "now" INTEGER)')
+        conn.execute("INSERT INTO t VALUES (1, 0, 5), (2, 86400, NULL)")
+        conn.commit()
+        return conn
+
+    def test_calls_are_refused_in_every_position(self) -> None:
+        for i, call in enumerate(self.CALLS):
+            conn = self._conn(call)
+            try:
+                for j, position in enumerate(self.POSITIONS):
+                    sql = position.format(c=call)
+                    with self.subTest(sql=sql, call=call):
+                        with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv_{i}_{j} AS {sql}")
+                        conn.rollback()
+                self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall(), [])
+            finally:
+                conn.close()
+
+    def test_lookalikes_match_the_live_view(self) -> None:
+        views = (
+            "SELECT id, date(v, 'unixepoch') AS d, time(v) AS tm, strftime('%Y', v, 'unixepoch') AS y FROM t",
+            "SELECT id, datetime(v, 'unixepoch') AS d, julianday(v) AS j, changes FROM t",
+            "SELECT id, datetime(v, 'unixepoch', 'subsec') AS d, date(v || 'now') AS e, strftime('now', v) AS f FROM t",
+            "SELECT id, 'changes() now' AS s FROM t",
+            """SELECT id, date("v", 'unixepoch') AS d, date(x'323032362d30312d3031') AS e FROM t""",
+            """SELECT k, date(w."now", 'unixepoch') AS d FROM w""",
+            "WITH changes(a) AS (SELECT v FROM t) SELECT a FROM changes",
+        )
+        conn = self._conn()
+        try:
+            manager = MaterializedViewManager(conn)
+            conn.execute("INSERT INTO w VALUES (1, 86400)")
+            conn.commit()
+            for i, sql in enumerate(views):
+                manager.register_view(f"CREATE VIEW mv{i} AS {sql}")
+
+            def compare() -> None:
+                for i, sql in enumerate(views):
+                    self.assertEqual(
+                        sorted(map(repr, conn.execute(f"SELECT * FROM mv{i}"))), sorted(map(repr, conn.execute(sql))), sql
+                    )
+
+            compare()
+            conn.execute("INSERT INTO t VALUES (3, 172800, 1)")
+            conn.execute("DELETE FROM t WHERE id = 1")
+            conn.execute("INSERT INTO w VALUES (2, 0)")
+            conn.execute('UPDATE w SET "now" = 172800 WHERE k = 1')
+            conn.commit()
+            compare()
+        finally:
+            conn.close()
+
+    def test_connection_state_remedy_registers_and_matches(self) -> None:
+        conn = self._conn()
+        try:
+            with self.assertRaisesRegex(EngineLimitationError, "store the value in a column of the base table"):
+                MaterializedViewManager(conn).register_view("CREATE VIEW mv AS SELECT id, changes() AS a FROM t")
+            conn.rollback()
+            sql = "SELECT id, changes AS a FROM t"
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {sql}")
+            conn.execute("UPDATE t SET v = v + 1")
+            conn.execute("INSERT INTO t VALUES (3, 1, changes())")
+            conn.commit()
+            self.assertEqual(sorted(map(repr, conn.execute("SELECT * FROM mv"))), sorted(map(repr, conn.execute(sql))))
+        finally:
+            conn.close()
 
 
 class _NoFunctionListCursor(sqlite3.Cursor):

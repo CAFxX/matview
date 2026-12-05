@@ -6099,14 +6099,17 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         for tr_n in p5.trigger_names:
             self.assertLessEqual(len(tr_n), 62, f"Trigger name too long: {tr_n}")
 
-        # Corpus 6: MariaDB NOT IN (SELECT ...) lowered to NOT EXISTS (...) in MySQL trigger SQL
+        # Corpus 6: a NULL left side never reaches MariaDB's NOT IN (SELECT ...)
+        # in trigger SQL; MySQL runs the view's own predicate.
         c6 = corpus["corpus_06_mariadb_not_in_subquery_empty_transition_with_null_lhs"]
-        p6 = generate_materialized_view(
-            c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN
-        )
-        for tr_ddl in p6.trigger_ddls:
-            self.assertNotIn("NOT IN", tr_ddl.upper())
-            self.assertIn("NOT EXISTS", tr_ddl.upper())
+        for version, guarded in (("mariadb-11.8", True), ("mysql-8.4", False)):
+            p6 = generate_materialized_view(
+                c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version(version),
+                ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
+            )
+            for tr_ddl in p6.trigger_ddls:
+                self.assertIn("PARENT_ID NOT IN (SELECT", tr_ddl.upper())
+                self.assertEqual("CASE WHEN (PARENT_ID) IS NULL THEN IF(EXISTS (SELECT" in tr_ddl.upper(), guarded, tr_ddl)
 
     def test_postgres_nested_case_result_types_follow_native_common_type(self) -> None:
         schema = """
