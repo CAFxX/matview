@@ -769,6 +769,9 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.id, d.m NOT IN (SELECT v.g FROM v) AS f FROM x CROSS JOIN (SELECT (SELECT MAX(u.g) FROM u) AS m) AS d", False),
     ("SELECT x.id, d.m IN (SELECT v.g FROM v) AS f FROM x "
      "CROSS JOIN (SELECT (SELECT u.g FROM u ORDER BY u.id LIMIT 1) AS m) AS d", False),
+    # Arithmetic or a function around that subquery is evaluated afresh.
+    ("SELECT x.id, ((SELECT MAX(u.g) FROM u) + 0) NOT IN (SELECT v.g FROM v) AS f, "
+     "COALESCE((SELECT MAX(u.g) FROM u), 3) IN (SELECT v.g FROM v) AS h FROM x", False),
     # A COUNT is no exception, though never NULL and without GROUP BY: over a join it goes stale.
     ("SELECT COUNT(x.g) NOT IN (SELECT v.g FROM v) AS f, SUM(x.g) AS s FROM x JOIN u ON u.id = x.id", True),
 )
@@ -1025,8 +1028,10 @@ class MembershipPredicateTests(unittest.TestCase):
 
     def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:
         """Only MariaDB gets the guard, and not where NULL and FALSE filter alike."""
-        schema = "CREATE TABLE x (id INT PRIMARY KEY, g INT); CREATE TABLE v (id INT PRIMARY KEY, g INT);"
+        schema = "CREATE TABLE x (id INT PRIMARY KEY, g INT, __mv_probe INT); CREATE TABLE v (id INT PRIMARY KEY, g INT);"
         views = {
+            # A view's own column named like the guard's probe leaves the filter a filter.
+            "SELECT x.__mv_probe FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT v.g FROM v)": 0,
             "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v) AND (x.id = ANY (SELECT v.id FROM v) OR x.id = 1)": 0,
             "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)": 1,
             "SELECT x.id FROM x WHERE NOT (x.g IN (SELECT v.g FROM v))": 1,

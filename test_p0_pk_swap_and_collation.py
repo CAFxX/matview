@@ -586,6 +586,19 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
                 sorted(con.execute("SELECT a, b FROM ibc;").fetchall(), key=repr),
             )
 
+            # The full-refresh offset template selected unaliased expressions by a
+            # name they do not have ("no such column: col_1").
+            for i, sql in enumerate((
+                "SELECT a, a + 1 FROM ibc ORDER BY a, 2 LIMIT 5",
+                "SELECT a, (SELECT MAX(a) FROM ibc) FROM ibc UNION ALL SELECT a, a FROM ibc",
+            )):
+                mgr.register_view(f"CREATE VIEW ibx{i} AS {sql};", incremental_backfill=True, batch_size=2)
+                self.assertEqual(
+                    sorted(con.execute(f"SELECT * FROM ibx{i};").fetchall(), key=repr),
+                    sorted(con.execute(sql).fetchall(), key=repr),
+                    sql,
+                )
+
             p_uall = generate_materialized_view(
                 "CREATE TABLE ib (id INT PRIMARY KEY, val TEXT);",
                 "CREATE VIEW ua_inc_mv AS SELECT id, val FROM ib UNION ALL SELECT id, val FROM ib;",

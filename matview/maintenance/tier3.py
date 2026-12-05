@@ -270,11 +270,15 @@ class Tier3Mixin(MixinHost):
             self._pg_offset_order_expr(c, col_types_by_pos[k - 1] if k - 1 < len(col_types_by_pos) else "", k)
             for k, c in enumerate(user_columns, start=1)
         )
+        # PostgreSQL renames the columns in the alias list. The others take them by
+        # position, as the initial population does: an unaliased expression has no
+        # usable name.
+        projection = cols_csv if self.dialect == Dialect.POSTGRES else "*"
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
             offset_insert_template=(
                 f"INSERT INTO {mv_table} ({cols_csv})\n"
-                f"SELECT {cols_csv} FROM (\n{raw_query}\n) AS __mv_init{pg_alias_list}\n"
+                f"SELECT {projection} FROM (\n{raw_query}\n) AS __mv_init{pg_alias_list}\n"
                 f"ORDER BY {ord_t3}\n"
                 f"LIMIT ? OFFSET ?;"
             ),
