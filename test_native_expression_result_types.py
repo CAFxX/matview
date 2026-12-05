@@ -34,6 +34,8 @@ from matview_sync import (
     MaterializedViewManager,
     TransactionOwnershipError,
     UnsupportedMaterializedViewError,
+    generate_materialized_view,
+    generate_materialized_views,
 )
 from test_native_statistical_aggregates import _connect, _description, _exact, _metadata_mismatches, _native_engines
 
@@ -1158,15 +1160,11 @@ class CallerTransactionPreservationTest(unittest.TestCase):
             new_view = f"CREATE VIEW mctn_{tag} AS SELECT g, COUNT(*) AS n FROM {b} GROUP BY g;"
 
             def gen(m: Any, conn: Any) -> Any:
-                from matview_sync import generate_materialized_view
-
                 return generate_materialized_view(
                     conn, new_view, dialect=Dialect.MYSQL, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]
                 ).backing_table_ddl
 
             def gen_many(m: Any, conn: Any) -> Any:
-                from matview_sync import generate_materialized_views
-
                 (plan,) = generate_materialized_views(
                     conn, new_view, dialect=Dialect.MYSQL, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]
                 )
@@ -1293,6 +1291,10 @@ class CallerTransactionPreservationTest(unittest.TestCase):
                             m.diff_view(views["mc"])
                         self.assertIn(remedy or "default_transaction_read_only", str(cm.exception))
                         conn.rollback()
+                        with self.assertRaises((UnsupportedMaterializedViewError, TransactionOwnershipError)) as cm:
+                            generate_materialized_view(conn, views["mc"], dialect=Dialect.POSTGRES)
+                        self.assertIn(remedy or "default_transaction_read_only", str(cm.exception))
+                        conn.rollback()
                         if remedy:
                             _q(admin, remedy)
                         else:
@@ -1302,6 +1304,8 @@ class CallerTransactionPreservationTest(unittest.TestCase):
                         diff = m.diff_view(views["mc"])
                         self.assertEqual(diff.status, "REPLACE")
                         self.assertIn("character varying(50)", " ".join(diff.pending_ddls))
+                        plan = generate_materialized_view(conn, views["mc"], dialect=Dialect.POSTGRES)
+                        self.assertIn("character varying(50)", plan.backing_table_ddl)
                     finally:
                         conn.close()
             # A diff inside the caller's transaction: refused, and that
