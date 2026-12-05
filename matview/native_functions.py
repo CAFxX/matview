@@ -552,6 +552,12 @@ def result_types_record(spec: Any, fingerprint: Optional[str] = None) -> Dict[st
 # only there cannot change a result type.
 _NON_OUTPUT_ARGS = frozenset({"where", "group", "having", "order", "qualify", "on", "using", "limit", "offset", "partition_by"})
 _MYSQL_BUILTIN_FUNCTIONS = MYSQL_BUILTIN_SCALAR_FUNCTIONS | MYSQL_BUILTIN_AGGREGATE_AND_WINDOW_FUNCTIONS
+# PostgreSQL SQLSTATE classes of failures caused by the session or server
+# state rather than by the query: connection (08), transaction rollback (40),
+# insufficient resources (53), object not in prerequisite state such as lock
+# not available (55), operator intervention such as a statement timeout or a
+# cancel (57), system error (58), internal error (XX).
+_PG_ENVIRONMENT_ERROR_CLASSES = frozenset({"08", "40", "53", "55", "57", "58", "XX"})
 
 
 def output_function_calls(spec: ViewSpec, dialect: Dialect) -> List[str]:
@@ -836,11 +842,14 @@ def probe_ordered_result_types(conn: Any, dialect: Dialect, select_sql: str) -> 
                             f"PostgreSQL does not allow pseudo-type columns in tables or views. "
                             f"Cast the expression to a named composite type or to TEXT."
                         ) from exc
-                    if pgcode != "42883":
-                        # Only a function the server lacks (a matview-portable
-                        # aggregate such as TOTAL) leaves columns to the
-                        # static model; any other failure (a lock or statement
-                        # timeout, a cancel) would store guessed types.
+                    if str(pgcode or "")[:2] in _PG_ENVIRONMENT_ERROR_CLASSES:
+                        # The query itself may be fine: the server could not
+                        # run the probe now (a lock or statement timeout, a
+                        # cancel, resources), and typing it statically would
+                        # store guessed types. A query the server rejects (a
+                        # function it lacks, such as the matview-portable
+                        # TOTAL, or a definition it refuses) keeps the static
+                        # model, whose compile refuses what it cannot keep.
                         raise UnsupportedMaterializedViewError(
                             f"PostgreSQL could not report the result types of the view's query "
                             f"({str(exc).strip()}); matview stores the engine's own result types and "
