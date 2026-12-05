@@ -561,7 +561,7 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   DISTINCT`, `ORDER BY ... LIMIT`, a parenthesized `(VARIANCE(x))`). Cast the
   argument to `DOUBLE` to keep such shapes.
 - On MariaDB, an `IN`/`ANY`/`ALL` subquery predicate whose left side is an
-  aggregate or window result (other than a bare `COUNT` without `GROUP BY`) or
+  aggregate or window result or
   an uncorrelated scalar subquery (the server answers it wrongly; compute it in
   a derived table and test it outside); one the server binds differently from
   what it looks like (`BETWEEN` before it, `LIKE`/`REGEXP` before `NOT IN`, `=`
