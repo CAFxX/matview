@@ -44,7 +44,9 @@ from .templates import render_procedural_sql
 _COMPARISON_NODES = (
     sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
 )
-_COMPARISON_TOKENS = frozenset({"=", "<>", "!=", "<", ">", "<=", ">="})
+_EQUALITY_TOKENS = frozenset({"=", "<=>", "<>", "!="})
+_INEQUALITY_TOKENS = frozenset({"<", ">", "<=", ">="})
+_COMPARISON_TOKENS = frozenset({"=", "<>", "!="}) | _INEQUALITY_TOKENS
 _QUANTIFIERS = frozenset({"ANY", "SOME", "ALL"})
 
 
@@ -116,11 +118,28 @@ def _stands_as_condition(before: str, after: str) -> bool:
     )
 
 
-def _has_loose_left_side(node: sqlglot_exp.Expr) -> bool:
+def _reads_as_parsed(node: sqlglot_exp.Expr, op: Any) -> bool:
+    """Whether MariaDB groups the loose operator left of ``node`` as the parser
+    does: LIKE and REGEXP before ``IN`` and the quantifiers, not ``NOT IN``."""
+    return op.token_type != SQLGlotTokenType.NOT and not _loose_left_side(node, (sqlglot_exp.Between,))
+
+
+def _loose_left_side(node: sqlglot_exp.Expr, operators: Tuple[type, ...]) -> bool:
     lhs = node.this
     while isinstance(lhs, (sqlglot_exp.Paren, sqlglot_exp.Not, sqlglot_exp.Escape)):
         lhs = lhs.this
-    return isinstance(lhs, _LOOSE_OPERATORS)
+    return isinstance(lhs, operators)
+
+
+def _is_uncorrelated_scalar(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` is a subquery naming no outer relation. An unqualified
+    column counts as its own."""
+    while isinstance(node, sqlglot_exp.Paren):
+        node = node.this
+    if not isinstance(node, (sqlglot_exp.Subquery, sqlglot_exp.Query)):
+        return False
+    own = {s.alias_or_name.lower() for s in node.find_all(sqlglot_exp.Table, sqlglot_exp.Subquery)}
+    return all(not c.table or c.table.lower() in own for c in node.find_all(sqlglot_exp.Column))
 
 
 def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[str]) -> None:
@@ -128,6 +147,12 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     aggregate or window result of its own query block (11.8: the live query
     already reports a member as absent, or a cached trigger statement does)."""
     block = node.find_ancestor(sqlglot_exp.Select)
+    lhs = node.this
+    while isinstance(lhs, sqlglot_exp.Paren):
+        lhs = lhs.this
+    # A bare COUNT over the one implicit group is answered correctly.
+    if isinstance(lhs, sqlglot_exp.Count) and block is not None and not block.args.get("group"):
+        return
     for call in node.this.walk():
         if not (isinstance(call, sqlglot_exp.Window) or is_aggregate_call(call, frozenset(aggregates), "mysql")):
             continue
@@ -161,8 +186,15 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
     found_predicates = [n for n in root.walk() if _is_subquery_predicate(n)]
     for node in found_predicates:
         _refuse_aggregate_left_side(node, aggregates)
+        if _is_uncorrelated_scalar(node.this):
+            raise UnsupportedMaterializedViewError(
+                f"MariaDB keeps the value of the uncorrelated subquery left of {node.sql(dialect='mysql')!r} "
+                "across trigger executions. Compute it in a derived table instead: FROM ... CROSS JOIN "
+                "(SELECT (SELECT ...) AS m) AS d, then d.m IN (SELECT ...). A correlated subquery must "
+                "qualify the outer column it reads."
+            )
     wanted = [n for n in found_predicates if not _null_filters_like_false(n)]
-    loose = [n for n in found_predicates if _has_loose_left_side(n)]
+    loose = [n for n in found_predicates if _loose_left_side(n, _LOOSE_OPERATORS)]
     if not wanted and not loose:
         return sql
     toks = sqlglot.tokenize(sql, read="mysql")
@@ -217,11 +249,17 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
 
     for node in loose:
         located = [p for p in predicates if p.node == node]
-        if not located or not all(parenthesized_left_side(p) for p in located):
+        if not located or not all(parenthesized_left_side(p) or _reads_as_parsed(node, toks[p.op]) for p in located):
             raise UnsupportedMaterializedViewError(
                 f"MariaDB may read the operands of {node.sql(dialect='mysql')!r} differently: it binds "
-                "BETWEEN, LIKE and REGEXP no tighter than IN. Parenthesize to say which you mean: "
-                "(a BETWEEN b AND c) IN (SELECT ...), or a BETWEEN b AND (c IN (SELECT ...))."
+                "BETWEEN no tighter than IN, and LIKE and REGEXP no tighter than NOT IN. Parenthesize to "
+                "say which you mean: (a BETWEEN b AND c) IN (SELECT ...), or a BETWEEN b AND (c IN (SELECT ...))."
+            )
+    for p in predicates:
+        if p.first and toks[p.op].text in _INEQUALITY_TOKENS and toks[p.first - 1].text in _EQUALITY_TOKENS:
+            raise UnsupportedMaterializedViewError(
+                f"MariaDB applies the equality before {p.node.sql(dialect='mysql')!r} first. Parenthesize "
+                "to say which you mean: (a = b) < ALL (SELECT ...), or a = (b < ALL (SELECT ...))."
             )
     if any(all(p.node != node for p in predicates) for node in wanted):
         raise UnsupportedMaterializedViewError(
