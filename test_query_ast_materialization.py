@@ -748,12 +748,6 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w ORDER BY SUM(x.g) NOT IN (SELECT v.g FROM v), x.w LIMIT 1", True),
     ("SELECT x.id, SUM(x.g) OVER () IN (SELECT v.g FROM v) AS f FROM x", True),
     ("SELECT d.s IN (SELECT v.g FROM v) AS f FROM (SELECT SUM(x.g) AS s FROM x) AS d", False),
-    # MariaDB answers ANY/ALL over EXCEPT/INTERSECT differently inside an expression than as a filter.
-    ("SELECT x.id FROM x WHERE NOT (x.g > ANY (SELECT v.g FROM v INTERSECT SELECT u.g FROM u))", False),
-    ("SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT u.g FROM u)", False),
-    ("SELECT x.id FROM x WHERE x.w = 9 OR NOT (x.g <= ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u))", False),
-    ("SELECT x.id, x.g < ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u) AS f FROM x "
-     "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w = 1", False),
     # Evaluated over input rows, or never NULL: maintained.
     ("SELECT x.w, COUNT(CASE WHEN COALESCE(x.g, 0) IN (SELECT v.g FROM v) THEN 1 END) AS s FROM x GROUP BY x.w", False),
     ("SELECT x.w, 1 IN (SELECT v.g FROM v) AS f, COUNT(*) AS n FROM x GROUP BY x.w", False),
@@ -789,6 +783,12 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
      "x.g IN ((SELECT v.g FROM v) UNION (SELECT u.g FROM u)) AS h, x.g NOT IN (((SELECT v.g FROM v WHERE v.g > 100))) AS i "
      "FROM x", False),
     ("SELECT x.id FROM x LEFT JOIN u ON u.id = x.id AND x.g NOT IN (SELECT v.g FROM v WHERE v.id > 1)", False),
+    # MariaDB answers ANY/ALL over EXCEPT/INTERSECT differently inside an expression than as a filter.
+    ("SELECT x.id FROM x WHERE NOT (x.g > ANY (SELECT v.g FROM v INTERSECT SELECT u.g FROM u))", False),
+    ("SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT u.g FROM u)", False),
+    ("SELECT x.id FROM x WHERE x.w = 9 OR NOT (x.g <= ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u))", False),
+    ("SELECT x.id, x.g < ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u) AS f FROM x "
+     "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w = 1", False),
     # The parenthesized remedies for operands MariaDB binds differently than the parser.
     ("SELECT x.id, (x.g BETWEEN 0 AND 3) IN (SELECT v.g FROM v) AS f, x.g BETWEEN 0 AND (3 IN (SELECT v.g FROM v)) AS h, "
      "x.g LIKE ('1' NOT IN (SELECT v.g FROM v)) AS i, (x.g NOT BETWEEN 5 AND x.w) = ANY (SELECT v.g FROM v) AS j FROM x",
