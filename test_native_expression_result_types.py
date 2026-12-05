@@ -1324,6 +1324,14 @@ class CallerTransactionPreservationTest(unittest.TestCase):
                 caller.rollback()
                 diff = m.diff_view(views["mc"])  # remedy: outside a transaction
                 self.assertIn("character varying(50)", " ".join(diff.pending_ddls))
+                # A COMMIT statement leaves psycopg2 believing it is still in a
+                # transaction the server ended: the catalog reads must not
+                # open a SAVEPOINT there (outside a transaction block).
+                caller.rollback()
+                _q(caller, "SELECT 1")
+                _q(caller, "COMMIT")
+                self.assertEqual([d.status for d in m.diff_views([views["mv"], views["mf"]]).values()], ["NOOP", "NOOP"])
+                self.assertEqual(m.check_schema_drift(), expected)
             finally:
                 caller.close()
             for v in views:

@@ -159,10 +159,14 @@ def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, 
     refused explicitly (fail closed) rather than guessed. A failed SELECT
     aborts the caller's PostgreSQL transaction, so the read runs in a
     savepoint that is rolled back before the refusal is raised; autocommit
-    connections roll the failed statement back themselves.
+    connections roll the failed statement back themselves, and on an idle
+    connection the read opens (and the failure aborts) only a transaction of
+    its own. The server's report decides, not the driver's: psycopg2 believes
+    it is still in the transaction a ``COMMIT`` statement ended, where a
+    SAVEPOINT would fail outside a transaction block.
     """
     savepoint = f"__mv_pg_proc_{uuid.uuid4().hex[:12]}"
-    use_savepoint = not bool(getattr(conn, "autocommit", False))
+    use_savepoint = not bool(getattr(conn, "autocommit", False)) and dbapi_transaction_state(conn) is not False
     cur = conn.cursor()
     try:
         if use_savepoint:
