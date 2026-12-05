@@ -299,15 +299,24 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
         conn = self._conn()
         try:
             manager = MaterializedViewManager(conn)
-            for i, sql in enumerate(views):
-                manager.register_view(f"CREATE VIEW mv{i} AS {sql}")
-            conn.execute("INSERT INTO t VALUES (3, 172800, 1)")
-            conn.execute("DELETE FROM t WHERE id = 1")
+            conn.execute("INSERT INTO w VALUES (1, 86400)")
             conn.commit()
             for i, sql in enumerate(views):
-                self.assertEqual(
-                    sorted(map(repr, conn.execute(f"SELECT * FROM mv{i}"))), sorted(map(repr, conn.execute(sql))), sql
-                )
+                manager.register_view(f"CREATE VIEW mv{i} AS {sql}")
+
+            def compare() -> None:
+                for i, sql in enumerate(views):
+                    self.assertEqual(
+                        sorted(map(repr, conn.execute(f"SELECT * FROM mv{i}"))), sorted(map(repr, conn.execute(sql))), sql
+                    )
+
+            compare()
+            conn.execute("INSERT INTO t VALUES (3, 172800, 1)")
+            conn.execute("DELETE FROM t WHERE id = 1")
+            conn.execute("INSERT INTO w VALUES (2, 0)")
+            conn.execute('UPDATE w SET "now" = 172800 WHERE k = 1')
+            conn.commit()
+            compare()
         finally:
             conn.close()
 
