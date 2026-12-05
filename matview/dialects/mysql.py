@@ -108,8 +108,11 @@ def _is_quantified_over_difference(node: sqlglot_exp.Expr) -> bool:
 def _stands_as_condition(before: str, after: str) -> bool:
     """Whether the expression between ``before`` and ``after`` is (a boolean
     term of) a WHERE, HAVING or ON condition."""
-    root = parse_sql_ast(f"{before} {_PROBE} {after}", dialect=Dialect.MYSQL)
-    child: sqlglot_exp.Expr = next(c for c in root.find_all(sqlglot_exp.Column) if c.name == _PROBE)
+    probe = _PROBE
+    while probe in before or probe in after:  # a column of the view's own
+        probe += "_"
+    root = parse_sql_ast(f"{before} {probe} {after}", dialect=Dialect.MYSQL)
+    child: sqlglot_exp.Expr = next(c for c in root.find_all(sqlglot_exp.Column) if c.name == probe)
     parent = child.parent
     while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren, sqlglot_exp.Not)):
         child, parent = parent, parent.parent
