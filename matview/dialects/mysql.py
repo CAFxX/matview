@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -12,6 +12,7 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
 from .._host import MixinHost
+from ..aggregate_semantics import is_aggregate_call
 from ..engines import (
     AggFunc,
     DEFAULT_OBJECT_PREFIX,
@@ -78,40 +79,72 @@ def _null_filters_like_false(node: sqlglot_exp.Expr) -> bool:
     return isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having))
 
 
-def _is_stored_value(expr: sqlglot_exp.Expr) -> bool:
-    """A column, an integer or string literal, NULL, or a row of these."""
-    if isinstance(expr, sqlglot_exp.Paren):
-        return _is_stored_value(expr.this)
-    if isinstance(expr, sqlglot_exp.Tuple):
-        return all(_is_stored_value(e) for e in expr.expressions)
-    if isinstance(expr, sqlglot_exp.Literal):
-        return expr.is_string or expr.this.isdigit()
-    return isinstance(expr, (sqlglot_exp.Column, sqlglot_exp.Null))
+# Operators MariaDB binds no tighter than IN: ``a BETWEEN b AND c IN (..)`` is
+# ``a BETWEEN b AND (c IN (..))`` there, while the parser reads ``(a BETWEEN b AND c) IN (..)``.
+_LOOSE_OPERATORS = (sqlglot_exp.Between, sqlglot_exp.Like, sqlglot_exp.ILike, sqlglot_exp.RegexpLike)
+_MAX_NESTED_GUARDS = 6  # every level repeats the one inside it
+_PROBE = "__mv_probe"
+# No left side of a predicate reaches past these, once the predicate is found.
+_PREDICATE_BOUNDARIES = {
+    SQLGlotTokenType.COMMA, SQLGlotTokenType.SELECT, SQLGlotTokenType.FROM, SQLGlotTokenType.WHERE,
+    SQLGlotTokenType.HAVING, SQLGlotTokenType.ON, SQLGlotTokenType.GROUP_BY, SQLGlotTokenType.ORDER_BY,
+    SQLGlotTokenType.AND, SQLGlotTokenType.OR, SQLGlotTokenType.XOR, SQLGlotTokenType.WHEN,
+    SQLGlotTokenType.THEN, SQLGlotTokenType.ELSE,
+}
 
 
-def _refuse_grouped_computed_membership(node: sqlglot_exp.Expr) -> None:
-    """MariaDB (11.8) answers subquery predicates wrongly over grouped or
-    windowed rows: an aggregate left side already in the live query (a member is
-    reported as absent), any computed left side in the select list when a cached
-    trigger statement re-evaluates it. No exact guard is known."""
-    child, block = node, node.parent
-    while block is not None and not isinstance(block, sqlglot_exp.Select):
-        child, block = block, block.parent
-    if block is None or not (
-        block.args.get("group") or any(e.find(sqlglot_exp.Window) for e in block.expressions)
-    ):
-        return
-    if (child.arg_key == "expressions" and not _is_stored_value(node.this)) or (
-        child.arg_key == "having" and node.this.find(sqlglot_exp.AggFunc)
-    ):
-        raise UnsupportedMaterializedViewError(
-            f"MariaDB returns wrong results for {node.sql('mysql')!r} over grouped or windowed rows. Compute the "
-            f"left side in a derived table and test it outside: SELECT d.k, d.s IN (SELECT ...) FROM "
-            f"(SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d (or WHERE d.s IN (SELECT ...) for a HAVING)."
-        )
+def _is_quantified_over_difference(node: sqlglot_exp.Expr) -> bool:
+    """``x > ANY|ALL (.. EXCEPT/INTERSECT ..)``: MariaDB (11.8) answers it
+    correctly as (a term of) a WHERE/HAVING/ON condition, but may answer NULL
+    for TRUE (ALL) or FALSE (ANY) inside another expression, such as CASE."""
+    quantified = node.args.get("expression")
+    return isinstance(quantified, (sqlglot_exp.Any, sqlglot_exp.All)) and bool(
+        quantified.find(sqlglot_exp.Except, sqlglot_exp.Intersect)
+    )
 
 
-def guard_mariadb_in_subqueries(sql: str) -> str:
+def _stands_as_condition(before: str, after: str) -> bool:
+    """Whether the expression between ``before`` and ``after`` is (a boolean
+    term of) a WHERE, HAVING or ON condition."""
+    root = parse_sql_ast(f"{before} {_PROBE} {after}", dialect=Dialect.MYSQL)
+    child: sqlglot_exp.Expr = next(c for c in root.find_all(sqlglot_exp.Column) if c.name == _PROBE)
+    parent = child.parent
+    while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren, sqlglot_exp.Not)):
+        child, parent = parent, parent.parent
+    return isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having)) or (
+        isinstance(parent, sqlglot_exp.Join) and parent.args.get("on") is child
+    )
+
+
+def _has_loose_left_side(node: sqlglot_exp.Expr) -> bool:
+    lhs = node.this
+    while isinstance(lhs, (sqlglot_exp.Paren, sqlglot_exp.Not, sqlglot_exp.Escape)):
+        lhs = lhs.this
+    return isinstance(lhs, _LOOSE_OPERATORS)
+
+
+def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[str]) -> None:
+    """MariaDB answers a subquery predicate wrongly when its left side holds an
+    aggregate or window result of its own query block (11.8: the live query
+    already reports a member as absent, or a cached trigger statement does)."""
+    block = node.find_ancestor(sqlglot_exp.Select)
+    for call in node.this.walk():
+        if not (isinstance(call, sqlglot_exp.Window) or is_aggregate_call(call, frozenset(aggregates), "mysql")):
+            continue
+        owner = call.find_ancestor(sqlglot_exp.Select)
+        # An aggregate in a subquery without FROM belongs to the enclosing block.
+        while owner is not None and owner is not block and not (owner.args.get("from_") or owner.args.get("from")):
+            owner = owner.find_ancestor(sqlglot_exp.Select)
+        if owner is block:
+            raise UnsupportedMaterializedViewError(
+                f"MariaDB returns wrong results for {node.sql(dialect='mysql')!r}: its left side is an "
+                "aggregate or window result. Compute it in a derived table and test it outside: "
+                "SELECT d.k, d.s IN (SELECT ...) FROM (SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d "
+                "(or WHERE d.s IN (SELECT ...) for a HAVING)."
+            )
+
+
+def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozenset()) -> str:
     """Keep a NULL left side away from MariaDB's ``[NOT] IN (subquery)`` and
     quantified comparisons.
 
@@ -121,14 +154,16 @@ def guard_mariadb_in_subqueries(sql: str) -> str:
     the subquery returns by then. Such a predicate is evaluated here only for a
     left side that is not all NULL; for an all-NULL one SQL leaves just two
     answers, NULL if the subquery has rows and the predicate's value over no
-    rows otherwise. The text outside the predicate is untouched; a predicate
-    that cannot be located in it is refused."""
+    rows otherwise. The text outside the predicate is untouched. Predicates
+    that cannot be located in it, or that MariaDB answers or reads differently,
+    are refused. ``aggregates`` names the catalog's user-defined aggregates."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
     found_predicates = [n for n in root.walk() if _is_subquery_predicate(n)]
     for node in found_predicates:
-        _refuse_grouped_computed_membership(node)
+        _refuse_aggregate_left_side(node, aggregates)
     wanted = [n for n in found_predicates if not _null_filters_like_false(n)]
-    if not wanted:
+    loose = [n for n in found_predicates if _has_loose_left_side(n)]
+    if not wanted and not loose:
         return sql
     toks = sqlglot.tokenize(sql, read="mysql")
     close_of: Dict[int, int] = {}
@@ -140,12 +175,12 @@ def guard_mariadb_in_subqueries(sql: str) -> str:
             close_of[stack.pop()] = i
 
     def locate(op: int, open_: int) -> Optional[Tuple[sqlglot_exp.Expr, int]]:
-        """The longest text ending at ``open_``'s ")" that parses to a wanted predicate."""
+        """The longest text ending at ``open_``'s ")" that parses to a subquery predicate."""
         found: Optional[Tuple[sqlglot_exp.Expr, int]] = None
         depth = 0
         for first in range(op - 1, -1, -1):
             depth += {SQLGlotTokenType.R_PAREN: 1, SQLGlotTokenType.L_PAREN: -1}.get(toks[first].token_type, 0)
-            if depth < 0:
+            if depth < 0 or (depth == 0 and found is not None and toks[first].token_type in _PREDICATE_BOUNDARIES):
                 break
             if depth:
                 continue
@@ -155,7 +190,7 @@ def guard_mariadb_in_subqueries(sql: str) -> str:
                 continue
             if toks[op].token_type == SQLGlotTokenType.NOT and isinstance(node, sqlglot_exp.Not):
                 node = node.this
-            if node in wanted:
+            if node in found_predicates:
                 found = (node, first)
         return found
 
@@ -165,6 +200,8 @@ def guard_mariadb_in_subqueries(sql: str) -> str:
             continue
         word = tok.text.upper()
         if tok.token_type == SQLGlotTokenType.IN:
+            if toks[i + 2].token_type not in (SQLGlotTokenType.SELECT, SQLGlotTokenType.WITH, SQLGlotTokenType.L_PAREN):
+                continue  # a value list
             op = i - 1 if toks[i - 1].token_type == SQLGlotTokenType.NOT else i
             true_when_empty = op != i
         elif word in _QUANTIFIERS and toks[i - 1].text in _COMPARISON_TOKENS:
@@ -174,11 +211,29 @@ def guard_mariadb_in_subqueries(sql: str) -> str:
         found = locate(op, i + 1)
         if found is not None:
             predicates.append(_Predicate(found[0], found[1], op, i + 1, close_of[i + 1], true_when_empty))
+
+    def parenthesized_left_side(p: _Predicate) -> bool:
+        return close_of.get(p.first) == p.op - 1
+
+    for node in loose:
+        located = [p for p in predicates if p.node == node]
+        if not located or not all(parenthesized_left_side(p) for p in located):
+            raise UnsupportedMaterializedViewError(
+                f"MariaDB may read the operands of {node.sql(dialect='mysql')!r} differently: it binds "
+                "BETWEEN, LIKE and REGEXP no tighter than IN. Parenthesize to say which you mean: "
+                "(a BETWEEN b AND c) IN (SELECT ...), or a BETWEEN b AND (c IN (SELECT ...))."
+            )
     if any(all(p.node != node for p in predicates) for node in wanted):
         raise UnsupportedMaterializedViewError(
             "MariaDB caches the result of an IN/ANY/ALL subquery for a NULL left side across trigger "
             "executions, and this view's predicate could not be located to guard it. Write it as a "
             "correlated [NOT] EXISTS (SELECT 1 FROM ... WHERE ...) instead."
+        )
+    predicates = [p for p in predicates if p.node in wanted]
+    if any(sum(q.first <= p.first and p.close <= q.close for q in predicates) > _MAX_NESTED_GUARDS for p in predicates):
+        raise UnsupportedMaterializedViewError(
+            f"IN/ANY/ALL subqueries are nested more than {_MAX_NESTED_GUARDS} deep: compute inner levels "
+            "in correlated [NOT] EXISTS (SELECT 1 FROM ... WHERE ...) instead."
         )
 
     def render(first: int, last: int) -> str:
@@ -219,6 +274,12 @@ def guard_mariadb_in_subqueries(sql: str) -> str:
         all_null = " AND ".join(f"({item}) IS NULL" for item in row_items(p))
         subquery = render(p.open, p.close)
         predicate = render(p.first, p.op - 1) + sql[toks[p.op - 1].end + 1 : toks[p.open].start] + subquery
+        if _is_quantified_over_difference(p.node) and _stands_as_condition(
+            sql[: toks[p.first].start], sql[toks[p.close].end + 1 :]
+        ):
+            # The same three-valued answer, with the predicate left in a condition.
+            null_lhs = f"(NOT EXISTS {subquery} OR NULL)" if p.true_when_empty else f"(EXISTS {subquery} AND NULL)"
+            return f"(({all_null} AND {null_lhs}) OR (NOT ({all_null}) AND {predicate}))"
         return (
             f"(CASE WHEN {all_null} THEN IF(EXISTS {subquery}, NULL, {int(p.true_when_empty)}) "
             f"ELSE {predicate} END)"

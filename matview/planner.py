@@ -78,6 +78,7 @@ from .sql_frontend import (
     _extract_verbatim_cte_or_subquery_sql,
     _find_top_level_token,
     _has_subquery_ast,
+    _spell_sqlite_in_relation,
     _is_pg_catalog_qualified,
     _is_simple_column_expr,
     _is_single_identifier_lexeme,
@@ -1459,6 +1460,7 @@ class PlannerMixin(MixinHost):
         )
         if not original:
             return True
+        original = _spell_sqlite_in_relation(original, self.dialect)  # as the planner reads it
         try:
             bound = dict(self.ir.bound_sources)
             if bound:
@@ -2699,8 +2701,9 @@ class PlannerMixin(MixinHost):
             or len(v.joins) < 2
         ):
             return False
-        if v.where_clause and _has_subquery_ast(v.where_clause, dialect=self.dialect):
-            return False
+        filters = (v.where_clause, v.having_clause, *(j.on_condition for j in v.joins))
+        if any(f and _has_subquery_ast(f, dialect=self.dialect) for f in filters):
+            return False  # writes to the subquery's tables would go unseen
 
         # Only INNER JOIN and CROSS JOIN are algebraically linear
         seen_tables: Set[str] = set()
@@ -2916,8 +2919,9 @@ class PlannerMixin(MixinHost):
                 or bs.base_table.lower() not in self._schemas_lower
             ):
                 return None
-            if bs.where_clause and _has_subquery_ast(bs.where_clause, dialect=self.dialect):
-                return None
+            filters = (bs.where_clause, *(it.raw_expr for it in bs.select_items))
+            if any(f and _has_subquery_ast(f, dialect=self.dialect) for f in filters):
+                return None  # writes to the subquery's tables would go unseen
             branch_specs.append(bs)
 
         return (inner_union_sql, sub_alias, tuple(branch_specs))
@@ -5209,6 +5213,7 @@ _NONDETERMINISTIC_KEYWORDS = frozenset({"CURRENT_TIMESTAMP", "CURRENT_DATE", "CU
 # argument, so a CTE with a column list named like one is not a call.
 _SQLITE_CONNECTION_STATE_CALLS = frozenset({"CHANGES", "TOTAL_CHANGES", "LAST_INSERT_ROWID"})
 # SQLite date/time functions read the clock when no time value is given or one is 'now'.
+_SQLITE_NOW_VALUES = frozenset({"now", "subsec", "subsecond"})
 _SQLITE_CLOCK_CALLS = frozenset({"DATE", "TIME", "DATETIME", "JULIANDAY", "UNIXEPOCH", "STRFTIME", "TIMEDIFF"})
 
 
@@ -5234,10 +5239,25 @@ def _sqlite_nondeterministic_call(name: str, toks: Sequence[Any]) -> bool:
             args.append([])
         else:
             args[-1].append(tok)
-    time_values = [a for a in args[1 if name == "STRFTIME" else 0 :] if a]
-    return not time_values or any(
-        len(a) == 1 and a[0].token_type == SQLGlotTokenType.STRING and a[0].text.lower() == "now" for a in time_values
-    )
+    first = 1 if name == "STRFTIME" else 0
+    time_values = [a for a in args[first : first + (2 if name == "TIMEDIFF" else 1)] if a]
+    return not time_values or any(_is_sqlite_now_literal(a) for a in time_values)
+
+
+def _is_sqlite_now_literal(toks: Sequence[Any]) -> bool:
+    """Whether a time-value argument is a literal that reads the clock, also
+    behind parentheses, a unary ``+`` or ``COLLATE``."""
+    while len(toks) > 1:
+        if toks[0].token_type == SQLGlotTokenType.PLUS:
+            toks = toks[1:]
+        elif toks[0].token_type == SQLGlotTokenType.L_PAREN and toks[-1].token_type == SQLGlotTokenType.R_PAREN:
+            toks = toks[1:-1]
+        elif toks[-2].text.upper() == "COLLATE":
+            toks = toks[:-2]
+        else:
+            return False
+    # A subsecond modifier in the time value's place means "now".
+    return bool(toks) and toks[0].token_type == SQLGlotTokenType.STRING and toks[0].text.lower() in _SQLITE_NOW_VALUES
 
 
 def _first_nondeterministic_call(sql: str, dialect: Dialect) -> Optional[str]:
