@@ -3623,12 +3623,7 @@ class MaterializedViewManager:
         exactly where and how they must be (see ``_views_trigger_drift``)."""
         return set(self._views_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view))
 
-    def _pg_subscription_targets(
-        self,
-        tables: Iterable[str],
-        *,
-        schemas: Optional[Mapping[str, TableSchema]] = None,
-    ) -> List[str]:
+    def _pg_subscription_targets(self, tables: Iterable[str]) -> List[str]:
         """The given source tables that are logical-replication subscription
         targets on this PostgreSQL server (the table itself, any partition below
         it, or any partitioned ancestor appears in ``pg_subscription_rel``).
@@ -3643,6 +3638,7 @@ class MaterializedViewManager:
             return []
         found: List[str] = []
         errors: List[BaseException] = []
+        schemas: Optional[Mapping[str, TableSchema]] = getattr(self, "_pg_subscription_schemas", None)
         schemas_lower = {k.lower(): v for k, v in schemas.items()} if schemas else {}
         with self._cursor() as cur:
             for table in sorted({str(t) for t in tables}, key=str.lower):
@@ -3691,7 +3687,12 @@ class MaterializedViewManager:
         *,
         schemas: Optional[Mapping[str, TableSchema]] = None,
     ) -> None:
-        targets = self._pg_subscription_targets(tables, schemas=schemas)
+        prev_schemas = getattr(self, "_pg_subscription_schemas", None)
+        self._pg_subscription_schemas = schemas
+        try:
+            targets = self._pg_subscription_targets(tables)
+        finally:
+            self._pg_subscription_schemas = prev_schemas
         if targets:
             raise UnsupportedMaterializedViewError(
                 f"View '{view_name}' reads table(s) {', '.join(sorted(targets))} that are logical-replication "
