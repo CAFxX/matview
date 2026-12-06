@@ -207,15 +207,13 @@ def _refuse_aggregate_left_side(
     extremes = any(isinstance(call, (sqlglot_exp.Min, sqlglot_exp.Max)) for call in own)
     counted = any(isinstance(call, sqlglot_exp.Count) for call in own)
     bare = node.this.unnest()
-    shared = (
-        _shared_numeric_class(node, bare, classes)
-        if classes is not None and _is_membership_equality(node) and block is not None and block.args.get("group")
-        and any(bare is call for call in own) and not isinstance(bare, sqlglot_exp.Window)
-        else frozenset()
-    )
     if _is_membership_equality(node) and (extremes or counted):
         why = "answers it wrongly for a COUNT, MIN or MAX on its left side"
-    elif shared:
+    elif (
+        classes is not None and _is_membership_equality(node) and block is not None and block.args.get("group")
+        and any(bare is call for call in own) and not isinstance(bare, sqlglot_exp.Window)
+        and (shared := _shared_numeric_class(node, bare, classes))
+    ):
         why = (
             f"answers it wrongly for {bare.sql(dialect='mysql')!r} on its left side when the subquery "
             f"may yield the same type ({', '.join(sorted(c.value for c in shared))})"

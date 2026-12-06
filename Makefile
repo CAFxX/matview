@@ -69,6 +69,7 @@ REGRESSION_TESTS = \
 	test_sqlite_strict_diagnostics.py \
 	test_native_function_classification.py \
 	test_pg_select_list_srf.py \
+	test_comparison_class.py \
 	test_group_key_collation.py \
 	test_mariadb_correlated_subquery_cache.py \
 	test_mariadb_lob_trigger_rows.py \

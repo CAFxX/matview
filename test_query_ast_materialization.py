@@ -1097,7 +1097,7 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
 
     TABLES = (
         "CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, d DECIMAL(10,2), f DOUBLE)",
-        "CREATE TABLE v (id INT PRIMARY KEY, g INT, d DECIMAL(10,2), f DOUBLE, s VARCHAR(10), b BIGINT)",
+        "CREATE TABLE v (id INT PRIMARY KEY, g INT, d DECIMAL(10,2), f DOUBLE, s VARCHAR(10), b BIGINT, t TIME)",
         "CREATE TABLE u (id INT PRIMARY KEY, g INT)",
     )
     # (left side, operator, subquery, source, MariaDB 10.11 to 12.3 answers it wrongly)
@@ -1113,6 +1113,10 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
         ("SUM(x.g)", "<> ALL", "SELECT SUM(v.g) FROM v", "x", True),
         ("AVG(x.g)", "IN", "SELECT AVG(v.g) FROM v GROUP BY v.id", "x", True),
         ("SUM(x.g)", "IN", "SELECT v.g + 0.0 FROM v", JOIN, True),
+        # A time in decimal arithmetic is a decimal (not a double); a column list says which output is which.
+        ("SUM(x.g)", "NOT IN", "SELECT v.t + 0.0 FROM v", "x", True),
+        ("AVG(x.g)", "IN", "SELECT v.t * 1.0 FROM v", "x", True),
+        ("SUM(x.g)", "<> ALL", "WITH c(k, hd) AS (SELECT v.d + 0 AS hd, v.g AS k FROM v) SELECT c.k FROM c", "x", True),
         # An integer against BIT_OR (floating-point left sides are refused as plan dependent before this matters).
         ("BIT_OR(x.g)", "NOT IN", "SELECT v.g FROM v", "x", True),
         # Another type, or an integer subquery (a column, a MAX, a cast, a string), is answered correctly.
@@ -1125,6 +1129,8 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
         ("SUM(x.g)", "IN", "SELECT DISTINCT v.g FROM v", "x", False),
         ("SUM(x.g)", "IN", "SELECT v.f FROM v", "x", False),
         ("SUM(x.g)", "IN", "SELECT v.s FROM v", "x", False),
+        ("SUM(x.g)", "IN", "SELECT v.t + 1e0 FROM v", "x", False),
+        ("SUM(x.g)", "= ANY", "WITH c(hd, k) AS (SELECT v.d + 0 AS hd, v.g AS k FROM v) SELECT c.k FROM c", "x", False),
         ("BIT_OR(x.g)", "IN", "SELECT v.d FROM v", "x", False),
         # The same aggregates DISTINCT, wrapped in anything, or under an ordering comparison.
         ("SUM(DISTINCT x.g)", "IN", "SELECT v.g + 0.0 FROM v", "x", False),
@@ -1139,7 +1145,7 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
     )
     SEED_ROWS = (
         "INSERT INTO x VALUES (103, 4, 1, 4, 4), (1, 1, 3, 1, 1), (2, 1, 3, 1, 1)",
-        "INSERT INTO v VALUES (9, 1, 1, 1, '1', 1), (10, 2, 2, 2, '2', 2), (102, 4, 4, 4, '4', 4)",
+        "INSERT INTO v VALUES (9, 1, 1, 1, '1', 1, '00:00:01'), (10, 2, 2, 2, '2', 2, '00:00:02'), (102, 4, 4, 4, '4', 4, '00:00:04')",
         "INSERT INTO u VALUES (1, 1), (2, 2), (3, NULL)",
     )
 
@@ -1158,12 +1164,12 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                 f"({i}, {g}, {rng.randrange(1, 4)}, {g}, {g})" for i, g in enumerate((value() for _ in range(rng.randrange(3, 8))), 1)
             )
             vs = ", ".join(
-                f"({i}, {g}, {g}, {g}, {'NULL' if g == 'NULL' else repr(g)}, {g})"
+                f"({i}, {g}, {g}, {g}, {'NULL' if g == 'NULL' else repr(g)}, {g}, {'NULL' if g == 'NULL' else repr(f'00:00:0{g}')})"
                 for i, g in enumerate((value() for _ in range(rng.randrange(1, 5))), 1)
             )
             states.append(("DELETE FROM x", f"INSERT INTO x VALUES {xs}", "DELETE FROM v", f"INSERT INTO v VALUES {vs}"))
         states += [
-            ("INSERT INTO v VALUES (50, 3, 3, 3, '3', 3)",),
+            ("INSERT INTO v VALUES (50, 3, 3, 3, '3', 3, '00:00:03')",),
             ("UPDATE x SET g = 3 WHERE id = 1",),
             ("DELETE FROM v",),
             ("INSERT INTO x VALUES (60, NULL, 1, NULL, NULL)",),
@@ -1215,7 +1221,7 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
             "SELECT v.g / 2 FROM v",
             "SELECT AVG(v.g) FROM v",
             "SELECT -v.d FROM v",
-            "SELECT UPPER(v.s) FROM v",  # a function: not read, so refused
+            "SELECT UNKNOWN_FUNCTION(v.s) FROM v",  # an unknown function: not read, so refused
             "SELECT v.g + x.g FROM v",  # x.g is the outer query's: not read, so refused
         )
         maintained = (
@@ -1230,6 +1236,7 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
             "SELECT CASE WHEN v.g > 1 THEN v.g ELSE 0 END FROM v",
             "SELECT COUNT(*) + 1 FROM v GROUP BY v.id",
             "SELECT v.s FROM v",
+            "SELECT UPPER(v.s) FROM v",
             "SELECT CAST(v.d AS CHAR) FROM v",
             "SELECT v.g > 1 FROM v",
             "SELECT NULL",

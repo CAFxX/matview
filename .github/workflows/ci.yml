@@ -343,6 +343,7 @@ jobs:
             --task "python3 test_oracle_mutation_sensitivity.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_pg_select_list_srf.py" \
+            --task "python3 test_comparison_class.py" \
             --task "python3 test_p1_dialect_parsing.py" \
             --task "python3 test_p1_jinja2_templates.py" \
             --task "python3 test_p1_user_view_indexes.py" \
@@ -814,6 +815,7 @@ jobs:
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
+            --task "python3 test_comparison_class.py" \
             --task "python3 test_p1_manager_safety.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_p2_index_intelligence.py" \
@@ -981,6 +983,7 @@ jobs:
             --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
+            --task "python3 test_comparison_class.py" \
             --task "python3 test_p1_manager_safety.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_p2_index_intelligence.py" \
