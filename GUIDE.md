@@ -869,6 +869,32 @@ The SQLite library version in the CPython jobs is whatever the `setup-python`
 build bundles; each job prints it. Which test modules run in which job is
 defined only in the workflow files.
 
+### MariaDB server defects the generated code works around
+
+Both are engine bugs that matview's generated triggers would otherwise reach on
+ordinary DML; the workaround is applied automatically on MariaDB and nowhere else,
+and a native test per defect fails without it (a differential against the live
+view).
+
+- **Crash on a TEXT/BLOB/JSON column read from `OLD` through a derived table**
+  (MariaDB 10.11.19 and 11.8.9; 12.3.3 does not crash). A join or group-scoped
+  `UPDATE` trigger presents the changed row as `(SELECT OLD.c AS c ... FROM DUAL)`;
+  a bare `OLD.<TEXT, BLOB or JSON column>` in it kills the server process. The
+  generated code projects such a column as `COALESCE(OLD.c, NULL)`, which keeps
+  the value, type, character set, collation and NULL. Test:
+  `test_mariadb_lob_trigger_rows.py`.
+- **Wrong cached answer of a correlated subquery under a PAD SPACE collation**
+  (10.11.19 and 11.8.9; the server default `utf8mb4_unicode_ci`/`utf8mb4_general_ci`
+  is PAD SPACE). `subquery_cache` keys the cache by the outer reference compared
+  with the column's collation, so `'a'` and `'a '` share an entry and a predicate
+  that is a function of such a column (a group key such as `LENGTH(h)`) takes the
+  answer of the first of them: group-scoped maintenance of a join dropped or
+  duplicated groups. Every generated DML statement that contains a subquery runs
+  as `SET STATEMENT optimizer_switch='subquery_cache=off' FOR ...` (scoped to the
+  statement, no privilege). Test: `test_mariadb_correlated_subquery_cache.py`.
+  A view whose own query is affected by the same bug returns the engine's answer
+  when read directly; the materialized view is only as exact as that query.
+
 ## Operations guide
 
 ### Transactions and drivers

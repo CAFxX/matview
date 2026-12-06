@@ -599,6 +599,32 @@ class DialectBaseMixin(MixinHost):
             return True
         return False
 
+    #: MariaDB column types stored out of line (the TEXT and BLOB families; JSON is
+    #: LONGTEXT there). A bare ``OLD.<col>`` of one of these, projected through a
+    #: derived table (``(SELECT OLD.c AS c FROM DUAL) AS j``) in an UPDATE trigger,
+    #: crashes mysqld 10.11.19 and 11.8.9 (fixed in 12.3.3): see `_trigger_row_derived_table`.
+    _MARIADB_LOB_TYPES = frozenset(
+        {"TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "JSON"}
+    )
+
+    def _trigger_row_derived_table(self, ts: TableSchema, record_prefix: str, alias: str) -> str:
+        """The single-row derived table ``(SELECT <prefix>.<col> AS <col>, ...) AS <alias>``
+        that presents the trigger row (``OLD``/``NEW``) of ``ts`` as a table.
+
+        On MariaDB a LOB column is projected as ``COALESCE(<prefix>.<col>, NULL)``,
+        which returns the value, its type, charset, collation and NULL unchanged
+        but keeps the bare column reference (the server crash trigger) out of the
+        derived table; every other column is projected as is."""
+        mariadb = self.dialect == Dialect.MYSQL and self.subdialect == EngineSubdialect.MARIADB
+        items = []
+        for name, col in ts.columns.items():
+            ref = f"{record_prefix}.{self._q(name)}"
+            if mariadb and type_base_upper(col.data_type, self.dialect) in self._MARIADB_LOB_TYPES:
+                ref = f"COALESCE({ref}, NULL)"
+            items.append(f"{ref} AS {self._q(name)}")
+        from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
+        return f"(SELECT {', '.join(items)}{from_dual}) AS {alias}"
+
     def _q_source(self, table: str) -> str:
         """``table``, a base table the view reads, quoted for relation position
         (``FROM``/``JOIN``): on PostgreSQL schema-qualified with the schema it
