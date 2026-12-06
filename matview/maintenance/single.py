@@ -4180,9 +4180,23 @@ class Tier1SingleMixin(MixinHost):
                 sumabs_guard = ""
                 if ekey in sumabs_map and self._sqlite_sum_raise_col(col_alias) is not None:
                     q_sa = f"{mv_table}.{self._q(sumabs_map[ekey])}"
-                    old_t = self._sqlite_abs_term_sql(old_v)
-                    new_t = self._sqlite_abs_term_sql(new_v)
-                    sumabs_guard = f" AND {self._sqlite_sumabs_replace_safe_cond(q_sa, old_t, new_t)}"
+                    sat = self._SQLITE_SUM_ABS_SAT
+                    abs_old = f"ABS({old_v})" if is_nn else f"COALESCE(ABS({old_v}), 0)"
+                    abs_new = f"ABS({new_v})" if is_nn else f"COALESCE(ABS({new_v}), 0)"
+                    old_ok = (
+                        f"({old_v}) > -{sat} AND ({old_v}) < {sat}"
+                        if is_nn
+                        else f"(({old_v}) IS NULL OR (({old_v}) > -{sat} AND ({old_v}) < {sat}))"
+                    )
+                    new_ok = (
+                        f"({new_v}) > -{sat} AND ({new_v}) < {sat}"
+                        if is_nn
+                        else f"(({new_v}) IS NULL OR (({new_v}) > -{sat} AND ({new_v}) < {sat}))"
+                    )
+                    sumabs_guard = (
+                        f" AND {q_sa} < {sat} AND {old_ok} AND {new_ok}"
+                        f" AND {q_sa} >= {abs_old} AND ({q_sa} - {abs_old}) < {sat} - {abs_new}"
+                    )
                 exact_c = (
                     f"({counter_guard}"
                     f"typeof({old_v}) IN ('integer', 'null') "
@@ -4288,14 +4302,29 @@ class Tier1SingleMixin(MixinHost):
         for ekey, sumabs_col in sumabs_map.items():
             it = ekey_to_item[ekey]
             q_sa = self._q(sumabs_col)
-            old_t = self._sqlite_abs_term_sql(
-                self._effective_agg_value_expr(it, record_prefix="OLD")
+            sat = self._SQLITE_SUM_ABS_SAT
+            is_nn = _is_not_null_unfiltered(it)
+            old_v = self._effective_agg_value_expr(it, record_prefix="OLD")
+            new_v = self._effective_agg_value_expr(it, record_prefix="NEW")
+            abs_old = f"ABS({old_v})" if is_nn else f"COALESCE(ABS({old_v}), 0)"
+            abs_new = f"ABS({new_v})" if is_nn else f"COALESCE(ABS({new_v}), 0)"
+            old_ok = (
+                f"({old_v}) > -{sat} AND ({old_v}) < {sat}"
+                if is_nn
+                else f"(({old_v}) IS NULL OR (({old_v}) > -{sat} AND ({old_v}) < {sat}))"
             )
-            new_t = self._sqlite_abs_term_sql(
-                self._effective_agg_value_expr(it, record_prefix="NEW")
+            new_ok = (
+                f"({new_v}) > -{sat} AND ({new_v}) < {sat}"
+                if is_nn
+                else f"(({new_v}) IS NULL OR (({new_v}) > -{sat} AND ({new_v}) < {sat}))"
             )
+            cur_sa = f"{mv_table}.{q_sa}"
             cnt_assignments.append(
-                f"{q_sa} = {self._sqlite_sumabs_replace_sql(f'{mv_table}.{q_sa}', old_t, new_t)}"
+                f"{q_sa} = (CASE WHEN {cur_sa} < {sat} "
+                f"AND typeof({old_v}) IN ('integer', 'null') AND typeof({new_v}) IN ('integer', 'null') "
+                f"AND {old_ok} AND {new_ok} AND {cur_sa} >= {abs_old} "
+                f"AND ({cur_sa} - {abs_old}) < {sat} - {abs_new} "
+                f"THEN ({cur_sa} - {abs_old}) + {abs_new} ELSE {sat} END)"
             )
         if self._sqlite_dirty_needed():
             cnt_assignments.append(self._sqlite_dirty_fold_assignment(mv_table, same_fold_conds))
