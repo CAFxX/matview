@@ -561,17 +561,33 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   DISTINCT`, `ORDER BY ... LIMIT`, a parenthesized `(VARIANCE(x))`). Cast the
   argument to `DOUBLE` to keep such shapes.
 - On MariaDB, an `IN`/`ANY`/`ALL` subquery predicate whose left side is an
-  aggregate or window result: `IN`, `= ANY`, `<> ALL` and their negations over
-  a `COUNT`, `MIN` or `MAX`, any predicate over a `MIN` or `MAX` without
-  `GROUP BY`, and any aggregate or window result outside a `HAVING`. Other
-  aggregate left sides in a `HAVING` (`SUM`, `AVG`, `COUNT(DISTINCT ..)`,
-  ordering comparisons) are maintained. An uncorrelated scalar subquery left
-  side is refused too, except in `IN`/`ANY` directly in a `WHERE`. (The server
-  answers these wrongly; compute the left side in a derived table and test it
-  outside); one the server binds differently from
-  what it looks like (`BETWEEN` before it, `LIKE`/`REGEXP` before `NOT IN`, `=`
-  or `<>` before `< ALL` and the like; add parentheses); and guarded predicates
-  nested more than six deep.
+  aggregate or window result. The server answers these wrongly, so they are
+  refused (compute the left side in a derived table and test it outside,
+  `SELECT d.k, d.s IN (SELECT ..) FROM (SELECT k, SUM(c) AS s .. GROUP BY k) AS d`):
+  - `IN`, `= ANY`, `<> ALL` and their negations over a `COUNT`, `MIN` or `MAX`,
+    whatever the subquery yields, and any predicate over a `MIN` or `MAX`
+    without `GROUP BY`;
+  - in a `HAVING` of a block with `GROUP BY`, those four predicates over a bare
+    `SUM`, `AVG`, `STDDEV_*`, `VAR_*` or `BIT_*` (not `DISTINCT`) when the
+    subquery can yield the aggregate's own type: exact decimal for `SUM` and
+    `AVG` of integers or decimals (a `DECIMAL` column, a decimal expression
+    such as `v.g + 0.0`, a `SUM`/`AVG`, grouped or not), approximate real for
+    the statistics, integer for `BIT_*`. The type is read from the declared
+    column types, so a subquery whose type cannot be read (a function, a column
+    of the outer query) is refused too. Measured on MariaDB 10.11, 11.8 and
+    12.3;
+  - any aggregate or window result outside a `HAVING`, and an aggregate
+    predicate that is not a boolean term of the `HAVING` (`(.. IN ..) IS NULL`).
+
+  Maintained: any other aggregate left side in a `HAVING` (`SUM`/`AVG` against
+  an integer, string or `MAX`/`COUNT` subquery or a `CAST(.. AS SIGNED)`,
+  `SUM(DISTINCT ..)`, a left side wrapped in anything such as `SUM(c) + 0`, a
+  global aggregate without `GROUP BY`, ordering comparisons). An uncorrelated
+  scalar subquery left side is refused too, except in `IN`/`ANY` directly in a
+  `WHERE`; so is one the server binds differently from what it looks like
+  (`BETWEEN` before it, `LIKE`/`REGEXP` before `NOT IN`, `=` or `<>` before
+  `< ALL` and the like; add parentheses); and so are guarded predicates nested
+  more than six deep.
 - An engine limitation: the view or the engine has a known limitation that
   would break the guarantee (`WARNING: Refusing to create materialized view
   ...`). Each limitation has a code:

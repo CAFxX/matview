@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import AbstractSet, Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -38,6 +38,7 @@ from ..sql_frontend import (
     quote_sql_identifier,
     tokenize_sql,
 )
+from .comparison_class import NUMERIC_CLASSES, ClassSet, ComparisonClasses
 from .templates import render_procedural_sql
 
 
@@ -154,14 +155,40 @@ def _stands_in_having(node: sqlglot_exp.Expr, block: sqlglot_exp.Expr) -> bool:
     return isinstance(parent, sqlglot_exp.Having) and parent.parent is block
 
 
-def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[str]) -> None:
-    """MariaDB (11.8) answers a subquery predicate wrongly in two ways when its left
-    side holds an aggregate or window result of its own query block. The views that
-    would hit one are refused; a left side in a HAVING is otherwise maintained.
+def _subquery_of(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+    """The subquery of a predicate `_is_subquery_predicate` accepted."""
+    quantified = node.args.get("expression")
+    return node.args["query"] if isinstance(node, sqlglot_exp.In) else quantified.this  # pyright: ignore[reportOptionalMemberAccess]  # an Any/All always wraps its subquery
+
+
+def _shared_numeric_class(
+    node: sqlglot_exp.Expr, call: sqlglot_exp.Expr, classes: ComparisonClasses
+) -> ClassSet:
+    """The numeric classes that ``call`` (a bare aggregate left side of the membership
+    predicate ``node``) and the subquery's output may both be. SUM and AVG of a DISTINCT
+    argument are answered correctly."""
+    if isinstance(call, (sqlglot_exp.Sum, sqlglot_exp.Avg)) and isinstance(call.this, sqlglot_exp.Distinct):
+        return frozenset()
+    return classes.of_aggregate(call) & classes.of_output(_subquery_of(node)) & NUMERIC_CLASSES
+
+
+def _refuse_aggregate_left_side(
+    node: sqlglot_exp.Expr, aggregates: AbstractSet[str], classes: Optional[ComparisonClasses] = None
+) -> None:
+    """MariaDB (10.11 to 12.3) answers a subquery predicate wrongly in three ways when
+    its left side holds an aggregate or window result of its own query block. The views
+    that would hit one are refused; a left side in a HAVING is otherwise maintained.
 
     * The live query itself is wrong, depending on the plan: ``IN``, ``= ANY`` and
       their negations over a COUNT, MIN or MAX (COUNT(DISTINCT) too, over some joins), and any
       predicate over a MIN or MAX of a block without GROUP BY (read from an index).
+    * The same four predicates over any other bare aggregate of a block with GROUP BY (SUM,
+      AVG, STDDEV_*, VAR_*, BIT_*, not DISTINCT) when the subquery's output is of the same numeric class as the
+      aggregate (exact decimal for SUM and AVG of integers or decimals, approximate for
+      the statistics and for SUM of floats, integer for BIT_*): the plan caches the
+      aggregate and finds no match, however the subquery produces the value. A left side
+      wrapped in anything (``SUM(c) + 0``) or a different class is answered correctly.
+      Checked only given ``classes`` (the column types of the base tables).
     * A cached trigger statement keeps results across executions that the guard
       cannot reach, outside the HAVING of the block (seen over a COUNT too)."""
     block = node.find_ancestor(sqlglot_exp.Select)
@@ -179,8 +206,20 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
         return
     extremes = any(isinstance(call, (sqlglot_exp.Min, sqlglot_exp.Max)) for call in own)
     counted = any(isinstance(call, sqlglot_exp.Count) for call in own)
+    bare = node.this.unnest()
+    shared = (
+        _shared_numeric_class(node, bare, classes)
+        if classes is not None and _is_membership_equality(node) and block is not None and block.args.get("group")
+        and any(bare is call for call in own) and not isinstance(bare, sqlglot_exp.Window)
+        else frozenset()
+    )
     if _is_membership_equality(node) and (extremes or counted):
         why = "answers it wrongly for a COUNT, MIN or MAX on its left side"
+    elif shared:
+        why = (
+            f"answers it wrongly for {bare.sql(dialect='mysql')!r} on its left side when the subquery "
+            f"may yield the same type ({', '.join(sorted(c.value for c in shared))})"
+        )
     elif extremes and block is not None and not block.args.get("group"):
         why = "answers it wrongly for a MIN or MAX on its left side without GROUP BY"
     elif not (block is not None and _stands_in_having(node, block)):
@@ -194,13 +233,18 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     )
 
 
-def refuse_mariadb_aggregate_left_sides(sql: str, aggregates: AbstractSet[str] = frozenset()) -> None:
+def refuse_mariadb_aggregate_left_sides(
+    sql: str, aggregates: AbstractSet[str], column_type: Callable[[str, str], Optional[str]]
+) -> None:
     """Refuse a view whose subquery predicate has a left side MariaDB gets wrong
     (see `_refuse_aggregate_left_side`), whatever strategy would maintain it: the
-    live view is wrong even where the maintenance code never evaluates the predicate."""
-    for node in parse_sql_ast(sql, dialect=Dialect.MYSQL).walk():
+    live view is wrong even where the maintenance code never evaluates the predicate.
+    ``column_type(table, column)`` is the declared type of a base-table column."""
+    root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
+    classes = ComparisonClasses(root, column_type, aggregates)
+    for node in root.walk():
         if _is_subquery_predicate(node):
-            _refuse_aggregate_left_side(node, aggregates)
+            _refuse_aggregate_left_side(node, aggregates, classes)
 
 
 def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozenset()) -> str:
@@ -566,9 +610,16 @@ class MySQLDialectMixin(MixinHost):
                 issues.append(target.sql(dialect="mysql"))
         return issues
 
+    def _declared_column_type(self, table: str, column: str) -> Optional[str]:
+        """The declared type of ``table.column`` (lower-cased names) of a base table."""
+        schema = self._schemas_lower.get(table)
+        return next((c.data_type for c in schema.columns.values() if c.name.lower() == column), None) if schema else None
+
     def _enforce_mariadb_aggregate_left_sides(self) -> None:
         if self.subdialect == EngineSubdialect.MARIADB:
-            refuse_mariadb_aggregate_left_sides(self.view.raw_select_sql, self._native_aggregate_names())
+            refuse_mariadb_aggregate_left_sides(
+                self.view.raw_select_sql, self._native_aggregate_names(), self._declared_column_type
+            )
 
     def _enforce_mysql_minmax_typing(self) -> None:
         issues = self._mysql_untyped_minmax_uses()
