@@ -1720,6 +1720,26 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="pg-distinct-on-skips-on-clause-disabled",
+        source_path="matview/sql_frontend.py",
+        original="            if (\n                is_dist_tok\n                and p_start_i + 1 < len(fb_toks)\n                and fb_toks[p_start_i].token_type == SQLGlotTokenType.ON\n                and fb_toks[p_start_i + 1].token_type == SQLGlotTokenType.L_PAREN\n            ):",
+        replacement="            if False and (\n                is_dist_tok\n                and p_start_i + 1 < len(fb_toks)\n                and fb_toks[p_start_i].token_type == SQLGlotTokenType.ON\n                and fb_toks[p_start_i + 1].token_type == SQLGlotTokenType.L_PAREN\n            ):",
+        target_test=(
+            "test_generated_code_environment.TestPgDistinctOnOffline."
+            "test_distinct_on_parses_projections_and_routes_to_full_refresh"
+        ),
+    ),
+    Mutant(
+        name="pg-distinct-on-not-routed-to-full-refresh",
+        source_path="matview/planner.py",
+        original="        if self.view.has_distinct_on:\n            return MaintenanceStrategy.ATOMIC_QUERY_SYNC, \"single\"",
+        replacement="        if False and self.view.has_distinct_on:\n            return MaintenanceStrategy.ATOMIC_QUERY_SYNC, \"single\"",
+        target_test=(
+            "test_generated_code_environment.TestPgDistinctOnOffline."
+            "test_distinct_on_parses_projections_and_routes_to_full_refresh"
+        ),
+    ),
 )
 
 

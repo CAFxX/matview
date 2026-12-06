@@ -1884,6 +1884,7 @@ class PlannerMixin(MixinHost):
             or v.has_compound_set_op
             or v.has_subquery_in_from
             or v.has_window_func
+            or v.has_distinct_on
             or v.has_limit_or_order
         ):
             return v
@@ -1965,7 +1966,7 @@ class PlannerMixin(MixinHost):
         projection/filter (no inner GROUP BY, aggregates, DISTINCT, window functions,
         set ops, or LIMIT) so the outer query can use Tier 1 O(1) algebraic maintenance.
         """
-        if _depth >= 16 or v.has_window_func or v.has_compound_set_op or v.has_limit_or_order:
+        if _depth >= 16 or v.has_window_func or v.has_compound_set_op or v.has_distinct_on or v.has_limit_or_order:
             return v
 
         inner_sql: Optional[str] = None
@@ -2078,6 +2079,7 @@ class PlannerMixin(MixinHost):
             or inner_spec.has_window_func
             or inner_spec.has_compound_set_op
             or inner_spec.has_top_level_distinct
+            or inner_spec.has_distinct_on
             or inner_spec.has_limit_or_order
             or inner_spec.has_subquery_in_from
             or len(inner_spec.joins) != 1
@@ -2908,6 +2910,7 @@ class PlannerMixin(MixinHost):
             or v.has_limit_or_order
             or v.has_subquery_in_from
             or v.has_top_level_distinct
+            or v.has_distinct_on
             or v.having_clause
             or v.group_by_cols
             or any(it.is_aggregate for it in v.select_items)
@@ -3209,6 +3212,8 @@ class PlannerMixin(MixinHost):
         return {t.lower(): evs for t, evs in coupling[2]} if coupling is not None else {}
 
     def _natural_strategy_and_mode(self) -> Tuple[MaintenanceStrategy, str]:
+        if self.view.has_distinct_on:
+            return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
         win_part_keys = self._extract_window_partition_keys()
         if self.dialect == Dialect.SQLITE and not self.engine_version.supports_sqlite_upsert:
             v = self.view
@@ -3885,6 +3890,8 @@ class PlannerMixin(MixinHost):
             return (sel, "Window function (e.g. ROW_NUMBER, RANK, LAG, LEAD) requires universal atomic refresh.")
         if self.view.has_cte:
             return (sel, "Common Table Expression (WITH / CTE) requires universal atomic query refresh.")
+        if self.view.has_distinct_on:
+            return (sel, "DISTINCT ON clause requires full query evaluation.")
         if self.view.has_limit_or_order:
             return (sel, "LIMIT or ORDER BY clause requires full query evaluation.")
         if self.view.has_compound_set_op:
@@ -4799,6 +4806,8 @@ class PlannerMixin(MixinHost):
             reasons.append("it combines queries with UNION/INTERSECT/EXCEPT in a shape no strategy maintains")
         if v.has_window_func:
             reasons.append("it uses window functions without a common PARTITION BY")
+        if v.has_distinct_on:
+            reasons.append("it uses PostgreSQL DISTINCT ON")
         if v.has_limit_or_order:
             reasons.append("it has ORDER BY/LIMIT")
         scalar_exprs = [it.raw_expr for it in v.select_items] + ([v.where_clause] if v.where_clause else [])
