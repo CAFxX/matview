@@ -2689,6 +2689,28 @@ class PlannerMixin(MixinHost):
                         return False
         return True
 
+    def _having_subquery_could_capture_group_column(self) -> bool:
+        """Whether a subquery of the HAVING reads an outer column by a name one
+        of its own relations also has. The reader view evaluates HAVING over the
+        backing table, where the group column ``x.w`` is spelled ``w``: inside
+        the subquery that would bind to the inner ``w``. A relation whose columns
+        are not known counts as having it."""
+        if not self.view.having_clause:
+            return False
+        root = parse_sql_ast(self.view.having_clause, dialect=self.dialect)
+        for block in root.find_all(sqlglot_exp.Select):
+            if block.find_ancestor(sqlglot_exp.Select) is not None:
+                continue  # inside the outermost subquery, which is looked at whole
+            inner = {t.alias_or_name.lower() for t in block.find_all(sqlglot_exp.Table, sqlglot_exp.Subquery)}
+            outer = {c.name.lower() for c in block.find_all(sqlglot_exp.Column) if c.table and c.table.lower() not in inner}
+            if not outer:
+                continue
+            for table in block.find_all(sqlglot_exp.Table):
+                schema = self._schemas_lower.get(table.name.lower())
+                if schema is None or outer & {name.lower() for name in schema.columns}:
+                    return True
+        return False
+
     def _can_use_join_algebraic(self) -> bool:
         v = self.view
         has_any_agg = any(it.is_aggregate for it in v.select_items)
@@ -2704,9 +2726,13 @@ class PlannerMixin(MixinHost):
             or len(v.joins) < 2
         ):
             return False
-        filters = (v.where_clause, v.having_clause, *(j.on_condition for j in v.joins))
+        # The reader view evaluates HAVING, subqueries included, against the
+        # backing table; the WHERE and ON conditions are evaluated on write.
+        filters = (v.where_clause, *(j.on_condition for j in v.joins))
         if any(f and _has_subquery_ast(f, dialect=self.dialect) for f in filters):
             return False  # writes to the subquery's tables would go unseen
+        if self._having_subquery_could_capture_group_column():
+            return False
 
         # Only INNER JOIN and CROSS JOIN are algebraically linear
         seen_tables: Set[str] = set()

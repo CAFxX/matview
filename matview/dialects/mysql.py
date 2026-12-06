@@ -95,16 +95,6 @@ _PREDICATE_BOUNDARIES = {
 }
 
 
-def _is_quantified_over_difference(node: sqlglot_exp.Expr) -> bool:
-    """``x > ANY|ALL (.. EXCEPT/INTERSECT ..)``: MariaDB (11.8) answers it
-    correctly as (a term of) a WHERE/HAVING/ON condition, but may answer NULL
-    for TRUE (ALL) or FALSE (ANY) inside another expression, such as CASE."""
-    quantified = node.args.get("expression")
-    return isinstance(quantified, (sqlglot_exp.Any, sqlglot_exp.All)) and bool(
-        quantified.find(sqlglot_exp.Except, sqlglot_exp.Intersect)
-    )
-
-
 def _stands_as_condition(before: str, after: str) -> bool:
     """Whether the expression between ``before`` and ``after`` is (a boolean
     term of) a WHERE, HAVING or ON condition."""
@@ -145,11 +135,38 @@ def _is_uncorrelated_scalar(node: sqlglot_exp.Expr) -> bool:
     return all(not c.table or c.table.lower() in own for c in node.find_all(sqlglot_exp.Column))
 
 
+def _is_membership_equality(node: sqlglot_exp.Expr) -> bool:
+    """``IN``, ``= ANY|SOME`` and ``<> ALL``: the comparisons whose answer is
+    membership of the left side in the subquery (``NOT IN`` is a NOT around ``IN``)."""
+    quantified = node.args.get("expression")
+    return (
+        isinstance(node, sqlglot_exp.In)
+        or (isinstance(node, sqlglot_exp.EQ) and isinstance(quantified, sqlglot_exp.Any))
+        or (isinstance(node, sqlglot_exp.NEQ) and isinstance(quantified, sqlglot_exp.All))
+    )
+
+
+def _stands_in_having(node: sqlglot_exp.Expr, block: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` is (a boolean term of) the HAVING condition of ``block``."""
+    parent = node.parent
+    while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Not, sqlglot_exp.Paren)):
+        parent = parent.parent
+    return isinstance(parent, sqlglot_exp.Having) and parent.parent is block
+
+
 def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[str]) -> None:
-    """MariaDB answers a subquery predicate wrongly when its left side holds an
-    aggregate or window result of its own query block (11.8: the live query
-    already reports a member as absent, or a cached trigger statement does)."""
+    """MariaDB (11.8) answers a subquery predicate wrongly in two ways when its left
+    side holds an aggregate or window result of its own query block, and the views
+    that would hit one are refused; every other aggregate left side is maintained.
+
+    * The live query itself is wrong, depending on the plan: ``IN``, ``= ANY`` and
+      their negations over a COUNT, MIN or MAX (not COUNT(DISTINCT)), and any
+      predicate over a MIN or MAX of a block without GROUP BY (read from an index).
+    * A cached trigger statement keeps a NULL left side's result, which the guard
+      cannot reach for a result that is not stored in a column: a window or an
+      aggregate that can be NULL (all but COUNT), outside the HAVING of its block."""
     block = node.find_ancestor(sqlglot_exp.Select)
+    own: List[sqlglot_exp.Expr] = []
     for call in node.this.walk():
         if not (isinstance(call, sqlglot_exp.Window) or is_aggregate_call(call, frozenset(aggregates), "mysql")):
             continue
@@ -158,12 +175,27 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
         while owner is not None and owner is not block and not (owner.args.get("from_") or owner.args.get("from")):
             owner = owner.find_ancestor(sqlglot_exp.Select)
         if owner is block:
-            raise UnsupportedMaterializedViewError(
-                f"MariaDB returns wrong results for {node.sql(dialect='mysql')!r}: its left side is an "
-                "aggregate or window result. Compute it in a derived table and test it outside: "
-                "SELECT d.k, d.s IN (SELECT ...) FROM (SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d "
-                "(or WHERE d.s IN (SELECT ...) for a HAVING)."
-            )
+            own.append(call)
+    if not own:
+        return
+    extremes = any(isinstance(call, (sqlglot_exp.Min, sqlglot_exp.Max)) for call in own)
+    counted = any(
+        isinstance(call, sqlglot_exp.Count) and not isinstance(call.this, sqlglot_exp.Distinct) for call in own
+    )
+    nullable = any(not isinstance(call, sqlglot_exp.Count) for call in own)
+    if _is_membership_equality(node) and (extremes or counted):
+        why = "answers it wrongly for a COUNT, MIN or MAX on its left side"
+    elif extremes and block is not None and not block.args.get("group"):
+        why = "answers it wrongly for a MIN or MAX on its left side without GROUP BY"
+    elif nullable and not (block is not None and _stands_in_having(node, block)):
+        why = "keeps the result for a NULL window or aggregate on its left side across trigger executions"
+    else:
+        return
+    raise UnsupportedMaterializedViewError(
+        f"MariaDB {why}: {node.sql(dialect='mysql')!r}. Compute the left side in a derived table and test it "
+        "outside: SELECT d.k, d.s IN (SELECT ...) FROM (SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d "
+        "(or WHERE d.s IN (SELECT ...) for a HAVING)."
+    )
 
 
 def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozenset()) -> str:
@@ -181,16 +213,16 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
     are refused. ``aggregates`` names the catalog's user-defined aggregates."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
     found_predicates = [n for n in root.walk() if _is_subquery_predicate(n)]
+    wanted = [n for n in found_predicates if not _null_filters_like_false(n)]
     for node in found_predicates:
         _refuse_aggregate_left_side(node, aggregates)
-        if _is_uncorrelated_scalar(node.this):
+        if node in wanted and _is_uncorrelated_scalar(node.this):
             raise UnsupportedMaterializedViewError(
                 f"MariaDB keeps the value of the uncorrelated subquery left of {node.sql(dialect='mysql')!r} "
                 "across trigger executions. Compute it in a derived table instead: FROM ... CROSS JOIN "
                 "(SELECT (SELECT ...) AS m) AS d, then d.m IN (SELECT ...). A correlated subquery must "
                 "qualify the outer column it reads."
             )
-    wanted = [n for n in found_predicates if not _null_filters_like_false(n)]
     loose = [n for n in found_predicates if _loose_left_side(n, _LOOSE_OPERATORS)]
     if not wanted and not loose:
         return sql
@@ -309,10 +341,15 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
         all_null = " AND ".join(f"({item}) IS NULL" for item in row_items(p))
         subquery = render(p.open, p.close)
         predicate = render(p.first, p.op - 1) + sql[toks[p.op - 1].end + 1 : toks[p.open].start] + subquery
-        if _is_quantified_over_difference(p.node) and _stands_as_condition(
+        if isinstance(p.node.args.get("expression"), (sqlglot_exp.Any, sqlglot_exp.All)) and _stands_as_condition(
             sql[: toks[p.first].start], sql[toks[p.close].end + 1 :]
         ):
-            # The same three-valued answer, with the predicate left in a condition.
+            # The same three-valued answer, with the predicate left in a condition. A
+            # CASE would hide it from MariaDB's rewrite of `x > ALL (subquery)` to a
+            # lookup of the subquery's MIN/MAX (a scan of x per row of the subquery
+            # instead), and from its correct answer for a quantifier over EXCEPT or
+            # INTERSECT, which inside any other expression may be NULL for TRUE (ALL)
+            # or FALSE (ANY).
             null_lhs = f"(NOT EXISTS {subquery} OR NULL)" if p.true_when_empty else f"(EXISTS {subquery} AND NULL)"
             return f"(({all_null} AND {null_lhs}) OR (NOT ({all_null}) AND {predicate}))"
         return (
