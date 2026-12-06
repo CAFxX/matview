@@ -320,7 +320,9 @@ def _matrix_rows(job: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _job_runs_tests(job: Dict[str, Any]) -> bool:
-    return any("test_matview_sync.py" in str(s.get("run", "")) for s in job.get("steps") or [])
+    # suite_parts.py runs test_matview_sync.py in parts (ci-deferred.yml).
+    return any("test_matview_sync.py" in str(s.get("run", "")) or "scripts/suite_parts.py" in str(s.get("run", ""))
+               for s in job.get("steps") or [])
 
 
 def _job_python(job: Dict[str, Any], row: Dict[str, Any]) -> str:
