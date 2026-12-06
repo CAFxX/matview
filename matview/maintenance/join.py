@@ -602,7 +602,6 @@ class Tier1JoinMixin(MixinHost):
         )
 
         def _build_join_from_clause(replace_alias: Optional[str] = None, rec_prefix: Optional[str] = None) -> str:
-            from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
             parts: List[str] = []
             for idx, j in enumerate(self.view.joins):
                 if replace_alias and j.alias.lower() == replace_alias.lower() and rec_prefix:
@@ -610,8 +609,7 @@ class Tier1JoinMixin(MixinHost):
                         tbl_sql = f"{rec_prefix} AS {self._q(j.alias)}"
                     else:
                         ts = self._schemas_lower[j.table_name.lower()]
-                        rec_proj = ", ".join(f"{rec_prefix}.{self._q(c)} AS {self._q(c)}" for c in ts.columns)
-                        tbl_sql = f"(SELECT {rec_proj}{from_dual}) AS {self._q(j.alias)}"
+                        tbl_sql = self._trigger_row_derived_table(ts, rec_prefix, self._q(j.alias))
                 else:
                     tbl_sql = f"{self._q_source(j.table_name)} AS {self._q(j.alias)}"
                 if idx == 0:

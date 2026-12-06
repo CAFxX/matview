@@ -842,6 +842,52 @@ class DialectEmitMixin(MixinHost):
             return None
         return mysql_read_committed_guard_sql(self.engine_version.major)
 
+    #: MariaDB prefix that disables the correlated-subquery result cache for one statement.
+    _MARIADB_NO_SUBQUERY_CACHE = "SET STATEMENT optimizer_switch='subquery_cache=off' FOR"
+
+    def _mariadb_without_subquery_cache(self, stmts: Sequence[str]) -> List[str]:
+        """``stmts`` with every DML statement that contains a parenthesised
+        ``SELECT`` (a correlated ``EXISTS``/``IN``/scalar subquery, or a derived
+        table) run with MariaDB's ``subquery_cache`` off; other statements, and
+        every statement on any other engine, are returned unchanged.
+
+        MariaDB caches the result of a correlated subquery by the values of its
+        outer references, compared with the column's collation. Under a PAD SPACE
+        collation (the server default) ``'a'`` and ``'a '`` are one key, so a
+        predicate that is a function of such a column (a group key such as
+        ``LENGTH(t1.h)``) gets the answer cached for the first of its PAD-equal
+        values: the group-scoped recompute then drops or duplicates groups.
+        Verified on 10.11.19 and 11.8.9; ``SET STATEMENT`` scopes the change to
+        one statement and needs no privilege."""
+        if self.dialect != Dialect.MYSQL or self.engine_version.subdialect != EngineSubdialect.MARIADB:
+            return list(stmts)
+        return [self._mariadb_statements_without_subquery_cache(stmt) for stmt in stmts]
+
+    def _mariadb_statements_without_subquery_cache(self, text: str) -> str:
+        """``text`` (one or more ``;``-separated statements) with the prefix inserted
+        before each DML statement that contains a parenthesised ``SELECT``."""
+        toks = _tokenize_sql(text, read="mysql")
+        starts: List[int] = []  # offsets of the statements to prefix
+        statement: List[Any] = []
+        for tok in [*toks, None]:
+            if tok is not None and tok.token_type != SQLGlotTokenType.SEMICOLON:
+                statement.append(tok)
+                continue
+            if statement:
+                is_dml = statement[0].token_type in (
+                    SQLGlotTokenType.INSERT, SQLGlotTokenType.DELETE, SQLGlotTokenType.UPDATE,
+                )
+                has_subquery = any(
+                    a.token_type == SQLGlotTokenType.L_PAREN and b.token_type == SQLGlotTokenType.SELECT
+                    for a, b in zip(statement, statement[1:])
+                )
+                if is_dml and has_subquery:
+                    starts.append(statement[0].start)
+            statement = []
+        for start in reversed(starts):
+            text = f"{text[:start]}{self._MARIADB_NO_SUBQUERY_CACHE} {text[start:]}"
+        return text
+
     def _sqlite_writer_probe_table(self) -> str:
         """Name of the view's always-empty SQLite writer-probe table."""
         p = self.object_prefix if self.object_prefix else "__matview_"
@@ -922,6 +968,17 @@ class DialectEmitMixin(MixinHost):
                 trunc_body,
                 bracket=pg_bracket,
             )
+
+        ins_stmts = self._mariadb_without_subquery_cache(ins_stmts)
+        del_stmts = self._mariadb_without_subquery_cache(del_stmts)
+        upd_old_stmts = self._mariadb_without_subquery_cache(upd_old_stmts)
+        upd_new_stmts = self._mariadb_without_subquery_cache(upd_new_stmts)
+        if upd_cleanup_old_stmts:
+            upd_cleanup_old_stmts = self._mariadb_without_subquery_cache(upd_cleanup_old_stmts)
+        if trunc_stmts:
+            trunc_stmts = self._mariadb_without_subquery_cache(trunc_stmts)
+        if mysql_same_group_stmts:
+            mysql_same_group_stmts = self._mariadb_without_subquery_cache(mysql_same_group_stmts)
 
         log_vname = self.logical_view_name
         p = self.object_prefix if self.object_prefix else "__matview_"

@@ -665,8 +665,6 @@ class Tier2Mixin(MixinHost):
                 lhs_exprs.append(f"({qual_g})")
 
         ts_target = self._schemas_lower[base_t.lower()]
-        from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
-        rec_proj = ", ".join(f"{record_prefix}.{self._q(c)} AS {self._q(c)}" for c in ts_target.columns)
         alias_by_idx = {idx: f"__mv_j_{idx}" for idx in range(len(self.view.joins))}
 
         occurrence_preds: List[str] = []
@@ -726,7 +724,7 @@ class Tier2Mixin(MixinHost):
             if record_prefix in ("__mv_new_rows", "__mv_old_rows"):
                 inline_row_table = f"{record_prefix} AS {alias_by_idx[target_idx]}"
             else:
-                inline_row_table = f"(SELECT {rec_proj}{from_dual}) AS {alias_by_idx[target_idx]}"
+                inline_row_table = self._trigger_row_derived_table(ts_target, record_prefix, alias_by_idx[target_idx])
 
             from_join_sql = self._tier2_build_inner_from_sql(
                 target_idx,
