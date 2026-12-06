@@ -1001,9 +1001,6 @@ def _register_sqlite_compat_udfs(conn: sqlite3.Connection, dialect: Dialect = Di
 def _strip_row_locking_clause(s: str) -> str:
     # SQLite has no row locks (writers are serialized); emulate
     # `SELECT ... FOR UPDATE/SHARE [NOWAIT]` / `LOCK IN SHARE MODE` as a plain read.
-    # MariaDB `SET STATEMENT var=value FOR <stmt>` scopes an optimizer setting (matview turns
-    # subquery_cache off); the emulation has no optimizer, so run the bare statement.
-    s = re.sub(r"\bSET\s+STATEMENT\s+optimizer_switch\s*=\s*'[^']*'\s+FOR\s+", "", s, flags=re.IGNORECASE)
     had_lism = bool(re.search(r"\bLOCK\s+IN\s+SHARE\s+MODE\b", s, flags=re.IGNORECASE))
     s = re.sub(r"\s+LOCK\s+IN\s+SHARE\s+MODE\b", "", s, flags=re.IGNORECASE)
     s = re.sub(

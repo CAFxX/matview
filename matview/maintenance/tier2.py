@@ -721,6 +721,15 @@ class Tier2Mixin(MixinHost):
             if has_fk_cascade or len(matching_joins) > 1:
                 return None
 
+            if lhs_table_alias is None and self.dialect == Dialect.MYSQL and self.subdialect == EngineSubdialect.MARIADB:
+                # The EXISTS below would be correlated on raw base-table columns (`lhs_exprs`), which is only safe
+                # to push into the source query where MariaDB's subquery cache is not keyed by them: it caches the
+                # answer by the outer columns' values under their collation, so PAD-equal values ('a', 'a ') share
+                # one answer even when the group key is a function of them (LENGTH(h)), and groups are dropped or
+                # duplicated. The caller filters the source query's own group-key columns instead (`__mv_src`), whose
+                # values are the keys the subquery compares.
+                return None
+
             if record_prefix in ("__mv_new_rows", "__mv_old_rows"):
                 inline_row_table = f"{record_prefix} AS {alias_by_idx[target_idx]}"
             else:
@@ -809,6 +818,7 @@ class Tier2Mixin(MixinHost):
         ]
 
         if pred_mv_old and pred_mv_new:
+            pred_inner_old = pred_inner_new = None
             if can_push_down:
                 pred_inner_old = self._group_scope_predicate_for_table(
                     base_t, group_mv_cols, None, "OLD"
@@ -816,7 +826,7 @@ class Tier2Mixin(MixinHost):
                 pred_inner_new = self._group_scope_predicate_for_table(
                     base_t, group_mv_cols, None, "NEW"
                 )
-                assert pred_inner_old and pred_inner_new
+            if pred_inner_old and pred_inner_new:
                 q_ins = self._mysql_apply_locking_read(
                     self._inject_where_into_source_query(source_query_sql, pred_inner_new)
                 )

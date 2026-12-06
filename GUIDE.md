@@ -876,24 +876,31 @@ ordinary DML; the workaround is applied automatically on MariaDB and nowhere els
 and a native test per defect fails without it (a differential against the live
 view).
 
-- **Crash on a TEXT/BLOB/JSON column read from `OLD` through a derived table**
-  (MariaDB 10.11.19 and 11.8.9; 12.3.3 does not crash). A join or group-scoped
-  `UPDATE` trigger presents the changed row as `(SELECT OLD.c AS c ... FROM DUAL)`;
-  a bare `OLD.<TEXT, BLOB or JSON column>` in it kills the server process. The
-  generated code projects such a column as `COALESCE(OLD.c, NULL)`, which keeps
-  the value, type, character set, collation and NULL. Test:
-  `test_mariadb_lob_trigger_rows.py`.
+- **Crash on an out-of-line column read from `OLD` through a derived table**
+  (MariaDB 10.11.19 and 11.8.9; 12.3.3 intermittently, as a crash or as ERROR
+  1416 on a given run). A join or group-scoped `UPDATE` trigger presents the changed row as
+  `(SELECT OLD.c AS c ... FROM DUAL)`; a bare `OLD.<column>` of a TEXT or BLOB
+  family type (any length, character set or collation), JSON or a spatial type in
+  it kills the server process. The generated code projects such a column as
+  `COALESCE(OLD.c, NULL)`, which keeps the value, type, character set, collation
+  and NULL; every other column type (VARCHAR and VARBINARY of any length, ENUM,
+  SET, BIT, numeric, temporal) stays a bare reference. The wrap is not gated on
+  the server version. Tests: `test_mariadb_lob_trigger_rows.py`.
 - **Wrong cached answer of a correlated subquery under a PAD SPACE collation**
-  (10.11.19 and 11.8.9; the server default `utf8mb4_unicode_ci`/`utf8mb4_general_ci`
-  is PAD SPACE). `subquery_cache` keys the cache by the outer reference compared
-  with the column's collation, so `'a'` and `'a '` share an entry and a predicate
-  that is a function of such a column (a group key such as `LENGTH(h)`) takes the
-  answer of the first of them: group-scoped maintenance of a join dropped or
-  duplicated groups. Every generated DML statement that contains a subquery runs
-  as `SET STATEMENT optimizer_switch='subquery_cache=off' FOR ...` (scoped to the
-  statement, no privilege). Test: `test_mariadb_correlated_subquery_cache.py`.
-  A view whose own query is affected by the same bug returns the engine's answer
-  when read directly; the materialized view is only as exact as that query.
+  (10.11.19, 11.8.9 and 12.3.3; the server default `utf8mb4_unicode_ci` /
+  `utf8mb4_general_ci` is PAD SPACE). `subquery_cache` keys the cache by the outer
+  *columns* of the subquery compared with their collation, so `'a'` and `'a '`
+  share an entry and a predicate that is a function of such a column (a group key
+  such as `LENGTH(h)`) takes the answer of the first of them. A group-scoped
+  recompute of a join selects the rows of the affected groups with exactly such a
+  predicate, so it dropped or duplicated groups. matview never lets a subquery it
+  generates be correlated on a raw base-table column: the predicate is filtered
+  on the group-key values of the source query (`__mv_src`) or of the stored
+  result, which are the values the subquery compares. No statement switches the
+  cache off, so a view's own correlated subqueries run exactly as a live read of
+  the view runs them. Tests: `test_mariadb_correlated_subquery_cache.py` (also
+  bounds the per-write cost with handler reads, which switching the cache off
+  multiplied by two orders of magnitude).
 
 ## Operations guide
 
