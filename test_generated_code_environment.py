@@ -2307,3 +2307,90 @@ def test_pg_distinct_on_matches_live_view_and_types(pg: _Pg) -> None:
             _assert_live(writer, vname, body)
     finally:
         _run(pg.admin, "DROP SCHEMA IF EXISTS mv_do_test CASCADE")
+
+
+class TestSqliteScalarMinMax(unittest.TestCase):
+    def test_multi_arg_scalar_min_max_live_sqlite_matches_view(self) -> None:
+        """Live SQLite: 2+-arg scalar min()/max() are never misclassified as
+        aggregates across projections, GROUP BY keys, compound aggregates,
+        STRICT INTEGER SUM proofs, and mixed 1-arg + 2-arg views."""
+        import sqlite3
+        from matview import Dialect, MaintenanceStrategy, MaterializedViewManager
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE t (
+                    id INTEGER PRIMARY KEY,
+                    a INTEGER,
+                    b INTEGER,
+                    c INTEGER,
+                    g INTEGER NOT NULL,
+                    v INTEGER NOT NULL
+                ) STRICT;
+                CREATE TABLE u (
+                    id INTEGER PRIMARY KEY,
+                    g INTEGER NOT NULL,
+                    w INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO t VALUES
+                    (1, 10, 5, 20, 1, 100),
+                    (2, 3, 8, 2, 1, -150),
+                    (3, NULL, 7, 4, 2, 50),
+                    (4, 10, 5, 1, 2, 30);
+                INSERT INTO u VALUES (1, 1, 12), (2, 2, 4);
+                """
+            )
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            views = [
+                ("v_grp", "SELECT min(a, b) AS k, COUNT(*) AS cnt, SUM(v) AS s FROM t GROUP BY min(a, b)", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_grp_pos", "SELECT min(a, b) AS k, COUNT(*) AS cnt FROM t GROUP BY 1", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_proj", "SELECT id, min(a, b) AS lo, max(a, b, c) AS hi FROM t", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_proj_dist", "SELECT id, min(DISTINCT a, b) AS lo, max(DISTINCT a, b) AS hi FROM t", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_cmp", "SELECT g, max(SUM(v), 0) AS clamped, min(SUM(v), 100) AS capped FROM t GROUP BY g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_wrap_min", "SELECT g, max(MIN(v), 0) AS lo_clamped, MIN(max(a, b)) AS agg_of_scalar FROM t GROUP BY g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_strict_sum", "SELECT g, SUM(max(a, b)) AS s FROM t GROUP BY g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_mixed", "SELECT g, MIN(v) AS agg_min, MAX(v) AS agg_max, min(g, 1) AS key_lo FROM t GROUP BY g", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_where_hav", "SELECT g, SUM(v) AS s FROM t WHERE min(a, b) > 0 GROUP BY g HAVING max(SUM(v), 0) > 0", MaintenanceStrategy.ALGEBRAIC_DELTA),
+                ("v_join", "SELECT t.g, min(t.a, u.w) AS lo, max(t.b, u.w) AS hi FROM t JOIN u ON t.g = u.g", None),
+            ]
+            for vname, body, exp_strat in views:
+                with self.subTest(phase="register", view=vname):
+                    plan = mgr.register_view(f"CREATE VIEW {vname} AS {body};")
+                    if exp_strat is not None:
+                        self.assertEqual(plan.strategy, exp_strat, vname)
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+
+            # Fail-closed negative cases: non-integer operands to scalar max() inside SUM
+            # must still refuse as plan-dependent float sums under default settings.
+            for bad_name, bad_expr in (
+                ("v_bad_real", "SUM(max(a, 1.5))"),
+                ("v_bad_text", "SUM(max(a, '99'))"),
+                ("v_bad_null", "SUM(max(a, NULL))"),
+            ):
+                with self.subTest(phase="fail_closed", view=bad_name):
+                    with self.assertRaises(UnsupportedMaterializedViewError):
+                        mgr.register_view(f"CREATE VIEW {bad_name} AS SELECT g, {bad_expr} AS s FROM t GROUP BY g;")
+
+            # Exercise INSERT, UPDATE (including NULL transitions), and DELETE.
+            for stmt in (
+                "INSERT INTO t VALUES (5, 2, 9, 6, 1, 200), (6, 4, NULL, 7, 3, -10);",
+                "UPDATE t SET a = 1, b = 1, v = 80 WHERE id = 2;",
+                "UPDATE t SET a = 6 WHERE id = 3;",
+                "DELETE FROM t WHERE id = 1;",
+                "INSERT INTO u VALUES (3, 3, 2);",
+                "UPDATE u SET w = 25 WHERE id = 1;",
+            ):
+                conn.execute(stmt)
+                conn.commit()
+
+            for vname, body, _ in views:
+                with self.subTest(phase="after_dml", view=vname):
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+        finally:
+            conn.close()

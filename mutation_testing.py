@@ -1820,6 +1820,26 @@ MUTANTS = (
             "test_distinct_on_parses_projections_and_routes_to_full_refresh"
         ),
     ),
+    Mutant(
+        name="sqlite-scalar-minmax-parsed-as-aggregate",
+        source_path="matview/sql_frontend.py",
+        original="    if dialect == Dialect.SQLITE and fn_raw in (\"MIN\", \"MAX\") and len(arg_parts) >= 2:\n        return None",
+        replacement="    if False and dialect == Dialect.SQLITE and fn_raw in (\"MIN\", \"MAX\") and len(arg_parts) >= 2:\n        return None",
+        target_test=(
+            "test_generated_code_environment.TestSqliteScalarMinMax."
+            "test_multi_arg_scalar_min_max_live_sqlite_matches_view"
+        ),
+    ),
+    Mutant(
+        name="sqlite-compound-extract-treats-scalar-minmax-as-agg",
+        source_path="matview/planner.py",
+        original="                    if self.dialect == Dialect.SQLITE and fn_up in (\"MIN\", \"MAX\") and has_top_level_comma:",
+        replacement="                    if False and self.dialect == Dialect.SQLITE and fn_up in (\"MIN\", \"MAX\") and has_top_level_comma:",
+        target_test=(
+            "test_generated_code_environment.TestSqliteScalarMinMax."
+            "test_multi_arg_scalar_min_max_live_sqlite_matches_view"
+        ),
+    ),
 )
 
 

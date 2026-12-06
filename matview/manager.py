@@ -199,7 +199,9 @@ from .sql_frontend import (
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
 # 39: PostgreSQL DISTINCT ON parses projections past ON (...) and routes to
-#     full refresh of the original query.
+#     full refresh of the original query; SQLite multi-argument scalar min/max
+#     are classified by arity (never as aggregates) across parsing, compound
+#     decomposition, and integer proofs.
 MATVIEW_GENERATOR_VERSION = "39"
 
 

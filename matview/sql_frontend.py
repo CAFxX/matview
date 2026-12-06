@@ -23,7 +23,7 @@ from .engines import (
     _sqlglot_dialect,
     parse_engine_version,
 )
-from .aggregate_semantics import known_aggregate_names
+from .aggregate_semantics import is_sqlite_scalar_minmax_node, known_aggregate_names
 from .logical_ir import (
     ColumnDef,
     JoinSpec,
@@ -2853,6 +2853,8 @@ def _parse_single_agg_expr(
                     f"ORDER BY inside {fn_raw}(...) is not supported in materialized views: {expr.strip()!r}"
                 )
     arg_parts = [p.strip() for p in _split_top_level(inner_args_sql, ",", dialect=dialect) if p.strip()] if inner_args_sql else []
+    if dialect == Dialect.SQLITE and fn_raw in ("MIN", "MAX") and len(arg_parts) >= 2:
+        return None
     first_arg = arg_parts[0] if arg_parts else ""
     extra_args = ", ".join(arg_parts[1:]) if len(arg_parts) > 1 else None
     src_col: Optional[str] = None
@@ -2930,7 +2932,10 @@ def _contains_aggregate_call(
             return _is_quoted_non_lowercase_call(node)
         return False
 
+    sg_d_name = _sqlglot_dialect(dialect)
     for agg_n in ast_node.find_all(sqlglot_exp.AggFunc):
+        if is_sqlite_scalar_minmax_node(agg_n, sg_d_name):
+            continue
         if not _is_non_pg_catalog_qualified_fn(agg_n):
             return True
     for anon_node in ast_node.find_all(sqlglot_exp.Anonymous):
@@ -2939,6 +2944,8 @@ def _contains_aggregate_call(
         if _is_non_pg_catalog_qualified_fn(anon_node):
             continue
         name_up = anon_node.name.upper()
+        if dialect == Dialect.SQLITE and name_up in ("MIN", "MAX") and len(anon_node.expressions) >= 2:
+            continue
         if (
             name_up in _FN_TO_AGG_ENUM
             or name_up in _STATISTICAL_ALIAS_NAMES
