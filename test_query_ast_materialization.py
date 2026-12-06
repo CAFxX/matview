@@ -1199,6 +1199,60 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
     return views, used
 
 
+# The text of an expression is not the guard's to change: generated SQL expressions, each with whether
+# its outermost operator binds looser than a comparison (it is then parenthesized as a left side).
+_EXPRESSION_COLUMN_ATOMS = {
+    "w": "x.w", "s": "x.s", "f": "x.f", "d": "x.d", "dt": "x.dt", "b": "x.b", "g": "x.g", "quoted": "`x`.`w`", "bare": "w",
+}
+_EXPRESSION_LITERAL_ATOMS = {
+    "dq": '"dq"', "dq_named": '"w"', "sq_doubled": "'it''s'", "sq_backslash": "'a\\\\b'", "dq_doubled": '"say ""hi"""',
+    "hex": "0xAB", "hex_x": "X'4142'", "bit": "b'101'", "bit_0b": "0b101", "introducer": "_utf8mb4'é'",
+    "binary_introducer": "_binary'ab'", "national": "N'nat'", "sci": "1e3", "frac": ".5", "sci_neg": "1.5e-2",
+    "null": "NULL", "true": "TRUE",
+}
+_EXPRESSION_FORMS = {  # name -> (template, loose)
+    "cast_real": ("CAST({a} AS REAL)", False), "cast_float": ("CAST({a} AS FLOAT)", False),
+    "cast_double": ("CAST({a} AS DOUBLE)", False), "cast_signed": ("CAST({a} AS SIGNED)", False),
+    "cast_unsigned": ("CAST({a} AS UNSIGNED)", False), "cast_char": ("CAST({a} AS CHAR(5))", False),
+    "cast_decimal": ("CAST({a} AS DECIMAL(10, 2))", False), "cast_date": ("CAST({a} AS DATE)", False),
+    "cast_json": ("CAST({a} AS JSON)", False), "convert_type": ("CONVERT({a}, CHAR)", False),
+    "convert_using": ("CONVERT({a} USING utf8mb4)", False), "interval": ("INTERVAL({a}, 1, 15)", False),
+    "ifnull_str": ("IFNULL({a}, 'z')", False), "ifnull_dq": ('IFNULL({a}, "z")', False), "ifnull_int": ("IFNULL({a}, 0)", False),
+    "coalesce": ('COALESCE({a}, "q", 0)', False), "concat": ('CONCAT({a}, "s")', False), "if": ("IF({a}, \"t\", 'f')", False),
+    "case": ("CASE WHEN {a} THEN \"a\" ELSE 'b' END", False), "case_value": ('CASE {a} WHEN "a" THEN 1 WHEN 2 THEN "two" END', False),
+    "trim": ('TRIM(BOTH "a" FROM {a})', False), "extract": ("EXTRACT(YEAR FROM {a})", False),
+    "date_add": ("DATE_ADD({a}, INTERVAL 1 DAY)", False), "json_extract": ('JSON_EXTRACT({a}, "$.a")', False),
+    "greatest": ('GREATEST({a}, "b")', False), "negate": ("-({a})", False), "bit_not": ("~({a})", False),
+    "not": ("!({a})", False), "binary": ("BINARY ({a})", False), "collate": ("({a}) COLLATE utf8mb4_bin", False),
+    "plus_dq": ('({a}) + "3"', False), "div": ("({a}) DIV 1", False), "mod": ("({a}) MOD 3", False),
+    "percent": ("({a}) % 3", False), "shift": ("({a}) << 1", False), "bit_or": ("({a}) | 1", False),
+    "paren": ("({a})", False), "comment": ("/* c */ {a}", False),
+    "or_pipes": ("{a} || 0", True), "and_amp": ("{a} && 1", True), "null_safe": ("{a} <=> 1", True),
+    "in_list": ('{a} IN (10, "w")', True), "between": ("{a} BETWEEN \"a\" AND 'b'", True), "like": ('{a} LIKE "a%"', True),
+    "regexp": ('{a} REGEXP "^a"', True), "is_null": ("{a} IS NULL", True), "equals_dq": ('{a} = "dq"', True),
+}
+
+
+def _expression_space(
+    seed: int, count: int, atoms: Dict[str, str], commented: bool
+) -> Tuple[List[Tuple[str, bool]], Set[str]]:
+    """``count`` expressions (with whether the outermost operator is loose) over ``atoms``, each atom
+    and form reached, and the productions used. Up to two forms deep; ``commented`` allows a comment."""
+    deck = _Deck(seed)
+    forms = {name: form for name, form in _EXPRESSION_FORMS.items() if commented or name != "comment"}
+    expressions: List[Tuple[str, bool]] = []
+    for _ in range(count):
+        text, loose = atoms[deck.deal("atom", tuple(atoms))], False
+        for _ in range(1 + (deck.deal("depth", ("flat", "nested", "nested")) == "nested")):
+            template, outer_loose = forms[deck.deal("form", tuple(forms))]
+            text, loose = template.format(a=f"({text})" if loose else text), outer_loose
+        expressions.append((text, loose))
+    return expressions, deck.used
+
+
+_GUARD_WRAPPER = "IF(RAND() < 0, NULL, "  # what the guard puts before a left side (and ")" after it)
+
+
 class MariaDBAggregateLeftSideTests(unittest.TestCase):
     """Where MariaDB answers a HAVING predicate with a bare aggregate left side wrongly, is
     refused; elsewhere it is maintained exactly. Which is which is measured here, against the
@@ -1463,10 +1517,13 @@ class MembershipPredicateTests(unittest.TestCase):
         "INSERT INTO s2 VALUES (1, 0)",
     )
 
-    def _run_batch(self, conn: Any, driver: Any, generated: Sequence[Tuple[str, bool]], mariadb: bool) -> None:
+    def _run_batch(
+        self, conn: Any, driver: Any, generated: Sequence[Tuple[str, bool]], mariadb: bool,
+        seed_rows: Sequence[str] = SEED_ROWS, transitions: Sequence[Sequence[str]] = _MEMBERSHIP_TRANSITIONS,
+    ) -> None:
         """Registers the views over ``conn``; ``driver`` (the same connection or another to the
         same database) writes and reads."""
-        _transactions(conn, [self.SEED_ROWS])
+        _transactions(conn, [seed_rows])
         manager = MaterializedViewManager(conn, ignore_limitations=True)
         views: List[str] = []
         for sql, grouped_aggregate in generated:
@@ -1484,7 +1541,7 @@ class MembershipPredicateTests(unittest.TestCase):
 
         queries = _view_queries(views)
         _assert_views_match(self, views, _transactions(driver, [queries]), "population")
-        for statements in _MEMBERSHIP_TRANSITIONS:  # each statement its own transaction
+        for statements in transitions:  # each statement its own transaction
             rows = _transactions(driver, [*([statement] for statement in statements), queries])[len(statements):]
             _assert_views_match(self, views, rows, "; ".join(statements))
         rolled_back = ("INSERT INTO v VALUES (8, NULL)", "DELETE FROM u", "UPDATE x SET g = NULL")
@@ -1527,6 +1584,13 @@ class MembershipPredicateTests(unittest.TestCase):
             self.assertEqual(predicates - informative, set(), "predicates the states cannot tell apart from a wrong answer")
         views = [(v.sql, v.uncorrelated or v.policy or v.aggregate in wrong) for v in generated_views]
         views += list(_MEMBERSHIP_REGRESSIONS) + list(_MEMBERSHIP_SQLITE_REGRESSIONS if sqlite else extra)
+        self._run_views(connect, views, sqlite, per_batch, drop, drive=drive)
+
+    def _run_views(
+        self, connect: Callable[[int], Any], views: Sequence[Tuple[str, bool]], sqlite: bool, per_batch: int,
+        drop: Optional[Callable[[Any, int], None]] = None, seed_rows: Sequence[str] = SEED_ROWS,
+        transitions: Sequence[Sequence[str]] = _MEMBERSHIP_TRANSITIONS, drive: Optional[Callable[[int], Any]] = None,
+    ) -> None:
         batches = (len(views) + per_batch - 1) // per_batch
 
         def run(batch: int) -> None:
@@ -1535,7 +1599,8 @@ class MembershipPredicateTests(unittest.TestCase):
             try:
                 mariadb = "mariadb" in str(getattr(conn, "server_version", "")).lower()
                 driver = drive(batch) if drive is not None else conn
-                self._run_batch(conn, driver, views[batch * per_batch : (batch + 1) * per_batch], mariadb)
+                batch_views = views[batch * per_batch : (batch + 1) * per_batch]
+                self._run_batch(conn, driver, batch_views, mariadb, seed_rows, transitions)
             finally:
                 if driver is not conn:
                     driver.close()
@@ -1604,22 +1669,13 @@ class MembershipPredicateTests(unittest.TestCase):
         that surely varies, and any comparison in a HAVING are the engine's (the native tests show the
         guard is needed there and not elsewhere)."""
         body = "SELECT v.g FROM v"
-
-        def normalized(text: str) -> str:
-            return parse_sql_ast(text, dialect=Dialect.MYSQL).sql(dialect="mysql")
-
         for context, (template, left_sides, _, guarded) in _MEMBERSHIP_LHS_CONTEXTS.items():
             for lhs in left_sides:
                 for operator in _MEMBERSHIP_ORDERING_OPERATORS:
                     sql = template.format(p=f"{lhs} {operator} ({body})")
-                    guarded_sql = guard_mysql_quantified_comparisons(sql)
-                    self.assertEqual(guarded_sql != sql, guarded, f"{context}: {sql}")
-                    if guarded:  # nothing but the left side changed
-                        tree = parse_sql_ast(guarded_sql, dialect=Dialect.MYSQL)
-                        wrappers = [n for n in tree.find_all(sqlglot_exp.If) if n.this.find(sqlglot_exp.Rand) is not None]
-                        self.assertEqual(len(wrappers), 1, guarded_sql)
-                        wrappers[0].replace(wrappers[0].args["false"])
-                        self.assertEqual(normalized(tree.sql(dialect="mysql")), normalized(normalized(sql)), guarded_sql)
+                    # Byte for byte the text it was, plus the wrapper around the left side.
+                    expected = template.format(p=f"{_GUARD_WRAPPER}{lhs}) {operator} ({body})") if guarded else sql
+                    self.assertEqual(guard_mysql_quantified_comparisons(sql), expected, context)
                 for operator in ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL"):
                     sql = template.format(p=f"{lhs} {operator} ({body})")
                     self.assertEqual(guard_mysql_quantified_comparisons(sql), sql, f"{context}: {sql}")
@@ -1649,6 +1705,199 @@ class MembershipPredicateTests(unittest.TestCase):
         }
         for sql, guarded in cases.items():
             self.assertEqual(guard_mysql_quantified_comparisons(sql) != sql, guarded, sql)
+
+    def test_mysql_guard_wraps_exactly_the_left_side_the_text_shows(self) -> None:
+        """Where a left side starts and ends is decided by the text, not by what else parses: the longest
+        operand, nested and repeated comparisons, parentheses, comments, CASE, a subquery as the left side
+        and a row (not rewritten by the server, so not wrapped)."""
+        w = _GUARD_WRAPPER
+        d = "FROM x, (SELECT MAX(u.g) AS m FROM u) AS d WHERE"
+        cases = {
+            f"SELECT x.id {d} 1 + d.m > ALL (SELECT v.g FROM v) AND d.m > ALL (SELECT v.g FROM v)":
+                f"SELECT x.id {d} {w}1 + d.m) > ALL (SELECT v.g FROM v) AND {w}d.m) > ALL (SELECT v.g FROM v)",
+            f"SELECT x.id {d} x.id = 1 AND NOT d.m >= SOME (SELECT v.g FROM v) OR x.w < 2":
+                f"SELECT x.id {d} x.id = 1 AND NOT {w}d.m) >= SOME (SELECT v.g FROM v) OR x.w < 2",
+            f"SELECT x.id {d} d.m > ALL (SELECT v.g FROM v) AND d.m > ALL (SELECT v.g FROM v)":
+                f"SELECT x.id {d} {w}d.m) > ALL (SELECT v.g FROM v) AND {w}d.m) > ALL (SELECT v.g FROM v)",
+            f"SELECT x.id {d} (d.m) /* c */ <= ALL (SELECT v.g FROM v)":
+                f"SELECT x.id {d} {w}(d.m)) /* c */ <= ALL (SELECT v.g FROM v)",
+            f"SELECT x.id {d} /* c */ CASE WHEN d.m THEN 1 END -- c\n > ALL (SELECT v.g FROM v)":
+                f"SELECT x.id {d} /* c */ {w}CASE WHEN d.m THEN 1 END) -- c\n > ALL (SELECT v.g FROM v)",
+            f"SELECT x.id {d} (SELECT MAX(v.g) FROM v WHERE d.m > ALL (SELECT 1)) > ALL (SELECT v.g FROM v)":
+                f"SELECT x.id {d} {w}(SELECT MAX(v.g) FROM v WHERE {w}d.m) > ALL (SELECT 1))) > ALL (SELECT v.g FROM v)",
+            f"SELECT x.id {d} d.m BETWEEN 1 AND 5 AND (d.m, 1) > ALL (SELECT v.g, 1 FROM v)":
+                f"SELECT x.id {d} d.m BETWEEN 1 AND 5 AND (d.m, 1) > ALL (SELECT v.g, 1 FROM v)",
+            f"SELECT IF(d.m > ALL (SELECT v.g FROM v), 1, 2) {d[:-5]} WHERE x.id > 0":
+                f"SELECT IF(d.m > ALL (SELECT v.g FROM v), 1, 2) {d[:-5]} WHERE x.id > 0",  # a select list is the engine's
+        }
+        for sql, expected in cases.items():
+            self.assertEqual(guard_mysql_quantified_comparisons(sql), expected)
+
+    def test_mysql_guard_refuses_what_it_cannot_place_and_checks_what_it_wrote(self) -> None:
+        """A comparison the guard cannot locate in the text, or a result that does not parse back to
+        the view it started from, is refused with the derived-table remedy, which itself is guarded."""
+        from unittest import mock
+
+        from matview.dialects import mysql as mysql_dialect
+
+        sql = "SELECT x.id FROM x, (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m + 1 > ALL (SELECT v.g FROM v)"
+        with mock.patch.object(mysql_dialect, "_locate_left_sides", return_value=[]):
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
+                guard_mysql_quantified_comparisons(sql)
+        node = next(n for n in parse_sql_ast(sql, dialect=Dialect.MYSQL).walk() if isinstance(n, sqlglot_exp.GT))
+        with mock.patch.object(mysql_dialect, "_locate_left_sides", return_value=[(0, 6, node)]):  # "SELECT": not a left side
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
+                guard_mysql_quantified_comparisons(sql)
+        remedy = "SELECT x.id FROM x, (SELECT d.m + 1 AS k FROM (SELECT MAX(u.g) AS m FROM u) AS d) AS e WHERE e.k > ALL (SELECT v.g FROM v)"
+        self.assertEqual(
+            guard_mysql_quantified_comparisons(remedy), remedy.replace("WHERE e.k", f"WHERE {_GUARD_WRAPPER}e.k)"),
+        )
+
+    # Views over generated expressions, by where the expression stands: in the select list, in a subquery's
+    # select list, or as the left side of the guarded comparison ({l}).
+    _EXPRESSION_VIEWS = {
+        "select": "SELECT x.id, {e} AS e FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {l} > ALL (SELECT v.g FROM v)",
+        "where": "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {l} > ALL (SELECT v.g FROM v)",
+        "on": "SELECT x.id FROM x JOIN (SELECT MAX(u.g) AS m FROM u) AS d ON {l} <= ANY (SELECT v.g FROM v)",
+        "body": "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {l} < ALL (SELECT {e} FROM v)",
+    }
+    # The select items that regenerating the view's SQL used to break (review of the first guard).
+    _EXPRESSION_REGRESSIONS = (
+        '"dq"', 'CONCAT(x.id, "w")', 'CONCAT(x.s, "s")', "CAST(x.f AS REAL)",
+    )
+    # Binary-string literals as a select item are typed as text by the view's table (TODO.md: expression
+    # result types), whatever the guard does: the native test leaves them out, the text test keeps them.
+    _BINARY_ATOMS = frozenset({"hex", "hex_x", "bit", "bit_0b", "binary_introducer"})
+
+    @staticmethod
+    def _expression_views(seed: int, per_view: int, native: bool = False) -> Tuple[List[Tuple[str, str, str, str]], Set[str]]:
+        """(position, expression, view, the view as guarded) for every generated expression in each
+        position: in the select list and a subquery's (the guard must leave it alone), and as the left
+        side (where it is wrapped)."""
+        columns = {
+            name: atom for name, atom in (_EXPRESSION_COLUMN_ATOMS | _EXPRESSION_LITERAL_ATOMS).items()
+            if not (native and name in MembershipPredicateTests._BINARY_ATOMS)
+        }
+        outer, used = _expression_space(seed, per_view, columns, commented=True)
+        left, used_left = _expression_space(seed + 1, per_view, {"m": "d.m", "quoted": "`d`.`m`"}, commented=False)
+        views: List[Tuple[str, str, str, str]] = []
+        templates = MembershipPredicateTests._EXPRESSION_VIEWS
+        selected = [e for e, _ in outer] + list(MembershipPredicateTests._EXPRESSION_REGRESSIONS)
+        for e, (lhs, loose) in zip(selected, left * 2):
+            lhs = f"({lhs})" if loose else lhs
+            for position, template in templates.items():
+                left_side = "d.m" if position in ("select", "body") else lhs
+                views.append((
+                    position, e, template.format(e=e, l=left_side), template.format(e=e, l=f"{_GUARD_WRAPPER}{left_side})"),
+                ))
+        return views, used | {f"left_{u}" for u in used_left}
+
+    def test_mysql_guard_leaves_every_byte_outside_the_left_side_alone(self) -> None:
+        """Regenerating the SQL changes what it means (``"w"`` becomes a column, ``CAST(x AS REAL)`` a
+        ``FLOAT``, ``INTERVAL(x, 1, 15)`` a syntax error): the result is the original text with the
+        wrapper around the left side, for generated expressions anywhere around and inside it."""
+        views, used = self._expression_views(20261206, 150)
+        wanted = {f"atom:{a}" for a in (*_EXPRESSION_COLUMN_ATOMS, *_EXPRESSION_LITERAL_ATOMS)}
+        wanted |= {f"form:{f}" for f in _EXPRESSION_FORMS}
+        self.assertEqual(wanted - used, set(), "productions never reached")
+        self.assertGreater(len(views), 500)
+        for _, _, sql, expected in views:
+            self.assertEqual(guard_mysql_quantified_comparisons(sql), expected)
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
+    def test_native_mysql_guarded_views_with_generated_expressions_match_the_live_view(self) -> None:
+        """The views of the test above, the expressions in the select list and as the left side (the
+        subquery's own text is the server's to evaluate, and byte-identical by the test above), are
+        registered and equal to the live view (rows, values, Python types) after population and every
+        transition, except those the server cannot run as a statement and those whose select item already
+        differs without any guard (TODO.md): each select item is first tried in a view of its own."""
+        import pymysql
+
+        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
+        prefix = f"matview_expr_{uuid.uuid4().hex[:8]}"
+        tables = (
+            "CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, s VARCHAR(20), f DOUBLE, d DECIMAL(10, 3), dt DATETIME(3), b VARBINARY(10))",
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT)", "CREATE TABLE v (id INT PRIMARY KEY, g INT)",
+        )
+        seed_rows = (
+            "INSERT INTO x VALUES (1, 1, 1, 'a', 0.1, 1.5, '2020-01-31 10:00:00.5', 'A'), (2, 2, 0, 'Ab\\\\c', 1e300, -2.25, "
+            "'1999-12-31 23:59:59', x'00ff'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (4, 4, -7, '10', -0.0, 0.001, "
+            "'2020-02-29 00:00:00', ''), (5, 7, 63, 'é ', 3.3, 999999.999, '2000-01-01', 'a ')",
+            "INSERT INTO v VALUES (1, 1), (2, 2), (3, 2)", "INSERT INTO u VALUES (1, 1), (2, NULL)",
+        )
+        transitions = (
+            ("INSERT INTO v VALUES (4, 4), (5, NULL)",), ("DELETE FROM v",), ("INSERT INTO u VALUES (3, 3)",),
+            ("INSERT INTO x VALUES (6, NULL, 5, 'dq', 0.1, 0.5, NULL, NULL)", "UPDATE x SET s = 'w', f = 2.5 WHERE id = 1"),
+            ("INSERT INTO v VALUES (1, 1), (2, 2)",), ("DELETE FROM u",), ("DELETE FROM v WHERE g = 1",), ("DELETE FROM v",),
+        )
+
+        def connect(batch: int) -> Any:
+            conn = pymysql.connect(
+                host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+                password=parsed.password or "", autocommit=False,
+            )
+            cur = conn.cursor()
+            cur.execute(f"CREATE DATABASE {prefix}_{batch}")
+            cur.execute(f"USE {prefix}_{batch}")
+            for ddl in tables:
+                cur.execute(ddl)
+            conn.commit()
+            return conn
+
+        def drop(conn: Any, batch: int) -> None:
+            conn.cursor().execute(f"DROP DATABASE {prefix}_{batch}")
+
+        views, _ = self._expression_views(20261207, 32, native=True)
+        probe = connect(9999)
+        try:
+            if "mariadb" in probe.server_version.lower():
+                self.skipTest("the guard is MySQL's; MariaDB has its own")
+            cur = probe.cursor()
+            for sql in seed_rows:
+                cur.execute(sql)
+            candidates = list(views)
+            # A view the server fails to run as a statement in some state (a text compared with a number
+            # in strict mode, say) cannot be maintained by a trigger either: what it rejects says nothing.
+            for statements in ((), *transitions):
+                for statement in statements:
+                    cur.execute(statement)
+                for view in list(candidates):
+                    try:
+                        cur.execute(f"CREATE TEMPORARY TABLE probe AS {view[2]}")
+                    except pymysql.MySQLError:
+                        candidates.remove(view)
+                    else:
+                        cur.execute("DROP TEMPORARY TABLE probe")
+        finally:
+            drop(probe, 9999)
+            probe.close()
+
+        items = sorted({e for position, e, _, _ in candidates if position == "select"} - set(self._EXPRESSION_REGRESSIONS))
+
+        def maintained_alone(index: int) -> bool:
+            conn = connect(index)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    self._run_batch(conn, conn, [(f"SELECT x.id, {items[index]} AS e FROM x", False)], False, seed_rows, transitions)
+                return True
+            except (AssertionError, pymysql.MySQLError):
+                return False
+            finally:
+                conn.rollback()
+                drop(conn, index)
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            typed_wrongly = {e for e, ok in zip(items, pool.map(maintained_alone, range(len(items)))) if not ok}
+        self.assertGreaterEqual(len(items) - len(typed_wrongly), 8, f"too few select items are maintained alone: {typed_wrongly}")
+        pinned = set(self._EXPRESSION_REGRESSIONS)  # the shapes the review broke stay in, whatever they do alone
+        accepted = [
+            (sql, False) for position, e, sql, _ in candidates
+            if position in ("where", "on") or (position == "select" and (e in pinned or e not in typed_wrongly))
+        ]
+        self.assertGreater(len(accepted), 0.3 * len(views), "the generated expressions must mostly be valid")
+        self._run_views(connect, accepted, sqlite=False, per_batch=8, drop=drop, seed_rows=seed_rows, transitions=transitions)
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_mysql_membership_writes_stay_linear(self) -> None:
@@ -1792,7 +2041,7 @@ class MembershipPredicateTests(unittest.TestCase):
             warnings.simplefilter("ignore")
             chunk = 8  # a connection keeps every view's triggers: bound them
             for index in range(0, len(accepted), chunk):
-                in_database(1 + index // chunk, lambda conn, _cur, views=accepted[index : index + chunk]: self._run_batch(conn, views, mariadb=False))
+                in_database(1 + index // chunk, lambda conn, _cur, views=accepted[index : index + chunk]: self._run_batch(conn, conn, views, mariadb=False))
             in_database(999, refuse)
 
     @engine_independent

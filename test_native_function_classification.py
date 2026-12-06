@@ -626,6 +626,9 @@ class SqliteStoredClockKeywordTests(unittest.TestCase):
             lambda: str(rng.randrange(-10**10, 10**11)) + rng.choice(["", ".0", ".5", "e2"]),
             lambda: rng.choice(["", " ", "x", f"{date} ", f" {date}", f"{date}\t", f"{date}\n", "1e3", "0x10", "+5", ".5", "inf", "nan"]),
             lambda: bytes(date, "ascii"),
+            lambda: rng.choice([f"{date}\0", f"{date} {hh:02d}:{mm:02d}\0x", "\0"]),
+            lambda: bytes(date, "ascii") + rng.choice([b"\0", b"\0x", b"\0\xff"]),
+            lambda: bytes(rng.getrandbits(8) for _ in range(rng.randrange(0, 12))),
             lambda: rng.choice([0, 1, -1, 2**63 - 1, -2**63, 1e15, 1e16, 2.5e15, 5373484.5, 4666402.822349532]),
             lambda: None,
         ))()
@@ -651,6 +654,9 @@ class SqliteStoredClockKeywordTests(unittest.TestCase):
                     f"SELECT count(*) FROM t WHERE NOT ({call.format('c')} IS {call.format(guarded)})"
                 ).fetchone()[0]
                 self.assertEqual(differing, 0, f"{call}: the guard changes the value of {differing} of 4000 stored values")
+            # and a keyword never reaches the function (but for one followed by a NUL byte: TODO.md)
+            for keyword in (*self.KEYWORDS, b"now", f"{self.KEYWORDS[2]} "):
+                self.assertIsNone(conn.execute(f"SELECT datetime({SQLITE_KEYWORD_GUARD.format(c='?1')})", (keyword,)).fetchone()[0], keyword)
             # and it is what makes the view register: no stored keyword can reach the function
             self.assertIsNone(_sqlite_refusal(conn, "mv", f"SELECT id, datetime({guarded}) AS r FROM t"))
             self.assertEqual(_sqlite_refusal(conn, "mv2", "SELECT id, datetime(c) AS r FROM t"), "SQLITE_DATA_DEPENDENT_CLOCK")
