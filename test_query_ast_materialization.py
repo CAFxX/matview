@@ -691,7 +691,6 @@ _MEMBERSHIP_GROUP_LHS = {
     ),
     "global": (("MAX(x.g)", "SUM(x.g)", "COUNT(*)", "MIN(x.w)", "1.5", "NULL"), ("(MAX(x.g), MIN(x.w))", "(1, NULL)")),
 }
-_MEMBERSHIP_AGGREGATE_CALLS = ("MAX(", "MIN(", "SUM(", "COUNT(")
 _MEMBERSHIP_OPERATORS = ("IN", "NOT IN", "= ANY", "<> ALL", "= SOME", "> ALL", "<= ANY")
 _MEMBERSHIP_CONTEXTS = {
     "where": "SELECT x.id FROM x WHERE {p}",
@@ -741,7 +740,7 @@ _MEMBERSHIP_REGRESSIONS = (
     # MariaDB: the answer for a NULL left side was cached across trigger executions.
     ("SELECT x.id, x.g IN (SELECT v.g FROM v) AS f, NULL IN (SELECT v.g FROM v) AS n FROM x", False),
     ("SELECT x.id FROM x WHERE NOT (x.g IN (SELECT v.g FROM v WHERE v.g IN (SELECT u.g FROM u)))", False),
-    # MariaDB: aggregate left sides are refused; the derived table is the remedy.
+    # MariaDB: the aggregate left sides it answers wrongly are refused; the derived table is the remedy.
     ("SELECT x.w, SUM(x.g) IN (SELECT v.g FROM v) AS f FROM x GROUP BY x.w", True),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(*) NOT IN (SELECT v.g FROM v)", True),
     ("SELECT d.w, d.s IN (SELECT v.g FROM v) AS f FROM (SELECT x.w AS w, SUM(x.g) AS s FROM x GROUP BY x.w) AS d", False),
@@ -752,6 +751,13 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w ORDER BY SUM(x.g) NOT IN (SELECT v.g FROM v), x.w LIMIT 1", True),
     ("SELECT x.id, SUM(x.g) OVER () IN (SELECT v.g FROM v) AS f FROM x", True),
     ("SELECT d.s IN (SELECT v.g FROM v) AS f FROM (SELECT SUM(x.g) AS s FROM x) AS d", False),
+    # In a HAVING, an aggregate left side is maintained unless MariaDB's live answer is wrong for it
+    # (IN, = ANY and their negations over a COUNT, MIN or MAX).
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING SUM(x.g) IN (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING AVG(x.g) NOT IN (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id = x.id GROUP BY x.w HAVING SUM(u.g) IN (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MAX(x.g) IN (SELECT v.g FROM v)", True),
+    # Never NULL, and not a COUNT of the equality family: maintained outside a HAVING too.
     # Evaluated over input rows, or never NULL: maintained.
     ("SELECT x.w, COUNT(CASE WHEN COALESCE(x.g, 0) IN (SELECT v.g FROM v) THEN 1 END) AS s FROM x GROUP BY x.w", False),
     ("SELECT x.w, 1 IN (SELECT v.g FROM v) AS f, COUNT(*) AS n FROM x GROUP BY x.w", False),
@@ -767,6 +773,9 @@ _MEMBERSHIP_REGRESSIONS = (
     # MariaDB: the value of an uncorrelated scalar left side was kept; derived tables are the remedy.
     ("SELECT x.id, (SELECT MAX(u.g) FROM u) IN (SELECT v.g FROM v) AS f FROM x", True),
     ("SELECT x.id, d.m NOT IN (SELECT v.g FROM v) AS f FROM x CROSS JOIN (SELECT (SELECT MAX(u.g) FROM u) AS m) AS d", False),
+    # Where NULL and FALSE filter alike, the predicate is not guarded and the left side is kept fresh.
+    ("SELECT x.id FROM x WHERE (SELECT MAX(u.g) FROM u) IN (SELECT v.g FROM v)", False),
+    ("SELECT x.id FROM x WHERE (SELECT MAX(u.g) FROM u) NOT IN (SELECT v.g FROM v)", True),
     ("SELECT x.id, d.m IN (SELECT v.g FROM v) AS f FROM x "
      "CROSS JOIN (SELECT (SELECT u.g FROM u ORDER BY u.id LIMIT 1) AS m) AS d", False),
     # Arithmetic or a function around that subquery is evaluated afresh.
@@ -806,6 +815,18 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id FROM x WHERE x.w = 9 OR NOT (x.g <= ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u))", False),
     ("SELECT x.id, x.g < ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u) AS f FROM x "
      "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w = 1", False),
+    # Aggregate left sides: the quantified comparisons MariaDB answers correctly are maintained.
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(DISTINCT x.g) = ANY (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(*) > ALL (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MIN(x.g) <= ANY (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MAX(x.g) + 0 < ALL (SELECT v.g FROM v)", False),
+    ("SELECT COUNT(*) AS n FROM x HAVING SUM(x.g) > ANY (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MIN(x.g) <> ALL (SELECT v.g FROM v)", True),
+    ("SELECT x.w, COUNT(x.g) = ANY (SELECT v.g FROM v) AS f FROM x GROUP BY x.w", True),
+    ("SELECT COALESCE(MAX(x.g), 0) < ALL (SELECT v.g FROM v) AS f FROM x", True),
+    ("SELECT x.w, COUNT(*) > ALL (SELECT v.g FROM v) AS f, COUNT(DISTINCT x.g) IN (SELECT v.g FROM v) AS h "
+     "FROM x GROUP BY x.w", False),
+    ("SELECT x.id FROM x WHERE (SELECT MAX(u.g) FROM u) = ANY (SELECT v.g FROM v) OR x.w = 1", False),
     # The parenthesized remedies for operands MariaDB binds differently than the parser.
     ("SELECT x.id, (x.g BETWEEN 0 AND 3) IN (SELECT v.g FROM v) AS f, x.g BETWEEN 0 AND (3 IN (SELECT v.g FROM v)) AS h, "
      "x.g LIKE ('1' NOT IN (SELECT v.g FROM v)) AS i, (x.g NOT BETWEEN 5 AND x.w) = ANY (SELECT v.g FROM v) AS j FROM x",
@@ -826,6 +847,21 @@ _MEMBERSHIP_MARIADB_SYNTAX = (
 )
 
 
+def _mariadb_refuses_aggregate_lhs(context: str, lhs: str, operator: str) -> bool:
+    """Whether MariaDB refuses ``lhs operator (subquery)`` in a generated aggregated
+    context: its live answer is wrong for IN/= ANY/<> ALL over a COUNT, MIN or MAX,
+    and for any predicate over a MIN or MAX without GROUP BY; a cached trigger
+    statement keeps a NULL window or aggregate result, except in a HAVING."""
+    extremes = "MAX(" in lhs or "MIN(" in lhs
+    counted = "COUNT(" in lhs
+    equality = operator in ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL")
+    if equality and (extremes or counted):
+        return True
+    if context == "global" and extremes:
+        return True
+    return context != "having" and any(call in lhs for call in ("MAX(", "MIN(", "SUM("))
+
+
 def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[str, bool]], Set[str]]:
     """``count`` generated views (each with whether its left side is an
     aggregate) and the productions they use; each list of productions is dealt
@@ -839,7 +875,8 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
         used.add(f"{name}:{decks[name][-1]}")
         return decks[name].pop()
 
-    def predicate(grouping: Optional[str], groupable: bool = False) -> str:
+    def predicate(grouping: Optional[str], groupable: bool = False) -> Tuple[str, str, str]:
+        """The predicate with its left side and operator."""
         shape = deal("shape", ("scalar",) * 4 + ("row",) + (("relation",) if sqlite else ()))
         if sqlite:
             operator = deal("operator", ("IN", "NOT IN"))
@@ -853,19 +890,20 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
                 else deal("row_lhs", _MEMBERSHIP_ROW_LHS)
             )
             if sqlite and deal("row_target", ("subquery", "relation")) == "relation":
-                return f"{lhs} {operator} s2"
-            return f"{lhs} {operator} ({_MEMBERSHIP_ROW_SUBQUERIES[deal('row_sub', list(_MEMBERSHIP_ROW_SUBQUERIES))]})"
+                return f"{lhs} {operator} s2", lhs, operator
+            sub = _MEMBERSHIP_ROW_SUBQUERIES[deal("row_sub", list(_MEMBERSHIP_ROW_SUBQUERIES))]
+            return f"{lhs} {operator} ({sub})", lhs, operator
         if grouping:
             lhs = deal(f"{grouping}_lhs", _MEMBERSHIP_GROUP_LHS[grouping][0])
         else:
             lhs = deal("input_lhs", _MEMBERSHIP_INPUT_LHS) if groupable else deal("lhs", _MEMBERSHIP_LHS)
         if shape == "relation":
-            return f"{lhs} {operator} {_MEMBERSHIP_RELATIONS[deal('relation', list(_MEMBERSHIP_RELATIONS))]}"
+            return f"{lhs} {operator} {_MEMBERSHIP_RELATIONS[deal('relation', list(_MEMBERSHIP_RELATIONS))]}", lhs, operator
         # An aggregate inside a subquery of an aggregated projection is an explicit refusal.
         deck, names = (
             ("group_sub", _MEMBERSHIP_GROUPABLE) if grouping or groupable else ("sub", list(_MEMBERSHIP_SUBQUERIES))
         )
-        return f"{lhs} {operator} ({_MEMBERSHIP_SUBQUERIES[deal(deck, names)]})"
+        return f"{lhs} {operator} ({_MEMBERSHIP_SUBQUERIES[deal(deck, names)]})", lhs, operator
 
     used: Set[str] = set()
     views = []
@@ -873,13 +911,14 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
         context = deal("context", list(_MEMBERSHIP_CONTEXTS))
         template = _MEMBERSHIP_CONTEXTS[context]
         if "{a}" not in template:
-            rows = predicate(None, groupable="{r}" in template)
-            # MariaDB also refuses an uncorrelated scalar left side.
-            views.append((template.format(p=rows, r=rows), rows.startswith(_MEMBERSHIP_UNCORRELATED_LHS)))
+            rows, _, operator = predicate(None, groupable="{r}" in template)
+            # MariaDB also refuses an uncorrelated scalar left side, where the guard applies: not to
+            # IN and ANY directly in a WHERE condition, where NULL and FALSE filter alike.
+            unguarded = context in ("where", "where_or", "group_where") and operator in ("IN", "= ANY", "= SOME", "<= ANY")
+            views.append((template.format(p=rows, r=rows), rows.startswith(_MEMBERSHIP_UNCORRELATED_LHS) and not unguarded))
             continue
-        p = predicate("global" if context == "global" else "grouped")
-        # MariaDB refuses an aggregate left side.
-        views.append((template.format(a=p), p.lstrip("(").startswith(_MEMBERSHIP_AGGREGATE_CALLS)))
+        text, lhs, operator = predicate("global" if context == "global" else "grouped")
+        views.append((template.format(a=text), _mariadb_refuses_aggregate_lhs(context, lhs, operator)))
     return views, used
 
 
@@ -1026,28 +1065,101 @@ class MembershipPredicateTests(unittest.TestCase):
         extra = _MEMBERSHIP_MYSQL_SYNTAX + (_MEMBERSHIP_MARIADB_SYNTAX if mariadb else ())
         self._run_generated(connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra)
 
-    def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:
-        """Only MariaDB gets the guard, and not where NULL and FALSE filter alike."""
-        schema = "CREATE TABLE x (id INT PRIMARY KEY, g INT, __mv_probe INT); CREATE TABLE v (id INT PRIMARY KEY, g INT);"
-        # Guarded as a condition, also beside a column named like the guard's probe.
-        condition = "SELECT x.__mv_probe FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT v.g FROM v)"
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
+    def test_native_mysql_membership_writes_stay_linear(self) -> None:
+        """A write reads a number of rows that grows with the tables, not with their
+        product: a guard must leave the engine's own plan of ``> ALL`` (a lookup of
+        the subquery's MIN/MAX) alone. Rows read are counted by the server, so the
+        bound does not depend on timing."""
+        import pymysql
+
+        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
+        database = f"matview_cost_{uuid.uuid4().hex[:8]}"
+        x_rows, v_rows = 2000, 200
         views = {
-            condition: 0,
-            "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v) AND (x.id = ANY (SELECT v.id FROM v) OR x.id = 1)": 0,
-            "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)": 1,
-            "SELECT x.id FROM x WHERE NOT (x.g IN (SELECT v.g FROM v))": 1,
-            "SELECT x.id, x.g IN (SELECT v.g FROM v) AS f FROM x WHERE x.g NOT IN (SELECT v.g FROM v)": 2,
-            "SELECT x.id, x.g IN (1, 2) AS a, x.g IN (SELECT v.g FROM v) AS b FROM x": 1,
+            "all": "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)",
+            "not_any": "SELECT x.id FROM x WHERE NOT (x.g > ANY (SELECT v.g FROM v))",
+            "and_all": "SELECT x.id FROM x WHERE x.w = 1 AND x.g < ALL (SELECT v.g FROM v)",
+            "not_in": "SELECT x.id FROM x WHERE x.g NOT IN (SELECT v.g FROM v)",
+            "derived": "SELECT d.w, d.s FROM (SELECT x.w, SUM(x.g) AS s FROM x GROUP BY x.w) AS d "
+            "WHERE d.s > ALL (SELECT v.g FROM v)",
         }
-        for sql, guards in views.items():
-            for version, expected in (("mariadb-11.8", guards), ("mysql-8.4", 0)):
+        conn = pymysql.connect(
+            host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+            password=parsed.password or "", autocommit=False,
+        )
+        cur = conn.cursor()
+        cur.execute(f"CREATE DATABASE {database}")
+        try:
+            cur.execute(f"USE {database}")
+            cur.execute("CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, KEY (g), KEY (w))")
+            cur.execute("CREATE TABLE v (id INT PRIMARY KEY, g INT, KEY (g))")
+            rng = random.Random(1)
+            cur.executemany(
+                "INSERT INTO x VALUES (%s, %s, %s)",
+                [(i, None if i % 50 == 0 else rng.randrange(10000), i % (x_rows // 20)) for i in range(x_rows)],
+            )
+            cur.executemany("INSERT INTO v VALUES (%s, %s)", [(i, rng.randrange(10000)) for i in range(v_rows)])
+            conn.commit()
+            manager = MaterializedViewManager(conn, ignore_limitations=True)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for name, sql in views.items():
+                    manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
+            conn.commit()
+
+            def rows_read(statement: str) -> int:
+                cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
+                before = {key: int(value) for key, value in cur.fetchall()}
+                cur.execute(statement)
+                conn.commit()
+                cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
+                return sum(int(value) - before[key] for key, value in cur.fetchall())
+
+            # One write maintains every view: a few passes over x and v in all.
+            # The quadratic plan reads about x_rows * v_rows / 10 per view.
+            budget = 6 * len(views) * (x_rows + v_rows)
+            for statement in (f"INSERT INTO x VALUES ({x_rows + 1}, 5000, 1)", f"INSERT INTO v VALUES ({v_rows + 1}, 5000)"):
+                read = rows_read(statement)
+                self.assertLess(read, budget, f"{statement} read {read} rows over {len(views)} views")
+            for name, sql in views.items():
+                cur.execute(f"SELECT * FROM mv_{name}")
+                maintained = sorted(map(repr, cur.fetchall()))
+                cur.execute(sql)
+                self.assertEqual(maintained, sorted(map(repr, cur.fetchall())), sql)
+        finally:
+            conn.rollback()
+            cur.execute(f"DROP DATABASE {database}")
+            conn.close()
+
+    def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:
+        """Only MariaDB gets the guard, and not where NULL and FALSE filter alike. A
+        quantified comparison that is a condition keeps its predicate there (the
+        engine's own plan of ``> ALL``); any other predicate is guarded by a CASE."""
+        schema = "CREATE TABLE x (id INT PRIMARY KEY, g INT, __mv_probe INT); CREATE TABLE v (id INT PRIMARY KEY, g INT);"
+        # (CASE guards, condition guards); also beside a column named like the guard's probe.
+        views = {
+            "SELECT x.__mv_probe FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT v.g FROM v)": (0, 1),
+            "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v) AND (x.id = ANY (SELECT v.id FROM v) OR x.id = 1)": (0, 0),
+            "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)": (0, 1),
+            "SELECT x.id FROM x WHERE NOT (x.g > ANY (SELECT v.g FROM v)) AND x.g <> ALL (SELECT v.g FROM v)": (0, 2),
+            "SELECT x.id FROM x WHERE NOT (x.g IN (SELECT v.g FROM v))": (1, 0),
+            "SELECT x.id, x.g > ALL (SELECT v.g FROM v) AS f FROM x": (1, 0),
+            "SELECT x.id, x.g IN (SELECT v.g FROM v) AS f FROM x WHERE x.g NOT IN (SELECT v.g FROM v)": (2, 0),
+            "SELECT x.id, x.g IN (1, 2) AS a, x.g IN (SELECT v.g FROM v) AS b FROM x": (1, 0),
+        }
+        for sql, (case_guards, condition_guards) in views.items():
+            for version in ("mariadb-11.8", "mysql-8.4"):
+                mariadb = version.startswith("mariadb")
                 plan = generate_materialized_view(
                     schema, f"CREATE VIEW mv AS {sql}", dialect=Dialect.MYSQL,
                     engine_version=parse_engine_version(version), ignore_limitations=True,
                 )
-                self.assertEqual(plan.initial_populate_sql.count("CASE WHEN ("), expected, f"{version} {sql}")
-                if sql == condition:
-                    self.assertEqual("OR (NOT ((x.g) IS NULL) AND" in plan.initial_populate_sql, version == "mariadb-11.8")
+                self.assertEqual(plan.initial_populate_sql.count("CASE WHEN ("), case_guards if mariadb else 0, f"{version} {sql}")
+                self.assertEqual(
+                    plan.initial_populate_sql.count("OR (NOT ((x.g) IS NULL) AND"), condition_guards if mariadb else 0,
+                    f"{version} {sql}",
+                )
 
     def test_mariadb_refuses_predicates_it_reads_or_bounds_differently(self) -> None:
         """Operands MariaDB binds differently than the parser, and unbounded guard
@@ -1067,6 +1179,9 @@ class MembershipPredicateTests(unittest.TestCase):
             f"(SELECT MAX(v.g) FROM v) IN {subquery}": "derived table",
             f"((SELECT v.g FROM v ORDER BY v.id LIMIT 1)) > ALL {subquery}": "derived table",
             f"COUNT(*) IN {subquery}": "derived table",
+            f"MAX(x.g) NOT IN {subquery}": "derived table",
+            f"MIN(x.g) > ALL {subquery}": "derived table",  # no GROUP BY: read from an index
+            f"SUM(x.g) IN {subquery}": "derived table",  # may be NULL, outside a HAVING
             f"JSON_ARRAYAGG(x.g) IN {subquery}": "derived table",
             f"(SELECT SUM(x.g)) IN {subquery}": "derived table",
             nested: "nested more than 6 deep",
@@ -1083,12 +1198,34 @@ class MembershipPredicateTests(unittest.TestCase):
                 generate(item)
         for item in (
             f"(SELECT MAX(v.g) FROM v WHERE v.id = x.id) IN {subquery}",  # correlated, with its own aggregate
+            f"COUNT(*) > ALL {subquery}",
+            f"COUNT(DISTINCT x.g) IN {subquery}",
             f"x.g = x.id IN {subquery}",
             f"x.g < x.id = ANY {subquery}",
             f"x.g LIKE '1' IN {subquery}",
         ):
             with self.subTest(item=item):
                 generate(item)
+
+        def generate_having(condition: str) -> None:
+            generate_materialized_view(
+                schema, f"CREATE VIEW mv AS SELECT x.id AS k, COUNT(*) AS n FROM x GROUP BY x.id HAVING {condition}",
+                dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+            )
+
+        for condition in (
+            f"COUNT(*) IN {subquery}", f"MAX(x.g) <> ALL {subquery}", f"NOT (MIN(x.g) = ANY {subquery})",
+            f"COALESCE(MAX(x.g), 0) IN {subquery}",
+        ):
+            with self.subTest(having=condition), self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
+                generate_having(condition)
+        for condition in (
+            f"SUM(x.g) IN {subquery}", f"AVG(x.g) NOT IN {subquery}", f"COUNT(DISTINCT x.g) = ANY {subquery}",
+            f"COUNT(*) > ALL {subquery}", f"MIN(x.g) <= ANY {subquery}", f"NOT (MAX(x.g) + 0 < ALL {subquery})",
+            f"SUM(x.g) IN {subquery} AND COUNT(*) > 1",
+        ):
+            with self.subTest(having=condition):
+                generate_having(condition)
 
     def test_sqlite_in_relation_spellings(self) -> None:
         """The spellings this SQLite build cannot run: table-valued functions of one column."""
@@ -1118,6 +1255,79 @@ class MembershipPredicateTests(unittest.TestCase):
         spelled = remedies("g IN (SELECT c FROM s1)")
         self.assertIn("rewrite SUM(r)", spelled)
         self.assertEqual(remedies("g IN s1"), spelled)
+
+    def test_sqlite_join_aggregate_having_subquery(self) -> None:
+        """A subquery in the HAVING of a join aggregate is read by the reader view,
+        so the algebraic strategy keeps it and a write costs the same at any table
+        size (VM steps, not time). A correlated one whose inner table has a column
+        of the outer column's name must not have it captured: such a view is
+        maintained some other way, and equals its SELECT after every write."""
+        join = "SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id = x.id GROUP BY x.w HAVING "
+        tables = (
+            "CREATE TABLE x (id INTEGER PRIMARY KEY, g INTEGER, w INTEGER) STRICT",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER) STRICT",
+            "CREATE TABLE v (id INTEGER PRIMARY KEY, g INTEGER) STRICT",
+            "CREATE TABLE z (id INTEGER PRIMARY KEY, w INTEGER) STRICT",
+        )
+        transitions = (
+            "INSERT INTO v VALUES (3, 3)", "INSERT INTO u VALUES (9000, 1)", "INSERT INTO x VALUES (9000, 2, 1)",
+            "UPDATE z SET w = 1 WHERE id = 2", "DELETE FROM v", "INSERT INTO z VALUES (4, 2)", "UPDATE x SET w = 2",
+        )
+        maintained = {
+            join + "x.w IN (SELECT v.g FROM v)": True,
+            join + "x.w NOT IN (SELECT v.g FROM v)": True,
+            join + "EXISTS (SELECT 1 FROM v WHERE v.g = x.w)": True,
+            join + "EXISTS (SELECT 1 FROM z WHERE z.id = x.w)": False,
+            join + "EXISTS (SELECT 1 FROM z WHERE z.w = x.w)": False,
+            join + "x.w IN (SELECT z.id FROM z WHERE z.w > x.w)": False,
+        }
+
+        def connect(rows: int) -> sqlite3.Connection:
+            conn = sqlite3.connect(":memory:")
+            for ddl in tables:
+                conn.execute(ddl)
+            conn.executemany("INSERT INTO x VALUES (?, ?, ?)", [(i, i % 5, i % 7) for i in range(1, rows + 1)])
+            conn.executemany("INSERT INTO u VALUES (?, ?)", [(i, i % 3) for i in range(1, rows + 1)])
+            conn.executemany("INSERT INTO v VALUES (?, ?)", [(1, 1), (2, 2)])
+            conn.executemany("INSERT INTO z VALUES (?, ?)", [(1, 5), (2, 9), (3, 0)])
+            conn.commit()
+            return conn
+
+        def vm_steps(conn: sqlite3.Connection, statement: str) -> int:
+            steps = [0]
+
+            def count() -> int:
+                steps[0] += 1
+                return 0
+
+            conn.set_progress_handler(count, 1)
+            conn.execute(statement)
+            conn.set_progress_handler(None, 1)
+            conn.commit()
+            return steps[0]
+
+        for sql, algebraic in maintained.items():
+            with self.subTest(sql=sql), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                steps = {}
+                for rows in (200, 2000):
+                    conn = connect(rows)
+                    plan = MaterializedViewManager(conn, ignore_limitations=True).register_view(f"CREATE VIEW mv AS {sql}")
+                    conn.commit()
+                    steps[rows] = vm_steps(conn, "UPDATE u SET g = 9 WHERE id = 7")
+                    if rows == 200:
+                        for statement in transitions:
+                            conn.execute(statement)
+                            conn.commit()
+                            self.assertEqual(
+                                sorted(map(repr, conn.execute("SELECT * FROM mv"))),
+                                sorted(map(repr, conn.execute(sql))),
+                                statement,
+                            )
+                    conn.close()
+                if algebraic:
+                    self.assertEqual(plan.strategy.name, "ALGEBRAIC_DELTA")
+                    self.assertLess(steps[2000], 2 * steps[200], f"a write costs more at 10x the rows: {steps}")
 
     @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN is not set; native PostgreSQL test only")
     def test_native_postgres_generated_membership_predicates(self) -> None:
