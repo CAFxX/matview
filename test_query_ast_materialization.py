@@ -1281,6 +1281,7 @@ class MembershipPredicateTests(unittest.TestCase):
             join + "x.w IN (SELECT v.g FROM v)": True,
             join + "x.w NOT IN (SELECT v.g FROM v)": True,
             join + "EXISTS (SELECT 1 FROM v WHERE v.g = x.w)": True,
+            join + "EXISTS (SELECT 1 FROM v WHERE v.g = x.w AND v.id IN (SELECT u.id FROM u WHERE u.g = 1))": True,
             join + "EXISTS (SELECT 1 FROM z WHERE z.id = x.w)": False,
             join + "EXISTS (SELECT 1 FROM z WHERE z.w = x.w)": False,
             join + "x.w IN (SELECT z.id FROM z WHERE z.w > x.w)": False,
