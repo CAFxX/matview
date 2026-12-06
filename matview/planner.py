@@ -13,6 +13,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
 from .native_functions import set_returning_functions
+from .nondeterminism import Kind, first_nondeterministic_use
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
 from .aggregate_semantics import is_sqlite_scalar_minmax_node
@@ -52,6 +53,7 @@ from .engines import (
     UnsupportedMaterializedViewError,
     _sqlglot_dialect,
     PER_CODE_OPT_IN_LIMITATIONS,
+    SQLITE_DATA_DEPENDENT_CLOCK,
 )
 from .logical_ir import (
     ColumnDef,
@@ -208,26 +210,35 @@ class PlannerMixin(MixinHost):
     def _detect_limitations(self) -> List[TransparencyLimitation]:
         lims: List[TransparencyLimitation] = []
         ref_tables = list(self.view.referenced_tables)
-        m_nd = _first_nondeterministic_call(self.view.raw_select_sql, self.dialect)
-        if m_nd:
-            mitigation = "Pass timestamps or random values as explicit columns on the base table."
-            called = m_nd.split("(")[0].strip(' "`[]').upper()
-            if self.dialect == Dialect.SQLITE and called in _SQLITE_CLOCK_CALLS:
+        # The original text: a derived table's unused column is dropped from the maintained view, not from the live one.
+        use = next(
+            (
+                found
+                for sql in dict.fromkeys((self.raw_view.raw_select_sql, self.view.raw_select_sql))
+                if (found := first_nondeterministic_use(sql, self.dialect, self._schemas_lower)) is not None
+            ),
+            None,
+        )
+        if use is not None:
+            mitigation = use.mitigation
+            if self.dialect == Dialect.SQLITE and use.kind is Kind.CLOCK:
                 mitigation += ' A column called "now" must be qualified: SQLite may read the bare quoted word as the clock.'
-            if called in _SQLITE_CONNECTION_STATE_CALLS:
-                mitigation = (
-                    f"'{m_nd})' reports the state of whichever connection calls it: have the writer store the "
-                    f"value in a column of the base table and select that column."
-                )
+            data_dependent = use.kind is Kind.DATA_DEPENDENT_CLOCK
             lims.append(
                 TransparencyLimitation(
-                    code="NONDETERMINISTIC_EXPR",
+                    code=SQLITE_DATA_DEPENDENT_CLOCK if data_dependent else "NONDETERMINISTIC_EXPR",
                     severity=LimitationSeverity.BLOCKER,
                     dialect=self.dialect,
                     affected_object=self.logical_view_name,
                     description=(
-                        f"View query contains non-deterministic expression '{m_nd}', which cannot "
-                        f"be maintained deterministically by incremental triggers."
+                        f"View query contains '{use.text}', which depends on {use.kind.value}"
+                        + (
+                            " (the data decides: a value the view feeds it may be a clock keyword, which the live "
+                            "view reads at the time of each read)"
+                            if data_dependent
+                            else ", so it cannot be maintained deterministically by incremental triggers"
+                        )
+                        + "."
                     ),
                     mitigation=mitigation,
                 )
@@ -5237,90 +5248,8 @@ class PlannerMixin(MixinHost):
         )
 
 
-_NONDETERMINISTIC_CALL_NAMES = frozenset({"RANDOM", "RAND", "UUID", "GEN_RANDOM_UUID", "NOW", "CLOCK_TIMESTAMP", "SYSDATE"})
-_NONDETERMINISTIC_KEYWORDS = frozenset({"CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"})
-# SQLite built-ins that answer from the calling connection. They take no
-# argument, so a CTE with a column list named like one is not a call.
-_SQLITE_CONNECTION_STATE_CALLS = frozenset({"CHANGES", "TOTAL_CHANGES", "LAST_INSERT_ROWID"})
-# SQLite date/time functions read the clock when no time value is given or one is 'now'.
-_SQLITE_NOW_VALUES = frozenset({"now", "subsec", "subsecond"})
-_SQLITE_CLOCK_CALLS = frozenset({"DATE", "TIME", "DATETIME", "JULIANDAY", "UNIXEPOCH", "STRFTIME", "TIMEDIFF"})
-
-
 def _is_bare_word_token(tok: Any) -> bool:
     return tok.token_type != SQLGlotTokenType.IDENTIFIER and _is_word_or_ident_token(tok)
-
-
-def _sqlite_nondeterministic_call(name: str, sql: str, toks: Sequence[Any]) -> bool:
-    """Whether calling SQLite's ``name`` with the tokens after its ``(`` is non-deterministic."""
-    if name in _SQLITE_CONNECTION_STATE_CALLS:
-        return bool(toks) and toks[0].token_type == SQLGlotTokenType.R_PAREN
-    if name in ("RANDOM", "RANDOMBLOB"):
-        return True
-    if name not in _SQLITE_CLOCK_CALLS:
-        return False
-    args: List[List[Any]] = [[]]
-    depth = 0
-    for tok in toks:
-        if depth == 0 and tok.token_type == SQLGlotTokenType.R_PAREN:
-            break
-        depth += {SQLGlotTokenType.L_PAREN: 1, SQLGlotTokenType.R_PAREN: -1}.get(tok.token_type, 0)
-        if depth == 0 and tok.token_type == SQLGlotTokenType.COMMA:
-            args.append([])
-        else:
-            args[-1].append(tok)
-    first = 1 if name == "STRFTIME" else 0
-    time_values = [a for a in args[first : first + (2 if name == "TIMEDIFF" else 1)] if a]
-    return not time_values or any(_is_sqlite_now_literal(sql, a) for a in time_values)
-
-
-def _is_sqlite_now_literal(sql: str, toks: Sequence[Any]) -> bool:
-    """Whether a time-value argument is a literal that reads the clock, also
-    behind parentheses, a unary ``+`` or ``COLLATE``."""
-    while len(toks) > 1:
-        if toks[0].token_type == SQLGlotTokenType.PLUS:
-            toks = toks[1:]
-        elif toks[0].token_type == SQLGlotTokenType.L_PAREN and toks[-1].token_type == SQLGlotTokenType.R_PAREN:
-            toks = toks[1:-1]
-        elif toks[-2].text.upper() == "COLLATE":
-            toks = toks[:-2]
-        else:
-            return False
-    if not toks:
-        return False
-    tok = toks[0]
-    value, opening = tok.text, sql[tok.start]
-    if tok.token_type == SQLGlotTokenType.HEX_STRING and opening in "xX":  # a blob is read as its text
-        value = bytes.fromhex(value).decode("latin-1")
-    elif tok.token_type != SQLGlotTokenType.STRING and opening != '"':
-        return False  # SQLite reads a double-quoted word that names no column as a string
-    # A subsecond modifier in the time value's place means "now".
-    return value.lower() in _SQLITE_NOW_VALUES
-
-
-def _first_nondeterministic_call(sql: str, dialect: Dialect) -> Optional[str]:
-    """Source text of the first call of a non-deterministic built-in (``NOW(``,
-    ``random (``, SQLite ``changes(`` or ``datetime(`` of the clock) or
-    ``CURRENT_TIMESTAMP``/``CURRENT_DATE``/``CURRENT_TIME`` keyword in `sql`, or
-    None. Words inside string literals and comments are not calls, and quoted
-    identifiers only for SQLite, which calls a function by a quoted name too."""
-    try:
-        toks = _tokenize_sql(sql, read=_sqlglot_dialect(dialect), commands=False)
-    except sqlglot.errors.SqlglotError:
-        return None
-    for idx, tok in enumerate(toks):
-        called = idx + 1 < len(toks) and toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN
-        word = tok.text.upper()
-        if called and dialect == Dialect.SQLITE and _is_word_or_ident_token(tok):
-            if _sqlite_nondeterministic_call(word, sql, toks[idx + 2 :]):
-                return sql[tok.start : toks[idx + 1].end + 1]
-        if not _is_bare_word_token(tok):
-            continue
-        if word in _NONDETERMINISTIC_KEYWORDS:
-            return sql[tok.start : tok.end + 1]
-        if called and word in _NONDETERMINISTIC_CALL_NAMES:
-            return sql[tok.start : toks[idx + 1].end + 1]
-    return None
 
 
 def _star_qualifier(select_expr: str, dialect: Dialect) -> Optional[str]:

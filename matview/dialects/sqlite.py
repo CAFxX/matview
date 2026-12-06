@@ -39,7 +39,7 @@ from ..sql_frontend import (
     quote_sql_identifier,
     tokenize_sql,
 )
-from .mysql import guard_mariadb_in_subqueries
+from .mysql import guard_mariadb_in_subqueries, guard_mysql_quantified_comparisons
 from .templates import render_procedural_sql
 
 
@@ -1263,6 +1263,8 @@ class SQLiteDialectMixin(MixinHost):
         if self.dialect == Dialect.MYSQL:
             if self.engine_version.is_mariadb:
                 s = guard_mariadb_in_subqueries(s, self._native_aggregate_names())
+            else:
+                s = guard_mysql_quantified_comparisons(s)
             # Full outer join lowering via sqlglot AST
             try:
                 sel_ast = parse_sql_ast(s.strip(), dialect=Dialect.MYSQL)

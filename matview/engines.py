@@ -697,7 +697,11 @@ class TransparencyLimitation:
 # of exact). Only an explicit per-code acceptance (``accept_limitations`` /
 # ``--accept-limitation CODE``) overrides them; the global
 # ``ignore_limitations`` does not.
+# SQLite date/time function whose time value or modifier is read from the data: exact unless
+# a stored value is the text 'now', 'subsec', 'subsecond', 'localtime' or 'utc'.
+SQLITE_DATA_DEPENDENT_CLOCK = "SQLITE_DATA_DEPENDENT_CLOCK"
 PER_CODE_OPT_IN_LIMITATIONS = frozenset({
+    SQLITE_DATA_DEPENDENT_CLOCK,
     "FLOAT_REASSOCIATION_ALLOWED",
     # Order-sensitive float aggregates by a full refresh of the original query:
     # equal to a read of the live view at refresh time (a later plan change can

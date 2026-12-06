@@ -725,6 +725,22 @@ _MEMBERSHIP_CONTEXTS = {
     "argument": "SELECT COUNT(CASE WHEN {r} THEN 1 END) AS n, MAX(CASE WHEN NOT ({r}) THEN x.id END) AS m FROM x",
     "window": "SELECT x.id, ROW_NUMBER() OVER (ORDER BY x.id) AS r, {p} AS f FROM x",
 }
+# Contexts whose predicate is constant for the scanned table `x`: its left side is a column of a
+# one-row derived table or of a table read by its primary key (MySQL evaluates such a condition
+# once per statement execution, and kept its answer across the executions of a trigger).
+_MEMBERSHIP_CONST_CONTEXTS = {
+    "const_derived": (
+        "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {p}",
+        ("d.m", "d.m + 1", "COALESCE(d.m, 0)", "(d.m)", "d.m * 1.5"),
+    ),
+    "const_literal": ("SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE NOT ({p})", ("d.m", "d.m - 1", "NULL")),
+    "const_or": ("SELECT x.id FROM x CROSS JOIN (SELECT COUNT(*) AS m FROM u) AS d WHERE x.w = 1 OR {p}", ("d.m", "d.m + 1")),
+    "const_on": (
+        "SELECT x.id, d.m FROM x JOIN (SELECT MIN(u.g) AS m FROM u) AS d ON {p}",
+        ("d.m", "COALESCE(d.m, 2)"),
+    ),
+    "const_key": ("SELECT x.id FROM x, u WHERE u.id = 1 AND {p}", ("u.g", "u.g + 1", "COALESCE(u.g, 0)")),
+}
 _MEMBERSHIP_TRANSITIONS: Sequence[Sequence[str]] = (
     ("INSERT INTO v VALUES (4, 4), (5, NULL)",),
     ("INSERT INTO u VALUES (3, 3), (4, 2)", "INSERT INTO s1 VALUES (7)", "INSERT INTO s2 VALUES (7, 1)"),
@@ -828,6 +844,14 @@ _MEMBERSHIP_SQLITE_REGRESSIONS = (
 
 # MariaDB/MySQL spellings the guard has to locate in the view text.
 _MEMBERSHIP_MYSQL_SYNTAX = (
+    # MySQL 8.4: a quantified comparison that is constant for the scanned table kept its answer across trigger
+    # executions after the subquery's table was emptied (the derived table is also MariaDB's remedy for a scalar left side).
+    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m > ALL (SELECT v.g FROM v)", False),
+    ("SELECT x.id FROM x, u WHERE u.id = 1 AND u.g >= ALL (SELECT v.g FROM v)", False),
+    ("SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE NOT (d.m > ANY (SELECT v.g FROM v))", False),
+    ("SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE d.m < ALL (SELECT v.g FROM v WHERE v.id = x.w) OR x.w = 9", False),
+    ("SELECT x.id FROM x CROSS JOIN (SELECT 3 AS m) AS d WHERE d.m <= ALL (SELECT v.g FROM v WHERE d.m > ALL (SELECT u.g FROM u))", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x CROSS JOIN (SELECT 3 AS m) AS d GROUP BY x.w, d.m HAVING d.m > ALL (SELECT v.g FROM v)", False),
     ("SELECT x.id, ROW(x.g, x.w) NOT IN (SELECT v.g, v.id FROM v) AS f, ((x.g, x.w)) IN (SELECT v.g, v.id FROM v) AS h "
      "FROM x", False),
     ("SELECT x.id, ! x.g IN (SELECT v.g FROM v) AS f, x.g = x.w IN (SELECT v.g FROM v) AS h, "
@@ -869,8 +893,6 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
 # Spellings only MariaDB's grammar accepts.
 _MEMBERSHIP_MARIADB_SYNTAX = (
     ("SELECT x.id, x.g IN (SELECT v.g FROM v) IN (SELECT u.g FROM u) AS f FROM x", False),
-    # The derived-table remedy in a filter (MySQL 8.4 goes stale on it: TODO.md).
-    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m > ALL (SELECT v.g FROM v)", False),
     ("SELECT x.id, x.g LIKE '1' IN (SELECT v.g FROM v) AS f, x.g NOT LIKE x.w IN (SELECT v.g FROM v) AS h, "
      "x.g REGEXP '1' IN (SELECT v.g FROM v) AS i FROM x", False),
 )
@@ -1057,9 +1079,13 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
         used.add(f"{name}:{decks[name][-1]}")
         return decks[name].pop()
 
-    def predicate(grouping: Optional[str], groupable: bool = False, having: bool = False) -> Tuple[str, str, str, Optional[str]]:
+    def predicate(
+        grouping: Optional[str], groupable: bool = False, having: bool = False, const_lhs: Sequence[str] = ()
+    ) -> Tuple[str, str, str, Optional[str]]:
         """The predicate with its left side, operator and (for a scalar one) subquery."""
         shape = deal("shape", ("scalar",) * 4 + ("row",) + (("relation",) if sqlite else ()))
+        if const_lhs:  # a left side that is constant for the scanned table
+            shape = "scalar"
         if sqlite:
             operator = deal("operator", ("IN", "NOT IN"))
         elif shape == "row":
@@ -1075,7 +1101,9 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
                 return f"{lhs} {operator} s2", lhs, operator, None
             sub = _MEMBERSHIP_ROW_SUBQUERIES[deal("row_sub", list(_MEMBERSHIP_ROW_SUBQUERIES))]
             return f"{lhs} {operator} ({sub})", lhs, operator, None
-        if grouping:
+        if const_lhs:
+            lhs = deal(f"const_lhs:{const_lhs[0]}", const_lhs)
+        elif grouping:
             lhs = deal(f"{grouping}_lhs", _MEMBERSHIP_GROUP_LHS[grouping][0])
         else:
             lhs = deal("input_lhs", _MEMBERSHIP_INPUT_LHS) if groupable else deal("lhs", _MEMBERSHIP_LHS)
@@ -1099,8 +1127,12 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
     used: Set[str] = set()
     views = []
     for _ in range(count):
-        context = deal("context", list(_MEMBERSHIP_CONTEXTS))
-        template = _MEMBERSHIP_CONTEXTS[context]
+        context = deal("context", list(_MEMBERSHIP_CONTEXTS) + list(_MEMBERSHIP_CONST_CONTEXTS))
+        template, const_lhs = _MEMBERSHIP_CONST_CONTEXTS.get(context, (_MEMBERSHIP_CONTEXTS.get(context), ()))
+        if const_lhs:
+            rows, *_ = predicate(None, const_lhs=const_lhs)
+            views.append(_GeneratedView(template.format(p=rows), False, False, None))
+            continue
         if "{a}" not in template:
             rows, _, operator, _ = predicate(None, groupable="{r}" in template)
             # MariaDB also refuses an uncorrelated scalar left side, where the guard applies: not to
@@ -1427,7 +1459,7 @@ class MembershipPredicateTests(unittest.TestCase):
         connection (and namespace); native batches run concurrently. ``drive`` opens a
         second connection to a batch's namespace that sends several statements per query."""
         generated_views, used = _membership_views(20261205, generated, sqlite)
-        expected = {f"context:{c}" for c in _MEMBERSHIP_CONTEXTS} | {f"sub:{s}" for s in _MEMBERSHIP_SUBQUERIES}
+        expected = {f"context:{c}" for c in (*_MEMBERSHIP_CONTEXTS, *_MEMBERSHIP_CONST_CONTEXTS)} | {f"sub:{s}" for s in _MEMBERSHIP_SUBQUERIES}
         expected |= {f"row_sub:{s}" for s in _MEMBERSHIP_ROW_SUBQUERIES}
         expected |= {f"operator:{o}" for o in (("IN", "NOT IN") if sqlite else _MEMBERSHIP_OPERATORS)}
         if sqlite:

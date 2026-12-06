@@ -93,7 +93,7 @@ Legend:
 | ORDER BY (even **without** LIMIT), LIMIT/OFFSET, top-k | T3 | T3 | T3 | O(table) | exact |
 | Recursive CTE, several CTEs, nested aggregates | T3 | T3 | T3 | O(table) | exact |
 | CASE/COALESCE/deterministic scalar UDFs | inline in any tier | same | same | as the tier | exact if the UDF is deterministic (not checked) |
-| now()/random()/uuid() | refused `NONDETERMINISTIC_EXPR` (regex over a fixed list) | same | same | — | refused |
+| now()/random()/uuid() | refused `NONDETERMINISTIC_EXPR` (sqlglot AST walk over per-engine catalogs, `matview/nondeterminism.py`) | same | same | — | refused |
 
 ### 2.2 Structural observations
 

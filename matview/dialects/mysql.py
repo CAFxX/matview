@@ -231,6 +231,75 @@ def _refuse_aggregate_left_side(
     )
 
 
+_ORDERING_NODES = (sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE)
+_ORDERING_TOKEN = {sqlglot_exp.GT: ">", sqlglot_exp.GTE: ">=", sqlglot_exp.LT: "<", sqlglot_exp.LTE: "<="}
+_MYSQL_QUANTIFIED_ALIASES = ("__mv_q", "__mv_c")
+
+
+def _is_ordering_quantified(node: sqlglot_exp.Expr) -> bool:
+    return isinstance(node, _ORDERING_NODES) and isinstance(node.expression, (sqlglot_exp.Any, sqlglot_exp.All))
+
+
+def _stands_in_condition(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` is part of a WHERE, HAVING or JOIN .. ON condition."""
+    parent = node.parent
+    while parent is not None and not isinstance(parent, (sqlglot_exp.Select, sqlglot_exp.Subquery, sqlglot_exp.SetOperation)):
+        if isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having, sqlglot_exp.Join)):
+            return True
+        parent = parent.parent
+    return False
+
+
+def _has_aggregate_or_window(node: sqlglot_exp.Expr) -> bool:
+    return any(isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Window)) for n in node.walk())
+
+
+def guard_mysql_quantified_comparisons(sql: str) -> str:
+    """Evaluate ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a condition without
+    MySQL's rewrite of it into a ``MAX``/``MIN`` comparison.
+
+    MySQL 8.4 keeps one fact of that rewrite -- whether the subquery has produced
+    a row -- across the executions of a cached trigger statement when the whole
+    comparison is constant for the scanned tables (its left side is a column of
+    a one-row derived table, or of a table read by a primary key, and the
+    subquery is uncorrelated): after the subquery's table is emptied the
+    predicate keeps answering for the rows it had before, and the stored view
+    goes stale. The equivalent
+    ``(SELECT CASE MAX(CASE (lhs op q.c) WHEN 1 THEN .. END) .. FROM (subquery) AS q (c))``
+    gives the same three-valued answer (TRUE over no rows for ALL, FALSE for ANY)
+    from a plain aggregate. Only conditions are rewritten (a select-list value
+    keeps its engine-given type); a left side with an aggregate or window is left
+    to the engine. The text is returned unchanged when nothing is rewritten."""
+    root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
+    targets = [
+        n for n in root.walk()
+        if _is_ordering_quantified(n) and _stands_in_condition(n) and not _has_aggregate_or_window(n.this)
+    ]
+    if not targets:
+        return sql
+    alias, column = _MYSQL_QUANTIFIED_ALIASES
+    for node in reversed(targets):  # innermost first: a subquery is rendered after its own rewrite
+        quantifier = node.expression
+        body = quantifier.this.this if isinstance(quantifier.this, sqlglot_exp.Subquery) else quantifier.this
+        if not isinstance(body, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
+            raise UnsupportedMaterializedViewError(
+                f"cannot read the subquery of {node.sql(dialect='mysql')!r}: write it as (SELECT ...)"
+            )
+        compare = f"({node.this.sql(dialect='mysql')} {_ORDERING_TOKEN[type(node)]} {alias}.{column})"
+        if isinstance(quantifier, sqlglot_exp.All):  # TRUE over no rows; a FALSE comparison decides, then a NULL one
+            tail = "WHEN 2 THEN 0 WHEN 1 THEN NULL ELSE 1 END"
+            ranks = "WHEN 1 THEN 0 WHEN 0 THEN 2 ELSE 1"
+        else:  # FALSE over no rows; a TRUE comparison decides, then a NULL one
+            tail = "WHEN 2 THEN 1 WHEN 1 THEN NULL ELSE 0 END"
+            ranks = "WHEN 1 THEN 2 WHEN 0 THEN 0 ELSE 1"
+        rewritten = (
+            f"(SELECT CASE MAX(CASE {compare} {ranks} END) {tail} "
+            f"FROM ({body.sql(dialect='mysql')}) AS {alias} ({column}))"
+        )
+        node.replace(parse_sql_ast(rewritten, dialect=Dialect.MYSQL))
+    return root.sql(dialect="mysql")
+
+
 def refuse_mariadb_aggregate_left_sides(
     sql: str, aggregates: AbstractSet[str], column_type: Callable[[str, str], Optional[str]]
 ) -> None:
