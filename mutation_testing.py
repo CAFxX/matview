@@ -1720,6 +1720,62 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="sqlite-sumabs-guard-disabled",
+        source_path="matview/maintenance/single.py",
+        original="        if sumabs_col and self._sqlite_sum_raise_col(acc_col) is not None:\n",
+        replacement="        if False and sumabs_col and self._sqlite_sum_raise_col(acc_col) is not None:\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_scan_order_overflow_after_cancelling_inserts_updates_and_chunks"
+        ),
+    ),
+    Mutant(
+        name="sqlite-sumabs-same-group-guard-disabled",
+        source_path="matview/maintenance/single.py",
+        original="                if ekey in sumabs_map and self._sqlite_sum_raise_col(col_alias) is not None:\n",
+        replacement="                if False and ekey in sumabs_map and self._sqlite_sum_raise_col(col_alias) is not None:\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_scan_order_overflow_after_cancelling_inserts_updates_and_chunks"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-excluded-from-resolver",
+        source_path="matview/maintenance/single.py",
+        original='            and (not item.is_distinct or self._alg_mode in ("single", "distinct"))\n',
+        replacement="            and not item.is_distinct\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_distinct_sum_overflow_raises_on_read_not_write"
+        ),
+    ),
+    Mutant(
+        name="sqlite-join-union-populate-uses-native-sum",
+        source_path="matview/maintenance/single.py",
+        original=(
+            "            eff = q(self._effective_agg_value_expr(item, record_prefix=None))\n"
+            "            return self._sqlite_nonraising_sum_sql(eff)\n"
+        ),
+        replacement=(
+            "            eff = q(self._effective_agg_value_expr(item, record_prefix=None))\n"
+            '            return self._sqlite_nonraising_sum_sql(eff, uncertain=f"SUM({eff})")\n'
+        ),
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_join_and_union_registration_over_overflowing_data_succeeds"
+        ),
+    ),
+    Mutant(
+        name="sqlite-join-plus-stmt-drops-sum-resolver",
+        source_path="matview/maintenance/join.py",
+        original="                if sqlite_join_resolved_sums:\n                    aliased_sel_new = ",
+        replacement="                if False and sqlite_join_resolved_sums:\n                    aliased_sel_new = ",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_join_and_union_registration_over_overflowing_data_succeeds"
+        ),
+    ),
 )
 
 

@@ -631,25 +631,15 @@ class Tier1JoinMixin(MixinHost):
 
         q_target_cols = [self._q(c) for c in target_cols]
         sel_kw = self._mysql_groupby_select_keyword()
-        initial_populate_sql = (
-            f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-            f"{sel_kw} {', '.join(select_exprs)}\n"
-            f"FROM {full_from_sql}{where_sql}{group_sql};"
-        )
-        inc_spec = IncrementalBackfillSpec(
-            mode="offset_batch",
-            offset_insert_template=(
-                f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                f"SELECT {', '.join(q_target_cols)}\n"
-                f"FROM (\n{sel_kw} {', '.join(f'{ex} AS {col}' for col, ex in zip(q_target_cols, select_exprs))}\n"
-                f"FROM {full_from_sql}{where_sql}{group_sql}\n) AS __mv_init\n"
-                f"LIMIT ? OFFSET ?;"
-            ),
-        )
 
         def _build_join_subquery(
-            select_sql_fn: Any, *, limit_one: bool = False, locking_read: bool = False
+            select_sql_fn: Any,
+            *,
+            limit_one: bool = False,
+            locking_read: bool = False,
+            corr_table: Optional[str] = None,
         ) -> str:
+            corr_ref = corr_table if corr_table is not None else mv_table
             alias_remap: Dict[str, str] = {}
             for idx_j, j in enumerate(self.view.joins):
                 safe_a = f"__mv_j_{idx_j}"
@@ -707,9 +697,9 @@ class Tier1JoinMixin(MixinHost):
                 mv_col = self._q(self._group_col_alias(g_raw))
                 lhs_j = _remap_to_j(g_raw)
                 conds.append(
-                    self._pg_nnd_key_eq(f"({lhs_j})", f"{mv_table}.{mv_col}")
+                    self._pg_nnd_key_eq(f"({lhs_j})", f"{corr_ref}.{mv_col}")
                     if self.dialect == Dialect.POSTGRES
-                    else self._null_safe_eq(f"({lhs_j})", f"{mv_table}.{mv_col}", is_nullable=True)
+                    else self._null_safe_eq(f"({lhs_j})", f"{corr_ref}.{mv_col}", is_nullable=True)
                 )
             w_sub = f" WHERE {' AND '.join(conds)}" if conds else ""
             lim = " LIMIT 1" if limit_one else ""
@@ -718,6 +708,57 @@ class Tier1JoinMixin(MixinHost):
             if locking_read:
                 sub_sql = self._mysql_apply_locking_read(sub_sql)
             return sub_sql
+
+        sqlite_join_resolved_sums = {
+            self._q(it.alias): it
+            for it in work_items
+            if it.is_aggregate and self._is_sqlite_resolved_sum(it)
+        }
+        outer_init_exprs: List[str] = []
+        if sqlite_join_resolved_sums:
+            aliased_init = ", ".join(f"{ex} AS {col}" for col, ex in zip(q_target_cols, select_exprs))
+            for q_c in q_target_cols:
+                if q_c in sqlite_join_resolved_sums:
+                    it_s = sqlite_join_resolved_sums[q_c]
+                    eff_s = self._effective_agg_value_expr(it_s, record_prefix=None)
+                    res_s = self._sqlite_sum_resolver_sql(
+                        f"({_build_join_subquery(lambda r, _e=eff_s: self._sqlite_sum_resolver_input(r(_e)), corr_table='__mv_init')})"
+                    )
+                    outer_init_exprs.append(self._sqlite_resolved_sum_sql(f"__mv_init.{q_c}", res_s))
+                else:
+                    outer_init_exprs.append(f"__mv_init.{q_c}")
+            initial_populate_sql = (
+                f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                f"SELECT {', '.join(outer_init_exprs)}\n"
+                f"FROM (\n{sel_kw} {aliased_init}\n"
+                f"FROM {full_from_sql}{where_sql}{group_sql}\n) AS __mv_init;"
+            )
+            inc_spec = IncrementalBackfillSpec(
+                mode="offset_batch",
+                offset_insert_template=(
+                    f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                    f"SELECT {', '.join(outer_init_exprs)}\n"
+                    f"FROM (\n{sel_kw} {aliased_init}\n"
+                    f"FROM {full_from_sql}{where_sql}{group_sql}\n"
+                    f"LIMIT ? OFFSET ?\n) AS __mv_init;"
+                ),
+            )
+        else:
+            initial_populate_sql = (
+                f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                f"{sel_kw} {', '.join(select_exprs)}\n"
+                f"FROM {full_from_sql}{where_sql}{group_sql};"
+            )
+            inc_spec = IncrementalBackfillSpec(
+                mode="offset_batch",
+                offset_insert_template=(
+                    f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                    f"SELECT {', '.join(q_target_cols)}\n"
+                    f"FROM (\n{sel_kw} {', '.join(f'{ex} AS {col}' for col, ex in zip(q_target_cols, select_exprs))}\n"
+                    f"FROM {full_from_sql}{where_sql}{group_sql}\n) AS __mv_init\n"
+                    f"LIMIT ? OFFSET ?;"
+                ),
+            )
 
         def _build_join_recompute_subquery(item: SelectItem) -> str:
             if not self._is_sqlite_resolved_sum(item):
@@ -1620,13 +1661,28 @@ class Tier1JoinMixin(MixinHost):
                     f"    SET {', '.join(mysql_ordered_minus)};"
                 )
             else:
-                plus_stmt = (
-                    f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                    f"    SELECT {', '.join(sel_new_eff)}\n"
-                    f"    FROM {from_new_eff}{where_new_eff}{grp_new_sql}{having_non_empty}\n"
-                    f"    ON CONFLICT ({q_pk_cols_csv}) DO UPDATE SET\n"
-                    f"        {', '.join(plus_merge_assignments)};"
-                )
+                if sqlite_join_resolved_sums:
+                    aliased_sel_new = ", ".join(
+                        f"{ex} AS {col}" for col, ex in zip(q_target_cols, sel_new_eff)
+                    )
+                    plus_stmt = (
+                        f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                        f"    SELECT {', '.join(outer_init_exprs)}\n"
+                        f"    FROM (\n"
+                        f"        SELECT {aliased_sel_new}\n"
+                        f"        FROM {from_new_eff}{where_new_eff}{grp_new_sql}{having_non_empty}\n"
+                        f"    ) AS __mv_init WHERE true\n"
+                        f"    ON CONFLICT ({q_pk_cols_csv}) DO UPDATE SET\n"
+                        f"        {', '.join(plus_merge_assignments)};"
+                    )
+                else:
+                    plus_stmt = (
+                        f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                        f"    SELECT {', '.join(sel_new_eff)}\n"
+                        f"    FROM {from_new_eff}{where_new_eff}{grp_new_sql}{having_non_empty}\n"
+                        f"    ON CONFLICT ({q_pk_cols_csv}) DO UPDATE SET\n"
+                        f"        {', '.join(plus_merge_assignments)};"
+                    )
                 minus_stmt = (
                     f"UPDATE {mv_table}\n"
                     f"    SET {', '.join(ordered_minus)}\n"

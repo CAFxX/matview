@@ -460,11 +460,51 @@ class Tier1UnionAllAggMixin(MixinHost):
         )
         g_sql = f"\nGROUP BY {', '.join(grp_for_q)}" if grp_for_q else ""
 
+        q_u_alias = self._q(u_alias)
         sel_kw = merged_ctx._mysql_groupby_select_keyword()
-        initial_populate_sql = (
-            f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-            f"{sel_kw} {', '.join(select_exprs)} FROM (\n{inner_u_sql}\n) AS {u_alias}{w_sql}{g_sql};"
-        )
+        sqlite_uall_resolved_sums = {
+            self._q(it.alias): it
+            for it in work_items
+            if it.is_aggregate and self._is_sqlite_resolved_sum(it)
+        }
+        if sqlite_uall_resolved_sums:
+            reserved_u = {u_alias.lower()} | {b.base_table.lower() for b in branch_specs}
+            init_alias = "__mv_init"
+            while init_alias.lower() in reserved_u:
+                init_alias += "_"
+            aliased_u_init = ", ".join(f"{ex} AS {col}" for col, ex in zip(q_target_cols, select_exprs))
+            u_corr_conds: List[str] = []
+            if self.view.where_clause:
+                u_corr_conds.append(f"({self.view.where_clause})")
+            for g_expr in grp_exprs:
+                mv_col = self._q(self._group_col_alias(g_expr))
+                u_corr_conds.append(
+                    self._null_safe_eq(f"({g_expr})", f"{init_alias}.{mv_col}", is_nullable=True)
+                )
+            u_corr_where = f" WHERE {' AND '.join(u_corr_conds)}" if u_corr_conds else ""
+            outer_u_exprs: List[str] = []
+            for q_c in q_target_cols:
+                if q_c in sqlite_uall_resolved_sums:
+                    it_s = sqlite_uall_resolved_sums[q_c]
+                    eff_s = self._effective_agg_value_expr(it_s, record_prefix=None)
+                    res_rows = (
+                        f"(SELECT {self._sqlite_sum_resolver_input(eff_s)} "
+                        f"FROM (\n{inner_u_sql}\n) AS {q_u_alias}{u_corr_where})"
+                    )
+                    res_s = self._sqlite_sum_resolver_sql(res_rows)
+                    outer_u_exprs.append(self._sqlite_resolved_sum_sql(f"{init_alias}.{q_c}", res_s))
+                else:
+                    outer_u_exprs.append(f"{init_alias}.{q_c}")
+            initial_populate_sql = (
+                f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                f"SELECT {', '.join(outer_u_exprs)}\n"
+                f"FROM (\n{sel_kw} {aliased_u_init} FROM (\n{inner_u_sql}\n) AS {q_u_alias}{w_sql}{g_sql}\n) AS {init_alias};"
+            )
+        else:
+            initial_populate_sql = (
+                f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                f"{sel_kw} {', '.join(select_exprs)} FROM (\n{inner_u_sql}\n) AS {q_u_alias}{w_sql}{g_sql};"
+            )
 
         # Group branches by canonical base table (case-insensitive) and generate per-branch delta statements
         by_table_lower: Dict[str, Tuple[str, List[ViewSpec]]] = {}
