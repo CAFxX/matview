@@ -359,6 +359,79 @@ def _inside(node: sqlglot_exp.Expr, ancestor: sqlglot_exp.Expr) -> bool:
     return current is ancestor
 
 
+def _paren_pairs(toks: Sequence[Any]) -> Dict[int, int]:
+    """Token index of each "(" -> index of its ")"."""
+    close_of: Dict[int, int] = {}
+    stack: List[int] = []
+    for i, tok in enumerate(toks):
+        if tok.token_type == SQLGlotTokenType.L_PAREN:
+            stack.append(i)
+        elif tok.token_type == SQLGlotTokenType.R_PAREN and stack:
+            close_of[stack.pop()] = i
+    return close_of
+
+
+_GUARD_PREFIX = "IF(RAND() < 0, NULL, "
+_ORDERING_TOKENS = {SQLGlotTokenType.LT, SQLGlotTokenType.LTE, SQLGlotTokenType.GT, SQLGlotTokenType.GTE}
+# Outside a CASE, an operand of a comparison reaches back no further than one of these.
+_OPERAND_BOUNDARIES = _PREDICATE_BOUNDARIES | {SQLGlotTokenType.JOIN, SQLGlotTokenType.USING, SQLGlotTokenType.UNION}
+
+
+def _is_guard(node: sqlglot_exp.Expr) -> bool:
+    return (
+        isinstance(node, sqlglot_exp.If)
+        and isinstance(node.args.get("this"), sqlglot_exp.LT)
+        and isinstance(node.this.this, sqlglot_exp.Rand)
+        and isinstance(node.args.get("true"), sqlglot_exp.Null)
+    )
+
+
+def _without_guards(tree: sqlglot_exp.Expr) -> Tuple[sqlglot_exp.Expr, int]:
+    """``tree`` with every ``IF(RAND() < 0, NULL, x)`` (below its root) replaced by ``x``, and how many there were."""
+    guards = [n for n in tree.walk() if _is_guard(n)]
+    for node in reversed(guards):  # innermost first
+        node.replace(node.args["false"])
+    return tree, len(guards)
+
+
+def _locate_left_sides(
+    sql: str, toks: Sequence[Any], targets: Sequence[sqlglot_exp.Expr]
+) -> List[Tuple[int, int, sqlglot_exp.Expr]]:
+    """``(start, end, comparison)``: the character span in ``sql`` of the left side of every ordering
+    quantified comparison that is (structurally) one of ``targets``, and that target.
+
+    For each ``<|<=|>|>= ANY|SOME|ALL (`` it tries the balanced spans that end just before the operator,
+    longest last, and keeps the longest one such that the span plus the rest of the comparison parses to
+    a target: the text decides what the left side is, the parser only confirms it."""
+    close_of = _paren_pairs(toks)
+    spans: List[Tuple[int, int, sqlglot_exp.Expr]] = []
+    for i, tok in enumerate(toks):
+        if tok.text.upper() not in _QUANTIFIERS or i < 2 or toks[i - 1].token_type not in _ORDERING_TOKENS:
+            continue
+        if i + 1 not in close_of:
+            continue
+        op, tail = i - 1, toks[close_of[i + 1]].end + 1
+        depth = cases = 0
+        best: Optional[Tuple[int, sqlglot_exp.Expr]] = None
+        for first in range(op - 1, -1, -1):
+            kind = toks[first].token_type
+            depth += {SQLGlotTokenType.R_PAREN: 1, SQLGlotTokenType.L_PAREN: -1}.get(kind, 0)
+            cases += {SQLGlotTokenType.END: 1, SQLGlotTokenType.CASE: -1}.get(kind, 0)
+            if depth < 0 or (depth == 0 and cases == 0 and kind in _OPERAND_BOUNDARIES):
+                break
+            if depth or cases:
+                continue
+            try:
+                candidate = parse_sql_ast(sql[toks[first].start : tail], dialect=Dialect.MYSQL)
+            except sqlglot.errors.SqlglotError:
+                continue
+            if candidate in targets:
+                best = (first, candidate)
+        if best is not None:
+            spans.append((toks[best[0]].start, toks[op - 1].end + 1, best[1]))
+    return spans
+
+
 def guard_mysql_quantified_comparisons(sql: str) -> str:
     """Keep MySQL's answer to ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a WHERE or JOIN .. ON
     condition fresh when the comparison may be constant for the rows the query scans.
@@ -369,8 +442,9 @@ def guard_mysql_quantified_comparisons(sql: str) -> str:
     across the executions of a cached trigger statement: after the subquery's table is emptied the
     predicate keeps answering for the rows it had, and the stored view goes stale. Measured on 8.4
     over all operators and their negations, with random fillings and emptyings of the subquery's table:
-    stale for exactly these left sides, and never for a literal, an uncorrelated scalar subquery, a column
-    of a scanned table, nor in a HAVING, select list, GROUP BY or ORDER BY.
+    stale for these left sides (and for const tables this analysis cannot see, see TODO.md), and never
+    for a literal, an uncorrelated scalar subquery, a column of a scanned table, nor in a HAVING,
+    select list, GROUP BY or ORDER BY.
 
     The guard makes such a left side non-constant: ``lhs`` becomes ``IF(RAND() < 0, NULL, lhs)`` (the
     condition is never true, so value and type stay; checked over every pair of column types). The
@@ -378,27 +452,55 @@ def guard_mysql_quantified_comparisons(sql: str) -> str:
     keeps evaluating it once against its cached MIN/MAX, so the cost stays linear. Where the text cannot
     decide whether the table behind a column is const (a derived table may hold one row, a table behind
     an equality may be read by a unique key) the guard applies, costing a function call per row; a left
-    side with a column that surely varies, or with none, is left to the engine. The text is returned
-    unchanged when nothing is guarded."""
+    side with a column that surely varies, or with none, is left to the engine.
+
+    Only the left side changes: the wrapper is inserted at its character offsets, everything else is
+    returned byte for byte (regenerating the SQL would change what it means: a double-quoted string
+    becomes an identifier, ``CAST(x AS REAL)`` a ``FLOAT``). Two comparisons with the same text and
+    structure are guarded alike. The result is checked by parsing it: without the wrappers it must be
+    the tree it started from, else the view is refused. The text is returned unchanged when nothing is
+    guarded."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
     try:
         sources: Optional[_Sources] = _Sources(root)
     except sqlglot.errors.SqlglotError:  # a query sqlglot cannot scope: guard every condition
         sources = None
-    targets = []
+    targets: List[sqlglot_exp.Expr] = []
     for node in root.walk():
-        if _is_ordering_quantified(node) and _stands_in_condition(node):
-            varies, bound = sources.classify(node.this) if sources is not None else (False, True)
-            if bound and not varies:
-                targets.append(node)
-    for node in targets:
-        lhs = node.this
-        lhs.replace(sqlglot_exp.If(
-            this=sqlglot_exp.LT(this=sqlglot_exp.Rand(), expression=sqlglot_exp.Literal.number(0)),
-            true=sqlglot_exp.Null(),
-            false=lhs.copy(),
-        ))
-    return root.sql(dialect="mysql") if targets else sql
+        # A row left side is not rewritten by the server into a MIN/MAX comparison.
+        if not (_is_ordering_quantified(node) and _stands_in_condition(node)) or isinstance(node.this, sqlglot_exp.Tuple):
+            continue
+        varies, bound = sources.classify(node.this) if sources is not None else (False, True)
+        if bound and not varies:
+            targets.append(node)
+    if not targets:
+        return sql
+    toks = sqlglot.tokenize(sql, read="mysql")
+    located = _locate_left_sides(sql, toks, targets)
+    refusal = UnsupportedMaterializedViewError(
+        "MySQL 8.4 may keep the answer of a quantified comparison across trigger executions when its left "
+        "side is a constant table, and this view's comparison could not be located in the text to guard "
+        "it. Compute the left side in a derived table and compare its column: "
+        "FROM (SELECT <expr> AS k FROM ...) AS d WHERE d.k > ALL (SELECT ...)."
+    )
+    if any(all(node != found for _, _, found in located) for node in targets):
+        raise refusal
+    # Nested left sides: a prefix at every start and a ")" at every end, in text order.
+    inserts = sorted([(start, True) for start, _, _ in located] + [(end, False) for _, end, _ in located])
+    pieces: List[str] = []
+    cursor = 0
+    for position, opens in inserts:
+        pieces += [sql[cursor:position], _GUARD_PREFIX if opens else ")"]
+        cursor = position
+    result = "".join(pieces) + sql[cursor:]
+    try:
+        before, existing = _without_guards(root)
+        after, found = _without_guards(parse_sql_ast(result, dialect=Dialect.MYSQL))
+    except sqlglot.errors.SqlglotError:
+        raise refusal from None
+    if found != existing + len(located) or before != after:
+        raise refusal
+    return result
 
 
 def refuse_mariadb_aggregate_left_sides(
@@ -444,13 +546,7 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
     if not wanted and not loose:
         return sql
     toks = sqlglot.tokenize(sql, read="mysql")
-    close_of: Dict[int, int] = {}
-    stack: List[int] = []
-    for i, tok in enumerate(toks):
-        if tok.token_type == SQLGlotTokenType.L_PAREN:
-            stack.append(i)
-        elif tok.token_type == SQLGlotTokenType.R_PAREN and stack:
-            close_of[stack.pop()] = i
+    close_of = _paren_pairs(toks)
 
     def locate(op: int, open_: int) -> Optional[Tuple[sqlglot_exp.Expr, int]]:
         """The longest text ending at ``open_``'s ")" that parses to a subquery predicate."""

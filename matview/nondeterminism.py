@@ -75,7 +75,7 @@ class NondeterministicUse:
             return (
                 "A time value or modifier read from the data reads the clock or the process time zone when it holds "
                 "'now', 'subsec', 'subsecond', 'localtime' or 'utc'. Keep a keyword from reaching the function "
-                f"(guard a stored time value: date({SQLITE_KEYWORD_GUARD.format(c='c')}) is NULL for a keyword and unchanged for "
+                f"(guard a stored time value: date({SQLITE_KEYWORD_GUARD.format(c='c')}) is NULL for a keyword (not one followed by a NUL byte) and unchanged for "
                 "any other value, a number included; or declare the column INTEGER or REAL in a STRICT table), or accept "
                 "the limitation to take the view with that one exception."
             )
@@ -83,7 +83,8 @@ class NondeterministicUse:
 
 
 # The remedy for a stored time value that may hold a keyword: a number is never one (and appending to it
-# would round a REAL to 15 digits), any text or blob gets a space SQLite's date parser ignores and no keyword has.
+# would round a REAL to 15 digits), any text or blob gets a space SQLite's date parser ignores and no keyword
+# has. A keyword followed by a NUL byte is not covered: the parser stops reading at the NUL (see TODO.md).
 SQLITE_KEYWORD_GUARD = "CASE WHEN typeof({c}) IN ('integer', 'real') THEN {c} ELSE {c} || ' ' END"
 
 # --- the catalog -------------------------------------------------------------
