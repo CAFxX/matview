@@ -2180,3 +2180,130 @@ def test_mysql_executable_comments_refused_and_plain_comments_match_live(my: _My
         _run(my.admin, stmt)
         for name, (_, written) in remedied.items():
             _assert_live(my.admin, name, written)
+
+
+class TestPgDistinctOnOffline(unittest.TestCase):
+    def test_distinct_on_parses_projections_and_routes_to_full_refresh(self) -> None:
+        from matview import Dialect, MaintenanceStrategy, generate_materialized_view
+
+        schema = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, k INT, v BIGINT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, w INT NOT NULL);"
+        )
+        cases = [
+            (
+                "v_do_ordered",
+                "CREATE VIEW v_do_ordered AS SELECT DISTINCT ON (g) g, v FROM t ORDER BY g, id;",
+                ("g", "v"),
+                ("INT", "BIGINT"),
+            ),
+            (
+                "v_do_unordered",
+                "CREATE VIEW v_do_unordered AS SELECT DISTINCT ON (g) g, v FROM t;",
+                ("g", "v"),
+                ("INT", "BIGINT"),
+            ),
+            (
+                "v_do_nested_expr",
+                "CREATE VIEW v_do_nested_expr AS SELECT DISTINCT ON (g, COALESCE(k, (id + 1))) g, v FROM t ORDER BY g, COALESCE(k, (id + 1)), id;",
+                ("g", "v"),
+                ("INT", "BIGINT"),
+            ),
+            (
+                "v_do_star",
+                "CREATE VIEW v_do_star AS SELECT DISTINCT ON (g) * FROM t ORDER BY g, id;",
+                ("id", "g", "k", "v"),
+                ("INT", "INT", "INT", "BIGINT"),
+            ),
+            (
+                "v_do_star_unord",
+                "CREATE VIEW v_do_star_unord AS SELECT DISTINCT ON (g) * FROM t;",
+                ("id", "g", "k", "v"),
+                ("INT", "INT", "INT", "BIGINT"),
+            ),
+            (
+                "v_do_sub",
+                "CREATE VIEW v_do_sub AS SELECT DISTINCT ON (g) g, v FROM (SELECT id, g, v FROM t WHERE v > 0) sub ORDER BY g, id;",
+                ("g", "v"),
+                ("INT", "BIGINT"),
+            ),
+            (
+                "v_do_sub_unord",
+                "CREATE VIEW v_do_sub_unord AS SELECT DISTINCT ON (g) g, v FROM (SELECT id, g, v FROM t WHERE v > 0) sub;",
+                ("g", "v"),
+                ("INT", "BIGINT"),
+            ),
+            (
+                "v_do_join",
+                "CREATE VIEW v_do_join AS SELECT DISTINCT ON (t.g) t.g, u.w FROM t JOIN u ON t.g = u.g ORDER BY t.g, t.id, u.id;",
+                ("g", "w"),
+                ("INT", "INT"),
+            ),
+        ]
+        for name, vsql, exp_cols, exp_types in cases:
+            with self.subTest(view=name):
+                plan = generate_materialized_view(schema, vsql, dialect=Dialect.POSTGRES)
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                self.assertTrue(plan.view_spec.has_distinct_on)
+                self.assertIn("DISTINCT ON", plan.initial_populate_sql)
+                self.assertNotIn("col_0", plan.backing_table_ddl)
+                for col, typ in zip(exp_cols, exp_types):
+                    self.assertIn(f"{col} {typ}", plan.backing_table_ddl)
+
+
+@needs_pg
+def test_pg_distinct_on_matches_live_view_and_types(pg: _Pg) -> None:
+    """Native PostgreSQL: DISTINCT ON views preserve exact column names, exact column
+    types, and exact rows across initial population and INSERT/UPDATE/DELETE."""
+    _run(
+        pg.admin,
+        "DROP SCHEMA IF EXISTS mv_do_test CASCADE; CREATE SCHEMA mv_do_test; "
+        "CREATE TABLE mv_do_test.t (id INT PRIMARY KEY, g INT NOT NULL, k INT, v BIGINT NOT NULL); "
+        "CREATE TABLE mv_do_test.u (id INT PRIMARY KEY, g INT NOT NULL, w INT NOT NULL); "
+        "INSERT INTO mv_do_test.t VALUES (1, 10, NULL, 100), (2, 10, 5, 200), (3, 20, 1, 300); "
+        "INSERT INTO mv_do_test.u VALUES (1, 10, 11), (2, 10, 22), (3, 20, 33);",
+    )
+    try:
+        conn = pg.connect(path="mv_do_test")
+        writer = pg.connect(autocommit=True, path="mv_do_test")
+        shapes = [
+            ("v_do_ord", "SELECT DISTINCT ON (g) g, v FROM t ORDER BY g, id DESC"),
+            ("v_do_expr", "SELECT DISTINCT ON (g, COALESCE(k, 0)) g, v FROM t ORDER BY g, COALESCE(k, 0), id"),
+            ("v_do_star", "SELECT DISTINCT ON (g) * FROM t ORDER BY g, id"),
+            ("v_do_join", "SELECT DISTINCT ON (t.g) t.g, u.w FROM t JOIN u ON t.g = u.g ORDER BY t.g, t.id, u.id DESC"),
+            ("v_do_sub", "SELECT DISTINCT ON (g) g, v FROM (SELECT id, g, v FROM t WHERE v >= 100) sub ORDER BY g, id"),
+        ]
+        for vname, body in shapes:
+            pg.register(conn, vname, body)
+            conn.commit()
+            # Verify exact column names and types (not col_0 TEXT).
+            mv_cols = _run(
+                writer,
+                f"SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) "
+                f"FROM pg_catalog.pg_attribute a "
+                f"WHERE a.attrelid = pg_catalog.to_regclass('mv_do_test.{vname}') AND a.attnum > 0 AND NOT a.attisdropped "
+                f"ORDER BY a.attnum",
+            )
+            _run(writer, f"CREATE OR REPLACE TEMP VIEW __live_{vname} AS {body}")
+            live_cols = _run(
+                writer,
+                f"SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) "
+                f"FROM pg_catalog.pg_attribute a "
+                f"WHERE a.attrelid = pg_catalog.to_regclass('__live_{vname}') AND a.attnum > 0 AND NOT a.attisdropped "
+                f"ORDER BY a.attnum",
+            )
+            assert mv_cols == live_cols, (vname, mv_cols, live_cols)
+            _assert_live(writer, vname, body)
+
+        for stmt in (
+            "INSERT INTO t VALUES (4, 10, 5, 400), (5, 30, NULL, 500)",
+            "UPDATE t SET v = 999 WHERE id = 2",
+            "DELETE FROM t WHERE id = 4",
+            "INSERT INTO u VALUES (4, 30, 44)",
+            "DELETE FROM u WHERE id = 2",
+        ):
+            _run(writer, stmt)
+        for vname, body in shapes:
+            _assert_live(writer, vname, body)
+    finally:
+        _run(pg.admin, "DROP SCHEMA IF EXISTS mv_do_test CASCADE")

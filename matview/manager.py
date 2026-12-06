@@ -198,7 +198,9 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-MATVIEW_GENERATOR_VERSION = "38"
+# 39: PostgreSQL DISTINCT ON parses projections past ON (...) and routes to
+#     full refresh of the original query.
+MATVIEW_GENERATOR_VERSION = "39"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -6181,6 +6183,7 @@ def generate_materialized_view(
             has_window_func=view_sql_or_spec.has_window_func,
             has_compound_set_op=view_sql_or_spec.has_compound_set_op,
             has_top_level_distinct=view_sql_or_spec.has_top_level_distinct,
+            has_distinct_on=view_sql_or_spec.has_distinct_on,
             has_limit_or_order=view_sql_or_spec.has_limit_or_order,
             has_subquery_in_from=view_sql_or_spec.has_subquery_in_from,
             user_indexes=view_sql_or_spec.user_indexes + parsed_idxs,

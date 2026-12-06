@@ -3778,7 +3778,10 @@ def inline_plain_views(
         # If the inner SELECT has GROUP BY / HAVING / ORDER BY and any explicit alias
         # differs from its target column name, avoid clobbering aliases referenced by
         # those clauses: wrap in an outer projection over the inner query instead.
-        has_alias_clauses = any(first_sel.args.get(k) for k in ("group", "having", "order"))
+        dist_node = first_sel.args.get("distinct")
+        has_alias_clauses = any(first_sel.args.get(k) for k in ("group", "having", "order")) or (
+            isinstance(dist_node, sqlglot_exp.Distinct) and dist_node.args.get("on") is not None
+        )
         alias_would_change = any(
             isinstance(p, sqlglot_exp.Alias) and p.alias and p.alias.lower() != vc.lower()
             for p, vc in zip(projs, view_cols)
@@ -4134,7 +4137,26 @@ def _parse_single_create_view_stmt(
     if sel_tok_i != -1:
         p_start_i = sel_tok_i + 1
         if p_start_i < len(fb_toks) and fb_toks[p_start_i].token_type in (SQLGlotTokenType.DISTINCT, SQLGlotTokenType.ALL):
+            is_dist_tok = fb_toks[p_start_i].token_type == SQLGlotTokenType.DISTINCT
             p_start_i += 1
+            # PostgreSQL `SELECT DISTINCT ON (expr, ...) ...`: skip past the ON (...) clause.
+            if (
+                is_dist_tok
+                and p_start_i + 1 < len(fb_toks)
+                and fb_toks[p_start_i].token_type == SQLGlotTokenType.ON
+                and fb_toks[p_start_i + 1].token_type == SQLGlotTokenType.L_PAREN
+            ):
+                on_depth = 0
+                j = p_start_i + 1
+                while j < len(fb_toks):
+                    if fb_toks[j].token_type == SQLGlotTokenType.L_PAREN:
+                        on_depth += 1
+                    elif fb_toks[j].token_type == SQLGlotTokenType.R_PAREN:
+                        on_depth -= 1
+                        if on_depth == 0:
+                            p_start_i = j + 1
+                            break
+                    j += 1
         p_start_char = fb_toks[p_start_i].start if p_start_i < len(fb_toks) else len(first_branch_sql)
         p_end_char = fb_toks[min(clause_tok_positions)].start if clause_tok_positions else len(first_branch_sql)
         proj_list_sql = first_branch_sql[p_start_char:p_end_char].strip()
@@ -4201,6 +4223,10 @@ def _parse_single_create_view_stmt(
     else:
         base_table = ref_tables[0] if ref_tables else (joins[0].table_name if joins else "unknown_table")
 
+    has_distinct_on = any(
+        isinstance(d, sqlglot_exp.Distinct) and d.args.get("on") is not None
+        for d in query_ast.find_all(sqlglot_exp.Distinct)
+    )
     return ViewSpec(
         view_name=view_name,
         raw_select_sql=raw_select,
@@ -4215,6 +4241,7 @@ def _parse_single_create_view_stmt(
         has_window_func=has_window,
         has_compound_set_op=has_compound,
         has_top_level_distinct=has_top_distinct,
+        has_distinct_on=has_distinct_on,
         has_limit_or_order=has_limit_or_order,
         has_subquery_in_from=has_subquery_in_from,
         user_indexes=tuple(extra_indexes),
@@ -4399,6 +4426,7 @@ def _parse_view_definitions(
                 has_window_func=vs.has_window_func,
                 has_compound_set_op=vs.has_compound_set_op,
                 has_top_level_distinct=vs.has_top_level_distinct,
+                has_distinct_on=vs.has_distinct_on,
                 has_limit_or_order=vs.has_limit_or_order,
                 has_subquery_in_from=vs.has_subquery_in_from,
                 user_indexes=tuple(by_view_idx[i]),
@@ -4476,6 +4504,7 @@ def parse_view_definition(
         has_window_func=first.has_window_func,
         has_compound_set_op=first.has_compound_set_op,
         has_top_level_distinct=first.has_top_level_distinct,
+        has_distinct_on=first.has_distinct_on,
         has_limit_or_order=first.has_limit_or_order,
         has_subquery_in_from=first.has_subquery_in_from,
         user_indexes=first.user_indexes,

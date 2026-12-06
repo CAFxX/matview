@@ -278,6 +278,7 @@ class ViewSpec:
     has_window_func: bool = False
     has_compound_set_op: bool = False
     has_top_level_distinct: bool = False
+    has_distinct_on: bool = False
     has_limit_or_order: bool = False
     has_subquery_in_from: bool = False
     user_indexes: Tuple[ViewIndexSpec, ...] = ()
