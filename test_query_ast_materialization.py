@@ -1284,6 +1284,7 @@ class MembershipPredicateTests(unittest.TestCase):
             join + "EXISTS (SELECT 1 FROM z WHERE z.id = x.w)": False,
             join + "EXISTS (SELECT 1 FROM z WHERE z.w = x.w)": False,
             join + "x.w IN (SELECT z.id FROM z WHERE z.w > x.w)": False,
+            join + "EXISTS (SELECT 1 FROM v WHERE v.g = x.w AND v.id IN (SELECT z.id FROM z WHERE z.w = x.w))": False,
         }
 
         def connect(rows: int) -> sqlite3.Connection:
