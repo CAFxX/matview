@@ -7365,11 +7365,48 @@ class DialectBaseMixin(MixinHost):
                     if i + 1 < n and toks[i].token_type == SQLGlotTokenType.DOT and _is_word_or_ident_token(toks[i + 1]):
                         i += 2
                 continue
+            is_preceded_by_dot = i > 0 and toks[i - 1].token_type == SQLGlotTokenType.DOT
             if (
-                _is_word_or_ident_token(tk)
+                not is_preceded_by_dot
+                and _is_word_or_ident_token(tk)
+                and i + 4 < n
+                and toks[i + 1].token_type == SQLGlotTokenType.DOT
+                and _is_word_or_ident_token(toks[i + 2])
+                and toks[i + 3].token_type == SQLGlotTokenType.DOT
+                and _is_word_or_ident_token(toks[i + 4])
+                and not (
+                    i + 5 < n
+                    and toks[i + 5].token_type in (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.DOT)
+                )
+            ):
+                t_unq = toks[i + 2].text.lower()
+                c_unq = toks[i + 4].text.lower()
+                actual_c = col_names_lower[c_unq] if c_unq in col_names_lower else toks[i + 4].text
+                if t_unq in quals_lower:
+                    if tk.start > cursor:
+                        out.append(expr[cursor:tk.start])
+                    q_actual = (
+                        '"' + actual_c.replace('"', '""') + '"'
+                        if self.dialect == Dialect.POSTGRES and actual_c != actual_c.strip()
+                        else self._q(actual_c)
+                    )
+                    if record_prefix:
+                        out.append(f"{record_prefix}.{q_actual}")
+                    else:
+                        out.append(f"{self._q(toks[i + 2].text)}.{q_actual}")
+                    cursor = toks[i + 4].end + 1
+                    i += 5
+                    continue
+            if (
+                not is_preceded_by_dot
+                and _is_word_or_ident_token(tk)
                 and i + 2 < n
                 and toks[i + 1].token_type == SQLGlotTokenType.DOT
                 and _is_word_or_ident_token(toks[i + 2])
+                and not (
+                    i + 3 < n
+                    and toks[i + 3].token_type == SQLGlotTokenType.L_PAREN
+                )
             ):
                 q_unq = tk.text.lower()
                 c_unq = toks[i + 2].text.lower()

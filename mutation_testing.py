@@ -1700,6 +1700,26 @@ MUTANTS = (
             "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
         ),
     ),
+    Mutant(
+        name="mysql-db-qualified-columns-not-stripped",
+        source_path="matview/compiler.py",
+        original="        elif resolved_dialect == Dialect.MYSQL:\n            view_spec = strip_mysql_qualified_columns(view_spec)",
+        replacement="        elif False and resolved_dialect == Dialect.MYSQL:\n            view_spec = strip_mysql_qualified_columns(view_spec)",
+        target_test=(
+            "test_generated_code_environment.TestMysqlDbQualifiedColumnsOffline."
+            "test_codegen_and_refusals"
+        ),
+    ),
+    Mutant(
+        name="mysql-db-qualified-columns-drops-shadow-refusal",
+        source_path="matview/name_binding.py",
+        original="        _refuse_shadowed_mysql_qualified_columns(root)\n        raw = _strip_mysql_column_dbs(view.raw_select_sql)",
+        replacement="        raw = _strip_mysql_column_dbs(view.raw_select_sql)",
+        target_test=(
+            "test_generated_code_environment.TestMysqlDbQualifiedColumnsOffline."
+            "test_codegen_and_refusals"
+        ),
+    ),
 )
 
 

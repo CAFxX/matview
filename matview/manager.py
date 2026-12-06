@@ -193,7 +193,10 @@ from .sql_frontend import (
 # 37: PostgreSQL functions record a pinned search_path and read sources
 #     schema-qualified; MySQL/MariaDB triggers first fail a write when a
 #     TEMPORARY table hides a table they name.
-MATVIEW_GENERATOR_VERSION = "37"
+# 38: MySQL/MariaDB database-qualified column references (db.table.col) are
+#     stripped on the AST after refusing shadowed items, so triggers bind to
+#     NEW/OLD instead of db.NEW/db.OLD.
+MATVIEW_GENERATOR_VERSION = "38"
 
 
 def _definition_digest(select_sql: str) -> str:

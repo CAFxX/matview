@@ -186,18 +186,29 @@ def _written_identifier(ident: sqlglot_exp.Identifier, dialect: Dialect) -> str:
     return q + name.replace(q, q + q) + q if ident.args.get("quoted") else name
 
 
-def _located(text: str, ident: sqlglot_exp.Identifier, offset: int) -> Tuple[int, int]:
+def _located(
+    text: str, ident: sqlglot_exp.Identifier, offset: int, dialect: Dialect = Dialect.POSTGRES
+) -> Tuple[int, int]:
     """``(start, end)`` (end exclusive) of ``ident`` in ``text``, as sqlglot
     recorded it; ValueError when that position does not hold the name (an edit
     would not be where the AST says)."""
     start, end = ident.meta.get("start"), ident.meta.get("end")
-    written = _written_identifier(ident, Dialect.POSTGRES)
+    written = _written_identifier(ident, dialect)
     quoted = bool(ident.args.get("quoted"))
+    alt_written = (
+        _written_identifier(ident, Dialect.POSTGRES)
+        if quoted and dialect == Dialect.MYSQL
+        else None
+    )
     if (
         not isinstance(start, int)
         or not isinstance(end, int)
         or start < offset
-        or (text[start : end + 1] if quoted else text[start : end + 1].lower()) != (written if quoted else written.lower())
+        or (
+            (text[start : end + 1] != written and (alt_written is None or text[start : end + 1] != alt_written))
+            if quoted
+            else text[start : end + 1].lower() != written.lower()
+        )
     ):
         raise ValueError(f"cannot locate {written} in {text[offset : offset + 200]!r}")
     return start, end + 1
@@ -353,7 +364,13 @@ def _qualify_relations(
         if isinstance(db, sqlglot_exp.Identifier) and isinstance(tbl, sqlglot_exp.Identifier):
             catalog = column.args.get("catalog")
             first = catalog if isinstance(catalog, sqlglot_exp.Identifier) else db
-            edits.append((_located(text, first, len(prefix))[0], _located(text, tbl, len(prefix))[0], ""))
+            edits.append(
+                (
+                    _located(text, first, len(prefix), Dialect.POSTGRES)[0],
+                    _located(text, tbl, len(prefix), Dialect.POSTGRES)[0],
+                    "",
+                )
+            )
     out = sql
     for start, end, new in sorted(edits, reverse=True):
         out = out[: start - len(prefix)] + new + out[end - len(prefix) :]
@@ -443,6 +460,165 @@ def qualify_pg_view_sources(view: ViewSpec, source_schemas: Mapping[str, str]) -
     if bound == view:
         return view
     # What the catalog, plans and suggested rewrites show: the definition as written.
+    return replace(bound, original_select_sql=view.original_select_sql or view.raw_select_sql)
+
+
+def _refuse_shadowed_mysql_qualified_columns(root: sqlglot_exp.Expr) -> None:
+    """Refuse ``root`` when a MySQL/MariaDB database-qualified column
+    (``db.table.column``) could bind to a different item once ``db.`` is
+    dropped."""
+    wanted: Dict[str, Set[str]] = {}
+    for column in root.find_all(sqlglot_exp.Column):
+        db, tbl = column.args.get("db"), column.args.get("table")
+        if isinstance(db, sqlglot_exp.Identifier) and isinstance(tbl, sqlglot_exp.Identifier):
+            wanted.setdefault(str(tbl.this).lower(), set()).add(str(db.this).lower())
+    if not wanted:
+        return
+
+    def refuse(name: str, why: str) -> UnsupportedMaterializedViewError:
+        db_name = min(wanted[name])
+        return UnsupportedMaterializedViewError(
+            f"A column is written database-qualified ({db_name}.{name}.column) while {why}: maintenance code "
+            f"drops the database qualifier, so the column could name that item instead. Give the table an alias "
+            f"in FROM and reference the alias (FROM {db_name}.{name} AS {name}_src, then {name}_src.column)."
+        )
+
+    taken = "another FROM item (table, alias, subquery, join or CTE) is also named '{}'"
+    for name, dbs in wanted.items():
+        if len(dbs) > 1:
+            raise refuse(name, f"multiple databases qualify a table named '{name}'")
+    for alias in root.find_all(sqlglot_exp.TableAlias):
+        if isinstance(alias.this, sqlglot_exp.Identifier):
+            al_low = str(alias.this.this).lower()
+            if al_low in wanted:
+                raise refuse(al_low, taken.format(al_low))
+    # Track unaliased Table nodes per enclosing Select scope so disjoint UNION ALL
+    # branches or sibling subqueries reading `db.t` are allowed, while same-scope
+    # duplicates (self-join) or nested correlated scopes reading `t` are refused.
+    tables_by_select: Dict[int, Dict[str, int]] = {}
+    select_parents: Dict[int, Optional[int]] = {}
+
+    def _enclosing_select(node: sqlglot_exp.Expr) -> Optional[sqlglot_exp.Select]:
+        cur = node.parent
+        while cur is not None:
+            if isinstance(cur, sqlglot_exp.Select):
+                return cur
+            cur = cur.parent
+        return None
+
+    for sel in root.find_all(sqlglot_exp.Select):
+        parent_sel = _enclosing_select(sel)
+        select_parents[id(sel)] = id(parent_sel) if parent_sel is not None else None
+
+    for table in root.find_all(sqlglot_exp.Table):
+        if isinstance(table.this, sqlglot_exp.Identifier) and _alias_identifier(table) is None:
+            t_low = str(table.this.this).lower()
+            if t_low in wanted:
+                db_id = table.args.get("db")
+                if not isinstance(db_id, sqlglot_exp.Identifier) or str(db_id.this).lower() not in wanted[t_low]:
+                    raise refuse(t_low, taken.format(t_low))
+                sel = _enclosing_select(table)
+                sid = id(sel) if sel is not None else 0
+                scope_counts = tables_by_select.setdefault(sid, {})
+                scope_counts[t_low] = scope_counts.get(t_low, 0) + 1
+                if scope_counts[t_low] > 1:
+                    raise refuse(t_low, taken.format(t_low))
+
+    for sid, scope_counts in tables_by_select.items():
+        anc = select_parents.get(sid)
+        while anc is not None:
+            anc_counts = tables_by_select.get(anc)
+            if anc_counts:
+                for t_low in scope_counts:
+                    if t_low in anc_counts:
+                        raise refuse(t_low, taken.format(t_low))
+            anc = select_parents.get(anc)
+
+
+def _strip_mysql_column_dbs(sql: str, prefix: str = "") -> str:
+    """Drop ``[catalog.]db.`` from every ``db.table.column`` in ``sql`` on
+    sqlglot's MySQL AST; nothing else changes."""
+    text = prefix + sql
+    root = _ast_root(text, Dialect.MYSQL)
+    edits: List[Tuple[int, int, str]] = []
+    for column in root.find_all(sqlglot_exp.Column):
+        db, tbl = column.args.get("db"), column.args.get("table")
+        if isinstance(db, sqlglot_exp.Identifier) and isinstance(tbl, sqlglot_exp.Identifier):
+            catalog = column.args.get("catalog")
+            first = catalog if isinstance(catalog, sqlglot_exp.Identifier) else db
+            edits.append(
+                (
+                    _located(text, first, len(prefix), Dialect.MYSQL)[0],
+                    _located(text, tbl, len(prefix), Dialect.MYSQL)[0],
+                    "",
+                )
+            )
+    if not edits:
+        return sql
+    out = sql
+    for start, end, new in sorted(edits, reverse=True):
+        out = out[: start - len(prefix)] + new + out[end - len(prefix) :]
+    return out
+
+
+def strip_mysql_qualified_columns(view: ViewSpec) -> ViewSpec:
+    """On MySQL/MariaDB, drop the database qualifier from ``db.table.column``
+    references in ``view`` (and its parsed fragments) after verifying that no
+    other FROM item, alias, CTE, or second table in the statement shares the
+    table name. ``original_select_sql`` keeps the definition as written."""
+    if not view.raw_select_sql:
+        return view
+    try:
+        root = _ast_root(view.raw_select_sql, Dialect.MYSQL)
+    except sqlglot.errors.SqlglotError:
+        return view
+    has_db_col = any(
+        isinstance(c.args.get("db"), sqlglot_exp.Identifier)
+        and isinstance(c.args.get("table"), sqlglot_exp.Identifier)
+        for c in root.find_all(sqlglot_exp.Column)
+    )
+    if not has_db_col:
+        return view
+    try:
+        _refuse_shadowed_mysql_qualified_columns(root)
+        raw = _strip_mysql_column_dbs(view.raw_select_sql)
+    except UnsupportedMaterializedViewError as exc:
+        raise UnsupportedMaterializedViewError(f"View '{view.view_name}': {exc}") from exc
+    except (sqlglot.errors.SqlglotError, ValueError) as exc:
+        raise UnsupportedMaterializedViewError(
+            f"View '{view.view_name}': database-qualified column references could not be rewritten safely ({exc}). "
+            f"Give the table an alias in FROM and reference the alias instead."
+        ) from exc
+
+    def frag(text: Optional[str]) -> Optional[str]:
+        if not text:
+            return text
+        try:
+            return _strip_mysql_column_dbs(text, prefix="SELECT ")
+        except (sqlglot.errors.SqlglotError, ValueError):
+            return text
+
+    items = tuple(
+        replace(
+            it,
+            raw_expr=frag(it.raw_expr) or it.raw_expr,
+            arg_expr=frag(it.arg_expr),
+            extra_args=frag(it.extra_args),
+            filter_where=frag(it.filter_where),
+        )
+        for it in view.select_items
+    )
+    bound = replace(
+        view,
+        raw_select_sql=raw,
+        select_items=items,
+        where_clause=frag(view.where_clause),
+        having_clause=frag(view.having_clause),
+        group_by_cols=tuple(frag(g) or g for g in view.group_by_cols),
+        joins=tuple(replace(j, on_condition=frag(j.on_condition)) for j in view.joins),
+    )
+    if bound == view:
+        return view
     return replace(bound, original_select_sql=view.original_select_sql or view.raw_select_sql)
 
 
@@ -545,5 +721,6 @@ __all__: Tuple[str, ...] = (
     "pg_script_pin_statements",
     "qualify_pg_query",
     "qualify_pg_view_sources",
+    "strip_mysql_qualified_columns",
     "view_relations",
 )

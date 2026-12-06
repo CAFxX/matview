@@ -28,7 +28,7 @@ from .logical_ir import (
     ViewSpec,
 )
 from .maintenance import MaintenanceMixin
-from .name_binding import qualify_pg_view_sources, view_relations
+from .name_binding import qualify_pg_view_sources, strip_mysql_qualified_columns, view_relations
 from .native_functions import mark_native_aggregates
 from .planner import PlannerMixin
 from .planner_exact_routing import ExactAggregateRoutingMixin
@@ -148,6 +148,8 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
                 )
             )
             view_spec = qualify_pg_view_sources(view_spec, dict(bound_sources))
+        elif resolved_dialect == Dialect.MYSQL:
+            view_spec = strip_mysql_qualified_columns(view_spec)
 
         raw_vname = view_spec.view_name
         logical_view_name = (
