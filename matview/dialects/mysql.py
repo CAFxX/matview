@@ -160,7 +160,7 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     would hit one are refused; a left side in a HAVING is otherwise maintained.
 
     * The live query itself is wrong, depending on the plan: ``IN``, ``= ANY`` and
-      their negations over a COUNT, MIN or MAX (not COUNT(DISTINCT)), and any
+      their negations over a COUNT, MIN or MAX (COUNT(DISTINCT) too, over some joins), and any
       predicate over a MIN or MAX of a block without GROUP BY (read from an index).
     * A cached trigger statement keeps results across executions that the guard
       cannot reach, outside the HAVING of the block (seen over a COUNT too)."""
@@ -178,9 +178,7 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     if not own:
         return
     extremes = any(isinstance(call, (sqlglot_exp.Min, sqlglot_exp.Max)) for call in own)
-    counted = any(
-        isinstance(call, sqlglot_exp.Count) and not isinstance(call.this, sqlglot_exp.Distinct) for call in own
-    )
+    counted = any(isinstance(call, sqlglot_exp.Count) for call in own)
     if _is_membership_equality(node) and (extremes or counted):
         why = "answers it wrongly for a COUNT, MIN or MAX on its left side"
     elif extremes and block is not None and not block.args.get("group"):

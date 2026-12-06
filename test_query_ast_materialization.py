@@ -819,7 +819,8 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id, x.g < ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u) AS f FROM x "
      "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w = 1", False),
     # Aggregate left sides: the quantified comparisons MariaDB answers correctly are maintained.
-    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(DISTINCT x.g) = ANY (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(DISTINCT x.g) > ANY (SELECT v.g FROM v)", False),
+    ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING COUNT(DISTINCT x.g) = ANY (SELECT v.g FROM v)", True),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(*) > ALL (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MIN(x.g) <= ANY (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MAX(x.g) + 0 < ALL (SELECT v.g FROM v)", False),
@@ -1218,11 +1219,12 @@ class MembershipPredicateTests(unittest.TestCase):
         for condition in (
             f"COUNT(*) IN {subquery}", f"MAX(x.g) <> ALL {subquery}", f"NOT (MIN(x.g) = ANY {subquery})",
             f"COALESCE(MAX(x.g), 0) IN {subquery}",
+            f"COUNT(DISTINCT x.g) = ANY {subquery}",
         ):
             with self.subTest(having=condition), self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
                 generate_having(condition)
         for condition in (
-            f"SUM(x.g) IN {subquery}", f"AVG(x.g) NOT IN {subquery}", f"COUNT(DISTINCT x.g) = ANY {subquery}",
+            f"SUM(x.g) IN {subquery}", f"AVG(x.g) NOT IN {subquery}", f"COUNT(DISTINCT x.g) > ANY {subquery}",
             f"COUNT(*) > ALL {subquery}", f"MIN(x.g) <= ANY {subquery}", f"NOT (MAX(x.g) + 0 < ALL {subquery})",
             f"SUM(x.g) IN {subquery} AND COUNT(*) > 1",
         ):
