@@ -918,7 +918,7 @@ class MysqlTests(unittest.TestCase):
         "PS_THREAD_ID": "maps a connection id through the server's thread table",
     }
 
-    def _observe_varying_builtins(self) -> Tuple[dict, dict]:
+    def _observe_varying_builtins(self) -> Tuple[dict, dict, set]:
         """For every built-in of the engines' catalogs: the arguments the server accepts and whether its value
         differs between two sessions (user, database, time zone, locale, encryption mode, last statement) or
         between two reads a moment apart. The oracle is the live server."""
@@ -946,6 +946,8 @@ class MysqlTests(unittest.TestCase):
             return pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=account, password=password,
                                    database=database, autocommit=True)
 
+        lacking: set = set()
+
         def observe(chunk: Sequence[str]) -> Tuple[dict, dict]:
             """One session as the account the test runs as, one as another account on another database."""
             mine = connect(p.username or "root", p.password or "", self.database)
@@ -957,7 +959,10 @@ class MysqlTests(unittest.TestCase):
                     "time_zone = '+10:00'", "lc_time_names = 'de_DE'", "block_encryption_mode = 'aes-256-ecb'",
                     "div_precision_increment = 10",
                 ):
-                    oc.execute(f"SET {setting}")
+                    try:
+                        oc.execute(f"SET {setting}")
+                    except pymysql.err.MySQLError:  # a variable the server lacks varies nothing
+                        lacking.add(setting.split()[0])
                 calls: dict = {}
                 first: dict = {}
                 for name in chunk:
@@ -994,20 +999,22 @@ class MysqlTests(unittest.TestCase):
         for c, v in parts:
             calls.update(c)
             varying.update(v)
-        return calls, varying
+        return calls, varying, lacking
 
     def test_builtin_functions_are_refused_exactly_when_their_value_varies(self) -> None:
         from matview.engines import Dialect
         from matview.nondeterminism import first_nondeterministic_use
 
-        calls, varying = self._observe_varying_builtins()
+        calls, varying, lacking = self._observe_varying_builtins()
         flagged = {
             name for name, args in calls.items() if first_nondeterministic_use(f"SELECT {name}({args}) FROM t", Dialect.MYSQL)
         }
         self.assertGreater(len(calls), 150, "the probes must reach the catalog")
         self.assertGreater(len(varying), 20)
         self.assertEqual(sorted(set(varying) - flagged), [], "built-ins whose value varies, accepted")
-        self.assertEqual(sorted(flagged - set(varying) - set(self._UNOBSERVED)), [], "stable built-ins, refused")
+        # AES_* vary only where the server has the session setting that picks the cipher.
+        no_setting = {"AES_ENCRYPT", "AES_DECRYPT", "KDF"} if "block_encryption_mode" in lacking else set()
+        self.assertEqual(sorted(flagged - set(varying) - set(self._UNOBSERVED) - no_setting), [], "stable built-ins, refused")
 
     # Calls by what they depend on, and the ways the planner meets them.
     _CALLS = {
