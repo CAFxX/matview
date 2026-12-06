@@ -504,7 +504,7 @@ and the drop itself) is available to other callers only from the Python API
 ### Limitation codes and opt-ins
 
 A refusal names the limitation by code. `--ignore-limitations` proceeds past
-the ordinary ones with a warning; these four weaken the result guarantee
+the ordinary ones with a warning; these weaken the result guarantee
 (best-effort instead of exact), so only `--accept-limitation CODE` accepts
 them, one code at a time, and `--ignore-limitations` never does:
 
@@ -515,6 +515,7 @@ them, one code at a time, and `--ignore-limitations` never does:
 | `AGGREGATE_ORDER_NOT_REPRODUCIBLE` | The element order of a string/array/JSON aggregate without a total `ORDER BY` follows the group recompute, not necessarily the live view's plan. |
 | `ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE` | An order-sensitive recompute that cannot be made race-free is installed anyway. |
 | `MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX` | A per-group recompute on MySQL/MariaDB without an index on the `GROUP BY` columns (concurrent writers can deadlock). |
+| `SQLITE_DATA_DEPENDENT_CLOCK` | A SQLite date/time function whose time value or modifier comes from stored data that is not provably free of `'now'`, `'subsec'`, `'subsecond'`, `'localtime'` and `'utc'` (a STRICT `INTEGER`/`REAL` column, a number or a constant is). The view is exact until a row stores one of those words, which the live view reads as the clock or the process time zone. A refusal says how to keep a keyword out: `date(c || ' ')` yields NULL for a keyword and the date otherwise. |
 
 Other refusal codes include `MYSQL_NO_TRUNCATE_TRIGGER` (MySQL/MariaDB
 `TRUNCATE` does not fire triggers), `MYSQL_FK_CASCADE_NO_TRIGGER`,
@@ -595,7 +596,7 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
 
 | Code | Raised when | Why |
 | --- | --- | --- |
-| `NONDETERMINISTIC_EXPR` | The view uses `RANDOM()`, `NOW()`, `CURRENT_TIMESTAMP`, `UUID()` and similar; on SQLite also `changes()`, `total_changes()`, `last_insert_rowid()`, `randomblob()`, and date functions that read the clock (`date()`, `datetime('now')`, `unixepoch('subsec')`). | The value would be frozen at write time, or belongs to the calling connection. |
+| `NONDETERMINISTIC_EXPR` | The view reads the clock, a random generator, the state of the calling connection, a session variable or a session setting: `NOW()`, `CURRENT_TIMESTAMP`, `UUID()`, `RAND()` and their spellings; on MySQL/MariaDB also `CURDATE()`, `UTC_TIMESTAMP()`, `UUID_SHORT()`, `LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()`, `CONNECTION_ID()`, `DATABASE()`, `USER()`, `GET_LOCK()`, `@variables`, `@@variables`, `FROM_UNIXTIME()` and `UNIX_TIMESTAMP()` (the session `time_zone`), `AES_ENCRYPT()`; on SQLite also `changes()`, `total_changes()`, `last_insert_rowid()`, `randomblob()` and date functions that read the clock or the process time zone (`date()`, `datetime('now')`, `unixepoch('subsec')`, `'localtime'`, `'utc'`), however the time value is spelled (`date('no' \|\| 'w')`, through a `VALUES` list, derived table or CTE). | The value would be frozen at write time, or belongs to the calling connection. |
 | `MYSQL_NO_TRUNCATE_TRIGGER` | Every view on MySQL/MariaDB. | `TRUNCATE TABLE` bypasses triggers there. |
 | `MYSQL_FK_CASCADE_NO_TRIGGER` | A source table on MySQL/MariaDB has `ON DELETE`/`ON UPDATE` cascading foreign keys. | InnoDB cascades do not fire triggers. |
 | `SQLITE_VERSION_NO_WINDOW_FUNC`, `MYSQL_VERSION_NO_WINDOW_FUNC` | Window functions on an engine version without them. | The query cannot run there. |

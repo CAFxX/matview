@@ -39,6 +39,7 @@ from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
 from .logical_ir import SelectItem, ViewSpec
+from .nondeterminism import POSTGRES_PLANNER_REFUSED_NAMES
 from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
 
 AGGREGATE = "aggregate"
@@ -532,7 +533,7 @@ def catalog_set_returning_functions(conn: Any, spec: ViewSpec) -> Tuple[str, ...
             for call in [_call_of(f)]
             if call.name not in known
             and call.name not in _ROW_VALUE_CONSTRUCTORS
-            and call.name not in _PG_PLANNER_NONDETERMINISTIC_NAMES
+            and call.name not in POSTGRES_PLANNER_REFUSED_NAMES
             and call.name not in known_aggregate_names("postgres")
             and call.name not in _FN_TO_AGG_ENUM
             and call.name not in _STATISTICAL_ALIAS_NAMES
@@ -731,22 +732,6 @@ _PG_CATALOG_TYPE_AWARE_STABLE_EXEMPT = frozenset({
     "ARRAY_TO_JSON",
 })
 
-# Handled by planner._detect_limitations() as NONDETERMINISTIC_EXPR
-# (EngineLimitationError) so existing limitation-reporting contracts stay intact.
-_PG_PLANNER_NONDETERMINISTIC_NAMES = frozenset({
-    "RANDOM",
-    "RAND",
-    "UUID",
-    "GEN_RANDOM_UUID",
-    "NOW",
-    "CLOCK_TIMESTAMP",
-    "SYSDATE",
-    "CURRENT_TIMESTAMP",
-    "CURRENT_DATE",
-    "CURRENT_TIME",
-})
-
-
 def _all_pg_function_calls(spec: ViewSpec) -> List[FunctionCall]:
     """Collect every unmodelled (Anonymous) function call across the entire
     PostgreSQL view query (SELECT, WHERE, JOIN ON, GROUP BY, HAVING, ORDER BY,
@@ -762,7 +747,7 @@ def _all_pg_function_calls(spec: ViewSpec) -> List[FunctionCall]:
         if (
             not name
             or name in _ROW_VALUE_CONSTRUCTORS
-            or name in _PG_PLANNER_NONDETERMINISTIC_NAMES
+            or name in POSTGRES_PLANNER_REFUSED_NAMES
             or name in known_aggregate_names("postgres")
             or name in _FN_TO_AGG_ENUM
             or name in _STATISTICAL_ALIAS_NAMES
@@ -813,7 +798,7 @@ def enforce_pg_function_volatility(conn: Any, spec: ViewSpec) -> None:
     calls = _all_pg_function_calls(spec)
     modelled_names = {
         n for n in _all_pg_modelled_function_names(spec)
-        if n not in _PG_PLANNER_NONDETERMINISTIC_NAMES
+        if n not in POSTGRES_PLANNER_REFUSED_NAMES
         and n not in known_aggregate_names("postgres")
         and n not in _FN_TO_AGG_ENUM
         and n not in _STATISTICAL_ALIAS_NAMES

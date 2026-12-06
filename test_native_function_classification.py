@@ -23,14 +23,17 @@ rolled-back DML.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import random
 import re
 import sqlite3
 import tempfile
+import time
 import unittest
 import uuid
 import warnings
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
 from matview_sync import (
     EngineLimitationError,
@@ -267,9 +270,9 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
 
     def _conn(self, call: str = "1") -> sqlite3.Connection:
         conn = sqlite3.connect(":memory:")
-        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, changes INTEGER)")
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, changes INTEGER) STRICT")
         conn.execute(f"CREATE VIEW pv_state AS SELECT id, {call} AS a FROM t")
-        conn.execute('CREATE TABLE w (k INTEGER PRIMARY KEY, "now" INTEGER)')
+        conn.execute('CREATE TABLE w (k INTEGER PRIMARY KEY, "now" INTEGER) STRICT')
         conn.execute("INSERT INTO t VALUES (1, 0, 5), (2, 86400, NULL)")
         conn.commit()
         return conn
@@ -292,7 +295,7 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
         views = (
             "SELECT id, date(v, 'unixepoch') AS d, time(v) AS tm, strftime('%Y', v, 'unixepoch') AS y FROM t",
             "SELECT id, datetime(v, 'unixepoch') AS d, julianday(v) AS j, changes FROM t",
-            "SELECT id, datetime(v, 'unixepoch', 'subsec') AS d, date(v || 'now') AS e, strftime('now', v) AS f FROM t",
+            "SELECT id, datetime(v, 'unixepoch', 'subsec') AS d, date(v || ' ') AS e, strftime('now', v) AS f FROM t",
             "SELECT id, 'changes() now' AS s FROM t",
             """SELECT id, date("v", 'unixepoch') AS d, date(x'323032362d30312d3031') AS e FROM t""",
             """SELECT k, date(w."now", 'unixepoch') AS d FROM w""",
@@ -336,6 +339,287 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
             self.assertEqual(sorted(map(repr, conn.execute("SELECT * FROM mv"))), sorted(map(repr, conn.execute(sql))))
         finally:
             conn.close()
+
+
+class _ClockGrammar:
+    """Constant SQLite expressions drawn from a grammar: the text a time value or
+    modifier can be built from, through concatenation, casts, collations, the
+    text and null-handling functions, conditionals and scalar subqueries."""
+
+    TEXT = (
+        "now", "NOW", "Now", "subsec", "SubSecond", "subsecond", "localtime", "LocalTime", "utc", "UTC",
+        "2024-01-01", "2024-01-01 10:00:00", "+1 day", "start of month", "unixepoch", "", "no", "w", "n", "ow",
+        "su", "bsec", "x", "no w",
+    )
+    NUMBERS = ("0", "1", "2459000.5", "1.5e9")
+    UNARY = (
+        "({e})", "+{e}", "-{e}", "{e} COLLATE nocase", "{e} COLLATE binary", "CAST({e} AS TEXT)", "CAST({e} AS INTEGER)",
+        "CAST({e} AS NUMERIC)", "CAST({e} AS BLOB)", "CAST({e} AS REAL)", "lower({e})", "upper({e})", "trim({e})",
+        "ltrim({e})", "rtrim({e})", "substr({e}, 1)", "substr({e}, 2, 3)", "replace({e}, 'x', 'o')", "hex({e})",
+        "typeof({e})", "quote({e})", "({e} + 0)", "abs({e})", "(SELECT {e})", "printf('%s', {e})", "unhex(hex({e}))",
+    )
+    BINARY = (
+        "{a} || {b}", "coalesce({a}, {b})", "ifnull({a}, {b})", "nullif({a}, {b})", "iif(1, {a}, {b})",
+        "iif(0, {a}, {b})", "CASE WHEN {a} IS NULL THEN {b} ELSE {a} END", "CASE 1 WHEN 1 THEN {a} ELSE {b} END",
+        "min({a}, {b})", "max({a}, {b})", "replace({a}, {b}, '')", "printf('%s%s', {a}, {b})",
+    )
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+
+    def expr(self, depth: int = 3) -> str:
+        rng = self.rng
+        pick = rng.random()
+        if depth <= 0 or pick < 0.3:
+            kind = rng.random()
+            if kind < 0.6:
+                return "'" + rng.choice(self.TEXT) + "'"
+            if kind < 0.7:
+                return rng.choice(self.NUMBERS)
+            if kind < 0.75:
+                return "NULL"
+            if kind < 0.85:
+                return "x'" + rng.choice(self.TEXT).encode().hex() + "'"
+            if kind < 0.9:
+                return "x'" + (rng.choice(("now", "localtime")).encode() + b"\0").hex() + "'"
+            word = rng.choice(("now", "subsec", "utc"))
+            return "char(" + ", ".join(str(ord(c)) for c in word) + ")"
+        if pick < 0.65:
+            return rng.choice(self.UNARY).format(e=self.expr(depth - 1))
+        return rng.choice(self.BINARY).format(a=self.expr(depth - 1), b=self.expr(depth - 1))
+
+
+# The functions a generated time value is given to, with the oracle's comparison (a past date never
+# equals what the clock reads, so equality with the same call over 'now' means the clock was read).
+_CLOCK_CALLS = (
+    "date({a})", "time({a})", "datetime({a})", "julianday({a})", "unixepoch({a})", "strftime('%Y-%m-%d %H:%M:%f', {a})",
+    "timediff({a}, '2000-01-01')", "timediff('2000-01-01', {a})", "datetime({a}, '+1 day')",
+)
+_CLOCK_ORACLE_CALL = "strftime('%Y-%m-%d %H:%M:%f', {a})"
+# How the time value reaches the call: (FROM clause, operand, leading CTE).
+_CLOCK_ROUTES = (
+    ("t", "{e}", ""),
+    ("t, (SELECT {e} AS c) AS d", "d.c", ""),
+    ("t, (VALUES ({e})) AS d(c)", "d.c", ""),
+    ("t, (VALUES ('2024-01-01'), ({e})) AS d(c)", "d.c", ""),
+    ("t, w", "w.c", "WITH w(c) AS (SELECT {e}) "),
+    ("t, w", "w.c", "WITH w AS (SELECT {e} AS c) "),
+    ("t, (SELECT {e} AS c UNION ALL SELECT '2024-01-01') AS d", "d.c", ""),
+    ("t, (SELECT d1.c AS c FROM (SELECT {e} AS c) AS d1) AS d", "d.c", ""),
+    ("t", "(SELECT {e})", ""),
+    ("t, (SELECT {e} AS c) AS d", "coalesce(d.c, 0)", ""),
+)
+
+
+def _sqlite_refusal(conn: sqlite3.Connection, name: str, sql: str, accept: Sequence[str] = ()) -> Optional[str]:
+    """The limitation codes that refuse the view, or None when it registered."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            MaterializedViewManager(conn, accept_limitations=list(accept)).register_view(f"CREATE VIEW {name} AS {sql}")
+    except EngineLimitationError as exc:
+        conn.rollback()
+        return ",".join(sorted({lim.code for lim in exc.limitations}))
+    return None
+
+
+def _sqlite_rows(conn: sqlite3.Connection, sql: str) -> List[Any]:
+    return sorted(map(repr, conn.execute(sql).fetchall()))
+
+
+@contextlib.contextmanager
+def _time_zone(name: str) -> Iterator[None]:
+    """The process time zone, which SQLite's 'localtime' and 'utc' modifiers read."""
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if before is None:
+            del os.environ["TZ"]
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
+
+
+class SqliteClockGrammarTests(unittest.TestCase):
+    """Every time value and modifier a grammar of constant expressions yields is
+    refused exactly when the live engine reads the clock or the time zone for
+    it, and registers (matching the live view) otherwise."""
+
+    CASES = 160
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER) STRICT")
+        conn.execute("INSERT INTO t VALUES (1, 0), (2, 86400)")
+        conn.commit()
+        return conn
+
+    def test_time_values_are_refused_exactly_when_they_read_the_clock(self) -> None:
+        rng = random.Random(20261206)
+        grammar = _ClockGrammar(rng)
+        conn = self._conn()
+        try:
+            reads = 0
+            for i in range(self.CASES):
+                expr = grammar.expr()
+                tables, operand, with_ = _CLOCK_ROUTES[i % len(_CLOCK_ROUTES)]
+                call = _CLOCK_CALLS[(i // len(_CLOCK_ROUTES) + i) % len(_CLOCK_CALLS)]
+                head = with_.format(e=expr)
+
+                def query(a: str) -> str:
+                    return f"{head}SELECT t.id, {call.format(a=a)} AS r FROM {tables.format(e=expr)}"
+
+                def oracle(a: str) -> str:
+                    oracle_call = _CLOCK_ORACLE_CALL
+                    return (
+                        f"{head}SELECT ({oracle_call.format(a=a)} IS {oracle_call.format(a=chr(39) + 'now' + chr(39))}) "
+                        f"FROM {tables.format(e=expr)}"
+                    )
+
+                try:
+                    truth = any(row[0] for row in conn.execute(oracle(operand)))
+                    conn.execute(query(operand)).fetchall()  # a view the engine rejects is not a case
+                except sqlite3.Error:
+                    continue
+                reads += truth
+                with self.subTest(sql=query(operand), reads_clock=truth):
+                    refused = _sqlite_refusal(conn, f"mv_{i}", query(operand))
+                    if truth:
+                        self.assertEqual(refused, "NONDETERMINISTIC_EXPR")
+                    else:
+                        self.assertIsNone(refused)
+                        self.assertEqual(_sqlite_rows(conn, f"SELECT * FROM mv_{i}"), _sqlite_rows(conn, query(operand)))
+            self.assertGreater(reads, 15, "the grammar must reach clock reads")
+            self.assertLess(reads, self.CASES - 40, "the grammar must reach values that never read the clock")
+        finally:
+            conn.close()
+
+    def test_modifiers_are_refused_exactly_when_they_read_the_time_zone(self) -> None:
+        rng = random.Random(20261207)
+        grammar = _ClockGrammar(rng)
+        conn = self._conn()
+        try:
+            zoned = 0
+            for i in range(self.CASES):
+                modifier = grammar.expr()
+                sql = f"SELECT t.id, datetime('2024-01-01 10:00:00', {modifier}) AS r FROM t"
+                try:
+                    with _time_zone("Etc/GMT-5"):
+                        east = _sqlite_rows(conn, sql)
+                    with _time_zone("Etc/GMT+3"):
+                        west = _sqlite_rows(conn, sql)
+                except sqlite3.Error:
+                    continue
+                truth = east != west
+                zoned += truth
+                with self.subTest(sql=sql, reads_time_zone=truth):
+                    refused = _sqlite_refusal(conn, f"mv_{i}", sql)
+                    if truth:
+                        self.assertEqual(refused, "NONDETERMINISTIC_EXPR")
+                    else:
+                        self.assertIsNone(refused)
+                        self.assertEqual(_sqlite_rows(conn, f"SELECT * FROM mv_{i}"), _sqlite_rows(conn, sql))
+            self.assertGreater(zoned, 8, "the grammar must reach time-zone modifiers")
+        finally:
+            conn.close()
+
+
+class SqliteStoredClockKeywordTests(unittest.TestCase):
+    """A time value or modifier read from stored data reads the clock when a row
+    holds a keyword. Whether some storable value does is asked of the engine
+    (insert the keyword, read the live view twice): the view is refused exactly
+    then, with its own code, and accepting that code keeps the view."""
+
+    SOURCES = (
+        ("plain", "t.c"), ("padded", "t.c || ' '"), ("numeric", "t.c + 0"), ("cast_int", "CAST(t.c AS INTEGER)"),
+        ("cast_text", "CAST(t.c AS TEXT)"), ("lower", "lower(t.c)"), ("coalesce", "coalesce(t.c, 0)"),
+        ("case", "CASE WHEN t.c IS NULL THEN 0 ELSE t.c END"), ("abs", "abs(t.c)"), ("substr", "substr(t.c, 1, 3)"),
+        ("neg", "-t.c"), ("literal_suffix", "t.c || 'x'"), ("literal_prefix", "'x' || t.c"),
+        ("derived", "d.k"), ("values", "v.k"), ("cte", "w.k"),
+    )
+    TABLES = {
+        "text": "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT)",
+        "integer": "CREATE TABLE t (id INTEGER PRIMARY KEY, c INTEGER)",
+        "untyped": "CREATE TABLE t (id INTEGER PRIMARY KEY, c)",
+        "strict_integer": "CREATE TABLE t (id INTEGER PRIMARY KEY, c INTEGER) STRICT",
+        "strict_real": "CREATE TABLE t (id INTEGER PRIMARY KEY, c REAL) STRICT",
+        "strict_text": "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT) STRICT",
+        "strict_any": "CREATE TABLE t (id INTEGER PRIMARY KEY, c ANY) STRICT",
+    }
+    KEYWORDS = ("now", "NOW", "subsec", "SubSecond", "localtime", "UTC")
+    SHAPES = (
+        ("value", "SELECT t.id, strftime('%Y-%m-%d %H:%M:%f', {x}) AS r FROM {frm}"),
+        ("modifier", "SELECT t.id, datetime('2024-01-01 10:00:00', {x}) AS r FROM {frm}"),
+    )
+
+    @staticmethod
+    def _from(source: str) -> Tuple[str, str]:
+        """The CTE prefix and FROM clause that make ``source`` readable."""
+        if source.startswith("d."):
+            return "", "t, (SELECT c AS k FROM t) AS d"
+        if source.startswith("v."):
+            return "WITH v(k) AS (SELECT c FROM t) ", "t, v"
+        if source.startswith("w."):
+            return "WITH w AS (SELECT c AS k FROM t) ", "t, w"
+        return "", "t"
+
+    def test_refused_exactly_when_the_data_can_name_the_clock(self) -> None:
+        refused_count = accepted_count = 0
+        for table, ddl in self.TABLES.items():
+            for shape, template in self.SHAPES:
+                for name, source in self.SOURCES:
+                    with_, frm = self._from(source)
+                    sql = with_ + template.format(x=source, frm=frm)
+                    conn = sqlite3.connect(":memory:")
+                    try:
+                        conn.execute(ddl)
+                        conn.execute("INSERT INTO t VALUES (1, 0), (2, 5), (3, NULL)")
+                        with contextlib.suppress(sqlite3.IntegrityError):  # a STRICT numeric column refuses text
+                            conn.execute("INSERT INTO t VALUES (5, '2024-01-01')")
+                        conn.commit()
+                        truth = self._data_reads_clock(conn, sql)
+                        with self.subTest(table=table, shape=shape, source=name, reads_clock=truth):
+                            code = _sqlite_refusal(conn, "mv", sql)
+                            if truth:
+                                refused_count += 1
+                                self.assertEqual(code, "SQLITE_DATA_DEPENDENT_CLOCK")
+                                self.assertIsNone(_sqlite_refusal(conn, "mv_ok", sql, ["SQLITE_DATA_DEPENDENT_CLOCK"]))
+                            else:
+                                accepted_count += 1
+                                self.assertIsNone(code)
+                                conn.execute("INSERT INTO t VALUES (4, 5)")
+                                conn.execute("UPDATE t SET c = 7 WHERE id = 1")
+                                conn.commit()
+                                self.assertEqual(_sqlite_rows(conn, "SELECT * FROM mv"), _sqlite_rows(conn, sql))
+                    finally:
+                        conn.close()
+        self.assertGreater(refused_count, 40)
+        self.assertGreater(accepted_count, 40)
+
+    def _data_reads_clock(self, conn: sqlite3.Connection, sql: str) -> bool:
+        """Whether some value the column can store makes the live view change between two reads, a few
+        milliseconds and one time zone apart: store each keyword (a STRICT numeric column refuses it)."""
+        for keyword in self.KEYWORDS:
+            try:
+                conn.execute("INSERT INTO t VALUES (99, ?)", (keyword,))
+            except sqlite3.Error:
+                conn.rollback()
+                continue
+            try:
+                with _time_zone("Etc/GMT-5"):
+                    first = _sqlite_rows(conn, sql)
+                time.sleep(0.005)
+                with _time_zone("Etc/GMT+3"):
+                    second = _sqlite_rows(conn, sql)
+                if first != second:
+                    return True
+            finally:
+                conn.execute("DELETE FROM t WHERE id = 99")
+                conn.commit()
+        return False
 
 
 class _NoFunctionListCursor(sqlite3.Cursor):
@@ -595,6 +879,7 @@ class MysqlTests(unittest.TestCase):
         if getattr(self, "trust_before", None) is not None:
             cur.execute(f"SET GLOBAL log_bin_trust_function_creators = {int(self.trust_before)}")
         cur.execute(f"DROP USER IF EXISTS '{self.database}'@'%'")
+        cur.execute(f"DROP DATABASE IF EXISTS {self.database}_o")
         cur.execute(f"DROP DATABASE IF EXISTS {self.database}")
         self.conn.commit()
         self.conn.close()
@@ -615,6 +900,233 @@ class MysqlTests(unittest.TestCase):
         mgr = MaterializedViewManager(self.conn, ignore_limitations=True)
         _drive(self, "mariadb" if self.mariadb else "mysql", self.conn, mgr.register_view, views)
         self._restricted_user()
+
+    # --- session- and clock-dependent expressions --------------------------------
+
+    # Arguments tried, in order, until the server accepts a call of a built-in.
+    _PROBE_ARGUMENTS = (
+        "", "1", "'2024-01-01 10:00:00'", "1, 1", "'a'", "'2024-01-01 10:00:00', 1", "'a', 1", "1, 1, 1", "'a', 'b', 'c'",
+    )
+    # Built-ins the probes cannot show varying, though they are not stable.
+    _UNOBSERVED = {
+        "UTC_DATE": "the clock, which a probe sees change only at midnight UTC",
+        "CURRENT_ROLE": "NULL for an account with no active role",
+        "AES_DECRYPT": "NULL unless given a ciphertext, which is when block_encryption_mode shows",
+        "IS_FREE_LOCK": "answers from the locks other sessions hold",
+        "IS_USED_LOCK": "answers from the locks other sessions hold",
+        "RELEASE_LOCK": "answers from the locks the session holds",
+        "PS_THREAD_ID": "maps a connection id through the server's thread table",
+    }
+
+    def _observe_varying_builtins(self) -> Tuple[dict, dict]:
+        """For every built-in of the engines' catalogs: the arguments the server accepts and whether its value
+        differs between two sessions (user, database, time zone, locale, encryption mode, last statement) or
+        between two reads a moment apart. The oracle is the live server."""
+        from concurrent.futures import ThreadPoolExecutor
+        from urllib.parse import urlparse
+
+        import pymysql
+
+        from matview.builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
+
+        cur = self.conn.cursor()
+        user = self.database
+        cur.execute(f"CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'")
+        cur.execute(f"CREATE DATABASE {self.database}_o")
+        cur.execute(f"GRANT ALL ON {self.database}_o.* TO '{user}'@'%'")
+        cur.execute(f"GRANT ALL ON {self.database}.* TO '{user}'@'%'")
+        cur.execute(f"CREATE TABLE {self.database}_o.probe_rows (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        self.conn.commit()
+        p = urlparse(os.environ["MYSQL_DSN"])
+        skipped = {"SLEEP", "BENCHMARK", "GET_LOCK", "LOAD_FILE", "RELEASE_ALL_LOCKS", "MASTER_POS_WAIT", "MASTER_GTID_WAIT",
+                   "WAIT_FOR_EXECUTED_GTID_SET", "SOURCE_POS_WAIT", "SETVAL", "NEXTVAL", "LASTVAL"}  # blocking or sequence calls
+        names = sorted(MYSQL_BUILTIN_SCALAR_FUNCTIONS - skipped)
+
+        def connect(account: str, password: str, database: str) -> Any:
+            return pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=account, password=password,
+                                   database=database, autocommit=True)
+
+        def observe(chunk: Sequence[str]) -> Tuple[dict, dict]:
+            """One session as the account the test runs as, one as another account on another database."""
+            mine = connect(p.username or "root", p.password or "", self.database)
+            other = connect(user, "pw", f"{self.database}_o")
+            try:
+                mc, oc = mine.cursor(), other.cursor()
+                mc.execute("SET time_zone = '+00:00'")
+                for setting in (
+                    "time_zone = '+10:00'", "lc_time_names = 'de_DE'", "block_encryption_mode = 'aes-256-ecb'",
+                    "div_precision_increment = 10",
+                ):
+                    oc.execute(f"SET {setting}")
+                calls: dict = {}
+                first: dict = {}
+                for name in chunk:
+                    for args in self._PROBE_ARGUMENTS:
+                        try:
+                            mc.execute(f"SELECT {name}({args})")
+                            first[name] = repr(mc.fetchall())
+                            calls[name] = args
+                            break
+                        except pymysql.err.MySQLError:
+                            continue
+                time.sleep(1.1)
+                varying = {}
+                for name, args in calls.items():
+                    mc.execute(f"SELECT {name}({args})")
+                    reads = [repr(mc.fetchall())]
+                    for preamble in ("INSERT INTO probe_rows (v) VALUES (1), (2), (3)", "SELECT SQL_CALC_FOUND_ROWS * FROM probe_rows LIMIT 1"):
+                        oc.execute(preamble)
+                        oc.fetchall()
+                        oc.execute(f"SELECT {name}({args})")
+                        reads.append(repr(oc.fetchall()))
+                    if any(r != first[name] for r in reads):
+                        varying[name] = args
+                return calls, varying
+            finally:
+                mine.close()
+                other.close()
+
+        workers = 6
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parts = list(pool.map(observe, [names[i::workers] for i in range(workers)]))
+        calls: dict = {}
+        varying: dict = {}
+        for c, v in parts:
+            calls.update(c)
+            varying.update(v)
+        return calls, varying
+
+    def test_builtin_functions_are_refused_exactly_when_their_value_varies(self) -> None:
+        from matview.engines import Dialect
+        from matview.nondeterminism import first_nondeterministic_use
+
+        calls, varying = self._observe_varying_builtins()
+        flagged = {
+            name for name, args in calls.items() if first_nondeterministic_use(f"SELECT {name}({args}) FROM t", Dialect.MYSQL)
+        }
+        self.assertGreater(len(calls), 150, "the probes must reach the catalog")
+        self.assertGreater(len(varying), 20)
+        self.assertEqual(sorted(set(varying) - flagged), [], "built-ins whose value varies, accepted")
+        self.assertEqual(sorted(flagged - set(varying) - set(self._UNOBSERVED)), [], "stable built-ins, refused")
+
+    # Calls by what they depend on, and the ways the planner meets them.
+    _CALLS = {
+        "clock": (
+            "NOW()", "NOW(6)", "now()", "SYSDATE()", "CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP()", "CURRENT_TIMESTAMP(3)", "CURDATE()",
+            "CURRENT_DATE", "CURTIME()", "CURRENT_TIME", "UTC_TIMESTAMP()", "UTC_DATE", "UTC_DATE()", "UTC_TIME", "LOCALTIME",
+            "LOCALTIME()", "LOCALTIMESTAMP", "LOCALTIMESTAMP(6)", "UNIX_TIMESTAMP()", "`now`()",
+        ),
+        "random": ("RAND()", "RAND(3)", "UUID()", "UUID_SHORT()", "RANDOM_BYTES(4)"),
+        "connection": (
+            "LAST_INSERT_ID()", "LAST_INSERT_ID(5)", "ROW_COUNT()", "FOUND_ROWS()", "CONNECTION_ID()", "DATABASE()", "SCHEMA()",
+            "USER()", "CURRENT_USER", "CURRENT_USER()", "SESSION_USER()", "SYSTEM_USER()", "IS_USED_LOCK('a')", "IS_FREE_LOCK('a')",
+            "GET_LOCK('a', 0)", "RELEASE_LOCK('a')", "SLEEP(0)", "BENCHMARK(1, 1)",
+        ),
+        "variable": (
+            "@x", "@@sql_mode", "@@session.time_zone", "@@global.max_connections", "@@version", "(@x := 1)", "@`odd name`",
+        ),
+        "time_zone": ("FROM_UNIXTIME(t.v)", "FROM_UNIXTIME(t.v, '%Y')", "UNIX_TIMESTAMP('2024-01-01 10:00:00')", "UNIX_TIMESTAMP(t.v)"),
+    }
+    _WRAPPERS = (
+        "{c}", "({c})", "COALESCE({c}, 0)", "CAST({c} AS CHAR)", "CONCAT('a', {c})", "IF(t.v > 0, {c}, 1)", "(SELECT {c})",
+        "{c} IS NULL", "-({c})", "CASE WHEN t.v > 0 THEN {c} END", "JSON_ARRAY({c})", "GREATEST({c}, 0)",
+    )
+    _POSITIONS = (
+        "SELECT t.id, {e} AS a FROM t",
+        "SELECT t.id FROM t WHERE {e} IS NOT NULL",
+        "SELECT t.g, COUNT(*) AS n FROM t GROUP BY t.g HAVING MAX({e}) IS NOT NULL",
+        "SELECT t.g, MAX({e}) AS m FROM t GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t GROUP BY t.g ORDER BY {e}, t.g LIMIT 2",
+        "SELECT t.id FROM t JOIN t AS u ON u.id = t.id AND {e} IS NOT NULL",
+        "SELECT t.id, (SELECT MAX({e}) FROM t AS u WHERE u.id <= t.id) AS a FROM t",
+        "WITH c AS (SELECT t.id, {e} AS a FROM t) SELECT * FROM c",
+        "SELECT d.id FROM (SELECT t.id, {e} AS a FROM t) AS d",
+        "SELECT t.id FROM t UNION ALL SELECT {e} FROM t",
+        "SELECT t.id, ROW_NUMBER() OVER (ORDER BY {e}) AS r FROM t",
+        "SELECT t.id, SUM(t.v) OVER (PARTITION BY {e}) AS r FROM t",
+    )
+
+    def test_session_and_clock_dependent_expressions_are_refused_everywhere(self) -> None:
+        from matview import generate_materialized_view
+
+        rng = random.Random(20261206)
+        decks: dict = {}
+
+        def deal(key: str, options: Sequence[str]) -> str:
+            if not decks.get(key):
+                decks[key] = rng.sample(list(options), len(options))
+            return decks[key].pop()
+
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT);"
+        dialect = "mariadb:11.8" if self.mariadb else "mysql:8.4"
+        reached: set = set()
+        cases: List[Tuple[str, str]] = []  # (expression kind, view)
+        for kind, calls in self._CALLS.items():
+            for call in calls:  # every call, each in a dealt wrapper and position
+                wrapper, position = deal("wrapper", self._WRAPPERS), deal("position", self._POSITIONS)
+                reached |= {kind, wrapper, position}
+                cases.append((call, position.format(e=wrapper.format(c=call))))
+        # Every wrapper and position meets every kind of call.
+        for position in self._POSITIONS:
+            for wrapper in self._WRAPPERS:
+                kind = deal("kind", list(self._CALLS))
+                call = deal(f"call:{kind}", self._CALLS[kind])
+                cases.append((call, position.format(e=wrapper.format(c=call))))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for call, sql in cases:
+                with self.subTest(sql=sql):
+                    with self.assertRaises(EngineLimitationError) as refused:
+                        generate_materialized_view(schema, f"CREATE VIEW nd AS {sql}", dialect=dialect)
+                    self.assertIn("NONDETERMINISTIC_EXPR", {lim.code for lim in refused.exception.limitations})
+            # The registration path refuses the same way, before it creates anything.
+            mgr = MaterializedViewManager(self.conn)
+            for i, position in enumerate(self._POSITIONS):
+                sql = position.format(e=self._WRAPPERS[i].format(c=self._CALLS["clock"][i]))
+                with self.subTest(registered=sql):
+                    with self.assertRaises(EngineLimitationError) as refused:
+                        mgr.register_view(f"CREATE VIEW nd_{i} AS {sql}")
+                    self.conn.rollback()
+                    self.assertIn("NONDETERMINISTIC_EXPR", {lim.code for lim in refused.exception.limitations})
+        cur = self.conn.cursor()
+        cur.execute("SHOW TRIGGERS")
+        self.assertEqual(cur.fetchall(), ())
+        self.assertGreaterEqual(len(reached), len(self._CALLS) + len(self._WRAPPERS) + len(self._POSITIONS))
+
+    def test_remedies_register_and_match_across_sessions(self) -> None:
+        """The advice the refusals give: store the writer's value in a column, or compute in UTC."""
+        from urllib.parse import urlparse
+
+        import pymysql
+
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE ev (id INT PRIMARY KEY, at DATETIME, tag VARCHAR(40), secs BIGINT)")
+        self.conn.commit()
+        sql = (
+            "SELECT id, at, tag, CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL secs SECOND) AS DATETIME) AS utc FROM ev"
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            MaterializedViewManager(self.conn, ignore_limitations=True).register_view(f"CREATE VIEW ev_mv AS {sql}")
+        p = urlparse(os.environ["MYSQL_DSN"])
+        writer = pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=p.username or "root",
+                                 password=p.password or "", database=self.database, autocommit=True)
+        try:
+            wc = writer.cursor()
+            wc.execute("SET time_zone = '+10:00'")
+            wc.execute("INSERT INTO ev VALUES (1, NOW(), CONNECTION_ID(), 86400), (2, UTC_TIMESTAMP(), USER(), 0)")
+            cur.execute("SET time_zone = '-07:00'")
+            wc.execute("SET time_zone = '+01:00'")
+            wc.execute("UPDATE ev SET secs = secs + 3600 WHERE id = 1")
+            for _ in range(2):
+                cur.execute("SELECT * FROM ev_mv ORDER BY id")
+                stored = cur.fetchall()
+                cur.execute(f"{sql} ORDER BY id")
+                self.assertEqual(stored, cur.fetchall())
+                cur.execute("SET time_zone = '+00:00'")
+        finally:
+            writer.close()
+            cur.execute("SET time_zone = DEFAULT")
 
     def _restricted_user(self) -> None:
         """A user with only GRANT ALL ON <db>.* cannot read the server-wide
