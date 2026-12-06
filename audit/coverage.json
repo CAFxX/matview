@@ -327,6 +327,14 @@
       "conclusion": "failure",
       "campaign": "scale 3; MySQL 8.4 seed 1337 scenario 1; shard 1",
       "finding": "Existing TODO at current master lines 104-106 concerns server-typed results over set-operation-derived columns. The failure was a compile-time refusal to prove types for SUM/MIN/MAX over derived set-operation expressions, not a demonstrated live-view mismatch. The current master SHA was not replayed; keep unresolved."
+    },
+    {
+      "id": "audit-pr-408",
+      "url": "https://github.com/CAFxX/matview/pull/408",
+      "commit": "f7b576a862c05179b638a241e0c0f9d85a21eadb",
+      "event": "pull_request",
+      "conclusion": "pending-no-check-runs",
+      "evidence": "After marking PR ready, GitHub API reported zero status/check runs for this head. The audit-corpus smoke test was added to the SQLite CI task list, but its PR execution is not yet observed."
     }
   ],
   "coverage_gaps": [
@@ -353,6 +361,12 @@
       "status": "open",
       "area": "seed execution",
       "detail": "The new derived UNION ALL grouped SUM workload is planned only. No parser, compiler, native, differential or plan evidence recorded."
+    },
+    {
+      "id": "G-2026-12-07-05",
+      "status": "open",
+      "area": "audit PR CI",
+      "detail": "PR #408 head f7b576a has no check/status runs yet. The newly wired corpus test must be observed passing before the audit artifact is considered CI-validated."
     }
   ]
 }
