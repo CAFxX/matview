@@ -1797,6 +1797,7 @@ class Tier1ZSetMixin(MixinHost):
                 mode="pk_range_fold",
                 pk_column=wm_pk_col,
                 chunk_sql_templates=[chunk_upsert_sql],
+                base_table_sql=self._q_source(self.view.base_table),
             )
         else:
             inc_spec = IncrementalBackfillSpec(

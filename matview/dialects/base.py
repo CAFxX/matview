@@ -644,12 +644,19 @@ class DialectBaseMixin(MixinHost):
     def _q_source(self, table: str) -> str:
         """``table``, a base table the view reads, quoted for relation position
         (``FROM``/``JOIN``): on PostgreSQL schema-qualified with the schema it
-        resolved in at registration, so generated code reads the table the view
-        read whatever is created later in an earlier schema of the search_path
-        (see `name_binding`)."""
+        resolved in at registration, preserving exact catalog case so mixed-case
+        table names (e.g. ``"Tab"``) are not folded to lowercase (see `name_binding`)."""
         ts = self.schemas.get(table) or self._schemas_lower.get(table.lower())
-        if self.dialect == Dialect.POSTGRES and ts is not None and ts.db_schema:
-            return '"' + ts.db_schema.replace('"', '""') + '".' + self._q(table)
+        if self.dialect == Dialect.POSTGRES and ts is not None:
+            canon = ts.name
+            q_tbl = (
+                '"' + canon.replace('"', '""') + '"'
+                if (canon != canon.lower() or canon != canon.strip())
+                else self._q(canon)
+            )
+            if ts.db_schema:
+                return '"' + ts.db_schema.replace('"', '""') + '".' + q_tbl
+            return q_tbl
         return self._q(table)
 
     def _q(self, ident: str) -> str:

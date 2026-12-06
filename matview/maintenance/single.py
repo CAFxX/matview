@@ -2214,6 +2214,7 @@ class Tier1SingleMixin(MixinHost):
                 mode="pk_range_fold",
                 pk_column=pk_col,
                 chunk_sql_templates=chunk_templates_pk,
+                base_table_sql=self._q_source(self.view.base_table),
             )
         elif grp_exprs and not (use_pg_nnd or self._pg_group_keys_have_nondet_collation(grp_exprs)):
             if GROUP_KEY_PLACEHOLDERS in (self.view.raw_select_sql or ""):

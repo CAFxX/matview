@@ -335,6 +335,7 @@ class IncrementalBackfillSpec:
     distinct_group_query: Optional[str] = None
     group_insert_template: Optional[str] = None
     offset_insert_template: Optional[str] = None
+    base_table_sql: Optional[str] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "chunk_sql_templates", tuple(self.chunk_sql_templates))
