@@ -1277,18 +1277,19 @@ class DialectBaseMixin(MixinHost):
             kind = node.__class__.__name__
             if kind == "Column":
                 col_key = ((node.table or "").lower(), (node.name or "").lower())
-                # A multi-branch set-operation column: its common type.
-                setop_def = self._lookup_source_col_def(node.sql())
-                if setop_def is not None:
-                    return self._numeric_precision_scale_from_type(setop_def.data_type)
-                if not skip_cte_resolution and col_key not in seen_cols:
-                    cte_expression = self._resolve_cte_column_expression(node)
-                    if cte_expression is not None:
-                        return infer(
-                            cte_expression,
-                            seen_cols=seen_cols | {col_key},
-                            depth=depth + 1,
-                        )
+                if not skip_cte_resolution:
+                    # A multi-branch set-operation column: its common type.
+                    setop_def = self._lookup_source_col_def(node.sql())
+                    if setop_def is not None:
+                        return self._numeric_precision_scale_from_type(setop_def.data_type)
+                    if col_key not in seen_cols:
+                        cte_expression = self._resolve_cte_column_expression(node)
+                        if cte_expression is not None:
+                            return infer(
+                                cte_expression,
+                                seen_cols=seen_cols | {col_key},
+                                depth=depth + 1,
+                            )
                 column = self._lookup_col_def(node.sql())
                 if column:
                     return self._numeric_precision_scale_from_type(column.data_type)

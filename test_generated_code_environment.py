@@ -2006,13 +2006,11 @@ class TestWithCteSourceScopingOffline(unittest.TestCase):
 
         # Float audit must NOT let later CTE `u` (INT) override ScopeResolver's
         # real table `u` (DOUBLE PRECISION): SUM(v) over non-PK group must be refused.
-        from matview.engines import EngineLimitationError
-
         schema_flt = (
             "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
             "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, v DOUBLE PRECISION NOT NULL);"
         )
-        with self.assertRaises(EngineLimitationError):
+        with self.assertRaises(UnsupportedMaterializedViewError):
             generate_materialized_view(
                 schema_flt,
                 "CREATE VIEW v_flt_shadow AS "
