@@ -757,7 +757,6 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING AVG(x.g) NOT IN (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id = x.id GROUP BY x.w HAVING SUM(u.g) IN (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MAX(x.g) IN (SELECT v.g FROM v)", True),
-    # Never NULL, and not a COUNT of the equality family: maintained outside a HAVING too.
     # Evaluated over input rows, or never NULL: maintained.
     ("SELECT x.w, COUNT(CASE WHEN COALESCE(x.g, 0) IN (SELECT v.g FROM v) THEN 1 END) AS s FROM x GROUP BY x.w", False),
     ("SELECT x.w, 1 IN (SELECT v.g FROM v) AS f, COUNT(*) AS n FROM x GROUP BY x.w", False),
@@ -824,8 +823,7 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MIN(x.g) <> ALL (SELECT v.g FROM v)", True),
     ("SELECT x.w, COUNT(x.g) = ANY (SELECT v.g FROM v) AS f FROM x GROUP BY x.w", True),
     ("SELECT COALESCE(MAX(x.g), 0) < ALL (SELECT v.g FROM v) AS f FROM x", True),
-    ("SELECT x.w, COUNT(*) > ALL (SELECT v.g FROM v) AS f, COUNT(DISTINCT x.g) IN (SELECT v.g FROM v) AS h "
-     "FROM x GROUP BY x.w", False),
+    ("SELECT x.w, COUNT(*) > ALL (SELECT v.g FROM v) AS f FROM x GROUP BY x.w", True),
     ("SELECT x.id FROM x WHERE (SELECT MAX(u.g) FROM u) = ANY (SELECT v.g FROM v) OR x.w = 1", False),
     # The parenthesized remedies for operands MariaDB binds differently than the parser.
     ("SELECT x.id, (x.g BETWEEN 0 AND 3) IN (SELECT v.g FROM v) AS f, x.g BETWEEN 0 AND (3 IN (SELECT v.g FROM v)) AS h, "
@@ -851,7 +849,7 @@ def _mariadb_refuses_aggregate_lhs(context: str, lhs: str, operator: str) -> boo
     """Whether MariaDB refuses ``lhs operator (subquery)`` in a generated aggregated
     context: its live answer is wrong for IN/= ANY/<> ALL over a COUNT, MIN or MAX,
     and for any predicate over a MIN or MAX without GROUP BY; a cached trigger
-    statement keeps a NULL window or aggregate result, except in a HAVING."""
+    statement keeps results of a window or aggregate, except in a HAVING."""
     extremes = "MAX(" in lhs or "MIN(" in lhs
     counted = "COUNT(" in lhs
     equality = operator in ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL")
@@ -859,7 +857,7 @@ def _mariadb_refuses_aggregate_lhs(context: str, lhs: str, operator: str) -> boo
         return True
     if context == "global" and extremes:
         return True
-    return context != "having" and any(call in lhs for call in ("MAX(", "MIN(", "SUM("))
+    return context != "having" and any(call in lhs for call in ("MAX(", "MIN(", "SUM(", "COUNT("))
 
 
 def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[str, bool]], Set[str]]:
@@ -1181,7 +1179,9 @@ class MembershipPredicateTests(unittest.TestCase):
             f"COUNT(*) IN {subquery}": "derived table",
             f"MAX(x.g) NOT IN {subquery}": "derived table",
             f"MIN(x.g) > ALL {subquery}": "derived table",  # no GROUP BY: read from an index
-            f"SUM(x.g) IN {subquery}": "derived table",  # may be NULL, outside a HAVING
+            f"SUM(x.g) IN {subquery}": "derived table",  # outside a HAVING
+            f"COUNT(*) > ALL {subquery}": "derived table",
+            f"COUNT(DISTINCT x.g) IN {subquery}": "derived table",
             f"JSON_ARRAYAGG(x.g) IN {subquery}": "derived table",
             f"(SELECT SUM(x.g)) IN {subquery}": "derived table",
             nested: "nested more than 6 deep",
@@ -1198,8 +1198,6 @@ class MembershipPredicateTests(unittest.TestCase):
                 generate(item)
         for item in (
             f"(SELECT MAX(v.g) FROM v WHERE v.id = x.id) IN {subquery}",  # correlated, with its own aggregate
-            f"COUNT(*) > ALL {subquery}",
-            f"COUNT(DISTINCT x.g) IN {subquery}",
             f"x.g = x.id IN {subquery}",
             f"x.g < x.id = ANY {subquery}",
             f"x.g LIKE '1' IN {subquery}",
