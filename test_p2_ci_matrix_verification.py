@@ -931,7 +931,7 @@ GATE_JOB_TIMEOUT_MAX = 25
 # jobs ran at 23.7-25 min and were cancelled at 25 after the group-key collation
 # change; lower back to the budget once the slowdown is removed and headroom proven.
 GATE_JOB_TIMEOUT_EXCEPTIONS = {"mysql-compat": 40}
-DEFERRED_JOB_TIMEOUT_MAX = {"python-deferred": 60, "compatibility-sweep": 60, "dependency-minimum": 60,
+DEFERRED_JOB_TIMEOUT_MAX = {"python-deferred": 30, "compatibility-sweep": 30, "dependency-minimum": 30,
                             "fuzz-stress": 90}
 DEFERRED_REPORTED_JOBS = {"python-deferred", "compatibility-sweep", "dependency-minimum", "fuzz-stress",
                           "deferred-success"}
@@ -1918,11 +1918,58 @@ def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
     return errors
 
 
+# ci-deferred.yml jobs that run the whole of test_matview_sync.py. One serial process
+# ran 182 suites in 28-60 minutes depending on the runner (2026-12-03 to 12-06) and
+# the slowest cell hit its timeout, so they run as shards in a pool, as the gate does.
+DEFERRED_FULL_SUITE_JOBS = ("python-deferred", "compatibility-sweep", "dependency-minimum")
+
+
+def deferred_unpooled_suite_errors(workflow: Dict[str, Any]) -> List[str]:
+    """Every full-suite job of the deferred sweep runs test_matview_sync.py as shards in one pool.
+
+    That the shards partition the suites exactly is ``matview_sync_partition_errors``'s check;
+    here a call without ``--suites``, or one outside ``scripts/ci_parallel.py``, is an error.
+    """
+    errors: List[str] = []
+    jobs = workflow.get("jobs") or {}
+    for jid in DEFERRED_FULL_SUITE_JOBS:
+        runs = [str(s.get("run") or "") for s in (jobs.get(jid) or {}).get("steps") or []]
+        suite_runs = [r for r in runs if "test_matview_sync.py" in r]
+        if not suite_runs:
+            errors.append(f"{jid}: no step runs test_matview_sync.py")
+        for run in suite_runs:
+            if "scripts/ci_parallel.py" not in run:
+                errors.append(f"{jid}: test_matview_sync.py must run through scripts/ci_parallel.py")
+            for call in re.findall(r"test_matview_sync\.py((?: --[\w-]+(?: [^\s\"\\]+)?)*)", run):
+                if "--suites" not in call:
+                    errors.append(f"{jid}: unsharded test_matview_sync.py call {call.strip()!r}")
+    return errors
+
+
 class TestMatviewSyncSharding(unittest.TestCase):
     """CI shards test_matview_sync.py across parallel processes: no suite lost or doubled."""
 
     def test_ci_shards_partition_every_suite(self) -> None:
         self.assertEqual(matview_sync_partition_errors(_all_workflows()["ci.yml"]), [])
+
+    def test_deferred_sweep_shards_partition_every_suite(self) -> None:
+        deferred = _all_workflows()["ci-deferred.yml"]
+        self.assertEqual(deferred_unpooled_suite_errors(deferred), [])
+        self.assertEqual(matview_sync_partition_errors(deferred), [])
+
+    def test_deferred_unpooled_check_detects_serial_and_unsharded_runs(self) -> None:
+        def wf(run: str) -> Dict[str, Any]:
+            return {"jobs": {jid: {"steps": [{"run": run}]} for jid in DEFERRED_FULL_SUITE_JOBS}}
+
+        pooled = 'python3 scripts/ci_parallel.py --jobs 4 --task "python3 test_matview_sync.py --suites 1-13,unit"'
+        self.assertEqual(deferred_unpooled_suite_errors(wf(pooled)), [])
+        self.assertEqual(len(deferred_unpooled_suite_errors(wf("python3 test_matview_sync.py"))),
+                         2 * len(DEFERRED_FULL_SUITE_JOBS))
+        self.assertTrue(any("through scripts/ci_parallel.py" in e for e in deferred_unpooled_suite_errors(
+            wf("python3 test_matview_sync.py --suites 1-13,unit"))))
+        self.assertTrue(any("unsharded" in e for e in deferred_unpooled_suite_errors(
+            wf(pooled + ' --task "python3 test_matview_sync.py"'))))
+        self.assertTrue(any("no step runs" in e for e in deferred_unpooled_suite_errors({"jobs": {}})))
 
     def test_partition_check_detects_missing_doubled_and_bad_seed_shards(self) -> None:
         def wf(*runs: str) -> Dict[str, Any]:
