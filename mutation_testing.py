@@ -685,8 +685,8 @@ MUTANTS = (
     Mutant(
         name="pg-star-over-setop-relation-accepted",
         source_path="matview/planner.py",
-        original="            if isinstance(star_ast, sqlglot_exp.Select) and any(\n                n is not None",
-        replacement="            if False and isinstance(star_ast, sqlglot_exp.Select) and any(\n                n is not None",
+        original="            if isinstance(star_ast, sqlglot_exp.Select):\n                star_quals: List[Optional[str]] = []",
+        replacement="            if False and isinstance(star_ast, sqlglot_exp.Select):\n                star_quals: List[Optional[str]] = []",
         target_test=(
             "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
             "test_postgres_array_scalar_inference_collation_and_unmodelled_arms_offline"

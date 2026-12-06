@@ -2157,9 +2157,10 @@ class PlannerMixin(MixinHost):
         # Do not unwrap a derived/CTE SELECT * into Tier 1 when the inner
         # projection exposes duplicate output column names (including duplicate
         # unaliased PostgreSQL function calls that sql_frontend renamed to col_k).
-        if any(
-            it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*")
-            for it in v.select_items
+        if isinstance(q_ast, sqlglot_exp.Select) and any(
+            isinstance(p, sqlglot_exp.Star)
+            or (isinstance(p, sqlglot_exp.Column) and isinstance(p.this, sqlglot_exp.Star))
+            for p in (q_ast.expressions or ())
         ):
             inner_names_seen: Set[str] = set()
             for cname, _ in inner_expanded:
@@ -3347,10 +3348,18 @@ class PlannerMixin(MixinHost):
         self._validate_user_indexes()
 
     def _exposed_view_columns(self) -> List[str]:
-        has_star = any(
-            it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*")
-            for it in self.view.select_items
-        )
+        has_star = False
+        if self.view.raw_select_sql:
+            try:
+                v_ast = parse_sql_ast(self.view.raw_select_sql.strip(), dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                v_ast = None
+            if isinstance(v_ast, sqlglot_exp.Select):
+                has_star = any(
+                    isinstance(p, sqlglot_exp.Star)
+                    or (isinstance(p, sqlglot_exp.Column) and isinstance(p.this, sqlglot_exp.Star))
+                    for p in (v_ast.expressions or ())
+                )
         if has_star:
             resolved = self._resolve_select_star_columns()
             if resolved:

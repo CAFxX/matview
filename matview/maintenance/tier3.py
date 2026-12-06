@@ -413,11 +413,16 @@ class Tier3Mixin(MixinHost):
                     known_tables=known_t,
                     dialect=self.dialect,
                 )
-                if any(it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*") for it in bs.select_items):
-                    try:
-                        b_ast = parse_sql_ast(b_clean, dialect=self.dialect)
-                    except SqlglotError:
-                        b_ast = None
+                try:
+                    b_ast = parse_sql_ast(b_clean, dialect=self.dialect)
+                except SqlglotError:
+                    b_ast = None
+                b_has_star = isinstance(b_ast, sqlglot_exp.Select) and any(
+                    isinstance(p, sqlglot_exp.Star)
+                    or (isinstance(p, sqlglot_exp.Column) and isinstance(p.this, sqlglot_exp.Star))
+                    for p in (b_ast.expressions or ())
+                )
+                if b_has_star:
                     ast_cols = (
                         self._resolve_select_star_columns(b_ast, top_ctes_so, set(), allow_unnamed=(bi > 0))
                         if b_ast is not None
@@ -467,10 +472,6 @@ class Tier3Mixin(MixinHost):
                 len(expanded_bs) == len(b_sqls)
                 and expanded_bs[0].select_items
                 and all(len(bs.select_items) == len(expanded_bs[0].select_items) for bs in expanded_bs)
-                and all(
-                    not any(it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*") for it in bs.select_items)
-                    for bs in expanded_bs
-                )
             ):
                 return expanded_bs, arm_tree
             return None

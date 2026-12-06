@@ -5673,9 +5673,12 @@ class TestTier3SelectStarExpansion(unittest.TestCase):
         for dial in (Dialect.POSTGRES, Dialect.MYSQL):
             for label, view_sql, exp_cols, exp_col_def in cases:
                 with self.subTest(dialect=dial.value, case=label):
-                    plan = generate_materialized_view(
-                        schema_ddl, view_sql, dialect=dial, ignore_limitations=True
-                    )
+                    try:
+                        plan = generate_materialized_view(
+                            schema_ddl, view_sql, dialect=dial, ignore_limitations=True
+                        )
+                    except UnsupportedMaterializedViewError as exc:
+                        self.fail(f"{dial.value}/{label} should compile: {exc}")
                     self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
                     for col in exp_cols:
                         self.assertRegex(
