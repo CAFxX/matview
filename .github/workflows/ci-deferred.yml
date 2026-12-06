@@ -14,14 +14,18 @@ name: CI — Deferred Compatibility Sweep
 #   per seed, 11 seeds), so the PostgreSQL jobs timed out. Each shard job runs
 #   one seed (owner budget: every job within 15 minutes).
 # - Full-suite jobs (python-deferred, compatibility-sweep, dependency-minimum)
-#   run test_matview_sync.py as a pool of shards (scripts/ci_parallel.py, one
-#   database per task, as the PR gate does): Suite 12 (the fuzzer, 8 seeds at
-#   scale 2) as four seed shards plus Suites 1, 2-8 and 9-11,13,unit. As a
-#   single serial process the suite took 28-60 min depending on the runner
-#   (MariaDB 13.0: 30 min on 2026-12-03, 47 min on 12-06, cancelled at the
-#   60 min timeout on 12-05 while still progressing, every suite ~2x slower),
-#   so the timeout was no safety margin. Emulated (transpiled) batches still run
-#   in every job: unlike the gate's live jobs this workflow does not skip them.
+#   run test_matview_sync.py split over 4 jobs per engine cell (matrix axis
+#   `part`, scripts/suite_parts.py): part i runs Suite 12 (the fuzzer, 8 seeds
+#   at scale 2) as seed shard i/4 plus a share of the other suites, through the
+#   scripts/ci_parallel.py pool (one database per task), so every job stays near
+#   the 15 min budget. As one serial process the suite took 28-60 min depending
+#   on the runner (MariaDB 13.0: 30 min on 2026-12-03, 47 min on 12-06,
+#   cancelled at the 60 min timeout on 12-05 while still progressing, every
+#   suite ~2x slower). A single job with a 4-task pool was tried and measured
+#   14-28 min (MariaDB 13.0 and Percona 8.4 exceeded the 20 min task timeout):
+#   the engine server and four test processes share 4 vCPUs. Emulated
+#   (transpiled) batches still run in every job: unlike the gate's live jobs
+#   this workflow does not skip them.
 # - Timeouts: 30 min for sweep jobs, 20 min for a scale-3 fuzz shard, 10 min
 #   for the bookkeeping jobs.
 #
@@ -96,13 +100,14 @@ env:
 
 jobs:
   python-deferred:
-    name: CPython ${{ matrix.python-version }} / SQLite
+    name: CPython ${{ matrix.python-version }} / SQLite / suite part ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.13", "3.14"]
+        part: [0, 1, 2, 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -125,16 +130,8 @@ jobs:
           path: ci-durations.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
-      - name: Run full test suite in parallel shards
-        run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 2/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 3/4" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+      - name: Run suite part ${{ matrix.part }}
+        run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
       - name: Save recorded task durations
         if: always()
         uses: actions/cache/save@v4
@@ -143,54 +140,66 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   compatibility-sweep:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.name }} / suite part ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        target: [sqlite3mc, sqlean, pg16, pg17, percona-pg18, mysql2610, mariadb114, mariadb130, percona84, percona97]
+        part: [0, 1, 2, 3]
         include:
           - name: "SQLite3 Multiple Ciphers"
+            target: sqlite3mc
             kind: sqlite
             sqlite-engine: sqlite3mc
             driver-package: apsw-sqlite3mc
           - name: "sqlean SQLite"
+            target: sqlean
             kind: sqlite
             sqlite-engine: sqlean
             driver-package: sqlean.py
           - name: "PostgreSQL 16"
+            target: pg16
             kind: postgres
             image: postgres:16
             expected-pg-major: "16"
           - name: "PostgreSQL 17"
+            target: pg17
             kind: postgres
             image: postgres:17
             expected-pg-major: "17"
           - name: "Percona PostgreSQL 18"
+            target: percona-pg18
             kind: postgres
             image: percona/percona-distribution-postgresql:18
             expected-pg-major: "18"
           - name: "MySQL 26.10 Innovation"
+            target: mysql2610
             kind: mysql
             image: mysql:26.10
             expected-product: "mysql"
             expected-version: "26.10"
           - name: "MariaDB 11.4 LTS"
+            target: mariadb114
             kind: mysql
             image: mariadb:11.4
             expected-product: "mariadb"
             expected-version: "11.4"
           - name: "MariaDB 13.0 Rolling"
+            target: mariadb130
             kind: mysql
             image: mariadb:13.0
             expected-product: "mariadb"
             expected-version: "13.0"
           - name: "Percona Server for MySQL 8.4"
+            target: percona84
             kind: mysql
             image: percona/percona-server:8.4
             expected-product: "percona"
             expected-version: "8.4"
           - name: "Percona Server for MySQL 9.7"
+            target: percona97
             kind: mysql
             image: percona/percona-server:9.7
             expected-product: "percona"
@@ -285,20 +294,12 @@ jobs:
           path: ci-durations.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
-      - name: Run full test suite in parallel shards (one database per task)
+      - name: Run suite part ${{ matrix.part }} (one database per task)
         env:
           POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
           MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
           SQLITE_COMPAT_ENGINE: ${{ matrix.sqlite-engine || '' }}
-        run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 2/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 3/4" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+        run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
       - name: Save recorded task durations
         if: always()
         uses: actions/cache/save@v4
@@ -307,18 +308,22 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   dependency-minimum:
-    name: Minimum declared dependencies / ${{ matrix.name }}
+    name: Minimum declared dependencies / ${{ matrix.name }} / suite part ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        target: [pg18, mysql97]
+        part: [0, 1, 2, 3]
         include:
           - name: "PostgreSQL 18"
+            target: pg18
             kind: postgres
             image: postgres:18
             expected-pg-major: "18"
           - name: "MySQL 9.7"
+            target: mysql97
             kind: mysql
             image: mysql:9.7
             expected-product: "mysql"
@@ -407,19 +412,11 @@ jobs:
           path: ci-durations.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
-      - name: Run full test suite with minimum dependencies in parallel shards (one database per task)
+      - name: Run suite part ${{ matrix.part }} with minimum dependencies (one database per task)
         env:
           POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
           MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
-        run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 2/4" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 3/4" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+        run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
       - name: Save recorded task durations
         if: always()
         uses: actions/cache/save@v4

@@ -1920,29 +1920,41 @@ def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
 
 # ci-deferred.yml jobs that run the whole of test_matview_sync.py. One serial process
 # ran 182 suites in 28-60 minutes depending on the runner (2026-12-03 to 12-06) and
-# the slowest cell hit its timeout, so they run as shards in a pool, as the gate does.
+# the slowest cell hit its timeout; a 4-task pool inside one job was still 14-28
+# minutes (the engine server and the tasks share 4 vCPUs). So each cell is split
+# over the matrix axis `part` (scripts/suite_parts.py), every part a small pool.
 DEFERRED_FULL_SUITE_JOBS = ("python-deferred", "compatibility-sweep", "dependency-minimum")
 
 
-def deferred_unpooled_suite_errors(workflow: Dict[str, Any]) -> List[str]:
-    """Every full-suite job of the deferred sweep runs test_matview_sync.py as shards in one pool.
+def _suite_parts() -> Any:
+    """The scripts/suite_parts.py module (scripts/ is not a package)."""
+    scripts = str(REPO_ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import suite_parts
+    return suite_parts
 
-    That the shards partition the suites exactly is ``matview_sync_partition_errors``'s check;
-    here a call without ``--suites``, or one outside ``scripts/ci_parallel.py``, is an error.
+
+def deferred_suite_part_errors(workflow: Dict[str, Any]) -> List[str]:
+    """Every full-suite job of the deferred sweep runs each suite part exactly once per cell.
+
+    The job's matrix has the axis ``part`` equal to 0..PART_COUNT-1 and exactly one step runs
+    ``scripts/suite_parts.py --part ${{ matrix.part }}``; no step calls test_matview_sync.py
+    itself (an unsplit call would run its suites in every part).
     """
+    part_count = _suite_parts().PART_COUNT
     errors: List[str] = []
     jobs = workflow.get("jobs") or {}
     for jid in DEFERRED_FULL_SUITE_JOBS:
-        runs = [str(s.get("run") or "") for s in (jobs.get(jid) or {}).get("steps") or []]
-        suite_runs = [r for r in runs if "test_matview_sync.py" in r]
-        if not suite_runs:
-            errors.append(f"{jid}: no step runs test_matview_sync.py")
-        for run in suite_runs:
-            if "scripts/ci_parallel.py" not in run:
-                errors.append(f"{jid}: test_matview_sync.py must run through scripts/ci_parallel.py")
-            for call in re.findall(r"test_matview_sync\.py((?: --[\w-]+(?: [^\s\"\\]+)?)*)", run):
-                if "--suites" not in call:
-                    errors.append(f"{jid}: unsharded test_matview_sync.py call {call.strip()!r}")
+        job = jobs.get(jid) or {}
+        parts = ((job.get("strategy") or {}).get("matrix") or {}).get("part")
+        if [str(p) for p in parts or []] != [str(i) for i in range(part_count)]:
+            errors.append(f"{jid}: matrix axis part is {parts!r}, not 0..{part_count - 1}")
+        runs = [str(s.get("run") or "") for s in job.get("steps") or []]
+        if any("test_matview_sync.py" in r for r in runs):
+            errors.append(f"{jid}: a step runs test_matview_sync.py itself instead of suite_parts.py")
+        if sum("scripts/suite_parts.py --part ${{ matrix.part }}" in r for r in runs) != 1:
+            errors.append(f"{jid}: exactly one step must run scripts/suite_parts.py --part ${{{{ matrix.part }}}}")
     return errors
 
 
@@ -1952,41 +1964,28 @@ class TestMatviewSyncSharding(unittest.TestCase):
     def test_ci_shards_partition_every_suite(self) -> None:
         self.assertEqual(matview_sync_partition_errors(_all_workflows()["ci.yml"]), [])
 
-    def test_deferred_sweep_shards_partition_every_suite(self) -> None:
-        deferred = _all_workflows()["ci-deferred.yml"]
-        self.assertEqual(deferred_unpooled_suite_errors(deferred), [])
-        self.assertEqual(matview_sync_partition_errors(deferred), [])
+    def test_deferred_sweep_parts_partition_every_suite(self) -> None:
+        PART_COUNT, part_tasks = _suite_parts().PART_COUNT, _suite_parts().part_tasks
+        self.assertEqual(deferred_suite_part_errors(_all_workflows()["ci-deferred.yml"]), [])
+        # One job's worth of tasks over all parts is the whole suite exactly once.
+        run = "ci_parallel.py " + " ".join(f'--task "{c}"' for i in range(PART_COUNT) for c in part_tasks(i))
+        self.assertEqual(matview_sync_partition_errors({"jobs": {"j": {"steps": [{"run": run}]}}}), [])
+        for bad in (-1, PART_COUNT):
+            with self.assertRaises(ValueError):
+                part_tasks(bad)
 
-    def test_deferred_unpooled_check_detects_serial_and_unsharded_runs(self) -> None:
-        def wf(run: str) -> Dict[str, Any]:
-            return {"jobs": {jid: {"steps": [{"run": run}]} for jid in DEFERRED_FULL_SUITE_JOBS}}
+    def test_deferred_part_check_detects_serial_calls_and_wrong_axes(self) -> None:
+        def wf(parts: List[int], run: str) -> Dict[str, Any]:
+            job = {"strategy": {"matrix": {"part": parts}}, "steps": [{"run": run}]}
+            return {"jobs": {jid: job for jid in DEFERRED_FULL_SUITE_JOBS}}
 
-        pooled = 'python3 scripts/ci_parallel.py --jobs 4 --task "python3 test_matview_sync.py --suites 1-13,unit"'
-        self.assertEqual(deferred_unpooled_suite_errors(wf(pooled)), [])
-        self.assertEqual(len(deferred_unpooled_suite_errors(wf("python3 test_matview_sync.py"))),
-                         2 * len(DEFERRED_FULL_SUITE_JOBS))
-        self.assertTrue(any("through scripts/ci_parallel.py" in e for e in deferred_unpooled_suite_errors(
-            wf("python3 test_matview_sync.py --suites 1-13,unit"))))
-        self.assertTrue(any("unsharded" in e for e in deferred_unpooled_suite_errors(
-            wf(pooled + ' --task "python3 test_matview_sync.py"'))))
-        self.assertTrue(any("no step runs" in e for e in deferred_unpooled_suite_errors({"jobs": {}})))
-
-    def test_partition_check_detects_missing_doubled_and_bad_seed_shards(self) -> None:
-        def wf(*runs: str) -> Dict[str, Any]:
-            return {"jobs": {"j": {"steps": [{"run": r} for r in runs]}}}
-
-        ok = wf('x --task "python3 test_matview_sync.py --suites 1-11,13,unit" --task '
-                '"python3 test_matview_sync.py --suites 12 --seed-shard 0/2" '
-                '--task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2"')
-        self.assertEqual(matview_sync_partition_errors(ok), [])
-        self.assertEqual(matview_sync_partition_errors(wf("python3 test_matview_sync.py")), [])
-        self.assertTrue(any("suite 5 runs 0" in e for e in matview_sync_partition_errors(
-            wf("python3 test_matview_sync.py --suites 1-4,6-13,unit"))))
-        self.assertTrue(any("suite 3 runs 2" in e for e in matview_sync_partition_errors(
-            wf("python3 test_matview_sync.py --suites 1-13,unit", "python3 test_matview_sync.py --suites 3"))))
-        self.assertTrue(any("not 0..1" in e for e in matview_sync_partition_errors(
-            wf("python3 test_matview_sync.py --suites 1-11,13,unit",
-               "python3 test_matview_sync.py --suites 12 --seed-shard 0/2"))))
+        good = "python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2"
+        self.assertEqual(deferred_suite_part_errors(wf([0, 1, 2, 3], good)), [])
+        self.assertTrue(any("axis part" in e for e in deferred_suite_part_errors(wf([0, 1, 2], good))))
+        self.assertTrue(any("itself" in e for e in deferred_suite_part_errors(
+            wf([0, 1, 2, 3], good + "\npython3 test_matview_sync.py"))))
+        self.assertTrue(any("exactly one step" in e for e in deferred_suite_part_errors(
+            wf([0, 1, 2, 3], "python3 scripts/ci_parallel.py --jobs 4"))))
 
     def test_seed_shards_partition_the_seed_list(self) -> None:
         from test_matview_sync import select_seed_shard
