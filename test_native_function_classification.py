@@ -28,6 +28,7 @@ import os
 import random
 import re
 import sqlite3
+import struct
 import tempfile
 import time
 import unittest
@@ -35,12 +36,14 @@ import uuid
 import warnings
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
+from matview.nondeterminism import SQLITE_KEYWORD_GUARD
 from matview_sync import (
     EngineLimitationError,
     EngineLimitationWarning,
     MaintenanceStrategy,
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
+    detect_engine_version,
 )
 from test_matview_sync import engine_independent
 
@@ -534,7 +537,7 @@ class SqliteStoredClockKeywordTests(unittest.TestCase):
     then, with its own code, and accepting that code keeps the view."""
 
     SOURCES = (
-        ("plain", "t.c"), ("padded", "t.c || ' '"), ("numeric", "t.c + 0"), ("cast_int", "CAST(t.c AS INTEGER)"),
+        ("plain", "t.c"), ("padded", "t.c || ' '"), ("guarded", SQLITE_KEYWORD_GUARD.format(c="t.c")), ("numeric", "t.c + 0"), ("cast_int", "CAST(t.c AS INTEGER)"),
         ("cast_text", "CAST(t.c AS TEXT)"), ("lower", "lower(t.c)"), ("coalesce", "coalesce(t.c, 0)"),
         ("case", "CASE WHEN t.c IS NULL THEN 0 ELSE t.c END"), ("abs", "abs(t.c)"), ("substr", "substr(t.c, 1, 3)"),
         ("neg", "-t.c"), ("literal_suffix", "t.c || 'x'"), ("literal_prefix", "'x' || t.c"),
@@ -598,6 +601,61 @@ class SqliteStoredClockKeywordTests(unittest.TestCase):
                         conn.close()
         self.assertGreater(refused_count, 40)
         self.assertGreater(accepted_count, 40)
+
+    @staticmethod
+    def _stored_value(rng: random.Random) -> Any:
+        """A value a column without affinity can store, as a time value or near one: dates and times in the
+        spellings the parser reads, numbers (REALs that text renders with fewer digits than they have),
+        and malformed text and blobs. Never a clock keyword."""
+        y, mo, d = rng.randrange(-100, 10000), rng.randrange(0, 14), rng.randrange(0, 33)
+        hh, mm, ss = rng.randrange(0, 25), rng.randrange(0, 61), rng.randrange(0, 61)
+        frac = rng.choice(["", f".{rng.randrange(1000)}", f".{rng.randrange(10**9)}"])
+        zone = rng.choice(["", "Z", "+05:30", "-0800", " +01:00", " Z", "+5:00"])
+        sep = rng.choice([" ", "T", "  "])
+        date = f"{y:04d}-{mo:02d}-{d:02d}"
+        return rng.choice((
+            lambda: date,
+            lambda: f"{date}{sep}{hh:02d}:{mm:02d}{zone}",
+            lambda: f"{date}{sep}{hh:02d}:{mm:02d}:{ss:02d}{frac}{zone}",
+            lambda: f"{hh:02d}:{mm:02d}:{ss:02d}{frac}{zone}",
+            lambda: rng.randrange(-10**10, 10**11),
+            lambda: rng.uniform(-1e6, 1e10),
+            lambda: struct.unpack("d", struct.pack("Q", rng.getrandbits(64)))[0],
+            lambda: rng.randrange(0, 5373484) + rng.random(),
+            lambda: str(rng.uniform(0, 3e6)),
+            lambda: str(rng.randrange(-10**10, 10**11)) + rng.choice(["", ".0", ".5", "e2"]),
+            lambda: rng.choice(["", " ", "x", f"{date} ", f" {date}", f"{date}\t", f"{date}\n", "1e3", "0x10", "+5", ".5", "inf", "nan"]),
+            lambda: bytes(date, "ascii"),
+            lambda: rng.choice([0, 1, -1, 2**63 - 1, -2**63, 1e15, 1e16, 2.5e15, 5373484.5, 4666402.822349532]),
+            lambda: None,
+        ))()
+
+    def test_the_advertised_guard_leaves_every_stored_value_unchanged(self) -> None:
+        """The guard in the diagnostic must not change what any other stored value means to a date function
+        (appending a space alone rounds a REAL to 15 digits: datetime(4666402.822349532) is 07:44:11, with
+        the space 07:44:10)."""
+        rng = random.Random(402)
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, c)")
+            conn.executemany("INSERT INTO t VALUES (?, ?)", [(i, self._stored_value(rng)) for i in range(4000)])
+            conn.commit()
+            guarded = SQLITE_KEYWORD_GUARD.format(c="c")
+            calls = (
+                "date({})", "time({})", "datetime({})", "julianday({})", "unixepoch({})", "strftime('%Y-%m-%d %H:%M:%f %J %s', {})",
+                "datetime({}, 'unixepoch')", "datetime({}, 'auto')", "datetime({}, 'julianday')", "datetime({}, 'subsec')",
+                "datetime({}, '+1 day', 'start of month')", "timediff({}, '2000-01-01')",
+            )
+            for call in calls:
+                differing = conn.execute(
+                    f"SELECT count(*) FROM t WHERE NOT ({call.format('c')} IS {call.format(guarded)})"
+                ).fetchone()[0]
+                self.assertEqual(differing, 0, f"{call}: the guard changes the value of {differing} of 4000 stored values")
+            # and it is what makes the view register: no stored keyword can reach the function
+            self.assertIsNone(_sqlite_refusal(conn, "mv", f"SELECT id, datetime({guarded}) AS r FROM t"))
+            self.assertEqual(_sqlite_refusal(conn, "mv2", "SELECT id, datetime(c) AS r FROM t"), "SQLITE_DATA_DEPENDENT_CLOCK")
+        finally:
+            conn.close()
 
     def _data_reads_clock(self, conn: sqlite3.Connection, sql: str) -> bool:
         """Whether some value the column can store makes the live view change between two reads, a few
@@ -1015,6 +1073,66 @@ class MysqlTests(unittest.TestCase):
         # AES_* vary only where the server has the session setting that picks the cipher.
         no_setting = {"AES_ENCRYPT", "AES_DECRYPT", "KDF"} if "block_encryption_mode" in lacking else set()
         self.assertEqual(sorted(flagged - set(varying) - set(self._UNOBSERVED) - no_setting), [], "stable built-ins, refused")
+
+    # Calls of the functions that read block_encryption_mode, with the arguments that may pin it (MariaDB 11.2+).
+    _ENCRYPTION_CALLS = (
+        "AES_ENCRYPT('abc', 'kkkkkkkkkkkkkkkk')", "AES_ENCRYPT(5, 'kkkkkkkkkkkkkkkk', 'iiiiiiiiiiiiiiii')",
+        "AES_ENCRYPT('abc', 'kkkkkkkkkkkkkkkk', 'iiiiiiiiiiiiiiii', 'aes-128-cbc')",
+        "AES_ENCRYPT('abc', 'kkkkkkkkkkkkkkkk', NULL, 'aes-128-ecb')",
+        "AES_ENCRYPT(5, 'kkkkkkkkkkkkkkkk', 'iiiiiiiiiiiiiiii', 'aes-256-cbc')",
+        "AES_ENCRYPT('abc', 'kkkkkkkkkkkkkkkk', 'iiiiiiiiiiiiiiii', 'hkdf', 'salt')",
+        "AES_DECRYPT(AES_ENCRYPT('abc', 'k'), 'k')", "AES_DECRYPT(AES_ENCRYPT('abc', 'k', 'iiiiiiiiiiiiiiii', 'aes-128-cbc'), 'k', 'iiiiiiiiiiiiiiii', 'aes-128-cbc')",
+        "KDF('pw', 'salt')", "KDF('pw', 'salt', 'info', 'hkdf')", "KDF('pw', 'salt', 'info', 'hkdf', 128)",
+        "KDF('pw', 'salt', 'info', 'hkdf', 256)", "KDF('pw', 'salt', 1000, 'pbkdf2_hmac')", "KDF('pw', 'salt', 1000, 'pbkdf2_hmac', 128)",
+    )
+
+    def test_encryption_calls_are_refused_exactly_when_the_session_picks_the_cipher(self) -> None:
+        """Per server version: a call is refused exactly when two sessions with another block_encryption_mode get
+        another result (a call the server rejects, or that answers NULL in both, shows nothing and is skipped)."""
+        from urllib.parse import urlparse
+
+        import pymysql
+
+        from matview.engines import Dialect
+        from matview.nondeterminism import first_nondeterministic_use
+
+        engine = detect_engine_version(self.conn, hint_dialect=Dialect.MYSQL)
+        p = urlparse(os.environ["MYSQL_DSN"])
+        sessions = [
+            pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=p.username or "root", password=p.password or "",
+                            database=self.database, autocommit=True)
+            for _ in range(2)
+        ]
+        try:
+            cur = [s.cursor() for s in sessions]
+            try:
+                cur[1].execute("SET SESSION block_encryption_mode = 'aes-256-cbc'")
+            except pymysql.err.MySQLError:  # nothing varies: no call may be refused
+                self.assertFalse(first_nondeterministic_use("SELECT HEX(AES_ENCRYPT('a', 'k')) FROM t", Dialect.MYSQL, engine=engine))
+                return
+            pinned, varying = [], []
+            for call in self._ENCRYPTION_CALLS:
+                sql = f"SELECT HEX({call}) AS r"
+                results = []
+                for c in cur:
+                    try:
+                        c.execute(sql)
+                        results.append(c.fetchall())
+                    except pymysql.err.MySQLError as exc:  # an error that only one mode raises is a difference too
+                        results.append(("error", exc.args[0]))
+                if results[0] == results[1] and (results[0][0] == "error" or results[0][0][0] is None):
+                    continue  # rejected by the server whatever the mode, or NULL in both: nothing to observe
+                varies = results[0] != results[1]
+                (varying if varies else pinned).append(call)
+                flagged = first_nondeterministic_use(f"{sql} FROM t", Dialect.MYSQL, engine=engine) is not None
+                self.assertEqual(flagged, varies, f"{call}: the sessions {'differ' if varies else 'agree'}")
+            self.assertGreaterEqual(len(varying), 3)
+            version = tuple(int(part) for part in sessions[0].server_version.split("-")[0].split(".")[:2])
+            if self.mariadb and version >= (11, 2):  # the server takes the mode and the width as arguments
+                self.assertTrue(pinned, "no call pinned the cipher")
+        finally:
+            for s in sessions:
+                s.close()
 
     # Calls by what they depend on, and the ways the planner meets them.
     _CALLS = {

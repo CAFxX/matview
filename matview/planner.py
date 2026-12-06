@@ -215,7 +215,7 @@ class PlannerMixin(MixinHost):
             (
                 found
                 for sql in dict.fromkeys((self.raw_view.raw_select_sql, self.view.raw_select_sql))
-                if (found := first_nondeterministic_use(sql, self.dialect, self._schemas_lower)) is not None
+                if (found := first_nondeterministic_use(sql, self.dialect, self._schemas_lower, self.engine_version)) is not None
             ),
             None,
         )

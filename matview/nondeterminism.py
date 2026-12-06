@@ -29,7 +29,7 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot.dialects.sqlite import SQLite as _SQLiteDialect
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from .engines import Dialect, _sqlglot_dialect
+from .engines import Dialect, EngineVersion, _sqlglot_dialect
 from .scope_resolver import norm_type
 
 
@@ -75,12 +75,16 @@ class NondeterministicUse:
             return (
                 "A time value or modifier read from the data reads the clock or the process time zone when it holds "
                 "'now', 'subsec', 'subsecond', 'localtime' or 'utc'. Keep a keyword from reaching the function "
-                "(append a space to a text time value: date(c || ' ') is NULL for a keyword and unchanged for any "
-                "date; or declare the column INTEGER or REAL in a STRICT table), or accept the limitation to take "
-                "the view with that one exception."
+                f"(guard a stored time value: date({SQLITE_KEYWORD_GUARD.format(c='c')}) is NULL for a keyword and unchanged for "
+                "any other value, a number included; or declare the column INTEGER or REAL in a STRICT table), or accept "
+                "the limitation to take the view with that one exception."
             )
         return "Pass timestamps or random values as explicit columns on the base table."
 
+
+# The remedy for a stored time value that may hold a keyword: a number is never one (and appending to it
+# would round a REAL to 15 digits), any text or blob gets a space SQLite's date parser ignores and no keyword has.
+SQLITE_KEYWORD_GUARD = "CASE WHEN typeof({c}) IN ('integer', 'real') THEN {c} ELSE {c} || ' ' END"
 
 # --- the catalog -------------------------------------------------------------
 # Names are matched upper-cased against a call's name (an unmodelled call), the
@@ -151,7 +155,17 @@ def _argument_count(node: sqlglot_exp.Expr) -> int:
     return listed if isinstance(node, sqlglot_exp.Anonymous) else listed + (node.this is not None)
 
 
-def _classify(name: str, node: sqlglot_exp.Expr, catalog: _Catalog) -> Optional[Kind]:
+# MariaDB has the session setting block_encryption_mode from 11.x on (10.11 has none: AES is always
+# AES-128-ECB there, so nothing varies), and takes the cipher mode of AES_ENCRYPT/AES_DECRYPT, and the key
+# width of KDF, as an argument (11.2+): from that many arguments on the setting no longer shows in the
+# result. MySQL has no such argument. Checked against live servers by a native test.
+_MARIADB_SETTING_PINNED_AT = {"AES_ENCRYPT": 4, "AES_DECRYPT": 4, "KDF": 5}
+_MARIADB_SETTING_FROM = 11
+
+
+def _classify(
+    name: str, node: sqlglot_exp.Expr, catalog: _Catalog, engine: Optional[EngineVersion] = None
+) -> Optional[Kind]:
     clock, random, state, setting, _ = catalog
     if name in clock:
         return Kind.CLOCK
@@ -162,7 +176,13 @@ def _classify(name: str, node: sqlglot_exp.Expr, catalog: _Catalog) -> Optional[
         return Kind.CONNECTION_STATE
     if name in setting:
         # UNIX_TIMESTAMP() is the clock, UNIX_TIMESTAMP(x) converts in the session's zone.
-        return Kind.CLOCK if name == "UNIX_TIMESTAMP" and _argument_count(node) == 0 else Kind.SESSION_SETTING
+        if name == "UNIX_TIMESTAMP" and _argument_count(node) == 0:
+            return Kind.CLOCK
+        if name in _MARIADB_SETTING_PINNED_AT and engine is not None and engine.is_mariadb and (
+            engine.version[0] < _MARIADB_SETTING_FROM or _argument_count(node) >= _MARIADB_SETTING_PINNED_AT[name]
+        ):
+            return None
+        return Kind.SESSION_SETTING
     return None
 
 
@@ -180,13 +200,14 @@ def _is_bare_word(node: sqlglot_exp.Expr) -> bool:
 
 
 def first_nondeterministic_use(
-    sql: str, dialect: Dialect, schemas: Optional[Mapping[str, Any]] = None
+    sql: str, dialect: Dialect, schemas: Optional[Mapping[str, Any]] = None, engine: Optional[EngineVersion] = None
 ) -> Optional[NondeterministicUse]:
     """The first expression of ``sql`` whose value depends on the clock, a random
     generator, the calling connection or session (see ``Kind``), or None.
 
     ``schemas`` (lower-cased table name -> TableSchema) tells SQLite's date
-    functions which stored values cannot be a clock keyword. Names inside
+    functions which stored values cannot be a clock keyword; ``engine`` (MySQL dialect) tells
+    MariaDB, whose AES and KDF calls can pin the setting or lack it, from MySQL. Names inside
     string literals and comments are not calls; a column that is named like a
     function is no call either."""
     read = _SQLiteRawCalls if dialect == Dialect.SQLITE else _sqlglot_dialect(dialect)
@@ -207,9 +228,9 @@ def first_nondeterministic_use(
         if _is_bare_word(node) and str(node.name).upper() in bare:
             # `UTC_DATE` and the like parse as columns where sqlglot does not model them.
             name = str(node.name).upper()
-            return _use(node, name, _classify(name, node, catalog) or Kind.CLOCK, dialect)
+            return _use(node, name, _classify(name, node, catalog, engine) or Kind.CLOCK, dialect)
         for name in sorted(_call_names(node)):
-            kind = _classify(name, node, catalog)
+            kind = _classify(name, node, catalog, engine)
             if kind is not None:
                 return _use(node, name, kind, dialect)
     if dialect == Dialect.SQLITE:
@@ -350,7 +371,7 @@ class _SqliteClockAnalysis:
         if isinstance(expr, sqlglot_exp.DPipe):
             return self._concatenation(expr, words)
         if isinstance(expr, sqlglot_exp.Case):
-            branches = [i.args["true"] for i in expr.args.get("ifs") or ()]
+            branches = [i.args["true"] for i in expr.args.get("ifs") or () if not _holds_a_number(i)]
             if expr.args.get("default") is not None:
                 branches.append(expr.args["default"])
             return max((self.may_equal(b, words) for b in branches), default=_Verdict.NEVER)
@@ -528,6 +549,23 @@ class _SqliteClockAnalysis:
 
 
 _UNKNOWN = object()
+
+
+def _holds_a_number(branch: sqlglot_exp.If) -> bool:
+    """``WHEN typeof(X) IN ('integer', 'real') THEN X`` (or ``= 'real'``): SQLite stores a keyword as text."""
+    condition, value = branch.this, branch.args["true"]
+    if isinstance(condition, sqlglot_exp.In):
+        subject, tests = condition.this, list(condition.expressions)
+    elif isinstance(condition, sqlglot_exp.EQ):
+        subject, tests = condition.this, [condition.expression]
+    else:
+        return False
+    return (
+        isinstance(subject, sqlglot_exp.Typeof)
+        and subject.this == value
+        and bool(tests)
+        and all(isinstance(t, sqlglot_exp.Literal) and t.is_string and t.name.lower() in ("integer", "real") for t in tests)
+    )
 
 
 def _text_in(value: Any, words: Iterable[str]) -> bool:
