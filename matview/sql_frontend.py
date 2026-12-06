@@ -196,6 +196,7 @@ def _tokenize_sql(
     read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite",
     *,
     commands: bool = True,
+    allow_dollar_quotes: bool = True,
 ) -> List[Any]:
     """Tokenize SQL while preserving dollar-quoted strings and dialect quoting rules.
 
@@ -218,7 +219,7 @@ def _tokenize_sql(
         tokens: Optional[List[Any]] = _tokenize(sql)
     except sqlglot.errors.TokenError:
         tokens = None
-    if sg_read == "mysql":
+    if not allow_dollar_quotes:
         return tokens if tokens is not None else _tokenize(sql)
     if tokens is not None and not any(
         token.token_type == SQLGlotTokenType.HEREDOC_STRING or token.text[:1] == "$" for token in tokens
@@ -823,7 +824,7 @@ def _has_mysql_executable_comment(sql: str) -> bool:
     if not sql:
         return False
     try:
-        toks = _tokenize_sql(sql, read="mysql", commands=False)
+        toks = _tokenize_sql(sql, read="mysql", commands=False, allow_dollar_quotes=False)
     except sqlglot.errors.TokenError:
         return False
     spans: List[Tuple[int, int]] = []
