@@ -2051,3 +2051,113 @@ def test_pg_join_using_alias_refused_and_remedy_matches_live_view(pg: _Pg) -> No
     finally:
         conn.rollback()
         _run(pg.admin, f"DROP SCHEMA IF EXISTS {sc} CASCADE")
+
+
+class TestMysqlExecutableCommentsOffline(unittest.TestCase):
+    def test_refuses_executable_comments_and_allows_non_executable(self) -> None:
+        from matview import Dialect, generate_materialized_view
+
+        # Schema DDL may legitimately contain mysqldump/SHOW CREATE TABLE executable comments.
+        schema = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL) "
+            "/*!40100 DEFAULT CHARACTER SET utf8mb4 */;"
+        )
+        refused_views = (
+            "CREATE VIEW v1 AS SELECT g, SUM(v) AS s FROM t WHERE v > 0 /*! AND g = 7 */ GROUP BY g;",
+            "CREATE VIEW v2 AS SELECT g, SUM(v) AS s FROM t WHERE v > 0 /*M! AND g = 7 */ GROUP BY g;",
+            "CREATE VIEW v3 AS SELECT id, g /*!100000 + 1 */ AS g1 FROM t;",
+            "CREATE VIEW v4 AS SELECT id, g /*M!100300 + 1 */ AS g1 FROM t;",
+            "CREATE VIEW v5 AS /*! SELECT */ id, g FROM t;",
+            "CREATE VIEW v6 AS SELECT id, g FROM t /*! LIMIT 1 */;",
+            "CREATE VIEW v7 AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t WHERE v > 0 /*! AND g = 7 */;",
+            # Multi-word keyword merges (GROUP BY, ORDER BY, PARTITION BY) must not hide comments.
+            "CREATE VIEW v8 AS SELECT g, SUM(v) AS s FROM t GROUP /*!99999 , v */ BY g;",
+            "CREATE VIEW v9 AS SELECT id, g FROM t ORDER /*!99999 g, */ BY id;",
+            "CREATE VIEW v10 AS SELECT id, ROW_NUMBER() OVER (PARTITION /*!99999 , v */ BY g ORDER BY id) AS rn FROM t;",
+            # `$a$` and `$$` are valid MySQL identifiers, never PG dollar-quoted strings.
+            "CREATE VIEW v11 AS WITH $a$ AS (SELECT id, g FROM t) SELECT id, g /*! + 1 */ AS g1 FROM $a$;",
+            "CREATE VIEW v12 AS WITH $$ AS (SELECT id, g FROM t) SELECT id, g /*! + 1 */ AS g1 FROM $$;",
+            # `--` without whitespace is unary minus-minus in MySQL, not a line comment.
+            "CREATE VIEW v13 AS SELECT id, 1--/*! + 10 */\nAS x FROM t;",
+            # Adjacent comments and CRLF termination.
+            "CREATE VIEW v14 AS SELECT id, g /**/ /*! + 1 */ AS g1 FROM t;",
+            "CREATE VIEW v15 AS SELECT id, g -- line\r\n/*! + 1 */ AS g1 FROM t;",
+            # COMMANDS-prefixed keywords (`begin replace ...`) must not swallow trailing comments.
+            "CREATE VIEW v16 AS SELECT id, g AS `replace` FROM t /*! LIMIT 1 */;",
+        )
+        for vsql in refused_views:
+            with self.subTest(refused=vsql):
+                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "executable comments"):
+                    generate_materialized_view(schema, vsql, dialect=Dialect.MYSQL, ignore_limitations=True)
+
+        # Plain views in schema_sql containing executable comments are refused when inlined.
+        schema_with_pv = (
+            schema
+            + " CREATE VIEW pv AS SELECT id, g, v FROM t WHERE v > 0 /*! AND g = 7 */;"
+        )
+        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "executable comments"):
+            generate_materialized_view(
+                schema_with_pv,
+                "CREATE VIEW v_pv AS SELECT g, SUM(v) AS s FROM pv GROUP BY g;",
+                dialect=Dialect.MYSQL,
+                ignore_limitations=True,
+            )
+
+        # User indexes with executable comments are refused consistently with inline CREATE INDEX.
+        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "executable comments"):
+            generate_materialized_view(
+                schema,
+                "CREATE VIEW v_idx AS SELECT g, SUM(v) AS s FROM t GROUP BY g;",
+                dialect=Dialect.MYSQL,
+                indexes=["CREATE INDEX idx ON v_idx (g) /*!99999 BOGUS */"],
+                ignore_limitations=True,
+            )
+
+        allowed_views = (
+            "CREATE VIEW va1 AS SELECT g, SUM(v) AS s /* regular comment */ FROM t GROUP BY g;",
+            "CREATE VIEW va2 AS SELECT id, g /*m! lowercase m is a plain comment */ FROM t;",
+            "CREATE VIEW va3 AS SELECT /*+ NO_MERGE() */ id, g FROM t;",
+            "CREATE VIEW va4 AS SELECT id, g -- /*! inside line comment */\nFROM t;",
+            "CREATE VIEW va5 AS SELECT id, g #! hash bang line comment\nFROM t;",
+            "CREATE VIEW va6 AS SELECT id, '/*! inside string */' AS s FROM t;",
+            "CREATE VIEW va7 AS SELECT id, g AS `/*! col */` FROM t;",
+            "CREATE VIEW va8 AS SELECT id, g /*/ /*! not executable inside block comment */ FROM t;",
+            "CREATE VIEW va9 AS SELECT id, g -- cr does not end line comment\r/*! still comment */\nFROM t;",
+        )
+        for vsql in allowed_views:
+            with self.subTest(allowed=vsql):
+                plan = generate_materialized_view(schema, vsql, dialect=Dialect.MYSQL, ignore_limitations=True)
+                self.assertTrue(plan.backing_table_ddl)
+
+        # PostgreSQL and SQLite do not have MySQL executable comments; `/*!` is an ordinary comment there.
+        pg_plan = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);",
+            "CREATE VIEW vp AS SELECT g, SUM(v) AS s FROM t /*! comment */ GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertTrue(pg_plan.backing_table_ddl)
+
+
+@needs_my
+def test_mysql_executable_comments_refused_and_plain_comments_match_live(my: _My) -> None:
+    """Native MySQL/MariaDB: executable comments (/*! ... */, /*M! ... */) are
+    refused cleanly (leaving no objects behind), while ordinary comments, line
+    comments, and string literals containing '/*!' register and stay exact."""
+    conn = my.connect()
+    _run(my.admin, "INSERT INTO t VALUES (1, 7, 10), (2, 8, 20)")
+    for bad_name, bad_body in (
+        ("v_ec1", "SELECT g, SUM(v) AS s FROM t WHERE v > 0 /*! AND g = 7 */ GROUP BY g"),
+        ("v_ec2", "SELECT g, SUM(v) AS s FROM t WHERE v > 0 /*M! AND g = 7 */ GROUP BY g"),
+        ("v_ec3", "SELECT id, g /*!100000 + 1 */ AS g1 FROM t"),
+        ("v_ec4", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t WHERE v > 0 /*! AND g = 7 */"),
+    ):
+        with pytest.raises(UnsupportedMaterializedViewError, match="executable comments"):
+            my.register(conn, bad_name, bad_body)
+        conn.rollback()
+    assert my.views() == []
+
+    ok_body = "SELECT id, g, '/*! literal */' AS tag /* regular */ FROM t #! hash comment\nWHERE v > 0"
+    my.register(conn, "v_ec_ok", ok_body)
+    conn.commit()
+    _run(my.admin, "INSERT INTO t VALUES (3, 7, 30)")
+    _assert_live(my.admin, "v_ec_ok", ok_body)
