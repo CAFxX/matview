@@ -30,9 +30,11 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
+
+from matview import UnsupportedMaterializedViewError
 
 from test_native_bulk_statements import (
     SCHEMA,
@@ -6024,3 +6026,129 @@ def test_pg_nested_user_triggers_and_self_reentrancy(make_env) -> None:
     assert {k: v.status for k, v in mgr.diff_views(view_sqls).items()} == {vn: "NOOP" for vn, _ in views}
     assert mgr.repair_view("mv_nt_alg") == {"mv_nt_alg": "repaired"}
     _assert_all_exact("after repair_view")
+
+
+def test_pg_select_star_window_subquery_and_cte_exact(make_env) -> None:
+    """Native PostgreSQL regression for TODO.md ('PostgreSQL SELECT * over a
+    window subquery fails registration with a raw database error'):
+    verifies SELECT *, qualified q.*, CTEs (single, renamed, chained),
+    unaliased PG default function names, JOIN ... USING, UNION over derived
+    tables, incremental backfill, exact values/column names/type OIDs across
+    DML, and clean UnsupportedMaterializedViewError refusal on duplicate or
+    unresolvable expanded column names."""
+    schema = [
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)",
+        "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, label TEXT NOT NULL)",
+    ]
+    env = make_env(views=[], schema_sql=schema, seed=False)
+    conn = env.conn
+    mgr = env.manager
+
+    def _exec(sql: str) -> None:
+        cur = conn.cursor()
+        cur.execute(sql)
+        cur.close()
+        conn.commit()
+
+    def _fetch_meta(sql: str) -> Tuple[List[Tuple[Any, ...]], List[Tuple[str, int]]]:
+        cur = conn.cursor()
+        cur.execute(sql)
+        rows = cur.fetchall()
+        meta = [(d.name, d.type_code) for d in (cur.description or ())]
+        cur.close()
+        conn.commit()
+        return rows, meta
+
+    _exec("INSERT INTO t VALUES (1, 1, 10), (2, 1, 10), (3, 1, 20), (4, 2, 5)")
+    _exec("INSERT INTO u VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 2, 'd')")
+
+    cases = [
+        (
+            "v_sub_rn",
+            "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q",
+            True,
+        ),
+        (
+            "v_cte_rank",
+            "WITH q AS (SELECT id, g, v, RANK() OVER (PARTITION BY g ORDER BY v) AS rk FROM t) SELECT * FROM q",
+            False,
+        ),
+        (
+            "v_cte_renamed",
+            "WITH q(rid, grp, val, rn) AS (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) FROM t) SELECT * FROM q",
+            False,
+        ),
+        (
+            "v_cte_chained",
+            "WITH c1 AS (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t), "
+            "c2 AS (SELECT * FROM c1) SELECT * FROM c2",
+            False,
+        ),
+        (
+            "v_qstar_mixed",
+            "SELECT q.*, q.v * 2 AS v2 FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q",
+            False,
+        ),
+        (
+            "v_unaliased_fn",
+            "SELECT * FROM (SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) FROM t) q",
+            False,
+        ),
+        (
+            "v_join_using",
+            "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q "
+            "JOIN u USING (id, g)",
+            False,
+        ),
+        (
+            "v_union_star",
+            "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t WHERE g = 1) q1 "
+            "UNION ALL "
+            "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t WHERE g = 2) q2",
+            False,
+        ),
+    ]
+
+    for vn, q, use_inc in cases:
+        if use_inc:
+            mgr.register_view(f"CREATE VIEW {vn} AS {q};", incremental_backfill=True, batch_size=2)
+        else:
+            mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+    conn.commit()
+
+    def _assert_all(stage: str) -> None:
+        key_fn = lambda r: tuple((x is None, str(x)) for x in r)
+        for vn, q, _ in cases:
+            got_rows, got_meta = _fetch_meta(f"SELECT * FROM {vn}")
+            exp_rows, exp_meta = _fetch_meta(q)
+            assert got_meta == exp_meta, f"{stage} metadata mismatch on {vn}: got={got_meta!r}, exp={exp_meta!r}"
+            assert sorted(got_rows, key=key_fn) == sorted(exp_rows, key=key_fn), (
+                f"{stage} row mismatch on {vn}: got={got_rows!r}, exp={exp_rows!r}"
+            )
+
+    _assert_all("initial population")
+    _exec("INSERT INTO t VALUES (5, 1, 15)")
+    _exec("INSERT INTO u VALUES (5, 1, 'e')")
+    _assert_all("after INSERT")
+    _exec("UPDATE t SET v = 1 WHERE id = 3")
+    _exec("UPDATE u SET label = 'c2' WHERE id = 3")
+    _assert_all("after UPDATE")
+    _exec("DELETE FROM t WHERE id = 2")
+    _exec("DELETE FROM u WHERE id = 2")
+    _assert_all("after DELETE")
+
+    # Duplicate expanded output column names and unresolvable unnamed expressions
+    # must fail closed with UnsupportedMaterializedViewError (not a raw PG error).
+    with pytest.raises(UnsupportedMaterializedViewError):
+        mgr.register_view(
+            "CREATE VIEW v_dup_star AS SELECT * FROM "
+            "(SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM t) q "
+            "JOIN u ON q.id = u.id;"
+        )
+    conn.rollback()
+    with pytest.raises(UnsupportedMaterializedViewError):
+        mgr.register_view(
+            "CREATE VIEW v_unnamed_star AS SELECT * FROM "
+            "(SELECT id + 1, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM t) q;"
+        )
+    conn.rollback()

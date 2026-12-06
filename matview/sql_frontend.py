@@ -3279,7 +3279,8 @@ def _extract_all_referenced_tables(
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
                 was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
-                _add_candidate(node.name, was_quoted=was_q, scope_ctes=scope_ctes)
+                eff_scope_ctes = frozenset() if node.db else scope_ctes
+                _add_candidate(node.name, was_quoted=was_q, scope_ctes=eff_scope_ctes)
                 return
             for val in node.args.values():
                 if isinstance(val, sqlglot_exp.Expr):
@@ -3978,7 +3979,22 @@ def _parse_single_create_view_stmt(
     if sel_tok_i != -1:
         p_start_i = sel_tok_i + 1
         if p_start_i < len(fb_toks) and fb_toks[p_start_i].token_type in (SQLGlotTokenType.DISTINCT, SQLGlotTokenType.ALL):
+            is_distinct_tok = fb_toks[p_start_i].token_type == SQLGlotTokenType.DISTINCT
             p_start_i += 1
+            if (
+                is_distinct_tok
+                and p_start_i + 1 < len(fb_toks)
+                and fb_toks[p_start_i].token_type == SQLGlotTokenType.ON
+                and fb_toks[p_start_i + 1].token_type == SQLGlotTokenType.L_PAREN
+            ):
+                p_start_i += 2
+                on_depth = 1
+                while p_start_i < len(fb_toks) and on_depth > 0:
+                    if fb_toks[p_start_i].token_type == SQLGlotTokenType.L_PAREN:
+                        on_depth += 1
+                    elif fb_toks[p_start_i].token_type == SQLGlotTokenType.R_PAREN:
+                        on_depth -= 1
+                    p_start_i += 1
         p_start_char = fb_toks[p_start_i].start if p_start_i < len(fb_toks) else len(first_branch_sql)
         p_end_char = fb_toks[min(clause_tok_positions)].start if clause_tok_positions else len(first_branch_sql)
         proj_list_sql = first_branch_sql[p_start_char:p_end_char].strip()

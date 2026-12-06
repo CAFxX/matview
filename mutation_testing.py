@@ -1720,6 +1720,66 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="tier3-select-star-drops-duplicate-col-check",
+        source_path="matview/maintenance/tier3.py",
+        original="                        if out_k in seen_out_key:\n",
+        replacement="                        if False and out_k in seen_out_key:\n",
+        target_test=(
+            "test_p1_engine_codegen.TestTier3SelectStarExpansion."
+            "test_select_star_duplicate_and_unresolvable_refused_cleanly"
+        ),
+    ),
+    Mutant(
+        name="tier3-select-star-drops-qualified-star-match",
+        source_path="matview/maintenance/tier3.py",
+        original="                elif isinstance(proj, sqlglot_exp.Column) and isinstance(proj.this, sqlglot_exp.Star):\n",
+        replacement="                elif False and isinstance(proj, sqlglot_exp.Column) and isinstance(proj.this, sqlglot_exp.Star):\n",
+        target_test=(
+            "test_p1_engine_codegen.TestTier3SelectStarExpansion."
+            "test_offline_postgres_and_mysql_select_star_window_and_cte_codegen"
+        ),
+    ),
+    Mutant(
+        name="tier3-select-star-ignores-cte-header-renames",
+        source_path="matview/maintenance/tier3.py",
+        original="                                    cte_renames[i][0] if i < len(cte_renames) else cn,\n",
+        replacement="                                    cn,\n",
+        target_test=(
+            "test_p1_engine_codegen.TestTier3SelectStarExpansion."
+            "test_offline_postgres_and_mysql_select_star_window_and_cte_codegen"
+        ),
+    ),
+    Mutant(
+        name="tier3-select-star-drops-natural-join-coalesce",
+        source_path="matview/maintenance/tier3.py",
+        original="                    if is_nat and not eff_u:\n",
+        replacement="                    if False and is_nat and not eff_u:\n",
+        target_test=(
+            "test_p1_engine_codegen.TestTier3SelectStarExpansion."
+            "test_offline_postgres_and_mysql_select_star_window_and_cte_codegen"
+        ),
+    ),
+    Mutant(
+        name="tier3-select-star-drops-setop-arm1-unnamed",
+        source_path="matview/maintenance/tier3.py",
+        original="                        self._resolve_select_star_columns(b_ast, top_ctes_so, set(), allow_unnamed=(bi > 0))\n",
+        replacement="                        self._resolve_select_star_columns(b_ast, top_ctes_so, set(), allow_unnamed=False)\n",
+        target_test=(
+            "test_p1_engine_codegen.TestTier3SelectStarExpansion."
+            "test_select_star_adversarial_edge_cases_and_indexes"
+        ),
+    ),
+    Mutant(
+        name="base-cte-outer-alias-columns-ignored",
+        source_path="matview/dialects/base.py",
+        original="                        eff_hdr = _merge_hdr_cols(_cte_hdr_cols(cte_n), _rel_alias_cols(rel_node))\n",
+        replacement="                        eff_hdr = _cte_hdr_cols(cte_n)\n",
+        target_test=(
+            "test_p1_engine_codegen.TestTier3SelectStarExpansion."
+            "test_offline_postgres_and_mysql_select_star_window_and_cte_codegen"
+        ),
+    ),
 )
 
 

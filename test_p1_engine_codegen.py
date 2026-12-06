@@ -28,6 +28,7 @@ from matview_sync import (
     MaintenanceStrategy,
     MaterializedViewManager,
     TableSchema,
+    UnsupportedMaterializedViewError,
     generate_materialized_view,
     generate_materialized_views,
     parse_engine_version,
@@ -5572,6 +5573,325 @@ class TestSqliteJoinGroupKeysDifferential(unittest.TestCase):
                         self._check(conn, query, text_tables, (stmt, params))
                 finally:
                     conn.close()
+
+
+class TestTier3SelectStarExpansion(unittest.TestCase):
+    """Tier 3 SELECT * / qual.* expansion over derived tables, CTEs, window
+    subqueries, JOIN ... USING, and set operations across PostgreSQL, MySQL,
+    and SQLite, plus fail-closed refusal of duplicate or unresolvable stars."""
+
+    def test_offline_postgres_and_mysql_select_star_window_and_cte_codegen(self) -> None:
+        schema_ddl = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, label VARCHAR(32) NOT NULL);"
+        )
+        cases = [
+            (
+                "derived_row_number",
+                "CREATE VIEW v_sub AS SELECT * FROM "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q;",
+                ["id", "g", "v", "rn"],
+                "rn BIGINT",
+            ),
+            (
+                "cte_rank",
+                "CREATE VIEW v_cte AS WITH q AS "
+                "(SELECT id, g, v, RANK() OVER (PARTITION BY g ORDER BY v) AS rk FROM t) SELECT * FROM q;",
+                ["id", "g", "v", "rk"],
+                "rk BIGINT",
+            ),
+            (
+                "cte_column_list_rename",
+                "CREATE VIEW v_cte_ren AS WITH q(rid, grp, val, rn) AS "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) FROM t) SELECT * FROM q;",
+                ["rid", "grp", "val", "rn"],
+                "rn BIGINT",
+            ),
+            (
+                "outer_cte_alias_column_list",
+                "CREATE VIEW v_cte_outer_ren AS WITH q AS "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) "
+                "SELECT * FROM q AS q2(a, b, c, d);",
+                ["a", "b", "c", "d"],
+                "d BIGINT",
+            ),
+            (
+                "nested_two_level_subquery",
+                "CREATE VIEW v_nest2 AS SELECT * FROM "
+                "(SELECT id, rn FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) sub1) sub2;",
+                ["id", "rn"],
+                "rn BIGINT",
+            ),
+            (
+                "nested_two_level_subquery_renamed",
+                "CREATE VIEW v_nest2_ren AS SELECT * FROM "
+                "(SELECT id, r_num FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) sub1(id, r_num)) sub2;",
+                ["id", "r_num"],
+                "r_num BIGINT",
+            ),
+            (
+                "natural_join_star",
+                "CREATE VIEW v_nat AS SELECT * FROM "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q "
+                "NATURAL JOIN u;",
+                ["id", "g", "v", "rn", "label"],
+                "rn BIGINT",
+            ),
+            (
+                "chained_cte_star",
+                "CREATE VIEW v_chain AS WITH c1 AS "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t), "
+                "c2 AS (SELECT * FROM c1) SELECT * FROM c2;",
+                ["id", "g", "v", "rn"],
+                "rn BIGINT",
+            ),
+            (
+                "qualified_star_plus_extra",
+                "CREATE VIEW v_qstar AS SELECT q.*, q.v * 2 AS v2 FROM "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q;",
+                ["id", "g", "v", "rn", "v2"],
+                "rn BIGINT",
+            ),
+            (
+                "join_using_star",
+                "CREATE VIEW v_using AS SELECT * FROM "
+                "(SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q "
+                "JOIN u USING (id, g);",
+                ["id", "g", "v", "rn", "label"],
+                "rn BIGINT",
+            ),
+            (
+                "union_star",
+                "CREATE VIEW v_u AS "
+                "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t WHERE g = 1) q1 "
+                "UNION ALL "
+                "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t WHERE g = 2) q2;",
+                ["id", "g", "v", "rn"],
+                "rn BIGINT",
+            ),
+        ]
+        for dial in (Dialect.POSTGRES, Dialect.MYSQL):
+            for label, view_sql, exp_cols, exp_col_def in cases:
+                with self.subTest(dialect=dial.value, case=label):
+                    plan = generate_materialized_view(
+                        schema_ddl, view_sql, dialect=dial, ignore_limitations=True
+                    )
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                    for col in exp_cols:
+                        self.assertRegex(
+                            plan.backing_table_ddl,
+                            rf"\b{col}\b",
+                            f"{dial.value}/{label}: missing {col} in {plan.backing_table_ddl}",
+                        )
+                    if exp_col_def is not None:
+                        self.assertIn(exp_col_def, plan.backing_table_ddl)
+                    col_list = ", ".join(exp_cols)
+                    self.assertIn(f"({col_list})", plan.initial_populate_sql)
+
+    def test_select_star_duplicate_and_unresolvable_refused_cleanly(self) -> None:
+        schema_ddl = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, label TEXT NOT NULL);"
+        )
+        dup_sql = (
+            "CREATE VIEW v_dup AS SELECT * FROM "
+            "(SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM t) q "
+            "JOIN u ON q.id = u.id;"
+        )
+        unnamed_sql = (
+            "CREATE VIEW v_unnamed AS SELECT * FROM "
+            "(SELECT id + 1, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM t) q;"
+        )
+        for dial in (Dialect.POSTGRES, Dialect.MYSQL, Dialect.SQLITE):
+            with self.subTest(dialect=dial.value, kind="duplicate"):
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(schema_ddl, dup_sql, dialect=dial, ignore_limitations=True)
+            with self.subTest(dialect=dial.value, kind="unnamed"):
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(schema_ddl, unnamed_sql, dialect=dial, ignore_limitations=True)
+            with self.subTest(dialect=dial.value, kind="simple_derived_duplicate"):
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(
+                        schema_ddl,
+                        "CREATE VIEW v_sdup AS SELECT * FROM (SELECT id, id FROM t) q;",
+                        dialect=dial,
+                        ignore_limitations=True,
+                    )
+        # PostgreSQL duplicate unaliased calls in simple derived * and * EXCLUDE are refused cleanly.
+        for bad_sql in (
+            "CREATE VIEW v_dup_fn AS SELECT * FROM (SELECT id, COALESCE(g, 0), COALESCE(v, 0) FROM t) q;",
+            "CREATE VIEW v_excl AS SELECT * EXCLUDE (v) FROM (SELECT id, g, v, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q;",
+        ):
+            with self.subTest(bad_sql=bad_sql):
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(schema_ddl, bad_sql, dialect=Dialect.POSTGRES, ignore_limitations=True)
+
+    def test_select_star_adversarial_edge_cases_and_indexes(self) -> None:
+        from matview.logical_ir import ViewIndexSpec
+
+        schema_ddl = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, g INT NOT NULL, f REAL, label TEXT NOT NULL);"
+            "CREATE TABLE p (id INT PRIMARY KEY, val INT NOT NULL);"
+            'CREATE TABLE tc ("ID" INT PRIMARY KEY, "id" INT NOT NULL, v INT);'
+        )
+        # 1. User indexes validate against AST-expanded columns for * and qual.*.
+        p_idx1 = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vi1 AS SELECT * FROM (SELECT id, g, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q;",
+            dialect=Dialect.POSTGRES,
+            indexes=(ViewIndexSpec(columns=("rn",), name="idx_rn"),),
+        )
+        self.assertTrue(any("idx_rn" in d and "(rn)" in d for d in p_idx1.index_ddls))
+        p_idx2 = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vi2 AS SELECT q.*, q.v * 2 AS v2 FROM (SELECT id, g, v, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q;",
+            dialect=Dialect.POSTGRES,
+            indexes=(ViewIndexSpec(columns=("id",), name="idx_id"),),
+        )
+        self.assertTrue(any("idx_id" in d and "(id)" in d for d in p_idx2.index_ddls))
+        with self.assertRaises(ValueError):
+            generate_materialized_view(
+                schema_ddl,
+                "CREATE VIEW vi3 AS SELECT * FROM (SELECT id, g AS x, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q;",
+                dialect=Dialect.POSTGRES,
+                indexes=(ViewIndexSpec(columns=("g",), name="idx_bad"),),
+            )
+
+        # 2. Nested subquery expression evaluates in its defining scope (v + 0.5 -> NUMERIC, so v2 is NUMERIC).
+        p_nest_expr = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vn4 AS SELECT * FROM "
+            "(SELECT sub1.*, sub1.v * 2 AS v2 FROM (SELECT id, v + 0.5 AS v, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) sub1) sub2;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("v2 NUMERIC", p_nest_expr.backing_table_ddl)
+
+        # 3. Inner CTE shadowing outer CTE name does not clobber outer CTE column types.
+        p_shadow = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vsc AS WITH c AS (SELECT id, v + 0.5 AS x, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) "
+            "SELECT c.*, s.id AS sid FROM c JOIN (WITH c AS (SELECT id, 1 AS x FROM u) SELECT * FROM c) s ON c.id = s.id;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("x NUMERIC", p_shadow.backing_table_ddl)
+
+        # 4. Schema-qualified table `public.p` is not hidden by CTE `p` in referenced_tables / triggers.
+        p_sch = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vcsbw AS WITH p AS (SELECT id, label, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM u) SELECT * FROM public.p;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("p", [t.lower() for t in p_sch.view_spec.referenced_tables])
+        self.assertTrue(any("__p_" in tn.lower() for tn in p_sch.trigger_names))
+
+        # 5. Set-op arm 1+ unnamed expression and duplicate column name still widen types.
+        p_u_unnamed = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vu3 AS SELECT * FROM (SELECT id, v AS x, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q1 "
+            "UNION ALL SELECT * FROM (SELECT id, f + 0.5, ROW_NUMBER() OVER (ORDER BY id) FROM u) q2;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("x DOUBLE PRECISION", p_u_unnamed.backing_table_ddl)
+        p_u_dup = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vu4 AS SELECT * FROM (SELECT id, v AS x, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q1 "
+            "UNION ALL SELECT * FROM (SELECT id, f, id FROM u) q2;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("x REAL", p_u_dup.backing_table_ddl)
+
+        # 6. RIGHT JOIN ... USING widens coalesced column type across both sides (SMALLINT vs BIGINT -> BIGINT).
+        p_rusing = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vrj AS SELECT * FROM "
+            "(SELECT CAST(id AS SMALLINT) AS id, v, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q1 "
+            "RIGHT JOIN u USING (id);",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("id BIGINT", p_rusing.backing_table_ddl)
+
+        # 7. DISTINCT ON (...) *, nested WHERE IN (UNION ALL), unused set-op CTE, WITH RECURSIVE,
+        #    and PostgreSQL quoted mixed-case identifiers all expand cleanly.
+        p_don = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vdon AS SELECT DISTINCT ON (g) * FROM "
+            "(SELECT id, g, v, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q ORDER BY g, id;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("rn BIGINT", p_don.backing_table_ddl)
+        p_win = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vu5 AS SELECT * FROM (SELECT id, g, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t "
+            "WHERE id IN (SELECT id FROM t UNION ALL SELECT id FROM u)) q;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("rn BIGINT", p_win.backing_table_ddl)
+        p_unused = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vu6 AS WITH unused AS (SELECT id FROM t UNION ALL SELECT id FROM u) "
+            "SELECT * FROM (SELECT id, g, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t) q;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("rn BIGINT", p_unused.backing_table_ddl)
+        p_rec = generate_materialized_view(
+            schema_ddl,
+            "CREATE VIEW vrec AS WITH RECURSIVE cte AS ("
+            "SELECT id, g, 1 AS lvl FROM t WHERE id = 1 UNION ALL "
+            "SELECT c.id + 1, t.g, c.lvl + 1 FROM cte c JOIN t ON t.id = c.id + 1"
+            ") SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM cte;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("rn BIGINT", p_rec.backing_table_ddl)
+        p_mc = generate_materialized_view(
+            schema_ddl,
+            'CREATE VIEW vmc AS SELECT * FROM (SELECT "ID", "id", ROW_NUMBER() OVER (ORDER BY "ID") AS rn FROM tc) q;',
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn('"ID" INT', p_mc.backing_table_ddl)
+        self.assertIn("id INT", p_mc.backing_table_ddl)
+
+    def test_sqlite_live_select_star_window_subquery_and_cte_exact(self) -> None:
+        ddl = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL);"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, label TEXT NOT NULL);"
+            "INSERT INTO t VALUES (1, 1, 10), (2, 1, 10), (3, 1, 20), (4, 2, 5);"
+            "INSERT INTO u VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 2, 'd');"
+        )
+        queries = [
+            ("v_sub", "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q"),
+            ("v_cte", "WITH q AS (SELECT id, g, v, RANK() OVER (PARTITION BY g ORDER BY v) AS rk FROM t) SELECT * FROM q"),
+            ("v_cte_ren", "WITH q(rid, grp, val, rn) AS (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) FROM t) SELECT * FROM q"),
+            ("v_chain", "WITH c1 AS (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t), c2 AS (SELECT * FROM c1) SELECT * FROM c2"),
+            ("v_qstar", "SELECT q.*, q.v * 2 AS v2 FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q"),
+            ("v_using", "SELECT * FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM t) q JOIN u USING (id, g)"),
+        ]
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(ddl)
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+            for vn, q in queries:
+                plan = mgr.register_view(f"CREATE VIEW {vn} AS {q};")
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, vn)
+            for dml in (
+                None,
+                "INSERT INTO t VALUES (5, 1, 15)",
+                "INSERT INTO u VALUES (5, 1, 'e')",
+                "UPDATE t SET v = 1 WHERE id = 3",
+                "DELETE FROM t WHERE id = 2",
+            ):
+                if dml is not None:
+                    conn.execute(dml)
+                    conn.commit()
+                for vn, q in queries:
+                    self.assertEqual(
+                        sorted(conn.execute(f"SELECT * FROM {vn}").fetchall()),
+                        sorted(conn.execute(q).fetchall()),
+                        (vn, dml),
+                    )
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

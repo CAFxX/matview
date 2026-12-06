@@ -84,6 +84,7 @@ from .sql_frontend import (
     _parse_select_item,
     _parse_single_agg_expr,
     _parse_single_create_view_stmt,
+    _pg_default_function_col_name,
     _sanitize_ident,
     _split_top_level,
     _strip_outer_ident_quotes,
@@ -2153,6 +2154,33 @@ class PlannerMixin(MixinHost):
                 for idx, (cname, expr) in enumerate(inner_expanded)
             ]
 
+        # Do not unwrap a derived/CTE SELECT * into Tier 1 when the inner
+        # projection exposes duplicate output column names (including duplicate
+        # unaliased PostgreSQL function calls that sql_frontend renamed to col_k).
+        if any(
+            it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*")
+            for it in v.select_items
+        ):
+            inner_names_seen: Set[str] = set()
+            for cname, _ in inner_expanded:
+                if cname.lower() in inner_names_seen:
+                    return v
+                inner_names_seen.add(cname.lower())
+            if self.dialect == Dialect.POSTGRES and not alias_col_names:
+                raw_inner_names: Set[str] = set()
+                for proj in inner_ast_check.expressions or ():
+                    raw_cn = ""
+                    if isinstance(proj, sqlglot_exp.Alias) and proj.alias:
+                        raw_cn = proj.alias
+                    elif isinstance(proj, sqlglot_exp.Column) and proj.name:
+                        raw_cn = proj.name
+                    else:
+                        raw_cn = _pg_default_function_col_name(proj, proj.sql(sg_d)) or ""
+                    if raw_cn:
+                        if raw_cn.lower() in raw_inner_names:
+                            return v
+                        raw_inner_names.add(raw_cn.lower())
+
         col_map: Dict[str, str] = {cname.lower(): expr for cname, expr in inner_expanded}
 
         # If HAVING references an outer SELECT alias that collides with an inner
@@ -3319,6 +3347,14 @@ class PlannerMixin(MixinHost):
         self._validate_user_indexes()
 
     def _exposed_view_columns(self) -> List[str]:
+        has_star = any(
+            it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*")
+            for it in self.view.select_items
+        )
+        if has_star:
+            resolved = self._resolve_select_star_columns()
+            if resolved:
+                return [entry[0] for entry in resolved]
         if len(self.view.select_items) == 1 and self.view.select_items[0].raw_expr.strip() == "*":
             cols: List[str] = []
             for j in self.view.joins or []:
@@ -5018,30 +5054,57 @@ class PlannerMixin(MixinHost):
     def _compile_single_plan(self) -> MaterializedViewPlan:
         self._refuse_trigger_record_aliases()
         if self.dialect == Dialect.POSTGRES and self.raw_view.raw_select_sql:
-            # `SELECT *` / `rel.*` over a CTE or derived table that is itself a set operation: the
-            # output columns would be expanded from the base tables, not from the set operation.
+            # `SELECT *` / `rel.*` over a non-recursive CTE or derived table that is itself a
+            # set operation: refuse explicitly rather than expanding base-table columns.
             try:
                 star_ast = parse_sql_ast(self.raw_view.raw_select_sql.strip(), dialect=self.dialect)
             except Exception:
                 star_ast = None
-            relation_nodes: List[Any] = []
             if isinstance(star_ast, sqlglot_exp.Select):
-                for arg_key in ("from_", "from", "joins", "with_", "with"):
-                    arg_val = star_ast.args.get(arg_key)
-                    relation_nodes.extend(arg_val if isinstance(arg_val, list) else [arg_val])
-            if isinstance(star_ast, sqlglot_exp.Select) and any(
-                n is not None and n.find(sqlglot_exp.SetOperation) is not None for n in relation_nodes
-            ):
-                if any(
-                    isinstance(proj, sqlglot_exp.Star)
-                    or (isinstance(proj, sqlglot_exp.Column) and isinstance(proj.this, sqlglot_exp.Star))
-                    for proj in star_ast.expressions
-                ):
-                    raise UnsupportedMaterializedViewError(
-                        "SELECT * (or rel.*) over a CTE or derived table that is itself a set operation is not "
-                        "supported (the output columns would be taken from the base tables, not from the set "
-                        "operation); list the columns explicitly."
-                    )
+                star_quals: List[Optional[str]] = []
+                for proj in star_ast.expressions or ():
+                    if isinstance(proj, sqlglot_exp.Star):
+                        star_quals.append(None)
+                    elif isinstance(proj, sqlglot_exp.Column) and isinstance(proj.this, sqlglot_exp.Star):
+                        star_quals.append((proj.table or "").lower() or None)
+                if star_quals:
+                    with_n = star_ast.args.get("with_") or star_ast.args.get("with")
+                    is_rec_with = bool(isinstance(with_n, sqlglot_exp.With) and with_n.args.get("recursive"))
+                    cte_map: Dict[str, sqlglot_exp.CTE] = {}
+                    if isinstance(with_n, sqlglot_exp.With) and not is_rec_with:
+                        for cn in with_n.expressions or ():
+                            if isinstance(cn, sqlglot_exp.CTE) and cn.alias_or_name:
+                                cte_map[cn.alias_or_name.lower()] = cn
+                    direct_rels: List[Tuple[str, Any]] = []
+                    from_n = star_ast.args.get("from_") or star_ast.args.get("from")
+                    if from_n is not None and from_n.this is not None:
+                        direct_rels.append(
+                            ((from_n.this.alias or getattr(from_n.this, "name", "") or "").lower(), from_n.this)
+                        )
+                    for jn in star_ast.args.get("joins") or ():
+                        if jn.this is not None:
+                            direct_rels.append(
+                                ((jn.this.alias or getattr(jn.this, "name", "") or "").lower(), jn.this)
+                            )
+                    for sq in star_quals:
+                        for r_al, r_node in direct_rels:
+                            if sq is not None and r_al != sq:
+                                continue
+                            target_body: Any = None
+                            if isinstance(r_node, sqlglot_exp.Subquery):
+                                target_body = r_node.this
+                            elif isinstance(r_node, sqlglot_exp.Table) and not r_node.db:
+                                cte_hit = cte_map.get(r_node.name.lower())
+                                if cte_hit is not None:
+                                    target_body = cte_hit.this
+                            while isinstance(target_body, sqlglot_exp.Subquery):
+                                target_body = target_body.this
+                            if isinstance(target_body, sqlglot_exp.SetOperation):
+                                raise UnsupportedMaterializedViewError(
+                                    "SELECT * (or rel.*) over a CTE or derived table that is itself a set operation is not "
+                                    "supported (the output columns would be taken from the base tables, not from the set "
+                                    "operation); list the columns explicitly."
+                                )
         if self.dialect == Dialect.POSTGRES:
             self._enforce_pg_no_pseudotype_outputs()
         if self.strategy == MaintenanceStrategy.ALGEBRAIC_DELTA:

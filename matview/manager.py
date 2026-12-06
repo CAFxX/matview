@@ -196,7 +196,11 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-MATVIEW_GENERATOR_VERSION = "38"
+# 39: Tier 3 SELECT * / qual.* expansion resolves derived-table, CTE (including
+#     header renames and chained stars), JOIN ... USING / NATURAL JOIN, and
+#     set-op arm projections statically, and fails closed on duplicate or
+#     unresolvable stars.
+MATVIEW_GENERATOR_VERSION = "39"
 
 
 def _definition_digest(select_sql: str) -> str:

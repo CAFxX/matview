@@ -44,6 +44,7 @@ from ..sql_frontend import (
     _unquote_ident,
     _unwrap_outer_parens,
     _unwrap_pg_catalog_agg_node,
+    _pg_default_function_col_name,
     build_create_view_sql,
     build_insert_select_sql,
     build_select_sql,
@@ -625,7 +626,15 @@ class DialectBaseMixin(MixinHost):
         if is_quoted:
             try:
                 if len(_split_top_level(s, ".", dialect=self.dialect)) == 1:
-                    return quote_sql_identifier(s, self.dialect, allow_qualified=False)
+                    force_pg_case = (
+                        self.dialect == Dialect.POSTGRES
+                        and s.startswith('"')
+                        and s.endswith('"')
+                        and s != s.lower()
+                    )
+                    return quote_sql_identifier(
+                        s, self.dialect, force=force_pg_case, allow_qualified=False
+                    )
             except sqlglot.errors.SqlglotError:
                 pass
         if "." in s and self._is_known_single_ident(s):
@@ -2077,24 +2086,82 @@ class DialectBaseMixin(MixinHost):
         except sqlglot.errors.SqlglotError:
             return None
 
-        cte_by_name: Dict[str, sqlglot_exp.CTE] = {}
-        cte_order: List[Tuple[str, sqlglot_exp.CTE]] = []
-        for cte in q_ast.find_all(sqlglot_exp.CTE):
-            cname = (cte.alias_or_name or "").lower()
-            if cname:
-                cte_by_name[cname] = cte
-                cte_order.append((cname, cte))
+        def _collect_with_ctes(
+            node: Any, outer_ctes: Dict[str, sqlglot_exp.CTE]
+        ) -> Dict[str, sqlglot_exp.CTE]:
+            out_ctes = dict(outer_ctes)
+            w_node = node.args.get("with_") or node.args.get("with") if hasattr(node, "args") else None
+            if isinstance(w_node, sqlglot_exp.With):
+                for cte_n in w_node.expressions or ():
+                    if isinstance(cte_n, sqlglot_exp.CTE):
+                        cname = (cte_n.alias_or_name or "").lower()
+                        if cname:
+                            out_ctes[cname] = cte_n
+            return out_ctes
 
-        def _branch_scoped_ctx(br_select: sqlglot_exp.Select) -> Any:
+        top_ctes = _collect_with_ctes(q_ast, {})
+
+        def _rel_alias_cols(rel_node: Any) -> Optional[List[str]]:
+            ta = rel_node.args.get("alias") if hasattr(rel_node, "args") else None
+            if isinstance(ta, sqlglot_exp.TableAlias) and ta.columns:
+                return [c.name for c in ta.columns if c.name]
+            return None
+
+        def _merge_hdr_cols(
+            base_hdr: Optional[List[str]], override_hdr: Optional[List[str]]
+        ) -> Optional[List[str]]:
+            if not override_hdr:
+                return base_hdr
+            if not base_hdr:
+                return list(override_hdr)
+            merged = list(base_hdr)
+            for idx_h, cname in enumerate(override_hdr):
+                if idx_h < len(merged):
+                    merged[idx_h] = cname
+                else:
+                    merged.append(cname)
+            return merged
+
+        def _branch_scoped_ctx(
+            br_select: sqlglot_exp.Select,
+            local_ctes: Dict[str, sqlglot_exp.CTE],
+        ) -> Any:
+            sg_d_sc = _sqlglot_dialect(self.dialect)
             from_node = br_select.args.get("from_") or br_select.args.get("from")
             br_tables: List[sqlglot_exp.Table] = []
-            if from_node is not None and isinstance(from_node.this, sqlglot_exp.Table):
-                br_tables.append(from_node.this)
+            has_derived_or_cte = False
+            all_rel_nodes: List[Any] = []
+            if from_node is not None and from_node.this is not None:
+                all_rel_nodes.append(from_node.this)
             for jn in br_select.args.get("joins") or ():
-                if isinstance(jn.this, sqlglot_exp.Table):
-                    br_tables.append(jn.this)
+                if jn.this is not None:
+                    all_rel_nodes.append(jn.this)
+            for rn in all_rel_nodes:
+                if isinstance(rn, sqlglot_exp.Subquery):
+                    has_derived_or_cte = True
+                elif isinstance(rn, sqlglot_exp.Table):
+                    if not rn.db and rn.name.lower() in local_ctes:
+                        has_derived_or_cte = True
+                    else:
+                        br_tables.append(rn)
+            br_sql = br_select.sql(sg_d_sc)
+            if local_ctes and not (br_select.args.get("with_") or br_select.args.get("with")):
+                with_parts = ", ".join(c_node.sql(sg_d_sc) for c_node in local_ctes.values())
+                br_sql = f"WITH {with_parts} {br_sql}"
             if not br_tables:
-                return self
+                if not has_derived_or_cte:
+                    return self
+                br_view = ViewSpec(
+                    view_name=self.view.view_name,
+                    raw_select_sql=br_sql,
+                    base_table="",
+                    joins=(),
+                    referenced_tables=(),
+                    select_items=(),
+                    native_scalar_types=self.view.native_scalar_types,
+                    native_aggregates=self.view.native_aggregates,
+                )
+                return self.with_ir(primary_schema=None, view=br_view)
             primary_t = br_tables[0]
             ts_primary = self._schemas_lower.get(primary_t.name.lower())
             if ts_primary is None:
@@ -2109,7 +2176,7 @@ class DialectBaseMixin(MixinHost):
             )
             br_view = ViewSpec(
                 view_name=self.view.view_name,
-                raw_select_sql=br_select.sql(_sqlglot_dialect(self.dialect)),
+                raw_select_sql=br_sql,
                 base_table=primary_t.name,
                 joins=br_joins,
                 referenced_tables=tuple(t.name for t in br_tables),
@@ -2119,16 +2186,26 @@ class DialectBaseMixin(MixinHost):
             )
             return self.with_ir(primary_schema=ts_primary, view=br_view)
 
-        def _branch_table_alias_map(br_select: sqlglot_exp.Select) -> Dict[str, str]:
-            out_map: Dict[str, str] = {}
+        def _branch_table_alias_map(
+            br_select: sqlglot_exp.Select,
+        ) -> Dict[str, Tuple[str, Optional[List[str]], bool]]:
+            out_map: Dict[str, Tuple[str, Optional[List[str]], bool]] = {}
             from_node = br_select.args.get("from_") or br_select.args.get("from")
             if from_node is not None and isinstance(from_node.this, sqlglot_exp.Table):
                 t = from_node.this
-                out_map[(t.alias_or_name or t.name).lower()] = t.name.lower()
+                out_map[(t.alias_or_name or t.name).lower()] = (
+                    t.name.lower(),
+                    _rel_alias_cols(t),
+                    bool(t.db),
+                )
             for jn in br_select.args.get("joins") or ():
                 if isinstance(jn.this, sqlglot_exp.Table):
                     t = jn.this
-                    out_map[(t.alias_or_name or t.name).lower()] = t.name.lower()
+                    out_map[(t.alias_or_name or t.name).lower()] = (
+                        t.name.lower(),
+                        _rel_alias_cols(t),
+                        bool(t.db),
+                    )
             return out_map
 
         def _infer_alias_expr_type(inner: Any, br_ctx: Any) -> Optional[str]:
@@ -2226,9 +2303,16 @@ class DialectBaseMixin(MixinHost):
             root_query: Any,
             header_cols: Optional[List[str]] = None,
             owner_cte_name: Optional[str] = None,
+            local_ctes: Optional[Dict[str, sqlglot_exp.CTE]] = None,
+            target_ident: Optional[str] = None,
         ) -> Optional[str]:
-            if owner_cte_name and (owner_cte_name in seen_ctes or owner_cte_name in active_ctes):
+            cur_ident = target_ident if target_ident is not None else ident
+            active_key = owner_cte_name or f"__subq_{id(root_query)}"
+            if owner_cte_name and owner_cte_name in seen_ctes:
                 return None
+            if active_key in active_ctes:
+                return None
+            scoped_ctes = _collect_with_ctes(root_query, local_ctes if local_ctes is not None else top_ctes)
             all_arms, arm_tree = _set_operation_arm_tree(root_query)
             branches: List[sqlglot_exp.Select] = []
             branch_arm_ids: List[int] = []
@@ -2240,25 +2324,92 @@ class DialectBaseMixin(MixinHost):
                 return None
             inner_query = branches[0]
             col_pos: Optional[int] = None
-            if header_cols and ident.lower() in header_cols:
-                col_pos = header_cols.index(ident.lower())
+            if header_cols:
+                if cur_ident in header_cols:
+                    col_pos = header_cols.index(cur_ident)
+                else:
+                    hdr_low = [h.lower() for h in header_cols]
+                    if cur_ident.lower() in hdr_low:
+                        col_pos = hdr_low.index(cur_ident.lower())
             if col_pos is None:
+                sg_d_name = _sqlglot_dialect(self.dialect)
+                ci_fallback: Optional[int] = None
                 for p_i, proj in enumerate(inner_query.expressions):
                     c_name = proj.alias or (proj.this.name if isinstance(proj, sqlglot_exp.Alias) else proj.name)
-                    if c_name.lower() == ident.lower():
+                    if not c_name and self.dialect == Dialect.POSTGRES:
+                        c_name = _pg_default_function_col_name(proj, proj.sql(sg_d_name)) or ""
+                    if c_name == cur_ident:
                         col_pos = p_i
                         break
-            if col_pos is None:
-                return None
+                    if ci_fallback is None and c_name.lower() == cur_ident.lower():
+                        ci_fallback = p_i
+                if col_pos is None:
+                    col_pos = ci_fallback
 
             next_seen = seen_ctes | ({owner_cte_name} if owner_cte_name else set())
             added_active: Optional[str] = None
-            if owner_cte_name and owner_cte_name not in active_ctes:
+            if active_key not in active_ctes:
                 if not hasattr(self, active_ctes_attr):
                     setattr(self, active_ctes_attr, active_ctes)
-                active_ctes.add(owner_cte_name)
-                added_active = owner_cte_name
+                active_ctes.add(active_key)
+                added_active = active_key
             try:
+                if col_pos is None:
+                    # If the inner query projects `*` or `rel.*`, delegate column type
+                    # lookup to the referenced inner CTE(s), subquery(ies), or base table(s).
+                    star_quals: List[Optional[str]] = []
+                    for proj in inner_query.expressions:
+                        if isinstance(proj, sqlglot_exp.Star):
+                            star_quals.append(None)
+                        elif isinstance(proj, sqlglot_exp.Column) and isinstance(proj.this, sqlglot_exp.Star):
+                            star_quals.append((proj.table or "").lower() or None)
+                    if star_quals:
+                        inner_ctes = _collect_with_ctes(inner_query, scoped_ctes)
+                        inner_rels: List[Tuple[Optional[str], Any]] = []
+                        from_n = inner_query.args.get("from_") or inner_query.args.get("from")
+                        if from_n is not None and from_n.this is not None:
+                            inner_rels.append(
+                                ((from_n.this.alias or getattr(from_n.this, "name", "") or "").lower() or None, from_n.this)
+                            )
+                        for jn in inner_query.args.get("joins") or ():
+                            if jn.this is not None:
+                                inner_rels.append(
+                                    ((jn.this.alias or getattr(jn.this, "name", "") or "").lower() or None, jn.this)
+                                )
+                        for sq in star_quals:
+                            for r_al, r_node in inner_rels:
+                                if sq is not None and r_al != sq:
+                                    continue
+                                if isinstance(r_node, sqlglot_exp.Subquery):
+                                    res_s = _infer_relation_branches_col_type(
+                                        r_node.this,
+                                        _rel_alias_cols(r_node),
+                                        local_ctes=inner_ctes,
+                                        target_ident=cur_ident,
+                                    )
+                                    if res_s is not None:
+                                        return res_s
+                                elif isinstance(r_node, sqlglot_exp.Table):
+                                    tn_low = r_node.name.lower()
+                                    if not r_node.db and tn_low in inner_ctes and tn_low not in next_seen:
+                                        cte_n_in = inner_ctes[tn_low]
+                                        eff_hdr = _merge_hdr_cols(_cte_hdr_cols(cte_n_in), _rel_alias_cols(r_node))
+                                        res_c = _infer_relation_branches_col_type(
+                                            cte_n_in.this,
+                                            eff_hdr,
+                                            owner_cte_name=tn_low,
+                                            local_ctes=inner_ctes,
+                                            target_ident=cur_ident,
+                                        )
+                                        if res_c is not None:
+                                            return res_c
+                                    ts_in = self._schemas_lower.get(tn_low)
+                                    if ts_in is not None:
+                                        for cd_in in ts_in.columns.values():
+                                            if cd_in.name == cur_ident or cd_in.name.lower() == cur_ident.lower():
+                                                return self._normalize_dialect_type(cd_in.data_type)
+                    return None
+
                 b_types: List[str] = []
                 b_exp_colls: List[Optional[str]] = []
                 b_ids: List[int] = []
@@ -2269,10 +2420,14 @@ class DialectBaseMixin(MixinHost):
                 for br_i, br in enumerate(branches):
                     if col_pos >= len(br.expressions):
                         continue
+                    br_ctes = _collect_with_ctes(br, scoped_ctes)
                     br_alias_map = _branch_table_alias_map(br)
                     # Skip recursive self-reference branches of WITH RECURSIVE CTEs;
                     # SQL types recursive CTE columns from the non-recursive anchor branch(es).
-                    if owner_cte_name and owner_cte_name in br_alias_map.values():
+                    if owner_cte_name and any(
+                        t_name == owner_cte_name and not has_db
+                        for t_name, _rc, has_db in br_alias_map.values()
+                    ):
                         continue
                     proj_e = br.expressions[col_pos]
                     src_e = proj_e.this if isinstance(proj_e, sqlglot_exp.Alias) else proj_e
@@ -2289,7 +2444,7 @@ class DialectBaseMixin(MixinHost):
                             b_exp_colls.append(None)
                             b_ids.append(branch_arm_ids[br_i])
                         continue
-                    br_ctx = _branch_scoped_ctx(br)
+                    br_ctx = _branch_scoped_ctx(br, br_ctes)
                     br_expr_sql = src_e.sql(sg_d).strip()
                     exp_c = br_ctx._infer_pg_explicit_expr_collation(br_expr_sql) if self.dialect == Dialect.POSTGRES else None
                     # First handle aggregates/windows inside the branch projection.
@@ -2320,20 +2475,56 @@ class DialectBaseMixin(MixinHost):
                             b_exp_colls.append(exp_c)
                             b_ids.append(branch_arm_ids[br_i])
                             continue
+                        # Column may come from a nested derived subquery in this branch's FROM/JOIN.
+                        br_subqs: List[Tuple[Optional[str], sqlglot_exp.Subquery]] = []
+                        br_from = br.args.get("from_") or br.args.get("from")
+                        if br_from is not None and isinstance(br_from.this, sqlglot_exp.Subquery):
+                            br_subqs.append(((br_from.this.alias or "").lower() or None, br_from.this))
+                        for br_jn in br.args.get("joins") or ():
+                            if isinstance(br_jn.this, sqlglot_exp.Subquery):
+                                br_subqs.append(((br_jn.this.alias or "").lower() or None, br_jn.this))
+                        sub_ref_t: Optional[str] = None
+                        src_tbl_low = (src_e.table or "").lower() or None
+                        for sq_al, sq_node in br_subqs:
+                            if src_tbl_low is not None and sq_al != src_tbl_low:
+                                continue
+                            sub_ref_t = _infer_relation_branches_col_type(
+                                sq_node.this,
+                                _rel_alias_cols(sq_node),
+                                local_ctes=br_ctes,
+                                target_ident=src_e.name,
+                            )
+                            if sub_ref_t is not None:
+                                break
+                        if sub_ref_t is not None:
+                            b_types.append(sub_ref_t)
+                            b_exp_colls.append(exp_c)
+                            b_ids.append(branch_arm_ids[br_i])
+                            continue
                         # Column may come from an earlier CTE referenced in this branch's FROM/JOIN.
-                        ref_cte: Optional[str] = None
-                        if src_e.table:
-                            cand_t = br_alias_map.get(src_e.table.lower(), src_e.table.lower())
-                            if cand_t in cte_by_name and cand_t not in next_seen:
-                                ref_cte = cand_t
+                        ref_cte_info: Optional[Tuple[str, Optional[List[str]]]] = None
+                        if src_tbl_low is not None:
+                            mapped = br_alias_map.get(src_tbl_low)
+                            if mapped is not None:
+                                cand_t, cand_ren, cand_db = mapped
+                                if not cand_db and cand_t in br_ctes and cand_t not in next_seen:
+                                    ref_cte_info = (cand_t, cand_ren)
+                            elif src_tbl_low in br_ctes and src_tbl_low not in next_seen:
+                                ref_cte_info = (src_tbl_low, None)
                         else:
-                            for t_name in br_alias_map.values():
-                                if t_name in cte_by_name and t_name not in next_seen:
-                                    ref_cte = t_name
+                            for t_name, cand_ren, cand_db in br_alias_map.values():
+                                if not cand_db and t_name in br_ctes and t_name not in next_seen:
+                                    ref_cte_info = (t_name, cand_ren)
                                     break
-                        if ref_cte is not None:
-                            cte_ref_t = self._infer_cte_or_subquery_col_type(
-                                f"{ref_cte}.{src_e.name}", _seen_ctes=next_seen
+                        if ref_cte_info is not None:
+                            ref_cte, ref_ren = ref_cte_info
+                            cte_ref_n = br_ctes[ref_cte]
+                            cte_ref_t = _infer_relation_branches_col_type(
+                                cte_ref_n.this,
+                                _merge_hdr_cols(_cte_hdr_cols(cte_ref_n), ref_ren),
+                                owner_cte_name=ref_cte,
+                                local_ctes=br_ctes,
+                                target_ident=src_e.name,
                             )
                             if cte_ref_t is not None:
                                 b_types.append(cte_ref_t)
@@ -2341,9 +2532,9 @@ class DialectBaseMixin(MixinHost):
                                 b_ids.append(branch_arm_ids[br_i])
                                 continue
                     # Fallback to AST expression inference within this branch's scope
-                    # (guarded against CTE recursion via active_ctes).
+                    # (guarded against recursion via active_ctes).
                     if br_expr_sql and not (
-                        isinstance(src_e, sqlglot_exp.Column) and src_e.name.lower() == ident.lower()
+                        isinstance(src_e, sqlglot_exp.Column) and src_e.name.lower() == cur_ident.lower()
                     ):
                         ast_t = br_ctx._infer_ast_expr_storage_type(br_expr_sql)
                         if ast_t is not None:
@@ -2364,7 +2555,7 @@ class DialectBaseMixin(MixinHost):
                         has_unmodelled_b = True
                 if self.dialect == Dialect.POSTGRES and has_unmodelled_b and not b_types and not has_str_lit_b and not has_null_b:
                     raise UnsupportedMaterializedViewError(
-                        f"A PostgreSQL set-operation column ({ident}) whose arms all have result types the "
+                        f"A PostgreSQL set-operation column ({cur_ident}) whose arms all have result types the "
                         "compiler does not model (for example a jsonb/bytea/interval-valued expression) cannot be "
                         "typed without asking the server; cast the arms to an explicit type."
                     )
@@ -2395,7 +2586,7 @@ class DialectBaseMixin(MixinHost):
         def _cte_hdr_cols(cte_node: sqlglot_exp.CTE) -> Optional[List[str]]:
             table_alias = cte_node.args.get("alias")
             if isinstance(table_alias, sqlglot_exp.TableAlias) and table_alias.columns:
-                return [c.name.lower() for c in table_alias.columns]
+                return [c.name for c in table_alias.columns if c.name]
             return None
 
         # 1. Resolve against the outermost query's FROM / JOIN relations FIRST so
@@ -2405,6 +2596,7 @@ class DialectBaseMixin(MixinHost):
         outer_select = q_ast
         while isinstance(outer_select, sqlglot_exp.Subquery):
             outer_select = outer_select.this
+        outer_ctes = _collect_with_ctes(outer_select, top_ctes)
         if isinstance(outer_select, sqlglot_exp.Select):
             outer_rels: List[Tuple[Optional[str], Any]] = []
             from_node = outer_select.args.get("from_") or outer_select.args.get("from")
@@ -2417,21 +2609,18 @@ class DialectBaseMixin(MixinHost):
                 if qual_low is not None and rel_alias != qual_low:
                     continue
                 if isinstance(rel_node, sqlglot_exp.Subquery):
-                    table_alias = rel_node.args.get("alias")
-                    hdr_cols = (
-                        [c.name.lower() for c in table_alias.columns]
-                        if isinstance(table_alias, sqlglot_exp.TableAlias) and table_alias.columns
-                        else None
+                    res = _infer_relation_branches_col_type(
+                        rel_node.this, _rel_alias_cols(rel_node), local_ctes=outer_ctes
                     )
-                    res = _infer_relation_branches_col_type(rel_node.this, hdr_cols)
                     if res is not None:
                         return res
                 elif isinstance(rel_node, sqlglot_exp.Table):
                     t_low = rel_node.name.lower()
-                    if t_low in cte_by_name:
-                        cte_n = cte_by_name[t_low]
+                    if not rel_node.db and t_low in outer_ctes:
+                        cte_n = outer_ctes[t_low]
+                        eff_hdr = _merge_hdr_cols(_cte_hdr_cols(cte_n), _rel_alias_cols(rel_node))
                         res = _infer_relation_branches_col_type(
-                            cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=t_low
+                            cte_n.this, eff_hdr, owner_cte_name=t_low, local_ctes=outer_ctes
                         )
                         if res is not None:
                             return res
@@ -2442,10 +2631,10 @@ class DialectBaseMixin(MixinHost):
         # 2. If qualified with an explicit CTE or subquery name (e.g. from a nested
         #    branch lookup `u1.v`), match that named CTE/subquery directly.
         if qual_low is not None:
-            if qual_low in cte_by_name:
-                cte_n = cte_by_name[qual_low]
+            if qual_low in outer_ctes:
+                cte_n = outer_ctes[qual_low]
                 res = _infer_relation_branches_col_type(
-                    cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=qual_low
+                    cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=qual_low, local_ctes=outer_ctes
                 )
                 if res is not None:
                     return res
@@ -2463,13 +2652,13 @@ class DialectBaseMixin(MixinHost):
 
         # 3. Fallback: check set-operation CTEs (in reverse declaration order so later
         #    CTEs win over earlier ones) and set-operation subqueries before generic aliases.
-        for cname, cte_n in reversed(cte_order):
+        for cname, cte_n in reversed(list(outer_ctes.items())):
             cte_body = cte_n.this
             while isinstance(cte_body, sqlglot_exp.Subquery):
                 cte_body = cte_body.this
             if isinstance(cte_body, sqlglot_exp.SetOperation):
                 res = _infer_relation_branches_col_type(
-                    cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=cname
+                    cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=cname, local_ctes=outer_ctes
                 )
                 if res is not None:
                     return res
@@ -2500,9 +2689,9 @@ class DialectBaseMixin(MixinHost):
                     if c_def:
                         return self._normalize_dialect_type(c_def.data_type)
 
-        for cname, cte_n in reversed(cte_order):
+        for cname, cte_n in reversed(list(outer_ctes.items())):
             res = _infer_relation_branches_col_type(
-                cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=cname
+                cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=cname, local_ctes=outer_ctes
             )
             if res is not None:
                 return res
