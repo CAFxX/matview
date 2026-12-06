@@ -843,20 +843,20 @@ Deferred compatibility sweep ([`ci-deferred.yml`](.github/workflows/ci-deferred.
 
 | CI job | Python | Database |
 | --- | --- | --- |
-| CPython 3.13 / SQLite | 3.13 | SQLite bundled with CPython (`sqlite3`) |
-| CPython 3.14 / SQLite | 3.14 | SQLite bundled with CPython (`sqlite3`) |
-| SQLite3 Multiple Ciphers | 3.12 | SQLite via `sqlite3mc` |
-| sqlean SQLite | 3.12 | SQLite via `sqlean` |
-| PostgreSQL 16 | 3.12 | `postgres:16` |
-| PostgreSQL 17 | 3.12 | `postgres:17` |
-| Percona PostgreSQL 18 | 3.12 | `percona/percona-distribution-postgresql:18` |
-| MySQL 26.10 Innovation | 3.12 | `mysql:26.10` |
-| MariaDB 11.4 LTS | 3.12 | `mariadb:11.4` |
-| MariaDB 13.0 Rolling | 3.12 | `mariadb:13.0` |
-| Percona Server for MySQL 8.4 | 3.12 | `percona/percona-server:8.4` |
-| Percona Server for MySQL 9.7 | 3.12 | `percona/percona-server:9.7` |
-| Minimum declared dependencies / PostgreSQL 18 | 3.11 | `postgres:18` |
-| Minimum declared dependencies / MySQL 9.7 | 3.11 | `mysql:9.7` |
+| CPython 3.13 / SQLite / suite part 0-3 | 3.13 | SQLite bundled with CPython (`sqlite3`) |
+| CPython 3.14 / SQLite / suite part 0-3 | 3.14 | SQLite bundled with CPython (`sqlite3`) |
+| SQLite3 Multiple Ciphers / suite part 0-3 | 3.12 | SQLite via `sqlite3mc` |
+| sqlean SQLite / suite part 0-3 | 3.12 | SQLite via `sqlean` |
+| PostgreSQL 16 / suite part 0-3 | 3.12 | `postgres:16` |
+| PostgreSQL 17 / suite part 0-3 | 3.12 | `postgres:17` |
+| Percona PostgreSQL 18 / suite part 0-3 | 3.12 | `percona/percona-distribution-postgresql:18` |
+| MySQL 26.10 Innovation / suite part 0-3 | 3.12 | `mysql:26.10` |
+| MariaDB 11.4 LTS / suite part 0-3 | 3.12 | `mariadb:11.4` |
+| MariaDB 13.0 Rolling / suite part 0-3 | 3.12 | `mariadb:13.0` |
+| Percona Server for MySQL 8.4 / suite part 0-3 | 3.12 | `percona/percona-server:8.4` |
+| Percona Server for MySQL 9.7 / suite part 0-3 | 3.12 | `percona/percona-server:9.7` |
+| Minimum declared dependencies / PostgreSQL 18 / suite part 0-3 | 3.11 | `postgres:18` |
+| Minimum declared dependencies / MySQL 9.7 / suite part 0-3 | 3.11 | `mysql:9.7` |
 | Scale-3 differential fuzz / SQLite 3 + transpiled PostgreSQL/MySQL / seed shard 0-10 | 3.12 | SQLite bundled with CPython (`sqlite3`) |
 | Scale-3 differential fuzz / APSW SQLite / seed shard 0-10 | 3.12 | SQLite via `apsw` |
 | Scale-3 differential fuzz / PostgreSQL 17 / seed shard 0-10 | 3.12 | `postgres:17` |
