@@ -931,7 +931,8 @@ class ExactAggregateRoutingMixin(MixinHost):
         if set_returning_functions(self.view, self.dialect) and not isinstance(
             self._item_ast(item.raw_expr), sqlglot_exp.Count
         ):
-            if isinstance(self._item_ast(item.raw_expr), (sqlglot_exp.Star, sqlglot_exp.Column)) and item.raw_expr.strip().endswith("*"):
+            node = self._item_ast(item.raw_expr)
+            if isinstance(node, sqlglot_exp.Star) or (isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star)):
                 raise UnsupportedMaterializedViewError(
                     f"View {self.logical_view_name!r}: {item.raw_expr.strip()!r} over a query that calls a "
                     f"set-returning function is not expanded into columns. List the columns explicitly."
