@@ -63,10 +63,12 @@ SCHEMA = [
 ]
 
 # The views: both join kinds with either table driving (4), each with a
-# LOB-reading aggregate; plus a LOB-counting aggregate and a plain projection.
+# LOB-reading aggregate; an algebraic aggregate of each outer-join driver (the join
+# maintenance builder, the others are group-scoped recomputes); plus a LOB-counting
+# aggregate and a plain projection.
 VIEW_GRAMMAR = [
     (j, d, "agg_len") for j in ("JOIN", "LEFT JOIN") for d in ("t1", "t2")
-] + [("LEFT JOIN", "t1", "agg_lob"), ("JOIN", "t2", "proj")]
+] + [("LEFT JOIN", "t1", "agg"), ("LEFT JOIN", "t2", "agg"), ("LEFT JOIN", "t1", "agg_lob"), ("JOIN", "t2", "proj")]
 
 
 def _view(name: str, join: str, driver: str, shape: str, lob_d: str, lob_o: str) -> ViewDef:
@@ -76,6 +78,7 @@ def _view(name: str, join: str, driver: str, shape: str, lob_d: str, lob_o: str)
     agg = {
         "agg_len": f"COUNT(*) AS c, SUM(LENGTH({other}.{lob_o})) AS s, MAX(LENGTH({driver}.{lob_d})) AS m",
         "agg_lob": f"COUNT({driver}.{lob_d}) AS c, COUNT({other}.{lob_o}) AS c2",
+        "agg": f"COUNT(*) AS c, SUM({other}.id) AS s",
     }
     if shape == "proj":
         return ViewDef(name, f"SELECT {driver}.id AS id, {other}.id AS id2 FROM {frm}", families=("mysql",))
