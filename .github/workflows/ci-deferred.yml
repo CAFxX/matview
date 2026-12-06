@@ -13,9 +13,17 @@ name: CI — Deferred Compatibility Sweep
 #   SQLite/MySQL/MariaDB and over 90 min on PostgreSQL (2026-11-29/30: ~9 min
 #   per seed, 11 seeds), so the PostgreSQL jobs timed out. Each shard job runs
 #   one seed (owner budget: every job within 15 minutes).
-# - Timeouts: 60 min for sweep jobs (slowest measured 30 min, MariaDB 13.0 on
-#   2026-11-18), 20 min for a scale-3 fuzz shard, 10 min for the bookkeeping
-#   jobs.
+# - Full-suite jobs (python-deferred, compatibility-sweep, dependency-minimum)
+#   run test_matview_sync.py as a pool of shards (scripts/ci_parallel.py, one
+#   database per task, as the PR gate does): Suite 12 (the fuzzer, 8 seeds at
+#   scale 2) as four seed shards plus Suites 1, 2-8 and 9-11,13,unit. As a
+#   single serial process the suite took 28-60 min depending on the runner
+#   (MariaDB 13.0: 30 min on 2026-12-03, 47 min on 12-06, cancelled at the
+#   60 min timeout on 12-05 while still progressing, every suite ~2x slower),
+#   so the timeout was no safety margin. Emulated (transpiled) batches still run
+#   in every job: unlike the gate's live jobs this workflow does not skip them.
+# - Timeouts: 30 min for sweep jobs, 20 min for a scale-3 fuzz shard, 10 min
+#   for the bookkeeping jobs.
 #
 # Ownership: a failing scheduled run opens, or comments on, ONE GitHub issue
 # (label ci-deferred, scripts/ci_failure_issue.js, shared with ci-extended.yml).
@@ -90,7 +98,7 @@ jobs:
   python-deferred:
     name: CPython ${{ matrix.python-version }} / SQLite
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -109,13 +117,35 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt
 
-      - name: Run full test suite
-        run: python3 test_matview_sync.py
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run full test suite in parallel shards
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 2/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 3/4" \
+            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_matview_sync.py --suites 2-8" \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   compatibility-sweep:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -247,17 +277,39 @@ jobs:
           MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.image }}
         run: python3 verify_engine_matrix.py
 
-      - name: Run full test suite
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run full test suite in parallel shards (one database per task)
         env:
           POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
           MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
           SQLITE_COMPAT_ENGINE: ${{ matrix.sqlite-engine || '' }}
-        run: python3 test_matview_sync.py
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 2/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 3/4" \
+            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_matview_sync.py --suites 2-8" \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   dependency-minimum:
     name: Minimum declared dependencies / ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -347,11 +399,33 @@ jobs:
           MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.image }}
         run: python3 verify_engine_matrix.py
 
-      - name: Run full test suite with minimum dependencies
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run full test suite with minimum dependencies in parallel shards (one database per task)
         env:
           POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
           MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
-        run: python3 test_matview_sync.py
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 2/4" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 3/4" \
+            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_matview_sync.py --suites 2-8" \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   fuzz-stress:
     name: Scale-3 differential fuzz / ${{ matrix.label }} / seed shard ${{ matrix.shard }}
