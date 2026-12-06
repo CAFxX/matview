@@ -757,6 +757,10 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING AVG(x.g) NOT IN (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id = x.id GROUP BY x.w HAVING SUM(u.g) IN (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING MAX(x.g) IN (SELECT v.g FROM v)", True),
+    # Whatever the strategy: a join aggregate's HAVING is read from the stored aggregates, but the live view is wrong.
+    ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING COUNT(*) IN (SELECT v.g FROM v)", True),
+    ("SELECT x.w, MAX(u.g) AS m FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING MIN(x.g) NOT IN (SELECT v.g FROM v)", True),
+    ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING AVG(u.g) NOT IN (SELECT v.g FROM v)", False),
     # Evaluated over input rows, or never NULL: maintained.
     ("SELECT x.w, COUNT(CASE WHEN COALESCE(x.g, 0) IN (SELECT v.g FROM v) THEN 1 END) AS s FROM x GROUP BY x.w", False),
     ("SELECT x.w, 1 IN (SELECT v.g FROM v) AS f, COUNT(*) AS n FROM x GROUP BY x.w", False),

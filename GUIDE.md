@@ -561,9 +561,14 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   DISTINCT`, `ORDER BY ... LIMIT`, a parenthesized `(VARIANCE(x))`). Cast the
   argument to `DOUBLE` to keep such shapes.
 - On MariaDB, an `IN`/`ANY`/`ALL` subquery predicate whose left side is an
-  aggregate or window result or
-  an uncorrelated scalar subquery (the server answers it wrongly; compute it in
-  a derived table and test it outside); one the server binds differently from
+  aggregate or window result: `IN`, `= ANY`, `<> ALL` and their negations over
+  a `COUNT`, `MIN` or `MAX`, any predicate over a `MIN` or `MAX` without
+  `GROUP BY`, and any aggregate or window result outside a `HAVING`. Other
+  aggregate left sides in a `HAVING` (`SUM`, `AVG`, `COUNT(DISTINCT ..)`,
+  ordering comparisons) are maintained. An uncorrelated scalar subquery left
+  side is refused too, except in `IN`/`ANY` directly in a `WHERE`. (The server
+  answers these wrongly; compute the left side in a derived table and test it
+  outside); one the server binds differently from
   what it looks like (`BETWEEN` before it, `LIKE`/`REGEXP` before `NOT IN`, `=`
   or `<>` before `< ALL` and the like; add parentheses); and guarded predicates
   nested more than six deep.
