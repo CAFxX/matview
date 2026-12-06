@@ -156,15 +156,14 @@ def _stands_in_having(node: sqlglot_exp.Expr, block: sqlglot_exp.Expr) -> bool:
 
 def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[str]) -> None:
     """MariaDB (11.8) answers a subquery predicate wrongly in two ways when its left
-    side holds an aggregate or window result of its own query block, and the views
-    that would hit one are refused; every other aggregate left side is maintained.
+    side holds an aggregate or window result of its own query block. The views that
+    would hit one are refused; a left side in a HAVING is otherwise maintained.
 
     * The live query itself is wrong, depending on the plan: ``IN``, ``= ANY`` and
       their negations over a COUNT, MIN or MAX (not COUNT(DISTINCT)), and any
       predicate over a MIN or MAX of a block without GROUP BY (read from an index).
-    * A cached trigger statement keeps a NULL left side's result, which the guard
-      cannot reach for a result that is not stored in a column: a window or an
-      aggregate that can be NULL (all but COUNT), outside the HAVING of its block."""
+    * A cached trigger statement keeps results across executions that the guard
+      cannot reach, outside the HAVING of the block (seen over a COUNT too)."""
     block = node.find_ancestor(sqlglot_exp.Select)
     own: List[sqlglot_exp.Expr] = []
     for call in node.this.walk():
@@ -182,13 +181,12 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     counted = any(
         isinstance(call, sqlglot_exp.Count) and not isinstance(call.this, sqlglot_exp.Distinct) for call in own
     )
-    nullable = any(not isinstance(call, sqlglot_exp.Count) for call in own)
     if _is_membership_equality(node) and (extremes or counted):
         why = "answers it wrongly for a COUNT, MIN or MAX on its left side"
     elif extremes and block is not None and not block.args.get("group"):
         why = "answers it wrongly for a MIN or MAX on its left side without GROUP BY"
-    elif nullable and not (block is not None and _stands_in_having(node, block)):
-        why = "keeps the result for a NULL window or aggregate on its left side across trigger executions"
+    elif not (block is not None and _stands_in_having(node, block)):
+        why = "keeps the result for a window or aggregate on its left side across trigger executions"
     else:
         return
     raise UnsupportedMaterializedViewError(
