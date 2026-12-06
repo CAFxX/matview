@@ -1,0 +1,356 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-07",
+  "source_commit": "5dead22ea51f86191914ae48cf3f6c8f75dc0503",
+  "principle": "Only record observed execution; planned is not coverage.",
+  "cases": {
+    "projection_filter": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "distinct_projection": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "inner_join_projection": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "left_join_projection": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "multiway_join_aggregate": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "self_join": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "grouped_aggregates": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "filtered_aggregates": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "distinct_aggregates": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "having_transition": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "correlated_exists": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "correlated_not_exists": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "in_subquery": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "scalar_subquery": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "union_all": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "union_distinct": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "intersect": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "except": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "cte_derived": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "recursive_cte": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "window_partition": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "window_running_frame": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "case_coalesce": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "nullable_composite_group": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "filtered_join_aggregate": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "tag_fanout_distinct": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "order_payment_refund_cte": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "not_in_null_semantics": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    },
+    "derived_union_all_grouped_sum": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
+    }
+  },
+  "audit_runs": [
+    {
+      "id": "ci-required-47702250004",
+      "url": "https://github.com/CAFxX/matview/actions/runs/47702250004",
+      "commit": "5dead22ea51f86191914ae48cf3f6c8f75dc0503",
+      "event": "push",
+      "conclusion": "success",
+      "evidence": "GitHub Actions observed; not executed in this automation's container",
+      "native_matrix": [
+        "SQLite stdlib 3 / Python 3.11",
+        "SQLite stdlib 3 / Python 3.15",
+        "APSW SQLite",
+        "SQLCipher 4",
+        "Turso libSQL",
+        "PostgreSQL 15",
+        "PostgreSQL 18",
+        "MySQL 8.4",
+        "MySQL 9.7",
+        "MariaDB 10.11",
+        "MariaDB 11.8",
+        "MariaDB 12.3"
+      ],
+      "tests": [
+        "test_query_ast_fuzzer.py",
+        "test_p1_hypothesis_stateful.py",
+        "test_oracle_adversarial_boundaries.py",
+        "test_oracle_mutation_sensitivity.py",
+        "test_native_dml_interactions.py",
+        "test_generated_code_environment.py",
+        "test_pg_select_list_srf.py",
+        "test_native_function_classification.py",
+        "deterministic full suites",
+        "fixed-seed Suite 12 differential campaign"
+      ],
+      "scope_note": "Only CI-asserted results are covered; best-effort/opt-in cases retain their explicit limitation labels."
+    },
+    {
+      "id": "ci-extended-47702249967",
+      "url": "https://github.com/CAFxX/matview/actions/runs/47702249967",
+      "commit": "5dead22ea51f86191914ae48cf3f6c8f75dc0503",
+      "event": "push",
+      "conclusion": "success",
+      "campaign": "scale 2; 8 seeds x 3 scenarios x 70 views x 60 mutations per target",
+      "native_matrix": [
+        "SQLite 3 / Python 3.12",
+        "PostgreSQL 18",
+        "MySQL 8.4",
+        "MariaDB 12.3"
+      ],
+      "evidence": "Native scheduled/extended CI observed; all four jobs succeeded."
+    },
+    {
+      "id": "ci-deferred-scale3-47645733366",
+      "url": "https://github.com/CAFxX/matview/actions/runs/47645733366",
+      "commit": "bcd4e01cec0b033b19db8950ab48f7f77950a892",
+      "event": "schedule",
+      "conclusion": "failure",
+      "campaign": "scale 3; MySQL 8.4 seed 1337 scenario 1; shard 1",
+      "finding": "Existing TODO at current master lines 104-106 concerns server-typed results over set-operation-derived columns. The failure was a compile-time refusal to prove types for SUM/MIN/MAX over derived set-operation expressions, not a demonstrated live-view mismatch. The current master SHA was not replayed; keep unresolved."
+    }
+  ],
+  "coverage_gaps": [
+    {
+      "id": "G-2026-12-07-01",
+      "status": "open",
+      "area": "generated SQL evidence",
+      "detail": "Actual emitted DDL, trigger/function bodies and per-mutation statements were not extracted for the representative changed paths during this run. CI tests passed but their success is not a substitute for recording the SQL and EXPLAIN plans."
+    },
+    {
+      "id": "G-2026-12-07-02",
+      "status": "open",
+      "area": "monthly scale-3 campaign",
+      "detail": "The scheduled scale-3 MySQL 8.4 failure is from bcd4e01, not current master 5dead22e. Replay the recorded seed/configuration at the current SHA and reduce or close only after verified."
+    },
+    {
+      "id": "G-2026-12-07-03",
+      "status": "open",
+      "area": "DBA alternatives/benchmark",
+      "detail": "No new equivalent maintenance alternative or table-size/delta-size benchmark was run in this automation; no performance claims added."
+    },
+    {
+      "id": "G-2026-12-07-04",
+      "status": "open",
+      "area": "seed execution",
+      "detail": "The new derived UNION ALL grouped SUM workload is planned only. No parser, compiler, native, differential or plan evidence recorded."
+    }
+  ]
+}
