@@ -3772,9 +3772,7 @@ def inline_plain_views(
             with_node = node.args.get("with_") or node.args.get("with")
             if isinstance(with_node, sqlglot_exp.With):
                 is_rec = bool(with_node.args.get("recursive"))
-                all_siblings_visible = (dialect == Dialect.SQLITE) or (
-                    is_rec and dialect == Dialect.POSTGRES
-                )
+                all_siblings_visible = is_rec and dialect != Dialect.MYSQL
                 inner_ctes: Set[str] = set(scope_ctes)
                 if all_siblings_visible:
                     for cte in with_node.expressions:
