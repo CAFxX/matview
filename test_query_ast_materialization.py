@@ -672,7 +672,7 @@ _MEMBERSHIP_SUBQUERIES = {
     "decimal": "SELECT v.g + 0.0 FROM v",
     "sum_grouped": "SELECT SUM(v.g) FROM v GROUP BY v.id",
     "max_grouped": "SELECT MAX(v.g) FROM v GROUP BY v.id",
-    "cast_sum_grouped": "SELECT CAST(SUM(v.g) AS SIGNED) FROM v GROUP BY v.id",
+    "count_grouped": "SELECT COUNT(v.g) FROM v GROUP BY v.id",
     "distinct": "SELECT DISTINCT v.g FROM v",
     "union": "SELECT v.g FROM v UNION SELECT u.g FROM u",
     "union_all": "SELECT v.g FROM v WHERE v.id > 1 UNION ALL SELECT u.g FROM u WHERE u.g IS NULL",
@@ -1081,7 +1081,7 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
     # Combinations the deal may leave out: the left sides MariaDB answers by the subquery's type
     # against subqueries of each type, in a HAVING.
     for lhs, sub_name in (
-        ("SUM(x.g)", "decimal"), ("AVG(x.g)", "sum_grouped"), ("SUM(x.g)", "cast_sum_grouped"), ("AVG(x.g)", "plain"),
+        ("SUM(x.g)", "decimal"), ("AVG(x.g)", "sum_grouped"), ("SUM(x.g)", "count_grouped"), ("AVG(x.g)", "plain"),
     ):
         operator = deal("boundary_operator", ("IN", "NOT IN") if sqlite else ("IN", "NOT IN", "= ANY", "<> ALL"))
         sub = _MEMBERSHIP_SUBQUERIES[sub_name]
