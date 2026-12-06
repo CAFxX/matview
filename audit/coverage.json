@@ -258,7 +258,9 @@
     },
     "derived_union_all_grouped_sum": {
       "status": "planned",
-      "parsed": [],
+      "parsed": [
+        "SQLite 3.46.1: standalone SELECT executed; syntax and duplicate contribution sanity only"
+      ],
       "compiled": [],
       "native_executed": [],
       "differentially_verified": [],
