@@ -10,6 +10,7 @@ import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
+from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from .._host import MixinHost
 from ..aggregate_semantics import is_aggregate_call
@@ -232,8 +233,8 @@ def _refuse_aggregate_left_side(
 
 
 _ORDERING_NODES = (sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE)
-_ORDERING_TOKEN = {sqlglot_exp.GT: ">", sqlglot_exp.GTE: ">=", sqlglot_exp.LT: "<", sqlglot_exp.LTE: "<="}
-_MYSQL_QUANTIFIED_ALIASES = ("__mv_q", "__mv_c")
+# What can make a table a ``const`` table (read once, before the join): a unique-key lookup needs an equality.
+_PINNING_NODES = (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ, sqlglot_exp.In)
 
 
 def _is_ordering_quantified(node: sqlglot_exp.Expr) -> bool:
@@ -241,114 +242,163 @@ def _is_ordering_quantified(node: sqlglot_exp.Expr) -> bool:
 
 
 def _stands_in_condition(node: sqlglot_exp.Expr) -> bool:
-    """Whether ``node`` is part of a WHERE, HAVING or JOIN .. ON condition."""
+    """Whether ``node`` is part of a WHERE or JOIN .. ON condition."""
     parent = node.parent
     while parent is not None and not isinstance(parent, (sqlglot_exp.Select, sqlglot_exp.Subquery, sqlglot_exp.SetOperation)):
-        if isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having, sqlglot_exp.Join)):
+        if isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Join)):
             return True
         parent = parent.parent
     return False
 
 
-def _has_aggregate_or_window(node: sqlglot_exp.Expr) -> bool:
-    return any(isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Window)) for n in node.walk())
+class _Sources:
+    """Which columns of a query vary from one scanned row to the next, by sqlglot's scopes.
+
+    A column varies when every table it can belong to is a base table that the server may not read once
+    before the join: a ``const`` table is one that an equality ties to a value, to a column of another
+    const table or of a derived table (a unique-key lookup), or that ``USING``/``NATURAL JOIN`` ties.
+    The columns of a derived table, CTE or table function never vary (they may hold one row), nor
+    those of a table behind an equality with a constant or a subquery. An equality between columns of
+    two scanned tables (a join) makes neither const. An unqualified column may belong to any table in
+    reach: it varies only if all of them do."""
+
+    def __init__(self, root: sqlglot_exp.Expr) -> None:
+        self._scope_of_block: Dict[int, Scope] = {}
+        self._sources: Dict[int, Dict[str, Any]] = {}  # id(scope) -> lower-cased alias -> Table or Scope
+        scopes = traverse_scope(root)
+        for scope in scopes:
+            self._sources[id(scope)] = {alias.lower(): source for alias, source in scope.sources.items()}
+            self._scope_of_block[id(scope.expression)] = scope
+        self._const: Set[int] = set()  # id of each Table that may be const
+        for scope in scopes:
+            if any(j.args.get("using") or j.args.get("method") for j in scope.expression.args.get("joins") or ()):
+                self._const.update(id(t) for t in self._sources[id(scope)].values() if isinstance(t, sqlglot_exp.Table))
+        equalities = [n for n in root.walk() if isinstance(n, _PINNING_NODES)]
+        while any([self._tie(node) for node in equalities]):  # a table tied to a const table is const too
+            pass
+
+    def _scope_holding(self, node: sqlglot_exp.Expr) -> Optional[Scope]:
+        # The block that holds ``node`` (sqlglot's own column lists leave out a name that is also an output alias).
+        holder: Optional[sqlglot_exp.Expr] = node.parent
+        while holder is not None and id(holder) not in self._scope_of_block:
+            holder = holder.parent
+        return self._scope_of_block.get(id(holder))
+
+    def _candidates(self, column: sqlglot_exp.Column) -> List[Tuple[Scope, Any]]:
+        """The (scope, source) pairs ``column`` may refer to; empty when it names none."""
+        scope = self._scope_holding(column)
+        found: List[Tuple[Scope, Any]] = []
+        name = column.table.lower()
+        while scope is not None:
+            sources = self._sources[id(scope)]
+            if name:
+                if name in sources:
+                    return [(scope, sources[name])]
+            else:
+                found.extend((scope, source) for source in sources.values())
+            scope = scope.parent
+        return found
+
+    @staticmethod
+    def _is_base_table(source: Any) -> bool:
+        return isinstance(source, sqlglot_exp.Table) and isinstance(source.this, sqlglot_exp.Identifier)
+
+    def _surely_scanned(self, source: Any) -> bool:
+        return self._is_base_table(source) and id(source) not in self._const
+
+    def _fixed(self, values: Sequence[sqlglot_exp.Expr], block: Optional[Scope]) -> bool:
+        """Whether ``values`` are the same for every row the block scans: no column of a table of the
+        block that is not const (a column of an enclosing block is fixed while the block runs). A
+        subquery is a value too: evaluated once, or left to the engine."""
+        return all(
+            value.find(sqlglot_exp.Subquery, sqlglot_exp.Select) is not None
+            or all(
+                scope is not block or not self._surely_scanned(source)
+                for column in value.find_all(sqlglot_exp.Column)
+                for scope, source in self._candidates(column)
+            )
+            for value in values
+        )
+
+    def _tie(self, node: sqlglot_exp.Expr) -> bool:
+        """Mark the tables of the side of an equality that the other side fixes; whether any was new."""
+        if isinstance(node, sqlglot_exp.In):
+            pairs = [(node.this, [*(node.expressions or ()), *([node.args["query"]] if node.args.get("query") else [])])]
+        else:
+            pairs = [(node.this, [node.expression]), (node.expression, [node.this])]
+        block = self._scope_holding(node)
+        changed = False
+        for tied, others in pairs:
+            if not self._fixed(others, block):
+                continue
+            for column in tied.find_all(sqlglot_exp.Column):
+                for _, source in self._candidates(column):
+                    if self._is_base_table(source) and id(source) not in self._const:
+                        self._const.add(id(source))
+                        changed = True
+        return changed
+
+    def classify(self, lhs: sqlglot_exp.Expr) -> Tuple[bool, bool]:
+        """(some column of ``lhs`` varies, some column of ``lhs`` is bound to a table outside it). A
+        column of a table local to a subquery of ``lhs`` is neither: that subquery is read once."""
+        varies = bound = False
+        for column in lhs.find_all(sqlglot_exp.Column):
+            candidates = self._candidates(column)
+            outside = [source for scope, source in candidates if not _inside(scope.expression, lhs)]
+            if candidates and not outside:
+                continue
+            bound = True
+            varies = varies or (bool(candidates) and all(self._surely_scanned(source) for source in outside))
+        return varies, bound
 
 
-_EQUALITY_NODES = (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ, sqlglot_exp.In)
-
-
-def _scanned_base_table_names(root: sqlglot_exp.Expr) -> Set[str]:
-    """Aliases of the base tables of ``root`` that no equality, ``IN`` or ``USING`` ties to a value:
-    MySQL reads such a table by scanning it, so a condition on its columns is never constant for the
-    scan. A table behind an equality may be a ``const`` table (a primary-key lookup), and a derived
-    table or CTE may hold one row (the optimizer materializes it first): both stay out of this set."""
-    derived = {cte.alias_or_name.lower() for cte in root.find_all(sqlglot_exp.CTE)}
-    pinned: Set[str] = set()
-    for node in root.walk():
-        if isinstance(node, _EQUALITY_NODES):
-            pinned.update(c.table.lower() for c in node.find_all(sqlglot_exp.Column) if c.table)
-        elif isinstance(node, sqlglot_exp.Join) and (node.args.get("using") or node.args.get("method")):
-            return set()  # USING / NATURAL join: columns are tied without a visible equality
-    return {
-        t.alias_or_name.lower()
-        for t in root.find_all(sqlglot_exp.Table)
-        if not isinstance(t.this, sqlglot_exp.Func)
-        and t.name.lower() not in derived
-        and t.alias_or_name.lower() not in pinned
-    }
-
-
-def _may_be_constant(lhs: sqlglot_exp.Expr, scanned: AbstractSet[str]) -> bool:
-    """Whether ``lhs`` can be constant for the rows the query scans: it reads no column of a table that
-    is surely scanned. A column of a table local to a subquery inside ``lhs`` does not count (that
-    subquery is evaluated once unless it reads a scanned outer column, which does count)."""
-    for column in lhs.find_all(sqlglot_exp.Column):
-        table = column.table.lower()
-        local = False
-        block = column.parent
-        while block is not None and block is not lhs.parent:
-            if isinstance(block, sqlglot_exp.Select):
-                sources = [block.args.get("from_") or block.args.get("from"), *(block.args.get("joins") or [])]
-                if any(
-                    t.alias_or_name.lower() == table for source in sources if source is not None for t in source.find_all(sqlglot_exp.Table)
-                ):
-                    local = True
-                    break
-            block = block.parent
-        if not local and table in scanned:
-            return False
-    return True
+def _inside(node: sqlglot_exp.Expr, ancestor: sqlglot_exp.Expr) -> bool:
+    current: Optional[sqlglot_exp.Expr] = node
+    while current is not None and current is not ancestor:
+        current = current.parent
+    return current is ancestor
 
 
 def guard_mysql_quantified_comparisons(sql: str) -> str:
-    """Evaluate ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a condition without
-    MySQL's rewrite of it into a ``MAX``/``MIN`` comparison.
+    """Keep MySQL's answer to ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a WHERE or JOIN .. ON
+    condition fresh when the comparison may be constant for the rows the query scans.
 
-    MySQL 8.4 keeps one fact of that rewrite -- whether the subquery has produced
-    a row -- across the executions of a cached trigger statement when the whole
-    comparison is constant for the scanned tables (its left side is a column of
-    a one-row derived table, or of a table read by a primary key, and the
-    subquery is uncorrelated): after the subquery's table is emptied the
-    predicate keeps answering for the rows it had before, and the stored view
-    goes stale. The equivalent
-    ``(SELECT CASE MAX(CASE (lhs op q.c) WHEN 1 THEN .. END) .. FROM (subquery) AS q (c))``
-    gives the same three-valued answer (TRUE over no rows for ALL, FALSE for ANY)
-    from a plain aggregate. Only conditions are rewritten (a select-list value
-    keeps its engine-given type); a left side with an aggregate or window is left
-    to the engine, and so is one that reads a column of a base table that is surely
-    scanned (nothing ties it to a value: see `_scanned_base_table_names`), where the
-    engine's own MIN/MAX plan is correct and linear while the rewrite would rescan
-    the subquery per row. The text is returned unchanged when nothing is rewritten."""
+    MySQL 8.4 rewrites such a comparison into a ``MAX``/``MIN`` comparison. When its left side is a
+    column of a ``const`` table (a one-row derived table or CTE, a table read by a unique key) it folds
+    the whole condition to a constant once, keeping one fact -- whether the subquery produced a row --
+    across the executions of a cached trigger statement: after the subquery's table is emptied the
+    predicate keeps answering for the rows it had, and the stored view goes stale. Measured on 8.4
+    over all operators and their negations, with random fillings and emptyings of the subquery's table:
+    stale for exactly these left sides, and never for a literal, an uncorrelated scalar subquery, a column
+    of a scanned table, nor in a HAVING, select list, GROUP BY or ORDER BY.
+
+    The guard makes such a left side non-constant: ``lhs`` becomes ``IF(RAND() < 0, NULL, lhs)`` (the
+    condition is never true, so value and type stay; checked over every pair of column types). The
+    subquery is untouched, so the server accepts and rejects the same bodies as for the live view, and
+    keeps evaluating it once against its cached MIN/MAX, so the cost stays linear. Where the text cannot
+    decide whether the table behind a column is const (a derived table may hold one row, a table behind
+    an equality may be read by a unique key) the guard applies, costing a function call per row; a left
+    side with a column that surely varies, or with none, is left to the engine. The text is returned
+    unchanged when nothing is guarded."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
-    scanned = _scanned_base_table_names(root)
-    targets = [
-        n for n in root.walk()
-        if _is_ordering_quantified(n) and _stands_in_condition(n) and not _has_aggregate_or_window(n.this)
-        and _may_be_constant(n.this, scanned)
-    ]
-    if not targets:
-        return sql
-    alias, column = _MYSQL_QUANTIFIED_ALIASES
-    for node in reversed(targets):  # innermost first: a subquery is rendered after its own rewrite
-        quantifier = node.expression
-        body = quantifier.this.this if isinstance(quantifier.this, sqlglot_exp.Subquery) else quantifier.this
-        if not isinstance(body, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
-            raise UnsupportedMaterializedViewError(
-                f"cannot read the subquery of {node.sql(dialect='mysql')!r}: write it as (SELECT ...)"
-            )
-        compare = f"({node.this.sql(dialect='mysql')} {_ORDERING_TOKEN[type(node)]} {alias}.{column})"
-        if isinstance(quantifier, sqlglot_exp.All):  # TRUE over no rows; a FALSE comparison decides, then a NULL one
-            tail = "WHEN 2 THEN 0 WHEN 1 THEN NULL ELSE 1 END"
-            ranks = "WHEN 1 THEN 0 WHEN 0 THEN 2 ELSE 1"
-        else:  # FALSE over no rows; a TRUE comparison decides, then a NULL one
-            tail = "WHEN 2 THEN 1 WHEN 1 THEN NULL ELSE 0 END"
-            ranks = "WHEN 1 THEN 2 WHEN 0 THEN 0 ELSE 1"
-        rewritten = (
-            f"(SELECT CASE MAX(CASE {compare} {ranks} END) {tail} "
-            f"FROM ({body.sql(dialect='mysql')}) AS {alias} ({column}))"
-        )
-        node.replace(parse_sql_ast(rewritten, dialect=Dialect.MYSQL))
-    return root.sql(dialect="mysql")
+    try:
+        sources: Optional[_Sources] = _Sources(root)
+    except sqlglot.errors.SqlglotError:  # a query sqlglot cannot scope: guard every condition
+        sources = None
+    targets = []
+    for node in root.walk():
+        if _is_ordering_quantified(node) and _stands_in_condition(node):
+            varies, bound = sources.classify(node.this) if sources is not None else (False, True)
+            if bound and not varies:
+                targets.append(node)
+    for node in targets:
+        lhs = node.this
+        lhs.replace(sqlglot_exp.If(
+            this=sqlglot_exp.LT(this=sqlglot_exp.Rand(), expression=sqlglot_exp.Literal.number(0)),
+            true=sqlglot_exp.Null(),
+            false=lhs.copy(),
+        ))
+    return root.sql(dialect="mysql") if targets else sql
 
 
 def refuse_mariadb_aggregate_left_sides(
