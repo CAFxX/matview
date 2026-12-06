@@ -32,7 +32,7 @@ from .name_binding import qualify_pg_view_sources, strip_mysql_qualified_columns
 from .native_functions import mark_native_aggregates
 from .planner import PlannerMixin
 from .planner_exact_routing import ExactAggregateRoutingMixin
-from .sql_frontend import resolve_statistical_aggregate_aliases
+from .sql_frontend import _refuse_mysql_executable_comments, resolve_statistical_aggregate_aliases
 
 
 class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, MaintenanceMixin, DialectMixin):
@@ -133,6 +133,8 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         eff_batch = max(1, int(batch_size)) if batch_size else 1000
 
         view_spec = resolve_statistical_aggregate_aliases(view_spec, resolved_dialect)
+        if resolved_dialect == Dialect.MYSQL and view_spec.raw_select_sql:
+            _refuse_mysql_executable_comments(view_spec.raw_select_sql)
         cls._refuse_sources_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)
         bound_sources: Tuple[Tuple[str, str], ...] = ()
         if resolved_dialect == Dialect.POSTGRES:

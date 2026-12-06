@@ -1720,6 +1720,26 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="mysql-executable-comments-not-refused",
+        source_path="matview/sql_frontend.py",
+        original="        if dialect == Dialect.MYSQL:\n            _refuse_mysql_executable_comments(item)",
+        replacement="        if False and dialect == Dialect.MYSQL:\n            _refuse_mysql_executable_comments(item)",
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_refuses_executable_comments_and_allows_non_executable"
+        ),
+    ),
+    Mutant(
+        name="mysql-executable-comments-ignores-mariadb-M-bang",
+        source_path="matview/sql_frontend.py",
+        original='                    or (sql[i + 2] == "M" and i + 3 < g_end and sql[i + 3] == "!")\n',
+        replacement='                    or (False and sql[i + 2] == "M" and i + 3 < g_end and sql[i + 3] == "!")\n',
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_refuses_executable_comments_and_allows_non_executable"
+        ),
+    ),
 )
 
 

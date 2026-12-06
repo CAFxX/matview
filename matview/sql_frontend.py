@@ -218,6 +218,8 @@ def _tokenize_sql(
         tokens: Optional[List[Any]] = _tokenize(sql)
     except sqlglot.errors.TokenError:
         tokens = None
+    if sg_read != "postgres":
+        return tokens if tokens is not None else _tokenize(sql)
     if tokens is not None and not any(
         token.token_type == SQLGlotTokenType.HEREDOC_STRING or token.text[:1] == "$" for token in tokens
     ):
@@ -808,6 +810,71 @@ def build_create_index_sql(
     if nulls_not_distinct:
         sql = f"{sql} NULLS NOT DISTINCT"
     return sql + ";"
+
+
+def _has_mysql_executable_comment(sql: str) -> bool:
+    """True iff ``sql`` contains a MySQL/MariaDB executable block comment
+    (``/*! ... */`` or ``/*M! ... */``) outside string literals, quoted
+    identifiers, and line comments (``-- ...``, ``# ...``).
+
+    Token spans come from ``sqlglot.tokenize(..., read="mysql")``, so only
+    inter-token gaps (whitespace and comments) are inspected.
+    """
+    if not sql:
+        return False
+    try:
+        toks = _tokenize_sql(sql, read="mysql", commands=False)
+    except sqlglot.errors.TokenError:
+        return False
+    spans: List[Tuple[int, int]] = []
+    cursor = 0
+    for tok in toks:
+        if tok.start > cursor:
+            spans.append((cursor, tok.start))
+        # Multi-word merged keywords (e.g. `GROUP /*! ... */ BY`, `ORDER /*! ... */ BY`,
+        # `PARTITION /*! ... */ BY`) embed comments inside a single token span.
+        if (
+            getattr(tok, "comments", None)
+            and tok.token_type not in (SQLGlotTokenType.STRING, SQLGlotTokenType.IDENTIFIER)
+            and tok.end >= tok.start
+        ):
+            spans.append((tok.start, tok.end + 1))
+        cursor = tok.end + 1
+    if cursor < len(sql):
+        spans.append((cursor, len(sql)))
+
+    for g_start, g_end in spans:
+        i = g_start
+        while i < g_end:
+            ch = sql[i]
+            if ch == "#" or (ch == "-" and i + 1 < g_end and sql[i + 1] == "-"):
+                while i < g_end and sql[i] != "\n":
+                    i += 1
+                i += 1
+                continue
+            if ch == "/" and i + 1 < g_end and sql[i + 1] == "*":
+                if i + 2 < g_end and (
+                    sql[i + 2] == "!"
+                    or (sql[i + 2] == "M" and i + 3 < g_end and sql[i + 3] == "!")
+                ):
+                    return True
+                i += 2
+                while i + 1 < g_end and not (sql[i] == "*" and sql[i + 1] == "/"):
+                    i += 1
+                i += 2
+                continue
+            i += 1
+    return False
+
+
+def _refuse_mysql_executable_comments(sql: str) -> None:
+    if _has_mysql_executable_comment(sql):
+        raise UnsupportedMaterializedViewError(
+            "MySQL/MariaDB executable comments (/*! ... */ or /*M! ... */) are not supported "
+            "in materialized view definitions because the server executes them conditionally by "
+            "version while the parser strips comments. Rewrite the view using standard SQL "
+            "without executable comments."
+        )
 
 
 def _strip_sql_comments(
@@ -3355,6 +3422,8 @@ def parse_view_index_spec(
     if not isinstance(spec, str):
         raise ValueError(f"Unsupported index specification type: {type(spec).__name__}")
 
+    if dialect == Dialect.MYSQL:
+        _refuse_mysql_executable_comments(spec)
     s = _strip_sql_comments(spec, dialect=dialect).strip().rstrip(";").strip()
     if not s:
         raise ValueError(f"Empty index specification: {spec!r}")
@@ -3428,6 +3497,8 @@ def parse_view_ast(
     Parses a `CREATE VIEW ... AS SELECT ...` or standalone `SELECT ...` query into
     a `SQLSelectAST` backed by `sqlglot.parse_one`.
     """
+    if dialect == Dialect.MYSQL:
+        _refuse_mysql_executable_comments(view_or_select_sql)
     clean = _strip_sql_comments(view_or_select_sql, dialect=dialect).strip().rstrip(";").strip()
     sg_ast = parse_sql_ast(clean, dialect=dialect)
     toks = _tokenize_sql(clean, read=_sqlglot_dialect(dialect))
@@ -3469,10 +3540,12 @@ def parse_plain_views(
 ) -> Dict[str, str]:
     """Extract plain ``CREATE [OR REPLACE] VIEW ... AS ...`` definitions from a schema SQL script."""
     eff_dialect = dialect if dialect is not None else Dialect.SQLITE
-    clean = _strip_sql_comments(schema_sql, dialect=eff_dialect)
     out: Dict[str, str] = {}
-    for raw_stmt in _split_top_level(clean, ";", dialect=eff_dialect):
-        stmt_s = raw_stmt.strip()
+    for raw_part in _split_top_level(schema_sql, ";", dialect=eff_dialect):
+        raw_s = raw_part.strip()
+        if not raw_s:
+            continue
+        stmt_s = _strip_sql_comments(raw_s, dialect=eff_dialect).strip()
         if not stmt_s:
             continue
         _refuse_unreadable_unicode_identifiers(stmt_s, eff_dialect)
@@ -3495,7 +3568,7 @@ def parse_plain_views(
             v_name = ""
         if not v_name or v_name.startswith(("__matview_", "__mv_")):
             continue
-        out[v_name] = stmt_s
+        out[v_name] = raw_s if eff_dialect == Dialect.MYSQL else stmt_s
     return out
 
 
@@ -3667,6 +3740,8 @@ def inline_plain_views(
         return body
 
     def _parse_plain_view_body(view_name: str, def_sql: str) -> Tuple[sqlglot_exp.Expr, List[str]]:
+        if dialect == Dialect.MYSQL:
+            _refuse_mysql_executable_comments(def_sql)
         cleaned = _strip_sql_comments(def_sql, dialect=dialect).strip().rstrip(";").strip()
         try:
             ast = parse_sql_ast(cleaned, dialect=dialect).copy()
@@ -3842,6 +3917,8 @@ def _parse_single_create_view_stmt(
     schemas: Optional[Mapping[str, TableSchema]] = None,
 ) -> ViewSpec:
     """Parses a single `CREATE VIEW ... AS SELECT ...` statement into a `ViewSpec` using `sqlglot.parse_one`."""
+    if dialect == Dialect.MYSQL:
+        _refuse_mysql_executable_comments(stmt_sql)
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
     try:
         create_ast = parse_sql_ast(clean, dialect=dialect)
@@ -4136,6 +4213,8 @@ def _parse_view_definitions(
                 initial_specs.append(_maybe_inline_spec(av))
             continue
         _refuse_unreadable_unicode_identifiers(item, dialect)
+        if dialect == Dialect.MYSQL:
+            _refuse_mysql_executable_comments(item)
         clean = _strip_sql_comments(item, dialect=dialect).strip()
         stmts = [st.strip() for st in _split_top_level(clean, ";", dialect=dialect) if st.strip()]
         if not stmts:
