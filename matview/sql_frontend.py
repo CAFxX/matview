@@ -218,7 +218,7 @@ def _tokenize_sql(
         tokens: Optional[List[Any]] = _tokenize(sql)
     except sqlglot.errors.TokenError:
         tokens = None
-    if sg_read != "postgres":
+    if sg_read == "mysql":
         return tokens if tokens is not None else _tokenize(sql)
     if tokens is not None and not any(
         token.token_type == SQLGlotTokenType.HEREDOC_STRING or token.text[:1] == "$" for token in tokens
