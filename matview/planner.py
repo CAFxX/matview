@@ -5130,6 +5130,7 @@ class PlannerMixin(MixinHost):
             raw = self._compile_tier3_atomic_sync()
         if self.dialect == Dialect.MYSQL:
             self._enforce_mariadb_statistical_exactness(raw.reader_view_ddl or "")
+            self._enforce_mariadb_aggregate_left_sides()
             self._enforce_mysql_minmax_typing()
         plan = self._finalize_plan_backfill(raw)
         diags = list(getattr(getattr(self, "_context", None), "strategy_diagnostics", ()) or ())

@@ -196,6 +196,15 @@ def _refuse_aggregate_left_side(node: sqlglot_exp.Expr, aggregates: AbstractSet[
     )
 
 
+def refuse_mariadb_aggregate_left_sides(sql: str, aggregates: AbstractSet[str] = frozenset()) -> None:
+    """Refuse a view whose subquery predicate has a left side MariaDB gets wrong
+    (see `_refuse_aggregate_left_side`), whatever strategy would maintain it: the
+    live view is wrong even where the maintenance code never evaluates the predicate."""
+    for node in parse_sql_ast(sql, dialect=Dialect.MYSQL).walk():
+        if _is_subquery_predicate(node):
+            _refuse_aggregate_left_side(node, aggregates)
+
+
 def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozenset()) -> str:
     """Keep a NULL left side away from MariaDB's ``[NOT] IN (subquery)`` and
     quantified comparisons.
@@ -558,6 +567,10 @@ class MySQLDialectMixin(MixinHost):
             if not whole_item and target.find_ancestor(sqlglot_exp.Select) is root:
                 issues.append(target.sql(dialect="mysql"))
         return issues
+
+    def _enforce_mariadb_aggregate_left_sides(self) -> None:
+        if self.subdialect == EngineSubdialect.MARIADB:
+            refuse_mariadb_aggregate_left_sides(self.view.raw_select_sql, self._native_aggregate_names())
 
     def _enforce_mysql_minmax_typing(self) -> None:
         issues = self._mysql_untyped_minmax_uses()
