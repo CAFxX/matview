@@ -14,6 +14,7 @@ from sqlglot import exp as sqlglot_exp
 
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
+from .aggregate_semantics import is_sqlite_scalar_minmax_node
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
@@ -143,6 +144,8 @@ def _iter_agg_ast_nodes(root: sqlglot_exp.Expr, dialect: Dialect) -> List[sqlglo
                         out.append(n)
                     continue
         if isinstance(n, sqlglot_exp.AggFunc) and id(n) not in seen:
+            if is_sqlite_scalar_minmax_node(n, _sqlglot_dialect(dialect)):
+                continue
             parent = n.parent
             if isinstance(parent, sqlglot_exp.Dot) and parent.expression is n:
                 if _unwrap_pg_catalog_agg_node(parent, dialect) is None:
@@ -756,6 +759,10 @@ class PlannerMixin(MixinHost):
             # INTEGER affinity, the only one that always yields an integer, is a
             # type name containing "INT".
             return "INT" in self._sqlite_cast_type_texts().get(id(arg), "").upper()
+        if isinstance(arg, (sqlglot_exp.Least, sqlglot_exp.Greatest)) and arg.this is not None:
+            return self._sqlite_provably_integer(arg.this, root) and all(
+                self._sqlite_provably_integer(x, root) for x in arg.expressions
+            )
         if not isinstance(arg, sqlglot_exp.Column) or not arg.name:
             return False
         ts = self._sqlite_column_table(arg, root)
@@ -1053,7 +1060,7 @@ class PlannerMixin(MixinHost):
         if isinstance(e, sqlglot_exp.Div):
             fam = combine(self._float_expr_family(e.this, resolver), self._float_expr_family(e.expression, resolver))
             return "float" if fam == "float" else None
-        if isinstance(e, sqlglot_exp.Coalesce):
+        if isinstance(e, (sqlglot_exp.Coalesce, sqlglot_exp.Least, sqlglot_exp.Greatest)):
             return combine(self._float_expr_family(e.this, resolver), *[self._float_expr_family(x, resolver) for x in e.expressions])
         if isinstance(e, sqlglot_exp.Case):
             branches = [i.args.get("true") for i in e.args.get("ifs") or []]
@@ -2341,6 +2348,7 @@ class PlannerMixin(MixinHost):
                 if fn_up in agg_targets and idx + 1 < n and toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN:
                     depth = 0
                     rp_idx = -1
+                    has_top_level_comma = False
                     for j in range(idx + 1, n):
                         if toks[j].token_type == SQLGlotTokenType.L_PAREN:
                             depth += 1
@@ -2349,6 +2357,12 @@ class PlannerMixin(MixinHost):
                             if depth == 0:
                                 rp_idx = j
                                 break
+                        elif toks[j].token_type == SQLGlotTokenType.COMMA and depth == 1:
+                            has_top_level_comma = True
+                    if self.dialect == Dialect.SQLITE and fn_up in ("MIN", "MAX") and has_top_level_comma:
+                        # SQLite multi-argument min/max is scalar; recurse into its arguments.
+                        idx += 1
+                        continue
                     if rp_idx != -1:
                         end_tok_idx = rp_idx
                         if (

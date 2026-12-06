@@ -105,9 +105,27 @@ def call_name(node: exp.Expr, dialect: str = "postgres") -> str:
     return head.upper() if head else type(node).__name__.upper()
 
 
+def is_sqlite_scalar_minmax_node(node: exp.Expr, dialect: str) -> bool:
+    """True when ``node`` is a SQLite 2+-argument scalar ``min(...)``/``max(...)``
+    parsed as an ``exp.Min``/``exp.Max`` ``AggFunc`` (e.g. ``min(DISTINCT a, b)``)
+    or ``exp.Anonymous``."""
+    if dialect != "sqlite":
+        return False
+    if isinstance(node, (exp.Min, exp.Max)):
+        inner = node.this
+        if isinstance(inner, exp.Distinct) and len(inner.expressions) >= 2:
+            return True
+        return inner is not None and len(node.expressions) >= 1
+    if isinstance(node, exp.Anonymous):
+        return str(node.name).upper() in ("MIN", "MAX") and len(node.expressions) >= 2
+    return False
+
+
 def is_aggregate_call(node: exp.Expr, extra_names: frozenset[str], dialect: str) -> bool:
     """Whether ``node`` is an aggregate call (not a window function)."""
     if isinstance(node.parent, exp.Window):
+        return False
+    if is_sqlite_scalar_minmax_node(node, dialect):
         return False
     if isinstance(node, exp.WithinGroup):
         return True
