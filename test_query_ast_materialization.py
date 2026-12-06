@@ -12,7 +12,11 @@ import urllib.parse
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, List, Optional, Sequence, Set, Tuple
+from decimal import Decimal
+from operator import eq, ge, gt, le, lt, ne
+from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+import sqlglot
+from sqlglot import exp as sqlglot_exp
 
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
@@ -663,6 +667,12 @@ _MEMBERSHIP_SUBQUERIES = {
     "derived": "SELECT d.g FROM (SELECT g FROM v WHERE id > 1) AS d",
     "group_having": "SELECT v.g FROM v GROUP BY v.g HAVING COUNT(*) > 1",
     "aggregate": "SELECT MAX(v.g) FROM v",
+    # MariaDB answers a SUM or AVG left side wrongly against a DECIMAL-valued subquery: an
+    # expression, or an aggregate (SUM and AVG yield DECIMAL), grouped or not.
+    "decimal": "SELECT v.g + 0.0 FROM v",
+    "sum_grouped": "SELECT SUM(v.g) FROM v GROUP BY v.id",
+    "max_grouped": "SELECT MAX(v.g) FROM v GROUP BY v.id",
+    "cast_sum_grouped": "SELECT CAST(SUM(v.g) AS SIGNED) FROM v GROUP BY v.id",
     "distinct": "SELECT DISTINCT v.g FROM v",
     "union": "SELECT v.g FROM v UNION SELECT u.g FROM u",
     "union_all": "SELECT v.g FROM v WHERE v.id > 1 UNION ALL SELECT u.g FROM u WHERE u.g IS NULL",
@@ -690,6 +700,11 @@ _MEMBERSHIP_GROUP_LHS = {
         ("(MAX(x.g), x.w)", "(x.w, x.w + 1)"),
     ),
     "global": (("MAX(x.g)", "SUM(x.g)", "COUNT(*)", "MIN(x.w)", "1.5", "NULL"), ("(MAX(x.g), MIN(x.w))", "(1, NULL)")),
+    # A HAVING tests aggregates: SUM and AVG (DECIMAL) are the left sides MariaDB answers by the subquery's type.
+    "having": (("MAX(x.g)", "SUM(x.g)", "AVG(x.g)", "COUNT(*)"), ("(MAX(x.g), x.w)", "(x.w, x.w + 1)")),
+    "global_having": (
+        ("MAX(x.g)", "SUM(x.g)", "AVG(x.g)", "COUNT(*)", "MIN(x.w)"), ("(MAX(x.g), MIN(x.w))", "(1, NULL)"),
+    ),
 }
 _MEMBERSHIP_OPERATORS = ("IN", "NOT IN", "= ANY", "<> ALL", "= SOME", "> ALL", "<= ANY")
 _MEMBERSHIP_CONTEXTS = {
@@ -701,6 +716,7 @@ _MEMBERSHIP_CONTEXTS = {
     "group_where": "SELECT x.w, COUNT(*) AS n FROM x WHERE {p} GROUP BY x.w",
     "group_item": "SELECT x.w, COUNT(*) AS n, {a} AS f FROM x GROUP BY x.w",
     "having": "SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING NOT ({a})",
+    "global_having": "SELECT COUNT(*) AS n FROM x HAVING NOT ({a})",
     "global": "SELECT COUNT(*) AS n, {a} AS f FROM x",
     "order": "SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w ORDER BY CASE WHEN {a} THEN 0 ELSE 1 END, x.w LIMIT 2",
     # Predicates over input rows, inside an aggregate's argument or beside a window.
@@ -718,14 +734,19 @@ _MEMBERSHIP_TRANSITIONS: Sequence[Sequence[str]] = (
     ("DELETE FROM u", "DELETE FROM s2"),
     ("INSERT INTO u VALUES (1, 1), (2, 2)", "INSERT INTO s2 VALUES (1, 0), (2, 1), (NULL, 3)"),
     ("UPDATE x SET g = 2, w = 1 WHERE id = 5", "DELETE FROM x WHERE id = 1"),
+    # Group sums 3 and 4 and a total of 7, each also in the subquery: aggregate left sides find a match.
+    ("DELETE FROM x", "INSERT INTO x VALUES (1, 2, 1), (2, 1, 1), (3, 4, 2)", "DELETE FROM v",
+     "INSERT INTO v VALUES (1, 1), (2, 3), (3, 4), (4, 7)"),
     ("DELETE FROM v WHERE g IS NOT NULL",),
     ("DELETE FROM v",),
 )
 
 
+# An aggregate inside a subquery of an aggregated projection is an explicit refusal; a HAVING keeps them.
+_MEMBERSHIP_HAVING_SUBQUERIES = tuple(name for name in _MEMBERSHIP_SUBQUERIES if name != "correlated")
 _MEMBERSHIP_GROUPABLE = tuple(
-    name for name, sql in _MEMBERSHIP_SUBQUERIES.items()
-    if name != "correlated" and "COUNT(" not in sql and "MAX(" not in sql
+    name for name in _MEMBERSHIP_HAVING_SUBQUERIES
+    if sqlglot.parse_one(_MEMBERSHIP_SUBQUERIES[name], read="mysql").find(sqlglot_exp.AggFunc) is None
 )
 
 
@@ -761,6 +782,8 @@ _MEMBERSHIP_REGRESSIONS = (
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING COUNT(*) IN (SELECT v.g FROM v)", True),
     ("SELECT x.w, MAX(u.g) AS m FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING MIN(x.g) NOT IN (SELECT v.g FROM v)", True),
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING AVG(u.g) NOT IN (SELECT v.g FROM v)", False),
+    # An aggregate predicate that is not a boolean term of the HAVING is refused (TODO.md: over-refusal for SUM and AVG).
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING (SUM(x.g) IN (SELECT v.g FROM v)) IS NULL", True),
     # Evaluated over input rows, or never NULL: maintained.
     ("SELECT x.w, COUNT(CASE WHEN COALESCE(x.g, 0) IN (SELECT v.g FROM v) THEN 1 END) AS s FROM x GROUP BY x.w", False),
     ("SELECT x.w, 1 IN (SELECT v.g FROM v) AS f, COUNT(*) AS n FROM x GROUP BY x.w", False),
@@ -819,6 +842,8 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id, x.g < ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u) AS f FROM x "
      "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w = 1", False),
     # Aggregate left sides: the quantified comparisons MariaDB answers correctly are maintained.
+    # An aggregate that is no boolean term of the HAVING is refused: kept so, a COUNT is wrong after the subquery changes.
+    ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING (COUNT(*) <= ANY (SELECT v.g FROM v)) IS NULL", True),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(DISTINCT x.g) > ANY (SELECT v.g FROM v)", False),
     ("SELECT x.w, COUNT(*) AS n FROM x JOIN u ON u.id <= x.id GROUP BY x.w HAVING COUNT(DISTINCT x.g) = ANY (SELECT v.g FROM v)", True),
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING COUNT(*) > ALL (SELECT v.g FROM v)", False),
@@ -850,25 +875,142 @@ _MEMBERSHIP_MARIADB_SYNTAX = (
 )
 
 
-def _mariadb_refuses_aggregate_lhs(context: str, lhs: str, operator: str) -> bool:
-    """Whether MariaDB refuses ``lhs operator (subquery)`` in a generated aggregated
-    context: its live answer is wrong for IN/= ANY/<> ALL over a COUNT, MIN or MAX,
-    and for any predicate over a MIN or MAX without GROUP BY; a cached trigger
-    statement keeps results of a window or aggregate, except in a HAVING."""
-    extremes = "MAX(" in lhs or "MIN(" in lhs
-    counted = "COUNT(" in lhs
-    equality = operator in ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL")
-    if equality and (extremes or counted):
-        return True
-    if context == "global" and extremes:
-        return True
-    return context != "having" and any(call in lhs for call in ("MAX(", "MIN(", "SUM(", "COUNT("))
+class _AggregatePredicate(NamedTuple):
+    """``lhs operator (subquery)`` with an aggregate left side, over the rows of ``source``,
+    in the HAVING of a grouped (``GROUP BY x.w``) or global query block, or (``derived``)
+    tested outside the block that computes the left side: the remedy."""
+
+    lhs: str
+    operator: str
+    subquery: str
+    grouped: bool
+    source: str = "x"
+    derived: bool = False
+
+    def groups_sql(self) -> str:
+        """The groups and their left-side values."""
+        return (f"SELECT x.w, {self.lhs} FROM {self.source} GROUP BY x.w" if self.grouped
+                else f"SELECT 0, {self.lhs} FROM {self.source}")
+
+    def _block(self, extra: str = "") -> str:
+        """The block that computes the left side as ``s``, with the group key as ``w``."""
+        return (f"SELECT x.w AS w, {extra}{self.lhs} AS s FROM {self.source} GROUP BY x.w" if self.grouped
+                else f"SELECT 0 AS w, {extra}{self.lhs} AS s FROM {self.source}")
+
+    def keys_sql(self) -> str:
+        """The group keys the server's own answer keeps."""
+        test = f"{self.operator} ({self.subquery})"
+        if self.derived:
+            return f"SELECT d.w FROM ({self._block()}) AS d WHERE d.s {test}"
+        return (f"SELECT x.w FROM {self.source} GROUP BY x.w HAVING {self.lhs} {test}" if self.grouped
+                else f"SELECT 0 FROM {self.source} HAVING {self.lhs} {test}")
+
+    def view_sql(self) -> str:
+        """The view to maintain: the same, with a COUNT(*) column."""
+        test = f"{self.operator} ({self.subquery})"
+        if self.derived:
+            return f"SELECT d.w, d.n FROM ({self._block('COUNT(*) AS n, ')}) AS d WHERE d.s {test}"
+        return (f"SELECT x.w, COUNT(*) AS n FROM {self.source} GROUP BY x.w HAVING {self.lhs} {test}" if self.grouped
+                else f"SELECT COUNT(*) AS n FROM {self.source} HAVING {self.lhs} {test}")
 
 
-def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[str, bool]], Set[str]]:
-    """``count`` generated views (each with whether its left side is an
-    aggregate) and the productions they use; each list of productions is dealt
-    round-robin from a seeded shuffle, so all are reached."""
+# operator -> (comparison, quantifier, negated)
+_OPERATOR_MEANING = {
+    "IN": (eq, "ANY", False), "NOT IN": (eq, "ANY", True), "= ANY": (eq, "ANY", False),
+    "= SOME": (eq, "ANY", False), "<> ALL": (ne, "ALL", False), "> ALL": (gt, "ALL", False),
+    "<= ANY": (le, "ANY", False), "< ANY": (lt, "ANY", False), ">= ALL": (ge, "ALL", False),
+}
+_EQUALITY_OPERATORS = ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL")
+_HAVING_CONTEXTS = ("having", "global_having")
+
+
+def _exact(value: Any) -> Optional[Decimal]:
+    return None if value is None else Decimal(str(value))
+
+
+def _having_keeps(left: Any, rows: Sequence[Any], operator_text: str) -> bool:
+    """SQL's three-valued ``left <operator> (rows)``, from the standard alone: whether a
+    HAVING keeps the group (the predicate is TRUE; FALSE and NULL drop it)."""
+    compare, quantifier, negated = _OPERATOR_MEANING[operator_text]
+    left = _exact(left)
+    answers = [None if left is None or row is None else compare(left, row) for row in map(_exact, rows)]
+    if quantifier == "ANY":
+        result = True if True in answers else None if None in answers else False
+    else:
+        result = False if False in answers else None if None in answers else True
+    return result is not None and result != negated
+
+
+def _measure_aggregate_predicates(
+    conn: Any, predicates: AbstractSet[_AggregatePredicate], transitions: Sequence[Sequence[str]]
+) -> Tuple[Set[_AggregatePredicate], Set[_AggregatePredicate]]:
+    """Where does the server's own answer to a HAVING predicate with an aggregate left
+    side differ from the standard's? Returns (the predicates it answered wrongly in some
+    state, the predicates whose states keep some group and drop another, or whose
+    subquery never has a row). Each state is the loaded rows, then after each transition. The
+    expected answer is computed in Python from the plain left-side and subquery results,
+    so no predicate is evaluated by the engine under test, and no maintenance code runs."""
+    cur = conn.cursor()
+    wrong: Set[_AggregatePredicate] = set()
+    kept: Dict[_AggregatePredicate, int] = dict.fromkeys(predicates, 0)
+    dropped: Dict[_AggregatePredicate, int] = dict.fromkeys(predicates, 0)
+    subquery_rows: Dict[_AggregatePredicate, int] = dict.fromkeys(predicates, 0)
+
+    def measure() -> None:
+        for predicate in predicates:
+            cur.execute(predicate.groups_sql())
+            groups = [(key, left) for key, left in cur.fetchall()]
+            cur.execute(predicate.subquery)
+            rows = [row[0] for row in cur.fetchall()]
+            expected = sorted(repr(key) for key, left in groups if _having_keeps(left, rows, predicate.operator))
+            kept[predicate] += len(expected)
+            dropped[predicate] += len(groups) - len(expected)
+            subquery_rows[predicate] += len(rows)
+            cur.execute(predicate.keys_sql())
+            if sorted(repr(row[0]) for row in cur.fetchall()) != expected:
+                wrong.add(predicate)
+            conn.commit()
+
+    measure()
+    for statements in transitions:
+        for statement in statements:
+            cur.execute(statement)
+        conn.commit()
+        measure()
+    # A subquery that never has a row has nothing to be wrong about: every group is alike.
+    return wrong, {p for p in predicates if (kept[p] and dropped[p]) or not subquery_rows[p]}
+
+
+def _aggregate_calls(expression: str) -> List[sqlglot_exp.Expr]:
+    return [n for n in sqlglot.parse_one(expression, read="mysql").walk()
+            if isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Window))]
+
+
+def _mariadb_refuses_by_policy(context: str, lhs: str, operator_text: str) -> bool:
+    """The refusals GUIDE.md states whatever the server answers: an aggregate or window
+    result outside a HAVING (a cached trigger statement keeps it), IN/ANY/ALL equality over a
+    COUNT, MIN or MAX (wrong in too many plans to tell them apart), and a MIN or MAX in a
+    HAVING without GROUP BY (read from an index)."""
+    calls = _aggregate_calls(lhs)
+    if not calls:
+        return False
+    if context not in _HAVING_CONTEXTS:
+        return True
+    extremes = any(isinstance(c, (sqlglot_exp.Min, sqlglot_exp.Max)) for c in calls)
+    counted = any(isinstance(c, sqlglot_exp.Count) for c in calls)
+    return (operator_text in _EQUALITY_OPERATORS and (extremes or counted)) or (context == "global_having" and extremes)
+
+
+class _GeneratedView(NamedTuple):
+    sql: str
+    uncorrelated: bool  # MariaDB refuses an uncorrelated scalar left side (where the guard applies)
+    policy: bool  # MariaDB refuses it by policy: see `_mariadb_refuses_by_policy`
+    aggregate: Optional[_AggregatePredicate]  # a scalar aggregate predicate in a HAVING: the refusal is measured
+
+
+def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_GeneratedView], Set[str]]:
+    """``count`` generated views and the productions they use; each list of
+    productions is dealt round-robin from a seeded shuffle, so all are reached."""
     rng = random.Random(seed)
     decks: dict = {}
 
@@ -878,8 +1020,8 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
         used.add(f"{name}:{decks[name][-1]}")
         return decks[name].pop()
 
-    def predicate(grouping: Optional[str], groupable: bool = False) -> Tuple[str, str, str]:
-        """The predicate with its left side and operator."""
+    def predicate(grouping: Optional[str], groupable: bool = False, having: bool = False) -> Tuple[str, str, str, Optional[str]]:
+        """The predicate with its left side, operator and (for a scalar one) subquery."""
         shape = deal("shape", ("scalar",) * 4 + ("row",) + (("relation",) if sqlite else ()))
         if sqlite:
             operator = deal("operator", ("IN", "NOT IN"))
@@ -893,20 +1035,29 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
                 else deal("row_lhs", _MEMBERSHIP_ROW_LHS)
             )
             if sqlite and deal("row_target", ("subquery", "relation")) == "relation":
-                return f"{lhs} {operator} s2", lhs, operator
+                return f"{lhs} {operator} s2", lhs, operator, None
             sub = _MEMBERSHIP_ROW_SUBQUERIES[deal("row_sub", list(_MEMBERSHIP_ROW_SUBQUERIES))]
-            return f"{lhs} {operator} ({sub})", lhs, operator
+            return f"{lhs} {operator} ({sub})", lhs, operator, None
         if grouping:
             lhs = deal(f"{grouping}_lhs", _MEMBERSHIP_GROUP_LHS[grouping][0])
         else:
             lhs = deal("input_lhs", _MEMBERSHIP_INPUT_LHS) if groupable else deal("lhs", _MEMBERSHIP_LHS)
         if shape == "relation":
-            return f"{lhs} {operator} {_MEMBERSHIP_RELATIONS[deal('relation', list(_MEMBERSHIP_RELATIONS))]}", lhs, operator
-        # An aggregate inside a subquery of an aggregated projection is an explicit refusal.
+            return f"{lhs} {operator} {_MEMBERSHIP_RELATIONS[deal('relation', list(_MEMBERSHIP_RELATIONS))]}", lhs, operator, None
         deck, names = (
-            ("group_sub", _MEMBERSHIP_GROUPABLE) if grouping or groupable else ("sub", list(_MEMBERSHIP_SUBQUERIES))
+            ("having_sub", _MEMBERSHIP_HAVING_SUBQUERIES) if having
+            else ("group_sub", _MEMBERSHIP_GROUPABLE) if grouping or groupable
+            else ("sub", list(_MEMBERSHIP_SUBQUERIES))
         )
-        return f"{lhs} {operator} ({_MEMBERSHIP_SUBQUERIES[deal(deck, names)]})", lhs, operator
+        sub = _MEMBERSHIP_SUBQUERIES[deal(deck, names)]
+        return f"{lhs} {operator} ({sub})", lhs, operator, sub
+
+    def aggregate_view(context: str, sql: str, lhs: str, operator: str, sub: Optional[str]) -> _GeneratedView:
+        policy = _mariadb_refuses_by_policy(context, lhs, operator)
+        aggregate = None
+        if context in _HAVING_CONTEXTS and sub is not None and not policy and _aggregate_calls(lhs):
+            aggregate = _AggregatePredicate(lhs, operator, sub, context != "global_having")
+        return _GeneratedView(sql, False, policy, aggregate)
 
     used: Set[str] = set()
     views = []
@@ -914,15 +1065,277 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
         context = deal("context", list(_MEMBERSHIP_CONTEXTS))
         template = _MEMBERSHIP_CONTEXTS[context]
         if "{a}" not in template:
-            rows, _, operator = predicate(None, groupable="{r}" in template)
+            rows, _, operator, _ = predicate(None, groupable="{r}" in template)
             # MariaDB also refuses an uncorrelated scalar left side, where the guard applies: not to
             # IN and ANY directly in a WHERE condition, where NULL and FALSE filter alike.
             unguarded = context in ("where", "where_or", "group_where") and operator in ("IN", "= ANY", "= SOME", "<= ANY")
-            views.append((template.format(p=rows, r=rows), rows.startswith(_MEMBERSHIP_UNCORRELATED_LHS) and not unguarded))
+            views.append(_GeneratedView(
+                template.format(p=rows, r=rows), rows.startswith(_MEMBERSHIP_UNCORRELATED_LHS) and not unguarded, False, None,
+            ))
             continue
-        text, lhs, operator = predicate("global" if context == "global" else "grouped")
-        views.append((template.format(a=text), _mariadb_refuses_aggregate_lhs(context, lhs, operator)))
+        grouping = "global" if context == "global" else "global_having" if context == "global_having" else (
+            "having" if context in _HAVING_CONTEXTS else "grouped"
+        )
+        text, lhs, operator, sub = predicate(grouping, having=context in _HAVING_CONTEXTS)
+        views.append(aggregate_view(context, template.format(a=text), lhs, operator, sub))
+    # Combinations the deal may leave out: the left sides MariaDB answers by the subquery's type
+    # against subqueries of each type, in a HAVING.
+    for lhs, sub_name in (
+        ("SUM(x.g)", "decimal"), ("AVG(x.g)", "sum_grouped"), ("SUM(x.g)", "cast_sum_grouped"), ("AVG(x.g)", "plain"),
+    ):
+        operator = deal("boundary_operator", ("IN", "NOT IN") if sqlite else ("IN", "NOT IN", "= ANY", "<> ALL"))
+        sub = _MEMBERSHIP_SUBQUERIES[sub_name]
+        views.append(aggregate_view("having", _MEMBERSHIP_CONTEXTS["having"].format(a=f"{lhs} {operator} ({sub})"), lhs, operator, sub))
     return views, used
+
+
+class MariaDBAggregateLeftSideTests(unittest.TestCase):
+    """Where MariaDB answers a HAVING predicate with a bare aggregate left side wrongly, is
+    refused; elsewhere it is maintained exactly. Which is which is measured here, against the
+    standard, in Python (`_measure_aggregate_predicates`), never read off the implementation:
+    it depends on the type of the subquery's output against the type of the aggregate."""
+
+    TABLES = (
+        "CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, d DECIMAL(10,2), f DOUBLE)",
+        "CREATE TABLE v (id INT PRIMARY KEY, g INT, d DECIMAL(10,2), f DOUBLE, s VARCHAR(10), b BIGINT)",
+        "CREATE TABLE u (id INT PRIMARY KEY, g INT)",
+    )
+    # (left side, operator, subquery, source, MariaDB 10.11 to 12.3 answers it wrongly)
+    JOIN = "x JOIN u ON u.id <= x.id"
+    CASES: Tuple[Tuple[str, str, str, str, bool], ...] = (
+        # A DECIMAL-valued subquery against SUM or AVG of integers or decimals: an expression, a column, an aggregate.
+        ("SUM(x.g)", "IN", "SELECT v.g + 0.0 FROM v", "x", True),
+        ("SUM(x.g)", "NOT IN", "SELECT v.g + 0.0 FROM v", "x", True),
+        ("AVG(x.g)", "<> ALL", "SELECT v.g + 0.0 FROM v", "x", True),
+        ("SUM(x.g)", "IN", "SELECT v.d FROM v", "x", True),
+        ("SUM(x.d)", "NOT IN", "SELECT v.d FROM v", "x", True),
+        ("SUM(x.g)", "= ANY", "SELECT SUM(v.g) FROM v GROUP BY v.id", "x", True),
+        ("SUM(x.g)", "<> ALL", "SELECT SUM(v.g) FROM v", "x", True),
+        ("AVG(x.g)", "IN", "SELECT AVG(v.g) FROM v GROUP BY v.id", "x", True),
+        ("SUM(x.g)", "IN", "SELECT v.g + 0.0 FROM v", JOIN, True),
+        # An integer against BIT_OR (floating-point left sides are refused as plan dependent before this matters).
+        ("BIT_OR(x.g)", "NOT IN", "SELECT v.g FROM v", "x", True),
+        # Another type, or an integer subquery (a column, a MAX, a cast, a string), is answered correctly.
+        ("SUM(x.g)", "IN", "SELECT v.g FROM v", "x", False),
+        ("SUM(x.g)", "NOT IN", "SELECT v.g FROM v", "x", False),
+        ("SUM(x.g)", "IN", "SELECT v.b FROM v", "x", False),
+        ("AVG(x.g)", "<> ALL", "SELECT v.g FROM v", "x", False),
+        ("SUM(x.g)", "= ANY", "SELECT MAX(v.g) FROM v GROUP BY v.id", "x", False),
+        ("SUM(x.g)", "NOT IN", "SELECT CAST(SUM(v.g) AS SIGNED) FROM v GROUP BY v.id", "x", False),
+        ("SUM(x.g)", "IN", "SELECT DISTINCT v.g FROM v", "x", False),
+        ("SUM(x.g)", "IN", "SELECT v.f FROM v", "x", False),
+        ("SUM(x.g)", "IN", "SELECT v.s FROM v", "x", False),
+        ("BIT_OR(x.g)", "IN", "SELECT v.d FROM v", "x", False),
+        # The same aggregates DISTINCT, wrapped in anything, or under an ordering comparison.
+        ("SUM(DISTINCT x.g)", "IN", "SELECT v.g + 0.0 FROM v", "x", False),
+        ("SUM(x.g) + 0", "IN", "SELECT v.g + 0.0 FROM v", "x", False),
+        ("SUM(x.g)", "> ALL", "SELECT v.g + 0.0 FROM v", "x", False),
+        ("SUM(x.g)", "<= ANY", "SELECT SUM(v.g) FROM v GROUP BY v.id", "x", False),
+    )
+    # Without GROUP BY (one group) the server answers them correctly: nothing to refuse.
+    GLOBAL_CASES = (
+        ("SUM(x.g)", "NOT IN", "SELECT v.g + 0.0 FROM v"),
+        ("AVG(x.g)", "IN", "SELECT SUM(v.g) FROM v GROUP BY v.id"),
+    )
+    SEED_ROWS = (
+        "INSERT INTO x VALUES (103, 4, 1, 4, 4), (1, 1, 3, 1, 1), (2, 1, 3, 1, 1)",
+        "INSERT INTO v VALUES (9, 1, 1, 1, '1', 1), (10, 2, 2, 2, '2', 2), (102, 4, 4, 4, '4', 4)",
+        "INSERT INTO u VALUES (1, 1), (2, 2), (3, NULL)",
+    )
+
+    @classmethod
+    def transitions(cls) -> List[Tuple[str, ...]]:
+        """Rewrites of x and v from a seeded draw of small values (some NULL), so that group sums
+        and subquery values meet; then single-row writes."""
+        rng = random.Random(20261206)
+
+        def value() -> str:
+            return "NULL" if rng.random() < 0.15 else str(rng.randrange(0, 5))
+
+        states: List[Tuple[str, ...]] = []
+        for _ in range(10):
+            xs = ", ".join(
+                f"({i}, {g}, {rng.randrange(1, 4)}, {g}, {g})" for i, g in enumerate((value() for _ in range(rng.randrange(3, 8))), 1)
+            )
+            vs = ", ".join(
+                f"({i}, {g}, {g}, {g}, {'NULL' if g == 'NULL' else repr(g)}, {g})"
+                for i, g in enumerate((value() for _ in range(rng.randrange(1, 5))), 1)
+            )
+            states.append(("DELETE FROM x", f"INSERT INTO x VALUES {xs}", "DELETE FROM v", f"INSERT INTO v VALUES {vs}"))
+        states += [
+            ("INSERT INTO v VALUES (50, 3, 3, 3, '3', 3)",),
+            ("UPDATE x SET g = 3 WHERE id = 1",),
+            ("DELETE FROM v",),
+            ("INSERT INTO x VALUES (60, NULL, 1, NULL, NULL)",),
+        ]
+        return states
+
+    def _tables(self, cur: Any) -> None:
+        for ddl in self.TABLES:
+            cur.execute(ddl)
+
+    def _compile(self, sql: str, version: str = "mariadb-11.8") -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                ";\n".join(self.TABLES), f"CREATE VIEW mv AS {sql}", dialect=Dialect.MYSQL,
+                engine_version=parse_engine_version(version), ignore_limitations=True,
+            )
+
+    def test_refusals_follow_the_measured_boundary(self) -> None:
+        """Each case's label was measured natively below; here the compiler agrees with it,
+        offline and on every engine's grammar: refused with the derived-table remedy, which compiles."""
+        for lhs, operator, subquery, source, wrong in self.CASES:
+            predicate = _AggregatePredicate(lhs, operator, subquery, grouped=True, source=source)
+            with self.subTest(sql=predicate.view_sql()):
+                if wrong:
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
+                        self._compile(predicate.view_sql())
+                    self._compile(predicate._replace(derived=True).view_sql())
+                else:
+                    self._compile(predicate.view_sql())
+                self._compile(predicate.view_sql(), "mysql-8.4")  # MySQL answers them correctly
+        for lhs, operator, subquery in self.GLOBAL_CASES:
+            self._compile(_AggregatePredicate(lhs, operator, subquery, grouped=False).view_sql())
+
+    def test_subquery_output_types_are_read_through_aliases_and_set_operations(self) -> None:
+        """The type of what a subquery yields, from the declared column types and MariaDB's
+        result types: an alias, a derived table, a CTE, an arm of a set operation; what cannot be
+        read (an unknown table, a column of the outer query, a function) is refused, not admitted."""
+        refused = (
+            "SELECT q.d FROM v AS q",
+            "SELECT t.k FROM (SELECT v.d AS k FROM v) AS t",
+            "SELECT t.k FROM (SELECT v.g + 0.5 AS k FROM v) AS t",
+            "WITH c AS (SELECT v.d AS k FROM v) SELECT c.k FROM c",
+            "SELECT v.g FROM v UNION SELECT v.d FROM v",
+            "SELECT v.d FROM v EXCEPT SELECT u.g FROM u",
+            "SELECT COALESCE(v.d, 0) FROM v",
+            "SELECT IF(v.g > 1, v.d, 0) FROM v",
+            "SELECT CASE WHEN v.g > 1 THEN v.d ELSE 0 END FROM v",
+            "SELECT v.g / 2 FROM v",
+            "SELECT AVG(v.g) FROM v",
+            "SELECT -v.d FROM v",
+            "SELECT UPPER(v.s) FROM v",  # a function: not read, so refused
+            "SELECT v.g + x.g FROM v",  # x.g is the outer query's: not read, so refused
+        )
+        maintained = (
+            "SELECT q.g FROM v AS q",
+            "SELECT t.k FROM (SELECT v.g AS k FROM v) AS t",
+            "WITH c AS (SELECT v.g AS k FROM v) SELECT c.k FROM c",
+            "SELECT v.g FROM v UNION ALL SELECT u.g FROM u",
+            "SELECT v.g * 2 FROM v",
+            "SELECT IFNULL(v.g, 0) FROM v",
+            "SELECT IF(v.g > 1, v.g, 0) FROM v",
+            "SELECT v.g DIV 2 FROM v",
+            "SELECT CASE WHEN v.g > 1 THEN v.g ELSE 0 END FROM v",
+            "SELECT COUNT(*) + 1 FROM v GROUP BY v.id",
+            "SELECT v.s FROM v",
+            "SELECT CAST(v.d AS CHAR) FROM v",
+            "SELECT v.g > 1 FROM v",
+            "SELECT NULL",
+            "SELECT 7",
+        )
+        for subquery, expect_refused in [(q, True) for q in refused] + [(q, False) for q in maintained]:
+            sql = f"SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING SUM(x.g) IN ({subquery})"
+            with self.subTest(subquery=subquery):
+                if expect_refused:
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
+                        self._compile(sql)
+                else:
+                    self._compile(sql)
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
+    def test_native_aggregate_left_sides_are_refused_where_the_server_is_wrong(self) -> None:
+        import pymysql
+
+        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
+        prefix = f"matview_aggl_{uuid.uuid4().hex[:8]}"
+
+        def connect(batch: int) -> Any:
+            conn = pymysql.connect(
+                host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+                password=parsed.password or "", autocommit=False,
+            )
+            cur = conn.cursor()
+            cur.execute(f"CREATE DATABASE {prefix}_{batch + 1}")
+            cur.execute(f"USE {prefix}_{batch + 1}")
+            self._tables(cur)
+            for sql in self.SEED_ROWS:
+                cur.execute(sql)
+            conn.commit()
+            return conn
+
+        def drop(conn: Any, batch: int) -> None:
+            conn.rollback()
+            conn.cursor().execute(f"DROP DATABASE {prefix}_{batch + 1}")
+            conn.close()
+
+        transitions = self.transitions()
+        predicates = [
+            _AggregatePredicate(lhs, operator, subquery, grouped=True, source=source)
+            for lhs, operator, subquery, source, _ in self.CASES
+        ]
+        globals_ = [_AggregatePredicate(lhs, operator, subquery, grouped=False) for lhs, operator, subquery in self.GLOBAL_CASES]
+        predicates += globals_
+        scratch = connect(-1)
+        try:
+            mariadb = "mariadb" in scratch.server_version.lower()
+            remedies = [p._replace(derived=True) for p in predicates]
+            wrong, informative = _measure_aggregate_predicates(scratch, {*predicates, *remedies}, transitions)
+        finally:
+            drop(scratch, -1)
+        self.assertEqual({*predicates, *remedies} - informative, set(), "predicates the states cannot tell apart from a wrong answer")
+        self.assertEqual({p for p in remedies if p in wrong}, set(), "the derived-table remedy is answered wrongly")
+        if mariadb:
+            for case, predicate in zip(self.CASES, predicates):
+                self.assertEqual(predicate in wrong, case[4], f"measured: {predicate}")
+            self.assertEqual(wrong & set(globals_), set())
+        else:  # MySQL 8.4 answers them all correctly
+            self.assertEqual({p for p in predicates if p in wrong}, set())
+
+        def check(batch: int, batch_predicates: Sequence[_AggregatePredicate]) -> None:
+            conn = connect(batch)
+            try:
+                manager = MaterializedViewManager(conn, ignore_limitations=True)
+                views: List[str] = []
+                for predicate in batch_predicates:
+                    refused = mariadb and predicate in wrong
+                    sql = predicate.view_sql()
+                    if refused:
+                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table", msg=sql):
+                            manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
+                        conn.rollback()
+                        # The remedy it names registers, and is maintained exactly.
+                        sql = predicate._replace(derived=True).view_sql()
+                    manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
+                    views.append(sql)
+                conn.commit()
+                cur = conn.cursor()
+
+                def snapshot(sql: str) -> list:
+                    cur.execute(sql)
+                    return sorted(repr(tuple(row)) for row in cur.fetchall())
+
+                def compare(context: str) -> None:
+                    for i, sql in enumerate(views):
+                        self.assertEqual(snapshot(f"SELECT * FROM mv{i}"), snapshot(sql), f"{sql}\nafter {context}")
+                    conn.commit()
+
+                compare("population")
+                for statements in transitions:
+                    for statement in statements:
+                        cur.execute(statement)
+                    conn.commit()
+                    compare("; ".join(statements))
+            finally:
+                drop(conn, batch)
+
+        per_batch = 8
+        batches = [predicates[i : i + per_batch] for i in range(0, len(predicates), per_batch)]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda args: check(*args), enumerate(batches)))
 
 
 class MembershipPredicateTests(unittest.TestCase):
@@ -986,10 +1399,11 @@ class MembershipPredicateTests(unittest.TestCase):
     def _run_generated(
         self, connect: Callable[[int], Any], sqlite: bool, generated: int, per_batch: int,
         drop: Optional[Callable[[Any, int], None]] = None, extra: Sequence[Tuple[str, bool]] = (),
+        mariadb: bool = False,
     ) -> None:
         """Generated views and the regressions, in batches that each get their own
         connection (and namespace); native batches run concurrently."""
-        views, used = _membership_views(20261205, generated, sqlite)
+        generated_views, used = _membership_views(20261205, generated, sqlite)
         expected = {f"context:{c}" for c in _MEMBERSHIP_CONTEXTS} | {f"sub:{s}" for s in _MEMBERSHIP_SUBQUERIES}
         expected |= {f"row_sub:{s}" for s in _MEMBERSHIP_ROW_SUBQUERIES}
         expected |= {f"operator:{o}" for o in (("IN", "NOT IN") if sqlite else _MEMBERSHIP_OPERATORS)}
@@ -997,6 +1411,25 @@ class MembershipPredicateTests(unittest.TestCase):
             expected |= {f"relation:{r}" for r in _MEMBERSHIP_RELATIONS} | {"row_target:relation"}
         self.assertEqual(expected - used, set(), "productions the batches never reach")
 
+        # The aggregate predicates MariaDB refuses are the ones its own answer gets wrong, as
+        # measured against the standard in this very schema and these very states.
+        wrong: Set[_AggregatePredicate] = set()
+        predicates = {v.aggregate for v in generated_views if v.aggregate is not None}
+        if mariadb and predicates:
+            scratch = connect(-1)
+            try:
+                scratch_cur = scratch.cursor()
+                for sql in self.SEED_ROWS:
+                    scratch_cur.execute(sql)
+                scratch.commit()
+                wrong, informative = _measure_aggregate_predicates(scratch, predicates, _MEMBERSHIP_TRANSITIONS)
+            finally:
+                if drop is not None:
+                    scratch.rollback()
+                    drop(scratch, -1)
+                scratch.close()
+            self.assertEqual(predicates - informative, set(), "predicates the states cannot tell apart from a wrong answer")
+        views = [(v.sql, v.uncorrelated or v.policy or v.aggregate in wrong) for v in generated_views]
         views += list(_MEMBERSHIP_REGRESSIONS) + list(_MEMBERSHIP_SQLITE_REGRESSIONS if sqlite else extra)
         batches = (len(views) + per_batch - 1) // per_batch
 
@@ -1066,7 +1499,7 @@ class MembershipPredicateTests(unittest.TestCase):
             drop(probe, -1)
             probe.close()
         extra = _MEMBERSHIP_MYSQL_SYNTAX + (_MEMBERSHIP_MARIADB_SYNTAX if mariadb else ())
-        self._run_generated(connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra)
+        self._run_generated(connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra, mariadb=mariadb)
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_mysql_membership_writes_stay_linear(self) -> None:
