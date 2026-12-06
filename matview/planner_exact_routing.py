@@ -40,7 +40,7 @@ from .aggregate_semantics import (
 from .diagnostics import Diagnostic, DiagnosticSeverity, Strategy, exact_fallback_message, relaxed_message
 from .engines import AggFunc, Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .logical_ir import SelectItem
-from .native_functions import unclassified_calls
+from .native_functions import set_returning_functions, unclassified_calls
 from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast, rendered_call_head
 from .sql_type_text import parse_type_text, strip_type_collation
 
@@ -52,6 +52,9 @@ ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH = "ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH
 OPAQUE_AGGREGATE_FULL_REFRESH = "OPAQUE_AGGREGATE_FULL_REFRESH"
 GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
+SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
+# The incremental alternative the SET_RETURNING_FULL_REFRESH remedy names; the tests register it.
+SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
 
 # MySQL/MariaDB result-metadata types that matview.native_functions decodes with
@@ -590,6 +593,21 @@ class ExactAggregateRoutingMixin(MixinHost):
                 "through MaterializedViewManager on a connection instead of generating it offline.",
                 tuple(names),
             )
+        set_returning = set_returning_functions(self.view, self.dialect)
+        if set_returning:
+            return ExactRoutingFallback(
+                SET_RETURNING_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                f"{', '.join(set_returning)} returns zero or more rows for each input row, so the "
+                f"number of rows the view has for a base row (and of rows an aggregate over them "
+                f"counts) is not one per base row, as every incremental rule assumes; only "
+                f"re-running the original query is exact.",
+                FULL_REFRESH_COST,
+                "no change is needed for an exact result; to maintain an aggregate over the "
+                "elements incrementally, keep one row per element in a table of its own and "
+                f"aggregate over a join with it ({SET_RETURNING_REMEDY_SQL}).",
+                tuple(set_returning),
+            )
         if self.view.has_cte or self.view.has_compound_set_op:
             return None  # these shapes are full-refresh already
         unordered = self._unordered_order_sensitive_aggregates()
@@ -910,6 +928,28 @@ class ExactAggregateRoutingMixin(MixinHost):
             return scalar_t
         if self.dialect == Dialect.SQLITE:
             return None
+        if set_returning_functions(self.view, self.dialect) and not isinstance(
+            self._item_ast(item.raw_expr), sqlglot_exp.Count
+        ):
+            if isinstance(self._item_ast(item.raw_expr), (sqlglot_exp.Star, sqlglot_exp.Column)) and item.raw_expr.strip().endswith("*"):
+                raise UnsupportedMaterializedViewError(
+                    f"View {self.logical_view_name!r}: {item.raw_expr.strip()!r} over a query that calls a "
+                    f"set-returning function is not expanded into columns. List the columns explicitly."
+                )
+            # Offline, or the server could not type the query: what a
+            # set-returning call yields (and the columns read from it) is
+            # known to the server alone; only an explicit CAST fixes it
+            # (COUNT is BIGINT whatever it counts).
+            derived = self._routed_expr_storage_type(self._item_ast(item.raw_expr), allow_aggregate=True)
+            if derived is None:
+                raise UnsupportedMaterializedViewError(
+                    f"Cannot determine the native result type of {item.raw_expr!r} (column {item.alias!r}) "
+                    f"on {self.dialect.value} without asking the server, because the view calls a "
+                    f"set-returning function; storing it with a guessed type would change the view's "
+                    f"result. Register it through MaterializedViewManager on a live connection, or wrap "
+                    f"the expression in an explicit CAST(... AS <type>)."
+                )
+            return derived
         if self._has_unclassified_call(item):
             derived = self._routed_expr_storage_type(self._item_ast(item.raw_expr), allow_aggregate=True)
             if derived is None:
@@ -935,6 +975,23 @@ class ExactAggregateRoutingMixin(MixinHost):
             )
         return resolved
 
+    def _pg_stored_as_server_typed(self) -> bool:
+        """Whether this PostgreSQL view is kept by the full refresh of a query
+        whose result types the server alone knows (an unclassified or a
+        set-returning call): every backing column then takes the server's type."""
+        return self.dialect == Dialect.POSTGRES and bool(
+            self.view.unclassified_functions or set_returning_functions(self.view, self.dialect)
+        )
+
+    def _server_result_column_types(self) -> Optional[List[str]]:
+        """The server's type of every output column, in order, when
+        ``_pg_stored_as_server_typed`` and the server reported all of them."""
+        if not self._pg_stored_as_server_typed():
+            return None
+        server = dict(self.view.native_result_types)
+        types = [server.get(it.alias.lower()) for it in self.view.select_items]
+        return [t for t in types if t is not None] if all(t is not None for t in types) else None
+
     def _server_result_storage_type(self, item: SelectItem) -> Optional[str]:
         """The server-reported type of an item calling a function sqlglot does
         not model (matview.native_functions.probe_result_types)."""
@@ -948,7 +1005,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         # which stores what the server computes. PostgreSQL format_type()
         # describes every output exactly; MySQL/MariaDB metadata is exact only
         # for the protocol types decoded below (not character lengths/collations).
-        all_server = self.dialect == Dialect.POSTGRES and bool(self.view.unclassified_functions)
+        all_server = self._pg_stored_as_server_typed()
         mysql_server_type_is_complete = (
             self.dialect == Dialect.MYSQL
             and bool(self.view.unclassified_functions)

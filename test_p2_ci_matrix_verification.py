@@ -1212,7 +1212,7 @@ GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
         test_native_statistical_aggregates test_p0_pk_swap_and_collation test_p1_engine_codegen
         test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration
         test_p2_index_intelligence test_p2_window_partition_scoping test_pg_logical_subscription
-        test_pg_statement_maintenance test_pgmy_exact_float_aggregates test_query_ast_materialization
+        test_pg_select_list_srf test_pg_statement_maintenance test_pgmy_exact_float_aggregates test_query_ast_materialization
         test_registration_concurrent_writers test_registration_lifecycle test_registration_replacement test_unrecognized_aggregates
         verify_engine_matrix
     """.split()),

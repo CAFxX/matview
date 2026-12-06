@@ -340,6 +340,7 @@ jobs:
             --task "python3 test_sqlite_strict_integer_aggregates.py" \
             --task "python3 test_oracle_mutation_sensitivity.py" \
             --task "python3 test_native_function_classification.py" \
+            --task "python3 test_pg_select_list_srf.py" \
             --task "python3 test_p1_dialect_parsing.py" \
             --task "python3 test_p1_jinja2_templates.py" \
             --task "python3 test_p1_user_view_indexes.py" \
@@ -647,6 +648,7 @@ jobs:
             --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
+            --task "python3 test_pg_select_list_srf.py" \
             --task "python3 test_p1_pg_transition_vectorization.py" \
             --task "python3 test_p0_pk_swap_and_collation.py" \
             --task "python3 test_p2_index_intelligence.py" \

@@ -71,8 +71,8 @@ generation or `--apply` run prints it on stderr as a Python
 `UNRECOGNIZED_AGGREGATE_FULL_REFRESH`, `ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH`,
 `OPAQUE_AGGREGATE_FULL_REFRESH` and `GROUPING_SETS_FULL_REFRESH` (the other
 fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`,
-`COLLATION_KEY_FALLBACK`, `UNCLASSIFIED_FUNCTION_FULL_REFRESH` and
-`SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`, described below and in the sections that
+`COLLATION_KEY_FALLBACK`, `UNCLASSIFIED_FUNCTION_FULL_REFRESH`,
+`SET_RETURNING_FULL_REFRESH` and `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`, described below and in the sections that
 follow).
 
 - A group-scoped recompute is exact only when the aggregate's result is a

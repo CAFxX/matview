@@ -202,13 +202,17 @@ class Tier3Mixin(MixinHost):
             # For top-level compound set operations (e.g. UNION ALL ... ORDER BY / LIMIT,
             # keyless UNION ALL, or multi-branch INTERSECT/EXCEPT), widen each column's
             # storage type across all branches rather than using only branch 0.
-            setop_col_types: Optional[List[str]] = None
-            try:
-                parsed = _parse_and_expand_setop_branches()
-            except UnsupportedMaterializedViewError:
-                raise
-            except Exception:
-                parsed = None
+            # A view the server typed (a set-returning or unclassified call in an
+            # arm) takes the types the server reports for the set operation's output.
+            setop_col_types: Optional[List[str]] = self._server_result_column_types()
+            parsed = None
+            if setop_col_types is None:
+                try:
+                    parsed = _parse_and_expand_setop_branches()
+                except UnsupportedMaterializedViewError:
+                    raise
+                except Exception:
+                    parsed = None
             if parsed is not None and len(parsed[0][0].select_items) == len(self.view.select_items):
                 parsed_bs, parsed_tree = parsed
                 m_ctx = self._union_all_common_ctx(parsed_bs, parsed_tree)
