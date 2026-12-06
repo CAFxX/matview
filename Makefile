@@ -87,7 +87,7 @@ test:
 test-regressions:
 	@set -e; for test in $(REGRESSION_TESTS); do \
 		case "$$test" in \
-			test_native_bulk_statements.py|test_native_dml_interactions.py|test_generated_code_environment.py|test_p1_hypothesis_stateful.py|test_pg_statement_maintenance.py|test_pg_logical_subscription.py) \
+			test_native_bulk_statements.py|test_native_dml_interactions.py|test_generated_code_environment.py|test_p1_hypothesis_stateful.py|test_pg_statement_maintenance.py|test_pg_logical_subscription.py|test_mariadb_lob_trigger_rows.py|test_mariadb_correlated_subquery_cache.py) \
 				$(PYTHON) -m pytest -v "$$test" ;; \
 			*) $(PYTHON) "$$test" ;; \
 		esac; \
