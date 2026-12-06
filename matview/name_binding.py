@@ -118,11 +118,18 @@ def _ast_root(sql: str, dialect: Dialect) -> sqlglot_exp.Expr:
 
 def relation_name(ident: sqlglot_exp.Expr, dialect: Dialect) -> str:
     """The name the engine looks up: PostgreSQL folds unquoted names to lower
-    case (ASCII only); MySQL/MariaDB names are compared case-insensitively by
-    the callers."""
+    case (ASCII only) and truncates to 63 UTF-8 bytes; MySQL/MariaDB names are
+    compared case-insensitively by the callers."""
     name = str(ident.this)
-    if dialect == Dialect.POSTGRES and not ident.args.get("quoted"):
-        return name.translate(_ASCII_FOLD)
+    if dialect == Dialect.POSTGRES:
+        if not ident.args.get("quoted"):
+            name = name.translate(_ASCII_FOLD)
+        raw = name.encode("utf-8")
+        if len(raw) > 63:
+            end = 63
+            while end > 0 and (raw[end] & 0xC0) == 0x80:
+                end -= 1
+            name = raw[:end].decode("utf-8")
     return name
 
 

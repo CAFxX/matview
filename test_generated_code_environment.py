@@ -1908,3 +1908,144 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestPgLongTableNameTruncationOffline(unittest.TestCase):
+    def test_long_table_names_truncate_to_63_utf8_bytes(self) -> None:
+        from matview import Dialect, MaintenanceStrategy, generate_materialized_view
+        from matview.sql_frontend import _pg_truncate_ident
+
+        long_ascii = "t_" + "a" * 70
+        trunc_ascii = long_ascii[:63]
+        long_col = "c_" + "b" * 70
+        trunc_col = long_col[:63]
+        long_cte = "cte_" + "c" * 70
+        trunc_cte = long_cte[:63]
+        self.assertEqual(_pg_truncate_ident(long_ascii), trunc_ascii)
+        # Multi-byte UTF-8: 62 ASCII bytes + 'é' (2 bytes) = 64 bytes -> must drop 'é', not split it.
+        mb = "a" * 62 + "é" + "z"
+        self.assertEqual(_pg_truncate_ident(mb), "a" * 62)
+        self.assertLessEqual(len(_pg_truncate_ident(mb).encode("utf-8")), 63)
+        # 4-byte emoji straddling byte 63: 60 ASCII + '😀' (4 bytes) = 64 bytes -> 60 bytes.
+        mb4 = "a" * 60 + "😀" + "z"
+        self.assertEqual(_pg_truncate_ident(mb4), "a" * 60)
+
+        # Offline DDL with >63-byte table & column names must truncate consistently with live PG.
+        schema = (
+            f"CREATE TABLE {long_ascii} (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, {long_col} INT NOT NULL, ts TIMESTAMPTZ NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            f"CREATE TABLE {trunc_cte} (id INT PRIMARY KEY, v INT NOT NULL);"
+        )
+        for name, vsql in (
+            (
+                "v_subq",
+                f"CREATE VIEW v_subq AS SELECT u.id, (SELECT COUNT(*) FROM {long_ascii} WHERE {long_ascii}.v = u.v) AS c FROM u;",
+            ),
+            (
+                "v_exists",
+                f"CREATE VIEW v_exists AS SELECT u.g, COUNT(*) AS c FROM u WHERE EXISTS (SELECT 1 FROM {long_ascii} WHERE {long_ascii}.v = u.v) GROUP BY u.g;",
+            ),
+            (
+                "v_top_qual",
+                f"CREATE VIEW v_top_qual AS SELECT {long_ascii}.id, {long_ascii}.{long_col} FROM {long_ascii};",
+            ),
+            (
+                "v_join_qual",
+                f"CREATE VIEW v_join_qual AS SELECT {long_ascii}.g, SUM({long_ascii}.v) AS s FROM {long_ascii} JOIN u ON {long_ascii}.v = u.v GROUP BY {long_ascii}.g;",
+            ),
+            (
+                "v_tier2_stragg",
+                f"CREATE VIEW v_tier2_stragg AS SELECT {long_ascii}.g, STRING_AGG({long_ascii}.v::text, ',' ORDER BY {long_ascii}.id) AS s FROM {long_ascii} GROUP BY {long_ascii}.g;",
+            ),
+        ):
+            with self.subTest(view=name):
+                plan = generate_materialized_view(schema, vsql, dialect=Dialect.POSTGRES)
+                refs = {r.lower() for r in plan.view_spec.referenced_tables}
+                self.assertIn(trunc_ascii, refs)
+                self.assertTrue(
+                    any(f"ON {trunc_ascii}" in trig or f'ON "{trunc_ascii}"' in trig for trig in plan.trigger_ddls),
+                    plan.trigger_ddls,
+                )
+                # No unrewritten 70-char qualifiers left in generated trigger SQL.
+                for trig in plan.trigger_ddls:
+                    self.assertNotIn(long_ascii, trig)
+                if name == "v_top_qual":
+                    self.assertIn(trunc_col, plan.backing_table_ddl)
+                if name == "v_tier2_stragg":
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
+
+        # >63-byte CTE name must NOT misattach triggers to an unrelated real table sharing the 63-byte prefix.
+        plan_cte = generate_materialized_view(
+            schema,
+            f"CREATE VIEW v_long_cte AS WITH {long_cte} AS (SELECT id, v FROM u) SELECT id, v FROM {long_cte};",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual({r.lower() for r in plan_cte.view_spec.referenced_tables}, {"u"})
+
+        # PG safety validators (ctid system column, TimeZone-dependent TIMESTAMPTZ::text)
+        # must NOT be bypassed when the table name exceeds 63 bytes.
+        for bad_name, bad_sql in (
+            ("v_ctid", f"CREATE VIEW v_ctid AS SELECT id, ctid::text AS ct FROM {long_ascii};"),
+            ("v_tz", f"CREATE VIEW v_tz AS SELECT id, ts::text AS t FROM {long_ascii};"),
+        ):
+            with self.subTest(refused=bad_name):
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(schema, bad_sql, dialect=Dialect.POSTGRES)
+
+
+@needs_pg
+def test_pg_long_table_name_in_subquery_and_top_level_maintained(pg: _Pg) -> None:
+    """Native PostgreSQL: source table & column names longer than 63 bytes (truncated
+    by the server to NAMEDATALEN - 1 = 63 bytes) receive triggers and stay exact
+    across writes for subqueries, EXISTS, qualified FROM/JOIN, and Tier 2 STRING_AGG."""
+    long_name = "t_long_" + "x" * 70
+    long_col = "c_long_" + "y" * 70
+    _run(
+        pg.admin,
+        "DROP SCHEMA IF EXISTS mv_long_test CASCADE; CREATE SCHEMA mv_long_test; "
+        f"CREATE TABLE mv_long_test.{long_name} (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, {long_col} INT NOT NULL); "
+        "CREATE TABLE mv_long_test.u (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL); "
+        f"INSERT INTO mv_long_test.{long_name} VALUES (1, 1, 10, 101), (2, 1, 20, 202); "
+        "INSERT INTO mv_long_test.u VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);",
+    )
+    try:
+        conn = pg.connect(path="mv_long_test")
+        writer = pg.connect(autocommit=True, path="mv_long_test")
+        shapes = [
+            (
+                "v_long_subq",
+                f"SELECT u.id, (SELECT COUNT(*) FROM {long_name} WHERE {long_name}.v = u.v) AS c FROM u",
+            ),
+            (
+                "v_long_exists",
+                f"SELECT u.g, COUNT(*) AS c FROM u WHERE EXISTS (SELECT 1 FROM {long_name} WHERE {long_name}.v = u.v) GROUP BY u.g",
+            ),
+            (
+                "v_long_top",
+                f"SELECT {long_name}.id, {long_name}.{long_col} FROM {long_name}",
+            ),
+            (
+                "v_long_join",
+                f"SELECT {long_name}.g, SUM({long_name}.v) AS s FROM {long_name} JOIN u ON {long_name}.v = u.v GROUP BY {long_name}.g",
+            ),
+            (
+                "v_long_t2",
+                f"SELECT {long_name}.g, STRING_AGG({long_name}.v::text, ',' ORDER BY {long_name}.id) AS s FROM {long_name} GROUP BY {long_name}.g",
+            ),
+        ]
+        for vname, body in shapes:
+            pg.register(conn, vname, body)
+            conn.commit()
+            _assert_live(writer, vname, body)
+
+        for stmt in (
+            f"INSERT INTO {long_name} VALUES (3, 2, 30, 303), (4, 1, 10, 404)",
+            f"UPDATE {long_name} SET v = 99, {long_col} = 999 WHERE id = 2",
+            f"DELETE FROM {long_name} WHERE id = 1",
+            "INSERT INTO u VALUES (4, 2, 99)",
+        ):
+            _run(writer, stmt)
+        for vname, body in shapes:
+            _assert_live(writer, vname, body)
+    finally:
+        _run(pg.admin, "DROP SCHEMA IF EXISTS mv_long_test CASCADE")
