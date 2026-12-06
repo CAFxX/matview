@@ -649,6 +649,8 @@ class PostgresSelectListSrfTests(unittest.TestCase):
             "c_overload_scalar": ("SELECT id, mixf(v) AS x FROM t", False),
             "c_scalar": ("SELECT id, scalar_twice(v) AS x FROM t", False),
             "c_derived": ("SELECT g, COUNT(*) AS n FROM (SELECT g, srf_upto(v) AS x FROM t) AS q GROUP BY g", True),
+            # the call is in the second arm only: the arm is its own view spec, classified on its own
+            "c_second_arm": ("SELECT id, v AS x FROM t UNION ALL SELECT id, srf_upto(v) AS x FROM t", True),
         }
         views = {}
         for name, (sql, is_srf) in cases.items():
