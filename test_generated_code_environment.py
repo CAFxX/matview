@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import random
+import unittest
 import warnings
 from collections import Counter
 from typing import Any, Iterator, List, Sequence
@@ -1788,3 +1789,122 @@ def test_mysql_unrelated_table_named_like_a_word_of_the_trigger_is_not_checked(m
     ):
         _run(my.admin, stmt)
     _assert_live(my.admin, "v_s", body)
+
+
+class TestMysqlDbQualifiedColumnsOffline(unittest.TestCase):
+    def test_codegen_and_refusals(self) -> None:
+        """Offline MySQL/MariaDB check: db.t.col strips db. on the AST so triggers
+        emit NEW.col / OLD.col (never db.NEW.col), and refuses shadowed shapes."""
+        from matview import Dialect, generate_materialized_view
+
+        schema = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, w INT NOT NULL);"
+        )
+        ok_views = (
+            "CREATE VIEW v_agg AS SELECT mydb.t.g, SUM(mydb.t.v) AS s, COUNT(*) AS c "
+            "FROM mydb.t WHERE mydb.t.v > 0 GROUP BY mydb.t.g HAVING SUM(mydb.t.v) > 0;",
+            "CREATE VIEW v_proj AS SELECT mydb.t.id, mydb.t.g, mydb.t.v FROM mydb.t WHERE mydb.t.v >= 0;",
+            "CREATE VIEW v_bt AS SELECT `mydb`.`t`.`g`, SUM(`mydb`.`t`.`v`) AS s "
+            "FROM `mydb`.`t` GROUP BY `mydb`.`t`.`g`;",
+            'CREATE VIEW v_ansi AS SELECT "mydb"."t"."g", SUM("mydb"."t"."v") AS s '
+            'FROM "mydb"."t" GROUP BY "mydb"."t"."g";',
+            "CREATE VIEW v_join AS SELECT mydb.t.g, SUM(mydb.u.w) AS s "
+            "FROM mydb.t JOIN mydb.u ON mydb.t.id = mydb.u.id GROUP BY mydb.t.g;",
+            "CREATE VIEW v_star AS SELECT mydb.t.* FROM mydb.t;",
+            "CREATE VIEW v_uall AS SELECT mydb.t.id, mydb.t.g FROM mydb.t WHERE mydb.t.v > 0 "
+            "UNION ALL SELECT mydb.t.id, mydb.t.g FROM mydb.t WHERE mydb.t.v < 0;",
+        )
+        for vsql in ok_views:
+            plan = generate_materialized_view(schema, vsql, dialect=Dialect.MYSQL, ignore_limitations=True)
+            for trig in plan.trigger_ddls:
+                self.assertNotIn("mydb.NEW.", trig, (vsql, trig))
+                self.assertNotIn("mydb.OLD.", trig, (vsql, trig))
+                self.assertNotIn("`mydb`.NEW.", trig, (vsql, trig))
+                self.assertNotIn("`mydb`.OLD.", trig, (vsql, trig))
+                self.assertNotIn("mydb.t.", trig, (vsql, trig))
+                self.assertNotIn("mydb.u.", trig, (vsql, trig))
+                self.assertNotIn("`mydb`.`t`.", trig, (vsql, trig))
+                self.assertNotIn('"mydb"."t".', trig, (vsql, trig))
+            if "v_star" in vsql:
+                self.assertNotIn("col_0", plan.backing_table_ddl)
+
+        # Regression: _rewrite_expr_for_record must not mangle PG 3-part function calls
+        # or dot-preceded composite fields whose name matches base_table.
+        pg_fn = generate_materialized_view(
+            "CREATE TABLE s (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);",
+            "CREATE VIEW v_pgfn AS SELECT id, g FROM s WHERE mydb.s.myfunc(v) > 0;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertTrue(any("mydb.s.myfunc(" in d for d in pg_fn.trigger_ddls), pg_fn.trigger_ddls)
+        pg_comp = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, c TEXT);",
+            "CREATE VIEW v_comp AS SELECT id, CAST((t.c).t.x AS INT) AS x FROM t;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertFalse(any(").__mv_d.x" in d for d in pg_comp.trigger_ddls), pg_comp.trigger_ddls)
+
+        bad_views = (
+            "CREATE VIEW v_alias AS SELECT mydb.t.g, (SELECT COUNT(*) FROM u AS t WHERE t.g = mydb.t.g) AS c FROM mydb.t;",
+            "CREATE VIEW v_cte AS WITH t AS (SELECT 1 AS g) SELECT mydb.t.g FROM mydb.t;",
+            "CREATE VIEW v_self AS SELECT mydb.t.id FROM mydb.t WHERE EXISTS (SELECT 1 FROM mydb.t WHERE mydb.t.v > 0);",
+            "CREATE VIEW v_two_db AS SELECT db1.t.id FROM db1.t JOIN db2.t ON db1.t.id = db2.t.id;",
+        )
+        for bad_sql in bad_views:
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "database-qualified"):
+                generate_materialized_view(schema, bad_sql, dialect=Dialect.MYSQL, ignore_limitations=True)
+
+        # Advised remedy (alias the table in FROM and reference the alias) compiles cleanly.
+        remedied = (
+            "CREATE VIEW v_remedy AS SELECT t_src.g, "
+            "(SELECT COUNT(*) FROM u AS t WHERE t.g = t_src.g) AS c FROM mydb.t AS t_src;"
+        )
+        plan_rem = generate_materialized_view(schema, remedied, dialect=Dialect.MYSQL, ignore_limitations=True)
+        self.assertTrue(plan_rem.backing_table_ddl)
+
+
+@needs_my
+def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My) -> None:
+    """Native MySQL/MariaDB: db.t.col views register, survive INSERT/UPDATE/DELETE
+    without Unknown column 'db.NEW.col', match the live view exactly, and refuse
+    inner items that share the table name."""
+    db = my.DB
+    conn = my.connect()
+    shapes = [
+        ("v_dq_agg", f"SELECT {db}.t.g, SUM({db}.t.v) AS s, COUNT(*) AS c FROM {db}.t WHERE {db}.t.v > 0 GROUP BY {db}.t.g"),
+        ("v_dq_proj", f"SELECT {db}.t.id, {db}.t.g, {db}.t.v FROM {db}.t WHERE {db}.t.v >= 0"),
+        ("v_dq_bt", f"SELECT `{db}`.`t`.`g`, SUM(`{db}`.`t`.`v`) AS s FROM `{db}`.`t` GROUP BY `{db}`.`t`.`g`"),
+        ("v_dq_join", f"SELECT {db}.t.g, SUM({db}.u.w) AS s FROM {db}.t JOIN {db}.u ON {db}.t.g = {db}.u.g GROUP BY {db}.t.g"),
+    ]
+    _run(my.admin, "INSERT INTO t VALUES (1, 10, 5), (2, 10, 7), (3, 20, -1)")
+    _run(my.admin, "INSERT INTO u VALUES (1, 10, 100), (2, 20, 200)")
+    for vname, body in shapes:
+        my.register(conn, vname, body)
+        conn.commit()
+    for stmt in (
+        "INSERT INTO t VALUES (4, 10, 3), (5, 30, 9)",
+        "UPDATE t SET v = 11 WHERE id = 2",
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO u VALUES (3, 30, 50)",
+        "DELETE FROM u WHERE id = 2",
+    ):
+        _run(my.admin, stmt)
+    for vname, body in shapes:
+        _assert_live(my.admin, vname, body)
+
+    # Ambiguous/shadowed database-qualified columns are refused cleanly.
+    for bad_name, bad_body in (
+        ("v_dq_bad_alias", f"SELECT {db}.t.g, (SELECT COUNT(*) FROM u AS t WHERE t.g = {db}.t.g) AS c FROM {db}.t"),
+        ("v_dq_bad_cte", f"WITH t AS (SELECT 1 AS g) SELECT {db}.t.g FROM {db}.t"),
+        ("v_dq_bad_self", f"SELECT {db}.t.id FROM {db}.t WHERE EXISTS (SELECT 1 FROM {db}.t WHERE {db}.t.v > 0)"),
+    ):
+        with pytest.raises(UnsupportedMaterializedViewError, match="database-qualified"):
+            my.register(conn, bad_name, bad_body)
+        conn.rollback()
+
+    # The advised alias remedy registers and stays exact across writes.
+    remedy_body = f"SELECT t_src.g, (SELECT COUNT(*) FROM u AS t WHERE t.g = t_src.g) AS c FROM {db}.t AS t_src"
+    my.register(conn, "v_dq_remedy", remedy_body)
+    conn.commit()
+    _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
+    _assert_live(my.admin, "v_dq_remedy", remedy_body)
