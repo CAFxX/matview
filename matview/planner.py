@@ -12,6 +12,7 @@ import sqlglot.tokens
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
+from .native_functions import set_returning_functions
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
 from .diagnostics import (
@@ -1966,6 +1967,10 @@ class PlannerMixin(MixinHost):
         set ops, or LIMIT) so the outer query can use Tier 1 O(1) algebraic maintenance.
         """
         if _depth >= 16 or v.has_window_func or v.has_compound_set_op or v.has_limit_or_order:
+            return v
+        if set_returning_functions(v, self.dialect):
+            # The inner projection is not "flat": a set-returning call changes
+            # the row count, which the outer aggregate counts.
             return v
 
         inner_sql: Optional[str] = None

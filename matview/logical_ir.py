@@ -303,13 +303,19 @@ class ViewSpec:
     # manager has run through the catalog lookup; offline specs are not.
     unclassified_functions: Tuple[Tuple[str, str], ...] = ()
     functions_classified: bool = False
+    # UPPER names of PostgreSQL calls outside FROM that the catalog marks
+    # set-returning (``proretset``) beyond the built-ins known statically
+    # (matview.native_functions.set_returning_functions): the view is
+    # maintained by full refresh, since such a call returns zero or more rows
+    # per input row.
+    catalog_set_returning: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
             "joins", "referenced_tables", "select_items", "group_by_cols",
             "user_indexes", "additional_views", "referenced_plain_views",
             "native_aggregates", "native_scalar_types", "native_result_types",
-            "unclassified_functions",
+            "unclassified_functions", "catalog_set_returning",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 

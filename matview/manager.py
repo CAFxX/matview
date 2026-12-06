@@ -25,12 +25,14 @@ from sqlalchemy.engine import Connection as _SAConnection, Engine as _SAEngine
 from .compiler import IncrementalViewCompiler
 from .native_functions import (
     apply_catalog_classification,
+    catalog_set_returning_functions,
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     items_with_unmodelled_calls,
     probe_result_types,
     query_has_unmodelled_call,
     overridden_modelled_functions,
+    set_returning_functions,
     unclassified_calls,
 )
 from .connectivity import (
@@ -2955,6 +2957,7 @@ class MaterializedViewManager:
             return view
         if self.dialect == Dialect.POSTGRES:
             enforce_pg_function_volatility(self.conn, spec)
+            spec = self._with_catalog_set_returning(spec)
         if self.dialect != Dialect.MYSQL:
             overridden = overridden_modelled_functions(self.conn, spec, self.dialect)
             if overridden:
@@ -2962,6 +2965,7 @@ class MaterializedViewManager:
         if (
             not spec.additional_views
             and not unclassified_calls(spec, self.dialect)
+            and not set_returning_functions(spec, self.dialect)
             and (
                 self.dialect == Dialect.SQLITE
                 or (
@@ -2979,6 +2983,15 @@ class MaterializedViewManager:
         )
         return self._with_server_result_types(spec)
 
+    def _with_catalog_set_returning(self, spec: ViewSpec) -> ViewSpec:
+        """Record the calls of ``spec`` (and its additional views) that
+        ``pg_proc`` marks set-returning; see native_functions.set_returning_functions."""
+        additional = tuple(self._with_catalog_set_returning(a) for a in spec.additional_views)
+        if additional != spec.additional_views:
+            spec = replace(spec, additional_views=additional)
+        found = catalog_set_returning_functions(self.conn, spec)
+        return replace(spec, catalog_set_returning=found) if found else spec
+
     def _with_server_result_types(self, spec: ViewSpec) -> ViewSpec:
         """Attach the server-reported result types of select items that call
         functions sqlglot does not model (their type cannot be derived from
@@ -2991,6 +3004,7 @@ class MaterializedViewManager:
         if self.dialect == Dialect.SQLITE or not (
             items_with_unmodelled_calls(spec, self.dialect)
             or spec.unclassified_functions
+            or set_returning_functions(spec, self.dialect)
             or (self.dialect == Dialect.POSTGRES and query_has_unmodelled_call(spec, self.dialect))
         ):
             return spec

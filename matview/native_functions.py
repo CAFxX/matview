@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -48,6 +49,9 @@ UNKNOWN = "unknown"
 # the function catalogs): the call may be an aggregate or a scalar, so the
 # view is maintained by the always-exact full refresh of the original query.
 UNCLASSIFIABLE = "unclassifiable"
+# A call that returns zero or more rows per input row (PostgreSQL ``proretset``):
+# no per-row maintenance rule models its row multiplicity.
+SET_RETURNING = "set_returning"
 
 _POLYMORPHIC_PG_TYPES = frozenset(
     {"anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange",
@@ -82,13 +86,27 @@ def _parse(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
         return None
 
 
+def _call_of(anon: sqlglot_exp.Anonymous) -> FunctionCall:
+    """The call as the catalog lookup keys it: upper-case name, arity and the
+    qualifier written before it (``schema.fn(...)``)."""
+    parent = anon.parent
+    schema = (
+        str(parent.this.name)
+        if isinstance(parent, sqlglot_exp.Dot)
+        and parent.expression is anon
+        and isinstance(parent.this, (sqlglot_exp.Identifier, sqlglot_exp.Column))
+        else None
+    )
+    return FunctionCall(name=str(anon.name).upper(), arity=len(anon.expressions), schema=schema)
+
+
 def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
     """Calls in the select list and HAVING that sqlglot does not model and
     that are not known built-in aggregates (outside window functions)."""
     exprs = [it.raw_expr for it in spec.select_items]
     if spec.having_clause:
         exprs.append(spec.having_clause)
-    seen: Set[Tuple[str, str, int]] = set()
+    seen: Set[FunctionCall] = set()
     out: List[FunctionCall] = []
     for raw in exprs:
         node = _parse(raw, dialect)
@@ -97,12 +115,8 @@ def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
         for anon in node.find_all(sqlglot_exp.Anonymous):
             if anon.find_ancestor(sqlglot_exp.Window) is not None:
                 continue
-            name = str(anon.name).upper()
-            parent = anon.parent
-            schema = (
-                str(parent.this.name) if isinstance(parent, sqlglot_exp.Dot) and parent.expression is anon
-                and isinstance(parent.this, (sqlglot_exp.Identifier, sqlglot_exp.Column)) else None
-            )
+            call = _call_of(anon)
+            name, schema = call.name, call.schema
             if (
                 not name
                 or name in known_aggregate_names(_sqlglot_dialect(dialect))
@@ -119,10 +133,9 @@ def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
                 # name cannot be shadowed: no catalog lookup needed. PostgreSQL
                 # and SQLite let user functions shadow built-ins: always ask.
                 continue
-            key = (schema or "", name, len(anon.expressions))
-            if key not in seen:
-                seen.add(key)
-                out.append(FunctionCall(name=name, arity=len(anon.expressions), schema=schema))
+            if call not in seen:
+                seen.add(call)
+                out.append(call)
     return out
 
 
@@ -231,8 +244,12 @@ def _classify_postgres(conn: Any, calls: Sequence[FunctionCall]) -> Dict[Functio
             # md5(int) aggregate next to pg_catalog.md5(text)); either may be
             # called, so only the full refresh is exact.
             out[call] = FunctionClass(UNCLASSIFIABLE, reason="overloads of that arity are both aggregates and functions")
+        elif any(r[5] for r in cands):
+            # Which overload wins depends on argument types, and a set-returning
+            # one changes the row count: treat the name as set-returning.
+            out[call] = FunctionClass(SET_RETURNING)
         else:
-            types = {r[4] for r in cands if not r[5]}
+            types = {r[4] for r in cands}
             rt = types.pop() if len(types) == 1 and len(cands) == 1 else None
             out[call] = FunctionClass(SCALAR, None if rt is None or rt in _POLYMORPHIC_PG_TYPES else rt)
     return out
@@ -429,6 +446,104 @@ def query_has_unmodelled_call(spec: ViewSpec, dialect: Dialect) -> bool:
     tables, or set-op branches) calls a function sqlglot does not model."""
     node = _parse(spec.raw_select_sql, dialect)
     return node is not None and node.find(sqlglot_exp.Anonymous) is not None
+
+
+# ------------------------------------------------------- set-returning calls
+# IMMUTABLE ``pg_catalog`` functions with ``proretset`` on PostgreSQL 15 and 18
+# (the STABLE/VOLATILE ones are refused for that reason by
+# ``enforce_pg_function_volatility``). The engine catalog is authoritative
+# (``catalog_set_returning_functions``); this list serves offline generation,
+# and ``test_pg_select_list_srf`` checks it against the live catalog.
+PG_SET_RETURNING_BUILTINS = frozenset({
+    "generate_series", "generate_subscripts", "json_array_elements", "json_array_elements_text",
+    "json_each", "json_each_text", "json_object_keys", "jsonb_array_elements",
+    "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_object_keys",
+    "jsonb_path_query", "pg_snapshot_xip", "regexp_matches", "regexp_split_to_table",
+    "string_to_table", "ts_parse", "ts_token_type", "txid_snapshot_xip", "unnest",
+})
+# What sqlglot models a PostgreSQL select-list ``unnest`` / ``generate_series`` as
+# (in ``FROM`` it builds ``Unnest`` / ``GenerateSeries`` table nodes instead).
+_MODELLED_SET_RETURNING = (sqlglot_exp.Explode, sqlglot_exp.ExplodingGenerateSeries)
+
+
+def _in_from_position(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` is a table expression of the nearest enclosing
+    ``FROM`` / ``JOIN`` / ``LATERAL`` (a table function, which is not a
+    select-list call) rather than part of a projection, ``GROUP BY``, ``ORDER
+    BY`` or any other scalar position of a SELECT."""
+    ancestor = node.parent
+    while ancestor is not None:
+        if isinstance(ancestor, sqlglot_exp.Select):
+            return False
+        if isinstance(ancestor, (sqlglot_exp.From, sqlglot_exp.Join, sqlglot_exp.Lateral, sqlglot_exp.Table)):
+            return True
+        ancestor = ancestor.parent
+    return False
+
+
+def _scalar_position_calls(root: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+    return [
+        f
+        for f in root.find_all(sqlglot_exp.Anonymous, *_MODELLED_SET_RETURNING)
+        if not _in_from_position(f)
+    ]
+
+
+@lru_cache(maxsize=256)
+def _static_set_returning(sql: str) -> Tuple[str, ...]:
+    root = _parse(sql, Dialect.POSTGRES)
+    if root is None:
+        return ()
+    names: Set[str] = set()
+    for f in _scalar_position_calls(root):
+        if isinstance(f, sqlglot_exp.Anonymous):
+            call = _call_of(f)
+            if call.schema in (None, "pg_catalog") and call.name.lower() in PG_SET_RETURNING_BUILTINS:
+                names.add(call.name)
+        else:
+            names.add("GENERATE_SERIES" if isinstance(f, sqlglot_exp.ExplodingGenerateSeries) else "UNNEST")
+    return tuple(sorted(names))
+
+
+def set_returning_functions(spec: ViewSpec, dialect: Dialect) -> Tuple[str, ...]:
+    """Upper-case names of the set-returning functions the view calls outside
+    ``FROM`` (select lists of any nesting level, ``GROUP BY``, ``ORDER BY``,
+    CTEs, subqueries, set-operation branches): the PostgreSQL built-ins and
+    user functions the catalog marks ``proretset``. A call in ``FROM`` is a
+    table function and is not reported here. Only PostgreSQL has them."""
+    if dialect != Dialect.POSTGRES:
+        return ()
+    return tuple(sorted(set(_static_set_returning(spec.raw_select_sql)) | set(spec.catalog_set_returning)))
+
+
+def catalog_set_returning_functions(conn: Any, spec: ViewSpec) -> Tuple[str, ...]:
+    """Names of the calls of ``spec`` (select lists of any nesting level) that
+    ``pg_proc`` marks ``proretset`` and the static list does not know: user
+    functions, and a function a user schema shadows."""
+    root = _parse(spec.raw_select_sql, Dialect.POSTGRES)
+    if root is None:
+        return ()
+    known = set(_static_set_returning(spec.raw_select_sql))
+    calls = sorted(
+        {
+            call
+            for f in _scalar_position_calls(root)
+            if isinstance(f, sqlglot_exp.Anonymous)
+            for call in [_call_of(f)]
+            if call.name not in known
+            and call.name not in _ROW_VALUE_CONSTRUCTORS
+            and call.name not in _PG_PLANNER_NONDETERMINISTIC_NAMES
+            and call.name not in known_aggregate_names("postgres")
+            and call.name not in _FN_TO_AGG_ENUM
+            and call.name not in _STATISTICAL_ALIAS_NAMES
+            and call.name != "COUNT"
+        },
+        key=lambda c: (c.schema or "", c.name, c.arity),
+    )
+    if not calls:
+        return ()
+    classes = _classify_postgres(conn, calls)
+    return tuple(sorted({c.name for c, k in classes.items() if k.kind == SET_RETURNING}))
 
 
 def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str, str]:
@@ -639,10 +754,11 @@ def _all_pg_function_calls(spec: ViewSpec) -> List[FunctionCall]:
     node = _parse(spec.raw_select_sql, Dialect.POSTGRES)
     if node is None:
         return []
-    seen: Set[Tuple[str, str, int]] = set()
+    seen: Set[FunctionCall] = set()
     out: List[FunctionCall] = []
     for anon in node.find_all(sqlglot_exp.Anonymous):
-        name = str(anon.name).upper()
+        call = _call_of(anon)
+        name = call.name
         if (
             not name
             or name in _ROW_VALUE_CONSTRUCTORS
@@ -653,18 +769,9 @@ def _all_pg_function_calls(spec: ViewSpec) -> List[FunctionCall]:
             or name == "COUNT"
         ):
             continue
-        parent = anon.parent
-        schema = (
-            str(parent.this.name)
-            if isinstance(parent, sqlglot_exp.Dot)
-            and parent.expression is anon
-            and isinstance(parent.this, (sqlglot_exp.Identifier, sqlglot_exp.Column))
-            else None
-        )
-        key = (schema or "", name, len(anon.expressions))
-        if key not in seen:
-            seen.add(key)
-            out.append(FunctionCall(name=name, arity=len(anon.expressions), schema=schema))
+        if call not in seen:
+            seen.add(call)
+            out.append(call)
     return out
 
 
