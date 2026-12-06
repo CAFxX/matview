@@ -1908,3 +1908,236 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestWithCteSourceScopingOffline(unittest.TestCase):
+    def test_earlier_cte_reading_real_table_shadowed_by_later_cte(self) -> None:
+        from matview import Dialect, generate_materialized_view
+        from matview.scope_resolver import ScopeResolver
+        from matview.sql_frontend import parse_sql_ast, parse_table_schema
+
+        schema = (
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, v DOUBLE PRECISION NOT NULL);"
+        )
+        v_later = (
+            "CREATE VIEW v_later AS "
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v + 1 AS v FROM t) "
+            "SELECT a.id, a.v + u.v AS total FROM a JOIN u ON a.id = u.id;"
+        )
+        v_self = (
+            "CREATE VIEW v_self AS "
+            "WITH u AS (SELECT id, v FROM u) SELECT id, v FROM u;"
+        )
+        v_rec = (
+            "CREATE VIEW v_rec AS "
+            "WITH RECURSIVE a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) "
+            "SELECT id, v FROM a;"
+        )
+        v_qual = (
+            "CREATE VIEW v_qual AS "
+            "WITH u AS (SELECT 1 AS id, 2 AS v) SELECT id, v FROM public.u;"
+        )
+
+        # PostgreSQL & MySQL: earlier CTE sees real table u, not later CTE u.
+        for d in (Dialect.POSTGRES, Dialect.MYSQL):
+            ign = d == Dialect.MYSQL
+            with self.subTest(dialect=d.value, case="later"):
+                plan = generate_materialized_view(schema, v_later, dialect=d, ignore_limitations=ign)
+                refs = {r.lower() for r in plan.view_spec.referenced_tables}
+                self.assertIn("u", refs)
+                self.assertIn("t", refs)
+            with self.subTest(dialect=d.value, case="self_non_rec"):
+                plan = generate_materialized_view(schema, v_self, dialect=d, ignore_limitations=ign)
+                refs = {r.lower() for r in plan.view_spec.referenced_tables}
+                self.assertIn("u", refs)
+
+        # PostgreSQL WITH RECURSIVE exposes forward siblings (reads CTE u, not base u);
+        # MySQL WITH RECURSIVE never exposes forward siblings (reads real base table u).
+        pg_rec = generate_materialized_view(schema, v_rec, dialect=Dialect.POSTGRES)
+        self.assertNotIn("u", {r.lower() for r in pg_rec.view_spec.referenced_tables})
+        self.assertIn("t", {r.lower() for r in pg_rec.view_spec.referenced_tables})
+
+        my_rec = generate_materialized_view(schema, v_rec, dialect=Dialect.MYSQL, ignore_limitations=True)
+        self.assertIn("u", {r.lower() for r in my_rec.view_spec.referenced_tables})
+
+        # SQLite exposes all siblings even in non-recursive WITH (reads CTE u, not base u).
+        sq_later = generate_materialized_view(schema, v_later, dialect=Dialect.SQLITE)
+        self.assertNotIn("u", {r.lower() for r in sq_later.view_spec.referenced_tables})
+        self.assertIn("t", {r.lower() for r in sq_later.view_spec.referenced_tables})
+
+        # Schema-qualified public.u is never shadowed by a CTE named u.
+        pg_qual = generate_materialized_view(schema, v_qual, dialect=Dialect.POSTGRES)
+        self.assertIn("u", {r.lower() for r in pg_qual.view_spec.referenced_tables})
+
+        # ScopeResolver must resolve `a`'s `u.v` to the real table `u` (DOUBLE PRECISION),
+        # NOT to the later CTE `u` (INT from `t`).
+        schemas_lower = {k.lower(): v for k, v in parse_table_schema(schema, dialect=Dialect.POSTGRES).items()}
+        ast = parse_sql_ast(
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT v FROM a",
+            dialect=Dialect.POSTGRES,
+        )
+        resolver = ScopeResolver(ast, schemas_lower, dialect=Dialect.POSTGRES)
+        outer_v = ast.expressions[0]
+        res = resolver.resolve(outer_v)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.table, "u")
+        self.assertIsNotNone(res.column)
+        assert res.column is not None
+        self.assertEqual(res.column.data_type.upper(), "DOUBLE PRECISION")
+
+        # Parenthesized WITH attached to Subquery: `u` is a CTE, not a base table.
+        plan_sub_with = generate_materialized_view(
+            schema,
+            "CREATE VIEW v_sub_with AS SELECT * FROM (WITH u AS (SELECT id, v FROM t) (SELECT id, v FROM u) LIMIT 5) s;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual({r.lower() for r in plan_sub_with.view_spec.referenced_tables}, {"t"})
+
+        # PG quoted mixed-case CTE `"U"` must NOT shadow unquoted real table `u`,
+        # and must NOT unwrap into `FROM t`.
+        plan_pg_case = generate_materialized_view(
+            schema,
+            'CREATE VIEW v_pg_case AS WITH "U" AS (SELECT id, v FROM t) SELECT id, v FROM u;',
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("u", {r.lower() for r in plan_pg_case.view_spec.referenced_tables})
+        self.assertNotIn("FROM t;", plan_pg_case.initial_populate_sql)
+
+        # Float audit must NOT let later CTE `u` (INT) override ScopeResolver's
+        # real table `u` (DOUBLE PRECISION): SUM(v) over non-PK group must be refused.
+        from matview.engines import EngineLimitationError
+
+        schema_flt = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, v DOUBLE PRECISION NOT NULL);"
+        )
+        with self.assertRaises(EngineLimitationError):
+            generate_materialized_view(
+                schema_flt,
+                "CREATE VIEW v_flt_shadow AS "
+                "WITH a AS (SELECT g, v FROM u), u AS (SELECT g, v FROM t) "
+                "SELECT g, SUM(v) AS s FROM a GROUP BY g;",
+                dialect=Dialect.POSTGRES,
+            )
+
+        # Pseudotype in a later CTE `u` must NOT falsely refuse earlier CTE `a` reading real `u`.
+        plan_pseudo = generate_materialized_view(
+            schema,
+            "CREATE VIEW v_pseudo_later AS "
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT 1 AS id, NULL::record AS v) "
+            "SELECT id, v FROM a;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn("u", {r.lower() for r in plan_pseudo.view_spec.referenced_tables})
+
+        # Schema-qualified `public.u` with TIMESTAMPTZ::text must still be refused
+        # even when a CTE named `u` has INT `v`.
+        schema_tz = (
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, v TIMESTAMPTZ NOT NULL);"
+        )
+        with self.assertRaises(UnsupportedMaterializedViewError):
+            generate_materialized_view(
+                schema_tz,
+                "CREATE VIEW v_tz_qual AS WITH u AS (SELECT id, v FROM t) SELECT id, v::text AS s FROM public.u;",
+                dialect=Dialect.POSTGRES,
+            )
+
+        # SQLite STRICT table `t` must NOT be shadowed by a CTE `t` inside EXISTS.
+        strict_schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL) STRICT;"
+        plan_sq_strict = generate_materialized_view(
+            strict_schema,
+            "CREATE VIEW v_sq_strict AS SELECT SUM(v) AS s FROM t WHERE EXISTS (WITH t AS (SELECT 1 AS v) SELECT 1 FROM t);",
+            dialect=Dialect.SQLITE,
+        )
+        self.assertEqual({r.lower() for r in plan_sq_strict.view_spec.referenced_tables}, {"t"})
+
+
+@needs_pg
+def test_pg_with_earlier_cte_reads_real_table_shadowed_by_later_cte(pg: _Pg) -> None:
+    """Native PostgreSQL: an earlier WITH member reading real table `u` while a later
+    member is named `u` (and a non-recursive CTE named `u` reading real table `u`)
+    must install triggers on `u` and match the live view after writes to `u` and `t`."""
+    _run(
+        pg.admin,
+        "DROP TABLE IF EXISTS t, u CASCADE; "
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL); "
+        "CREATE TABLE u (id INT PRIMARY KEY, v INT NOT NULL); "
+        "INSERT INTO t VALUES (1, 10), (2, 20); "
+        "INSERT INTO u VALUES (1, 100), (2, 200);",
+    )
+    conn = pg.connect()
+    shapes = [
+        (
+            "v_cte_later_join",
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v + 1 AS v FROM t) "
+            "SELECT a.id, a.v + u.v AS total FROM a JOIN u ON a.id = u.id",
+        ),
+        (
+            "v_cte_later_only",
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT id, v FROM a",
+        ),
+        (
+            "v_cte_self_nonrec",
+            "WITH u AS (SELECT id, v * 2 AS v FROM u) SELECT id, v FROM u",
+        ),
+    ]
+    for vname, body in shapes:
+        pg.register(conn, vname, body)
+        conn.commit()
+    for stmt in (
+        "INSERT INTO u VALUES (3, 300)",
+        "UPDATE u SET v = 150 WHERE id = 1",
+        "DELETE FROM u WHERE id = 2",
+        "INSERT INTO t VALUES (3, 30)",
+        "UPDATE t SET v = 15 WHERE id = 1",
+    ):
+        _run(pg.admin, stmt)
+    for vname, body in shapes:
+        _assert_live(pg.admin, vname, body)
+
+
+@needs_my
+def test_mysql_with_earlier_cte_reads_real_table_shadowed_by_later_cte(my: _My) -> None:
+    """Native MySQL/MariaDB: an earlier WITH member reading real table `u` while a later
+    member is named `u` (plus non-recursive self-named `u` and WITH RECURSIVE) must stay
+    exact across writes to `u` and `t`."""
+    _run(my.admin, "DROP TABLE IF EXISTS t, u")
+    _run(my.admin, "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
+    _run(my.admin, "CREATE TABLE u (id INT PRIMARY KEY, v INT NOT NULL)")
+    _run(my.admin, "INSERT INTO t VALUES (1, 10), (2, 20)")
+    _run(my.admin, "INSERT INTO u VALUES (1, 100), (2, 200)")
+    conn = my.connect()
+    shapes = [
+        (
+            "v_cte_later_join",
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v + 1 AS v FROM t) "
+            "SELECT a.id, a.v + u.v AS total FROM a JOIN u ON a.id = u.id",
+        ),
+        (
+            "v_cte_later_only",
+            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT id, v FROM a",
+        ),
+        (
+            "v_cte_self_nonrec",
+            "WITH u AS (SELECT id, v * 2 AS v FROM u) SELECT id, v FROM u",
+        ),
+        (
+            "v_cte_rec_fwd",
+            "WITH RECURSIVE a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT id, v FROM a",
+        ),
+    ]
+    for vname, body in shapes:
+        my.register(conn, vname, body)
+        conn.commit()
+    for stmt in (
+        "INSERT INTO u VALUES (3, 300)",
+        "UPDATE u SET v = 150 WHERE id = 1",
+        "DELETE FROM u WHERE id = 2",
+        "INSERT INTO t VALUES (3, 30)",
+        "UPDATE t SET v = 15 WHERE id = 1",
+    ):
+        _run(my.admin, stmt)
+    for vname, body in shapes:
+        _assert_live(my.admin, vname, body)

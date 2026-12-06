@@ -1720,6 +1720,26 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="with-cte-extract-tables-preseeds-all-ctes",
+        source_path="matview/sql_frontend.py",
+        original="        _walk_tables(q_ast, frozenset())",
+        replacement="        _walk_tables(q_ast, frozenset(cte_lower))",
+        target_test=(
+            "test_generated_code_environment.TestWithCteSourceScopingOffline."
+            "test_earlier_cte_reading_real_table_shadowed_by_later_cte"
+        ),
+    ),
+    Mutant(
+        name="scope-resolver-cte-ignores-lexical-order",
+        source_path="matview/scope_resolver.py",
+        original="            else:\n                visible = members[:idx]",
+        replacement="            else:\n                visible = members",
+        target_test=(
+            "test_generated_code_environment.TestWithCteSourceScopingOffline."
+            "test_earlier_cte_reading_real_table_shadowed_by_later_cte"
+        ),
+    ),
 )
 
 

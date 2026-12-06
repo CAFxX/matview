@@ -24,6 +24,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..logical_ir import ColumnDef, JoinSpec, MaterializedViewPlan, SelectItem, TableSchema, ViewSpec
+from ..scope_resolver import resolve_visible_cte
 from ..sql_frontend import (
     _ast_table_expr,
     _find_top_level_token,
@@ -71,7 +72,6 @@ def _table_occurrences(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.Expr]
     occurrences of the CTE's body (a recursive CTE counts as two)."""
     if depth > 32:
         return 2
-    ctes = _cte_bodies(node, ctes)
     count = 0
     for table in node.find_all(sqlglot_exp.Table):
         if not table.name:
@@ -85,7 +85,8 @@ def _table_occurrences(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.Expr]
             ancestor = ancestor.parent
         if inside_with:
             continue
-        body = ctes.get(table.name.lower()) if not table.db else None
+        found_cte = resolve_visible_cte(table, Dialect.MYSQL)
+        body = found_cte[0].this if found_cte is not None else None
         count += 1 if body is None else _table_occurrences(body, ctes, depth + 1)
     return count
 
@@ -95,7 +96,6 @@ def _has_multi_source_scope(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.
     occurrences (a join, a self-join, a subquery over another table, a CTE
     join). Set-operation branches are separate scopes, and a SELECT that reads
     nothing but its single derived-table or CTE source is judged by that body."""
-    ctes = _cte_bodies(node, ctes)
     if isinstance(node, sqlglot_exp.Subquery):
         return _has_multi_source_scope(node.this, ctes)
     if isinstance(node, sqlglot_exp.SetOperation):
@@ -107,8 +107,10 @@ def _has_multi_source_scope(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.
         if total == _table_occurrences(inner, ctes):
             if isinstance(inner, sqlglot_exp.Subquery):
                 return _has_multi_source_scope(inner.this, ctes)
-            if isinstance(inner, sqlglot_exp.Table) and not inner.db and inner.name.lower() in ctes:
-                return _has_multi_source_scope(ctes[inner.name.lower()], ctes)
+            if isinstance(inner, sqlglot_exp.Table):
+                found_cte = resolve_visible_cte(inner, Dialect.MYSQL)
+                if found_cte is not None and found_cte[0].this is not None:
+                    return _has_multi_source_scope(found_cte[0].this, ctes)
     return total > 1
 
 

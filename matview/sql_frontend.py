@@ -3229,11 +3229,29 @@ def _extract_all_referenced_tables(
         "false", "dual", "lateral", "values",
     }
 
-    def _add_candidate(cand: str, was_quoted: bool = False, scope_ctes: FrozenSet[str] = frozenset()) -> None:
+    def _cte_key(ident: Any) -> str:
+        if isinstance(ident, sqlglot_exp.Identifier):
+            name = ident.name or ""
+            return name if (dialect == Dialect.POSTGRES and ident.quoted) else name.lower()
+        return str(ident or "").lower()
+
+    def _cte_alias_k(cte: sqlglot_exp.CTE) -> str:
+        alias_node = cte.args.get("alias")
+        if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(alias_node.this, sqlglot_exp.Identifier):
+            return _cte_key(alias_node.this)
+        return _cte_key(cte.alias)
+
+    def _add_candidate(
+        cand: str,
+        was_quoted: bool = False,
+        scope_ctes: FrozenSet[str] = frozenset(),
+        cte_lookup_key: Optional[str] = None,
+    ) -> None:
         if not cand:
             return
         c_low = cand.lower()
-        if c_low in scope_ctes or c_low.startswith(("__matview_", "__mv_")):
+        k = cte_lookup_key if cte_lookup_key is not None else c_low
+        if k in scope_ctes or c_low.startswith(("__matview_", "__mv_")):
             return
         if not was_quoted and c_low in sql_reserved and (not known_tables or c_low not in known_tables):
             return
@@ -3250,21 +3268,31 @@ def _extract_all_referenced_tables(
         ast_parsed = True
 
         def _walk_tables(node: sqlglot_exp.Expr, scope_ctes: FrozenSet[str]) -> None:
-            if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
+            if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation, sqlglot_exp.Subquery)):
                 with_node = node.args.get("with_") or node.args.get("with")
                 if isinstance(with_node, sqlglot_exp.With):
                     is_rec = bool(with_node.args.get("recursive"))
+                    # SQLite exposes all siblings in any WITH list; PostgreSQL does so
+                    # under WITH RECURSIVE; MySQL never resolves forward siblings (even
+                    # under WITH RECURSIVE), while MariaDB allows forward refs under
+                    # WITH RECURSIVE (treating only earlier+self as visible on Dialect.MYSQL
+                    # ensures MySQL never misses a trigger on a real table).
+                    all_siblings_visible = (dialect == Dialect.SQLITE) or (
+                        is_rec and dialect == Dialect.POSTGRES
+                    )
                     inner_ctes: Set[str] = set(scope_ctes)
-                    if is_rec:
+                    if all_siblings_visible:
                         for cte in with_node.expressions:
                             if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
-                                inner_ctes.add(cte.alias.lower())
+                                inner_ctes.add(_cte_alias_k(cte))
                     for cte in with_node.expressions:
                         if isinstance(cte, sqlglot_exp.CTE):
+                            if is_rec and not all_siblings_visible and cte.alias:
+                                inner_ctes.add(_cte_alias_k(cte))
                             if isinstance(cte.this, sqlglot_exp.Expr):
                                 _walk_tables(cte.this, frozenset(inner_ctes))
-                            if not is_rec and cte.alias:
-                                inner_ctes.add(cte.alias.lower())
+                            if not is_rec and not all_siblings_visible and cte.alias:
+                                inner_ctes.add(_cte_alias_k(cte))
                     frozen_inner = frozenset(inner_ctes)
                     for key, val in node.args.items():
                         if key in ("with_", "with"):
@@ -3279,7 +3307,10 @@ def _extract_all_referenced_tables(
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
                 was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
-                _add_candidate(node.name, was_quoted=was_q, scope_ctes=scope_ctes)
+                # A schema- or catalog-qualified table can never refer to a CTE.
+                eff_ctes = frozenset() if (node.db or node.catalog) else scope_ctes
+                t_key = _cte_key(id_node) if isinstance(id_node, sqlglot_exp.Identifier) else node.name.lower()
+                _add_candidate(node.name, was_quoted=was_q, scope_ctes=eff_ctes, cte_lookup_key=t_key)
                 return
             for val in node.args.values():
                 if isinstance(val, sqlglot_exp.Expr):
@@ -3289,7 +3320,7 @@ def _extract_all_referenced_tables(
                         if isinstance(item, sqlglot_exp.Expr):
                             _walk_tables(item, scope_ctes)
 
-        _walk_tables(q_ast, frozenset(cte_lower))
+        _walk_tables(q_ast, frozenset())
     except sqlglot.errors.SqlglotError:
         pass
 
@@ -3724,22 +3755,39 @@ def inline_plain_views(
     used_views: Dict[str, str] = {}
     expansions = [0]
 
+    def _pv_cte_key(ident: Any) -> str:
+        if isinstance(ident, sqlglot_exp.Identifier):
+            name = ident.name or ""
+            return name if (dialect == Dialect.POSTGRES and ident.quoted) else name.lower()
+        return str(ident or "").lower()
+
+    def _pv_cte_alias(cte: sqlglot_exp.CTE) -> str:
+        alias_node = cte.args.get("alias")
+        if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(alias_node.this, sqlglot_exp.Identifier):
+            return _pv_cte_key(alias_node.this)
+        return _pv_cte_key(cte.alias)
+
     def _walk(node: sqlglot_exp.Expr, scope_ctes: FrozenSet[str], active_stack: Tuple[str, ...]) -> None:
-        if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
+        if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation, sqlglot_exp.Subquery)):
             with_node = node.args.get("with_") or node.args.get("with")
             if isinstance(with_node, sqlglot_exp.With):
                 is_rec = bool(with_node.args.get("recursive"))
+                all_siblings_visible = (dialect == Dialect.SQLITE) or (
+                    is_rec and dialect == Dialect.POSTGRES
+                )
                 inner_ctes: Set[str] = set(scope_ctes)
-                if is_rec:
+                if all_siblings_visible:
                     for cte in with_node.expressions:
                         if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
-                            inner_ctes.add(cte.alias.lower())
+                            inner_ctes.add(_pv_cte_alias(cte))
                 for cte in with_node.expressions:
                     if isinstance(cte, sqlglot_exp.CTE):
+                        if is_rec and not all_siblings_visible and cte.alias:
+                            inner_ctes.add(_pv_cte_alias(cte))
                         if isinstance(cte.this, sqlglot_exp.Expr):
                             _walk(cte.this, frozenset(inner_ctes), active_stack)
-                        if not is_rec and cte.alias:
-                            inner_ctes.add(cte.alias.lower())
+                        if not is_rec and not all_siblings_visible and cte.alias:
+                            inner_ctes.add(_pv_cte_alias(cte))
                 frozen_inner = frozenset(inner_ctes)
                 for key, val in list(node.args.items()):
                     if key in ("with_", "with"):
@@ -3756,9 +3804,10 @@ def inline_plain_views(
             tbl_db = (node.db or "").strip()
             tbl_cat = (node.catalog or "").strip()
             t_low = (node.name or "").lower()
+            t_cte_key = _pv_cte_key(node.this) if isinstance(node.this, sqlglot_exp.Identifier) else t_low
             matched_entry: Optional[Tuple[str, str]] = None
             stack_key = t_low
-            if not tbl_cat and t_low and (tbl_db or t_low not in scope_ctes):
+            if not tbl_cat and t_low and (tbl_db or t_cte_key not in scope_ctes):
                 if tbl_db:
                     q_key = f"{tbl_db.lower()}.{t_low}"
                     if q_key in pv_map:

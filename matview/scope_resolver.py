@@ -30,6 +30,75 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
 
+from .engines import Dialect
+
+
+def cte_ident_key(ident: Any, dialect: Optional[Dialect] = None) -> Optional[str]:
+    """Canonical CTE/table lookup key for lexical CTE matching.
+
+    PostgreSQL folds unquoted identifiers to lowercase while preserving case on
+    double-quoted identifiers (``"U"`` != ``u``). Other dialects compare
+    case-insensitively.
+    """
+    if isinstance(ident, sqlglot_exp.Identifier):
+        name = ident.name
+        if not name:
+            return None
+        if dialect == Dialect.POSTGRES and ident.quoted:
+            return name
+        return name.lower()
+    if isinstance(ident, str) and ident:
+        return ident.lower()
+    return None
+
+
+def _cte_alias_key(cte: sqlglot_exp.CTE, dialect: Optional[Dialect] = None) -> Optional[str]:
+    alias_node = cte.args.get("alias")
+    if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(alias_node.this, sqlglot_exp.Identifier):
+        return cte_ident_key(alias_node.this, dialect)
+    return cte_ident_key(cte.alias, dialect) if cte.alias else None
+
+
+def resolve_visible_cte(
+    src: sqlglot_exp.Table,
+    dialect: Optional[Dialect] = None,
+) -> Optional[Tuple[sqlglot_exp.CTE, bool]]:
+    """Return ``(cte_node, is_recursive)`` for the lexically visible CTE that
+    ``src`` resolves to, or ``None`` if ``src`` is schema/catalog-qualified or
+    resolves to a base table."""
+    if src.args.get("db") or src.args.get("catalog"):
+        return None
+    tkey = cte_ident_key(src.this, dialect) or cte_ident_key(src.name, dialect)
+    if not tkey:
+        return None
+    child: Any = src
+    node = src.parent
+    while node is not None:
+        if isinstance(node, sqlglot_exp.With):
+            is_rec = bool(node.args.get("recursive"))
+            members = list(node.expressions)
+            idx = next((i for i, m in enumerate(members) if m is child), len(members))
+            if dialect == Dialect.SQLITE or (
+                is_rec and dialect in (None, Dialect.POSTGRES)
+            ):
+                visible = members
+            elif is_rec:
+                visible = members[: idx + 1]
+            else:
+                visible = members[:idx]
+            for m in visible:
+                if isinstance(m, sqlglot_exp.CTE) and _cte_alias_key(m, dialect) == tkey:
+                    return m, is_rec
+        else:
+            w = node.args.get("with_") or node.args.get("with")
+            if isinstance(w, sqlglot_exp.With) and child is not w:
+                is_rec = bool(w.args.get("recursive"))
+                for m in w.expressions:
+                    if isinstance(m, sqlglot_exp.CTE) and _cte_alias_key(m, dialect) == tkey:
+                        return m, is_rec
+        child, node = node, node.parent
+    return None
+
 from .logical_ir import ColumnDef
 
 BASE = "base"
@@ -172,25 +241,24 @@ class ScopeResolver:
         common_type: Optional[Callable[[List[str], bool], Optional[str]]] = None,
         literal_type: Optional[Callable[[Any], str]] = None,
         expr_type: Optional[Callable[[Any], Optional[str]]] = None,
+        dialect: Optional[Dialect] = None,
     ) -> None:
         self.root = root
         self.schemas = schemas_lower
+        self.dialect = dialect
         # The engine's UNION result-type rule over declared column types
         # (None: a set-operation column is never provable).
         self.common_type = common_type
         self.literal_type = literal_type  # the engine type of a numeric literal
         # The provable type of a branch expression (None: not provable).
         self.expr_type = expr_type
-        self._ctes: Dict[str, Tuple[Any, bool]] = {}
-        for cte in root.find_all(sqlglot_exp.CTE):
-            if cte.alias:
-                with_node = cte.parent
-                recursive = isinstance(with_node, sqlglot_exp.With) and bool(with_node.args.get("recursive"))
-                self._ctes[cte.alias.lower()] = (cte, recursive)
         self._sources_cache: Dict[int, List[_Source]] = {}
         self._merged_cache: Dict[int, Set[str]] = {}
         self._active: Set[int] = set()
         self._rec_active: Set[Tuple[int, int]] = set()
+
+    def _resolve_visible_cte(self, src: sqlglot_exp.Table, _tname: str) -> Optional[Tuple[Any, bool]]:
+        return resolve_visible_cte(src, self.dialect)
 
     # ---- scope construction -------------------------------------------------
 
@@ -241,8 +309,13 @@ class ScopeResolver:
             tname = src.name.lower()
             alias = (src.alias or "").lower()
             names = [alias] if alias else [tname]
-            if not src.args.get("db") and tname in self._ctes:
-                cte, recursive = self._ctes[tname]
+            visible_cte = (
+                self._resolve_visible_cte(src, tname)
+                if not src.args.get("db") and not src.args.get("catalog")
+                else None
+            )
+            if visible_cte is not None:
+                cte, recursive = visible_cte
                 tbl_alias = cte.args.get("alias")
                 renamed = isinstance(tbl_alias, sqlglot_exp.TableAlias) and bool(tbl_alias.columns)
                 made = self._body_source(cte.this, names, "cte")

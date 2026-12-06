@@ -147,9 +147,13 @@ def _visible_ctes(table: sqlglot_exp.Table, dialect: Dialect) -> Set[str]:
     while node is not None:
         if isinstance(node, sqlglot_exp.With):
             members = list(node.expressions)
-            visible = members if node.args.get("recursive") else members[: next(
-                (i for i, m in enumerate(members) if m is child), len(members)
-            )]
+            idx = next((i for i, m in enumerate(members) if m is child), len(members))
+            if node.args.get("recursive"):
+                # PostgreSQL resolves all siblings under WITH RECURSIVE; MySQL
+                # never resolves forward siblings (only earlier + self).
+                visible = members[: idx + 1] if dialect == Dialect.MYSQL else members
+            else:
+                visible = members[:idx]
             names.update(n for n in (_cte_name(m, dialect) for m in visible) if n is not None)
         else:
             w = _with_of(node)

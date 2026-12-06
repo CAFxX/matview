@@ -12,6 +12,7 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 
 from .._host import MixinHost
+from ..scope_resolver import resolve_visible_cte
 from ..engines import (
     AggFunc,
     DEFAULT_OBJECT_PREFIX,
@@ -349,9 +350,11 @@ class PostgresDialectMixin(MixinHost):
                         if isinstance(src, sqlglot_exp.Subquery) and src.this is not None:
                             _check_query_ast(src.this, eval_ctx, cte_map, with_prefix, seen_ctes, depth + 1)
                         elif isinstance(src, sqlglot_exp.Table) and src.name:
-                            cn = src.name.lower()
-                            if cn in cte_map and cn not in seen_ctes:
-                                _check_query_ast(cte_map[cn], eval_ctx, cte_map, with_prefix, seen_ctes | {cn}, depth + 1)
+                            found_cte = resolve_visible_cte(src, self.dialect)
+                            if found_cte is not None and found_cte[0].this is not None:
+                                cn = found_cte[0].alias.lower()
+                                if cn not in seen_ctes:
+                                    _check_query_ast(found_cte[0].this, eval_ctx, cte_map, with_prefix, seen_ctes | {cn}, depth + 1)
                     continue
                 if isinstance(proj, sqlglot_exp.Column) and isinstance(proj.this, sqlglot_exp.Star):
                     tbl = (proj.table or "").lower()
@@ -2033,7 +2036,7 @@ class PostgresDialectMixin(MixinHost):
                     else tbl_key
                 )
                 if tbl_key is not None and alias_key is not None:
-                    if tbl_key in cte_types:
+                    if not src.db and not src.catalog and tbl_key in cte_types:
                         raw_cols = list(cte_types[tbl_key])
                     elif tbl_key.lower() in base_table_cols:
                         raw_cols = list(base_table_cols[tbl_key.lower()])

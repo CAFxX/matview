@@ -31,11 +31,13 @@ from .scope_resolver import (
     UNKNOWN,
     FloatAuditNode,
     ScopeResolver,
+    cte_ident_key,
     decimal_scale_shape,
     is_unsigned_int_literal,
     norm_type,
     numeric_type_family,
     parse_data_type,
+    resolve_visible_cte,
 )
 from .engines import (
     AggFunc,
@@ -407,6 +409,7 @@ class PlannerMixin(MixinHost):
             common_type=lambda ts, has_null: self._common_storage_type(list(ts), has_null=has_null),
             literal_type=lambda lit: self._literal_storage_type(lit),
             expr_type=lambda e: self._float_resolver_expr_type(e),
+            dialect=self.dialect,
         )
         self._float_resolver = resolver
         self._float_root = root
@@ -478,7 +481,12 @@ class PlannerMixin(MixinHost):
                             scoped = new
                         else:
                             cp.replace(new)
-                    exact = self._exact_numeric_precision_scale(scoped.sql(dialect=sg)) is not None
+                    exact = (
+                        self._exact_numeric_precision_scale(
+                            scoped.sql(dialect=sg), skip_cte_resolution=True
+                        )
+                        is not None
+                    )
                 float8_stat = bool(names & self._PG_FLOAT8_STAT_FN_NAMES)
                 if float8_stat:
                     # Fed in a total aggregate-level ORDER BY, the float8
@@ -814,14 +822,17 @@ class PlannerMixin(MixinHost):
         sel = col.find_ancestor(sqlglot_exp.Select)
         if sel is None:
             return None
-        ctes = {c.alias.lower() for c in root.find_all(sqlglot_exp.CTE) if c.alias}
         sources: Dict[str, Any] = {}
         from_ = sel.args.get("from_") or sel.args.get("from")
         nodes = ([from_.this] if from_ is not None else []) + [j.this for j in sel.args.get("joins") or []]
         for n in nodes:
             if isinstance(n, sqlglot_exp.Table):
                 name = n.name.lower()
-                ts = None if name in ctes or n.args.get("db") else self._schemas_lower.get(name)
+                ts = (
+                    None
+                    if (resolve_visible_cte(n, self.dialect) is not None or n.args.get("db"))
+                    else self._schemas_lower.get(name)
+                )
                 sources[(n.alias_or_name or "").lower()] = ts
             else:
                 sources[(getattr(n, "alias_or_name", "") or "").lower()] = None
@@ -886,10 +897,6 @@ class PlannerMixin(MixinHost):
         operation are read one after the other (the largest branch counts), a
         non-recursive CTE reference counts its body, a recursive self-reference
         counts one."""
-        ctes: Dict[str, Any] = {}
-        for c in root.find_all(sqlglot_exp.CTE):
-            if c.alias:
-                ctes[c.alias.lower()] = c
         active: Set[int] = set()
 
         def cnt(n: Any, d: int) -> int:
@@ -900,7 +907,8 @@ class PlannerMixin(MixinHost):
             if isinstance(n, (sqlglot_exp.With, sqlglot_exp.CTE)):
                 return 0  # a CTE body counts where it is referenced
             if isinstance(n, sqlglot_exp.Table):
-                cte = ctes.get(n.name.lower()) if n.name and not n.args.get("db") else None
+                found_cte = resolve_visible_cte(n, self.dialect) if n.name else None
+                cte = found_cte[0] if found_cte is not None else None
                 if cte is None or id(cte) in active:
                     return 1
                 active.add(id(cte))
@@ -1993,6 +2001,17 @@ class PlannerMixin(MixinHost):
                 return v
             cte_node = with_node.expressions[0]
             if not isinstance(cte_node, sqlglot_exp.CTE) or not isinstance(cte_node.this, sqlglot_exp.Expr):
+                return v
+            outer_from = q_ast.args.get("from_") or q_ast.args.get("from")
+            if (
+                not isinstance(outer_from, sqlglot_exp.From)
+                or not isinstance(outer_from.this, sqlglot_exp.Table)
+                or outer_from.this.db
+                or outer_from.this.catalog
+            ):
+                return v
+            resolved_outer = resolve_visible_cte(outer_from.this, self.dialect)
+            if resolved_outer is None or resolved_outer[0] is not cte_node:
                 return v
             cte_alias_node = cte_node.args.get("alias")
             if isinstance(cte_alias_node, sqlglot_exp.TableAlias) and cte_alias_node.columns:

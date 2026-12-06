@@ -1123,7 +1123,9 @@ class DialectBaseMixin(MixinHost):
                     return res_sub
         return None
 
-    def _exact_numeric_precision_scale(self, expr: str) -> Optional[Tuple[int, int]]:
+    def _exact_numeric_precision_scale(
+        self, expr: str, *, skip_cte_resolution: bool = False
+    ) -> Optional[Tuple[int, int]]:
         """Infer exact numeric precision/scale for SUM/AVG/window arguments conservatively."""
         if not expr or not expr.strip():
             return None
@@ -1279,7 +1281,7 @@ class DialectBaseMixin(MixinHost):
                 setop_def = self._lookup_source_col_def(node.sql())
                 if setop_def is not None:
                     return self._numeric_precision_scale_from_type(setop_def.data_type)
-                if col_key not in seen_cols:
+                if not skip_cte_resolution and col_key not in seen_cols:
                     cte_expression = self._resolve_cte_column_expression(node)
                     if cte_expression is not None:
                         return infer(
@@ -2345,7 +2347,7 @@ class DialectBaseMixin(MixinHost):
                         # The column's own scope chain first (scope_resolver); a provably
                         # ambiguous column (conflicting types, e.g. a USING/NATURAL merged
                         # column of differently typed tables) is refused, never guessed.
-                        scoped = ScopeResolver(q_ast, self._schemas_lower).resolve(src_e)
+                        scoped = ScopeResolver(q_ast, self._schemas_lower, dialect=self.dialect).resolve(src_e)
                         if scoped.status == SCOPE_CONFLICT:
                             raise UnsupportedMaterializedViewError(
                                 f"The type of set-operation column {ident} cannot be derived: its arm reads "
@@ -2561,7 +2563,7 @@ class DialectBaseMixin(MixinHost):
         to through its own scope chain (scope_resolver.ScopeResolver); a column
         the resolver cannot prove falls back to the unscoped name lookup ONLY
         when it is not provably ambiguous (never for a conflicting type)."""
-        res = ScopeResolver(root, self._schemas_lower).resolve(col)
+        res = ScopeResolver(root, self._schemas_lower, dialect=self.dialect).resolve(col)
         if res.status == SCOPE_BASE and res.column is not None:
             return res.column
         if res.status == SCOPE_CONFLICT:
