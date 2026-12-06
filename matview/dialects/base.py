@@ -599,27 +599,43 @@ class DialectBaseMixin(MixinHost):
             return True
         return False
 
-    #: MariaDB column types stored out of line (the TEXT and BLOB families; JSON is
-    #: LONGTEXT there). A bare ``OLD.<col>`` of one of these, projected through a
-    #: derived table (``(SELECT OLD.c AS c FROM DUAL) AS j``) in an UPDATE trigger,
-    #: crashes mysqld 10.11.19 and 11.8.9 (fixed in 12.3.3): see `_trigger_row_derived_table`.
-    _MARIADB_LOB_TYPES = frozenset(
-        {"TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "JSON"}
-    )
+    #: First word of the MariaDB column types a bare ``OLD.<col>`` / ``NEW.<col>`` of which, projected
+    #: through a derived table (``(SELECT OLD.c AS c FROM DUAL) AS j``) in an UPDATE trigger, kills
+    #: mysqld (intermittently on 12.3.3, where it may fail with ERROR 1416 instead): the TEXT and BLOB
+    #: families (``LONG [VARCHAR|VARBINARY]`` are MEDIUMTEXT/MEDIUMBLOB), JSON and the spatial types,
+    #: whatever the column's CHARACTER SET / COLLATE suffix. Probed on 10.11.19, 11.8.9 and 12.3.3: no
+    #: release is free of it. Every other type was probed alive.
+    #: ``NULL`` is what a live introspection (SQLAlchemy) reports for a type it cannot reflect: the spatial
+    #: types, INET4 and INET6. It cannot tell them apart, and the wrap keeps all of them unchanged.
+    _MARIADB_TRIGGER_ROW_CRASH_TYPES = frozenset({
+        "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "LONG", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "JSON",
+        "GEOMETRY", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON",
+        "GEOMETRYCOLLECTION", "NULL",
+    })
+
+    def _mariadb_trigger_row_needs_wrap(self, data_type: str) -> bool:
+        """Whether a column declared ``data_type`` must not be a bare trigger-row reference in a derived table.
+
+        Decided on the parsed type's head word, so the length, character set, collation and
+        other suffixes do not matter. A type text that does not parse is wrapped: the wrap
+        is value-preserving, a crash of the server is not recoverable."""
+        tt = parse_type_text(data_type, self.dialect)
+        return tt is None or tt.head_words[0] in self._MARIADB_TRIGGER_ROW_CRASH_TYPES
 
     def _trigger_row_derived_table(self, ts: TableSchema, record_prefix: str, alias: str) -> str:
         """The single-row derived table ``(SELECT <prefix>.<col> AS <col>, ...) AS <alias>``
         that presents the trigger row (``OLD``/``NEW``) of ``ts`` as a table.
 
-        On MariaDB a LOB column is projected as ``COALESCE(<prefix>.<col>, NULL)``,
-        which returns the value, its type, charset, collation and NULL unchanged
-        but keeps the bare column reference (the server crash trigger) out of the
-        derived table; every other column is projected as is."""
+        On MariaDB a column of a type in `_MARIADB_TRIGGER_ROW_CRASH_TYPES` is projected as
+        ``COALESCE(<prefix>.<col>, NULL)``, which returns the value, its type, charset,
+        collation and NULL unchanged but keeps the bare column reference (the server crash
+        trigger) out of the derived table; every other column is projected as is. Not
+        gated on the server version: no release probed is free of the defect."""
         mariadb = self.dialect == Dialect.MYSQL and self.subdialect == EngineSubdialect.MARIADB
         items = []
         for name, col in ts.columns.items():
             ref = f"{record_prefix}.{self._q(name)}"
-            if mariadb and type_base_upper(col.data_type, self.dialect) in self._MARIADB_LOB_TYPES:
+            if mariadb and self._mariadb_trigger_row_needs_wrap(col.data_type):
                 ref = f"COALESCE({ref}, NULL)"
             items.append(f"{ref} AS {self._q(name)}")
         from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
