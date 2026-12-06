@@ -4076,6 +4076,7 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
             "SELECT t.id, NULL AS r FROM t JOIN t t2 ON t.id = t2.id UNION SELECT id, ROW(v, g) AS r FROM t",
             "SELECT id, NULL AS r FROM t UNION ALL SELECT id, LAG(ROW(v, g)) OVER (ORDER BY id) AS r FROM t",
             "SELECT id, NULL AS r FROM t UNION SELECT * FROM (SELECT id, ROW(v, g) AS r FROM t) s",
+            "SELECT id, NULL AS r FROM t UNION (SELECT id, ROW(v, g) AS r FROM t LIMIT 1)",
         )
         for sel in refused:
             with self.subTest(refused=sel):
