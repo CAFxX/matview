@@ -327,6 +327,7 @@ jobs:
             --task "python3 test_minmax_group_arg_index.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_sql_construct_showcase.py" \
+            --task "python3 -m pytest -q tests/audit/test_corpus.py" \
             --task "python3 test_sqlite_writer_connections.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_cli_diff.py" \
