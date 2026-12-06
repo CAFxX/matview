@@ -1,0 +1,731 @@
+{
+  "version": 1,
+  "description": "Named seed catalog. Planned entries are not evidence of execution or support.",
+  "shared_schema": "marketplace.sql",
+  "cases": [
+    {
+      "id": "projection_filter",
+      "view_sql": "SELECT o.order_id,o.customer_id,o.ordered_day FROM orders o WHERE o.status='paid'",
+      "features": [
+        "projection",
+        "where",
+        "qualified_columns"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "order-insert-update-delete",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "distinct_projection",
+      "view_sql": "SELECT DISTINCT oi.product_id,oi.unit_price FROM order_items oi",
+      "features": [
+        "distinct",
+        "projection",
+        "duplicate_elimination"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "duplicate-insert-delete-update",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "inner_join_projection",
+      "view_sql": "SELECT o.order_id,c.region,o.status FROM orders o JOIN customers c ON c.customer_id=o.customer_id",
+      "features": [
+        "inner_join",
+        "projection"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "both_join_sides",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "left_join_projection",
+      "view_sql": "SELECT c.customer_id,o.order_id,o.status FROM customers c LEFT JOIN orders o ON o.customer_id=c.customer_id",
+      "features": [
+        "left_join",
+        "null_extension"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "matched_unmatched",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "multiway_join_aggregate",
+      "view_sql": "SELECT c.region,p.category,SUM(oi.quantity*oi.unit_price) AS gross FROM customers c JOIN orders o ON o.customer_id=c.customer_id JOIN order_items oi ON oi.order_id=o.order_id JOIN products p ON p.product_id=oi.product_id WHERE o.status='paid' GROUP BY c.region,p.category",
+      "features": [
+        "multiway_join",
+        "aggregate",
+        "expression",
+        "where",
+        "group_by"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "fanout_and_group_moves",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "self_join",
+      "view_sql": "SELECT e.region,COUNT(*) AS reports FROM employees e JOIN employees m ON m.employee_id=e.manager_id GROUP BY e.region",
+      "features": [
+        "self_join",
+        "join",
+        "group_by",
+        "count"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "update_both_self_join_roles",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "grouped_aggregates",
+      "view_sql": "SELECT o.customer_id,COUNT(*) AS n,SUM(oi.quantity) AS units,AVG(oi.unit_price) AS avg_price FROM orders o JOIN order_items oi ON oi.order_id=o.order_id GROUP BY o.customer_id",
+      "features": [
+        "join",
+        "group_by",
+        "count",
+        "sum",
+        "avg"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "insert_update_delete_last_row",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "filtered_aggregates",
+      "view_sql": "SELECT o.customer_id,COUNT(*) FILTER (WHERE o.status='paid') AS paid,COUNT(*) FILTER (WHERE o.status='open') AS open FROM orders o GROUP BY o.customer_id",
+      "features": [
+        "filter_clause",
+        "conditional_aggregates",
+        "group_by"
+      ],
+      "engines": [
+        "postgresql",
+        "sqlite"
+      ],
+      "mutation_profile": "status_and_null",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "distinct_aggregates",
+      "view_sql": "SELECT o.customer_id,COUNT(DISTINCT oi.product_id) AS products,SUM(DISTINCT oi.unit_price) AS price_points FROM orders o JOIN order_items oi ON oi.order_id=o.order_id GROUP BY o.customer_id",
+      "features": [
+        "distinct_aggregate",
+        "join",
+        "group_by"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "duplicate_contributor_multiplicity",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "having_transition",
+      "view_sql": "SELECT o.customer_id,COUNT(*) AS n FROM orders o GROUP BY o.customer_id HAVING COUNT(*)>=2",
+      "features": [
+        "having",
+        "group_by",
+        "count"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "cross_having_threshold",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "correlated_exists",
+      "view_sql": "SELECT c.customer_id,c.region FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id=c.customer_id AND o.status='paid')",
+      "features": [
+        "correlated_subquery",
+        "exists"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "exists_zero_one_many",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "correlated_not_exists",
+      "view_sql": "SELECT c.customer_id FROM customers c WHERE NOT EXISTS (SELECT 1 FROM refunds r JOIN payments p ON p.payment_id=r.payment_id JOIN orders o ON o.order_id=p.order_id WHERE o.customer_id=c.customer_id)",
+      "features": [
+        "correlated_subquery",
+        "not_exists",
+        "multiway_join"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "not_exists_transition",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "in_subquery",
+      "view_sql": "SELECT c.customer_id FROM customers c WHERE c.customer_id IN (SELECT o.customer_id FROM orders o WHERE o.status='paid')",
+      "features": [
+        "in_subquery",
+        "duplicate_semantics"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "duplicate_and_null_subquery_values",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "scalar_subquery",
+      "view_sql": "SELECT o.order_id,(SELECT COUNT(*) FROM order_items oi WHERE oi.order_id=o.order_id) AS line_count FROM orders o",
+      "features": [
+        "correlated_scalar_subquery",
+        "aggregate"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "correlated_count_change",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "union_all",
+      "view_sql": "SELECT customer_id,status FROM orders WHERE status='paid' UNION ALL SELECT customer_id,status FROM orders WHERE status='open'",
+      "features": [
+        "union_all",
+        "duplicate_preservation"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "branch_membership",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "union_distinct",
+      "view_sql": "SELECT customer_id FROM orders WHERE status='paid' UNION SELECT customer_id FROM orders WHERE status='open'",
+      "features": [
+        "union",
+        "distinct",
+        "set_operation"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "branch_overlap",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "intersect",
+      "view_sql": "SELECT customer_id FROM orders WHERE status='paid' INTERSECT SELECT customer_id FROM orders WHERE status='open'",
+      "features": [
+        "intersect",
+        "set_operation"
+      ],
+      "engines": [
+        "postgresql",
+        "sqlite"
+      ],
+      "mutation_profile": "both_branches",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "except",
+      "view_sql": "SELECT customer_id FROM orders WHERE status='paid' EXCEPT SELECT customer_id FROM orders WHERE status='open'",
+      "features": [
+        "except",
+        "set_operation"
+      ],
+      "engines": [
+        "postgresql",
+        "sqlite"
+      ],
+      "mutation_profile": "both_branches",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "cte_derived",
+      "view_sql": "WITH paid AS (SELECT customer_id,order_id FROM orders WHERE status='paid') SELECT p.customer_id,COUNT(*) AS n FROM (SELECT customer_id,order_id FROM paid) p GROUP BY p.customer_id",
+      "features": [
+        "cte",
+        "derived_table",
+        "group_by"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "cte_source",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "recursive_cte",
+      "view_sql": "WITH RECURSIVE org(employee_id,manager_id,depth) AS (SELECT employee_id,manager_id,0 FROM employees WHERE manager_id IS NULL UNION ALL SELECT e.employee_id,e.manager_id,org.depth+1 FROM employees e JOIN org ON e.manager_id=org.employee_id) SELECT depth,COUNT(*) AS people FROM org GROUP BY depth",
+      "features": [
+        "recursive_cte",
+        "union_all",
+        "recursive_join",
+        "group_by"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "hierarchy_reparent",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "window_partition",
+      "view_sql": "SELECT order_id,customer_id,ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY ordered_day,order_id) AS rn FROM orders",
+      "features": [
+        "window",
+        "row_number",
+        "partition",
+        "order_by"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "partition_and_ties",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "window_running_frame",
+      "view_sql": "SELECT order_id,customer_id,SUM(order_id) OVER (PARTITION BY customer_id ORDER BY ordered_day,order_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running FROM orders",
+      "features": [
+        "window",
+        "aggregate_window",
+        "rows_frame"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "insert_before_and_within_partition",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "case_coalesce",
+      "view_sql": "SELECT customer_id,COALESCE(segment,'unclassified') AS segment_name,CASE WHEN region='north' THEN 'N' ELSE 'other' END AS region_code FROM customers",
+      "features": [
+        "case",
+        "coalesce",
+        "null_handling"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "null_expression_update",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "nullable_composite_group",
+      "view_sql": "SELECT c.region,o.coupon_code,COUNT(*) AS n FROM customers c JOIN orders o ON o.customer_id=c.customer_id GROUP BY c.region,o.coupon_code",
+      "features": [
+        "nullable_group_key",
+        "composite_group_key",
+        "join"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "null_key_duplicate_group_move",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "filtered_join_aggregate",
+      "view_sql": "SELECT c.region,COUNT(*) FILTER (WHERE p.settled=1) AS settled,COUNT(*) FILTER (WHERE p.settled IS NULL) AS unknown FROM customers c JOIN orders o ON o.customer_id=c.customer_id JOIN payments p ON p.order_id=o.order_id GROUP BY c.region",
+      "features": [
+        "multiway_join",
+        "filter_clause",
+        "conditional_aggregate"
+      ],
+      "engines": [
+        "postgresql",
+        "sqlite"
+      ],
+      "mutation_profile": "payment_state_and_region",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "tag_fanout_distinct",
+      "view_sql": "SELECT p.category,COUNT(DISTINCT p.product_id) AS products,COUNT(*) AS tag_rows FROM products p JOIN product_tags t ON t.product_id=p.product_id GROUP BY p.category",
+      "features": [
+        "join_fanout",
+        "distinct_aggregate",
+        "group_by"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "tag_add_remove",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "order_payment_refund_cte",
+      "view_sql": "WITH payment_totals AS (SELECT p.order_id,SUM(p.amount) AS paid FROM payments p GROUP BY p.order_id), refund_totals AS (SELECT p.order_id,SUM(r.amount) AS refunded FROM payments p JOIN refunds r ON r.payment_id=p.payment_id GROUP BY p.order_id) SELECT o.customer_id,SUM(COALESCE(pt.paid,0)-COALESCE(rt.refunded,0)) AS net FROM orders o LEFT JOIN payment_totals pt ON pt.order_id=o.order_id LEFT JOIN refund_totals rt ON rt.order_id=o.order_id GROUP BY o.customer_id",
+      "features": [
+        "multiple_ctes",
+        "left_join",
+        "aggregate",
+        "coalesce",
+        "derived_aggregation"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "multi_side_dml",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned"
+    },
+    {
+      "id": "not_in_null_semantics",
+      "view_sql": "SELECT c.customer_id FROM customers c WHERE c.segment NOT IN (SELECT o.coupon_code FROM orders o)",
+      "features": [
+        "not_in",
+        "three_valued_logic",
+        "subquery"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "null_introduction_removal",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback"
+      ],
+      "status": "planned",
+      "notes": "The inner coupon_code column is nullable in the shared fixture, so NULL in the subquery must make NOT IN evaluate UNKNOWN; this is a deliberate three-valued-logic adversarial case."
+    },
+    {
+      "id": "derived_union_all_grouped_sum",
+      "view_sql": "SELECT q.order_id, SUM(q.quantity) AS units FROM (SELECT order_id, quantity FROM order_items UNION ALL SELECT order_id, quantity FROM order_items) AS q GROUP BY q.order_id",
+      "features": [
+        "union_all",
+        "derived_table",
+        "group_by",
+        "sum",
+        "duplicate_multiplicity",
+        "derived_result_type"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "source-row-insert-update-delete-through-both-branches; duplicate-contributor-and-empty-group-transitions",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "insert",
+        "update",
+        "delete",
+        "rollback",
+        "native_result_metadata"
+      ],
+      "status": "planned",
+      "rationale": "Targets a high-risk interaction: an aggregate over a UNION ALL-derived relation with duplicated source contribution and engine-specific aggregate result typing. Keep it planned until actual matview native differential runs."
+    }
+  ]
+}
