@@ -254,6 +254,52 @@ def _has_aggregate_or_window(node: sqlglot_exp.Expr) -> bool:
     return any(isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Window)) for n in node.walk())
 
 
+_EQUALITY_NODES = (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ, sqlglot_exp.In)
+
+
+def _scanned_base_table_names(root: sqlglot_exp.Expr) -> Set[str]:
+    """Aliases of the base tables of ``root`` that no equality, ``IN`` or ``USING`` ties to a value:
+    MySQL reads such a table by scanning it, so a condition on its columns is never constant for the
+    scan. A table behind an equality may be a ``const`` table (a primary-key lookup), and a derived
+    table or CTE may hold one row (the optimizer materializes it first): both stay out of this set."""
+    derived = {cte.alias_or_name.lower() for cte in root.find_all(sqlglot_exp.CTE)}
+    pinned: Set[str] = set()
+    for node in root.walk():
+        if isinstance(node, _EQUALITY_NODES):
+            pinned.update(c.table.lower() for c in node.find_all(sqlglot_exp.Column) if c.table)
+        elif isinstance(node, sqlglot_exp.Join) and (node.args.get("using") or node.args.get("method")):
+            return set()  # USING / NATURAL join: columns are tied without a visible equality
+    return {
+        t.alias_or_name.lower()
+        for t in root.find_all(sqlglot_exp.Table)
+        if not isinstance(t.this, sqlglot_exp.Func)
+        and t.name.lower() not in derived
+        and t.alias_or_name.lower() not in pinned
+    }
+
+
+def _may_be_constant(lhs: sqlglot_exp.Expr, scanned: AbstractSet[str]) -> bool:
+    """Whether ``lhs`` can be constant for the rows the query scans: it reads no column of a table that
+    is surely scanned. A column of a table local to a subquery inside ``lhs`` does not count (that
+    subquery is evaluated once unless it reads a scanned outer column, which does count)."""
+    for column in lhs.find_all(sqlglot_exp.Column):
+        table = column.table.lower()
+        local = False
+        block = column.parent
+        while block is not None and block is not lhs.parent:
+            if isinstance(block, sqlglot_exp.Select):
+                sources = [block.args.get("from_") or block.args.get("from"), *(block.args.get("joins") or [])]
+                if any(
+                    t.alias_or_name.lower() == table for source in sources if source is not None for t in source.find_all(sqlglot_exp.Table)
+                ):
+                    local = True
+                    break
+            block = block.parent
+        if not local and table in scanned:
+            return False
+    return True
+
+
 def guard_mysql_quantified_comparisons(sql: str) -> str:
     """Evaluate ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a condition without
     MySQL's rewrite of it into a ``MAX``/``MIN`` comparison.
@@ -269,11 +315,16 @@ def guard_mysql_quantified_comparisons(sql: str) -> str:
     gives the same three-valued answer (TRUE over no rows for ALL, FALSE for ANY)
     from a plain aggregate. Only conditions are rewritten (a select-list value
     keeps its engine-given type); a left side with an aggregate or window is left
-    to the engine. The text is returned unchanged when nothing is rewritten."""
+    to the engine, and so is one that reads a column of a base table that is surely
+    scanned (nothing ties it to a value: see `_scanned_base_table_names`), where the
+    engine's own MIN/MAX plan is correct and linear while the rewrite would rescan
+    the subquery per row. The text is returned unchanged when nothing is rewritten."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
+    scanned = _scanned_base_table_names(root)
     targets = [
         n for n in root.walk()
         if _is_ordering_quantified(n) and _stands_in_condition(n) and not _has_aggregate_or_window(n.this)
+        and _may_be_constant(n.this, scanned)
     ]
     if not targets:
         return sql
