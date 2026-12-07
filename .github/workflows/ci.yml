@@ -1102,6 +1102,7 @@ jobs:
     needs:
       - classify
       - docs-only
+      - lint
       - sqlite
       - sqlite-mutation
       - sqlite-compat
@@ -1123,9 +1124,9 @@ jobs:
           results = json.loads(os.environ["NEEDS_JSON"])
           docs_only = results["classify"]["outputs"].get("docs_only") == "true"
           required_jobs = (
-              ["classify", "docs-only"]
+              ["classify", "docs-only", "lint"]
               if docs_only
-              else ["classify", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
+              else ["classify", "lint", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
           )
           unsuccessful = {
               name: results[name]["result"]
