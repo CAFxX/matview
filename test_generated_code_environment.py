@@ -1989,6 +1989,8 @@ class TestMysqlTimestampTimezoneRefusalOffline(unittest.TestCase):
             "CREATE VIEW v_any_ts AS SELECT id, ts FROM t WHERE ts = ANY (SELECT ts2 FROM t);",
             "CREATE VIEW v_row_ok AS SELECT id FROM t WHERE (id, ts) = (id, ts2);",
             "CREATE VIEW v_cte_unix AS WITH c(a, b) AS (SELECT id, ts FROM t) SELECT a, UNIX_TIMESTAMP(b) AS u FROM c;",
+            "CREATE VIEW v_remedy_where AS SELECT id, UNIX_TIMESTAMP(ts) AS u FROM t WHERE UNIX_TIMESTAMP(ts) > 1700000000;",
+            "CREATE VIEW v_remedy_date AS SELECT id, DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND) AS d FROM t;",
             "CREATE VIEW v_dt_date AS SELECT id, DATE(dt) AS d, HOUR(dt) AS h FROM t;",
         )
         for d in (Dialect.MYSQL, "mariadb:11.8"):
@@ -1998,6 +2000,20 @@ class TestMysqlTimestampTimezoneRefusalOffline(unittest.TestCase):
                 except UnsupportedMaterializedViewError as exc:
                     self.fail(f"Unexpected refusal for {good_sql!r} on {d}: {exc}")
                 self.assertTrue(plan.backing_table_ddl)
+
+        # Fail closed if SQL parsing raises SqlglotError inside the timezone guard.
+        from unittest import mock
+        import sqlglot.errors
+
+        with mock.patch("matview.dialects.mysql.parse_sql_ast", side_effect=sqlglot.errors.ParseError("boom")):
+            with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                generate_materialized_view(
+                    schema,
+                    "CREATE VIEW v_parse_fail AS SELECT id, ts FROM t;",
+                    dialect=Dialect.MYSQL,
+                    ignore_limitations=True,
+                )
+            self.assertIn("time_zone", str(ctx.exception))
 
 
 @needs_my
@@ -2012,16 +2028,27 @@ def test_mysql_timestamp_timezone_refusal_and_exact_cross_tz_maintenance(my: _My
         _run(my.admin, "SET time_zone = '+00:00'")
         _run(my.admin, "INSERT INTO mv_tz_t VALUES (1, '2026-06-15 23:30:00', '2026-06-15 23:30:00')")
 
-        # Session-time_zone-dependent views are refused at registration.
-        for bad_name, bad_body in (
-            ("v_tz_date", "SELECT id, DATE(ts) AS d FROM mv_tz_t"),
-            ("v_tz_where", "SELECT id, ts FROM mv_tz_t WHERE ts > '2026-06-16 00:00:00'"),
-            ("v_tz_from_unix", "SELECT id, FROM_UNIXTIME(1781566200) AS f FROM mv_tz_t"),
-            ("v_tz_unix_dt", "SELECT id, UNIX_TIMESTAMP(dt) AS u FROM mv_tz_t"),
+        # Session-time_zone-dependent views are refused at registration with concrete remedies.
+        for bad_name, bad_body, expected_remedy in (
+            ("v_tz_date", "SELECT id, DATE(ts) AS d FROM mv_tz_t", "DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND)"),
+            ("v_tz_where", "SELECT id, ts FROM mv_tz_t WHERE ts > '2026-06-16 00:00:00'", "UNIX_TIMESTAMP(ts) > N"),
+            ("v_tz_from_unix", "SELECT id, FROM_UNIXTIME(1781566200) AS f FROM mv_tz_t", "FROM_UNIXTIME"),
+            ("v_tz_unix_dt", "SELECT id, UNIX_TIMESTAMP(dt) AS u FROM mv_tz_t", "UNIX_TIMESTAMP(ts)"),
         ):
-            with pytest.raises(UnsupportedMaterializedViewError, match="time_zone"):
+            with pytest.raises(UnsupportedMaterializedViewError) as exc_info:
                 my.register(conn, bad_name, bad_body)
+            assert "time_zone" in str(exc_info.value)
+            assert expected_remedy in str(exc_info.value)
             conn.rollback()
+
+        # Verify the documented remedies register and stay exact across both fixed
+        # offsets and a DST timezone (Europe/Berlin).
+        remedy_where_sql = "SELECT id, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t WHERE UNIX_TIMESTAMP(ts) > 1781560000"
+        remedy_date_sql = "SELECT id, DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND) AS utc_day FROM mv_tz_t"
+        my.register(conn, "v_tz_remedy_where", remedy_where_sql)
+        conn.commit()
+        my.register(conn, "v_tz_remedy_date", remedy_date_sql)
+        conn.commit()
 
         # Timezone-independent raw TIMESTAMP views register and remain exact across differing timezones.
         my.register(conn, "v_tz_raw", "SELECT id, ts, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t")
@@ -2037,10 +2064,26 @@ def test_mysql_timestamp_timezone_refusal_and_exact_cross_tz_maintenance(my: _My
         _run(my.admin, "UPDATE mv_tz_t SET ts = '2026-06-16 04:30:00' WHERE id = 3")
         _run(my.admin, "DELETE FROM mv_tz_t WHERE id = 2")
 
-        # Reader in -04:00 sees exact match with the live view for both views.
-        _run(my.admin, "SET time_zone = '-04:00'")
-        _assert_live(my.admin, "v_tz_raw", "SELECT id, ts, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t")
-        _assert_live(my.admin, "v_tz_gb", "SELECT ts, COUNT(*) AS c, MIN(ts) AS lo, MAX(ts) AS hi FROM mv_tz_t GROUP BY ts")
+        # Also exercise a DST timezone (Europe/Berlin) across summer/winter instants
+        # when named timezones are loaded on the server.
+        dst_loaded = False
+        try:
+            _run(my.admin, "SET time_zone = 'Europe/Berlin'")
+            dst_loaded = True
+        except Exception:
+            dst_loaded = False
+        if dst_loaded:
+            _run(my.admin, "INSERT INTO mv_tz_t VALUES (4, '2026-07-01 01:30:00', '2026-07-01 01:30:00')")
+            _run(my.admin, "INSERT INTO mv_tz_t VALUES (5, '2026-12-15 00:30:00', '2026-12-15 00:30:00')")
+
+        # Reader in -04:00 (and Europe/Berlin if loaded) sees exact match with the live view.
+        check_zones = ["-04:00", *(["Europe/Berlin"] if dst_loaded else [])]
+        for rz in check_zones:
+            _run(my.admin, f"SET time_zone = '{rz}'")
+            _assert_live(my.admin, "v_tz_remedy_where", remedy_where_sql)
+            _assert_live(my.admin, "v_tz_remedy_date", remedy_date_sql)
+            _assert_live(my.admin, "v_tz_raw", "SELECT id, ts, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t")
+            _assert_live(my.admin, "v_tz_gb", "SELECT ts, COUNT(*) AS c, MIN(ts) AS lo, MAX(ts) AS hi FROM mv_tz_t GROUP BY ts")
     finally:
         _run(my.admin, "SET time_zone = '+00:00'")
         _run(my.admin, "DROP TABLE IF EXISTS mv_tz_t")

@@ -358,8 +358,11 @@ class MySQLDialectMixin(MixinHost):
             return
         try:
             q_ast = parse_sql_ast(raw_q, dialect=Dialect.MYSQL)
-        except sqlglot.errors.SqlglotError:
-            return
+        except sqlglot.errors.SqlglotError as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: could not parse MySQL/MariaDB query "
+                f"to verify session time_zone safety ({exc})."
+            ) from exc
 
         _TS = "TIMESTAMP"
         _NULL = "NULL"
@@ -424,8 +427,9 @@ class MySQLDialectMixin(MixinHost):
                 _refuse(
                     node,
                     f"{kind_desc} mixes TIMESTAMP with a non-TIMESTAMP value using session time_zone",
-                    "compare or combine TIMESTAMP only with another TIMESTAMP (or NULL), "
-                    "project the raw TIMESTAMP column and convert in a reader query, or use UNIX_TIMESTAMP(ts).",
+                    "compare epochs with UNIX_TIMESTAMP(ts) > N, extract UTC dates with "
+                    "DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND), "
+                    "or project the raw TIMESTAMP column and convert in a reader query.",
                 )
             return _TS
 
@@ -687,8 +691,9 @@ class MySQLDialectMixin(MixinHost):
                     _refuse(
                         node,
                         "converting or formatting a TIMESTAMP value depends on session time_zone",
-                        "project the raw TIMESTAMP column and apply the conversion in a reader query, "
-                        "or use UNIX_TIMESTAMP(ts) / a DATETIME column.",
+                        "compare epochs with UNIX_TIMESTAMP(ts) > N, extract UTC dates with "
+                        "DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND), "
+                        "or project the raw TIMESTAMP column and convert in a reader query.",
                     )
             return _OTHER
 
