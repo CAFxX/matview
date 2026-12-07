@@ -97,8 +97,9 @@ name: CI — Multi-Engine Materialized View Tests
 # the in-memory SQLite and the transpiled PostgreSQL/MySQL executions. The
 # live-engine jobs (sqlite-compat, postgres, mysql, mysql-compat) set
 # MATVIEW_EMULATED_BACKENDS=skip, so Suites 1-13 run only the batches whose
-# dialect executes natively on their server (the unittest classes ignore it);
-# the skipped batches are engine-independent emulation, not native coverage.
+# dialect executes natively on their server, and the unittest tests marked
+# `engine_independent` (offline compiles, stdlib SQLite) skip (other unittest
+# classes ignore it); none of the skipped work is native coverage.
 # The PR gate therefore no longer runs them on Python 3.12, which is not a
 # declared stdlib-SQLite gate dimension; ci-deferred.yml's live jobs (3.12,
 # no skip) still run them nightly.
