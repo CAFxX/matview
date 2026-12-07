@@ -198,10 +198,7 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-# 39: PostgreSQL source table names longer than 63 UTF-8 bytes are truncated to
-#     NAMEDATALEN - 1 (63 bytes) to match server catalog names in FROM, JOIN,
-#     subqueries, plain views, and name binding.
-MATVIEW_GENERATOR_VERSION = "39"
+MATVIEW_GENERATOR_VERSION = "38"
 
 
 def _definition_digest(select_sql: str) -> str:

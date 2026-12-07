@@ -2047,5 +2047,46 @@ def test_pg_long_table_name_in_subquery_and_top_level_maintained(pg: _Pg) -> Non
             _run(writer, stmt)
         for vname, body in shapes:
             _assert_live(writer, vname, body)
+
+        # Differential check over diverse PostgreSQL expressions on a >63-byte
+        # table name: token-only truncation must preserve PG semantics verbatim
+        # (including date_part vs EXTRACT, PG 16+ 0x1F hex ints, @ unary abs,
+        # casts, bitwise ops, string ops, and exact pg_typeof column types).
+        _run(
+            pg.admin,
+            f"CREATE TABLE mv_long_test.e_{long_name} "
+            "(id INT PRIMARY KEY, v INT NOT NULL, ts TIMESTAMP NOT NULL, s TEXT NOT NULL); "
+            f"INSERT INTO mv_long_test.e_{long_name} VALUES "
+            "(1, -7, '2026-03-15 12:30:00', 'ab'), (2, 12, '2026-11-04 08:15:00', 'cd');",
+        )
+        el = f"e_{long_name}"
+        pg_ver = int(_run(pg.admin, "SHOW server_version_num")[0][0])
+        expr_cases = [
+            f"SELECT id, date_part('day', ts) AS d FROM {el}",
+            f"SELECT id, (@ v)::int AS abs_v FROM {el}",
+            f"SELECT id, (v * 3) + 1 AS lin, (v % 5) AS rem, (v & 7) AS bw FROM {el}",
+            f"SELECT id, COALESCE(NULLIF(v, 12), -1) AS co, CASE WHEN v < 0 THEN 'neg' ELSE 'pos' END AS sgn FROM {el}",
+            f"SELECT id, upper(s) || ':' || length(s)::text AS tag FROM {el}",
+            f"SELECT id, EXTRACT(MONTH FROM ts) AS mo FROM {el}",
+        ]
+        if pg_ver >= 160000:
+            expr_cases.append(f"SELECT id, (0x1F)::text AS c, 0x1F + id AS h FROM {el}")
+        for idx, body in enumerate(expr_cases):
+            vname = f"v_long_expr_{idx}"
+            pg.register(conn, vname, body)
+            conn.commit()
+            _assert_live(writer, vname, body)
+            # Verify date_part('day', ts) stays float8 (OID 701) rather than being rewritten to EXTRACT (numeric).
+            if "date_part" in body:
+                cur_w = writer.cursor()
+                cur_w.execute(f"SELECT * FROM {vname} LIMIT 0")
+                mv_oids = [d.type_code for d in cur_w.description or ()]
+                cur_w.execute(f"SELECT * FROM ({body}) q LIMIT 0")
+                lv_oids = [d.type_code for d in cur_w.description or ()]
+                cur_w.close()
+                assert mv_oids == lv_oids, (body, mv_oids, lv_oids)
+        _run(writer, f"INSERT INTO {el} VALUES (3, -19, '2026-07-22 00:00:00', 'ef')")
+        for idx, body in enumerate(expr_cases):
+            _assert_live(writer, f"v_long_expr_{idx}", body)
     finally:
         _run(pg.admin, "DROP SCHEMA IF EXISTS mv_long_test CASCADE")

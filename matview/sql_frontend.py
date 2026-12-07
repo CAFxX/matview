@@ -3115,6 +3115,32 @@ def _truncate_pg_ast_identifiers(node: sqlglot_exp.Expr) -> bool:
     return changed
 
 
+def _truncate_pg_identifier_tokens(sql: str) -> str:
+    """Rewrite only ``>63``-byte identifier tokens in PostgreSQL ``sql`` to
+    ``NAMEDATALEN - 1 = 63`` UTF-8 bytes, leaving all other tokens, operators,
+    literals, casts, and function spellings byte-for-byte verbatim."""
+    try:
+        toks = sqlglot.tokenize(sql, read="postgres")
+    except sqlglot.errors.TokenError:
+        return sql
+    edits: List[Tuple[int, int, str]] = []
+    for tok in toks:
+        if tok.token_type in (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER) and len(tok.text.encode("utf-8")) > 63:
+            trunc = _pg_truncate_ident(tok.text)
+            rep = (
+                ('"' + trunc.replace('"', '""') + '"')
+                if tok.token_type == SQLGlotTokenType.IDENTIFIER
+                else trunc
+            )
+            edits.append((tok.start, tok.end + 1, rep))
+    if not edits:
+        return sql
+    out = sql
+    for s_off, e_off, rep in reversed(edits):
+        out = out[:s_off] + rep + out[e_off:]
+    return out
+
+
 def _parse_from_and_joins(
     from_clause: str,
     cte_names: Set[str],
@@ -3919,7 +3945,7 @@ def _parse_single_create_view_stmt(
     as_tok = _find_top_level_token(clean, (SQLGlotTokenType.ALIAS,), dialect=dialect)
     raw_select = clean[as_tok.end + 1 :].strip() if as_tok is not None else query_ast.sql(sg_d).strip()
     if dialect == Dialect.POSTGRES and _truncate_pg_ast_identifiers(query_ast):
-        raw_select = query_ast.sql(sg_d).strip()
+        raw_select = _truncate_pg_identifier_tokens(raw_select)
 
     original_select: Optional[str] = None
     ref_plain_views: Tuple[Tuple[str, str], ...] = ()
