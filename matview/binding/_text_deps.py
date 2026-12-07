@@ -9,6 +9,8 @@ lookup cannot place marks the result incomplete instead of guessing.
 
 SQLite's authorizer does not report the columns of USING/NATURAL join
 conditions; ``join_column_names`` over-approximates them from the tokens.
+``collation_names`` lists the ``COLLATE`` clauses of a text, ``quoted_calls``
+the stored-function calls of MariaDB's canonical text.
 """
 
 from __future__ import annotations
@@ -135,3 +137,28 @@ def join_column_names(text: str, dialect: str) -> Optional[JoinColumns]:
             i = j
         i += 1
     return JoinColumns(using=frozenset(using), natural=natural)
+
+
+def collation_names(text: str, dialect: str) -> Optional[Set[str]]:
+    """Lower-case names following ``COLLATE``; None if the text cannot be lexed."""
+    try:
+        tokens = SqlglotDialect.get_or_raise(dialect).tokenize(text)
+    except Exception:  # unlexable text: the caller reports the collations as unknown
+        return None
+    return {name.text.lower() for tok, name in zip(tokens, tokens[1:]) if tok.token_type == TokenType.COLLATE}
+
+
+def quoted_calls(text: str, dialect: str) -> Optional[Set[Tuple[Optional[str], str]]]:
+    """(schema or None, name) of every quoted identifier followed by ``(``:
+    MariaDB's canonical text quotes the name of a stored function and no
+    built-in one. None if the text cannot be lexed."""
+    try:
+        tokens = SqlglotDialect.get_or_raise(dialect).tokenize(text)
+    except Exception:  # unlexable text: the caller treats the calls as unknown
+        return None
+    calls: Set[Tuple[Optional[str], str]] = set()
+    for i, (name, paren) in enumerate(zip(tokens, tokens[1:])):
+        if name.token_type == TokenType.IDENTIFIER and paren.token_type == TokenType.L_PAREN:
+            qualified = i >= 2 and tokens[i - 1].token_type == TokenType.DOT
+            calls.add((tokens[i - 2].text if qualified else None, name.text))
+    return calls
