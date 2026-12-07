@@ -8615,10 +8615,10 @@ class PostgresPercentLiteralBackfillTests(unittest.TestCase):
     def test_percent_escaper_does_not_confuse_modulo_with_bind(self) -> None:
         from matview.manager import _escape_pg_percent_literals
 
-        sql = "SELECT amount%s, amount % 7, 'G%', $x%y$ WHERE id > %s AND id <= %s"
+        sql = "SELECT amount%s, amount % 7, 'G%', $$x%y$$ WHERE id > %s AND id <= %s"
         self.assertEqual(
             _escape_pg_percent_literals(sql),
-            "SELECT amount%%s, amount %% 7, 'G%%', $x%%y$ WHERE id > %s AND id <= %s",
+            "SELECT amount%%s, amount %% 7, 'G%%', $$x%%y$$ WHERE id > %s AND id <= %s",
         )
 
     def test_pg_pk_range_backfill_preserves_literal_and_modulo_percent(self) -> None:
@@ -8634,20 +8634,32 @@ class PostgresPercentLiteralBackfillTests(unittest.TestCase):
             cur.execute(f'CREATE SCHEMA "{schema}"')
             cur.execute(f'SET search_path TO "{schema}"')
             cur.execute("CREATE TABLE t_pct (id BIGINT PRIMARY KEY, g TEXT NOT NULL, amt INTEGER NOT NULL)")
-            cur.executemany(\n                "INSERT INTO t_pct VALUES (%s, %s, %s)",\n                [(i, f"G{i % 4}", i * 11) for i in range(1, 42)],\n            )
+            cur.executemany(
+                "INSERT INTO t_pct VALUES (%s, %s, %s)",
+                [(i, f"G{i % 4}", i * 11) for i in range(1, 42)],
+            )
             conn.commit()
             cur.close()
 
             manager = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
             plan = manager.register_view(
-                "CREATE VIEW v_pct AS SELECT g, COUNT(*) AS c, SUM(amt % 7) AS s FROM t_pct WHERE g LIKE 'G%' GROUP BY g;",
-                populate=True, incremental_backfill=True, batch_size=3,
+                "CREATE VIEW v_pct AS SELECT g, COUNT(*) AS c, SUM(amt % 7) AS s "
+                "FROM t_pct WHERE g LIKE 'G%' GROUP BY g;",
+                populate=True,
+                incremental_backfill=True,
+                batch_size=3,
             )
-            self.assertIsNotNone(plan.incremental_backfill_spec)\n            self.assertEqual(plan.incremental_backfill_spec.mode, "pk_range_fold")
+            spec = plan.incremental_backfill_spec
+            self.assertIsNotNone(spec)
+            assert spec is not None
+            self.assertEqual(spec.mode, "pk_range_fold")
             cur = conn.cursor()
             cur.execute("SELECT g, c, s FROM v_pct ORDER BY g")
             actual = cur.fetchall()
-            cur.execute("SELECT g, COUNT(*), SUM(amt % 7) FROM t_pct WHERE g LIKE 'G%' GROUP BY g ORDER BY g")
+            cur.execute(
+                "SELECT g, COUNT(*), SUM(amt % 7) FROM t_pct "
+                "WHERE g LIKE 'G%' GROUP BY g ORDER BY g"
+            )
             self.assertEqual(actual, cur.fetchall())
             conn.commit()
             cur.close()
