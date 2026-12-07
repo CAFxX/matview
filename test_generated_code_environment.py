@@ -920,7 +920,7 @@ _AMBIGUOUS = [
     "SELECT (SELECT 1 FROM generate_series(1, 2) WHERE s.generate_series.g > 0) FROM s.generate_series",
     "SELECT (SELECT 1 FROM unnest(ARRAY[1])) FROM s.unnest WHERE s.unnest.g = 1",
     'SELECT (SELECT 1 FROM user) FROM s."user" WHERE s."user".g = 1',
-    "SELECT (SELECT 1 FROM trim(' a ')) FROM s.t WHERE s.t.g = 1",
+    "SELECT (SELECT 1 FROM trim(' a ')) FROM s.btrim WHERE s.btrim.g = 1",
     "SELECT (SELECT 1 FROM CAST(1 AS int)) FROM s.t WHERE s.t.g = 1",
     "SELECT (SELECT 1 FROM ROWS FROM (generate_series(1, 2))) FROM s.t WHERE s.t.g = 1",
 ]
