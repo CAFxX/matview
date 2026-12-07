@@ -2260,8 +2260,8 @@ class PlannerMixin(MixinHost):
         )
         Dist = "DISTINCT " if v.has_top_level_distinct else ""
         q_inner_base = quote_sql_identifier(inner_base, self.dialect, allow_qualified=False)
-        if self.ir.bound_sources:
-            q_inner_base = self._q_source(inner_base)  # keeps the schema it was bound to
+        if self.dialect == Dialect.POSTGRES or self.ir.bound_sources:
+            q_inner_base = self._q_source(inner_base)  # keeps catalog case and bound schema
         rebuilt_sql = f"SELECT {Dist}{sel_str} FROM {q_inner_base}"
         if comb_w:
             rebuilt_sql += f" WHERE {comb_w}"

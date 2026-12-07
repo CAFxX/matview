@@ -443,6 +443,7 @@ def quote_sql_identifier(
         force
         or raw.upper() in _SQL_RESERVED_KEYWORDS
         or not _is_plain_ascii_identifier(raw)
+        or (dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in raw))
     )
     if not needs_q:
         return raw
@@ -477,12 +478,16 @@ def format_sql(
     return sql.strip()
 
 
-def _ast_needs_quotes(raw_ident: str, original_ident: str) -> bool:
+def _ast_needs_quotes(raw_ident: str, original_ident: str, dialect: Optional[Dialect] = None) -> bool:
     """Returns True if an identifier was already quoted or requires dialect quoting."""
     orig = original_ident.strip()
     if (orig.startswith('"') and orig.endswith('"')) or (orig.startswith("`") and orig.endswith("`")):
         return True
-    return raw_ident.upper() in _SQL_RESERVED_KEYWORDS or not _is_plain_ascii_identifier(raw_ident)
+    return (
+        raw_ident.upper() in _SQL_RESERVED_KEYWORDS
+        or not _is_plain_ascii_identifier(raw_ident)
+        or (dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in raw_ident))
+    )
 
 
 def _ast_ident_expr(
@@ -494,7 +499,7 @@ def _ast_ident_expr(
     """Builds a `sqlglot.exp.Identifier` preserving dialect quoting requirements."""
     s = ident.strip()
     raw = _unquote_ident(s, dialect=dialect) if allow_qualified else _strip_outer_ident_quotes(s)
-    return sqlglot_exp.to_identifier(raw, quoted=_ast_needs_quotes(raw, s))
+    return sqlglot_exp.to_identifier(raw, quoted=_ast_needs_quotes(raw, s, dialect))
 
 
 def _ast_table_expr(

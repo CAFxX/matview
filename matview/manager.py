@@ -299,7 +299,15 @@ def _quote_postgres_fallback_table(ref_t: str) -> Tuple[Tuple[str, str, str], st
         parts = [p.strip() for p in _split_top_level(ref_t, ".", dialect=Dialect.POSTGRES) if p.strip()]
     except sqlglot.errors.SqlglotError:
         parts = [ref_t.strip()] if ref_t.strip() else []
-    quoted_parts = [quote_sql_identifier(p, Dialect.POSTGRES, allow_qualified=False) for p in parts]
+    quoted_parts = [
+        quote_sql_identifier(
+            p,
+            Dialect.POSTGRES,
+            force=(p != p.lower() or (len(p) >= 2 and p[0] == '"' and p[-1] == '"')),
+            allow_qualified=False,
+        )
+        for p in parts
+    ]
     raw_keys = [
         p[1:-1].replace('""', '"') if len(p) >= 2 and p[0] == '"' and p[-1] == '"' else p.lower()
         for p in parts
@@ -2653,6 +2661,8 @@ class MaterializedViewManager:
         batches_run = 0
         if spec.mode == "pk_range_fold" and spec.pk_column:
             base_t = quote_sql_identifier(plan.view_spec.base_table, self.dialect, allow_qualified=False)
+            if self.dialect == Dialect.POSTGRES and spec.base_table_sql:
+                base_t = spec.base_table_sql
             pk_col = quote_sql_identifier(spec.pk_column, self.dialect, allow_qualified=False)
             if not snapshot_isolation:
                 bounds = self._claim_non_snapshot_pk_range(cur, plan, base_t, pk_col)
@@ -2924,6 +2934,7 @@ class MaterializedViewManager:
             self._refuse_subscription_targets(
                 plan.view_name,
                 [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names],
+                schemas=schemas,
             )
         self._refuse_unresolvable_qualified_sources(plan)
         return plan
@@ -3610,7 +3621,12 @@ class MaterializedViewManager:
         exactly where and how they must be (see ``_views_trigger_drift``)."""
         return set(self._views_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view))
 
-    def _pg_subscription_targets(self, tables: Iterable[str]) -> List[str]:
+    def _pg_subscription_targets(
+        self,
+        tables: Iterable[str],
+        *,
+        schemas: Optional[Mapping[str, TableSchema]] = None,
+    ) -> List[str]:
         """The given source tables that are logical-replication subscription
         targets on this PostgreSQL server (the table itself, any partition below
         it, or any partitioned ancestor appears in ``pg_subscription_rel``).
@@ -3625,9 +3641,17 @@ class MaterializedViewManager:
             return []
         found: List[str] = []
         errors: List[BaseException] = []
+        schemas_lower = {k.lower(): v for k, v in schemas.items()} if schemas else {}
         with self._cursor() as cur:
             for table in sorted({str(t) for t in tables}, key=str.lower):
-                lit = "'" + quote_sql_identifier(table, self.dialect, allow_qualified=True).replace("'", "''") + "'"
+                ts = (schemas.get(table) if schemas else None) or schemas_lower.get(table.lower())
+                if ts is not None:
+                    q_tbl = quote_sql_identifier(ts.name, self.dialect, allow_qualified=False)
+                    if ts.db_schema:
+                        q_tbl = '"' + ts.db_schema.replace('"', '""') + '".' + q_tbl
+                else:
+                    q_tbl = quote_sql_identifier(table, self.dialect, allow_qualified=False)
+                lit = "'" + q_tbl.replace("'", "''") + "'"
                 rows = self._catalog_select(
                     cur,
                     f"WITH RECURSIVE __mv_down(relid) AS ("
@@ -3653,8 +3677,18 @@ class MaterializedViewManager:
                     found.append(table)
         return found
 
-    def _refuse_subscription_targets(self, view_name: str, tables: Iterable[str]) -> None:
-        targets = self._pg_subscription_targets(tables)
+    def _refuse_subscription_targets(
+        self,
+        view_name: str,
+        tables: Iterable[str],
+        *,
+        schemas: Optional[Mapping[str, TableSchema]] = None,
+    ) -> None:
+        try:
+            targets = self._pg_subscription_targets(tables, schemas=schemas)
+        except TypeError:
+            # Preserve compatibility with 1-argument monkeypatched stubs in unit tests.
+            targets = self._pg_subscription_targets(tables)
         if targets:
             raise UnsupportedMaterializedViewError(
                 f"View '{view_name}' reads table(s) {', '.join(sorted(targets))} that are logical-replication "

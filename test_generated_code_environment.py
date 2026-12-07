@@ -1908,3 +1908,119 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestPgMixedCaseTableNamesOffline(unittest.TestCase):
+    def test_mixed_case_table_names_stay_quoted_in_pg_sql(self) -> None:
+        from matview import Dialect, generate_materialized_view
+        from matview.manager import _quote_postgres_fallback_table
+
+        schema = (
+            'CREATE TABLE "Tab" (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);'
+            'CREATE TABLE "Tab2" (id INT PRIMARY KEY, g INT NOT NULL, w INT NOT NULL);'
+            'CREATE TABLE "TabTxt" (id INT PRIMARY KEY, g TEXT NOT NULL, v INT NOT NULL);'
+            "CREATE TABLE tab_low (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+        )
+        for vsql in (
+            'CREATE VIEW v_mc_agg AS SELECT g, SUM(v) AS s FROM "Tab" GROUP BY g;',
+            'CREATE VIEW v_mc_proj AS SELECT id, g, v FROM "Tab" WHERE v > 0;',
+            'CREATE VIEW v_mc_join AS SELECT t.g, SUM(u.w) AS s FROM "Tab" AS t JOIN "Tab2" AS u ON t.g = u.g GROUP BY t.g;',
+            'CREATE VIEW v_mc_flat AS SELECT g, STRING_AGG(v::text, \',\' ORDER BY id) AS s FROM (SELECT id, g, v FROM "Tab" WHERE v > 0) sub GROUP BY g;',
+        ):
+            with self.subTest(view=vsql):
+                plan = generate_materialized_view(schema, vsql, dialect=Dialect.POSTGRES)
+                self.assertIn('"Tab"', plan.initial_populate_sql)
+                self.assertTrue(
+                    any('ON "Tab"' in trig for trig in plan.trigger_ddls),
+                    plan.trigger_ddls,
+                )
+
+        # Unquoted mixed-case reference to a lowercase catalog table resolves to
+        # lowercase `tab_low` (must NOT force-quote `"Tab_Low"`).
+        plan_low = generate_materialized_view(
+            schema,
+            "CREATE VIEW v_low_agg AS SELECT g, SUM(v) AS s FROM Tab_Low GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIsNotNone(plan_low.incremental_backfill_spec)
+        assert plan_low.incremental_backfill_spec is not None
+        self.assertEqual(plan_low.incremental_backfill_spec.base_table_sql, "tab_low")
+
+        # Collation guard DDL quotes mixed-case table names in regclass[] array.
+        plan_txt = generate_materialized_view(
+            schema,
+            'CREATE VIEW v_txt_agg AS SELECT g, SUM(v) AS s FROM "TabTxt" GROUP BY g;',
+            dialect=Dialect.POSTGRES,
+        )
+        for stmt in plan_txt.all_statements():
+            if "regclass[]" in stmt:
+                self.assertIn('\'"TabTxt"\'', stmt)
+
+        # Fallback LOCK TABLE quoting preserves mixed-case schema and table names.
+        _, lock_ref = _quote_postgres_fallback_table('"MvMc"."Tab"')
+        self.assertEqual(lock_ref, '"MvMc"."Tab"')
+
+
+@needs_pg
+def test_pg_mixed_case_table_and_excluded_names_match_live_view(pg: _Pg) -> None:
+    """Native PostgreSQL: mixed-case schemas/tables/columns (`"MvMc"."Tab"("Id", "V")`)
+    and a table named `excluded` register, backfill incrementally, survive
+    INSERT/UPDATE/DELETE, repair, and drop cleanly while matching the live view."""
+    _run(
+        pg.admin,
+        'DROP SCHEMA IF EXISTS "MvMc" CASCADE; CREATE SCHEMA "MvMc"; '
+        'CREATE TABLE "MvMc"."Tab" ("Id" INT PRIMARY KEY, "G" INT NOT NULL, "V" INT NOT NULL); '
+        'CREATE TABLE "MvMc"."Tab2" (id INT PRIMARY KEY, g INT NOT NULL, w INT NOT NULL); '
+        'CREATE TABLE "MvMc".excluded (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL); '
+        'INSERT INTO "MvMc"."Tab" VALUES (1, 10, 5), (2, 10, 7), (3, 20, 1); '
+        'INSERT INTO "MvMc"."Tab2" VALUES (1, 10, 100), (2, 20, 200); '
+        'INSERT INTO "MvMc".excluded VALUES (1, 10, 5), (2, 10, 7);',
+    )
+    try:
+        conn = pg.connect(path='"MvMc"')
+        mgr = MaterializedViewManager(conn)
+        views = [
+            ("v_mc_proj", 'SELECT "Id", "V" FROM "Tab"', True),
+            ("v_mc_agg", 'SELECT "G", SUM("V") AS "S", COUNT(*) AS c FROM "MvMc"."Tab" GROUP BY "G"', False),
+            ("v_mc_join", 'SELECT t."G", SUM(u.w) AS s FROM "Tab" AS t JOIN "Tab2" AS u ON t."G" = u.g GROUP BY t."G"', False),
+            ("v_excl_agg", 'SELECT "MvMc".excluded.g, SUM("MvMc".excluded.v) AS s FROM "MvMc".excluded GROUP BY "MvMc".excluded.g', True),
+        ]
+        for vname, body, inc in views:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view(f"CREATE VIEW {vname} AS {body};", incremental_backfill=inc, batch_size=2)
+            conn.commit()
+
+        writer = pg.connect(autocommit=True, path='"MvMc"')
+        for stmt in (
+            'INSERT INTO "Tab" VALUES (4, 10, 3), (5, 30, 9)',
+            'UPDATE "Tab" SET "V" = 11 WHERE "Id" = 2',
+            'DELETE FROM "Tab" WHERE "Id" = 1',
+            'INSERT INTO "Tab2" VALUES (3, 30, 50)',
+            "INSERT INTO excluded VALUES (3, 10, 9)",
+            "UPDATE excluded SET v = 11 WHERE id = 2",
+        ):
+            _run(writer, stmt)
+
+        for vname, body, _ in views:
+            got = _run(writer, f'SELECT * FROM "MvMc".{vname}')
+            want = _run(writer, body)
+            assert _bag(got) == _bag(want), (vname, got, want)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            drift = mgr.check_schema_drift()
+            assert all(status == "ok" for status in drift.values()), drift
+            with mgr.bulk_changes():
+                _run(conn, 'INSERT INTO "Tab" VALUES (6, 40, 12)')
+            conn.commit()
+            for vname, body, _ in views:
+                got = _run(writer, f'SELECT * FROM "MvMc".{vname}')
+                want = _run(writer, body)
+                assert _bag(got) == _bag(want), ("after bulk_changes", vname, got, want)
+            mgr.repair_view("v_mc_agg")
+        conn.commit()
+        mgr.drop_view("v_mc_proj")
+        conn.commit()
+    finally:
+        _run(pg.admin, 'DROP SCHEMA IF EXISTS "MvMc" CASCADE')

@@ -3267,7 +3267,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         tables = sorted({t for t in self.view.referenced_tables})
         if not tables:
             return None
-        table_list = ", ".join("'" + self._q(t).replace("'", "''") + "'" for t in tables)
+        table_list = ", ".join("'" + self._q_source(t).replace("'", "''") + "'" for t in tables)
 
         probe_queries = self._pg_probe_queries(
             uses_key_text_fn=uses_key_text_fn,

@@ -453,7 +453,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_functions', 're'): (7, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_functions', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_triggers', 're'): (5, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._pg_subscription_targets', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift', 're'): (2, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.head_and_body', 're'): (3, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.reaches_source', 're'): (2, SQL, ''),

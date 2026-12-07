@@ -1720,6 +1720,16 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="pg-q-source-drops-mixed-case-quoting",
+        source_path="matview/sql_frontend.py",
+        original='        or (dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in raw))\n',
+        replacement='        or (False and dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in raw))\n',
+        target_test=(
+            "test_generated_code_environment.TestPgMixedCaseTableNamesOffline."
+            "test_mixed_case_table_names_stay_quoted_in_pg_sql"
+        ),
+    ),
 )
 
 
