@@ -826,6 +826,11 @@ class Tier2Mixin(MixinHost):
                 pred_inner_new = self._group_scope_predicate_for_table(
                     base_t, group_mv_cols, None, "NEW"
                 )
+                # Only MariaDB may decline the pushdown (see the cache note in the predicate builder); on every
+                # other engine a push-down-capable shape always has its predicates.
+                assert (pred_inner_old and pred_inner_new) or self.subdialect == EngineSubdialect.MARIADB, (
+                    f"no group-scope pushdown predicate for table {base_t!r}"
+                )
             if pred_inner_old and pred_inner_new:
                 q_ins = self._mysql_apply_locking_read(
                     self._inject_where_into_source_query(source_query_sql, pred_inner_new)

@@ -42,6 +42,7 @@ from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 import test_native_bulk_statements as bulk
+from matview.maintenance.tier2 import Tier2Mixin
 from matview.sql_frontend import _tokenize_sql
 from test_native_bulk_statements import Env, ViewDef, _params
 
@@ -383,6 +384,27 @@ def test_mariadb_maintenance_never_correlates_a_subquery_on_a_raw_base_column() 
                 raw = _raw_outer_columns(statement)
                 assert not raw, f"{name}: a generated subquery correlates on {raw}:\n{statement}"
     assert checked >= 30 and correlated >= 50, (checked, correlated)  # the catalog exercises the subquery builders
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "postgres", "sqlite"])
+def test_only_mariadb_may_decline_the_group_scope_pushdown(monkeypatch, dialect: str) -> None:
+    """Declining the in-source predicate is MariaDB's cache workaround. On any other engine a predicate builder that
+    declines is a bug and must fail fast, not silently degrade to filtering the whole source query."""
+    real = Tier2Mixin._group_scope_predicate_for_table
+
+    def declining(self, base_t, group_mv_cols, lhs_table_alias, record_prefix):
+        if lhs_table_alias is None:
+            return None
+        return real(self, base_t, group_mv_cols, lhs_table_alias, record_prefix)
+
+    monkeypatch.setattr(Tier2Mixin, "_group_scope_predicate_for_table", declining)
+    schema = (
+        "CREATE TABLE t1 (id INT PRIMARY KEY, g INT, x INT); CREATE TABLE t2 (id INT PRIMARY KEY, a INT, w INT);"
+    )
+    select = "SELECT t2.w AS w, MAX(t1.x) AS m FROM t1 LEFT JOIN t2 ON t1.g = t2.a GROUP BY t2.w"
+    assert _plan(schema, "v", select, "mariadb").trigger_ddls
+    with pytest.raises(AssertionError, match="pushdown"):
+        _plan(schema, "v", select, dialect)
 
 
 def _raw_outer_columns(statement: str) -> List[str]:
