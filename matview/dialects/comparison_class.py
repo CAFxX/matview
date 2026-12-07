@@ -182,6 +182,12 @@ def _source_of(column: sqlglot_exp.Column, scope: Scope) -> Optional[sqlglot_exp
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _is_nonnegative_scale(scale: sqlglot_exp.Expr) -> bool:
+    """A numeric literal MariaDB reads as the non-negative integer it spells: not a string (the
+    server reads '9223372036854775808' as negative) and within a signed 64-bit integer."""
+    return isinstance(scale, sqlglot_exp.Literal) and not scale.is_string and scale.name.isdigit() and int(scale.name) < 2**63
+
+
 class ComparisonClasses:
     """Classes of the expressions of one parsed query. ``column_type(table, column)``
     gives the declared type of a base-table column (both lower-cased), or None."""
@@ -273,7 +279,7 @@ class ComparisonClasses:
             return frozenset(DEC if c in (INT, ODD_INT) else c for c in operands)
         if isinstance(node, (sqlglot_exp.Abs, sqlglot_exp.Round, sqlglot_exp.Trunc, sqlglot_exp.Floor, sqlglot_exp.Ceil)):
             scale = node.args.get("decimals")
-            if scale is not None and not (isinstance(scale, sqlglot_exp.Literal) and scale.name.isdigit()):
+            if scale is not None and not _is_nonnegative_scale(scale):
                 return ANY_CLASS  # negative, NULL or computed: ROUND(bigint, -1) is a decimal, ROUND(1.5, NULL) a double
             argument = self._of(node.this, scope)
             result = _arithmetic(argument, frozenset({INT}))

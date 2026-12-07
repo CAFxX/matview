@@ -47,6 +47,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "matview_sync.py",
     "test_matview_sync.py",
     "test_native_statistical_aggregates.py",
+    "test_comparison_class.py",
 )
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
@@ -64,6 +65,13 @@ class Mutant:
 
 
 MUTANTS = (
+    Mutant(
+        name="comparison-class-takes-a-digit-string-rounding-scale-as-an-integer",
+        source_path="matview/dialects/comparison_class.py",
+        original="and not scale.is_string and scale.name.isdigit() and int(scale.name) < 2**63",
+        replacement="and scale.name.isdigit()",
+        target_test="test_comparison_class.MariaDBRefusalDecisionTests.test_refusals",
+    ),
     Mutant(
         name="filtered-projection-uses-new-predicate-for-old-row-retraction",
         source_path="matview/maintenance/zset.py",

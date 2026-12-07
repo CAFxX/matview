@@ -104,7 +104,8 @@ CAST_TYPES = (
 )
 # A second argument that is negative, NULL, a string, a fraction, column-valued or a folded constant, in the
 # positions where it can pick the class of the result (ROUND(bigint, -1) is a decimal, `date + INTERVAL` a date).
-SECOND_ARGUMENTS = ("1", "-1", "-20", "30", "NULL", "'1'", "1.5", "v.ti", "v.dm", "(1 - 2)", "NULLIF(1, 1)")
+SECOND_ARGUMENTS = ("1", "-1", "-20", "30", "NULL", "'1'", "'9223372036854775808'", "1.5", "v.ti", "v.dm", "(1 - 2)",
+                    "NULLIF(1, 1)")
 SECOND_ARGUMENT_FORMS = (
     "ROUND({}, {p})", "TRUNCATE({}, {p})", "-ROUND({}, {p})", "ROUND({p}, {})", "{} + INTERVAL {p} DAY",
     "{} - INTERVAL {p} SECOND", "{} + INTERVAL {p} HOUR ^ 3", "INTERVAL {p} MONTH + {} = 1", "DATE_ADD({}, INTERVAL {p} DAY)",
@@ -521,6 +522,10 @@ class ComparisonClassOfflineTests(unittest.TestCase):
         "SELECT ROUND(v.bu, -1) FROM v",
         "SELECT ROUND(v.dm, NULL) FROM v",
         "SELECT TRUNCATE(v.bi, v.ti) FROM v",
+        # B2: a string scale is read by the server (this one as negative), a literal beyond BIGINT is not an integer scale.
+        "SELECT ROUND(v.bi, '9223372036854775808') FROM v",
+        "SELECT ROUND(v.bi, '1') FROM v",
+        "SELECT ROUND(v.bi, 9223372036854775808) FROM v",
         # INTERVAL arithmetic is a date, a time or a string, and binds unlike the parser's reading.
         "SELECT v.dt + INTERVAL 1 DAY FROM v",
         "SELECT 1 - INTERVAL 1 DAY FROM v",
@@ -574,6 +579,7 @@ class MariaDBRefusalDecisionTests(unittest.TestCase):
         ("SUM(x.i)", "NOT IN", "SELECT ROUND(v.bi, -1) FROM v"),
         ("AVG(x.i)", "NOT IN", "SELECT ROUND(v.i, v.id - 2) FROM v"),
         ("SUM(x.i)", "IN", "SELECT -(1 - 2) FROM v"),
+        ("SUM(x.i)", "NOT IN", "SELECT ROUND(v.bi, '18446744073709551615') FROM v"),  # B2: read as -1
         ("BIT_OR(x.i)", "NOT IN", "SELECT v.i FROM v"),
         ("SUM(x.i)", "IN", "SELECT CASE WHEN v.i > 1 THEN v.i ELSE v.dm END FROM v"),
         # What cannot be read is refused (INET6 does not parse as a type; the remedy is the same).
