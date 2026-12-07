@@ -2087,7 +2087,9 @@ class TestMysqlExecutableCommentsOffline(unittest.TestCase):
         )
         for vsql in refused_views:
             with self.subTest(refused=vsql):
-                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "executable comments"):
+                with self.assertRaisesRegex(
+                    UnsupportedMaterializedViewError, "executable comments .*copy its text .* delete the comment"
+                ):
                     generate_materialized_view(schema, vsql, dialect=Dialect.MYSQL, ignore_limitations=True)
 
         # Plain views in schema_sql containing executable comments are refused when inlined.
@@ -2141,23 +2143,40 @@ class TestMysqlExecutableCommentsOffline(unittest.TestCase):
 @needs_my
 def test_mysql_executable_comments_refused_and_plain_comments_match_live(my: _My) -> None:
     """Native MySQL/MariaDB: executable comments (/*! ... */, /*M! ... */) are
-    refused cleanly (leaving no objects behind), while ordinary comments, line
-    comments, and string literals containing '/*!' register and stay exact."""
+    refused cleanly (leaving no objects behind); the advised rewrite (the
+    comment's text in the query where the server runs it, else no comment)
+    registers and matches the view as written, as do ordinary comments, line
+    comments, and string literals containing '/*!'."""
     conn = my.connect()
     _run(my.admin, "INSERT INTO t VALUES (1, 7, 10), (2, 8, 20)")
-    for bad_name, bad_body in (
-        ("v_ec1", "SELECT g, SUM(v) AS s FROM t WHERE v > 0 /*! AND g = 7 */ GROUP BY g"),
-        ("v_ec2", "SELECT g, SUM(v) AS s FROM t WHERE v > 0 /*M! AND g = 7 */ GROUP BY g"),
-        ("v_ec3", "SELECT id, g /*!100000 + 1 */ AS g1 FROM t"),
-        ("v_ec4", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t WHERE v > 0 /*! AND g = 7 */"),
-    ):
-        with pytest.raises(UnsupportedMaterializedViewError, match="executable comments"):
-            my.register(conn, bad_name, bad_body)
+    # (view around the comment, comment opening with its version, comment text)
+    cases = (
+        ("SELECT g, SUM(v) AS s FROM t WHERE v > 0 {} GROUP BY g", "/*!", "AND g = 7"),
+        ("SELECT g, SUM(v) AS s FROM t WHERE v > 0 {} GROUP BY g", "/*M!", "AND g = 7"),
+        ("SELECT id, g {} AS g1 FROM t", "/*!100000", "+ 1"),
+        ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t WHERE v > 0 {}", "/*!", "AND g = 7"),
+    )
+    remedied = {}
+    for n, (view, opening, text) in enumerate(cases):
+        written = view.format(f"{opening} {text} */")
+        with pytest.raises(UnsupportedMaterializedViewError, match="copy its text .* delete the comment"):
+            my.register(conn, f"v_ec{n}", written)
         conn.rollback()
+        copied = view.format(text)
+        runs = _bag(_run(my.admin, written)) == _bag(_run(my.admin, copied))
+        remedied[f"v_ec{n}"] = (copied if runs else view.format(""), written)
     assert my.views() == []
 
     ok_body = "SELECT id, g, '/*! literal */' AS tag /* regular */ FROM t #! hash comment\nWHERE v > 0"
-    my.register(conn, "v_ec_ok", ok_body)
-    conn.commit()
-    _run(my.admin, "INSERT INTO t VALUES (3, 7, 30)")
-    _assert_live(my.admin, "v_ec_ok", ok_body)
+    remedied["v_ec_ok"] = (ok_body, ok_body)
+    for name, (body, _) in remedied.items():
+        my.register(conn, name, body)
+        conn.commit()
+    for stmt in (
+        "INSERT INTO t VALUES (3, 7, 30)",
+        "UPDATE t SET g = 7, v = v + 1 WHERE id = 2",
+        "DELETE FROM t WHERE id = 1",
+    ):
+        _run(my.admin, stmt)
+        for name, (_, written) in remedied.items():
+            _assert_live(my.admin, name, written)

@@ -915,8 +915,9 @@ def _refuse_mysql_executable_comments(sql: str) -> None:
         raise UnsupportedMaterializedViewError(
             "MySQL/MariaDB executable comments (/*! ... */ or /*M! ... */) are not supported "
             "in materialized view definitions because the server executes them conditionally by "
-            "version while the parser strips comments. Rewrite the view using standard SQL "
-            "without executable comments."
+            "version while the parser strips comments. Remedy: if your server runs the comment, "
+            "copy its text (without the markers and version number) into the query; otherwise "
+            "delete the comment."
         )
 
 
