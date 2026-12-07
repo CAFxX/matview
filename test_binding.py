@@ -1,0 +1,1229 @@
+#!/usr/bin/env python3
+"""Engine-native binder (``matview.binding``, roadmap step M1, shadow mode).
+
+1. Contract, per engine (SQLite always; PostgreSQL with POSTGRES_DSN;
+   MySQL/MariaDB with MYSQL_DSN, detected from the server): the bound output
+   names equal those of the engine's own view over the definition read
+   independently (``information_schema``/``pg_attribute`` of a view the test
+   creates on the caller's connection) and the result names of running the
+   SELECT directly; star expansion, USING/NATURAL, CTE shadowing, quoting,
+   comments, long identifiers and nested views; nothing is left behind after
+   success, rejection, a mid-bind failure, a simulated client crash or
+   concurrent binds; the caller's connection, transaction and session are
+   untouched; registration-session settings are honoured; missing privileges
+   are an explicit ``CannotBind``.
+2. Spelling invariance (metamorphic): equivalent spellings of a definition
+   (quoting, keyword case, comments, MySQL executable comments, CTE shadowing
+   a base table, ON/USING/NATURAL) bind to the same outputs and reads.
+3. Shadow comparison with the current Python model over the corpora (the
+   schema-aware AST fuzzer, spelling variants, the native result-type corpus
+   and hand-written adversarial views): output names/order, base tables, the
+   columns the model watches, and the reader view's native types and
+   collations against the bound (= live view) ones. Disagreements are
+   counted per class and engine (printed; JSON to MATVIEW_BINDING_REPORT).
+   Real current defects found this way are pinned in ``KnownModelDefects``
+   as expected failures and listed in TODO.md.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import sqlite3
+import sys
+import threading
+import unittest
+import uuid
+import warnings
+from collections import Counter
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from unittest import mock
+from urllib.parse import urlparse
+
+from sqlglot.dialects.dialect import Dialect as SqlglotDialect
+from sqlglot import TokenType
+
+from matview import binding
+from matview.binding import BindFailure, BoundView, CannotBind, RegistrationSession
+from matview.binding import _mysql as binding_mysql
+from matview.dialects.base import DialectBaseMixin
+from matview_sync import generate_materialized_view
+
+REPORT_ENV = "MATVIEW_BINDING_REPORT"
+
+
+# --------------------------------------------------------------------------
+# Engine harnesses
+# --------------------------------------------------------------------------
+
+
+class Harness:
+    """One engine under test: a caller connection holding the fixture schema
+    and a ``connect`` callable for the binder's owned connections."""
+
+    engine: str  # sqlite / postgres / mysql / mariadb
+    label: str
+    sg: str  # sqlglot dialect
+    q: str  # identifier quote
+
+    def caller(self) -> Any:
+        raise NotImplementedError
+
+    def connect(self) -> Any:
+        raise NotImplementedError
+
+    def owned(self) -> Optional[Callable[[], Any]]:
+        return self.connect
+
+    def run(self, conn: Any, stmt: str) -> List[Tuple[Any, ...]]:
+        cur = conn.cursor()
+        try:
+            cur.execute(stmt)
+            return list(cur.fetchall()) if cur.description else []
+        finally:
+            cur.close()
+
+    def leftovers(self) -> List[str]:
+        """Names of bind objects visible anywhere on the server."""
+        raise NotImplementedError
+
+    def live_view_outputs(self, select: str) -> List[Tuple[str, str, Optional[str]]]:
+        """(name, native type, collation) of a view the test itself creates on
+        a test connection: the independent oracle for bound outputs."""
+        raise NotImplementedError
+
+    def reader_outputs(self, plan: Any) -> List[Tuple[str, str, Optional[str]]]:
+        """(name, native type, collation) of the model's reader view, installed
+        from the plan's DDL on a test connection and removed again."""
+        raise NotImplementedError
+
+    def direct_names(self, select: str) -> List[str]:
+        conn = self.caller()
+        try:
+            cur = conn.cursor()
+            cur.execute(select)
+            names = [d[0] for d in cur.description]
+            cur.fetchall()
+            cur.close()
+            return names
+        finally:
+            self.release(conn)
+
+    def release(self, conn: Any) -> None:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+
+    def ident(self, name: str) -> str:
+        return self.q + name.replace(self.q, self.q * 2) + self.q
+
+
+class SQLiteHarness(Harness):
+    engine = "sqlite"
+    sg = "sqlite"
+    q = '"'
+
+    def __init__(self) -> None:
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.label = f"sqlite {sqlite3.sqlite_version}"
+
+    def caller(self) -> Any:
+        return self.conn
+
+    def connect(self) -> Any:
+        return sqlite3.connect(":memory:", isolation_level=None)
+
+    def owned(self) -> Optional[Callable[[], Any]]:
+        return None  # the binder's default private database
+
+    def release(self, conn: Any) -> None:
+        pass  # the shared in-memory database must survive
+
+    def leftovers(self) -> List[str]:
+        return [r[0] for r in self.conn.execute(
+            "SELECT name FROM sqlite_temp_schema WHERE name LIKE '\\_\\_matview\\_bind%' ESCAPE '\\' "
+            "UNION ALL SELECT name FROM sqlite_schema WHERE name LIKE '\\_\\_matview\\_bind%' ESCAPE '\\'")]
+
+    def _xinfo(self, schema: str, name: str) -> List[Tuple[str, str, Optional[str]]]:
+        return [(str(r[1]), str(r[2] or ""), None)
+                for r in self.conn.execute(f"PRAGMA {schema}.table_xinfo({self.ident(name)})")]
+
+    def live_view_outputs(self, select: str) -> List[Tuple[str, str, Optional[str]]]:
+        name = f"m1live_{uuid.uuid4().hex[:8]}"
+        self.conn.execute(f"CREATE VIEW {name} AS {select}")
+        try:
+            return self._xinfo("main", name)
+        finally:
+            self.conn.execute(f"DROP VIEW {name}")
+
+    def reader_outputs(self, plan: Any) -> List[Tuple[str, str, Optional[str]]]:
+        self.conn.execute("SAVEPOINT m1_reader")
+        try:
+            self.conn.execute(plan.backing_table_ddl)
+            target = plan.backing_table_name
+            if plan.reader_view_ddl:
+                self.conn.execute(plan.reader_view_ddl)
+                target = plan.db_view_name
+            out = self._xinfo("main", target)
+            return [o for o in out if o[0] in set(plan.user_columns)] if not plan.reader_view_ddl else out
+        finally:
+            self.conn.execute("ROLLBACK TO m1_reader")
+            self.conn.execute("RELEASE m1_reader")
+
+
+class PostgresHarness(Harness):
+    engine = "postgres"
+    sg = "postgres"
+    q = '"'
+
+    def __init__(self, dsn: str) -> None:
+        import psycopg2
+
+        self._psycopg2 = psycopg2
+        self.dsn = dsn
+        c = self.connect()
+        self.label = "postgres " + str(self.run(c, "SHOW server_version")[0][0]).split()[0]
+        c.close()
+
+    def connect(self) -> Any:
+        return self._psycopg2.connect(self.dsn)
+
+    def caller(self) -> Any:
+        return self.connect()
+
+    def leftovers(self) -> List[str]:
+        c = self.connect()
+        try:
+            return [r[0] for r in self.run(c, "SELECT relname FROM pg_class WHERE relname LIKE '\\_\\_matview\\_bind%'")]
+        finally:
+            c.close()
+
+    def _attrs(self, cur: Any, rel: str, only: Optional[Sequence[str]] = None) -> List[Tuple[str, str, Optional[str]]]:
+        cur.execute(
+            "SELECT attname, format_type(atttypid, atttypmod), CASE WHEN attcollation = 0 THEN NULL "
+            "WHEN attcollation = 'pg_catalog.default'::regcollation THEN 'default' "
+            "ELSE attcollation::regcollation::text END FROM pg_attribute "
+            "WHERE attrelid = to_regclass(%s) AND attnum > 0 AND NOT attisdropped ORDER BY attnum", (rel,))
+        rows = [(str(a), str(b), c) for a, b, c in cur.fetchall()]
+        return [r for r in rows if only is None or r[0] in only]
+
+    def live_view_outputs(self, select: str) -> List[Tuple[str, str, Optional[str]]]:
+        c = self.connect()
+        try:
+            cur = c.cursor()
+            name = f"m1live_{uuid.uuid4().hex[:8]}"
+            cur.execute(f"CREATE VIEW {name} AS {select}")
+            return self._attrs(cur, name)
+        finally:
+            c.rollback()
+            c.close()
+
+    def reader_outputs(self, plan: Any) -> List[Tuple[str, str, Optional[str]]]:
+        c = self.connect()
+        try:
+            cur = c.cursor()
+            cur.execute(plan.backing_table_ddl)
+            if plan.reader_view_ddl:
+                cur.execute(plan.reader_view_ddl)
+                return self._attrs(cur, self.ident(plan.db_view_name))
+            return self._attrs(cur, self.ident(plan.backing_table_name), list(plan.user_columns))
+        finally:
+            c.rollback()
+            c.close()
+
+
+class MySQLHarness(Harness):
+    sg = "mysql"
+    q = "`"
+
+    def __init__(self, dsn: str) -> None:
+        import pymysql
+
+        self._pymysql = pymysql
+        parsed = urlparse(dsn)
+        self.kw = dict(host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306,
+                       user=parsed.username or "root", password=parsed.password or "",
+                       database=parsed.path.lstrip("/") or None)
+        c = self.connect()
+        version = str(self.run(c, "SELECT VERSION()")[0][0])
+        c.close()
+        self.engine = "mariadb" if "mariadb" in version.lower() else "mysql"
+        self.label = f"{self.engine} {version.split('-')[0]}"
+
+    def connect(self) -> Any:
+        return self._pymysql.connect(autocommit=False, **self.kw)
+
+    def caller(self) -> Any:
+        return self.connect()
+
+    def leftovers(self) -> List[str]:
+        c = self.connect()
+        try:
+            return [str(r[0]) for r in self.run(
+                c, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME LIKE '\\_\\_matview\\_bind%'")]
+        finally:
+            c.close()
+
+    def _columns(self, cur: Any, rel: str, only: Optional[Sequence[str]] = None) -> List[Tuple[str, str, Optional[str]]]:
+        cur.execute("SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION", (rel,))
+        rows = [(str(a), str(b), None if c is None else str(c)) for a, b, c in cur.fetchall()]
+        return [r for r in rows if only is None or r[0] in only]
+
+    def live_view_outputs(self, select: str) -> List[Tuple[str, str, Optional[str]]]:
+        c = self.connect()
+        name = f"m1live_{uuid.uuid4().hex[:8]}"
+        try:
+            cur = c.cursor()
+            cur.execute(f"CREATE VIEW {name} AS {select}")
+            return self._columns(cur, name)
+        finally:
+            c.cursor().execute(f"DROP VIEW IF EXISTS {name}")
+            c.close()
+
+    def reader_outputs(self, plan: Any) -> List[Tuple[str, str, Optional[str]]]:
+        c = self.connect()
+        cur = c.cursor()
+        try:
+            cur.execute(plan.backing_table_ddl)
+            if plan.reader_view_ddl:
+                cur.execute(plan.reader_view_ddl)
+                return self._columns(cur, plan.db_view_name)
+            return self._columns(cur, plan.backing_table_name, list(plan.user_columns))
+        finally:
+            if plan.reader_view_ddl:
+                cur.execute(f"DROP VIEW IF EXISTS {self.ident(plan.db_view_name)}")
+            cur.execute(f"DROP TABLE IF EXISTS {self.ident(plan.backing_table_name)}")
+            c.close()
+
+
+def _harnesses() -> List[Harness]:
+    out: List[Harness] = [SQLiteHarness()]
+    if os.environ.get("POSTGRES_DSN"):
+        out.append(PostgresHarness(os.environ["POSTGRES_DSN"]))
+    if os.environ.get("MYSQL_DSN"):
+        out.append(MySQLHarness(os.environ["MYSQL_DSN"]))
+    return out
+
+
+HARNESSES: List[Harness] = []
+
+# Fixture schema (created on every engine): the AST fuzzer's two tables with a
+# foreign key, a plain view over one of them, and the native result-type table.
+_FIXTURE = {
+    "m1_ta": "CREATE TABLE m1_ta (id INT PRIMARY KEY, g INT, label VARCHAR(20), amount DECIMAL(10,2))",
+    "m1_tb": "CREATE TABLE m1_tb (id INT PRIMARY KEY, a_id INT, g INT, qty INT)",
+    "m1_rt": ("CREATE TABLE m1_rt (id INT PRIMARY KEY, g INT NOT NULL, i INT, s SMALLINT, b BIGINT, "
+              "d DECIMAL(12,3), f DOUBLE{dp}, v VARCHAR(16), c CHAR(3))"),
+}
+_FIXTURE_VIEWS = {"m1_w": "CREATE VIEW m1_w AS SELECT id, a_id, qty FROM m1_tb"}
+
+# Typed expression corpus salvaged from the closed PR 391
+# (test_native_expression_result_types.py): one table per engine family with
+# every type the review found mistyped, and expressions over it.
+_EXPR_TABLE = {
+    "postgres": ("CREATE TABLE m1_x (id int PRIMARY KEY, g int, v int, s2 smallint, bi bigint, n numeric, "
+                 "n2 numeric(10,2), h text, vc varchar(5), vu varchar, c3 char(3), d date, ts timestamp, bo boolean, "
+                 "j jsonb, js json, ar int[], iv interval)"),
+    "mysql": ("CREATE TABLE m1_x (id INT PRIMARY KEY, g INT, v INT, u INT UNSIGNED, ti TINYINT, dc DECIMAL(10,2), "
+              "h VARCHAR(300), hb VARCHAR(10) COLLATE utf8mb4_bin, hl VARCHAR(40) CHARACTER SET latin1, tx TEXT, "
+              "c3 CHAR(3), d DATE, dt DATETIME, tm TIME, y YEAR, bo BOOLEAN, j JSON, e ENUM('x','y','z'), "
+              "bn VARBINARY(4))"),
+}
+_EXPRS = {
+    "postgres": [
+        "EXTRACT(YEAR FROM d)", "d + 1", "d - DATE '2024-01-01'", "v / 2", "n / 3", "n2 * n2", "round(n, 1)",
+        "trunc(n2)", "floor(n2)", "v + 0.5", "power(v, 2)", "sqrt(v)", "abs(s2)", "s2 + s2", "greatest(n2, v)",
+        "coalesce(n2, v)", "CASE WHEN v > 1 THEN v ELSE n2 END", "length(c3)", "c3 || 'x'", "upper(vc)",
+        "left(h, 2)", "lpad(h, 4, '*')", "md5(h)", "h || v", "lower(h)", "h", "vu", "upper(vu)", "j -> 'a'",
+        "j ->> 'a'", "j #> '{a}'", "js -> 'a'", "ar[1]", "iv * 2", "justify_hours(iv)", "date_trunc('month', ts)",
+        "ts::date", "bo", "NOT bo", "v > 1", "v IS DISTINCT FROM 1", "starts_with(h, 'a')", "j @> '{\"a\":1}'",
+        "width_bucket(v, 0, 10, 5)", "nullif(v, 1)", "bi / 2", "n::numeric(5,1)", "h::varchar(2)", "vc || vc",
+    ],
+    "mysql": [
+        "DATE(dt)", "HOUR(dt)", "YEAR(d)", "MONTH(d)", "DATE_FORMAT(d, '%Y-%m')", "LEFT(h, 2)", "ROUND(dc, 1)",
+        "TRUNCATE(dc, 1)", "FLOOR(dc)", "CEIL(dc)", "SIGN(dc)", "POW(v, 2)", "SQRT(u)", "EXP(0)", "ROUND(v / 3, 2)",
+        "IFNULL(v, dc)", "GREATEST(v, dc)", "CONCAT(h, v)", "LENGTH(h)", "SUBSTRING(h, 2)", "LPAD(h, 4, '*')",
+        "UPPER(hb)", "LOWER(h)", "h", "tx", "LOWER(tx)", "CONCAT(tx, '|')", "COALESCE(tx, h)", "hl",
+        "CONCAT(hl, 'x')", "v DIV 2", "u - 1", "ti + 100", "v / 2", "dc / 3", "dc * dc",
+        "DATE_ADD(d, INTERVAL 1 DAY)", "DATEDIFF(d, '2024-01-01')", "LAST_DAY(d)", "TIMESTAMP(d)",
+        "JSON_EXTRACT(j, '$.a')", "j->>'$.a'", "v > 1", "v IS NULL", "NOT bo", "NULLIF(v, 1)", "e", "CONCAT(e)",
+        "bn", "y", "y + 1", "tm", "TIME_TO_SEC(tm)", "QUARTER(d)", "TO_DAYS(d)", "EXTRACT(YEAR_MONTH FROM d)",
+        "BINARY h", "HEX(h)",
+    ],
+}
+
+
+def setUpModule() -> None:
+    HARNESSES.extend(_harnesses())
+    for h in HARNESSES:
+        c = h.caller()
+        for name in list(_FIXTURE_VIEWS) + list(_FIXTURE):
+            kind = "VIEW" if name in _FIXTURE_VIEWS else "TABLE"
+            h.run(c, f"DROP {kind} IF EXISTS {name}")
+        for ddl in _FIXTURE.values():
+            h.run(c, ddl.format(dp=" PRECISION" if h.engine == "postgres" else ""))
+        for ddl in _FIXTURE_VIEWS.values():
+            h.run(c, ddl)
+        family = "mysql" if h.engine == "mariadb" else h.engine
+        if family in _EXPR_TABLE:
+            h.run(c, "DROP TABLE IF EXISTS m1_x")
+            h.run(c, _EXPR_TABLE[family])
+        try:
+            c.commit()
+        except Exception:
+            pass
+        h.release(c)
+
+
+def tearDownModule() -> None:
+    for h in HARNESSES:
+        c = h.caller()
+        for name in list(_FIXTURE_VIEWS) + list(_FIXTURE) + ["m1_x"]:
+            kind = "VIEW" if name in _FIXTURE_VIEWS else "TABLE"
+            h.run(c, f"DROP {kind} IF EXISTS {name}")
+        try:
+            c.commit()
+        except Exception:
+            pass
+        h.release(c)
+
+
+def _session(h: Harness) -> RegistrationSession:
+    c = h.caller()
+    try:
+        s = binding.capture_session(c)
+    finally:
+        h.release(c)
+    assert isinstance(s, RegistrationSession), s
+    return s
+
+
+def _bind(h: Harness, select: str, session: Optional[RegistrationSession] = None) -> binding.BindResult:
+    return binding.bind_view(session or _session(h), select, h.owned())
+
+
+def _reads(b: BoundView) -> Set[Tuple[str, Optional[str]]]:
+    return {(r.table.lower(), None if r.column is None else r.column.lower()) for r in b.base_reads}
+
+
+# --------------------------------------------------------------------------
+# 1. Contract
+# --------------------------------------------------------------------------
+
+
+def _contract_views(h: Harness) -> List[Tuple[str, str]]:
+    """(label, SELECT) exercising name resolution the Python model re-implements."""
+    q = h.ident
+    long63 = "c" * 63
+    long70 = "d" * 70
+    views = [
+        ("star", "SELECT * FROM m1_ta"),
+        ("star_join_using", "SELECT * FROM m1_ta JOIN m1_w USING (id)"),
+        ("star_natural", "SELECT * FROM m1_ta NATURAL JOIN m1_tb"),
+        ("using_reads_join_columns", "SELECT m1_tb.qty FROM m1_ta JOIN m1_tb USING (g)"),
+        ("natural_reads_join_columns", "SELECT m1_tb.qty FROM m1_ta NATURAL JOIN m1_tb"),
+        ("left_join_no_columns", "SELECT 1 AS one FROM m1_ta LEFT JOIN m1_tb USING (g)"),
+        ("count_star_only", "SELECT COUNT(*) AS n FROM m1_tb"),
+        ("cte_shadows_table", "WITH m1_ta AS (SELECT id, g FROM m1_tb) SELECT * FROM m1_ta"),
+        ("quoted_mixed_case_alias", f"SELECT id AS {q('MiXed Case')}, g AS {q('a.b')} FROM m1_ta"),
+        ("upper_unquoted", "SELECT ID, G AS Grp FROM M1_TA" if h.engine != "mysql" and h.engine != "mariadb"
+         else "SELECT ID, G AS Grp FROM m1_ta"),
+        ("comments", "SELECT /* c1 */ id -- c2\n , g /* c3 */ FROM m1_ta"),
+        ("alias_63", f"SELECT id AS {long63} FROM m1_ta"),
+        ("alias_70", f"SELECT id AS {long70} FROM m1_ta"),
+        ("nested_plain_view", "SELECT w.a_id, SUM(w.qty) AS s FROM m1_w w GROUP BY w.a_id"),
+        ("correlated", "SELECT a.id, (SELECT MAX(b.qty) FROM m1_tb b WHERE b.a_id = a.id) AS mq FROM m1_ta a"),
+        ("inner_alias_capture", "SELECT a.id FROM m1_ta a WHERE EXISTS (SELECT 1 FROM m1_tb a WHERE a.g = 1)"),
+        ("unaliased_expressions", "SELECT COUNT(*), SUM(qty), g + 1 FROM m1_tb GROUP BY g"),
+    ]
+    if h.engine != "sqlite":
+        # SQLite resolves the inner m1_ta to the CTE itself ("circular reference").
+        views.append(("cte_reads_base_of_same_name",
+                      "WITH m1_ta AS (SELECT * FROM m1_ta WHERE g > 0) SELECT id FROM m1_ta"))
+    if h.engine == "postgres":
+        views += [
+            ("pg_table_shorthand", "TABLE m1_ta"),
+            ("pg_unicode_escape_ident", 'SELECT U&"\\0069d" FROM m1_ta'),
+            ("pg_cast_shorthand", "SELECT id::text AS t, amount::numeric(6,1) AS a FROM m1_ta"),
+        ]
+    if h.engine in ("mysql", "mariadb"):
+        views += [
+            ("mysql_executable_comment", "SELECT id /*! , g AS g_exec */ FROM m1_ta"),
+            ("mysql_versioned_comment", "SELECT id /*!80000 + 1 */ AS v FROM m1_ta"),
+        ]
+    return views
+
+
+class BinderContractTests(unittest.TestCase):
+    def test_outputs_match_the_engines_own_view_and_direct_query(self) -> None:
+        for h in HARNESSES:
+            session = _session(h)
+            for label, select in _contract_views(h):
+                with self.subTest(engine=h.label, view=label):
+                    b = binding.bind_view(session, select, h.owned())
+                    if label == "alias_70" and h.engine in ("mysql", "mariadb"):
+                        # A view column name is at most 64 characters there.
+                        assert isinstance(b, CannotBind), b
+                        self.assertEqual(b.reason, BindFailure.REJECTED)
+                        continue
+                    self.assertIsInstance(b, BoundView, str(b))
+                    assert isinstance(b, BoundView)
+                    live = h.live_view_outputs(select)
+                    self.assertEqual([(o.name, o.native_type, o.collation) for o in b.outputs],
+                                     [(n, t, c if h.engine != "sqlite" else None) for n, t, c in live])
+                    # Running the SELECT directly names the same columns,
+                    # except where a view must rename (duplicates, MySQL's
+                    # generated names): checked separately below.
+                    if label not in ("star_join_using", "unaliased_expressions"):
+                        self.assertEqual([n.lower() for n in b.output_names],
+                                         [n.lower() for n in h.direct_names(select)])
+            self.assertEqual(h.leftovers(), [])
+
+    def test_reads_are_exact_for_the_resolution_cases(self) -> None:
+        cases = {
+            "using_reads_join_columns": {("m1_ta", "g"), ("m1_tb", "g"), ("m1_tb", "qty")},
+            "natural_reads_join_columns": {("m1_ta", "id"), ("m1_ta", "g"), ("m1_tb", "id"), ("m1_tb", "g"),
+                                           ("m1_tb", "qty")},
+            "left_join_no_columns": {("m1_ta", "g"), ("m1_tb", "g")},
+            "count_star_only": {("m1_tb", None)},
+            "cte_shadows_table": {("m1_tb", "id"), ("m1_tb", "g")},
+            # The CTE's * reads every column, used outside it or not (engines record
+            # the CTE's target list).
+            "cte_reads_base_of_same_name": {("m1_ta", "id"), ("m1_ta", "g"), ("m1_ta", "label"), ("m1_ta", "amount")},
+            "correlated": {("m1_ta", "id"), ("m1_tb", "qty"), ("m1_tb", "a_id")},
+            "inner_alias_capture": {("m1_ta", "id"), ("m1_tb", "g")},
+            "nested_plain_view": {("m1_tb", "a_id"), ("m1_tb", "qty"), ("m1_tb", "id")},
+        }
+        for h in HARNESSES:
+            session = _session(h)
+            views = dict(_contract_views(h))
+            for label, expected in cases.items():
+                if label not in views:
+                    continue  # not valid on this engine (see _contract_views)
+                with self.subTest(engine=h.label, view=label):
+                    b = binding.bind_view(session, views[label], h.owned())
+                    assert isinstance(b, BoundView), b
+                    got = _reads(b)
+                    self.assertEqual(got, expected)
+                    self.assertTrue(b.column_reads_complete)
+                    if label == "nested_plain_view":
+                        self.assertIn(("m1_w", "view"), {(r.name, r.kind) for r in b.relations})
+
+    def test_rejections_are_explicit_and_leave_nothing(self) -> None:
+        for h in HARNESSES:
+            session = _session(h)
+            for select, reason in [
+                ("SELECT * FROM m1_no_such_table", BindFailure.REJECTED),
+                ("SELECT nosuchcol FROM m1_ta", BindFailure.REJECTED),
+                ("SELECT 1; DROP TABLE m1_ta", BindFailure.NOT_ONE_STATEMENT),
+                ("SELECT 1; SELECT 2;", BindFailure.NOT_ONE_STATEMENT),
+                ("  ;", BindFailure.NOT_ONE_STATEMENT),
+            ]:
+                with self.subTest(engine=h.label, select=select):
+                    b = binding.bind_view(session, select, h.owned())
+                    self.assertIsInstance(b, CannotBind)
+                    assert isinstance(b, CannotBind)
+                    self.assertEqual(b.reason, reason, b.detail)
+            ok = binding.bind_view(session, "SELECT id FROM m1_ta;", h.owned())
+            self.assertIsInstance(ok, BoundView, "a trailing semicolon is one statement")
+            self.assertEqual(h.leftovers(), [])
+
+    def test_a_failure_after_the_view_exists_still_cleans_up(self) -> None:
+        for h in HARNESSES:
+            session = _session(h)
+            module = binding._engine_module(session.engine)
+            with self.subTest(engine=h.label), mock.patch.object(
+                    module, "_read_back" if h.engine != "postgres" else "_dependencies",
+                    side_effect=RuntimeError("injected")):
+                b = binding.bind_view(session, "SELECT id FROM m1_ta", h.owned())
+                self.assertIsInstance(b, CannotBind)
+            self.assertEqual(h.leftovers(), [])
+
+    def test_caller_in_a_transaction_is_not_read(self) -> None:
+        for h in HARNESSES:
+            if h.engine == "sqlite":
+                c = sqlite3.connect(":memory:")  # legacy transaction control
+                c.execute("CREATE TABLE t (x INT)")
+                c.execute("INSERT INTO t VALUES (1)")  # opens a transaction
+            else:
+                c = h.caller()
+                h.run(c, "INSERT INTO m1_ta (id, g) VALUES (900001, 1)")
+            with self.subTest(engine=h.label):
+                self.assertTrue(c.in_transaction if h.engine == "sqlite" else True)
+                s = binding.capture_session(c)
+                self.assertIsInstance(s, CannotBind)
+                assert isinstance(s, CannotBind)
+                self.assertEqual(s.reason, BindFailure.CALLER_BUSY)
+                # The caller's uncommitted work is intact and still its own.
+                table = "t" if h.engine == "sqlite" else "m1_ta WHERE id = 900001"
+                self.assertEqual(len(h.run(c, f"SELECT * FROM {table}")), 1)
+            c.rollback()
+            c.close()
+
+    def test_capture_leaves_an_idle_caller_idle_and_its_settings_unchanged(self) -> None:
+        from matview.connectivity import dbapi_transaction_state
+
+        for h in HARNESSES:
+            if h.engine == "sqlite":
+                continue
+            c = h.caller()
+            if h.engine == "postgres":
+                h.run(c, "SET search_path = pg_catalog, public")
+                c.commit()
+                before = h.run(c, "SHOW search_path")
+            else:
+                h.run(c, "SET SESSION sql_mode = 'ANSI_QUOTES'")
+                before = h.run(c, "SELECT @@SESSION.sql_mode")
+            c.commit()
+            with self.subTest(engine=h.label):
+                self.assertFalse(dbapi_transaction_state(c))
+                s = binding.capture_session(c)
+                self.assertIsInstance(s, RegistrationSession)
+                self.assertFalse(dbapi_transaction_state(c))
+                after = h.run(c, "SHOW search_path" if h.engine == "postgres" else "SELECT @@SESSION.sql_mode")
+                self.assertEqual(before, after)
+            h.release(c)
+
+    def test_registration_session_settings_are_applied(self) -> None:
+        for h in HARNESSES:
+            if h.engine == "sqlite":
+                continue
+            c = h.caller()
+            with self.subTest(engine=h.label):
+                if h.engine == "postgres":
+                    schema = f"m1s_{uuid.uuid4().hex[:8]}"
+                    h.run(c, f"CREATE SCHEMA {schema}")
+                    h.run(c, f"CREATE TABLE {schema}.m1_ta (id BIGINT, only_here TEXT)")
+                    c.commit()
+                    h.run(c, f"SET search_path = {schema}, public")
+                    c.commit()
+                    try:
+                        s = binding.capture_session(c)
+                        assert isinstance(s, RegistrationSession), s
+                        b = binding.bind_view(s, "SELECT * FROM m1_ta", h.owned())
+                        assert isinstance(b, BoundView), b
+                        self.assertEqual(b.output_names, ("id", "only_here"))
+                        self.assertEqual({(r.schema, r.name) for r in b.relations}, {(schema, "m1_ta")})
+                    finally:
+                        h.run(c, "RESET search_path")
+                        h.run(c, f"DROP SCHEMA {schema} CASCADE")
+                        c.commit()
+                else:
+                    h.run(c, "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',ANSI_QUOTES,PIPES_AS_CONCAT')")
+                    h.run(c, "SET SESSION div_precision_increment = 9")
+                    c.commit()
+                    s = binding.capture_session(c)
+                    assert isinstance(s, RegistrationSession), s
+                    b = binding.bind_view(s, 'SELECT "id" || \'x\' AS cat, "g" / 3 AS q FROM m1_ta', h.owned())
+                    assert isinstance(b, BoundView), b
+                    types = {o.name: o.native_type for o in b.outputs}
+                    self.assertTrue(types["cat"].startswith("varchar"), types)
+                    self.assertTrue(types["q"].endswith(",9)"), types)
+            h.release(c)
+
+    def test_temp_relations_of_the_caller_are_session_dependent(self) -> None:
+        for h in HARNESSES:
+            if h.engine == "mysql" or (h.engine == "mariadb" and _session(h).temp_relations is None):
+                s = _session(h)
+                b = _bind(h, "SELECT id FROM m1_ta", s)
+                assert isinstance(b, BoundView), b
+                self.assertIn(binding_mysql._CAVEAT_TEMP_TABLES, b.caveats)
+                continue
+            c = h.caller() if h.engine != "sqlite" else sqlite3.connect(":memory:", isolation_level=None)
+            with self.subTest(engine=h.label):
+                if h.engine == "sqlite":
+                    c.execute("CREATE TABLE m1_ta (id INT)")
+                h.run(c, "CREATE TEMPORARY TABLE m1_ta (id INT, shadow INT)")
+                if h.engine != "sqlite":
+                    c.commit()
+                s = binding.capture_session(c)
+                assert isinstance(s, RegistrationSession), s
+                b = binding.bind_view(s, "SELECT id FROM m1_ta", h.owned())
+                self.assertIsInstance(b, CannotBind)
+                assert isinstance(b, CannotBind)
+                self.assertEqual(b.reason, BindFailure.SESSION_DEPENDENT, b.detail)
+            if h.engine != "sqlite":
+                h.release(c)
+            else:
+                c.close()
+
+    def test_connection_to_another_server_is_a_mismatch(self) -> None:
+        for h in HARNESSES:
+            s = dataclasses.replace(_session(h), identity=("elsewhere",), server_version="0.0.0")
+            with self.subTest(engine=h.label):
+                b = binding.bind_view(s, "SELECT id FROM m1_ta", h.owned())
+                assert isinstance(b, CannotBind), b
+                self.assertEqual(b.reason, BindFailure.CONNECTION_MISMATCH)
+
+    def test_sqlite_application_functions_are_session_dependent(self) -> None:
+        c = sqlite3.connect(":memory:", isolation_level=None)
+        c.create_function("m1_app_fn", 1, lambda x: x)
+        c.execute("CREATE TABLE t (x INT)")
+        s = binding.capture_session(c)
+        assert isinstance(s, RegistrationSession), s
+        b = binding.bind_view(s, "SELECT m1_app_fn(x) FROM t")
+        assert isinstance(b, CannotBind), b
+        self.assertEqual(b.reason, BindFailure.SESSION_DEPENDENT)
+        self.assertIsInstance(binding.bind_view(s, "SELECT x FROM t"), BoundView)
+
+    def test_concurrent_binds_are_independent_and_leave_nothing(self) -> None:
+        for h in HARNESSES:
+            session = _session(h)
+            results: List[Any] = [None] * 6
+            barrier = threading.Barrier(len(results))
+
+            def work(i: int) -> None:
+                barrier.wait()
+                results[i] = binding.bind_view(session, "SELECT a.id, COUNT(*) AS n FROM m1_ta a GROUP BY a.id",
+                                               h.owned())
+
+            threads = [threading.Thread(target=work, args=(i,)) for i in range(len(results))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+            with self.subTest(engine=h.label):
+                self.assertTrue(all(isinstance(r, BoundView) for r in results), results)
+                self.assertEqual(len({r.outputs for r in results}), 1)
+                self.assertEqual(h.leftovers(), [])
+
+
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+class PostgresHygieneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = next(h for h in HARNESSES if h.engine == "postgres")
+
+    def test_client_crash_mid_bind_leaves_nothing(self) -> None:
+        h = self.h
+        session = _session(h)
+        killer = h.connect()
+        killer.autocommit = True
+        from matview.binding import _postgres
+
+        real = _postgres._dependencies
+
+        def crash(cur: Any, oid: int) -> Any:
+            h.run(killer, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                          "WHERE pid <> pg_backend_pid() AND query LIKE '%%pg_rewrite%%' OR "
+                          f"pid = {cur.connection.get_backend_pid()}")
+            return real(cur, oid)
+
+        with mock.patch.object(_postgres, "_dependencies", side_effect=crash):
+            b = binding.bind_view(session, "SELECT id FROM m1_ta", h.owned())
+        self.assertIsInstance(b, CannotBind)
+        killer.close()
+        self.assertEqual(h.leftovers(), [])
+
+    def test_role_without_temp_privilege_cannot_bind(self) -> None:
+        h = self.h
+        admin = h.connect()
+        admin.autocommit = True
+        role = f"m1r_{uuid.uuid4().hex[:8]}"
+        db = str(h.run(admin, "SELECT current_database()")[0][0])
+        h.run(admin, f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+        h.run(admin, f"REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC")
+        h.run(admin, f"GRANT SELECT ON m1_ta TO {role}")
+        h.run(admin, f"GRANT USAGE ON SCHEMA public TO {role}")
+        try:
+            import psycopg2
+
+            parsed = urlparse(h.dsn)
+            dsn = parsed._replace(netloc=f"{role}:pw@{parsed.hostname}:{parsed.port or 5432}").geturl()
+            c = psycopg2.connect(dsn)
+            s = binding.capture_session(c)
+            c.close()
+            assert isinstance(s, RegistrationSession), s
+            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: psycopg2.connect(dsn))
+            assert isinstance(b, CannotBind), b
+            self.assertEqual(b.reason, BindFailure.PRIVILEGE, b.detail)
+        finally:
+            h.run(admin, f"GRANT TEMPORARY ON DATABASE {db} TO PUBLIC")
+            h.run(admin, f"DROP OWNED BY {role}")
+            h.run(admin, f"DROP ROLE {role}")
+            admin.close()
+
+
+@unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+class MySQLHygieneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = next(h for h in HARNESSES if h.engine in ("mysql", "mariadb"))
+
+    def test_orphan_of_a_crashed_client_is_swept_once_stale(self) -> None:
+        h = self.h
+        c = h.caller()
+        now = int(h.run(c, "SELECT UNIX_TIMESTAMP()")[0][0])
+        stale = binding._common.bind_object_name(now - binding.STALE_BIND_VIEW_SECONDS - 5)
+        fresh = binding._common.bind_object_name(now)
+        for name in (stale, fresh):
+            h.run(c, f"CREATE VIEW {h.ident(name)} AS SELECT 1 AS x")
+        try:
+            b = _bind(h, "SELECT id FROM m1_ta")
+            self.assertIsInstance(b, BoundView)
+            # Only the stale orphan is gone: a fresh one may belong to a bind in progress.
+            self.assertEqual(h.leftovers(), [fresh])
+        finally:
+            h.run(c, f"DROP VIEW IF EXISTS {h.ident(fresh)}")
+            h.run(c, f"DROP VIEW IF EXISTS {h.ident(stale)}")
+            h.release(c)
+
+    def test_user_without_create_view_cannot_bind(self) -> None:
+        h = self.h
+        assert isinstance(h, MySQLHarness)
+        admin = h.connect()
+        user = f"m1u_{uuid.uuid4().hex[:8]}"
+        db = h.kw["database"]
+        h.run(admin, f"CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'")
+        h.run(admin, f"GRANT SELECT ON `{db}`.* TO '{user}'@'%'")
+        try:
+            import pymysql
+
+            kw = dict(h.kw, user=user, password="pw")
+            c = pymysql.connect(autocommit=False, **kw)
+            s = binding.capture_session(c)
+            c.close()
+            assert isinstance(s, RegistrationSession), s
+            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: pymysql.connect(**kw))
+            assert isinstance(b, CannotBind), b
+            self.assertEqual(b.reason, BindFailure.PRIVILEGE, b.detail)
+        finally:
+            h.run(admin, f"DROP USER '{user}'@'%'")
+            admin.close()
+
+    def test_multi_statement_connection_is_refused(self) -> None:
+        h = self.h
+        assert isinstance(h, MySQLHarness)
+        from pymysql.constants import CLIENT
+
+        b = binding.bind_view(_session(h), "SELECT id FROM m1_ta",
+                              lambda: h._pymysql.connect(client_flag=CLIENT.MULTI_STATEMENTS, **h.kw))
+        assert isinstance(b, CannotBind), b
+        self.assertEqual(b.reason, BindFailure.CONNECTION)
+
+
+# --------------------------------------------------------------------------
+# 2. Spelling generator (token/AST transforms; no regex)
+# --------------------------------------------------------------------------
+
+
+def _tokens(sql: str, sg: str) -> List[Any]:
+    return list(SqlglotDialect.get_or_raise(sg).tokenize(sql))
+
+
+def _splice(sql: str, edits: List[Tuple[int, int, str]]) -> str:
+    out = sql
+    for start, end, text in sorted(edits, reverse=True):
+        out = out[:start] + text + out[end + 1:]
+    return out
+
+
+_KEYWORDS = {getattr(TokenType, name) for name in (
+    "SELECT", "FROM", "WHERE", "GROUP_BY", "ORDER_BY", "JOIN", "ON", "AND", "OR", "ALIAS", "HAVING", "DISTINCT",
+    "LIMIT", "WITH", "UNION", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END", "NOT", "IS", "NULL", "LEFT", "OVER",
+    "PARTITION_BY", "EXCEPT", "INTERSECT", "ALL", "USING", "IN")}
+
+
+def spelling_variants(sql: str, h: Harness, base_tables: Sequence[str]) -> List[Tuple[str, str]]:
+    """Equivalent spellings of ``sql``: (variant label, SELECT)."""
+    toks = _tokens(sql, h.sg)
+    out: List[Tuple[str, str]] = []
+    out.append(("keyword_case", _splice(sql, [(t.start, t.end, sql[t.start:t.end + 1].lower()[::-1].swapcase()[::-1])
+                                              for t in toks if t.token_type in _KEYWORDS])))
+    # No comment between a function name and its "(": MySQL then stops
+    # reading a built-in call (IGNORE_SPACE), so that spelling is not equivalent.
+    gaps = [i for i in range(1, len(toks)) if toks[i].token_type != TokenType.L_PAREN]
+    out.append(("block_comments", _splice(sql, [(toks[i].start, toks[i].start - 1, " /* m1 */ ")
+                                                for i in gaps if i % 2 == 1])))
+    out.append(("line_comments", _splice(sql, [(toks[i - 1].end + 1, toks[i - 1].end, " -- m1;\n")
+                                               for i in gaps if i % 3 == 2])))
+    # Unquote identifiers that need no quotes (the fuzzer quotes everything).
+    unq = [(t.start, t.end, sql[t.start + 1:t.end]) for t in toks
+           if t.token_type == TokenType.IDENTIFIER and t.text.isidentifier() and t.text.islower()]
+    if unq:
+        out.append(("unquoted", _splice(sql, unq)))
+    if h.engine in ("mysql", "mariadb"):
+        out.append(("mysql_exec_comment", _splice(sql, [(t.start, t.end, f"/*!{sql[t.start:t.end + 1]}*/")
+                                                        for t in toks if t.token_type == TokenType.FROM])))
+    # SQLite resolves a CTE's reference to its own name as recursion (an error).
+    if h.engine != "sqlite" and not any(t.token_type == TokenType.WITH for t in toks):
+        for table in base_tables:
+            if any(t.text == table for t in toks):
+                out.append(("cte_shadows_" + table, f"WITH {h.ident(table)} AS (SELECT * FROM {h.ident(table)}) "
+                                                    f"{sql}"))
+                break
+    return out
+
+
+_JOIN_SPELLINGS = [
+    ("on", "SELECT a.g, b.qty FROM m1_ta a JOIN m1_tb b ON a.g = b.g"),
+    ("using", "SELECT g, b.qty FROM m1_ta a JOIN m1_tb b USING (g)"),
+]
+
+
+def _fuzz_queries(h: Harness, count: int) -> List[str]:
+    from matview_sync import Dialect
+    from test_query_ast_fuzzer import ColumnInfo, SchemaAwareSelectFuzzer
+
+    cols = {
+        "m1_ta": [ColumnInfo("id", "INTEGER", True), ColumnInfo("g", "INTEGER"), ColumnInfo("label", "VARCHAR(20)"),
+                  ColumnInfo("amount", "NUMERIC(10,2)")],
+        "m1_tb": [ColumnInfo("id", "INTEGER", True), ColumnInfo("a_id", "INTEGER"), ColumnInfo("g", "INTEGER"),
+                  ColumnInfo("qty", "INTEGER")],
+    }
+    dialect = {"sqlite": Dialect.SQLITE, "postgres": Dialect.POSTGRES}.get(h.engine, Dialect.MYSQL)
+    out = []
+    for seed in range(count):
+        q = SchemaAwareSelectFuzzer(seed * 7919 + 13).generate(
+            tables=list(cols), foreign_keys=[("m1_tb", "a_id", "m1_ta", "id")], columns=cols, dialect=dialect)
+        out.append(q.sql)
+    return out
+
+
+def _spelled_names(h: Harness, b0: BoundView, b1: BoundView) -> Tuple[List[str], List[str]]:
+    """Output names of two spellings up to what the engine copies from the
+    spelling. SQLite and MySQL/MariaDB name an unaliased expression by its
+    source text, so the variants' quotes, comments and keyword case are
+    removed; MySQL/MariaDB name a view column whose expression text exceeds 64
+    characters ``Name_exp_<position>``, so such a position is not compared."""
+    if h.engine == "postgres":
+        return list(b0.output_names), list(b1.output_names)
+
+    def norm(name: str) -> str:
+        for marker in ("/* m1 */", "-- m1;", "/*!", "*/", '"', "`"):
+            name = name.replace(marker, "")
+        return "".join(name.split()).lower()
+
+    pairs = [(norm(a), norm(b)) for a, b in zip(b0.output_names, b1.output_names)
+             if not (a.lower().startswith("name_exp_") or b.lower().startswith("name_exp_"))]
+    if len(b0.output_names) != len(b1.output_names):
+        pairs.append(("<count>", "<different count>"))
+    return [a for a, _ in pairs], [b for _, b in pairs]
+
+
+class SpellingInvarianceTests(unittest.TestCase):
+    def test_equivalent_spellings_bind_identically(self) -> None:
+        for h in HARNESSES:
+            session = _session(h)
+            bases = _fuzz_queries(h, 12) + [s for _, s in _JOIN_SPELLINGS]
+            for base in bases:
+                b0 = binding.bind_view(session, base, h.owned())
+                if not isinstance(b0, BoundView):
+                    continue
+                for label, variant in spelling_variants(base, h, ["m1_ta", "m1_tb"]):
+                    with self.subTest(engine=h.label, variant=label, base=base):
+                        b1 = binding.bind_view(session, variant, h.owned())
+                        assert isinstance(b1, BoundView), (b1, variant)
+                        names0, names1 = _spelled_names(h, b0, b1)
+                        self.assertEqual(names1, names0)
+                        self.assertEqual([o.native_type for o in b1.outputs], [o.native_type for o in b0.outputs])
+                        if label.startswith("cte_shadows_"):
+                            # SELECT * in the CTE reads every column: a superset, never fewer.
+                            self.assertLessEqual(_reads(b0), _reads(b1))
+                        else:
+                            self.assertEqual(_reads(b1), _reads(b0))
+            on, using = (binding.bind_view(session, s, h.owned()) for _, s in _JOIN_SPELLINGS)
+            assert isinstance(on, BoundView) and isinstance(using, BoundView)
+            with self.subTest(engine=h.label, variant="on_vs_using"):
+                self.assertEqual(_reads(on), _reads(using))
+            self.assertEqual(h.leftovers(), [])
+
+
+# --------------------------------------------------------------------------
+# 3. Shadow comparison with the current Python model
+# --------------------------------------------------------------------------
+
+_MODEL_OPT_INS = ["FLOAT_REASSOCIATION_ALLOWED", "ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE",
+                  "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", "FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
+
+
+def shadow_corpus(h: Harness) -> List[Tuple[str, str]]:
+    """(corpus/label, SELECT) for the shadow comparison."""
+    from matview_sync import Dialect
+    from test_native_result_types import _views
+
+    out: List[Tuple[str, str]] = []
+    fuzz = _fuzz_queries(h, 40)
+    out += [(f"fuzz/{i}", s) for i, s in enumerate(fuzz)]
+    for i, base in enumerate(fuzz[:10]):
+        out += [(f"spelling/{i}/{label}", v) for label, v in spelling_variants(base, h, ["m1_ta", "m1_tb"])]
+    dialect = {"sqlite": Dialect.SQLITE, "postgres": Dialect.POSTGRES}.get(h.engine, Dialect.MYSQL)
+    out += [(f"result_types/{name}", s) for name, s in _views(dialect, "m1_rt")]
+    out += [(f"contract/{label}", s) for label, s in _contract_views(h)]
+    family = "mysql" if h.engine == "mariadb" else h.engine
+    for e in _EXPRS.get(family, []):
+        out.append((f"expr391/proj/{e}", f"SELECT id, {e} AS e FROM m1_x"))
+        out.append((f"expr391/key/{e}", f"SELECT {e} AS e, COUNT(*) AS c FROM m1_x GROUP BY {e}"))
+    return out
+
+
+@dataclasses.dataclass
+class Comparison:
+    engine: str
+    case: str
+    select: str
+    classes: List[Tuple[str, str]]
+
+
+def _model(h: Harness, view: str, select: str) -> Tuple[Any, Dict[str, Set[str]]]:
+    asked: Dict[str, Set[str]] = {}
+    original = DialectBaseMixin._referenced_columns_for_table
+
+    def spy(self: Any, table_name: str) -> List[str]:
+        cols = original(self, table_name)
+        asked.setdefault(table_name.lower(), set()).update(c.lower() for c in cols)
+        return cols
+
+    conn = h.caller()
+    try:
+        with mock.patch.object(DialectBaseMixin, "_referenced_columns_for_table", spy), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(conn, f"CREATE VIEW {view} AS {select}", ignore_limitations=True,
+                                              accept_limitations=_MODEL_OPT_INS)
+    finally:
+        h.release(conn)
+    return plan, asked
+
+
+def compare(h: Harness, session: RegistrationSession, case: str, select: str, n: int) -> Comparison:
+    classes: List[Tuple[str, str]] = []
+    b = binding.bind_view(session, select, h.owned())
+    if isinstance(b, CannotBind):
+        return Comparison(h.label, case, select, [("cannot_bind:" + b.reason.value, b.detail[:160])])
+    if h.engine != "sqlite":
+        again = binding.bind_view(session, b.canonical_sql, h.owned())
+        if not isinstance(again, BoundView):
+            classes.append(("canonical_not_rebindable", str(again)[:160]))
+        elif again.outputs != b.outputs or _reads(again) != _reads(b):
+            classes.append(("canonical_not_fixpoint", ""))
+    if not b.column_reads_complete:
+        classes.append(("binder_reads_incomplete", ""))
+    view = f"m1v_{n}"
+    try:
+        plan, asked = _model(h, view, select)
+    except Exception as exc:  # the model's refusal or failure is itself a data point
+        code = getattr(getattr(exc, "diagnostic", None), "code", None) or type(exc).__name__
+        return Comparison(h.label, case, select, classes + [("model_refused", f"{code}: {str(exc)[:120]}")])
+    try:
+        reader: Optional[List[Tuple[str, str, Optional[str]]]] = h.reader_outputs(plan)
+    except Exception as exc:  # the plan's own DDL failing to install is a model defect
+        classes.append(("reader_ddl_failed", str(exc)[:160]))
+        reader = None
+    # Names as the user sees them: the installed reader's columns.
+    bound_names = list(b.output_names)
+    model_names = [n for n, _, _ in reader] if reader is not None else list(plan.user_columns)
+    if bound_names != model_names:
+        if [x.lower() for x in bound_names] == [x.lower() for x in model_names]:
+            classes.append(("names_case", f"{model_names} vs engine {bound_names}"))
+        else:
+            classes.append(("names", f"{model_names} vs engine {bound_names}"))
+    bound_tables = {t.lower() for _, t in b.base_tables}
+    model_tables = {t.lower().split(".")[-1].strip('"`') for t in plan.view_spec.referenced_tables}
+    if bound_tables - model_tables:
+        classes.append(("tables_missing", f"{sorted(bound_tables - model_tables)}"))
+    if model_tables - bound_tables:
+        classes.append(("tables_extra", f"{sorted(model_tables - bound_tables)}"))
+    reads = _reads(b)
+    for table, watched in asked.items():
+        needed = {c for t, c in reads if t == table and c is not None}
+        if needed - watched:
+            classes.append(("watched_columns_missing", f"{table}: {sorted(needed - watched)} not in {sorted(watched)}"))
+    if reader is None:
+        return Comparison(h.label, case, select, classes)
+    by_name = {n.lower(): (t, c) for n, t, c in reader}
+    for o in b.outputs:
+        got = by_name.get(o.name.lower())
+        if got is None:
+            continue  # already a names disagreement
+        if h.engine == "sqlite":
+            if _affinity(got[0]) != _affinity(o.native_type):
+                classes.append(("sqlite_affinity", f"{o.name}: model {got[0]!r} vs engine {o.native_type!r}"))
+            continue
+        if got[0] != o.native_type:
+            classes.append(("type", f"{o.name}: model {got[0]} vs engine {o.native_type}"))
+        if got[1] != o.collation:
+            classes.append(("collation", f"{o.name}: model {got[1]} vs engine {o.collation}"))
+    return Comparison(h.label, case, select, classes)
+
+
+def _affinity(declared: str) -> str:
+    """SQLite's column affinity rules (section 3.1 of the datatype doc)."""
+    t = declared.upper()
+    if not t:
+        return "BLOB/none"
+    if "INT" in t:
+        return "INTEGER"
+    if "CHAR" in t or "CLOB" in t or "TEXT" in t:
+        return "TEXT"
+    if "BLOB" in t:
+        return "BLOB/none"
+    if "REAL" in t or "FLOA" in t or "DOUB" in t:
+        return "REAL"
+    return "NUMERIC"
+
+
+class ShadowComparisonTests(unittest.TestCase):
+    def test_shadow_comparison_with_the_python_model(self) -> None:
+        report: Dict[str, Any] = {}
+        for h in HARNESSES:
+            session = _session(h)
+            results = [compare(h, session, case, select, n) for n, (case, select) in enumerate(shadow_corpus(h))]
+            counts = Counter(cls for r in results for cls in {c for c, _ in r.classes})
+            report[h.label] = {
+                "views": len(results),
+                "agreeing": sum(1 for r in results if not r.classes),
+                "counts": dict(sorted(counts.items())),
+                "cases": [dataclasses.asdict(r) for r in results if r.classes],
+            }
+            print(f"\n[binder shadow] {h.label}: {len(results)} views, {report[h.label]['agreeing']} agree; "
+                  + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())), file=sys.stderr)
+            self.assertEqual(h.leftovers(), [])
+            # The binder itself must never fail on the fuzzer's views (they
+            # all execute natively by construction of the generator).
+            fuzz_unbound = [r for r in results if r.case.startswith("fuzz/")
+                            and any(c.startswith("cannot_bind") for c, _ in r.classes)]
+            self.assertEqual(fuzz_unbound, [])
+        path = os.environ.get(REPORT_ENV)
+        if path:
+            with open(path, "w") as fh:
+                json.dump(report, fh, indent=1, default=str)
+
+
+# --------------------------------------------------------------------------
+# Known model defects found by the shadow comparison (TODO.md, M1 findings).
+# Each asserts the CORRECT behaviour (the model agrees with the engine) and is
+# an expected failure until M2/M3/M4 replace the model; an unexpected success
+# fails the run so the entry is removed with the fix.
+# --------------------------------------------------------------------------
+
+
+def _mv_vs_live(h: Harness, tables: Sequence[str], seed: Sequence[str], select: str, dml: Sequence[str],
+                probe: str = "SELECT * FROM {v}") -> Tuple[Any, Any]:
+    """(MV, live view) results of ``probe`` after registering ``select`` as a
+    materialized view and running ``dml``: description names and rows."""
+    from matview_sync import MaterializedViewManager
+
+    conn = h.caller() if h.engine != "sqlite" else sqlite3.connect(":memory:", isolation_level=None)
+    tag = uuid.uuid4().hex[:6]
+    mv, live = f"m1kd_mv_{tag}", f"m1kd_live_{tag}"
+    try:
+        for stmt in seed:
+            h.run(conn, stmt)
+        if h.engine != "sqlite":
+            conn.commit()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager = MaterializedViewManager(conn)
+            manager.register_view(f"CREATE VIEW {mv} AS {select}", ignore_limitations=True,
+                                  accept_limitations=_MODEL_OPT_INS)
+        h.run(conn, f"CREATE VIEW {live} AS {select}")
+        for stmt in dml:
+            h.run(conn, stmt)
+        if h.engine != "sqlite":
+            conn.commit()
+        out = []
+        for view in (mv, live):
+            cur = conn.cursor()
+            cur.execute(probe.format(v=view))
+            out.append(([d[0] for d in cur.description], sorted(cur.fetchall(), key=repr)))
+            cur.close()
+        if h.engine != "sqlite":
+            conn.commit()
+            manager.drop_view(mv)
+            h.run(conn, f"DROP VIEW {live}")
+            for table in tables:
+                h.run(conn, f"DROP TABLE {table}")
+            conn.commit()
+        return out[0], out[1]
+    finally:
+        if h.engine == "sqlite":
+            conn.close()
+        else:
+            h.release(conn)
+
+
+def _native(*engines: str) -> List[Harness]:
+    return [h for h in HARNESSES if h.engine in engines]
+
+
+class KnownModelDefects(unittest.TestCase):
+    """Minimized real defects of the current model, found by the shadow
+    comparison and confirmed against the live view (TODO.md, "M1 findings")."""
+
+    @unittest.expectedFailure
+    def test_sqlite_using_join_column_update_reaches_the_view(self) -> None:
+        h = HARNESSES[0]
+        for spelling in ("JOIN b USING (g)", "NATURAL JOIN b"):
+            mv, live = _mv_vs_live(
+                h, ("a", "b"),
+                ["CREATE TABLE a (id INT PRIMARY KEY, g INT)", "CREATE TABLE b (id INT PRIMARY KEY, g INT, qty INT)",
+                 "INSERT INTO a VALUES (1, 1)", "INSERT INTO b VALUES (1, 1, 10)"],
+                f"SELECT b.qty FROM a {spelling}", ["UPDATE b SET g = 2"])
+            self.assertEqual(mv, live)
+
+    @unittest.expectedFailure
+    def test_sqlite_group_key_keeps_the_live_views_affinity(self) -> None:
+        mv, live = _mv_vs_live(
+            HARNESSES[0], ("b",),
+            ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],
+            "SELECT a_id, COUNT(*) AS n FROM b GROUP BY a_id", [], probe="SELECT * FROM {v} WHERE a_id = '5'")
+        self.assertEqual(mv, live)
+
+    @unittest.expectedFailure
+    def test_unaliased_expression_columns_keep_the_engines_names(self) -> None:
+        mv, live = _mv_vs_live(
+            HARNESSES[0], ("b",), ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],
+            "SELECT a_id, COUNT(*) FROM b GROUP BY a_id", [])
+        self.assertEqual(mv[0], live[0])
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"), "needs a server engine")
+    @unittest.expectedFailure
+    def test_cte_named_like_its_base_table_sees_base_writes(self) -> None:
+        for h in _native("postgres", "mysql", "mariadb"):
+            mv, live = _mv_vs_live(
+                h, ("m1kd_a", "m1kd_b"),
+                ["CREATE TABLE m1kd_a (id INT PRIMARY KEY, g INT)",
+                 "CREATE TABLE m1kd_b (id INT PRIMARY KEY, a_id INT)",
+                 "INSERT INTO m1kd_a VALUES (1, 1)", "INSERT INTO m1kd_b VALUES (1, 1)"],
+                "WITH m1kd_a AS (SELECT * FROM m1kd_a) SELECT t.id, j.g FROM m1kd_b t JOIN m1kd_a j ON t.a_id = j.id",
+                ["UPDATE m1kd_a SET g = 42"])
+            self.assertEqual(mv, live)
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+    @unittest.expectedFailure
+    def test_mysql_executable_comment_is_part_of_the_view(self) -> None:
+        for h in _native("mysql", "mariadb"):
+            mv, live = _mv_vs_live(
+                h, ("m1kd_c",),
+                ["CREATE TABLE m1kd_c (id INT PRIMARY KEY, g INT)", "INSERT INTO m1kd_c VALUES (1, 7)"],
+                "SELECT id /*! , g AS g_exec */ FROM m1kd_c", [])
+            self.assertEqual(mv, live)
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    @unittest.expectedFailure
+    def test_postgres_cast_keeps_its_type_modifier(self) -> None:
+        h = _native("postgres")[0]
+        select = "SELECT id, amount::numeric(6,1) AS a FROM m1_ta"
+        session = _session(h)
+        b = binding.bind_view(session, select, h.owned())
+        assert isinstance(b, BoundView), b
+        plan, _ = _model(h, f"m1kd_{uuid.uuid4().hex[:6]}", select)
+        self.assertEqual([t for _, t, _ in h.reader_outputs(plan)], [o.native_type for o in b.outputs])
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+    @unittest.expectedFailure
+    def test_mysql_stored_types_equal_the_native_types(self) -> None:
+        h = _native("mysql", "mariadb")[0]
+        session = _session(h)
+        for select in ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "SELECT id, UPPER(v) AS r FROM m1_rt",
+                       "SELECT id, s + s AS r FROM m1_rt"):
+            b = binding.bind_view(session, select, h.owned())
+            assert isinstance(b, BoundView), b
+            plan, _ = _model(h, f"m1kd_{uuid.uuid4().hex[:6]}", select)
+            self.assertEqual([t for _, t, _ in h.reader_outputs(plan)], [o.native_type for o in b.outputs])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

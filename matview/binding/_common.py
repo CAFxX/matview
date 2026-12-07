@@ -1,0 +1,96 @@
+"""Engine-independent helpers of the binder: driver family, statement
+delimiting (sqlglot tokenizer, never regex), owned-connection hygiene."""
+
+from __future__ import annotations
+
+import secrets
+from typing import Any, Optional, Union
+
+from sqlglot.dialects.dialect import Dialect as SqlglotDialect
+from sqlglot import TokenType
+
+from matview.binding import BindFailure, CannotBind
+from matview.connectivity import dbapi_connection_layers, dbapi_transaction_state
+
+BIND_OBJECT_PREFIX = "__matview_bind_"
+
+_SQLGLOT_DIALECT = {"sqlite": "sqlite", "postgres": "postgres", "mysql": "mysql", "mariadb": "mysql"}
+
+
+def _innermost(conn: Any) -> Any:
+    return dbapi_connection_layers(conn)[-1]
+
+
+def driver_family(conn: Any) -> Optional[str]:
+    """``postgres``, ``mysql`` (MySQL or MariaDB) or ``sqlite`` from the DB-API
+    driver of ``conn`` (through SQLAlchemy proxies), None when unrecognised."""
+    module = type(_innermost(conn)).__module__.split(".")[0]
+    if module in ("psycopg2", "psycopg"):
+        return "postgres"
+    if module in ("pymysql", "MySQLdb", "mysql", "mariadb"):
+        return "mysql"
+    if module in ("sqlite3", "_sqlite3", "apsw", "pysqlite3", "sqlcipher3", "libsql", "libsql_experimental"):
+        return "sqlite"
+    return None
+
+
+def caller_is_idle(conn: Any) -> Optional[CannotBind]:
+    """None when ``conn`` reports no open transaction, else why it is not read."""
+    state = dbapi_transaction_state(conn)
+    if state is None:
+        return CannotBind(
+            BindFailure.CALLER_BUSY,
+            "the driver does not report the connection's transaction state, so reading it could disturb a transaction",
+        )
+    if state:
+        return CannotBind(
+            BindFailure.CALLER_BUSY,
+            "the connection has an open transaction; binding settings are read only from an idle connection",
+        )
+    return None
+
+
+def end_caller_read(conn: Any) -> None:
+    """After reading an idle caller: end the transaction a non-autocommit
+    driver began for the read, restoring the idle state."""
+    if dbapi_transaction_state(conn):
+        conn.rollback()
+
+
+def single_statement_body(text: str, engine: str) -> Union[str, CannotBind]:
+    """The text up to an optional trailing ``;``; CannotBind unless it is one
+    statement. The binder splices the text after ``CREATE VIEW .. AS``, so a
+    second statement would run on the owned connection."""
+    try:
+        tokens = SqlglotDialect.get_or_raise(_SQLGLOT_DIALECT[engine]).tokenize(text)
+    except Exception as exc:  # sqlglot raises TokenError and others for unlexable text
+        return CannotBind(BindFailure.NOT_ONE_STATEMENT, f"the statement boundary cannot be determined: {exc}")
+    semicolons = [i for i, tok in enumerate(tokens) if tok.token_type == TokenType.SEMICOLON]
+    if not semicolons:
+        body = text
+    else:
+        first = semicolons[0]
+        if any(tok.token_type != TokenType.SEMICOLON for tok in tokens[first:]):
+            return CannotBind(BindFailure.NOT_ONE_STATEMENT, "the text holds more than one statement")
+        body = text[: tokens[first].start]
+    if not body.strip():
+        return CannotBind(BindFailure.NOT_ONE_STATEMENT, "the text is empty")
+    return body
+
+
+def bind_object_name(server_time: Optional[int] = None) -> str:
+    """A fresh bind-object name. MySQL/MariaDB embed the server's UNIX time
+    of creation (``<prefix><time>_<random>``) so orphans can be aged."""
+    stamp = "" if server_time is None else f"{server_time}_"
+    return f"{BIND_OBJECT_PREFIX}{stamp}{secrets.token_hex(8)}"
+
+
+def close_quietly(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:  # closing a broken owned connection: the server ends its session anyway
+        pass
+
+
+def message(exc: BaseException) -> str:
+    return " ".join(str(exc).split())

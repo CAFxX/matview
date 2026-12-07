@@ -61,6 +61,40 @@ This document tracks all feature goals, architectural improvements, and verified
 - [x] **Schema Drift Detection (`check_schema_drift`), Drift Repair (`repair_view`), and Multi-Dialect CLI DSNs**:
   Add `manager.check_schema_drift()` (`--check-drift`), `manager.repair_view()` (`--repair`), and `postgresql://` / `mysql://` / `mariadb://` / `sqlite:///` DSN connection support in `MaterializedViewManager` and the CLI.
 
+## Restructure: engine-native binder (owner decision 2026-12-07)
+
+Plan from the structural review of 2026-12-07 (`bd57aa1b`): the engine binds the view; one PR per step, strangler-style, full suite green, Opus review each. The Python binding/typing model is frozen meanwhile (AGENTS.md "Binding model freeze").
+
+- [ ] **M0** Exhaustive strategy `match` with `assert_never` (ENG-ARCH-1); every rv* grid and regression test becomes a differential corpus.
+- [ ] **M1 (IN PROGRESS, shadow mode)** `matview.binding`: per-engine binder returning `BoundView` (canonical SQL, relations, base-column reads, functions, output names/types/collations) or an explicit `CannotBind`; compared with the model in `test_binding.py`. No behaviour change.
+- [ ] **M2** Stored DDL types from `BoundView`; registration postcondition "store column types == native output types".
+- [ ] **M3** Trigger set (tables and watched columns) from `BoundView` reads.
+- [ ] **M4** Compile from the bound form; delete the capture refusals, qualification passes, `/*! */`/U& handling, the typing model and regex schema parsing once the differential shows no lost support (counts per strategy).
+- [ ] **M5** Key-scoped recompute strategy in the registry; replace tier-2 emitters only where the measured cost is equal or better.
+- [ ] **M6** Lifecycle state machine on matview-owned connections (interleaving harness first).
+- [ ] **M7** Delete the old front end (`sql_frontend`, `name_binding`, `scope_resolver`, `sql_type_text`, model typing).
+
+### M1 findings: real current defects (confirmed against the live view; pinned in `test_binding.py::KnownModelDefects`)
+
+- [ ] **P0 CTE named like its base table** (`WITH t AS (SELECT * FROM t) ... JOIN t`): the model drops `t` from the referenced tables, so writes to `t` never reach the MV (PostgreSQL 18, MySQL 8.4; SQLite rejects the view). Until M3: refuse.
+- [ ] **P0 MySQL/MariaDB executable comments** (`/*! ... */`, `/*!80000 ... */` on MySQL): the model reads them as comments; the MV has other values or fewer columns than the live view (`SELECT id /*!80000 + 1 */` stores `id`, the view returns `id + 1`). Until M4: refuse any `/*!` comment.
+- [ ] **P0 SQLite USING/NATURAL join columns are not watched**: an UPDATE of only the join column skips the `UPDATE OF` trigger and the MV keeps a row the live view dropped. Until M3: watch every same-named column of USING/NATURAL joins.
+- [ ] **P1 SQLite column affinity**: MV columns are declared BLOB (no affinity) where the live view's column has the base column's affinity, and vice versa, so a filtered read (`WHERE a_id = '5'`) returns different rows. M2 (declared types from the bound view).
+- [ ] **P1 Unaliased expression columns are renamed `col_N`** on every engine; the live view names them `?column?`/`count` (PostgreSQL), by source text (SQLite, MySQL/MariaDB) or `Name_exp_N` (MySQL/MariaDB, > 64 characters). M2 (names from the bound view).
+- [ ] **P0 Expression result types are guessed wrong** (corpus salvaged from PR 391): on MySQL 8.4 the MV returns other values than the live view (`POW(v,2)` gives `'9'` for `9.0`, `FLOOR(dc)` `'1'` for `1`, `DATE(dt)` a string for a date, `ROUND(dc,1)` a float for a Decimal), and `LPAD`, `DATE_FORMAT` and TEXT columns fail to register (declared DOUBLE, BIGINT or VARCHAR(191)). The shadow comparison shows the same class on PostgreSQL 15 (`power`/`sqrt` stored `text`, `lpad`/`->>` stored `double precision`) and MariaDB; not yet replayed against the live view there. Until M2: refuse expression columns whose model type is not certain.
+- [ ] **P1 Result types differ from the native ones** (type metadata; values equal so far): PostgreSQL drops type modifiers of casts (`::numeric(6,1)` stored `numeric`); MySQL widens SUM/AVG/window SUM to `decimal(65,s)`, string expressions to `varchar(191)`, `int` expressions to `bigint`, and narrows `/*!80000 + 1 */` to `int`. M2.
+
+### M1 design findings (decide before M2)
+
+- **SQLite canonical text is the text as written**: SQLite stores view SQL verbatim, so it has no qualified canonical form for M4 to compile from; M4 needs another source of resolution on SQLite (the authorizer gives reads, not a qualified tree).
+- **SQLite's authorizer omits USING/NATURAL join-condition columns** (and a table read only through such a join); the binder adds them from tokens and from `EXPLAIN` `OpenRead` (over-approximation, recorded as a caveat).
+- **MySQL `VIEW_TABLE_USAGE` is unreliable**: 8.4 lists the alias of a view read through an alias (`m1_w w` gives `w`), so relations come from the canonical text, which also prints such references as `` `db`.`alias`.`col` ``.
+- **MySQL/MariaDB bind views are real objects**: DDL autocommits, so a client crash between CREATE and DROP leaves a `__matview_bind_<time>_<rand>` view in the registering schema until a bind there an hour later drops it. Needs CREATE VIEW and DROP there (DROP is probed first); MySQL cannot list a session's temporary tables, so a caller temp table shadowing a dependency goes undetected (caveat).
+- **Privileges and replicas**: PostgreSQL needs TEMP on the database; a hot standby or `read_only` server cannot bind (explicit `CannotBind`), so offline generation and replicas need the shadow-engine design.
+- **Session settings**: read only from an idle registering connection (an open transaction is `CannotBind(CALLER_BUSY)`), then applied on the owned connection.
+- **Reads granularity**: PostgreSQL and MySQL record every column of a CTE's `SELECT *` and a nested view's reads wholesale (over-approximation: superset, never fewer).
+- **Cost**: PostgreSQL 7 round trips, MySQL about 12, plus a connection per bind; dominated by the round-trip time.
+
 ## Repo-wide review 2026-12-03
 
 Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliability and security (`CON-`), engineering (`ENG-`) and CLI user experience (`UX-`). Duplicates are merged under all their ids, at the highest priority given. "IN PROGRESS" marks the batch being fixed now, including items a report rated below P0. `UX-` P3 findings are listed under P2. The engineering report ranks by impact rather than P-level: its live divergence is P0, its first-phase items, top two impact groups and release blockers are P1, the rest P2. Security items are described by class only. Findings were observed at `e1f3aa7`; CI scheduling changed on master afterwards.
