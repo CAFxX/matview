@@ -27,7 +27,7 @@ import os
 import unittest
 import uuid
 import warnings
-from typing import Any, Callable, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from matview_sync import (
     Dialect,
@@ -1472,10 +1472,10 @@ class NestedFunctionCallTypesTest(unittest.TestCase):
                     self._run(engine, dsn, *scenario)
 
     def test_calls_are_found_at_every_depth(self) -> None:
-        """Offline: the call is listed once and types exactly the columns it
-        can reach (the item itself where it is written in the select list,
-        every item where it is written anywhere else), for every shape."""
-        from matview.native_functions import items_typed_by_unmodelled_calls, query_calls
+        """Offline: the call is listed once at every depth, and the item it
+        types is among the typed ones (exactly it where it is written in the
+        select list)."""
+        from matview.native_functions import items_typed_by_calls, query_calls
         from matview.sql_frontend import parse_view_definition
 
         for dialect in (Dialect.POSTGRES, Dialect.MYSQL):
@@ -1490,8 +1490,10 @@ class NestedFunctionCallTypesTest(unittest.TestCase):
                         schemas=None,
                     )
                     self.assertEqual([(c.name, c.arity) for c in query_calls(spec, dialect)], [("F", 1)])
-                    typed = [it.alias for it in items_typed_by_unmodelled_calls(spec, dialect)]
-                    self.assertEqual(typed, ["x"] if label in ("call", "scalar subquery") else ["id", "x"])
+                    typed = [it.alias for it in items_typed_by_calls(spec, dialect)]
+                    self.assertIn("x", typed)
+                    if label in ("call", "scalar subquery"):
+                        self.assertEqual(typed, ["x"])
 
     @staticmethod
     def _connect(engine: Dialect, dsn: str) -> Any:
@@ -1591,6 +1593,503 @@ class NestedFunctionCallTypesTest(unittest.TestCase):
             _q(admin, f"DROP FUNCTION IF EXISTS {f}" + ("(int) CASCADE" if pg else ""))
             _q(admin, f"DROP TABLE IF EXISTS {t}")
             manager.conn.close()
+            admin.close()
+
+
+# (label, query, inert, wrappers): where the call ``{fn}(v)`` of a function is
+# written in a query over ``{t}(id, g, v)`` that returns the columns id, x;
+# whether it is a position the contract (matview.native_functions
+# .reaches_output_type) says cannot decide an output column's type (the engine
+# decides whether that is true: the native test below changes the function's
+# return type and reads the live view's result types); the wrappers (derived
+# table, plain view) it is also written inside of.
+_CALL_HOLES = (
+    ("select", "SELECT id, {fn}(v) AS x FROM {t}", False, ("derived",)),
+    ("select arithmetic", "SELECT id, {fn}(v) + 1 AS x FROM {t}", False, ()),
+    ("select case condition", "SELECT id, CASE WHEN {fn}(v) > 1 THEN 1 ELSE 0 END AS x FROM {t}", False, ()),
+    ("max of call", "SELECT g AS id, MAX({fn}(v)) AS x FROM {t} GROUP BY g", False, ("derived",)),
+    ("having", "SELECT g AS id, SUM(v) AS x FROM {t} GROUP BY g HAVING MAX({fn}(v)) > 1", False, ()),
+    ("where", "SELECT id, v AS x FROM {t} WHERE {fn}(v) > 1", True, ("derived", "plain view")),
+    ("where subquery", "SELECT id, v AS x FROM {t} WHERE id IN (SELECT id FROM {t} WHERE {fn}(v) > 1)", True, ()),
+    ("join on", "SELECT a.id, a.v AS x FROM {t} a JOIN {t} b ON a.id = b.id AND {fn}(a.v) = b.v", True, ("derived",)),
+    ("order by", "SELECT id, v AS x FROM {t} ORDER BY {fn}(v), id", True, ("plain view",)),
+    ("count argument", "SELECT g AS id, COUNT({fn}(v)) AS x FROM {t} GROUP BY g", True, ("derived",)),
+)
+
+
+def _call_position_shapes(
+    table_of: Callable[[int], str], fn: str, prefix: str
+) -> List[Tuple[str, str, List[Tuple[str, str]], bool]]:
+    """(label, query, plain views it reads in creation order, inert): every
+    hole of _CALL_HOLES written bare and inside the wrappers listed for it.
+    Shape ``i`` reads table ``table_of(i)``."""
+    out: List[Tuple[str, str, List[Tuple[str, str]], bool]] = []
+    counter = itertools.count()
+    for label, template, inert, wrappers in _CALL_HOLES:
+        for wrapper in (None, *wrappers):
+            t = table_of(len(out))
+            plains: List[Tuple[str, str]] = []
+            inner = template.format(t=t, fn=fn)
+            query = inner if wrapper is None else _nest(wrapper, inner, plains, lambda: f"{prefix}{next(counter)}")
+            out.append((label if wrapper is None else f"{label} > {wrapper}", query, plains, inert))
+    return out
+
+
+class CallPositionTypesTest(unittest.TestCase):
+    """A call types the stored columns only where its return type can reach an
+    output column's type. Property, per engine and per checker privilege
+    (administrator; PostgreSQL: a read-only role, a role without TEMPORARY;
+    MySQL/MariaDB: a user with EXECUTE, a user without):
+
+    - after registration check_schema_drift / diff_views are ok / NOOP for
+      every view a checker can read; a view it cannot read (the call may type
+      a column and the engine will not show the function) is "unverifiable",
+      never drifted, and diff_views never reports a change of it: no privilege
+      makes a view drift. The grants the refusal names make it ok again;
+    - the function is recreated with another return type and the same values:
+      every view whose live result types (read from the engine, the oracle)
+      changed is drifted, whatever the position, and every view whose call is
+      in a position the contract calls inert (WHERE, JOIN ON, ORDER BY, COUNT
+      argument) stays ok, with MV == live view, unless a plain view it reads
+      changed its own stored definition (the server deparses the call with a
+      cast then: a real change of that view); after
+      re-registration and writes MV == live view for all of them;
+    - MySQL/MariaDB: the function is dropped: no view it types is ok, and the
+      administrator, who can tell it is gone, does not call that unverifiable.
+
+    PostgreSQL also runs the function as a user function shadowing the
+    built-in lower(). Regressions: sixth review of 391 (a WHERE / JOIN ON /
+    HAVING / ORDER BY call drifted for a checker that cannot probe or read the
+    function; a shadowed built-in's new return type went unseen)."""
+
+    FUNCTIONS = {
+        Dialect.POSTGRES: (
+            ("f", "CREATE FUNCTION {f}(x int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT x'",
+             "CREATE FUNCTION {f}(x int) RETURNS numeric IMMUTABLE LANGUAGE sql AS 'SELECT x'", "DROP FUNCTION IF EXISTS {f}(int) CASCADE"),
+            ("shadowed built-in lower", "CREATE FUNCTION lower(x int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT x'",
+             "CREATE FUNCTION lower(x int) RETURNS numeric IMMUTABLE LANGUAGE sql AS 'SELECT x'", "DROP FUNCTION IF EXISTS lower(int) CASCADE"),
+        ),
+        Dialect.MYSQL: (
+            ("f", "CREATE FUNCTION {f}(x INT) RETURNS INT DETERMINISTIC NO SQL RETURN x",
+             "CREATE FUNCTION {f}(x INT) RETURNS DECIMAL(20,5) DETERMINISTIC NO SQL RETURN x", "DROP FUNCTION IF EXISTS {f}"),
+        ),
+    }
+
+    def test_call_positions_are_found_offline(self) -> None:
+        """The contract on the parsed query: a call is a typing call exactly
+        where the hole is not inert."""
+        from matview.native_functions import items_typed_by_calls, query_calls
+        from matview.sql_frontend import parse_view_definition
+
+        for dialect in (Dialect.POSTGRES, Dialect.MYSQL):
+            for label, query, plains, inert in _call_position_shapes(lambda i: "t", "f", "pv"):
+                with self.subTest(dialect=dialect.value, shape=label):
+                    spec = parse_view_definition(
+                        f"CREATE VIEW v AS {query}",
+                        known_tables={"t"},
+                        dialect=dialect,
+                        plain_views=dict(plains) or None,
+                        current_schema=None,
+                        schemas=None,
+                    )
+                    self.assertEqual([(c.name, c.arity) for c in query_calls(spec, dialect)], [] if inert else [("F", 1)])
+                    self.assertEqual(bool(items_typed_by_calls(spec, dialect)), not inert)
+
+    def test_function_return_type_change_is_seen_exactly_where_it_types_a_column(self) -> None:
+        engines = [(e, d) for e, d in _native_engines() if e in self.FUNCTIONS]
+        if not engines:
+            self.skipTest("set POSTGRES_DSN and/or MYSQL_DSN")
+        for engine, dsn in engines:
+            for scenario in self.FUNCTIONS[engine]:
+                with self.subTest(engine=engine.value, call=scenario[0]):
+                    self._run(engine, dsn, *scenario)
+
+    @staticmethod
+    def _live_types(cur: Any, query: str) -> Any:
+        """The engine's result types of ``query``: the wire type of each
+        column and the Python type of each value."""
+        cur.execute(query)
+        rows = cur.fetchall()
+        return (
+            [(d[0], d[1]) for d in cur.description],
+            [sorted({type(r[i]).__name__ for r in rows}) for i in range(len(cur.description))],
+        )
+
+    @staticmethod
+    def _definition(cur: Any, mysql: bool, view: str) -> Any:
+        """The engine's stored definition of a plain view."""
+        if mysql:
+            cur.execute("SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s", (view,))
+        else:
+            cur.execute("SELECT pg_get_viewdef(%s::regclass)", (view,))
+        return cur.fetchone()[0]
+
+    def _run(self, engine: Dialect, dsn: str, label: str, create_fn: str, retyped_fn: str, drop_fn: str) -> None:
+        tag = uuid.uuid4().hex[:8]
+        f, prefix = f"cpf_{tag}", f"cpp_{tag}_"
+        mysql = engine == Dialect.MYSQL
+        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"] if mysql else []
+        call = "lower" if label.startswith("shadowed") else f
+        n_tables = 4
+        shapes = _call_position_shapes(lambda i: f"cpt{i // _VIEWS_PER_TABLE}_{tag}", call, prefix)
+        tables = sorted({f"cpt{i // _VIEWS_PER_TABLE}_{tag}" for i in range(len(shapes))})
+        self.assertLessEqual(len(tables), n_tables)
+        plains = list(dict(p for _, _, ps, _ in shapes for p in ps).items())  # creation order
+        db = f"cpd_{tag}"
+        users = {"ro": f"cpro_{tag}", "nt": f"cpnt_{tag}"} if not mysql else {"exec": f"cpex_{tag}", "noexec": f"cpne_{tag}"}
+        if mysql:
+            admin = _mysql_connect(dsn, True)
+            admin_dsn = dsn
+        else:
+            import psycopg2
+            from psycopg2.extensions import make_dsn
+
+            base = psycopg2.connect(dsn)
+            base.autocommit = True
+            _q(base, f"CREATE DATABASE {db}")
+            _q(base, f"REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC")
+            for u in users.values():
+                _q(base, f"CREATE ROLE {u} LOGIN PASSWORD 'pw'")
+            _q(base, f"ALTER ROLE {users['ro']} SET default_transaction_read_only = on")
+            admin_dsn = make_dsn(dsn, dbname=db)
+            admin = psycopg2.connect(admin_dsn)
+            admin.autocommit = True
+
+        def connect(user: Optional[str]) -> Any:
+            if mysql:
+                return _mysql_connect(dsn if user is None else _with_user(dsn, user, "pw"), True)
+            import psycopg2
+            from psycopg2.extensions import make_dsn
+
+            return psycopg2.connect(make_dsn(admin_dsn, user=user, password="pw") if user else admin_dsn)
+
+        manager = MaterializedViewManager(connect(None), dialect=engine)
+        mvs: Dict[str, Tuple[str, str, bool, List[str]]] = {}  # mv -> (shape label, query, inert, plain views it reads)
+        cur = admin.cursor()
+
+        def create_plains() -> None:
+            for name, inner in plains:
+                _q(admin, f"CREATE OR REPLACE VIEW {name} AS {inner}")
+
+        mariadb = mysql and "mariadb" in str(_q(admin, "SELECT VERSION()")[0][0]).lower()
+
+        granted = False  # the limited users hold what the refusal names
+
+        def checkers() -> List[Tuple[str, MaterializedViewManager, str]]:
+            """(label, manager, what the checker can read of the calls: "all",
+            their "types" only, or "nothing")."""
+            out: List[Tuple[str, MaterializedViewManager, str]] = [("administrator", manager, "all")]
+            for kind, u in users.items():
+                # Without mysql.proc (MariaDB: every non-administrator) a call in the
+                # select list or HAVING, also of a flattened derived table, is
+                # unclassifiable: an aggregate would route differently, and the
+                # catalog it could be told from is the one that is unreadable.
+                sight = "all"
+                if not granted and kind == "noexec":
+                    sight = "nothing"
+                elif not granted and mariadb:
+                    sight = "types"
+                out.append((kind, MaterializedViewManager(connect(u), dialect=engine, skip_ensure_catalog=True), sight))
+            return out
+
+        def mv_equals_live(step: str, only_inert: bool = False) -> None:
+            for mv, (shape, query, inert, _) in mvs.items():
+                if only_inert and not inert:
+                    continue
+                with self.subTest(step=step, shape=shape):
+                    self.assertEqual(_rows(cur, f"SELECT * FROM {mv}"), _rows(cur, query), f"{step}: {shape}: MV != live view")
+
+        try:
+            for t in tables:
+                _q(admin, f"CREATE TABLE {t} (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)")
+                _q(admin, f"INSERT INTO {t} VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3), (4, 2, 2)")
+            _q(admin, create_fn.format(f=f))
+            create_plains()
+            if mysql:
+                db_name = _q(admin, "SELECT DATABASE()")[0][0]
+                for kind, u in users.items():
+                    _q(admin, f"CREATE USER '{u}'@'%' IDENTIFIED BY 'pw'")
+                    _q(admin, f"GRANT SELECT, SHOW VIEW, TRIGGER{', EXECUTE' if kind == 'exec' else ''} ON `{db_name}`.* TO '{u}'@'%'")
+            refused = []
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for i, (shape, query, shape_plains, inert) in enumerate(shapes):
+                    try:
+                        _q(admin, query)  # a shape the engine itself rejects is no shape
+                    except Exception:
+                        continue
+                    mv = f"cpv{i}_{tag}"
+                    try:
+                        manager.register_view(f"CREATE VIEW {mv} AS {query}", accept_limitations=accept)
+                        mvs[mv] = (shape, query, inert, [name for name, _ in shape_plains])
+                    except (UnsupportedMaterializedViewError, EngineLimitationError):
+                        refused.append(shape)
+            self.assertGreaterEqual(len(mvs), len(shapes) - 4, f"refused: {refused}")
+            if not mysql:
+                for u in users.values():
+                    _q(admin, f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {u}")
+            definitions = {mv: f"CREATE VIEW {mv} AS {q}" for mv, (_, q, _, _) in mvs.items()}
+
+            def states(step: str, expect: Callable[[str, bool, bool], Optional[str]], *, changed: Dict[str, bool]) -> None:
+                for who, m, sight in checkers():
+                    if granted and m is manager:  # the grants change nothing for it
+                        continue
+                    refusals = 0  # each is a full diff of one view: a few suffice
+                    drift = m.check_schema_drift()
+                    allowed: Dict[str, Set[Optional[str]]] = {}
+                    unmoved: Set[str] = set()  # views whose live types a checker may find unchanged
+                    for mv, (_, _, inert, _) in mvs.items():
+                        wanted = expect(mv, inert, changed.get(mv, False))
+                        if wanted == "ok":
+                            unmoved.add(mv)
+                        if inert or sight == "all":
+                            allowed[mv] = {wanted}
+                        else:  # MariaDB with EXECUTE may still be able to compare a view
+                            allowed[mv] = {"unverifiable"} | ({"ok"} if sight == "types" and wanted == "ok" else set())
+                    # A checker that cannot probe is refused a diff that needs the
+                    # engine's types (TransactionOwnershipError): it diffs what
+                    # it finds unchanged.
+                    diffed = [definitions[mv] for mv in mvs if drift[mv] == "ok" or (m is manager and allowed[mv] != {None})]
+                    diff = m.diff_views(diffed, accept_limitations=accept)
+                    for mv, (shape, _, _, _) in mvs.items():
+                        if allowed[mv] == {None}:  # a redefined plain view: either answer
+                            continue
+                        with self.subTest(step=step, checker=who, shape=shape):
+                            self.assertIn(drift[mv], allowed[mv], f"{step}, {who}: {shape}: drift")
+                            if definitions[mv] in diffed:
+                                self.assertEqual(diff[mv].status == "NOOP", drift[mv] == "ok", f"{step}, {who}: {shape}: diff {diff[mv].status} {diff[mv].pending_changes}")
+                            elif drift[mv] == "unverifiable" and refusals < 2:
+                                # Refused, or NOOP where the definition as given (not
+                                # flattened, as stored) compiles without the unreadable
+                                # catalog and nothing moved: never a reported change.
+                                try:
+                                    again = m.diff_views([definitions[mv]], accept_limitations=accept)[mv]
+                                except UnsupportedMaterializedViewError:
+                                    refusals += 1
+                                    continue
+                                self.assertEqual((sight, mv in unmoved, again.status), ("types", True, "NOOP"), f"{step}, {who}: {shape}: diff")
+                    m.conn.close() if m is not manager else None
+
+            before = {mv: self._live_types(cur, q) for mv, (_, q, _, _) in mvs.items()}
+            plain_before = {name: self._definition(cur, mysql, name) for name, _ in plains}
+            states("registered", lambda mv, inert, moved: "ok", changed={})
+            mv_equals_live("registered")
+            _q(admin, drop_fn.format(f=f))
+            _q(admin, retyped_fn.format(f=f))
+            create_plains()
+            changed = {mv: self._live_types(cur, q) != before[mv] for mv, (_, q, _, _) in mvs.items()}
+            redefined = {name for name, _ in plains if self._definition(cur, mysql, name) != plain_before[name]}
+            for mv, (shape, _, inert, _) in mvs.items():
+                if inert:  # the contract is sound: the engine agrees no output type moved
+                    self.assertFalse(changed[mv], f"{shape}: an inert position changed the live result types")
+            self.assertTrue(any(changed.values()), "the retyped function changed no view")
+
+            def after_retype(mv: str, inert: bool, moved: bool) -> Optional[str]:
+                if inert:  # unless a plain view it reads was redefined by the engine
+                    return None if redefined & set(mvs[mv][3]) else "ok"
+                return "drifted" if moved else None
+
+            states("function retyped", after_retype, changed=changed)
+            mv_equals_live("function retyped", only_inert=True)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                if mysql:  # no atomic replacement there (implicit commits): an explicit refusal
+                    stale = [mv for mv, (_, _, inert, _) in mvs.items() if not inert]
+                    with self.assertRaises(UnsafeReplacementError):
+                        manager.sync_views([definitions[mv] for mv in stale], accept_limitations=accept)
+                    for mv in stale:
+                        manager.drop_view(mv)
+                        manager.register_view(definitions[mv], accept_limitations=accept)
+                else:
+                    synced = manager.sync_views(list(definitions.values()), accept_limitations=accept)
+                    for mv, (shape, _, inert, read) in mvs.items():
+                        if changed[mv]:
+                            self.assertNotEqual(synced[mv], "unchanged", f"sync: {shape}")
+                        elif inert and not redefined & set(read):
+                            self.assertEqual(synced[mv], "unchanged", f"sync: {shape}")
+            if not mysql:  # the replaced backing tables and reader views are new objects
+                for u in users.values():
+                    _q(admin, f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {u}")
+            states("synced", lambda mv, inert, moved: "ok", changed={})
+            mv_equals_live("synced")
+            for dml in (f"INSERT INTO {tables[0]} VALUES (5, 2, 3)", f"UPDATE {tables[0]} SET v = 5 WHERE id = 1", f"DELETE FROM {tables[0]} WHERE id = 2"):
+                _q(admin, dml)
+                mv_equals_live(dml)
+            if mysql:
+                for u in users.values():
+                    if mariadb:
+                        _q(admin, f"GRANT SELECT ON mysql.proc TO '{u}'@'%'")
+                        _q(admin, f"GRANT SELECT ON mysql.func TO '{u}'@'%'")
+                    else:
+                        _q(admin, f"GRANT EXECUTE ON `{db_name}`.* TO '{u}'@'%'")
+                granted = True
+                states("granted", lambda mv, inert, moved: "ok", changed={})
+                _q(admin, drop_fn.format(f=f))
+                drift = manager.check_schema_drift()
+                for mv, (shape, _, inert, _) in mvs.items():
+                    if not inert:
+                        self.assertNotIn(drift[mv], ("ok", "unverifiable"), f"function dropped: {shape}")
+        finally:
+            for mv in mvs:
+                try:
+                    manager.drop_view(mv)
+                except Exception:
+                    pass
+            manager.conn.close()
+            if mysql:
+                for name, _ in reversed(plains):
+                    _q(admin, f"DROP VIEW IF EXISTS {name}")
+                _q(admin, drop_fn.format(f=f))
+                for t in tables:
+                    _q(admin, f"DROP TABLE IF EXISTS {t}")
+                for u in users.values():
+                    _q(admin, f"DROP USER IF EXISTS '{u}'@'%'")
+            else:
+                admin.close()
+                _q(base, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+                for u in users.values():
+                    _q(base, f"DROP ROLE IF EXISTS {u}")
+                base.close()
+            admin.close() if mysql else None
+
+
+class SchemaUsageCheckerTest(unittest.TestCase):
+    """PostgreSQL: a role without USAGE on the schema of a called function
+    cannot have the server type the view's query, so it reports the view
+    "unverifiable" (diff_views refuses), never drifted; with USAGE, the grant
+    the refusal names, it reports ok / NOOP. Regression: sixth review of 391."""
+
+    def test_checker_without_usage_is_not_told_of_drift(self) -> None:
+        engines = [(e, d) for e, d in _native_engines() if e == Dialect.POSTGRES]
+        if not engines:
+            self.skipTest("set POSTGRES_DSN")
+        import psycopg2
+        from psycopg2.extensions import make_dsn
+
+        (_, dsn), = engines
+        tag = uuid.uuid4().hex[:8]
+        db, role = f"su_{tag}", f"sur_{tag}"
+        base = psycopg2.connect(dsn)
+        base.autocommit = True
+        try:
+            _q(base, f"CREATE DATABASE {db}")
+            _q(base, f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+            admin = psycopg2.connect(make_dsn(dsn, dbname=db))
+            admin.autocommit = True
+            _q(admin, "CREATE SCHEMA s")
+            _q(admin, "CREATE FUNCTION s.f(x int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT x'")
+            _q(admin, "CREATE TABLE t (id int PRIMARY KEY, v int)")
+            views = {"mv_sel": "SELECT id, s.f(v) AS x FROM t", "mv_der": "SELECT d.x FROM (SELECT s.f(v) AS x FROM t) d"}
+            definitions = [f"CREATE VIEW {n} AS {q}" for n, q in views.items()]
+            manager = MaterializedViewManager(psycopg2.connect(make_dsn(dsn, dbname=db)), dialect=Dialect.POSTGRES)
+            for definition in definitions:
+                manager.register_view(definition)
+            manager.conn.close()
+            _q(admin, f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}")
+
+            def checker() -> MaterializedViewManager:
+                conn = psycopg2.connect(make_dsn(dsn, dbname=db, user=role, password="pw"))
+                return MaterializedViewManager(conn, dialect=Dialect.POSTGRES, skip_ensure_catalog=True)
+
+            blind = checker()
+            self.assertEqual(blind.check_schema_drift(), {n: "unverifiable" for n in views})
+            for definition in definitions:
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    blind.diff_views([definition])
+            blind.conn.close()
+            _q(admin, f"GRANT USAGE ON SCHEMA s TO {role}")
+            _q(admin, f"GRANT TEMPORARY ON DATABASE {db} TO {role}")
+            sighted = checker()
+            self.assertEqual(sighted.check_schema_drift(), {n: "ok" for n in views})
+            self.assertEqual({d.status for d in sighted.diff_views(definitions).values()}, {"NOOP"})
+            sighted.conn.close()
+            admin.close()
+        finally:
+            _q(base, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+            _q(base, f"DROP ROLE IF EXISTS {role}")
+            base.close()
+
+
+class FunctionReturnCollationTest(unittest.TestCase):
+    """MySQL/MariaDB: a stored function's declared return character set and
+    collation are part of its result type, so changing either under a view
+    that calls it (in the select list or a derived table) is drift: reported
+    drifted and diffed, rebuilt by re-registering, after which MV == live view
+    through writes whose values the old column could not hold ('ā' in a latin1
+    column: error 1366) and a GROUP BY that must merge the keys the new
+    collation merges. Regression: sixth review of 391 (the catalog hash read
+    only DTD_IDENTIFIER, 'varchar(10)', which a CHARSET / COLLATE change keeps)."""
+
+    SCENARIOS = (
+        ("latin1 -> utf8mb4", "CHARSET latin1", "CHARSET utf8mb4"),
+        ("utf8mb4_bin -> utf8mb4_general_ci", "CHARSET utf8mb4 COLLATE utf8mb4_bin", "CHARSET utf8mb4 COLLATE utf8mb4_general_ci"),
+    )
+
+    def test_return_charset_or_collation_change_is_drift(self) -> None:
+        engines = [(e, d) for e, d in _native_engines() if e == Dialect.MYSQL]
+        if not engines:
+            self.skipTest("set MYSQL_DSN")
+        (_, dsn), = engines
+        for label, old, new in self.SCENARIOS:
+            with self.subTest(change=label):
+                self._run(dsn, old, new)
+
+    def _run(self, dsn: str, old: str, new: str) -> None:
+        tag = uuid.uuid4().hex[:8]
+        t, f = f"rc_{tag}", f"rcf_{tag}"
+        views = {
+            f"rs_{tag}": f"SELECT id, {f}(s) AS k FROM {t}",
+            f"rd_{tag}": f"SELECT d.id, d.k FROM (SELECT id, {f}(s) AS k FROM {t}) d",
+            f"rg_{tag}": f"SELECT k, COUNT(*) AS c FROM (SELECT {f}(s) AS k FROM {t}) d GROUP BY k",
+        }
+        create = f"CREATE FUNCTION {f}(x VARCHAR(10) CHARSET utf8mb4) RETURNS VARCHAR(10) {{cs}} DETERMINISTIC NO SQL RETURN x"
+        admin = _mysql_connect(dsn, True)
+        manager = MaterializedViewManager(_mysql_connect(dsn, True), dialect=Dialect.MYSQL)
+        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"]
+        cur = admin.cursor()
+        registered: List[str] = []
+
+        def definition(mv: str) -> str:
+            return f"CREATE VIEW {mv} AS {views[mv]}"
+
+        def register(mv: str) -> None:
+            manager.register_view(definition(mv), accept_limitations=accept)
+            registered.append(mv)
+
+        def equals_live(step: str) -> None:
+            for mv, query in views.items():
+                self.assertEqual(_rows(cur, f"SELECT * FROM {mv}"), _rows(cur, query), f"{step}: {mv}")
+
+        try:
+            _q(admin, f"CREATE TABLE {t} (id INT PRIMARY KEY, s VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin) ENGINE=InnoDB")
+            _q(admin, f"INSERT INTO {t} VALUES (1, 'A'), (2, 'a')")
+            _q(admin, create.format(cs=old))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for mv in views:
+                    register(mv)
+                self.assertEqual({v: manager.check_schema_drift()[v] for v in views}, {v: "ok" for v in views})
+                equals_live("registered")
+                _q(admin, f"DROP FUNCTION {f}")
+                _q(admin, create.format(cs=new))
+                drift = manager.check_schema_drift()
+                diff = manager.diff_views([definition(mv) for mv in views], accept_limitations=accept)
+                for mv in views:
+                    self.assertEqual(drift[mv], "drifted", mv)
+                    self.assertNotEqual(diff[mv].status, "NOOP", mv)
+                for mv in views:
+                    manager.drop_view(mv)
+                    registered.remove(mv)
+                    register(mv)
+            equals_live("rebuilt")
+            _q(admin, f"INSERT INTO {t} VALUES (9, '\u0101'), (10, 'b')")
+            equals_live("insert")
+        finally:
+            for mv in registered:
+                manager.drop_view(mv)
+            manager.conn.close()
+            _q(admin, f"DROP FUNCTION IF EXISTS {f}")
+            _q(admin, f"DROP TABLE IF EXISTS {t}")
             admin.close()
 
 

@@ -995,7 +995,7 @@ class ExactAggregateRoutingMixin(MixinHost):
 
     def _server_result_storage_type(self, item: SelectItem) -> Optional[str]:
         """The server-reported type of an item calling a function sqlglot does
-        not model (matview.native_functions.probe_result_types)."""
+        not model (matview.native_functions.probe_ordered_result_types)."""
         if self.dialect == Dialect.SQLITE or not self.view.native_result_types:
             return None
         native_types = dict(self.view.native_result_types)

@@ -365,7 +365,10 @@ hold several `CREATE VIEW` statements, and `CREATE INDEX` statements on a view
 - `--check-drift` and `--repair` always print JSON (`--json` changes nothing).
   The drift statuses are `ok`, `drifted` (a base table or the definition
   changed), `invalid` (the stored definition no longer compiles, or the source
-  is unsupported), `backfill_incomplete`, `triggers_missing`,
+  is unsupported), `unverifiable` (the checking role may not see a function
+  that types a column: PostgreSQL needs `USAGE` on its schema, MySQL `EXECUTE`
+  on it, MariaDB `SELECT` on `mysql.proc` and `mysql.func`),
+  `backfill_incomplete`, `triggers_missing`,
   `triggers_disabled`, `triggers_modified`, `triggers_out_of_order`,
   `triggers_orphaned` and `partitions_changed`; the trigger and partition
   statuses are detected per engine, see [Replacement, schema changes and

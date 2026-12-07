@@ -28,16 +28,17 @@ from .native_functions import (
     catalog_set_returning_functions,
     classify as classify_native_functions,
     enforce_pg_function_volatility,
-    items_typed_by_unmodelled_calls,
+    items_typed_by_calls,
     items_with_unmodelled_calls,
     ProbeCache,
-    probe_result_types,
+    prepared_result_types,
     probe_view_result_types,
     result_types_record as _result_types_record,
     query_calls,
     query_has_unmodelled_call,
     overridden_modelled_functions,
     set_returning_functions,
+    types_hidden_from_connection,
     unclassified_calls,
 )
 from .connectivity import (
@@ -3136,7 +3137,7 @@ class MaterializedViewManager:
             if stored is not None and isinstance(record, dict) and record.get("static_signature") == stage["source_signature"]:
                 return replace(compile_(stored), static_signature=stage["source_signature"], result_types_pending=False)
         if "static" not in stage:
-            static_view = self._with_server_result_types(view, probes)
+            static_view, withheld = self._with_server_result_types(view)
             static_plan: Optional[MaterializedViewPlan] = None
             plan_signature: Optional[str] = None
             with warnings.catch_warnings(record=True) as static_warnings:
@@ -3154,6 +3155,10 @@ class MaterializedViewManager:
                     static_plan.view_spec if static_plan is not None else static_view, plan_signature, sig_schemas
                 )
             )
+            if withheld:
+                # Never equal to a signature read with the server's types: the
+                # catalog alone can agree with them and still miss a change.
+                static_signature = f"withheld:{static_signature}"
             stage["static"] = (static_view, static_plan, static_signature, list(static_warnings))
         static_view, static_plan, static_signature, static_warnings = stage["static"]
         # Looked up by the compiled definition (``SELECT *`` expanded), as
@@ -3202,11 +3207,13 @@ class MaterializedViewManager:
         return "source:" + h.hexdigest()
 
     def _called_function_types(self, spec: ViewSpec) -> str:
-        """MySQL/MariaDB: what the engine's catalog says of every function the
-        query calls, in any CTE, derived table, inlined plain view, subquery
-        or set-operation arm (an unqualified call resolves only in the
-        current database, so the declared return type is the type the call
-        has); "" when it calls none or elsewhere the server types the call."""
+        """MySQL/MariaDB: what the engine's catalog says of the result type of
+        every function the query calls where it can reach an output column's
+        type, in any CTE, derived table, inlined plain view, subquery or
+        set-operation arm (an unqualified call resolves only in the current
+        database, so the declared return type, character set and collation
+        are the call's); "" when it calls none or elsewhere the server types
+        the call."""
         if self.dialect != Dialect.MYSQL:
             return ""
         calls = query_calls(spec, self.dialect)
@@ -3214,36 +3221,39 @@ class MaterializedViewManager:
             return ""
         classes = classify_native_functions(self.conn, self.dialect, self.subdialect == EngineSubdialect.MARIADB, calls)
         return ";".join(sorted(
-            f"{c.schema or ''}.{c.name}/{c.arity}:{k.kind}:{k.return_type or ''}" for c, k in classes.items()
+            f"{c.schema or ''}.{c.name}/{c.arity}:{k.type_signature}" for c, k in classes.items()
         ))
 
-    def _with_server_result_types(self, spec: ViewSpec, cache: Optional[ProbeCache] = None) -> ViewSpec:
-        """PostgreSQL: ``spec`` with the server-reported result types of the
-        select items that call functions the static model does not know (a
-        temporary view in a savepoint; when it cannot run, the static model). It resolves the
-        call as the server does (overloads, search_path), where the catalog
-        classification only matches names and arity. MySQL/MariaDB: ``spec``
-        as is; an unqualified call resolves only in the current database, so
-        the classification's declared return type is exact, and a probe there
-        would join (and leave a metadata lock in) a transaction the caller
-        may own."""
+    def _with_server_result_types(self, spec: ViewSpec) -> Tuple[ViewSpec, bool]:
+        """PostgreSQL: ``spec`` with the server-resolved types of the select
+        items that call functions the static model cannot type (see
+        items_typed_by_calls; a prepared statement, so it runs for any checker
+        that may run the query at all). The server resolves the call
+        (overloads, search_path) where the catalog classification only matches
+        names and arity. MySQL/MariaDB: ``spec`` as is; an unqualified call
+        resolves only in the current database, so the classification's
+        declared return type is exact, and a probe there would join (and leave
+        a metadata lock in) a transaction the caller may own. Also whether the
+        server would not tell this session the types (of it or a UNION arm)."""
         if self.dialect != Dialect.POSTGRES:
-            return spec
-        additional = tuple(self._with_server_result_types(a, cache) for a in spec.additional_views)
+            return spec, False
+        arms = [self._with_server_result_types(a) for a in spec.additional_views]
+        withheld = any(w for _, w in arms)
+        additional = tuple(a for a, _ in arms)
         if additional != spec.additional_views:
             spec = replace(spec, additional_views=additional)
-        items = items_typed_by_unmodelled_calls(spec, self.dialect)
+        items = items_typed_by_calls(spec, self.dialect)
         if not items:
-            return spec
-        types = probe_result_types(self.conn, self.dialect, spec.raw_select_sql, best_effort=True, cache=cache)
-        # Only those items: every other column keeps the static model, so the
-        # signature is the same where the probe cannot run (a read-only
-        # transaction) whenever the static model and the server agree.
-        wanted = {it.alias.lower() for it in items if it.alias}
-        picked = tuple(sorted(
-            (n, ty) for n, ty in types.items() if len(items) == len(spec.select_items) or n in wanted
-        ))
-        return replace(spec, native_result_types=picked) if picked else spec
+            return spec, withheld
+        types = prepared_result_types(self.conn, spec.raw_select_sql)
+        if types is None:
+            return spec, True
+        # Only those items: every other column keeps the static model.
+        if len(types) != len(spec.select_items):
+            return spec, withheld
+        wanted = {id(it) for it in items}
+        picked = tuple(sorted((it.alias, ty) for it, ty in zip(spec.select_items, types) if id(it) in wanted and it.alias))
+        return (replace(spec, native_result_types=picked) if picked else spec), withheld
 
     def _result_types_unavailable(self, operation: str, view_name: str) -> TransactionOwnershipError:
         """The refusal of an operation that needs the engine's result types of
@@ -3302,9 +3312,9 @@ class MaterializedViewManager:
         assert not fresh.result_types_pending, f"view {fresh.view_name}: result types still pending after the probe"
         return fresh
 
-    def _installed_result_types(self, v_spec: Any, catalog: Dict[str, Dict[str, Any]]) -> Any:
-        """The result-type record of the installed view of ``v_spec``'s name
-        when it was installed from the same definition, else None."""
+    def _installed_entry(self, v_spec: Any, catalog: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The catalog entry of ``v_spec``'s name when that view was installed
+        from the same definition, else None."""
         if not isinstance(v_spec, ViewSpec):
             return None
         entry = catalog.get(self._resolve_catalog_name(v_spec.view_name, catalog))
@@ -3312,7 +3322,36 @@ class MaterializedViewManager:
             v_spec.original_select_sql or v_spec.raw_select_sql
         ):
             return None
-        return entry.get("result_types")
+        return entry
+
+    def _installed_result_types(self, v_spec: Any, catalog: Dict[str, Dict[str, Any]]) -> Any:
+        entry = self._installed_entry(v_spec, catalog)
+        return None if entry is None else entry.get("result_types")
+
+    def _types_hidden(
+        self,
+        schemas: Dict[str, TableSchema],
+        entry: Dict[str, Any],
+        plain_views: Optional[Mapping[str, str]],
+        current_schema: Optional[str],
+    ) -> bool:
+        """Whether this connection cannot tell if the installed view's column
+        types changed (native_functions.types_hidden_from_connection): a
+        mismatch of its signature is then not evidence of drift."""
+        try:
+            spec = parse_view_definition(
+                entry["view_sql"],
+                known_tables={k.lower() for k in schemas},
+                dialect=self.dialect,
+                plain_views=plain_views,
+                current_schema=current_schema,
+                schemas=schemas,
+            )
+        except Exception:  # the definition itself no longer parses
+            return False
+        return types_hidden_from_connection(
+            self.conn, self.dialect, self.subdialect == EngineSubdialect.MARIADB, spec
+        )
 
     def _stored_plan(
         self,
@@ -4907,9 +4946,12 @@ class MaterializedViewManager:
         """
         Inspects all registered views in `__matview_catalog` against the current live base
         table schemas and returns `{view_name: "ok" | "drifted" | "invalid" |
-        "backfill_incomplete" | "triggers_missing" | "triggers_disabled" |
-        "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" |
-        "partitions_changed"}`;
+        "unverifiable" | "backfill_incomplete" | "triggers_missing" |
+        "triggers_disabled" | "triggers_modified" | "triggers_out_of_order" |
+        "triggers_orphaned" | "partitions_changed"}`;
+        "unverifiable" means the view could not be compared because this
+        connection may not see a function that types its columns (see
+        `_types_hidden`): check with the registering role;
         "backfill_incomplete" (definition current, but a pk-range backfill is
         running elsewhere or was interrupted) is never "ok"; "triggers_missing"
         means maintenance triggers or helper functions recorded for the view do
@@ -4963,13 +5005,17 @@ class MaterializedViewManager:
         report: Dict[str, str] = {}
         for v_name, entry in catalog.items():
             if v_name in invalid_views:
-                report[v_name] = "invalid"
+                hidden = self._types_hidden(schemas, entry, plain_views, cur_schema)
+                report[v_name] = "unverifiable" if hidden else "invalid"
                 continue
             plan = plans_by_view[v_name]
             try:
                 sig = self._compute_signature(plan, schemas)
                 if sig != entry["signature_hash"]:
-                    report[v_name] = "drifted"
+                    if self._types_hidden(schemas, entry, plain_views, cur_schema):
+                        report[v_name] = trigger_drift.get(v_name, "unverifiable")
+                    else:
+                        report[v_name] = "drifted"
                 elif v_name in trigger_drift:
                     report[v_name] = trigger_drift[v_name]
                 elif self._is_backfill_incomplete(entry):
@@ -6058,6 +6104,19 @@ class MaterializedViewManager:
                 sig_schemas=introspected,
                 compile_=compile_,
             )
+            entry = self._installed_entry(compiled.view_spec, catalog)
+            if (
+                entry is not None
+                and (compiled.result_types_pending or self._compute_signature(compiled, schemas) != entry["signature_hash"])
+                and self._types_hidden(introspected, entry, plain_views, cur_schema)
+            ):
+                raise UnsupportedMaterializedViewError(
+                    f"diff_views: cannot compare materialized view {compiled.view_name!r}: this connection "
+                    f"may not see a function that types its columns, so a difference would not mean the view "
+                    f"changed. Run it as the registering role, or grant this one what it lacks (PostgreSQL: "
+                    f"USAGE on the function's schema; MySQL: EXECUTE on the function; MariaDB: SELECT on "
+                    f"mysql.proc and mysql.func)."
+                )
             if compiled.result_types_pending:
                 # A new or changed definition, or a changed static signature,
                 # whose types may not be read here: never NOOP, and the

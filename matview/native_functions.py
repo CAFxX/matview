@@ -26,7 +26,6 @@ consult a catalog and keeps the text-based classification.
 from __future__ import annotations
 
 import hashlib
-import re
 import uuid
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -79,6 +78,10 @@ class FunctionClass:
     kind: str  # AGGREGATE, SCALAR or UNKNOWN
     return_type: Optional[str] = None
     reason: str = ""
+    # Everything the engine's catalog says that decides the type of a call's
+    # result (MySQL/MariaDB: declared type, length, precision, scale, character
+    # set, collation, signedness); "" where there is none to read.
+    type_signature: str = ""
 
 
 def _parse(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
@@ -102,6 +105,42 @@ def _call_of(anon: sqlglot_exp.Anonymous) -> FunctionCall:
     return FunctionCall(name=str(anon.name).upper(), arity=len(anon.expressions), schema=schema)
 
 
+# Clauses of a SELECT whose expressions never decide the type of an output
+# column or of anything stored for the view: rows are filtered or ordered by
+# them, nothing is returned or kept of them. (Not HAVING: an aggregate there is
+# kept per group, typed by what it aggregates.)
+_TYPE_INERT_CLAUSES = frozenset({"where", "qualify", "order"})
+
+
+def has_fixed_result_type(node: sqlglot_exp.Expr) -> bool:
+    """True when ``node`` is read by COUNT or EXISTS (at any depth below it):
+    their result has one type, and no aggregate can be nested in them, whatever
+    the expression reads."""
+    return node.find_ancestor(sqlglot_exp.Count, sqlglot_exp.Exists) is not None
+
+
+def reaches_output_type(node: sqlglot_exp.Expr) -> bool:
+    """False when the value of ``node`` cannot decide the type (or the
+    collation) of an output column of the query it is written in: it is in the
+    WHERE, QUALIFY, ORDER BY or a JOIN ... ON of some SELECT (however deep a
+    subquery it sits in) or read by COUNT / EXISTS (has_fixed_result_type).
+    Conservative: anything else (the select list, GROUP BY, a window's
+    clauses, a set operation's ORDER BY ...) reaches it, where a call is
+    written does not say which column reads it once a derived table, CTE or
+    plain view is flattened."""
+    if has_fixed_result_type(node):
+        return False
+    child = node
+    while child.parent is not None:
+        parent = child.parent
+        if isinstance(parent, sqlglot_exp.Select) and child.arg_key in _TYPE_INERT_CLAUSES:
+            return False
+        if isinstance(parent, sqlglot_exp.Join) and child.arg_key == "on":
+            return False
+        child = parent
+    return True
+
+
 def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
     """Calls in the select list and HAVING that sqlglot does not model and
     that are not known built-in aggregates (outside window functions)."""
@@ -115,22 +154,25 @@ def query_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
     """Every call the engine resolves in the view's whole query (CTEs, derived
     tables and the plain views inlined into them, subqueries, set-operation
     arms, window functions) that sqlglot does not model and that is not a
-    known built-in. The types such a call returns type the columns that read
-    it, wherever it is written."""
+    known built-in, wherever it is written but where it cannot reach the type
+    of an output column (reaches_output_type). The types such a call returns
+    type the columns that read it."""
     sqls = [spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views)]
-    return _unmodelled_calls([_parse(sql, dialect) for sql in sqls], dialect, windowed=True)
+    return _unmodelled_calls([_parse(sql, dialect) for sql in sqls], dialect, windowed=True, typing_only=True)
 
 
 def _unmodelled_calls(
-    nodes: Sequence[Optional[sqlglot_exp.Expr]], dialect: Dialect, *, windowed: bool
+    nodes: Sequence[Optional[sqlglot_exp.Expr]], dialect: Dialect, *, windowed: bool, typing_only: bool = False
 ) -> List[FunctionCall]:
-    seen: Set[Tuple[str, str, int]] = set()
+    seen: Set[FunctionCall] = set()
     out: List[FunctionCall] = []
     for node in nodes:
         if node is None:
             continue
         for anon in node.find_all(sqlglot_exp.Anonymous):
             if not windowed and anon.find_ancestor(sqlglot_exp.Window) is not None:
+                continue
+            if has_fixed_result_type(anon) or (typing_only and not reaches_output_type(anon)):
                 continue
             call = _call_of(anon)
             name, schema = call.name, call.schema
@@ -329,6 +371,16 @@ def _classify_mysql(conn: Any, calls: Sequence[FunctionCall], is_mariadb: bool) 
             return []
 
     # Stored functions: the database of a qualified call, else the current one.
+    # information_schema.ROUTINES is what every user with EXECUTE can read and
+    # says everything about the declared result type (incl. character set and
+    # collation); MariaDB alone has the aggregate flag, in mysql.proc, which
+    # only an administrator reads.
+    routines = _try(
+        "information_schema.ROUTINES",
+        "SELECT UPPER(ROUTINE_NAME), DTD_IDENTIFIER, ROUTINE_SCHEMA, ROUTINE_SCHEMA = DATABASE(), "
+        "DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, "
+        f"CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND UPPER(ROUTINE_NAME) IN ({ph})",
+    )
     if is_mariadb:
         udfs = _try("mysql.func", f"SELECT UPPER(name), type, ret FROM mysql.func WHERE UPPER(name) IN ({ph})")
         stored = _try(
@@ -341,23 +393,23 @@ def _classify_mysql(conn: Any, calls: Sequence[FunctionCall], is_mariadb: bool) 
             "performance_schema.user_defined_functions",
             f"SELECT UPPER(UDF_NAME), UDF_TYPE, UDF_RETURN_TYPE FROM performance_schema.user_defined_functions WHERE UPPER(UDF_NAME) IN ({ph})",
         )
-        stored = _try(
-            "information_schema.ROUTINES",
-            f"SELECT UPPER(ROUTINE_NAME), 'NONE', DTD_IDENTIFIER, ROUTINE_SCHEMA, ROUTINE_SCHEMA = DATABASE() "
-            f"FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND UPPER(ROUTINE_NAME) IN ({ph})",
-        )
+        stored = [(r[0], "NONE", r[1], r[2], r[3]) for r in routines]
 
-    def _db_match(r: Tuple[Any, ...], call: FunctionCall) -> bool:
-        db = r[3].decode() if isinstance(r[3], (bytes, bytearray)) else str(r[3])
-        return db.lower() == call.schema.lower() if call.schema is not None else bool(r[4])
+    def _text(x: Any) -> str:
+        return bytes(x).decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else str(x)
+
+    def _db_match(db: Any, in_current: Any, call: FunctionCall) -> bool:
+        return _text(db).lower() == call.schema.lower() if call.schema is not None else bool(in_current)
 
     out: Dict[FunctionCall, FunctionClass] = {}
     for call in calls:
         u = [r for r in udfs if r[0] == call.name] if call.schema is None else []
-        s = [r for r in stored if r[0] == call.name and _db_match(r, call)]
+        s = [r for r in stored if r[0] == call.name and _db_match(r[3], r[4], call)]
+        r = [r for r in routines if r[0] == call.name and _db_match(r[2], r[3], call)]
+        sig = "|".join(_text(x) for x in r[0][1:2] + r[0][4:]) if r else ""
         if u:
             is_agg = str(u[0][1]).lower() == "aggregate"
-            out[call] = FunctionClass(AGGREGATE if is_agg else SCALAR)
+            out[call] = FunctionClass(AGGREGATE if is_agg else SCALAR, type_signature=f"udf:{_text(u[0][2])}")
         elif s:
             agg_flag = s[0][1]
             if isinstance(agg_flag, (bytes, bytearray)):
@@ -366,16 +418,55 @@ def _classify_mysql(conn: Any, calls: Sequence[FunctionCall], is_mariadb: bool) 
             ret = s[0][2]
             if isinstance(ret, (bytes, bytearray)):  # MariaDB mysql.proc.returns is a BLOB
                 ret = bytes(ret).decode("utf-8", "replace")
-            out[call] = FunctionClass(AGGREGATE if is_agg else SCALAR, str(ret).upper() if ret else None)
+            out[call] = FunctionClass(AGGREGATE if is_agg else SCALAR, str(ret).upper() if ret else None, type_signature=sig)
         elif unreadable:
             out[call] = FunctionClass(
-                UNCLASSIFIABLE, reason="this connection cannot read " + " and ".join(unreadable)
+                UNCLASSIFIABLE, reason="this connection cannot read " + " and ".join(unreadable), type_signature=sig
             )
         else:
             # Not a user-defined function: a built-in, and every built-in
             # aggregate of MySQL/MariaDB is modelled (known_aggregate_names).
             out[call] = FunctionClass(SCALAR)
     return out
+
+
+def types_hidden_from_connection(conn: Any, dialect: Dialect, is_mariadb: bool, spec: ViewSpec) -> bool:
+    """True when the engine shows this connection too little of a function
+    that types ``spec``'s columns to tell whether those types changed
+    (PostgreSQL: the server will not type the query; MySQL/MariaDB: an
+    unreadable function catalog, or a function it does not show to a
+    connection that may not see them all)."""
+    specs = (spec, *spec.additional_views)
+    if dialect == Dialect.POSTGRES:
+        return any(
+            items_typed_by_calls(s, dialect) and prepared_result_types(conn, s.raw_select_sql) is None for s in specs
+        )
+    if dialect != Dialect.MYSQL:
+        return False
+    calls = list(dict.fromkeys(c for s in specs for c in (*unclassified_calls(s, dialect), *query_calls(s, dialect))))
+    classes = classify(conn, dialect, is_mariadb, calls).values()
+    if any(k.kind == UNCLASSIFIABLE for k in classes):
+        return True
+    return any(not k.type_signature for k in classes) and not _mysql_sees_every_function(conn, is_mariadb)
+
+
+def _mysql_sees_every_function(conn: Any, is_mariadb: bool) -> bool:
+    """Whether a function this connection's catalogs do not show does not
+    exist: MariaDB, ``mysql.proc`` is readable; MySQL, the account holds
+    global SELECT or SHOW_ROUTINE (a privilege held through a role is not
+    seen: False)."""
+    sql = (
+        "SELECT 1 FROM mysql.proc LIMIT 1"
+        if is_mariadb
+        else "SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE IN ('SELECT', 'SHOW_ROUTINE') "
+        "AND GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', "
+        "QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1))) LIMIT 1"
+    )
+    try:
+        rows = _rows(conn, sql)
+    except Exception:
+        return False
+    return is_mariadb or bool(rows)
 
 
 def mark_native_aggregates(spec: ViewSpec, dialect: Dialect) -> ViewSpec:
@@ -482,16 +573,28 @@ def items_with_unmodelled_calls(spec: ViewSpec, dialect: Dialect) -> List[Select
     return out
 
 
-def items_typed_by_unmodelled_calls(spec: ViewSpec, dialect: Dialect) -> List[SelectItem]:
-    """The select items whose type a call sqlglot does not model may decide:
-    the items that contain such a call and, when the query calls one anywhere
-    else (a CTE, a derived table or a plain view inlined into one, a set
-    operation's other arm, WHERE), every item: which output column reads
-    which inner call is the server's to say, not the static model's."""
+def items_typed_by_calls(spec: ViewSpec, dialect: Dialect) -> List[SelectItem]:
+    """The select items whose type a call the static model cannot type may
+    decide: a call sqlglot does not model, or one of a modelled built-in's name
+    that the engine resolves to a user function (``spec.unclassified_functions``),
+    written anywhere but where it cannot reach an output type
+    (reaches_output_type). The items that contain such a call and, when the
+    query calls one anywhere else (a CTE, a derived table or a plain view
+    inlined into one, a set operation's other arm), every item: which output
+    column reads which inner call is the server's to say, not the static
+    model's."""
     tree = _parse(spec.raw_select_sql, dialect)
     if tree is None:
         return []
-    calls = list(tree.find_all(sqlglot_exp.Anonymous))
+    shadowed = {n for n, _ in spec.unclassified_functions}
+
+    def typing(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Func]:
+        return [
+            f for f in node.find_all(sqlglot_exp.Func)
+            if (isinstance(f, sqlglot_exp.Anonymous) or _func_names(f) & shadowed) and reaches_output_type(f)
+        ]
+
+    calls = typing(tree)
     if not calls:
         return []
     top = tree if isinstance(tree, sqlglot_exp.Select) else None
@@ -503,7 +606,12 @@ def items_typed_by_unmodelled_calls(spec: ViewSpec, dialect: Dialect) -> List[Se
 
     if not all(in_select_list(c) for c in calls):
         return list(spec.select_items)
-    return items_with_unmodelled_calls(spec, dialect)
+    out: List[SelectItem] = []
+    for it in spec.select_items:
+        node = _parse(it.raw_expr, dialect)
+        if node is not None and typing(node):
+            out.append(it)
+    return out
 
 
 def query_has_unmodelled_call(spec: ViewSpec, dialect: Dialect) -> bool:
@@ -609,12 +717,6 @@ def catalog_set_returning_functions(conn: Any, spec: ViewSpec) -> Tuple[str, ...
         return ()
     classes = _classify_postgres(conn, calls)
     return tuple(sorted({c.name for c, k in classes.items() if k.kind == SET_RETURNING}))
-
-
-def probe_result_types(conn: Any, dialect: Dialect, select_sql: str) -> Dict[str, str]:
-    """Output column -> native type of ``select_sql``, asked from the server
-    without reading data; {} when the probe fails (the caller keeps the
-    static inference). The probe leaves no object behind."""
 
 
 def probe_view_result_types(conn: Any, dialect: Dialect, spec: ViewSpec, cache: Optional[ProbeCache] = None) -> ViewSpec:
@@ -726,6 +828,7 @@ def result_types_record(spec: Any, static_signature: Optional[str] = None) -> Di
 # not available (55), operator intervention such as a statement timeout or a
 # cancel (57), system error (58), internal error (XX).
 _PG_ENVIRONMENT_ERROR_CLASSES = frozenset({"08", "40", "53", "55", "57", "58", "XX"})
+_PG_INSUFFICIENT_PRIVILEGE = "42501"
 
 
 def _probe_items_separately(conn: Any, dialect: Dialect, select_sql: str) -> List[Tuple[str, Optional[str]]]:
@@ -748,16 +851,45 @@ def _probe_items_separately(conn: Any, dialect: Dialect, select_sql: str) -> Lis
     return out if any(t is not None for _, t in out) else []
 
 
-def probe_result_types(
-    conn: Any, dialect: Dialect, select_sql: str, *, best_effort: bool = False, cache: Optional[ProbeCache] = None
-) -> Dict[str, str]:
-    """Output column (lower case) -> native type of ``select_sql``; see
-    probe_ordered_result_types."""
-    return {
-        n.lower(): t
-        for n, t in probe_ordered_result_types(conn, dialect, select_sql, best_effort=best_effort, cache=cache)
-        if t is not None
-    }
+def prepared_result_types(conn: Any, select_sql: str) -> Optional[List[str]]:
+    """PostgreSQL: the type name of every output column of ``select_sql`` in
+    output order, as the server resolves the query (overloads, search_path),
+    read from a prepared statement. It writes nothing, so unlike the probe
+    that stores the types (probe_ordered_result_types) it runs in a read-only
+    transaction and for a role without the TEMPORARY privilege: whatever the
+    checker may run, it types the calls the same way. Type names only (no
+    typmod, collation or domain unwrapping): they feed the static signature,
+    never a stored column. None when the server will not tell this session (a
+    privilege such as USAGE on a function's schema, or a transient state such
+    as a lock timeout); [] when it rejects the query itself."""
+    name = f"__matview_prep_{uuid.uuid4().hex[:12]}"
+    body = select_sql.strip().rstrip(";")
+    # The server's report decides whether a transaction is open, not the
+    # driver's (see _pg_catalog_read).
+    savepoint = not bool(getattr(conn, "autocommit", False)) and dbapi_transaction_state(conn) is not False
+    cur = conn.cursor()
+    try:
+        if savepoint:
+            cur.execute(f"SAVEPOINT {name}")
+        try:
+            cur.execute(f"PREPARE {name} AS {body}")
+            try:
+                cur.execute("SELECT result_types::text[] FROM pg_catalog.pg_prepared_statements WHERE name = %s", (name,))
+                row = cur.fetchone()
+            finally:
+                cur.execute(f"DEALLOCATE {name}")
+            return [str(t) for t in row[0]] if row and row[0] is not None else []
+        except Exception as exc:
+            if savepoint:
+                cur.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            code = str(getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "")
+            withheld = code == _PG_INSUFFICIENT_PRIVILEGE or code[:2] in _PG_ENVIRONMENT_ERROR_CLASSES
+            return None if withheld else []
+        finally:
+            if savepoint:
+                cur.execute(f"RELEASE SAVEPOINT {name}")
+    finally:
+        cur.close()
 
 
 # MySQL/MariaDB session variables that change a result's type (GROUP_CONCAT
@@ -775,26 +907,22 @@ ProbeCache = Dict[str, List[Tuple[str, Optional[str]]]]
 
 
 def probe_ordered_result_types(
-    conn: Any, dialect: Dialect, select_sql: str, *, best_effort: bool = False, cache: Optional[ProbeCache] = None
+    conn: Any, dialect: Dialect, select_sql: str, *, cache: Optional[ProbeCache] = None
 ) -> List[Tuple[str, Optional[str]]]:
     """(output column name, native type or None) of ``select_sql`` in output
     order, asked from the server without reading data; [] when the probe
     fails (the caller keeps the static inference). The probe leaves no
     object behind and restores any session variable it changes.
-    ``best_effort``: a PostgreSQL probe the server cannot run now also
-    gives [] instead of a refusal (the static signature's input, see
-    MaterializedViewManager._with_server_result_types)."""
+    """
     if cache is not None and select_sql in cache:
         return cache[select_sql]
-    answer = _probe_ordered_result_types(conn, dialect, select_sql, best_effort=best_effort)
+    answer = _probe_ordered_result_types(conn, dialect, select_sql)
     if cache is not None and answer:
         cache[select_sql] = answer
     return answer
 
 
-def _probe_ordered_result_types(
-    conn: Any, dialect: Dialect, select_sql: str, *, best_effort: bool
-) -> List[Tuple[str, Optional[str]]]:
+def _probe_ordered_result_types(conn: Any, dialect: Dialect, select_sql: str) -> List[Tuple[str, Optional[str]]]:
     name = f"__matview_probe_{uuid.uuid4().hex[:12]}"
     body = select_sql.strip().rstrip(";")
     try:
@@ -858,7 +986,7 @@ def _probe_ordered_result_types(
                             f"PostgreSQL does not allow pseudo-type columns in tables or views. "
                             f"Cast the expression to a named composite type or to TEXT."
                         ) from exc
-                    if not best_effort and str(pgcode or "")[:2] in _PG_ENVIRONMENT_ERROR_CLASSES:
+                    if str(pgcode or "")[:2] in _PG_ENVIRONMENT_ERROR_CLASSES:
                         # The query itself may be fine: the server could not
                         # run the probe now (a lock or statement timeout, a
                         # cancel, resources), and typing it statically would
@@ -1044,27 +1172,35 @@ def _mysql_type_from_metadata(desc: Sequence[Any], field: Any) -> Optional[str]:
     return None
 
 
+def _func_names(f: sqlglot_exp.Func) -> Set[str]:
+    """The names a modelled function call (not an Anonymous one) can be written
+    with (a user function of that name may shadow it)."""
+    if isinstance(f, sqlglot_exp.Anonymous):
+        return set()
+    return {n.upper() for n in (*type(f).sql_names(), f.key)}
+
+
 def _modelled_function_names(spec: ViewSpec, dialect: Dialect) -> Set[str]:
     """Names of the functions sqlglot models (Func nodes other than
-    Anonymous) in the select list and HAVING, as the dialect spells them."""
+    Anonymous) in the select list and HAVING, and, wherever else the query
+    writes one that can reach the type of an output column (a CTE, a derived
+    table, a plain view inlined into one, a set operation's arm), as the
+    dialect spells them."""
     exprs = [it.raw_expr for it in spec.select_items]
     if spec.having_clause:
         exprs.append(spec.having_clause)
-    sg_d = _sqlglot_dialect(dialect)
     out: Set[str] = set()
     for raw in exprs:
         node = _parse(raw, dialect)
-        if node is None:
-            continue
-        for f in node.find_all(sqlglot_exp.Func):
-            if isinstance(f, sqlglot_exp.Anonymous):
-                continue
-            head = f.sql(dialect=sg_d).split("(", 1)[0].strip().upper()
-            if head and re.fullmatch(r"[A-Z_][A-Z0-9_]*", head):
-                out.add(head)
-            key = getattr(f, "key", "")
-            if key:
-                out.add(str(key).upper())
+        if node is not None:
+            for f in node.find_all(sqlglot_exp.Func):
+                out |= _func_names(f)
+    for sql in (spec.raw_select_sql, *(a.raw_select_sql for a in spec.additional_views)):
+        node = _parse(sql, dialect)
+        if node is not None:
+            for f in node.find_all(sqlglot_exp.Func):
+                if reaches_output_type(f):
+                    out |= _func_names(f)
     return out
 
 
@@ -1135,14 +1271,7 @@ def _all_pg_modelled_function_names(spec: ViewSpec) -> Set[str]:
         return _modelled_function_names(spec, Dialect.POSTGRES)
     out: Set[str] = set()
     for f in node.find_all(sqlglot_exp.Func):
-        if isinstance(f, sqlglot_exp.Anonymous):
-            continue
-        head = f.sql(dialect="postgres").split("(", 1)[0].strip().upper()
-        if head and re.fullmatch(r"[A-Z_][A-Z0-9_]*", head):
-            out.add(head)
-        key = getattr(f, "key", "")
-        if key:
-            out.add(str(key).upper())
+        out |= _func_names(f)
     return out
 
 

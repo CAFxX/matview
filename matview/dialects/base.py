@@ -5379,7 +5379,7 @@ class DialectBaseMixin(MixinHost):
         inferred = self._infer_expr_storage_type_or_none_base(item)
         if inferred is None or self._server_result_storage_type(item) is not None:
             # A server-reported type already carries the result's collation
-            # (probe_result_types appends a non-default one): inferring it
+            # (probe_ordered_result_types appends a non-default one): inferring it
             # again from the SQL text cannot add to it, and fails on exactly
             # the expressions the server had to type.
             return inferred
@@ -5388,7 +5388,7 @@ class DialectBaseMixin(MixinHost):
     def _native_output_storage_type(self, item: SelectItem) -> Optional[str]:
         """The type the engine itself reports for this output column of the
         original query (``ViewSpec.native_result_types``, read from the server
-        at registration: matview.native_functions.probe_result_types), or None
+        at registration: matview.native_functions.probe_ordered_result_types), or None
         when the item is not an output column of the probed query or nothing
         was probed (offline compilation, SQLite). The server's type is the live
         view's result type by definition (length, precision, collation

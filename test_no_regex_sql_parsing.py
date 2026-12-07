@@ -461,10 +461,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/manager.py', '_definition_digest', 're'): (1, SQL, ''),
     ('matview/manager.py', '_stored_select_sql', 're'): (2, SQL, ''),
     # matview/native_functions.py
-    ('matview/native_functions.py', '_all_pg_modelled_function_names', 're'): (1, SQL, ''),
-    ('matview/native_functions.py', '_all_pg_modelled_function_names', 'str'): (1, SQL, ''),
-    ('matview/native_functions.py', '_modelled_function_names', 're'): (1, SQL, ''),
-    ('matview/native_functions.py', '_modelled_function_names', 'str'): (1, SQL, ''),
     # matview/planner.py
     ('matview/planner.py', 'PlannerMixin._build_all_index_ddls', 'str'): (1, NON_SQL, 'object-name prefix check on an index name, not SQL text'),
 }
