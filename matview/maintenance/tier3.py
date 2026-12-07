@@ -108,6 +108,7 @@ class Tier3Mixin(MixinHost):
                     f"CREATE VIEW __t3_set_b_{bi} AS {b_clean}",
                     known_tables=known_t,
                     dialect=self.dialect,
+                    _strict_command=False,
                 )
                 if len(bs.select_items) == 1 and bs.select_items[0].raw_expr.strip() == "*":
                     exp_items: List[SelectItem] = []

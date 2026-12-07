@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import functools
+import logging
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import sqlglot
@@ -212,7 +214,25 @@ def _tokenize_sql(
     sg_read = _sqlglot_dialect(read)
 
     def _tokenize(text: str) -> List[Any]:
-        return sqlglot.tokenize(text, read=sg_read) if commands else _command_free_tokenize(text, sg_read)
+        if not commands:
+            return _command_free_tokenize(text, sg_read)
+        toks = sqlglot.tokenize(text, read=sg_read)
+        # In SQLite/MySQL/PostgreSQL, command keywords like REPLACE or SHOW at
+        # the start of an expression fragment (e.g. `replace(name, 'a', 'b')`
+        # or `replace /* c */ (name, 'a', 'b')`) trigger sqlglot's COMMAND
+        # lexer, swallowing the remainder into a fake STRING token whose start
+        # and end point to the same character. When that happens and the next
+        # non-comment token is `(`, re-tokenize without COMMAND mode.
+        cmd_types = sqlglot.Dialect.get_or_raise(sg_read).tokenizer_class.COMMANDS
+        for idx in range(len(toks) - 1):
+            if (
+                toks[idx].token_type in cmd_types
+                and toks[idx + 1].token_type == SQLGlotTokenType.STRING
+            ):
+                cf_toks = _command_free_tokenize(text, sg_read)
+                if idx + 1 < len(cf_toks) and cf_toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN:
+                    return cf_toks
+        return toks
 
     try:
         tokens: Optional[List[Any]] = _tokenize(sql)
@@ -340,9 +360,57 @@ class SQLSelectAST:
     sqlglot_ast: Optional[sqlglot_exp.Expr] = None
 
 
+@functools.lru_cache(maxsize=16)
+def _command_keywords_for_dialect(sg_d: str) -> FrozenSet[str]:
+    """Single-word keywords that trigger sqlglot's COMMAND lexer in dialect ``sg_d``."""
+    tok_cls = sqlglot.Dialect.get_or_raise(sg_d).tokenizer_class
+    return frozenset(k.upper() for k, v in tok_cls.KEYWORDS.items() if v in tok_cls.COMMANDS and " " not in k)
+
+
+def _try_parse_as_select_expr(sql: str, sg_d: str) -> Optional[sqlglot_exp.Expr]:
+    """Parse ``sql`` in expression position via ``SELECT <sql>``; returns the
+    detached expression AST when it parses cleanly as a single non-Command
+    expression with no trailing SELECT clauses, else None."""
+    try:
+        wrapped = sqlglot.parse_one(f"SELECT {sql}", read=sg_d)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if (
+        isinstance(wrapped, sqlglot_exp.Select)
+        and len(wrapped.expressions) == 1
+        and wrapped.find(sqlglot_exp.Command) is None
+        and all(not v for k, v in wrapped.args.items() if k != "expressions")
+        and not isinstance(wrapped.expressions[0], sqlglot_exp.Aliases)
+    ):
+        expr = wrapped.expressions[0]
+        expr.parent = None
+        return expr
+    return None
+
+
 def parse_sql_ast(sql: str, dialect: Dialect = Dialect.SQLITE) -> sqlglot_exp.Expr:
     """Parses a SQL expression or statement into a `sqlglot.exp.Expr` AST."""
-    return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
+    sg_d = _sqlglot_dialect(dialect)
+    # Fast-path expressions headed by a dialect COMMAND keyword followed by `(`
+    # (e.g. `replace(name, 'a', 'b')` on SQLite/MySQL) into expression mode
+    # before sqlglot logs an "unsupported syntax / Command" fallback warning.
+    stripped = sql.lstrip()
+    if stripped and "(" in stripped:
+        cf_toks = _command_free_tokenize(stripped, sg_d)
+        if (
+            len(cf_toks) >= 2
+            and cf_toks[1].token_type == SQLGlotTokenType.L_PAREN
+            and cf_toks[0].text.upper() in _command_keywords_for_dialect(sg_d)
+        ):
+            expr = _try_parse_as_select_expr(sql, sg_d)
+            if expr is not None:
+                return expr
+    node = sqlglot.parse_one(sql, read=sg_d)
+    if isinstance(node, sqlglot_exp.Command):
+        expr = _try_parse_as_select_expr(sql, sg_d)
+        if expr is not None:
+            return expr
+    return node
 
 
 def tokenize_sql(
@@ -3832,6 +3900,36 @@ def inline_plain_views(
     return inlined_sql, tuple(sorted(used_views.items(), key=lambda kv: kv[0].lower()))
 
 
+def _parse_sql_ast_strict_view(sql: str, dialect: Dialect) -> sqlglot_exp.Expr:
+    """Parse view DDL/query SQL and refuse any sqlglot Command fallback or
+    parser 'unsupported syntax' warning (SEM-D6)."""
+    warnings_seen: List[str] = []
+
+    class _WarnCapture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                msg = record.getMessage()
+                low = msg.lower()
+                if "unsupported" in low or "command" in low:
+                    warnings_seen.append(msg)
+
+    sg_logger = logging.getLogger("sqlglot")
+    cap = _WarnCapture()
+    sg_logger.addHandler(cap)
+    try:
+        node = parse_sql_ast(sql, dialect=dialect)
+    finally:
+        sg_logger.removeHandler(cap)
+
+    if node.find(sqlglot_exp.Command) is not None or warnings_seen:
+        detail = warnings_seen[0] if warnings_seen else "fell back to an unparsed Command"
+        raise UnsupportedMaterializedViewError(
+            f"View definition contains SQL syntax that the parser could not analyze "
+            f"({detail}): {sql!r}"
+        )
+    return node
+
+
 def _parse_single_create_view_stmt(
     stmt_sql: str,
     known_tables: Optional[Set[str]] = None,
@@ -3840,11 +3938,17 @@ def _parse_single_create_view_stmt(
     plain_views: Optional[Mapping[str, str]] = None,
     current_schema: Optional[str] = None,
     schemas: Optional[Mapping[str, TableSchema]] = None,
+    *,
+    _strict_command: bool = True,
 ) -> ViewSpec:
     """Parses a single `CREATE VIEW ... AS SELECT ...` statement into a `ViewSpec` using `sqlglot.parse_one`."""
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
     try:
-        create_ast = parse_sql_ast(clean, dialect=dialect)
+        create_ast = (
+            _parse_sql_ast_strict_view(clean, dialect=dialect)
+            if _strict_command
+            else parse_sql_ast(clean, dialect=dialect)
+        )
     except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"Invalid CREATE VIEW syntax: {stmt_sql!r}") from exc
 
@@ -3859,6 +3963,18 @@ def _parse_single_create_view_stmt(
     query_ast = create_ast.expression
     if not isinstance(query_ast, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
         raise ValueError(f"View body must start with SELECT or WITH: {stmt_sql!r}")
+
+    for sel in query_ast.find_all(sqlglot_exp.Select):
+        if not sel.expressions:
+            raise UnsupportedMaterializedViewError(
+                f"View SELECT has an empty projection list (likely unparsed syntax such as a "
+                f"keyword-named function call): {stmt_sql!r}"
+            )
+        if any(isinstance(expr, sqlglot_exp.Aliases) for expr in sel.expressions):
+            raise UnsupportedMaterializedViewError(
+                f"View SELECT contains unsupported or unparsed expression syntax "
+                f"(such as a keyword-named function call): {stmt_sql!r}"
+            )
 
     sg_d = _sqlglot_dialect(dialect)
     as_tok = _find_top_level_token(clean, (SQLGlotTokenType.ALIAS,), dialect=dialect)
@@ -3878,7 +3994,7 @@ def _parse_single_create_view_stmt(
         if ref_plain_views:
             original_select = raw_select
             raw_select = inlined_select
-            query_ast = parse_sql_ast(raw_select, dialect=dialect)
+            query_ast = _parse_sql_ast_strict_view(raw_select, dialect=dialect)
 
     cte_names, main_select_body, has_cte = _extract_cte_names_and_strip_with(raw_select, dialect=dialect)
 
@@ -4141,7 +4257,7 @@ def _parse_view_definitions(
         if not stmts:
             raise ValueError(f"Invalid CREATE VIEW syntax: {item!r}")
         for st in stmts:
-            st_ast = parse_sql_ast(st, dialect=dialect)
+            st_ast = _parse_sql_ast_strict_view(st, dialect=dialect)
             if isinstance(st_ast, sqlglot_exp.Create) and (st_ast.kind or "").upper() == "VIEW":
                 initial_specs.append(
                     _parse_single_create_view_stmt(

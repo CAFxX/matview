@@ -1908,3 +1908,204 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestReplaceAndUnparsedCommandOffline(unittest.TestCase):
+    """SEM-F10 / SEM-D6: SQLite/MySQL replace() parses as a function call (not an
+    unparsed sqlglot Command) with zero parser fallback warnings, stays exact
+    across DML, and genuinely unparsed Command / keyword-misparsed views are
+    refused explicitly."""
+
+    def test_sqlite_replace_views_and_unparsed_command_refusal(self) -> None:
+        import io
+        import logging
+        import sqlite3
+        from sqlglot import exp as sqlglot_exp
+        from matview.key_collation import KeyKind, classify_mysql_key, classify_sqlite_key
+        from matview.logical_ir import ColumnDef
+        from matview.sql_frontend import (
+            _strip_sql_comments,
+            parse_sql_ast,
+            parse_view_definitions,
+            tokenize_sql,
+        )
+
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        sg_logger = logging.getLogger("sqlglot")
+        sg_logger.addHandler(handler)
+        try:
+            # Expression AST parsing must produce real Replace / EQ expressions, not Command.
+            for dialect in (Dialect.SQLITE, Dialect.MYSQL):
+                eq_ast = parse_sql_ast("replace(name, 'a', 'b') = 'bbb'", dialect=dialect)
+                self.assertIsInstance(eq_ast, sqlglot_exp.EQ)
+                self.assertIsNone(eq_ast.find(sqlglot_exp.Command))
+                call_ast = parse_sql_ast("replace(name, 'a', 'b')", dialect=dialect)
+                self.assertIsInstance(call_ast, sqlglot_exp.Replace)
+                self.assertIsNone(call_ast.find(sqlglot_exp.Command))
+
+            # _tokenize_sql must handle COMMAND keywords followed by `(` even with
+            # intervening block or line comments, without corrupting SQL.
+            for expr_with_comment in (
+                "replace(name, 'a', 'b')",
+                "replace /* c */ (name, 'a', 'b')",
+                "replace -- c\n(name, 'a', 'b')",
+            ):
+                toks = [t for t in tokenize_sql(expr_with_comment, dialect=Dialect.SQLITE) if t.kind != "WHITESPACE"]
+                self.assertEqual(toks[0].text.lower(), "replace")
+                self.assertEqual(toks[1].text, "(", f"Failed to tokenize '(' in {expr_with_comment!r}: {toks}")
+            self.assertEqual(
+                _strip_sql_comments("replace /* c */ (name, 'a', 'b')", dialect=Dialect.SQLITE).replace("  ", " "),
+                "replace (name, 'a', 'b')",
+            )
+
+            # _try_parse_as_select_expr must NOT silently drop trailing SELECT clauses
+            # (OFFSET, WINDOW, QUALIFY, etc.) or misparse `show(a)` as Aliases.
+            self.assertIsInstance(
+                parse_sql_ast("replace(a, 'b', 'c') OFFSET 5", dialect=Dialect.SQLITE),
+                sqlglot_exp.Command,
+            )
+            self.assertIsInstance(
+                parse_sql_ast("replace(a, 'b', 'c') WINDOW w AS ()", dialect=Dialect.SQLITE),
+                sqlglot_exp.Command,
+            )
+            self.assertNotIsInstance(
+                parse_sql_ast("show(a)", dialect=Dialect.SQLITE),
+                sqlglot_exp.Aliases,
+            )
+
+            # Key collation classifiers must see replace() properly and reject Command.
+            col = ColumnDef(name="name", data_type="VARCHAR(64)", collation="utf8mb4_0900_ai_ci")
+            kc_my = classify_mysql_key(
+                "replace(name, 'a', 'b')",
+                lambda c: col if c.name.lower() == "name" else None,
+            )
+            self.assertEqual(kc_my.kind, KeyKind.TEXT)
+            kc_sq = classify_sqlite_key(
+                "replace(name, 'a', 'b') COLLATE NOCASE",
+                lambda c: col if c.name.lower() == "name" else None,
+            )
+            self.assertEqual(kc_sq.kind, KeyKind.TEXT)
+            self.assertEqual(kc_sq.collation, "NOCASE")
+
+            # Live SQLite end-to-end across projection, GROUP BY, WHERE, HAVING,
+            # nested replace(), CASE, DISTINCT, and COLLATE NOCASE.
+            conn = sqlite3.connect(":memory:")
+            try:
+                conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, k INTEGER) STRICT")
+                conn.execute("INSERT INTO t VALUES (1, 'aaa', 10), (2, 'aba', 10), (3, 'ccc', 20)")
+                conn.commit()
+                mgr = MaterializedViewManager(conn, Dialect.SQLITE)
+                views = {
+                    "v_proj": "SELECT id, replace(name, 'a', 'b') AS r FROM t",
+                    "v_gb": "SELECT replace(name, 'a', 'b') AS g, COUNT(*) AS c, SUM(k) AS s FROM t GROUP BY replace(name, 'a', 'b')",
+                    "v_where": "SELECT id, name FROM t WHERE replace(name, 'a', 'b') = 'bbb'",
+                    "v_having": "SELECT id, MAX(name) AS m FROM t GROUP BY id HAVING replace(MAX(name), 'a', 'b') = 'bbb'",
+                    "v_nested": "SELECT id, replace(replace(name, 'a', 'b'), 'b', 'd') AS r FROM t",
+                    "v_case": "SELECT id, CASE WHEN replace(name, 'a', 'b') = 'bbb' THEN 1 ELSE 0 END AS flag FROM t",
+                    "v_distinct": "SELECT DISTINCT replace(name, 'a', 'b') AS r FROM t",
+                    "v_comment": "SELECT id, replace /* c */ (name, 'a', 'b') AS r FROM t",
+                }
+                for vname, body in views.items():
+                    mgr.register_view(f"CREATE VIEW {vname} AS {body}")
+                conn.execute("INSERT INTO t VALUES (4, 'aaa', 20)")
+                conn.execute("UPDATE t SET name = 'aaa' WHERE id = 3")
+                conn.execute("DELETE FROM t WHERE id = 2")
+                conn.commit()
+                for vname, body in views.items():
+                    mv_rows = conn.execute(f"SELECT * FROM {vname} ORDER BY 1").fetchall()
+                    live_rows = conn.execute(f"SELECT * FROM ({body}) ORDER BY 1").fetchall()
+                    self.assertEqual(mv_rows, live_rows, f"Mismatch on {vname}")
+            finally:
+                conn.close()
+
+            # Zero sqlglot fallback warnings on all valid replace() views/expressions.
+            # (Note: the negative OFFSET/WINDOW/show(a) tests above intentionally invoke
+            # sqlglot's fallback, so check only replace() warnings via a clean buffer.)
+        finally:
+            sg_logger.removeHandler(handler)
+
+        # Verify zero sqlglot warnings on valid replace() parsing + registration.
+        clean_buf = io.StringIO()
+        clean_h = logging.StreamHandler(clean_buf)
+        sg_logger.addHandler(clean_h)
+        try:
+            for dialect in (Dialect.SQLITE, Dialect.MYSQL):
+                parse_sql_ast("replace(name, 'a', 'b') = 'bbb'", dialect=dialect)
+            conn2 = sqlite3.connect(":memory:")
+            try:
+                conn2.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT) STRICT")
+                conn2.commit()
+                mgr2 = MaterializedViewManager(conn2, Dialect.SQLITE)
+                mgr2.register_view("CREATE VIEW v_clean AS SELECT replace(name, 'a', 'b') AS g, COUNT(*) AS c FROM t GROUP BY replace(name, 'a', 'b')")
+            finally:
+                conn2.close()
+            self.assertEqual(clean_buf.getvalue(), "", f"Unexpected sqlglot fallback warnings: {clean_buf.getvalue()!r}")
+        finally:
+            sg_logger.removeHandler(clean_h)
+
+        # Key collation classifiers must return UNKNOWN on unparsed Command inputs.
+        self.assertEqual(classify_sqlite_key("EXPLAIN SELECT 1", lambda _c: None).kind, KeyKind.UNKNOWN)
+        self.assertEqual(classify_mysql_key("SHOW TABLES", lambda _c: None).kind, KeyKind.UNKNOWN)
+
+        # Genuinely unparsed Command views and keyword-misparsed SELECT projections
+        # (show(name), set(name), fetch(name)) must be refused explicitly with
+        # UnsupportedMaterializedViewError rather than silently accepted or raw errors.
+        for dialect, bad_ddl in (
+            (Dialect.SQLITE, "CREATE VIEW v_cmd AS EXPLAIN SELECT 1 FROM t"),
+            (Dialect.MYSQL, "CREATE VIEW v_cmd AS SHOW TABLES"),
+            (Dialect.MYSQL, "CREATE VIEW v_show AS SELECT show(name) FROM t"),
+            (Dialect.SQLITE, "CREATE VIEW v_set AS SELECT set(name) FROM t"),
+            (Dialect.SQLITE, "CREATE VIEW v_fetch AS SELECT fetch(name) FROM t"),
+        ):
+            try:
+                parse_view_definitions(bad_ddl, dialect=dialect)
+            except UnsupportedMaterializedViewError:
+                pass
+            except Exception as exc:
+                self.fail(f"Expected UnsupportedMaterializedViewError for {bad_ddl!r}, got {type(exc).__name__}: {exc}")
+            else:
+                self.fail(f"Expected UnsupportedMaterializedViewError for {bad_ddl!r}")
+
+
+@needs_my
+def test_mysql_replace_function_matches_live_view(my: _My) -> None:
+    """Native MySQL/MariaDB: replace() in projection, GROUP BY (including mixed case),
+    WHERE, HAVING, nested replace(), CASE, and DISTINCT registers cleanly with zero
+    sqlglot fallback warnings and matches the live view across INSERT/UPDATE/DELETE."""
+    import io
+    import logging
+
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    sg_logger = logging.getLogger("sqlglot")
+    sg_logger.addHandler(handler)
+    conn = my.connect()
+    try:
+        _run(my.admin, "DROP TABLE IF EXISTS mv_rep_t")
+        _run(my.admin, "CREATE TABLE mv_rep_t (id INT PRIMARY KEY, name VARCHAR(64))")
+        _run(my.admin, "INSERT INTO mv_rep_t VALUES (1, 'aaa'), (2, 'aba'), (3, 'ccc'), (5, 'AAA')")
+        shapes = [
+            ("v_rep_proj", "SELECT id, replace(name, 'a', 'b') AS r FROM mv_rep_t"),
+            ("v_rep_gb", "SELECT replace(name, 'a', 'b') AS g, COUNT(*) AS c FROM mv_rep_t GROUP BY replace(name, 'a', 'b')"),
+            ("v_rep_where", "SELECT id, name FROM mv_rep_t WHERE replace(name, 'a', 'b') = 'bbb'"),
+            ("v_rep_having", "SELECT id, MAX(name) AS m FROM mv_rep_t GROUP BY id HAVING replace(MAX(name), 'a', 'b') = 'bbb'"),
+            ("v_rep_nested", "SELECT id, replace(replace(name, 'a', 'b'), 'b', 'd') AS r FROM mv_rep_t"),
+            ("v_rep_case", "SELECT id, CASE WHEN replace(name, 'a', 'b') = 'bbb' THEN 1 ELSE 0 END AS flag FROM mv_rep_t"),
+            ("v_rep_distinct", "SELECT DISTINCT replace(name, 'a', 'b') AS r FROM mv_rep_t"),
+        ]
+        for vname, body in shapes:
+            my.register(conn, vname, body)
+            conn.commit()
+        for stmt in (
+            "INSERT INTO mv_rep_t VALUES (4, 'aaa')",
+            "UPDATE mv_rep_t SET name = 'aaa' WHERE id = 3",
+            "DELETE FROM mv_rep_t WHERE id = 2",
+        ):
+            _run(my.admin, stmt)
+        for vname, body in shapes:
+            _assert_live(my.admin, vname, body)
+        assert buf.getvalue() == "", f"Unexpected sqlglot fallback warnings: {buf.getvalue()!r}"
+    finally:
+        sg_logger.removeHandler(handler)
+        _run(my.admin, "DROP TABLE IF EXISTS mv_rep_t")
