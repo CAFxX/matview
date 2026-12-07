@@ -1489,6 +1489,90 @@ def test_pg_random_nestings_are_refused_or_match_the_view(pg: _Pg) -> None:
     _write_and_compare(pg, registered)
 
 
+@needs_pg
+def test_pg_guc_output_settings_float_bytea_xml_native(pg: _Pg) -> None:
+    """SEM-F1: float/real/bytea/point/xml text & JSON renderings are refused on
+    live PG 18, while deterministic projections and encode(b, 'hex') stay exact
+    across diverging writer/reader extra_float_digits and bytea_output."""
+    from matview.manager import UnsupportedMaterializedViewError
+
+    admin = pg.connect(autocommit=True)
+    _run(
+        admin,
+        "CREATE TABLE mv_env.guc_t ("
+        "  id INT PRIMARY KEY, n NUMERIC(10, 4), f DOUBLE PRECISION, "
+        "  r REAL, b BYTEA, pt POINT, x XML"
+        ")",
+    )
+    _run(
+        admin,
+        "CREATE TABLE mv_env.guc_safe (id INT PRIMARY KEY, n NUMERIC(10, 4), s TEXT)",
+    )
+    _run(
+        admin,
+        "INSERT INTO mv_env.guc_t VALUES "
+        "(1, 0.3333, 1.0/3.0, (1.0/3.0)::real, '\\xdeadbeef'::bytea, point(1.0/3.0, 2.0/3.0), '<a/>'::xml)",
+    )
+    _run(admin, "INSERT INTO mv_env.guc_safe VALUES (1, 0.3333, 'ok')")
+
+    for idx, sel in enumerate(
+        (
+            "SELECT id, f::text AS e FROM guc_t",
+            "SELECT id, r::text AS e FROM guc_t",
+            "SELECT id, b::text AS e FROM guc_t",
+            "SELECT id, pt::text AS e FROM guc_t",
+            "SELECT id, x::text AS e FROM guc_t",
+            "SELECT id, to_jsonb(f)::jsonb AS e FROM guc_t",
+            "SELECT id, to_jsonb(b)::jsonb AS e FROM guc_t",
+            "SELECT id, to_jsonb(x)::jsonb AS e FROM guc_t",
+            "SELECT id FROM guc_t WHERE b::text = '\\xdeadbeef'",
+        )
+    ):
+        conn = pg.connect(path="mv_env")
+        try:
+            with pytest.raises(UnsupportedMaterializedViewError):
+                pg.register(conn, f"guc_bad_{idx}", sel)
+        finally:
+            conn.rollback()
+
+    # Deterministic alternatives must register and match the live view even when
+    # writer and reader have completely different extra_float_digits / bytea_output.
+    v_det_sql = (
+        "SELECT id, f, r, b, encode(b, 'hex') AS b_hex, n::text AS n_txt "
+        "FROM guc_t"
+    )
+    v_safe_sql = (
+        "SELECT id, n::text AS n_txt, to_jsonb(n)::jsonb AS n_jb, to_jsonb(s)::jsonb AS s_jb "
+        "FROM guc_safe"
+    )
+    conn = pg.connect(path="mv_env")
+    pg.register(conn, "guc_det", v_det_sql)
+    pg.register(conn, "guc_safe_v", v_safe_sql)
+    conn.commit()
+
+    writer = pg.connect(path="mv_env")
+    _run(writer, "SET extra_float_digits = 0")
+    _run(writer, "SET bytea_output = 'escape'")
+    _run(
+        writer,
+        "INSERT INTO mv_env.guc_t VALUES "
+        "(2, 0.6667, 2.0/3.0, (2.0/3.0)::real, '\\x010203ff'::bytea, point(2.0/3.0, 1.0/7.0), '<b/>'::xml)",
+    )
+    _run(writer, "INSERT INTO mv_env.guc_safe VALUES (2, 0.6667, 'two')")
+    writer.commit()
+
+    reader = pg.connect(path="mv_env")
+    _run(reader, "SET extra_float_digits = 1")
+    _run(reader, "SET bytea_output = 'hex'")
+    for vname, live_sql in (
+        ("mv_env.guc_det", v_det_sql),
+        ("mv_env.guc_safe_v", v_safe_sql),
+    ):
+        mv_rows = _run(reader, f"SELECT * FROM {vname} ORDER BY id")
+        live_rows = _run(reader, f"SELECT * FROM ({live_sql}) AS q ORDER BY id")
+        assert mv_rows == live_rows, (vname, mv_rows, live_rows)
+
+
 # --- MySQL / MariaDB -------------------------------------------------------------
 
 MY_SHAPES = {

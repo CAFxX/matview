@@ -46,8 +46,22 @@ _PgRelCols = Optional[List[str]]
 _PgScopeStack = List[Tuple[Dict[str, _PgRelCols], Dict[str, bool]]]
 
 
-_PG_SESSION_TEXT_SCALARS = frozenset({"TIMESTAMPTZ", "TIMESTAMP", "DATE", "INTERVAL", "MONEY", "REG"})
-_PG_SESSION_JSON_SCALARS = frozenset({"TIMESTAMPTZ", "INTERVAL", "MONEY"})
+# Allowlist of PostgreSQL scalar types whose text output function is
+# independent of session GUCs (TimeZone, DateStyle, IntervalStyle,
+# extra_float_digits, bytea_output, lc_monetary, xmloption, search_path).
+# Any type outside this allowlist (TIMESTAMPTZ, TIMESTAMP, DATE, INTERVAL,
+# MONEY, FLOAT/REAL, BYTEA, GEOM, XML, REG, unknown/custom OTHER types) is
+# treated as session-dependent when formatted as text (SEM-F1 / SEM-D1).
+_PG_GUC_INDEPENDENT_TEXT_SCALARS = frozenset({
+    "INT", "NUMERIC", "STRING", "STRING_LIT", "BOOL", "NULL", "PG_TYPEOF_REG",
+    "UUID", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "OID", "JSON", "JSONB",
+})
+# In to_json/to_jsonb, PostgreSQL formats DATE/TIMESTAMP/TIME/TIMETZ in fixed
+# ISO-8601 (independent of DateStyle), while TIMESTAMPTZ, INTERVAL, MONEY,
+# FLOAT/REAL, BYTEA, GEOM, XML, REG, and unknown types still depend on GUCs.
+_PG_GUC_INDEPENDENT_JSON_SCALARS = _PG_GUC_INDEPENDENT_TEXT_SCALARS | frozenset({
+    "DATE", "TIMESTAMP", "TIME", "TIMETZ",
+})
 _PG_STABLE_STRING_PARSE_TARGETS = frozenset({
     "TIMESTAMPTZ", "TIMESTAMP", "DATE", "TIME", "TIMETZ", "INTERVAL", "MONEY", "XML", "REG",
 })
@@ -55,9 +69,46 @@ _PG_REG_TYPES = frozenset({
     "REGCLASS", "REGTYPE", "REGPROC", "REGPROCEDURE", "REGOPER", "REGOPERATOR",
     "REGCONFIG", "REGDICTIONARY", "REGNAMESPACE", "REGROLE", "REGCOLLATION",
 })
-_PG_NUMERIC_TYPES = frozenset({
+_PG_INT_TYPES = frozenset({
     "SMALLINT", "INT2", "INT", "INT4", "INTEGER", "BIGINT", "INT8",
-    "NUMERIC", "DECIMAL", "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8",
+    "SMALLSERIAL", "SERIAL", "BIGSERIAL",
+})
+_PG_NUMERIC_TYPES = frozenset({
+    "NUMERIC", "DECIMAL",
+})
+_PG_EXACT_NUMERIC_TAGS = frozenset({"INT", "NUMERIC"})
+_PG_FLOAT_TYPES = frozenset({
+    "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8", "FLOAT",
+})
+_PG_GEOM_TYPES = frozenset({
+    "POINT", "LINE", "LSEG", "BOX", "PATH", "POLYGON", "CIRCLE",
+})
+_PG_SAFE_OTHER_SCALAR_TYPES = frozenset({
+    "UUID", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "OID",
+})
+_PG_FLOAT_ONLY_FUNCS = frozenset({
+    "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
+    "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
+    "SIND", "COSD", "TAND", "ASIND", "ACOSD", "ATAND", "ATAN2D",
+    "COT", "COTD", "CBRT", "DEGREES", "RADIANS", "PI", "LOG10",
+    "GAMMA", "LGAMMA", "ERF", "ERFC", "RANDOM_NORMAL",
+    "CUME_DIST", "PERCENT_RANK",
+    "AREA", "DIAMETER", "HEIGHT", "WIDTH", "RADIUS",
+    "CORR", "COVAR_POP", "COVAR_SAMP",
+    "REGR_AVGX", "REGR_AVGY", "REGR_INTERCEPT", "REGR_R2",
+    "REGR_SLOPE", "REGR_SXX", "REGR_SXY", "REGR_SYY",
+})
+_PG_BYTEA_RETURN_FUNCS = frozenset({
+    "DECODE", "CONVERT", "CONVERT_TO", "SHA224", "SHA256", "SHA384", "SHA512",
+    "SET_BYTE", "SET_BIT", "BYTEA",
+})
+_PG_GEOM_RETURN_FUNCS = frozenset({
+    "POINT", "LINE", "LSEG", "BOX", "PATH", "POLYGON", "CIRCLE",
+    "CENTER", "POPEN", "PCLOSE", "BOUND_BOX",
+})
+_PG_XML_RETURN_FUNCS = frozenset({
+    "XMLCONCAT", "XMLCOMMENT", "XMLPI", "XMLROOT",
+    "XMLELEMENT", "XMLFOREST", "XMLAGG", "XMLPARSE",
 })
 _PG_STRING_TYPES = frozenset({
     "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR", "NAME", "CITEXT",
@@ -66,11 +117,17 @@ _PG_RANGE_ELEMS: Dict[str, str] = {
     "TSTZRANGE": "TIMESTAMPTZ",
     "TSRANGE": "TIMESTAMP",
     "DATERANGE": "DATE",
+    "INT4RANGE": "INT",
+    "INT8RANGE": "INT",
+    "NUMRANGE": "NUMERIC",
 }
 _PG_MULTIRANGE_ELEMS: Dict[str, str] = {
     "TSTZMULTIRANGE": "TIMESTAMPTZ",
     "TSMULTIRANGE": "TIMESTAMP",
     "DATEMULTIRANGE": "DATE",
+    "INT4MULTIRANGE": "INT",
+    "INT8MULTIRANGE": "INT",
+    "NUMMULTIRANGE": "NUMERIC",
 }
 _PG_JSON_SERIALIZE_FUNCS = frozenset({
     "TO_JSON", "TO_JSONB",
@@ -78,9 +135,20 @@ _PG_JSON_SERIALIZE_FUNCS = frozenset({
     "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY",
     "ROW_TO_JSON", "ARRAY_TO_JSON",
     "JSON_AGG", "JSONB_AGG",
+    "JSON_AGG_STRICT", "JSONB_AGG_STRICT",
     "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG",
+    "JSON_OBJECT_AGG_STRICT", "JSONB_OBJECT_AGG_STRICT",
+    "JSON_OBJECT_AGG_UNIQUE", "JSONB_OBJECT_AGG_UNIQUE",
+    "JSON_OBJECT_AGG_UNIQUE_STRICT", "JSONB_OBJECT_AGG_UNIQUE_STRICT",
     "JSON_OBJECT", "JSON_ARRAY", "JSON_SCALAR",
     "JSON_OBJECTAGG", "JSON_ARRAYAGG",
+})
+_PG_JSON_KV_BUILD_FUNCS = frozenset({"JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT"})
+_PG_JSON_KV_AGG_FUNCS = frozenset({
+    "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG",
+    "JSON_OBJECT_AGG_STRICT", "JSONB_OBJECT_AGG_STRICT",
+    "JSON_OBJECT_AGG_UNIQUE", "JSONB_OBJECT_AGG_UNIQUE",
+    "JSON_OBJECT_AGG_UNIQUE_STRICT", "JSONB_OBJECT_AGG_UNIQUE_STRICT",
 })
 _PG_ALWAYS_SESSION_OR_VOLATILE_FUNCS = frozenset({
     "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP", "TIMEOFDAY",
@@ -158,8 +226,16 @@ def _pg_normalize_type_str(dt_str: Optional[str]) -> Optional[str]:
         base = "MONEY"
     elif up_no_mod in _PG_STRING_TYPES:
         base = "STRING"
+    elif up_no_mod in _PG_INT_TYPES:
+        base = "INT"
     elif up_no_mod in _PG_NUMERIC_TYPES:
         base = "NUMERIC"
+    elif up_no_mod in _PG_FLOAT_TYPES:
+        base = "FLOAT"
+    elif up_no_mod in _PG_GEOM_TYPES:
+        base = "GEOM"
+    elif up_no_mod in _PG_SAFE_OTHER_SCALAR_TYPES:
+        base = "BIT" if up_no_mod in ("VARBIT", "BIT VARYING") else up_no_mod
     elif up_no_mod in ("BOOL", "BOOLEAN"):
         base = "BOOL"
     elif up_no_mod == "BYTEA":
@@ -197,16 +273,22 @@ def _pg_normalize_datatype_node(dt_node: Any) -> Optional[str]:
 def _pg_type_has_session_output(t: Optional[str], *, for_json: bool = False) -> bool:
     if not t:
         return False
-    scalars = _PG_SESSION_JSON_SCALARS if for_json else _PG_SESSION_TEXT_SCALARS
-    if t in scalars:
-        return True
-    for prefix in ("ARRAY:", "RANGE:", "MULTIRANGE:"):
+    safe_scalars = _PG_GUC_INDEPENDENT_JSON_SCALARS if for_json else _PG_GUC_INDEPENDENT_TEXT_SCALARS
+    if t in safe_scalars:
+        return False
+    if t.startswith("ARRAY:"):
+        return _pg_type_has_session_output(t[len("ARRAY:"):], for_json=for_json)
+    # PostgreSQL to_json/to_jsonb serializes ranges/multiranges via range_out /
+    # multirange_out (text output, which depends on DateStyle for DATE/TIMESTAMP).
+    for prefix in ("RANGE:", "MULTIRANGE:"):
         if t.startswith(prefix):
-            return _pg_type_has_session_output(t[len(prefix):], for_json=for_json)
+            return _pg_type_has_session_output(t[len(prefix):], for_json=False)
     if t.startswith("ROW:"):
         parts = t[4:].split(",") if t[4:] else []
+        if not parts:
+            return True
         return any(_pg_type_has_session_output(p, for_json=for_json) for p in parts)
-    return False
+    return True
 
 
 def _pg_is_safe_temporal_literal(lit_text: str, dst_type: str) -> bool:
@@ -237,8 +319,11 @@ def _pg_common_expr_type(types: Sequence[Optional[str]]) -> Optional[str]:
     concrete = [t for t in types if t and t != "NULL"]
     if not concrete:
         return None
-    normalized = ["STRING" if t == "STRING_LIT" else t for t in concrete]
-    unique = set(normalized)
+    # In PostgreSQL, untyped string literals (unknown) yield to any typed branch.
+    typed = [t for t in concrete if t != "STRING_LIT"]
+    if not typed:
+        return "STRING"
+    unique = set(typed)
     if len(unique) == 1:
         return next(iter(unique))
     if "TIMESTAMPTZ" in unique:
@@ -247,9 +332,18 @@ def _pg_common_expr_type(types: Sequence[Optional[str]]) -> Optional[str]:
         return "TIMESTAMP"
     if "TIMETZ" in unique:
         return "TIMETZ"
-    if unique <= {"NUMERIC"}:
+    if "FLOAT" in unique and unique <= {"INT", "NUMERIC", "FLOAT"}:
+        return "FLOAT"
+    if "NUMERIC" in unique and unique <= {"INT", "NUMERIC"}:
         return "NUMERIC"
-    return normalized[0]
+    if unique <= {"INT"}:
+        return "INT"
+    # If branches have heterogeneous types, prefer any session-dependent type
+    # so downstream output formatting checks fail closed.
+    for t in typed:
+        if _pg_type_has_session_output(t, for_json=False):
+            return t
+    return typed[0]
 
 
 
@@ -961,6 +1055,68 @@ class PostgresDialectMixin(MixinHost):
                 cols_list.append((ckey, _pg_normalize_type_str(c_def.data_type)))
             base_table_cols[t_low] = cols_list
 
+        # Distinguish unqualified DATE_PART(...) (returns double precision in PG)
+        # from EXTRACT(... FROM ...) (returns numeric in PG 14+, double precision
+        # in PG <= 13), since sqlglot parses both into exp.Extract.
+        pg_extract_is_numeric = self.engine_version.at_least((14, 0, 0))
+        extract_is_date_part: Dict[int, bool] = {}
+
+        def _collect_extracts_in_sql_order(n: Any, out: List[sqlglot_exp.Extract]) -> None:
+            if not isinstance(n, sqlglot_exp.Expr):
+                return
+            if isinstance(n, sqlglot_exp.Extract):
+                out.append(n)
+            if isinstance(n, sqlglot_exp.Select):
+                # Visit WITH clause before SELECT expressions to match SQL source order.
+                ordered_keys = (
+                    "with_", "distinct", "expressions", "from_", "joins", "laterals",
+                    "where", "group", "having", "windows", "qualify", "order", "limit", "offset",
+                )
+                seen_k: Set[str] = set()
+                for k in ordered_keys:
+                    seen_k.add(k)
+                    v = n.args.get(k)
+                    if isinstance(v, sqlglot_exp.Expr):
+                        _collect_extracts_in_sql_order(v, out)
+                    elif isinstance(v, list):
+                        for item in v:
+                            _collect_extracts_in_sql_order(item, out)
+                for k, v in n.args.items():
+                    if k in seen_k:
+                        continue
+                    if isinstance(v, sqlglot_exp.Expr):
+                        _collect_extracts_in_sql_order(v, out)
+                    elif isinstance(v, list):
+                        for item in v:
+                            _collect_extracts_in_sql_order(item, out)
+                return
+            for v in n.args.values():
+                if isinstance(v, sqlglot_exp.Expr):
+                    _collect_extracts_in_sql_order(v, out)
+                elif isinstance(v, list):
+                    for item in v:
+                        _collect_extracts_in_sql_order(item, out)
+
+        extract_nodes: List[sqlglot_exp.Extract] = []
+        _collect_extracts_in_sql_order(q_ast, extract_nodes)
+        if extract_nodes:
+            toks = [
+                tok for tok in tokenize_sql(raw_q, dialect=self.dialect)
+                if tok.text.strip() and not tok.text.startswith("--") and not tok.text.startswith("/*")
+            ]
+            dp_flags: List[bool] = []
+            for ti, tok in enumerate(toks):
+                low_t = tok.text.lower()
+                if low_t not in ("date_part", "extract"):
+                    continue
+                if ti > 0 and toks[ti - 1].text == ".":
+                    continue
+                if ti + 1 < len(toks) and toks[ti + 1].text == "(":
+                    dp_flags.append(low_t == "date_part")
+            for idx_e, ex_node in enumerate(extract_nodes):
+                if idx_e < len(dp_flags):
+                    extract_is_date_part[id(ex_node)] = dp_flags[idx_e]
+
         def _refuse(expr_node: Any, reason: str, hint: str = "") -> None:
             sql_snippet = (
                 expr_node.sql(dialect="postgres")
@@ -1045,8 +1201,10 @@ class PostgresDialectMixin(MixinHost):
             if dst_type == "STRING" and _pg_type_has_session_output(src_type, for_json=False):
                 _refuse(
                     cast_node,
-                    f"formatting {src_type} as text depends on session TimeZone/DateStyle/IntervalStyle/lc_monetary/search_path",
-                    "Project the typed column directly or format deterministically without session-dependent casts.",
+                    f"formatting {src_type} as text depends on session output settings "
+                    f"(TimeZone/DateStyle/IntervalStyle/extra_float_digits/bytea_output/lc_monetary/xmloption/search_path)",
+                    "Project the typed column directly or format deterministically (e.g. encode(b, 'hex') for bytea, "
+                    "CAST(x AS NUMERIC) for exact decimals).",
                 )
             # 3. Session-dependent input parsing (STRING -> temporal/money/xml/reg*).
             if src_type == "STRING_LIT" and dst_type in _PG_STABLE_STRING_PARSE_TARGETS:
@@ -1064,7 +1222,9 @@ class PostgresDialectMixin(MixinHost):
                     "Store the parsed value in a typed base-table column.",
                 )
             # 4. Numeric <-> MONEY casts depend on lc_monetary.
-            if (src_type == "NUMERIC" and dst_type == "MONEY") or (src_type == "MONEY" and dst_type == "NUMERIC"):
+            if (src_type in ("INT", "NUMERIC", "FLOAT") and dst_type == "MONEY") or (
+                src_type == "MONEY" and dst_type in ("INT", "NUMERIC", "FLOAT")
+            ):
                 _refuse(
                     cast_node,
                     f"casting between {src_type} and {dst_type} depends on session lc_monetary",
@@ -1172,11 +1332,29 @@ class PostgresDialectMixin(MixinHost):
             if isinstance(node, sqlglot_exp.Subquery):
                 sub_cols = _walk_query(node.this, scope_stack, cte_types, depth + 1)
                 return sub_cols[0][1] if len(sub_cols) == 1 else None
+            if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation, sqlglot_exp.Values)):
+                sub_cols = _walk_query(node, scope_stack, cte_types, depth + 1)
+                return sub_cols[0][1] if len(sub_cols) == 1 else None
+            if isinstance(node, sqlglot_exp.Variadic):
+                vt = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                if vt and vt.startswith("ARRAY:"):
+                    return vt[len("ARRAY:"):]
+                return vt
             if isinstance(node, sqlglot_exp.Exists):
                 _walk_query(node.this, scope_stack, cte_types, depth + 1)
                 return "BOOL"
             if isinstance(node, sqlglot_exp.Literal):
-                return "STRING_LIT" if node.is_string else "NUMERIC"
+                if node.is_string:
+                    return "STRING_LIT"
+                lit_s = str(node.this or "")
+                if "." in lit_s or "e" in lit_s or "E" in lit_s:
+                    return "NUMERIC"
+                try:
+                    if abs(int(lit_s)) > 9223372036854775807:
+                        return "NUMERIC"
+                except ValueError:
+                    return "NUMERIC"
+                return "INT"
             if isinstance(node, sqlglot_exp.Null):
                 return "NULL"
             if isinstance(node, sqlglot_exp.Boolean):
@@ -1289,7 +1467,11 @@ class PostgresDialectMixin(MixinHost):
                         "EXTRACT/DATE_PART on TIMESTAMPTZ is STABLE and depends on session TimeZone",
                         "Convert with an explicit timezone first, e.g. EXTRACT(... FROM ts AT TIME ZONE 'UTC').",
                     )
-                return "NUMERIC"
+                return (
+                    "FLOAT"
+                    if (extract_is_date_part.get(id(node), False) or not pg_extract_is_numeric)
+                    else "NUMERIC"
+                )
             if isinstance(node, sqlglot_exp.TimeToStr):
                 _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
                 _eval_expr(node.args.get("format"), scope_stack, cte_types, select_aliases, depth + 1)
@@ -1344,8 +1526,8 @@ class PostgresDialectMixin(MixinHost):
                     if lt in ("TIMESTAMPTZ", "TIMESTAMP", "TIME") and rt == lt:
                         return "INTERVAL"
                     if lt == "DATE" and rt == "DATE":
-                        return "NUMERIC"
-                    if lt == "DATE" and rt == "NUMERIC":
+                        return "INT"
+                    if lt == "DATE" and rt in _PG_EXACT_NUMERIC_TAGS:
                         return "DATE"
                     if lt in ("DATE", "TIMESTAMP") and rt == "INTERVAL":
                         return "TIMESTAMP"
@@ -1353,8 +1535,14 @@ class PostgresDialectMixin(MixinHost):
                         return lt
                     if lt == "INTERVAL" and rt == "INTERVAL":
                         return "INTERVAL"
+                    if lt == "FLOAT" or rt == "FLOAT":
+                        return "FLOAT"
+                    if lt in _PG_EXACT_NUMERIC_TAGS and rt in _PG_EXACT_NUMERIC_TAGS:
+                        return "NUMERIC" if "NUMERIC" in (lt, rt) else "INT"
                     return lt if lt == rt else None
-                if (lt == "DATE" and rt == "NUMERIC") or (lt == "NUMERIC" and rt == "DATE"):
+                if (lt == "DATE" and rt in _PG_EXACT_NUMERIC_TAGS) or (
+                    lt in _PG_EXACT_NUMERIC_TAGS and rt == "DATE"
+                ):
                     return "DATE"
                 if (lt == "DATE" and rt == "TIME") or (lt == "TIME" and rt == "DATE"):
                     return "TIMESTAMP"
@@ -1370,20 +1558,193 @@ class PostgresDialectMixin(MixinHost):
                     return rt
                 if lt == "INTERVAL" and rt == "INTERVAL":
                     return "INTERVAL"
+                if lt == "FLOAT" or rt == "FLOAT":
+                    return "FLOAT"
+                if lt in _PG_EXACT_NUMERIC_TAGS and rt in _PG_EXACT_NUMERIC_TAGS:
+                    return "NUMERIC" if "NUMERIC" in (lt, rt) else "INT"
                 return lt if lt == rt else None
+            if isinstance(node, (sqlglot_exp.Mul, sqlglot_exp.Div, sqlglot_exp.Mod)):
+                lt = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                rt = _eval_expr(node.expression, scope_stack, cte_types, select_aliases, depth + 1)
+                if lt == "FLOAT" or rt == "FLOAT":
+                    return "FLOAT"
+                if lt in _PG_EXACT_NUMERIC_TAGS and rt in _PG_EXACT_NUMERIC_TAGS:
+                    return "NUMERIC" if "NUMERIC" in (lt, rt) else "INT"
+                return lt if lt == rt else None
+            if isinstance(node, (sqlglot_exp.Neg, sqlglot_exp.Pos, sqlglot_exp.Abs)):
+                return _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+            if isinstance(node, sqlglot_exp.Sum):
+                arg_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                return arg_t if arg_t in ("FLOAT", "INTERVAL", "MONEY") else "NUMERIC"
+            if isinstance(
+                node,
+                (
+                    sqlglot_exp.Avg,
+                    sqlglot_exp.Stddev,
+                    sqlglot_exp.StddevPop,
+                    sqlglot_exp.StddevSamp,
+                    sqlglot_exp.Variance,
+                    sqlglot_exp.VariancePop,
+                ),
+            ):
+                arg_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                return "FLOAT" if arg_t == "FLOAT" else "NUMERIC"
+            if isinstance(
+                node,
+                (
+                    sqlglot_exp.Corr,
+                    sqlglot_exp.CovarPop,
+                    sqlglot_exp.CovarSamp,
+                    sqlglot_exp.RegrAvgx,
+                    sqlglot_exp.RegrAvgy,
+                    sqlglot_exp.RegrIntercept,
+                    sqlglot_exp.RegrR2,
+                    sqlglot_exp.RegrSlope,
+                    sqlglot_exp.RegrSxx,
+                    sqlglot_exp.RegrSxy,
+                    sqlglot_exp.RegrSyy,
+                    sqlglot_exp.CumeDist,
+                    sqlglot_exp.PercentRank,
+                    sqlglot_exp.Sin,
+                    sqlglot_exp.Cos,
+                    sqlglot_exp.Tan,
+                    sqlglot_exp.Asin,
+                    sqlglot_exp.Acos,
+                    sqlglot_exp.Atan,
+                    sqlglot_exp.Atan2,
+                    sqlglot_exp.Sinh,
+                    sqlglot_exp.Cosh,
+                    sqlglot_exp.Tanh,
+                    sqlglot_exp.Asinh,
+                    sqlglot_exp.Acosh,
+                    sqlglot_exp.Atanh,
+                    sqlglot_exp.Cbrt,
+                    sqlglot_exp.Pi,
+                    sqlglot_exp.Degrees,
+                    sqlglot_exp.Radians,
+                    sqlglot_exp.Cot,
+                ),
+            ):
+                for child_val in node.args.values():
+                    if isinstance(child_val, sqlglot_exp.Expr):
+                        _eval_expr(child_val, scope_stack, cte_types, select_aliases, depth + 1)
+                    elif isinstance(child_val, list):
+                        for ch_item in child_val:
+                            if isinstance(ch_item, sqlglot_exp.Expr):
+                                _eval_expr(ch_item, scope_stack, cte_types, select_aliases, depth + 1)
+                return "FLOAT"
+            if isinstance(node, (sqlglot_exp.Sqrt, sqlglot_exp.Pow, sqlglot_exp.Exp, sqlglot_exp.Ln, sqlglot_exp.Log)):
+                m_args: List[Optional[str]] = []
+                if node.this is not None:
+                    m_args.append(_eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1))
+                if node.expression is not None:
+                    m_args.append(_eval_expr(node.expression, scope_stack, cte_types, select_aliases, depth + 1))
+                for e in node.expressions or ():
+                    m_args.append(_eval_expr(e, scope_stack, cte_types, select_aliases, depth + 1))
+                # In PostgreSQL, sqrt/power/exp/ln/log have (double precision) and (numeric)
+                # overloads: FLOAT wins; if any arg is NUMERIC (and none FLOAT), NUMERIC wins;
+                # all-INT args promote to double precision.
+                if any(t == "FLOAT" for t in m_args):
+                    return "FLOAT"
+                if any(t == "NUMERIC" for t in m_args):
+                    return "NUMERIC"
+                return "FLOAT"
+            if isinstance(
+                node,
+                (
+                    sqlglot_exp.Round,
+                    sqlglot_exp.Ceil,
+                    sqlglot_exp.Floor,
+                    sqlglot_exp.Trunc,
+                    sqlglot_exp.Sign,
+                ),
+            ):
+                base_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                has_prec = False
+                if node.expression is not None:
+                    _eval_expr(node.expression, scope_stack, cte_types, select_aliases, depth + 1)
+                    has_prec = True
+                if node.args.get("decimals") is not None:
+                    _eval_expr(node.args.get("decimals"), scope_stack, cte_types, select_aliases, depth + 1)
+                    has_prec = True
+                if base_t == "FLOAT":
+                    return "FLOAT"
+                if base_t == "INT":
+                    return "NUMERIC" if (has_prec and isinstance(node, (sqlglot_exp.Round, sqlglot_exp.Trunc))) else "FLOAT"
+                if base_t == "NUMERIC":
+                    return "NUMERIC"
+                return "OTHER"
+            if isinstance(node, (sqlglot_exp.SHA2Digest, sqlglot_exp.Convert, sqlglot_exp.ConvertToCharset)):
+                for child_val in node.args.values():
+                    if isinstance(child_val, sqlglot_exp.Expr):
+                        _eval_expr(child_val, scope_stack, cte_types, select_aliases, depth + 1)
+                return "BYTEA"
+            if isinstance(node, sqlglot_exp.XMLElement):
+                xml_arg_types: List[Optional[str]] = []
+                for k, child_val in node.args.items():
+                    if k == "name":
+                        continue
+                    if isinstance(child_val, sqlglot_exp.Expr):
+                        xml_arg_types.append(_eval_expr(child_val, scope_stack, cte_types, select_aliases, depth + 1))
+                    elif isinstance(child_val, list):
+                        for ch_item in child_val:
+                            if isinstance(ch_item, sqlglot_exp.Expr):
+                                xml_arg_types.append(_eval_expr(ch_item, scope_stack, cte_types, select_aliases, depth + 1))
+                if any(
+                    t != "XML" and _pg_type_has_session_output(t, for_json=False)
+                    for t in xml_arg_types
+                ):
+                    _refuse(
+                        node,
+                        "XMLELEMENT formats scalar arguments using session output settings "
+                        "(extra_float_digits/xmlbinary/TimeZone/DateStyle/IntervalStyle/lc_monetary)",
+                    )
+                return "XML"
+            if isinstance(node, sqlglot_exp.Overlay):
+                base_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                for k, child_val in node.args.items():
+                    if k == "this":
+                        continue
+                    if isinstance(child_val, sqlglot_exp.Expr):
+                        _eval_expr(child_val, scope_stack, cte_types, select_aliases, depth + 1)
+                return "BYTEA" if base_t == "BYTEA" else "STRING"
+            if isinstance(node, sqlglot_exp.Decode):
+                _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                if node.args.get("charset") is not None:
+                    _eval_expr(node.args.get("charset"), scope_stack, cte_types, select_aliases, depth + 1)
+                return "BYTEA"
+            if isinstance(node, sqlglot_exp.Encode):
+                _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                if node.args.get("charset") is not None:
+                    _eval_expr(node.args.get("charset"), scope_stack, cte_types, select_aliases, depth + 1)
+                return "STRING"
+            if isinstance(node, sqlglot_exp.GroupConcat):
+                base_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                if node.args.get("separator") is not None:
+                    _eval_expr(node.args.get("separator"), scope_stack, cte_types, select_aliases, depth + 1)
+                return "BYTEA" if base_t == "BYTEA" else "STRING"
             if isinstance(node, sqlglot_exp.DPipe):
                 lt = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
                 rt = _eval_expr(node.expression, scope_stack, cte_types, select_aliases, depth + 1)
+                if (lt == "BYTEA" and rt in ("BYTEA", "STRING_LIT")) or (
+                    rt == "BYTEA" and lt in ("BYTEA", "STRING_LIT")
+                ):
+                    return "BYTEA"
                 is_array_op = (
                     (lt is not None and lt.startswith("ARRAY:") and rt not in ("STRING", "STRING_LIT"))
                     or (rt is not None and rt.startswith("ARRAY:") and lt not in ("STRING", "STRING_LIT"))
                 )
                 if is_array_op:
-                    return lt if (lt and lt.startswith("ARRAY:")) else rt
+                    elems = [
+                        (t[len("ARRAY:"):] if (t and t.startswith("ARRAY:")) else t)
+                        for t in (lt, rt)
+                    ]
+                    merged = _pg_common_expr_type(elems)
+                    return f"ARRAY:{merged}" if merged else "ARRAY:OTHER"
                 if _pg_type_has_session_output(lt, for_json=False) or _pg_type_has_session_output(rt, for_json=False):
                     _refuse(
                         node,
-                        "concatenating temporal/money values with || implicitly formats them using session settings",
+                        "concatenating session-dependent values with || implicitly formats them using session output settings",
                     )
                 return "STRING"
             if isinstance(node, (sqlglot_exp.Concat, sqlglot_exp.ConcatWs, sqlglot_exp.Format)):
@@ -1399,7 +1760,8 @@ class PostgresDialectMixin(MixinHost):
                 if any(_pg_type_has_session_output(t, for_json=False) for t in check_types):
                     _refuse(
                         node,
-                        "string formatting function formats temporal/money values using session settings",
+                        "string formatting function formats values using session output settings "
+                        "(TimeZone/DateStyle/IntervalStyle/extra_float_digits/bytea_output/lc_monetary/xmloption/search_path)",
                     )
                 return "STRING"
             if isinstance(node, sqlglot_exp.Chr):
@@ -1421,14 +1783,24 @@ class PostgresDialectMixin(MixinHost):
                 if _pg_type_has_session_output(arr_t, for_json=False):
                     _refuse(
                         node,
-                        "ARRAY_TO_STRING formats temporal/money/reg elements using session settings",
+                        "ARRAY_TO_STRING formats elements using session output settings",
                     )
                 return "STRING"
+            if isinstance(node, (sqlglot_exp.Trim, sqlglot_exp.Substring)):
+                first_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                for k, child_val in node.args.items():
+                    if k == "this":
+                        continue
+                    if isinstance(child_val, sqlglot_exp.Expr):
+                        _eval_expr(child_val, scope_stack, cte_types, select_aliases, depth + 1)
+                    elif isinstance(child_val, list):
+                        for ch_item in child_val:
+                            if isinstance(ch_item, sqlglot_exp.Expr):
+                                _eval_expr(ch_item, scope_stack, cte_types, select_aliases, depth + 1)
+                return "BYTEA" if first_t == "BYTEA" else "STRING"
             if isinstance(
                 node,
                 (
-                    sqlglot_exp.Trim,
-                    sqlglot_exp.Substring,
                     sqlglot_exp.Replace,
                     sqlglot_exp.Left,
                     sqlglot_exp.Right,
@@ -1454,9 +1826,9 @@ class PostgresDialectMixin(MixinHost):
                 arr_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
                 elem_t = _eval_expr(node.expression, scope_stack, cte_types, select_aliases, depth + 1)
                 _check_no_mixed_tz([arr_t, elem_t], node)
-                if arr_t and arr_t.startswith("ARRAY:"):
-                    return arr_t
-                return f"ARRAY:{elem_t}" if elem_t else "ARRAY:OTHER"
+                arr_elem = arr_t[len("ARRAY:"):] if (arr_t and arr_t.startswith("ARRAY:")) else arr_t
+                merged = _pg_common_expr_type([arr_elem, elem_t])
+                return f"ARRAY:{merged}" if merged else "ARRAY:OTHER"
             if isinstance(node, sqlglot_exp.ArrayConcat):
                 parts_t: List[Optional[str]] = [
                     _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
@@ -1464,12 +1836,20 @@ class PostgresDialectMixin(MixinHost):
                 for e in node.expressions or ():
                     parts_t.append(_eval_expr(e, scope_stack, cte_types, select_aliases, depth + 1))
                 _check_no_mixed_tz(parts_t, node)
-                for pt in parts_t:
-                    if pt and pt.startswith("ARRAY:"):
-                        return pt
-                return "ARRAY:OTHER"
+                elem_parts = [
+                    (pt[len("ARRAY:"):] if (pt and pt.startswith("ARRAY:")) else pt)
+                    for pt in parts_t
+                ]
+                merged = _pg_common_expr_type(elem_parts)
+                return f"ARRAY:{merged}" if merged else "ARRAY:OTHER"
             if isinstance(node, sqlglot_exp.JSONKeyValue):
-                _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                key_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                if _pg_type_has_session_output(key_t, for_json=False):
+                    _refuse(
+                        node,
+                        "JSON object key formatting depends on session output settings "
+                        "(TimeZone/DateStyle/IntervalStyle/extra_float_digits/bytea_output/lc_monetary/xmloption)",
+                    )
                 return _eval_expr(node.expression, scope_stack, cte_types, select_aliases, depth + 1)
             if isinstance(
                 node,
@@ -1481,9 +1861,17 @@ class PostgresDialectMixin(MixinHost):
                     sqlglot_exp.JSONArray,
                 ),
             ):
-                j_args: List[Any] = []
-                if node.this is not None:
-                    j_args.append(node.this)
+                if isinstance(node, (sqlglot_exp.JSONObjectAgg, sqlglot_exp.JSONBObjectAgg)) and node.this is not None:
+                    key_t = _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)
+                    if _pg_type_has_session_output(key_t, for_json=False):
+                        _refuse(
+                            node,
+                            "JSON object key formatting depends on session output settings "
+                            "(TimeZone/DateStyle/IntervalStyle/extra_float_digits/bytea_output/lc_monetary/xmloption)",
+                        )
+                    j_args: List[Any] = []
+                else:
+                    j_args = [node.this] if node.this is not None else []
                 if node.expression is not None:
                     j_args.append(node.expression)
                 j_args.extend(node.expressions or ())
@@ -1494,7 +1882,8 @@ class PostgresDialectMixin(MixinHost):
                 if any(_pg_type_has_session_output(t, for_json=True) for t in j_types):
                     _refuse(
                         node,
-                        "JSON serialization of TIMESTAMPTZ/INTERVAL/MONEY depends on session TimeZone/IntervalStyle/lc_monetary",
+                        "JSON serialization of session-dependent types depends on session output settings "
+                        "(TimeZone/IntervalStyle/extra_float_digits/bytea_output/lc_monetary/xmloption)",
                     )
                 return "JSONB" if isinstance(node, sqlglot_exp.JSONBObjectAgg) else "JSON"
             if isinstance(node, (sqlglot_exp.Any, sqlglot_exp.All)):
@@ -1701,7 +2090,7 @@ class PostgresDialectMixin(MixinHost):
                     _eval_expr(e, scope_stack, cte_types, select_aliases, depth + 1)
                     for e in (node.expressions or ())
                 ]
-                return "ROW:" + ",".join(t or "" for t in elem_types)
+                return "ROW:" + ",".join(t or "OTHER" for t in elem_types)
 
             call_info = _extract_call(node)
             if call_info is not None:
@@ -1711,7 +2100,7 @@ class PostgresDialectMixin(MixinHost):
                     for a in arg_nodes
                 ]
                 if fn_up == "ROW" and schema_name is None:
-                    return "ROW:" + ",".join(t or "" for t in arg_types)
+                    return "ROW:" + ",".join(t or "OTHER" for t in arg_types)
                 is_pg_builtin = schema_name is None or schema_name.lower() == "pg_catalog"
                 if is_pg_builtin:
                     if fn_up == "PG_TYPEOF":
@@ -1734,6 +2123,66 @@ class PostgresDialectMixin(MixinHost):
                     if fn_up in _PG_REG_TYPES and len(arg_nodes) == 1:
                         _check_cast(arg_types[0], "REG", arg_nodes[0], node)
                         return "REG"
+                    if fn_up in _PG_FLOAT_TYPES and len(arg_nodes) == 1:
+                        _check_cast(arg_types[0], "FLOAT", arg_nodes[0], node)
+                        return "FLOAT"
+                    if fn_up in _PG_NUMERIC_TYPES and len(arg_nodes) == 1:
+                        _check_cast(arg_types[0], "NUMERIC", arg_nodes[0], node)
+                        return "NUMERIC"
+                    if fn_up in _PG_INT_TYPES and len(arg_nodes) == 1:
+                        _check_cast(arg_types[0], "INT", arg_nodes[0], node)
+                        return "INT"
+                    if fn_up in _PG_FLOAT_ONLY_FUNCS:
+                        return "FLOAT"
+                    if fn_up in _PG_BYTEA_RETURN_FUNCS:
+                        return "BYTEA"
+                    if fn_up in _PG_GEOM_RETURN_FUNCS:
+                        return "GEOM"
+                    if fn_up in _PG_XML_RETURN_FUNCS:
+                        if any(
+                            t != "XML" and _pg_type_has_session_output(t, for_json=False)
+                            for t in arg_types
+                        ):
+                            _refuse(
+                                node,
+                                f"{fn_up} formats scalar arguments using session output settings "
+                                "(extra_float_digits/xmlbinary/TimeZone/DateStyle/IntervalStyle/lc_monetary)",
+                            )
+                        return "XML"
+                    if fn_up in ("SQRT", "POW", "POWER", "EXP", "LN", "LOG"):
+                        if any(t == "FLOAT" for t in arg_types):
+                            return "FLOAT"
+                        if any(t == "NUMERIC" for t in arg_types):
+                            return "NUMERIC"
+                        return "FLOAT"
+                    if fn_up in ("ROUND", "CEIL", "CEILING", "FLOOR", "TRUNC", "SIGN"):
+                        base_t = arg_types[0] if arg_types else None
+                        if base_t == "FLOAT":
+                            return "FLOAT"
+                        if base_t == "INT":
+                            return "NUMERIC" if (len(arg_types) >= 2 and fn_up in ("ROUND", "TRUNC")) else "FLOAT"
+                        if base_t == "NUMERIC":
+                            return "NUMERIC"
+                        return "OTHER"
+                    if fn_up in ("ABS", "MIN", "MAX"):
+                        return arg_types[0] if arg_types else None
+                    if fn_up == "SUM":
+                        base_t = arg_types[0] if arg_types else None
+                        return base_t if base_t in ("FLOAT", "INTERVAL", "MONEY") else "NUMERIC"
+                    if fn_up in ("AVG", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP"):
+                        base_t = arg_types[0] if arg_types else None
+                        return "FLOAT" if base_t == "FLOAT" else "NUMERIC"
+                    if fn_up == "STRING_AGG":
+                        return "BYTEA" if (arg_types and arg_types[0] == "BYTEA") else "STRING"
+                    if fn_up == "ARRAY_AGG":
+                        elem_t = arg_types[0] if arg_types else None
+                        return f"ARRAY:{elem_t}" if elem_t else "ARRAY:OTHER"
+                    if fn_up == "CHR":
+                        if len(arg_nodes) == 1 and _pg_type_has_session_output(arg_types[0], for_json=False):
+                            _check_cast(arg_types[0], "STRING", arg_nodes[0], node)
+                        return "STRING"
+                    if fn_up in ("TABLE_TO_XML", "QUERY_TO_XML", "CURSOR_TO_XML", "SCHEMA_TO_XML", "DATABASE_TO_XML"):
+                        _refuse(node, f"{fn_up} depends on session xmloption and live catalog/data state")
                     if fn_up == "DATE_TRUNC":
                         if len(arg_nodes) >= 2 and arg_types[1] == "DATE":
                             _refuse(
@@ -1760,7 +2209,7 @@ class PostgresDialectMixin(MixinHost):
                                 f"{fn_up} on TIMESTAMPTZ is STABLE and depends on session TimeZone",
                                 "Convert with an explicit timezone first, e.g. ts AT TIME ZONE 'UTC'.",
                             )
-                        return "NUMERIC"
+                        return "FLOAT" if (fn_up == "DATE_PART" or not pg_extract_is_numeric) else "NUMERIC"
                     if fn_up in ("TO_CHAR", "TO_DATE"):
                         _refuse(node, f"{fn_up} is STABLE and depends on session TimeZone/lc_time/lc_numeric")
                     if fn_up == "TO_TIMESTAMP":
@@ -1842,37 +2291,54 @@ class PostgresDialectMixin(MixinHost):
                         if any(_pg_type_has_session_output(t, for_json=False) for t in arg_types):
                             _refuse(
                                 node,
-                                f"{fn_up} formats temporal/money/reg values using session settings",
+                                f"{fn_up} formats values using session output settings",
                             )
                         return "STRING"
                     if fn_up == "ARRAY_TO_STRING":
                         if arg_types and _pg_type_has_session_output(arg_types[0], for_json=False):
                             _refuse(
                                 node,
-                                "ARRAY_TO_STRING formats temporal/money/reg elements using session settings",
+                                "ARRAY_TO_STRING formats elements using session output settings",
                             )
                         return "STRING"
-                    if fn_up in ("BTRIM", "LTRIM", "RTRIM", "SUBSTR", "LPAD", "RPAD", "ENCODE", "CONVERT_FROM"):
+                    if fn_up in ("BTRIM", "LTRIM", "RTRIM", "SUBSTR", "OVERLAY"):
+                        return "BYTEA" if (arg_types and arg_types[0] == "BYTEA") else "STRING"
+                    if fn_up in ("LPAD", "RPAD", "ENCODE", "CONVERT_FROM"):
                         return "STRING"
                     if fn_up in ("ARRAY_APPEND", "ARRAY_PREPEND", "ARRAY_CAT", "ARRAY_REMOVE", "ARRAY_REPLACE"):
                         _check_no_mixed_tz(arg_types, node)
-                        for at in arg_types:
-                            if at and at.startswith("ARRAY:"):
-                                return at
-                        return "ARRAY:OTHER"
+                        elem_parts = [
+                            (at[len("ARRAY:"):] if (at and at.startswith("ARRAY:")) else at)
+                            for at in arg_types
+                        ]
+                        merged = _pg_common_expr_type(elem_parts)
+                        return f"ARRAY:{merged}" if merged else "ARRAY:OTHER"
                     if fn_up in ("CONCAT", "CONCAT_WS", "FORMAT"):
                         check_types = arg_types[1:] if fn_up in ("CONCAT_WS", "FORMAT") else arg_types
                         if any(_pg_type_has_session_output(t, for_json=False) for t in check_types):
                             _refuse(
                                 node,
-                                f"{fn_up} formats temporal/money values using session settings",
+                                f"{fn_up} formats values using session output settings",
                             )
                         return "STRING"
                     if fn_up in _PG_JSON_SERIALIZE_FUNCS:
-                        if any(_pg_type_has_session_output(t, for_json=True) for t in arg_types):
+                        if fn_up in _PG_JSON_KV_BUILD_FUNCS:
+                            key_types = arg_types[0::2]
+                            val_types = arg_types[1::2]
+                            bad = any(_pg_type_has_session_output(t, for_json=False) for t in key_types) or any(
+                                _pg_type_has_session_output(t, for_json=True) for t in val_types
+                            )
+                        elif fn_up in _PG_JSON_KV_AGG_FUNCS and len(arg_types) >= 2:
+                            bad = _pg_type_has_session_output(arg_types[0], for_json=False) or any(
+                                _pg_type_has_session_output(t, for_json=True) for t in arg_types[1:]
+                            )
+                        else:
+                            bad = any(_pg_type_has_session_output(t, for_json=True) for t in arg_types)
+                        if bad:
                             _refuse(
                                 node,
-                                f"{fn_up} serializes TIMESTAMPTZ/INTERVAL/MONEY using session settings",
+                                f"{fn_up} serializes values using session output settings "
+                                "(TimeZone/DateStyle/IntervalStyle/extra_float_digits/bytea_output/lc_monetary/xmloption)",
                             )
                         return "JSONB" if "JSONB" in fn_up else "JSON"
                     if fn_up in _PG_RANGE_ELEMS:

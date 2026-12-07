@@ -982,6 +982,90 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="pg-guc-output-allowlist-default-false",
+        source_path="matview/dialects/postgres.py",
+        original=(
+            '    if t.startswith("ROW:"):\n'
+            '        parts = t[4:].split(",") if t[4:] else []\n'
+            '        if not parts:\n'
+            '            return True\n'
+            '        return any(_pg_type_has_session_output(p, for_json=for_json) for p in parts)\n'
+            '    return True'
+        ),
+        replacement=(
+            '    if t.startswith("ROW:"):\n'
+            '        parts = t[4:].split(",") if t[4:] else []\n'
+            '        if not parts:\n'
+            '            return True\n'
+            '        return any(_pg_type_has_session_output(p, for_json=for_json) for p in parts)\n'
+            '    return False'
+        ),
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_guc_output_allowlist_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-float-normalized-as-numeric",
+        source_path="matview/dialects/postgres.py",
+        original='    elif up_no_mod in _PG_FLOAT_TYPES:\n        base = "FLOAT"',
+        replacement='    elif up_no_mod in _PG_FLOAT_TYPES:\n        base = "NUMERIC"',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_guc_output_allowlist_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-decode-bytea-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original=(
+            '            if isinstance(node, sqlglot_exp.Decode):\n'
+            '                _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)\n'
+            '                if node.args.get("charset") is not None:\n'
+            '                    _eval_expr(node.args.get("charset"), scope_stack, cte_types, select_aliases, depth + 1)\n'
+            '                return "BYTEA"'
+        ),
+        replacement=(
+            '            if isinstance(node, sqlglot_exp.Decode):\n'
+            '                _eval_expr(node.this, scope_stack, cte_types, select_aliases, depth + 1)\n'
+            '                if node.args.get("charset") is not None:\n'
+            '                    _eval_expr(node.args.get("charset"), scope_stack, cte_types, select_aliases, depth + 1)\n'
+            '                return "STRING"'
+        ),
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_guc_output_allowlist_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-json-range-for-json-bypass",
+        source_path="matview/dialects/postgres.py",
+        original=(
+            '    for prefix in ("RANGE:", "MULTIRANGE:"):\n'
+            '        if t.startswith(prefix):\n'
+            '            return _pg_type_has_session_output(t[len(prefix):], for_json=False)'
+        ),
+        replacement=(
+            '    for prefix in ("RANGE:", "MULTIRANGE:"):\n'
+            '        if t.startswith(prefix):\n'
+            '            return _pg_type_has_session_output(t[len(prefix):], for_json=for_json)'
+        ),
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_guc_output_allowlist_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-extract-vs-date-part-confused",
+        source_path="matview/dialects/postgres.py",
+        original='        _collect_extracts_in_sql_order(q_ast, extract_nodes)',
+        replacement='        extract_nodes = [n for n in q_ast.walk(bfs=True) if isinstance(n, sqlglot_exp.Extract)]',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_guc_output_allowlist_refused_offline"
+        ),
+    ),
+    Mutant(
         name="pg-unaliased-fn-colname-disabled",
         source_path="matview/sql_frontend.py",
         original="                _pg_default_function_col_name(inner_node, expr)\n                if dialect == Dialect.POSTGRES and isinstance(inner_node, sqlglot_exp.Expr)\n                else None",
