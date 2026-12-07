@@ -33,8 +33,8 @@ import unittest
 import uuid
 import warnings
 from collections import Counter
-from contextlib import redirect_stderr, redirect_stdout
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from typing import Any, Callable, ContextManager, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from unittest.mock import patch
 from urllib.parse import urlparse, urlunparse
 
@@ -295,6 +295,30 @@ class _DropContract:
         self.exercise_dml_more()
         self.assert_exact(["v_sum"])
 
+    def check_catalog_row_order_is_irrelevant(self, reordered: Callable[[], ContextManager[object]]) -> None:
+        """The engine returning the same objects in another order is no change; a real change is.
+
+        ``reordered`` makes the engine's catalog queries return their rows in reverse
+        order, as a different query plan may between the preview and the drop.
+        """
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
+        planned = mgr.planned_drop("v_dist")
+        assert planned is not None
+        triggers = [step.name for step in planned if step.kind == "trigger"]
+        self.assertGreater(len(triggers), 1)
+        with reordered():
+            self.assertEqual(mgr.planned_drop("v_dist"), planned)
+        self.q(f"DROP TRIGGER {triggers[0]}")
+        s0 = self.snapshot()
+        with reordered(), self.assertRaisesRegex(UnsafeDropError, "changed since they were reviewed"):
+            mgr.drop_view("v_dist", expected_objects=planned)
+        self.conn.rollback()
+        self.assertEqual(self.snapshot(), s0)
+        planned = mgr.planned_drop("v_dist")
+        with reordered():
+            self.assertTrue(mgr.drop_view("v_dist", expected_objects=planned))
+        self.assert_dropped_exactly(s0, self.snapshot(), "v_dist")
+
     def check_custom_prefix_reader(self, reader_sql: str, drop_reader: str) -> None:
         """A user object named with a manager's --object-prefix is still a user object."""
         mgr = MaterializedViewManager(self.conn, dialect=self.dialect, object_prefix="app_", accept_limitations=self.accepted)
@@ -468,6 +492,17 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
     # the drop scenarios opt in to the pre-existing maintenance strategy and
     # still compare exactly.
     accepted = ("FLOAT_REASSOCIATION_ALLOWED",)
+
+    def test_reviewed_plan_ignores_catalog_row_order(self) -> None:
+        @contextmanager
+        def reordered() -> Iterator[None]:
+            self.q("PRAGMA reverse_unordered_selects = ON")
+            try:
+                yield
+            finally:
+                self.q("PRAGMA reverse_unordered_selects = OFF")
+
+        self.check_catalog_row_order_is_irrelevant(reordered)
 
     def test_sum_over_non_strict_column_is_refused_by_default(self) -> None:
         from matview.diagnostics import DiagnosedRefusal
@@ -952,6 +987,19 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
             ),
             ("view in another database", [f"CREATE DATABASE `{self.db}_o`", f"CREATE VIEW `{self.db}_o`.uv2 AS SELECT * FROM `{self.db}`.v_sum"], [f"DROP DATABASE `{self.db}_o`"]),
         ]
+
+    def test_reviewed_plan_ignores_catalog_row_order(self) -> None:
+        # information_schema.TRIGGERS has no inherent order: MySQL changes it with
+        # the join order its optimizer picks, which follows how many triggers the
+        # whole server holds.
+        from pymysql.cursors import Cursor
+
+        fetchall = Cursor.fetchall
+
+        def reordered() -> ContextManager[object]:
+            return patch.object(Cursor, "fetchall", lambda cur: list(fetchall(cur))[::-1])
+
+        self.check_catalog_row_order_is_irrelevant(reordered)
 
     def test_case_variants_and_hidden_definitions(self) -> None:
         mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
