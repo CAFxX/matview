@@ -2314,5 +2314,25 @@ class TestCiParallelRunner(unittest.TestCase):
                          "mysql://root:pw@127.0.0.1:3306/mvw_task00")
 
 
+class TestLintIsRequiredByCISuccess(unittest.TestCase):
+    """The stable branch-protection aggregator must fail when lint fails."""
+
+    def test_lint_is_a_required_dependency_for_all_pr_gate_modes(self) -> None:
+        workflow = _parse_yaml_minimal(CI_WORKFLOW.read_text(encoding="utf-8"))
+        gate = workflow.get("jobs", {}).get("ci-success", {})
+        self.assertIn("lint", gate.get("needs", []), "CI success must wait for the lint job")
+        steps = gate.get("steps", [])
+        verdict = next(
+            (step.get("run", "") for step in steps
+             if step.get("name") == "Require every CI gate job to succeed"),
+            "",
+        )
+        self.assertTrue(verdict, "CI success must have an explicit gate-verdict step")
+        self.assertIn('["classify", "docs-only", "lint"]', verdict,
+                      "documentation-only PRs must still require lint")
+        self.assertIn('"classify", "lint", "sqlite"', verdict,
+                      "regular PRs must require lint alongside the engine matrix")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
