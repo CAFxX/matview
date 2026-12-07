@@ -676,17 +676,22 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _escape_pg_percent_literals(sql: str) -> str:
-    """Escape literal percent signs for psycopg's pyformat parameter protocol.
+    """Escape SQL percent signs while preserving generated psycopg bind markers.
 
-    Token positions distinguish generated %s bind markers from SQL text;
-    every other percent is doubled for DB-API binding, including in strings,
-    comments, operators, and dollar-quoted bodies.
+    Token context identifies the compiler's range predicates and bound CAST
+    clauses; a user expression such as ``amount%s`` (modulo column ``s``) is
+    SQL text, not a DB-API placeholder. Every unmarked percent is doubled,
+    including those inside literals, comments, and dollar-quoted strings.
     """
     tokens = sqlglot.tokenize(sql, read="postgres")
     bind_spans: Set[Tuple[int, int]] = set()
     for i, token in enumerate(tokens[:-1]):
         following = tokens[i + 1]
-        if token.text == "%" and following.text == "s" and following.start == token.end + 1:
+        if token.text != "%" or following.text != "s" or following.start != token.end + 1:
+            continue
+        previous = tokens[i - 1].text.upper() if i else ""
+        cast_marker = i >= 2 and previous == "(" and tokens[i - 2].text.upper() == "CAST"
+        if previous in {">", "<="} or cast_marker:
             bind_spans.add((token.start, following.end + 1))
 
     out: List[str] = []
@@ -2529,7 +2534,10 @@ class MaterializedViewManager:
         still_active = 1 if upper_pk < max_pk else 0
         try:
             for tmpl in spec.chunk_sql_templates:
-                cur.execute(_escape_pg_percent_literals(tmpl) if self.dialect == Dialect.POSTGRES else tmpl, (cursor_pk, upper_pk))
+                cur.execute(
+                    _escape_pg_percent_literals(tmpl) if self.dialect == Dialect.POSTGRES else tmpl,
+                    (cursor_pk, upper_pk),
+                )
             self._advance_backfill_watermark(cur, plan.view_name, cursor_pk, upper_pk, max_pk, still_active)
         except Exception as exc:
             if (
