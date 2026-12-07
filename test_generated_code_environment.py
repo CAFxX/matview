@@ -1328,11 +1328,11 @@ def test_pg_review_repros_are_refused(pg: _Pg) -> None:
         conn.commit()
         refusal = _try_register(pg, conn, f"r{n}", sql)
         assert _QUALIFIED_REFUSAL in refusal, (sql, refusal)
-    # A join alias on USING is valid PostgreSQL that sqlglot cannot parse (TODO.md).
+    # A join alias on USING is valid PostgreSQL that sqlglot cannot parse; refused explicitly with a remedy.
     sql = "SELECT t.id, (SELECT count(*) FROM u JOIN v USING (k) AS j WHERE j.k = t.k) AS c FROM t"
     _run(conn, sql)
     conn.commit()
-    with pytest.raises(sqlglot.errors.ParseError):
+    with pytest.raises(UnsupportedMaterializedViewError, match="Remedy"):
         pg.register(conn, "r_using", sql)
     conn.rollback()
     # Nothing of a refused view is left behind.
