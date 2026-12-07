@@ -1720,6 +1720,46 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="tokenize-sql-command-lparen-retokenize",
+        source_path="matview/sql_frontend.py",
+        original="                if idx + 1 < len(cf_toks) and cf_toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN:\n                    return cf_toks",
+        replacement="                if False and idx + 1 < len(cf_toks) and cf_toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN:\n                    return cf_toks",
+        target_test=(
+            "test_generated_code_environment.TestReplaceAndUnparsedCommandOffline."
+            "test_sqlite_replace_views_and_unparsed_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-command-keyword-fastpath",
+        source_path="matview/sql_frontend.py",
+        original="    if stripped and \"(\" in stripped:\n        cf_toks = _command_free_tokenize(stripped, sg_d)",
+        replacement="    if False and stripped and \"(\" in stripped:\n        cf_toks = _command_free_tokenize(stripped, sg_d)",
+        target_test=(
+            "test_generated_code_environment.TestReplaceAndUnparsedCommandOffline."
+            "test_sqlite_replace_views_and_unparsed_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="create-view-refuses-unparsed-command",
+        source_path="matview/sql_frontend.py",
+        original="    if node.find(sqlglot_exp.Command) is not None or warnings_seen:\n        detail = warnings_seen[0] if warnings_seen else \"fell back to an unparsed Command\"",
+        replacement="    if False and (node.find(sqlglot_exp.Command) is not None or warnings_seen):\n        detail = warnings_seen[0] if warnings_seen else \"fell back to an unparsed Command\"",
+        target_test=(
+            "test_generated_code_environment.TestReplaceAndUnparsedCommandOffline."
+            "test_sqlite_replace_views_and_unparsed_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="sqlite-key-collation-rejects-command",
+        source_path="matview/key_collation.py",
+        original="    if root is None or root.find(E.Command) is not None:\n        return _unknown(f\"the expression {sql.strip()!r} cannot be parsed\")\n    return _sqlite_derive(root, resolve)",
+        replacement="    if root is None:\n        return _unknown(f\"the expression {sql.strip()!r} cannot be parsed\")\n    return _sqlite_derive(root, resolve)",
+        target_test=(
+            "test_generated_code_environment.TestReplaceAndUnparsedCommandOffline."
+            "test_sqlite_replace_views_and_unparsed_command_refusal"
+        ),
+    ),
 )
 
 

@@ -39,7 +39,7 @@ from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
 from .logical_ir import SelectItem, ViewSpec
-from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
+from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES, parse_sql_ast
 
 AGGREGATE = "aggregate"
 SCALAR = "scalar"
@@ -81,7 +81,7 @@ class FunctionClass:
 
 def _parse(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
     try:
-        return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
+        return parse_sql_ast(sql, dialect=dialect)
     except (sqlglot.errors.SqlglotError, ValueError):
         return None
 

@@ -198,7 +198,10 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-MATVIEW_GENERATOR_VERSION = "38"
+# 39: Expressions headed by dialect command keywords (e.g. SQLite/MySQL
+#     replace(...)) parse in expression mode instead of falling back to an
+#     unparsed Command; any remaining unparsed Command in a view is refused.
+MATVIEW_GENERATOR_VERSION = "39"
 
 
 def _definition_digest(select_sql: str) -> str:
