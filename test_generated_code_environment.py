@@ -1908,3 +1908,132 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestPgJoinUsingAliasRefusalOffline(unittest.TestCase):
+    """PostgreSQL 14+ `JOIN ... USING (...) AS <alias>` must be refused explicitly
+    with UnsupportedMaterializedViewError and a rewrite remedy, without false
+    positives on strings, comments, or plain `JOIN ... USING (...)`."""
+
+    def test_refuses_join_using_alias_and_allows_non_alias_shapes(self) -> None:
+        from matview.sql_frontend import parse_view_ast
+
+        schema = (
+            "CREATE TABLE u (g INT PRIMARY KEY, h INT NOT NULL, a INT NOT NULL);"
+            "CREATE TABLE v (g INT PRIMARY KEY, h INT NOT NULL, b INT NOT NULL);"
+        )
+        bad_views = (
+            "CREATE VIEW mv1 AS SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t;",
+            "CREATE VIEW mv2 AS SELECT t.g, t.h, u.a, v.b FROM u LEFT JOIN v USING (g, h) AS t;",
+            'CREATE VIEW mv3 AS SELECT "MyAlias".g, u.a FROM u JOIN v USING ("g") AS "MyAlias";',
+            "CREATE VIEW mv4 AS WITH c AS (SELECT t.g FROM u JOIN v USING (g) AS t) SELECT g FROM c;",
+            "CREATE VIEW mv5 AS SELECT u.a, (SELECT t.g FROM u JOIN v USING (g) AS t LIMIT 1) AS x FROM u;",
+            "CREATE VIEW mv6 AS SELECT value.g, u.a FROM u JOIN v USING (g) AS value;",
+        )
+        for bad_sql in bad_views:
+            try:
+                generate_materialized_view(schema, bad_sql, dialect=Dialect.POSTGRES)
+            except UnsupportedMaterializedViewError as exc:
+                self.assertIn("USING", str(exc))
+                self.assertIn("Remedy", str(exc))
+            except Exception as exc:
+                self.fail(f"Expected UnsupportedMaterializedViewError for {bad_sql!r}, got {type(exc).__name__}: {exc}")
+            else:
+                self.fail(f"Expected UnsupportedMaterializedViewError for {bad_sql!r}")
+
+        # Standalone SELECT via parse_view_ast must also refuse cleanly.
+        try:
+            parse_view_ast("SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t", dialect=Dialect.POSTGRES)
+        except UnsupportedMaterializedViewError as exc:
+            self.assertIn("Remedy", str(exc))
+        except Exception as exc:
+            self.fail(f"Expected UnsupportedMaterializedViewError, got {type(exc).__name__}: {exc}")
+        else:
+            self.fail("Expected UnsupportedMaterializedViewError")
+
+        # False-positive checks: plain USING (without AS), string literal, comment,
+        # and the advised ON-rewrite remedy all compile cleanly.
+        good_views = (
+            "CREATE VIEW mv_plain_using AS SELECT g, u.a, v.b FROM u JOIN v USING (g);",
+            "CREATE VIEW mv_remedy_on AS SELECT u.g, u.a, v.b FROM u JOIN v ON u.g = v.g;",
+            "CREATE VIEW mv_lit AS SELECT g, 'JOIN v USING (g) AS t'::text AS s FROM u;",
+            "CREATE VIEW mv_cmt AS SELECT g, a FROM u /* JOIN v USING (g) AS t */;",
+        )
+        for good_sql in good_views:
+            plan = generate_materialized_view(schema, good_sql, dialect=Dialect.POSTGRES)
+            self.assertTrue(plan.backing_table_ddl)
+
+        # Plain view in schema_sql containing `JOIN ... USING (...) AS t`:
+        # referenced -> refused with UnsupportedMaterializedViewError; unreferenced -> ignored.
+        schema_with_pv = (
+            schema
+            + "CREATE VIEW pv AS SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t;"
+        )
+        for mv_using_pv in (
+            "CREATE VIEW mv_pv1 AS SELECT * FROM pv;",
+            "CREATE VIEW mv_pv2 AS SELECT u.a, pv.b FROM u JOIN pv ON u.g = pv.g;",
+        ):
+            try:
+                generate_materialized_view(schema_with_pv, mv_using_pv, dialect=Dialect.POSTGRES)
+            except UnsupportedMaterializedViewError as exc:
+                self.assertIn("USING", str(exc))
+            except Exception as exc:
+                self.fail(f"Expected UnsupportedMaterializedViewError for {mv_using_pv!r}, got {type(exc).__name__}: {exc}")
+            else:
+                self.fail(f"Expected UnsupportedMaterializedViewError for {mv_using_pv!r}")
+        # Unreferenced plain view must not block an unrelated materialized view.
+        plan_unrelated = generate_materialized_view(
+            schema_with_pv,
+            "CREATE VIEW mv_unrelated AS SELECT g, a FROM u;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertTrue(plan_unrelated.backing_table_ddl)
+
+
+@needs_pg
+def test_pg_join_using_alias_refused_and_remedy_matches_live_view(pg: _Pg) -> None:
+    """Native PostgreSQL: `JOIN v USING (g) AS t` is valid on PG 14+ and is
+    refused cleanly at registration (nothing installed), both directly and via
+    a plain view, while the advised `ON`-join + `COALESCE` remedy registers
+    and stays exact across DML."""
+    sc = "mv_jua_test"
+    _run(pg.admin, f"DROP SCHEMA IF EXISTS {sc} CASCADE")
+    _run(pg.admin, f"CREATE SCHEMA {sc}")
+    conn = pg.connect()
+    try:
+        _run(conn, f"SET search_path TO {sc}")
+        _run(conn, "CREATE TABLE u (g INT PRIMARY KEY, a INT NOT NULL)")
+        _run(conn, "CREATE TABLE v (g INT PRIMARY KEY, b INT NOT NULL)")
+        _run(conn, "INSERT INTO u VALUES (1, 10), (2, 20)")
+        _run(conn, "INSERT INTO v VALUES (1, 100), (3, 300)")
+        _run(conn, "CREATE VIEW pv_jua AS SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t")
+        # Confirm PostgreSQL itself accepts `JOIN v USING (g) AS t`.
+        with conn.cursor() as cur:
+            cur.execute("SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t")
+            assert cur.fetchall() == [(1, 10, 100)]
+        conn.commit()
+
+        mgr = MaterializedViewManager(conn, Dialect.POSTGRES)
+        with pytest.raises(UnsupportedMaterializedViewError, match="Remedy"):
+            mgr.register_view("CREATE VIEW mv_jua AS SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t")
+        with pytest.raises(UnsupportedMaterializedViewError, match="Remedy"):
+            mgr.register_view("CREATE VIEW mv_jua_pv AS SELECT g, a, b FROM pv_jua")
+        # Confirm nothing was installed for either refused view.
+        assert mgr.drop_view("mv_jua") is False
+        assert mgr.drop_view("mv_jua_pv") is False
+
+        # Advised ON-join + COALESCE remedy for FULL OUTER JOIN registers and matches live view.
+        remedy_body = "SELECT COALESCE(u.g, v.g) AS g, u.a, v.b FROM u FULL OUTER JOIN v ON u.g = v.g"
+        mgr.register_view(f"CREATE VIEW mv_jua_ok AS {remedy_body}")
+        _run(conn, "INSERT INTO u VALUES (3, 30)")
+        _run(conn, "UPDATE v SET b = 150 WHERE g = 1")
+        _run(conn, "DELETE FROM u WHERE g = 2")
+        with conn.cursor() as cur:
+            cur.execute("SELECT g, a, b FROM mv_jua_ok ORDER BY g")
+            mv_rows = cur.fetchall()
+            cur.execute(f"SELECT g, a, b FROM ({remedy_body}) AS q ORDER BY g")
+            live_rows = cur.fetchall()
+        assert mv_rows == live_rows == [(1, 10, 150), (3, 30, 300)]
+    finally:
+        conn.rollback()
+        _run(pg.admin, f"DROP SCHEMA IF EXISTS {sc} CASCADE")

@@ -1720,6 +1720,16 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="pg-join-using-alias-not-refused",
+        source_path="matview/sql_frontend.py",
+        original="def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:\n    \"\"\"Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that",
+        replacement="def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:\n    return\n    \"\"\"Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that",
+        target_test=(
+            "test_generated_code_environment.TestPgJoinUsingAliasRefusalOffline."
+            "test_refuses_join_using_alias_and_allows_non_alias_shapes"
+        ),
+    ),
 )
 
 
