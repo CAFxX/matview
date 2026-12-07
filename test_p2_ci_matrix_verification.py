@@ -1190,7 +1190,7 @@ _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_avg_concurrent_maintenance test_bulk_changes_safety test_comparison_class test_concurrent_backfill test_drop_view
     test_float_refresh_fail_closed test_generated_code_environment test_group_key_collation test_mariadb_correlated_subquery_cache test_mariadb_lob_trigger_rows
     test_matview_sync test_minmax_group_arg_index test_native_bulk_statements test_native_dml_interactions test_native_function_classification
-    test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
+    test_binding test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
     test_p1_sqlalchemy_integration test_p2_index_intelligence test_p2_window_partition_scoping
     test_pgmy_exact_float_aggregates test_query_ast_materialization test_registration_concurrent_writers test_registration_lifecycle
     test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
@@ -1203,7 +1203,7 @@ GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
     "postgres": frozenset("""
         test_avg_concurrent_maintenance test_bulk_changes_safety test_concurrent_backfill test_drop_view
         test_float_refresh_fail_closed test_generated_code_environment test_matview_sync test_minmax_group_arg_index
-        test_native_bulk_statements test_native_dml_interactions test_native_function_classification test_native_result_types
+        test_binding test_native_bulk_statements test_native_dml_interactions test_native_function_classification test_native_result_types
         test_native_statistical_aggregates test_p0_pk_swap_and_collation test_p1_engine_codegen
         test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration
         test_p2_index_intelligence test_p2_window_partition_scoping test_pg_logical_subscription

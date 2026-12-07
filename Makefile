@@ -20,6 +20,7 @@ REGRESSION_TESTS = \
 	test_generated_code_environment.py \
 	test_sqlite_runtime_boundaries.py \
 	test_native_result_types.py \
+	test_binding.py \
 	test_native_statistical_aggregates.py \
 	test_avg_concurrent_maintenance.py \
 	test_native_bulk_statements.py \
