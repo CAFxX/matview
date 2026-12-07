@@ -39,6 +39,7 @@ from test_matview_sync import (
     _query_column_tolerances,
     _register_sqlite_compat_udfs,
     _rows_equal,
+    engine_independent,
 )
 from test_query_ast_fuzzer import GeneratedQuery, SchemaAwareSelectFuzzer
 
@@ -924,6 +925,53 @@ _EQUALITY_OPERATORS = ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL")
 _HAVING_CONTEXTS = ("having", "global_having")
 
 
+_MYSQL_MULTI_STATEMENTS = 1 << 16  # the client protocol's CLIENT_MULTI_STATEMENTS
+
+
+def _mysql_connect(database: Optional[str] = None, **options: Any) -> Any:
+    import pymysql
+
+    parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
+    return pymysql.connect(
+        host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+        password=parsed.password or "", database=database, autocommit=False, **options,
+    )
+
+
+def _transactions(conn: Any, transactions: Sequence[Sequence[str]], end: str = "COMMIT") -> List[List[Any]]:
+    """Runs each group of statements, ended by ``end``, and returns every statement's rows (none
+    for a write). A connection opened with several statements per query sends them all in one round
+    trip; the server still parses, plans and runs each on its own."""
+    cur = conn.cursor()
+    rows: List[List[Any]] = []
+    if getattr(conn, "client_flag", 0) & _MYSQL_MULTI_STATEMENTS:
+        script = [statement for group in transactions for statement in (*group, end)]
+        cur.execute("\n;\n".join(script))
+        for index, statement in enumerate(script):
+            if index and not cur.nextset():
+                raise AssertionError(f"no result for {statement!r}")
+            if statement != end:
+                rows.append(list(cur.fetchall()))
+        return rows
+    for group in transactions:
+        for statement in group:
+            cur.execute(statement)
+            rows.append(list(cur.fetchall()) if cur.description else [])
+        conn.rollback() if end == "ROLLBACK" else conn.commit()
+    return rows
+
+
+def _assert_views_match(test: unittest.TestCase, views: Sequence[str], rows: Sequence[List[Any]], context: str) -> None:
+    """``rows`` are those of `_view_queries`: each materialized view's, then its SELECT's."""
+    for i, sql in enumerate(views):
+        maintained, live = (sorted(repr(tuple(row)) for row in rows[2 * i + side]) for side in (0, 1))
+        test.assertEqual(maintained, live, f"{sql}\nafter {context}")
+
+
+def _view_queries(views: Sequence[str]) -> List[str]:
+    return [query for i, sql in enumerate(views) for query in (f"SELECT * FROM mv{i}", sql)]
+
+
 def _exact(value: Any) -> Optional[Decimal]:
     return None if value is None else Decimal(str(value))
 
@@ -950,33 +998,22 @@ def _measure_aggregate_predicates(
     subquery never has a row). Each state is the loaded rows, then after each transition. The
     expected answer is computed in Python from the plain left-side and subquery results,
     so no predicate is evaluated by the engine under test, and no maintenance code runs."""
-    cur = conn.cursor()
     wrong: Set[_AggregatePredicate] = set()
     kept: Dict[_AggregatePredicate, int] = dict.fromkeys(predicates, 0)
     dropped: Dict[_AggregatePredicate, int] = dict.fromkeys(predicates, 0)
     subquery_rows: Dict[_AggregatePredicate, int] = dict.fromkeys(predicates, 0)
-
-    def measure() -> None:
+    queries = list(dict.fromkeys(q for p in predicates for q in (p.groups_sql(), p.subquery, p.keys_sql())))
+    for statements in ((), *transitions):  # the loaded rows, then each state
+        answers = dict(zip(queries, _transactions(conn, (statements, queries))[len(statements):]))
         for predicate in predicates:
-            cur.execute(predicate.groups_sql())
-            groups = [(key, left) for key, left in cur.fetchall()]
-            cur.execute(predicate.subquery)
-            rows = [row[0] for row in cur.fetchall()]
+            groups = [(key, left) for key, left in answers[predicate.groups_sql()]]
+            rows = [row[0] for row in answers[predicate.subquery]]
             expected = sorted(repr(key) for key, left in groups if _having_keeps(left, rows, predicate.operator))
             kept[predicate] += len(expected)
             dropped[predicate] += len(groups) - len(expected)
             subquery_rows[predicate] += len(rows)
-            cur.execute(predicate.keys_sql())
-            if sorted(repr(row[0]) for row in cur.fetchall()) != expected:
+            if sorted(repr(row[0]) for row in answers[predicate.keys_sql()]) != expected:
                 wrong.add(predicate)
-            conn.commit()
-
-    measure()
-    for statements in transitions:
-        for statement in statements:
-            cur.execute(statement)
-        conn.commit()
-        measure()
     # A subquery that never has a row has nothing to be wrong about: every group is alike.
     return wrong, {p for p in predicates if (kept[p] and dropped[p]) or not subquery_rows[p]}
 
@@ -1191,6 +1228,7 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                 engine_version=parse_engine_version(version), ignore_limitations=True,
             )
 
+    @engine_independent
     def test_refusals_follow_the_measured_boundary(self) -> None:
         """Each case's label was measured natively below; here the compiler agrees with it,
         offline and on every engine's grammar: refused with the derived-table remedy, which compiles."""
@@ -1207,6 +1245,7 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
         for lhs, operator, subquery in self.GLOBAL_CASES:
             self._compile(_AggregatePredicate(lhs, operator, subquery, grouped=False).view_sql())
 
+    @engine_independent
     def test_subquery_output_types_are_read_through_aliases_and_set_operations(self) -> None:
         """The type of what a subquery yields, from the declared column types and MariaDB's
         result types: an alias, a derived table, a CTE, an arm of a set operation; what cannot be
@@ -1256,16 +1295,11 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_aggregate_left_sides_are_refused_where_the_server_is_wrong(self) -> None:
-        import pymysql
-
-        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
         prefix = f"matview_aggl_{uuid.uuid4().hex[:8]}"
 
         def connect(batch: int) -> Any:
-            conn = pymysql.connect(
-                host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
-                password=parsed.password or "", autocommit=False,
-            )
+            """A fresh database's connection, which sends several statements per query."""
+            conn = _mysql_connect(client_flag=_MYSQL_MULTI_STATEMENTS)
             cur = conn.cursor()
             cur.execute(f"CREATE DATABASE {prefix}_{batch + 1}")
             cur.execute(f"USE {prefix}_{batch + 1}")
@@ -1304,7 +1338,8 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
             self.assertEqual({p for p in predicates if p in wrong}, set())
 
         def check(batch: int, batch_predicates: Sequence[_AggregatePredicate]) -> None:
-            conn = connect(batch)
+            driver = connect(batch)  # writes and reads; the manager gets a connection as users open it
+            conn = _mysql_connect(f"{prefix}_{batch + 1}")
             try:
                 manager = MaterializedViewManager(conn, ignore_limitations=True)
                 views: List[str] = []
@@ -1320,25 +1355,14 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                     manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
                     views.append(sql)
                 conn.commit()
-                cur = conn.cursor()
-
-                def snapshot(sql: str) -> list:
-                    cur.execute(sql)
-                    return sorted(repr(tuple(row)) for row in cur.fetchall())
-
-                def compare(context: str) -> None:
-                    for i, sql in enumerate(views):
-                        self.assertEqual(snapshot(f"SELECT * FROM mv{i}"), snapshot(sql), f"{sql}\nafter {context}")
-                    conn.commit()
-
-                compare("population")
+                queries = _view_queries(views)
+                _assert_views_match(self, views, _transactions(driver, [queries]), "population")
                 for statements in transitions:
-                    for statement in statements:
-                        cur.execute(statement)
-                    conn.commit()
-                    compare("; ".join(statements))
+                    rows = _transactions(driver, [statements, queries])[len(statements):]
+                    _assert_views_match(self, views, rows, "; ".join(statements))
             finally:
-                drop(conn, batch)
+                conn.close()
+                drop(driver, batch)
 
         per_batch = 8
         batches = [predicates[i : i + per_batch] for i in range(0, len(predicates), per_batch)]
@@ -1366,11 +1390,10 @@ class MembershipPredicateTests(unittest.TestCase):
         "INSERT INTO s2 VALUES (1, 0)",
     )
 
-    def _run_batch(self, conn: Any, generated: Sequence[Tuple[str, bool]], mariadb: bool) -> None:
-        cur = conn.cursor()
-        for sql in self.SEED_ROWS:
-            cur.execute(sql)
-        conn.commit()
+    def _run_batch(self, conn: Any, driver: Any, generated: Sequence[Tuple[str, bool]], mariadb: bool) -> None:
+        """Registers the views over ``conn``; ``driver`` (the same connection or another to the
+        same database) writes and reads."""
+        _transactions(conn, [self.SEED_ROWS])
         manager = MaterializedViewManager(conn, ignore_limitations=True)
         views: List[str] = []
         for sql, grouped_aggregate in generated:
@@ -1386,33 +1409,23 @@ class MembershipPredicateTests(unittest.TestCase):
             views.append(sql)
         conn.commit()
 
-        def snapshot(sql: str) -> list:
-            cur.execute(sql)
-            return sorted(repr(tuple(row)) for row in cur.fetchall())
-
-        def compare(context: str) -> None:
-            for i, sql in enumerate(views):
-                self.assertEqual(snapshot(f"SELECT * FROM mv{i}"), snapshot(sql), f"{sql}\nafter {context}")
-            conn.commit()
-
-        compare("population")
-        for statements in _MEMBERSHIP_TRANSITIONS:
-            for statement in statements:
-                cur.execute(statement)
-                conn.commit()
-            compare("; ".join(statements))
-        for statement in ("INSERT INTO v VALUES (8, NULL)", "DELETE FROM u", "UPDATE x SET g = NULL"):
-            cur.execute(statement)
-        conn.rollback()
-        compare("rollback")
+        queries = _view_queries(views)
+        _assert_views_match(self, views, _transactions(driver, [queries]), "population")
+        for statements in _MEMBERSHIP_TRANSITIONS:  # each statement its own transaction
+            rows = _transactions(driver, [*([statement] for statement in statements), queries])[len(statements):]
+            _assert_views_match(self, views, rows, "; ".join(statements))
+        rolled_back = ("INSERT INTO v VALUES (8, NULL)", "DELETE FROM u", "UPDATE x SET g = NULL")
+        _transactions(driver, [rolled_back], end="ROLLBACK")
+        _assert_views_match(self, views, _transactions(driver, [queries]), "rollback")
 
     def _run_generated(
         self, connect: Callable[[int], Any], sqlite: bool, generated: int, per_batch: int,
         drop: Optional[Callable[[Any, int], None]] = None, extra: Sequence[Tuple[str, bool]] = (),
-        mariadb: bool = False,
+        mariadb: bool = False, drive: Optional[Callable[[int], Any]] = None,
     ) -> None:
         """Generated views and the regressions, in batches that each get their own
-        connection (and namespace); native batches run concurrently."""
+        connection (and namespace); native batches run concurrently. ``drive`` opens a
+        second connection to a batch's namespace that sends several statements per query."""
         generated_views, used = _membership_views(20261205, generated, sqlite)
         expected = {f"context:{c}" for c in _MEMBERSHIP_CONTEXTS} | {f"sub:{s}" for s in _MEMBERSHIP_SUBQUERIES}
         expected |= {f"row_sub:{s}" for s in _MEMBERSHIP_ROW_SUBQUERIES}
@@ -1427,13 +1440,13 @@ class MembershipPredicateTests(unittest.TestCase):
         predicates = {v.aggregate for v in generated_views if v.aggregate is not None}
         if mariadb and predicates:
             scratch = connect(-1)
+            driver = drive(-1) if drive is not None else scratch
             try:
-                scratch_cur = scratch.cursor()
-                for sql in self.SEED_ROWS:
-                    scratch_cur.execute(sql)
-                scratch.commit()
-                wrong, informative = _measure_aggregate_predicates(scratch, predicates, _MEMBERSHIP_TRANSITIONS)
+                _transactions(driver, [self.SEED_ROWS])
+                wrong, informative = _measure_aggregate_predicates(driver, predicates, _MEMBERSHIP_TRANSITIONS)
             finally:
+                if driver is not scratch:
+                    driver.close()
                 if drop is not None:
                     scratch.rollback()
                     drop(scratch, -1)
@@ -1445,10 +1458,14 @@ class MembershipPredicateTests(unittest.TestCase):
 
         def run(batch: int) -> None:
             conn = connect(batch)
+            driver = conn
             try:
                 mariadb = "mariadb" in str(getattr(conn, "server_version", "")).lower()
-                self._run_batch(conn, views[batch * per_batch : (batch + 1) * per_batch], mariadb)
+                driver = drive(batch) if drive is not None else conn
+                self._run_batch(conn, driver, views[batch * per_batch : (batch + 1) * per_batch], mariadb)
             finally:
+                if driver is not conn:
+                    driver.close()
                 try:
                     if drop is not None:
                         conn.rollback()
@@ -1472,6 +1489,7 @@ class MembershipPredicateTests(unittest.TestCase):
         if suffix:
             cur.execute("CREATE VIEW pin AS SELECT id FROM x WHERE g IN s1")
 
+    @engine_independent
     def test_sqlite_generated_membership_predicates(self) -> None:
         def connect(_batch: int) -> sqlite3.Connection:
             conn = sqlite3.connect(":memory:")
@@ -1482,16 +1500,10 @@ class MembershipPredicateTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_mysql_generated_membership_predicates(self) -> None:
-        import pymysql
-
-        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
         prefix = f"matview_member_{uuid.uuid4().hex[:8]}"
 
         def connect(batch: int) -> Any:
-            conn = pymysql.connect(
-                host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
-                password=parsed.password or "", autocommit=False,
-            )
+            conn = _mysql_connect()
             cur = conn.cursor()
             cur.execute(f"CREATE DATABASE {prefix}_{batch + 1}")
             cur.execute(f"USE {prefix}_{batch + 1}")
@@ -1502,14 +1514,14 @@ class MembershipPredicateTests(unittest.TestCase):
         def drop(conn: Any, batch: int) -> None:
             conn.cursor().execute(f"DROP DATABASE {prefix}_{batch + 1}")
 
-        probe = connect(-1)
-        try:
-            mariadb = "mariadb" in probe.server_version.lower()
-        finally:
-            drop(probe, -1)
-            probe.close()
+        probe = _mysql_connect()
+        mariadb = "mariadb" in probe.server_version.lower()
+        probe.close()
         extra = _MEMBERSHIP_MYSQL_SYNTAX + (_MEMBERSHIP_MARIADB_SYNTAX if mariadb else ())
-        self._run_generated(connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra, mariadb=mariadb)
+        self._run_generated(
+            connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra, mariadb=mariadb,
+            drive=lambda batch: _mysql_connect(f"{prefix}_{batch + 1}", client_flag=_MYSQL_MULTI_STATEMENTS),
+        )
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_mysql_membership_writes_stay_linear(self) -> None:
@@ -1517,9 +1529,6 @@ class MembershipPredicateTests(unittest.TestCase):
         product: a guard must leave the engine's own plan of ``> ALL`` (a lookup of
         the subquery's MIN/MAX) alone. Rows read are counted by the server, so the
         bound does not depend on timing."""
-        import pymysql
-
-        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
         database = f"matview_cost_{uuid.uuid4().hex[:8]}"
         x_rows, v_rows = 2000, 200
         views = {
@@ -1530,10 +1539,7 @@ class MembershipPredicateTests(unittest.TestCase):
             "derived": "SELECT d.w, d.s FROM (SELECT x.w, SUM(x.g) AS s FROM x GROUP BY x.w) AS d "
             "WHERE d.s > ALL (SELECT v.g FROM v)",
         }
-        conn = pymysql.connect(
-            host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
-            password=parsed.password or "", autocommit=False,
-        )
+        conn = _mysql_connect()
         cur = conn.cursor()
         cur.execute(f"CREATE DATABASE {database}")
         try:
@@ -1578,6 +1584,7 @@ class MembershipPredicateTests(unittest.TestCase):
             cur.execute(f"DROP DATABASE {database}")
             conn.close()
 
+    @engine_independent
     def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:
         """Only MariaDB gets the guard, and not where NULL and FALSE filter alike. A
         quantified comparison that is a condition keeps its predicate there (the
@@ -1607,6 +1614,7 @@ class MembershipPredicateTests(unittest.TestCase):
                     f"{version} {sql}",
                 )
 
+    @engine_independent
     def test_mariadb_refuses_predicates_it_reads_or_bounds_differently(self) -> None:
         """Operands MariaDB binds differently than the parser, and unbounded guard
         nesting, are refused (the parenthesized remedies run in the native test)."""
@@ -1674,6 +1682,7 @@ class MembershipPredicateTests(unittest.TestCase):
             with self.subTest(having=condition):
                 generate_having(condition)
 
+    @engine_independent
     def test_sqlite_in_relation_spellings(self) -> None:
         """The spellings this SQLite build cannot run: table-valued functions of one column."""
         spelled = {
@@ -1686,6 +1695,7 @@ class MembershipPredicateTests(unittest.TestCase):
             self.assertEqual(_spell_sqlite_in_relation(written, Dialect.SQLITE), read, written)
         self.assertEqual(_spell_sqlite_in_relation("SELECT g IN s1", Dialect.POSTGRES), "SELECT g IN s1")
 
+    @engine_independent
     def test_sqlite_in_table_keeps_the_rewrite_remedies(self) -> None:
         def remedies(where: str) -> str:
             conn = sqlite3.connect(":memory:")
@@ -1703,6 +1713,7 @@ class MembershipPredicateTests(unittest.TestCase):
         self.assertIn("rewrite SUM(r)", spelled)
         self.assertEqual(remedies("g IN s1"), spelled)
 
+    @engine_independent
     def test_sqlite_join_aggregate_having_subquery(self) -> None:
         """A subquery in the HAVING of a join aggregate is read by the reader view,
         so the algebraic strategy keeps it and a write costs the same at any table

@@ -39,6 +39,7 @@ from matview_sync import (
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
 )
+from test_matview_sync import engine_independent
 
 T1 = MaintenanceStrategy.ALGEBRAIC_DELTA
 T2 = MaintenanceStrategy.GROUP_SCOPED_DELTA
@@ -240,6 +241,7 @@ class SqliteTests(unittest.TestCase):
                 conn.close()
 
 
+@engine_independent
 class SqliteNondeterministicCallTests(unittest.TestCase):
     """SQLite calls that answer from the calling connection, the clock or the
     random generator cannot be maintained: every spelling is refused wherever it

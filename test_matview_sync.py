@@ -116,6 +116,15 @@ def pin_native_plan(cur: Any, dialect: Any) -> None:
             cur.execute(stmt)
 
 
+def engine_independent(test: Any) -> Any:
+    """For a unittest test or class that compiles offline or runs on the stdlib SQLite: the CI
+    live-engine jobs (MATVIEW_EMULATED_BACKENDS=skip) leave it to the SQLite job, which runs
+    the same module."""
+    return unittest.skipIf(
+        os.environ.get("MATVIEW_EMULATED_BACKENDS") == "skip", "engine-independent: runs in the SQLite jobs"
+    )(test)
+
+
 def _record_opt_in(plans: Any) -> Any:
     """Note views whose plan carries FLOAT_REASSOCIATION_ALLOWED
     (they could only compile with the explicit acceptance)."""
@@ -3870,8 +3879,9 @@ class MVTestRunner:
         # are engine-independent emulation (not native coverage) and run
         # unchanged in the SQLite jobs, which leave this unset. Generation is
         # not skipped, so fuzz seeds and scenario streams stay identical.
-        # Only the suite runner of _run_all_tests honours it: the unittest classes
-        # build their own runners and assert batch counts across all dialects.
+        # Only the suite runner of _run_all_tests (and tests marked `engine_independent`)
+        # honours it: the unittest classes build their own runners and assert batch
+        # counts across all dialects.
         mode = os.environ.get("MATVIEW_EMULATED_BACKENDS", "run").strip().lower()
         if mode not in ("run", "skip"):
             raise ValueError(f"MATVIEW_EMULATED_BACKENDS must be 'run' or 'skip', not {mode!r}")
