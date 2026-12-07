@@ -276,6 +276,49 @@ def _refuse_unreadable_unicode_identifiers(sql: str, dialect: Dialect) -> None:
             )
 
 
+def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:
+    """Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that
+    sqlglot cannot parse (raising raw ParseError / Command fallback), with an
+    explicit UnsupportedMaterializedViewError and actionable rewrite remedy."""
+    if dialect != Dialect.POSTGRES:
+        return
+    try:
+        tokens = _tokenize_sql(sql, read=dialect, commands=False)
+    except sqlglot.errors.SqlglotError:
+        return
+    n = len(tokens)
+    i = 0
+    while i < n:
+        if (
+            tokens[i].token_type == SQLGlotTokenType.USING
+            and i + 1 < n
+            and tokens[i + 1].token_type == SQLGlotTokenType.L_PAREN
+        ):
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if tokens[j].token_type == SQLGlotTokenType.L_PAREN:
+                    depth += 1
+                elif tokens[j].token_type == SQLGlotTokenType.R_PAREN:
+                    depth -= 1
+                j += 1
+            if (
+                depth == 0
+                and j + 1 < n
+                and tokens[j].token_type == SQLGlotTokenType.ALIAS
+                and _is_word_or_ident_token(tokens[j + 1])
+            ):
+                alias_tok = tokens[j + 1]
+                raise UnsupportedMaterializedViewError(
+                    f"PostgreSQL `JOIN ... USING (...) AS {alias_tok.text}` join-column aliases "
+                    f"are not supported because the SQL parser cannot parse `USING (...) AS <alias>`. "
+                    f"Remedy: rewrite the join with `ON` (e.g. `JOIN v ON u.g = v.g`, using "
+                    f"`COALESCE(u.g, v.g)` for `RIGHT`/`FULL OUTER` joins), or omit `AS {alias_tok.text}` "
+                    f"and reference the merged `USING` column unqualified."
+                )
+        i += 1
+
+
 
 def _fresh_internal_prefix(
     sql_texts: Sequence[str],
@@ -3429,6 +3472,7 @@ def parse_view_ast(
     a `SQLSelectAST` backed by `sqlglot.parse_one`.
     """
     clean = _strip_sql_comments(view_or_select_sql, dialect=dialect).strip().rstrip(";").strip()
+    _refuse_pg_join_using_alias(clean, dialect)
     sg_ast = parse_sql_ast(clean, dialect=dialect)
     toks = _tokenize_sql(clean, read=_sqlglot_dialect(dialect))
     if toks and toks[0].token_type == SQLGlotTokenType.CREATE:
@@ -3476,23 +3520,55 @@ def parse_plain_views(
         if not stmt_s:
             continue
         _refuse_unreadable_unicode_identifiers(stmt_s, eff_dialect)
+        v_name = ""
         try:
             stmt_ast = parse_sql_ast(stmt_s, dialect=eff_dialect)
         except sqlglot.errors.SqlglotError:
-            continue
+            stmt_ast = None
         if (
-            not isinstance(stmt_ast, sqlglot_exp.Create)
-            or (stmt_ast.kind or "").upper() != "VIEW"
-            or _is_materialized_view_create(stmt_ast)
+            stmt_ast is not None
+            and isinstance(stmt_ast, sqlglot_exp.Create)
+            and (stmt_ast.kind or "").upper() == "VIEW"
+            and not _is_materialized_view_create(stmt_ast)
         ):
-            continue
-        target = stmt_ast.this
-        if isinstance(target, sqlglot_exp.Schema) and isinstance(target.this, sqlglot_exp.Table):
-            v_name = target.this.name
-        elif isinstance(target, sqlglot_exp.Table):
-            v_name = target.name
-        else:
-            v_name = ""
+            target = stmt_ast.this
+            if isinstance(target, sqlglot_exp.Schema) and isinstance(target.this, sqlglot_exp.Table):
+                v_name = target.this.name
+            elif isinstance(target, sqlglot_exp.Table):
+                v_name = target.name
+        elif eff_dialect == Dialect.POSTGRES:
+            # A valid PG plain view whose body sqlglot cannot parse (e.g.
+            # `JOIN ... USING (...) AS t`) still needs to be recorded so that
+            # referencing it via `inline_plain_views` refuses cleanly instead
+            # of silently dropping the plain view from `schema_sql`.
+            try:
+                v_toks = _tokenize_sql(stmt_s, read=eff_dialect, commands=False)
+            except sqlglot.errors.SqlglotError:
+                v_toks = []
+            idx = 0
+            if idx < len(v_toks) and v_toks[idx].token_type == SQLGlotTokenType.CREATE:
+                idx += 1
+                if (
+                    idx + 1 < len(v_toks)
+                    and v_toks[idx].text.upper() == "OR"
+                    and v_toks[idx + 1].text.upper() == "REPLACE"
+                ):
+                    idx += 2
+                if idx < len(v_toks) and v_toks[idx].text.upper() in ("TEMP", "TEMPORARY"):
+                    idx += 1
+                if idx < len(v_toks) and v_toks[idx].text.upper() == "RECURSIVE":
+                    idx += 1
+                if idx < len(v_toks) and v_toks[idx].text.upper() == "VIEW":
+                    idx += 1
+                    if idx < len(v_toks) and _is_word_or_ident_token(v_toks[idx]):
+                        name_tok = v_toks[idx]
+                        if (
+                            idx + 2 < len(v_toks)
+                            and v_toks[idx + 1].token_type == SQLGlotTokenType.DOT
+                            and _is_word_or_ident_token(v_toks[idx + 2])
+                        ):
+                            name_tok = v_toks[idx + 2]
+                        v_name = name_tok.text
         if not v_name or v_name.startswith(("__matview_", "__mv_")):
             continue
         out[v_name] = stmt_s
@@ -3668,6 +3744,7 @@ def inline_plain_views(
 
     def _parse_plain_view_body(view_name: str, def_sql: str) -> Tuple[sqlglot_exp.Expr, List[str]]:
         cleaned = _strip_sql_comments(def_sql, dialect=dialect).strip().rstrip(";").strip()
+        _refuse_pg_join_using_alias(cleaned, dialect)
         try:
             ast = parse_sql_ast(cleaned, dialect=dialect).copy()
         except sqlglot.errors.SqlglotError as exc:
@@ -3843,6 +3920,7 @@ def _parse_single_create_view_stmt(
 ) -> ViewSpec:
     """Parses a single `CREATE VIEW ... AS SELECT ...` statement into a `ViewSpec` using `sqlglot.parse_one`."""
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
+    _refuse_pg_join_using_alias(clean, dialect)
     try:
         create_ast = parse_sql_ast(clean, dialect=dialect)
     except sqlglot.errors.SqlglotError as exc:
@@ -4136,6 +4214,7 @@ def _parse_view_definitions(
                 initial_specs.append(_maybe_inline_spec(av))
             continue
         _refuse_unreadable_unicode_identifiers(item, dialect)
+        _refuse_pg_join_using_alias(item, dialect)
         clean = _strip_sql_comments(item, dialect=dialect).strip()
         stmts = [st.strip() for st in _split_top_level(clean, ";", dialect=dialect) if st.strip()]
         if not stmts:
