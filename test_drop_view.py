@@ -952,6 +952,144 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
         self.exercise_dml()
         self.assert_exact(["v_join"])
 
+    def test_backtick_tables_escaped_strings_sql_modes_and_trigger_privilege(self) -> None:
+        """MySQL/MariaDB drop_view() analyzes SHOW CREATE TRIGGER under the
+        trigger's sql_mode and refuses on hidden cross-database triggers."""
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
+
+        # 1. A trigger referencing a backtick-containing table does NOT block
+        #    dropping an unrelated view (MySQL 8.4 garbles information_schema).
+        self.q("CREATE TABLE `a``b` (id INT PRIMARY KEY)")
+        self.q("CREATE TABLE aux_bt (id INT PRIMARY KEY)")
+        self.q(
+            "CREATE TRIGGER trg_bt_unrelated AFTER INSERT ON aux_bt FOR EACH ROW "
+            "BEGIN DECLARE x INT; SELECT COUNT(*) INTO x FROM `a``b`; END"
+        )
+        try:
+            planned = mgr.planned_drop("v_dist")
+            self.assertIsNotNone(planned)
+        finally:
+            self.q("DROP TRIGGER trg_bt_unrelated")
+
+        # 2. A trigger sandwiching v_sum between two backtick-containing table
+        #    names MUST stop drop_view("v_sum").
+        self.q(
+            "CREATE TRIGGER trg_bt_sandwich AFTER INSERT ON aux_bt FOR EACH ROW "
+            "BEGIN DECLARE x INT; SELECT COUNT(*) INTO x FROM `a``b` AS q, v_sum, `a``b` AS r; END"
+        )
+        try:
+            with self.assertRaises(UnsafeDropError) as ctx:
+                mgr.drop_view("v_sum")
+            self.assertIn("trg_bt_sandwich", str(ctx.exception))
+        finally:
+            self.q("DROP TRIGGER trg_bt_sandwich")
+
+        # 3. Backslash-escaped quotes ("\"" and "\\") in a trigger body must not
+        #    swallow v_sum.
+        for tname, lit in (("trg_esc_dq", r'"\""'), ("trg_esc_bs", r'"\\"')):
+            self.q(
+                f"CREATE TRIGGER {tname} AFTER INSERT ON aux_bt FOR EACH ROW "
+                f"BEGIN DECLARE s VARCHAR(10); DECLARE x INT; SET s = {lit}; "
+                f"SELECT COUNT(*) INTO x FROM v_sum; SET s = {lit}; END"
+            )
+            try:
+                with self.assertRaises(UnsafeDropError) as ctx:
+                    mgr.drop_view("v_sum")
+                self.assertIn(tname, str(ctx.exception))
+            finally:
+                self.q(f"DROP TRIGGER {tname}")
+
+        # 4. Trigger created under NO_BACKSLASH_ESCAPES: '\' is a 1-char string
+        #    literal and must not swallow v_sum.
+        old_mode = str(self.rows("SELECT @@SESSION.sql_mode")[0][0] or "")
+        try:
+            self.q("SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES')")
+            self.q(
+                "CREATE TRIGGER trg_nbe AFTER INSERT ON aux_bt FOR EACH ROW "
+                "BEGIN DECLARE s VARCHAR(10); DECLARE x INT; SET s = '\\'; "
+                "SELECT COUNT(*) INTO x FROM v_sum; SET s = '\\'; END"
+            )
+            self.q(f"SET SESSION sql_mode = '{old_mode}'")
+            with self.assertRaises(UnsafeDropError) as ctx:
+                mgr.drop_view("v_sum")
+            self.assertIn("trg_nbe", str(ctx.exception))
+        finally:
+            self.q(f"SET SESSION sql_mode = '{old_mode}'")
+            self.q("DROP TRIGGER IF EXISTS trg_nbe")
+
+        # 5. Trigger in another DB created under ANSI_QUOTES referencing
+        #    "<db>"."v_sum" must stop drop_view("v_sum").
+        other_db = f"{self.db}_aq"
+        admin = self._connect(None)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(f"CREATE DATABASE `{other_db}`")
+                cur.execute(f"CREATE TABLE `{other_db}`.t_aq (id INT PRIMARY KEY)")
+                cur.execute("SELECT @@SESSION.sql_mode")
+                adm_mode = str(cur.fetchone()[0] or "")
+                cur.execute("SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'ANSI_QUOTES')")
+                cur.execute(
+                    f'CREATE TRIGGER "{other_db}"."trg_aq" AFTER INSERT ON "{other_db}"."t_aq" FOR EACH ROW '
+                    f'BEGIN DECLARE x INT; SELECT COUNT(*) INTO x FROM "{self.db}"."v_sum"; END'
+                )
+                cur.execute(f"SET SESSION sql_mode = '{adm_mode}'")
+            with self.assertRaises(UnsafeDropError) as ctx:
+                mgr.drop_view("v_sum")
+            self.assertIn("trg_aq", str(ctx.exception))
+        finally:
+            with admin.cursor() as cur:
+                cur.execute(f"DROP DATABASE IF EXISTS `{other_db}`")
+            admin.close()
+
+        # 6. An EVENT reading v_sum stops drop_view("v_sum").
+        self.q(
+            "CREATE EVENT ev_reads_mv ON SCHEDULE EVERY 1 DAY DISABLE DO "
+            "BEGIN DECLARE x INT; SELECT COUNT(*) INTO x FROM v_sum; END"
+        )
+        try:
+            with self.assertRaises(UnsafeDropError) as ctx:
+                mgr.drop_view("v_sum")
+            self.assertIn("ev_reads_mv", str(ctx.exception))
+        finally:
+            self.q("DROP EVENT IF EXISTS ev_reads_mv")
+
+        # 7. A user with global SHOW VIEW, EVENT, and SELECT (everything EXCEPT
+        #    global TRIGGER) cannot see triggers in another database and must
+        #    refuse with "TRIGGER" + "hidden".
+        user = "mvtrg" + uuid.uuid4().hex[:8]
+        other_tdb = f"{self.db}_ot"
+        admin = self._connect(None)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(f"CREATE DATABASE `{other_tdb}`")
+                cur.execute(f"CREATE TABLE `{other_tdb}`.t_ot (id INT PRIMARY KEY)")
+                cur.execute(
+                    f"CREATE TRIGGER `{other_tdb}`.trg_ot AFTER INSERT ON `{other_tdb}`.t_ot FOR EACH ROW "
+                    f"BEGIN DECLARE x INT; SELECT COUNT(*) INTO x FROM `{self.db}`.v_sum; END"
+                )
+                cur.execute(f"CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'")
+                cur.execute(f"GRANT ALL ON `{self.db}`.* TO '{user}'@'%'")
+                cur.execute(f"GRANT SHOW VIEW, EVENT, SELECT ON *.* TO '{user}'@'%'")
+            import pymysql
+
+            assert self.dsn is not None
+            p = urlparse(self.dsn)
+            limited = pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=user, password="pw", database=self.db)
+            try:
+                with self.assertRaises(UnsafeDropError) as ctx:
+                    MaterializedViewManager(limited, dialect=self.dialect, skip_ensure_catalog=True).drop_view("v_sum")
+                self.assertIn("hidden", str(ctx.exception).lower())
+                self.assertIn("trigger", str(ctx.exception).lower())
+            finally:
+                limited.close()
+        finally:
+            with admin.cursor() as cur:
+                cur.execute(f"DROP USER IF EXISTS '{user}'@'%'")
+                cur.execute(f"DROP DATABASE IF EXISTS `{other_tdb}`")
+            admin.close()
+
+        self.q("DROP TABLE IF EXISTS aux_bt, `a``b`")
+
     def _objects(self) -> Set[Tuple[str, str, str]]:
         db = f"'{self.db}'"
         return {
@@ -972,6 +1110,121 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
                 ),
             ]
         }
+
+
+class MySQLDropDependencyOfflineTests(unittest.TestCase):
+    """Offline unit tests for sql_mode-aware MySQL/MariaDB drop_view()
+    dependency scanning and global visibility privilege checks."""
+
+    def test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments(self) -> None:
+        from matview.view_drop import NameRules, mentions
+        import sqlglot.errors
+
+        rules = NameRules(Dialect.MYSQL, mysql_case_sensitive=True)
+        targets = {"mv"}
+        # Backtick-containing identifier beside mv
+        self.assertTrue(
+            mentions("SELECT * FROM `a``b` AS x, mv, `a``b` AS y", targets, "db1", rules)
+        )
+        self.assertFalse(
+            mentions("SELECT * FROM `a``b` AS x, other, `a``b` AS y", targets, "db1", rules)
+        )
+        # Backslash-escaped quotes in default sql_mode
+        self.assertTrue(mentions(r'SELECT "\"", mv, "\"" FROM t', targets, "db1", rules))
+        self.assertTrue(mentions(r'SELECT "\\", mv, "\\" FROM t', targets, "db1", rules))
+        self.assertTrue(mentions(r"SELECT '\'', mv, '\'' FROM t", targets, "db1", rules))
+        # NO_BACKSLASH_ESCAPES: '\' is a 1-char string literal; with backslash
+        # escapes enabled, the first string would swallow mv and mis-tokenize.
+        try:
+            got_nbe = mentions(r"SELECT '\', mv, '\' FROM t", targets, "db1", rules, sql_mode="NO_BACKSLASH_ESCAPES")
+        except sqlglot.errors.TokenError as exc:
+            self.fail(f"valid NO_BACKSLASH_ESCAPES SQL raised TokenError: {exc}")
+        self.assertTrue(got_nbe)
+        # ANSI_QUOTES and ANSI composite mode: "db1"."mv" is a qualified identifier
+        self.assertTrue(
+            mentions('SELECT * FROM "db1"."mv"', targets, "db1", rules, qualified_only=True, sql_mode="ANSI_QUOTES")
+        )
+        self.assertTrue(
+            mentions('SELECT * FROM "db1"."mv"', targets, "db1", rules, qualified_only=True, sql_mode="ANSI")
+        )
+        self.assertFalse(
+            mentions('SELECT * FROM "db2"."mv"', targets, "db1", rules, qualified_only=True, sql_mode="ANSI_QUOTES")
+        )
+        # Executable comments unwrapped, including strings/identifiers containing */
+        self.assertTrue(mentions("SELECT /*! mv */ 1 FROM t", targets, "db1", rules))
+        self.assertTrue(mentions("SELECT /*M!100000 mv */ 1 FROM t", targets, "db1", rules))
+        self.assertFalse(mentions("SELECT /*! '*/' */ 1 FROM other", targets, "db1", rules))
+        self.assertFalse(mentions("SELECT /*M!100000 '*/' */ 1 FROM other", targets, "db1", rules))
+        self.assertFalse(mentions("SELECT /*! `a*/b` */ 1 FROM other", targets, "db1", rules))
+        self.assertTrue(mentions("SELECT /*! '*/', mv */ 1 FROM other", targets, "db1", rules))
+        # SHOW CREATE DEFINER clause is skipped (never falsely matches target or consumes declared_name)
+        self.assertFalse(
+            mentions(
+                "CREATE DEFINER=`root`@`localhost` TRIGGER `u_audit` AFTER INSERT ON `t` FOR EACH ROW SET @x = 1",
+                {"root"},
+                "db1",
+                rules,
+                declared_name="u_audit",
+            )
+        )
+        self.assertFalse(
+            mentions(
+                "CREATE DEFINER=`mv`@`localhost` PROCEDURE `mv`() SELECT 1",
+                {"mv"},
+                "db1",
+                rules,
+                declared_name="mv",
+            )
+        )
+        # Case-insensitive mode (lower_case_table_names=1/2)
+        ci_rules = NameRules(Dialect.MYSQL, mysql_case_sensitive=False)
+        self.assertTrue(mentions("SELECT * FROM MV", {"mv"}, "db1", ci_rules))
+        # Unterminated string/identifier/executable comment raises TokenError (fails closed)
+        with self.assertRaises(sqlglot.errors.TokenError):
+            mentions("SELECT `unterminated", targets, "db1", rules)
+        with self.assertRaises(sqlglot.errors.TokenError):
+            mentions("SELECT 'unterminated", targets, "db1", rules)
+        with self.assertRaises(sqlglot.errors.TokenError):
+            mentions("SELECT /*! mv", targets, "db1", rules)
+
+    def test_dependents_mysql_refuses_missing_global_privileges_offline(self) -> None:
+        from matview.view_drop import DropPlan, NameRules, dependents_mysql
+
+        class _FakeCur:
+            def __init__(self, grants: List[Tuple[str, ...]]) -> None:
+                self._grants = grants
+                self._last: List[Tuple[Any, ...]] = []
+
+            def execute(self, sql: str) -> None:
+                u = sql.strip().upper()
+                if u.startswith("SHOW GRANTS"):
+                    self._last = list(self._grants)
+                elif u.startswith("SELECT @@SQL_MODE"):
+                    self._last = [("",)]
+                else:
+                    self._last = []
+
+            def fetchall(self) -> List[Tuple[Any, ...]]:
+                return list(self._last)
+
+            def fetchone(self) -> Optional[Tuple[Any, ...]]:
+                return self._last[0] if self._last else None
+
+        plan = DropPlan([], ["mv"], [], [], [], [])
+        rules = NameRules(Dialect.MYSQL, mysql_case_sensitive=True)
+        # Missing TRIGGER on *.* -> fails closed with "hidden"
+        cur_no_trg = _FakeCur([("GRANT SHOW VIEW, EVENT, SELECT ON *.* TO `u`@`%`",)])
+        deps = dependents_mysql(cur_no_trg, "db1", plan, {}, rules)
+        self.assertTrue(any("TRIGGER" in d and "hidden" in d for d in deps), deps)
+        # Missing SHOW VIEW on *.* -> fails closed with "hidden"
+        cur_no_view = _FakeCur([("GRANT TRIGGER, EVENT, SELECT ON *.* TO `u`@`%`",)])
+        deps_v = dependents_mysql(cur_no_view, "db1", plan, {}, rules)
+        self.assertTrue(any("SHOW VIEW" in d and "hidden" in d for d in deps_v), deps_v)
+        # Full global visibility -> clean (both ALL PRIVILEGES and MariaDB SHOW CREATE ROUTINE)
+        cur_ok = _FakeCur([("GRANT ALL PRIVILEGES ON *.* TO `root`@`%`",)])
+        self.assertEqual(dependents_mysql(cur_ok, "db1", plan, {}, rules), [])
+        cur_maria = _FakeCur([("GRANT SHOW VIEW, TRIGGER, EVENT, SHOW CREATE ROUTINE ON *.* TO `u`@`%`",)])
+        self.assertEqual(dependents_mysql(cur_maria, "db1", plan, {}, rules), [])
 
 
 if __name__ == "__main__":

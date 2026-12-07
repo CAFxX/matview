@@ -1720,6 +1720,56 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="mysql-drop-ansi-quotes-ignored",
+        source_path="matview/view_drop.py",
+        original='    ansi_quotes = "ANSI_QUOTES" in modes or "ANSI" in modes',
+        replacement="    ansi_quotes = False",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-no-backslash-escapes-ignored",
+        source_path="matview/view_drop.py",
+        original='    no_backslash = "NO_BACKSLASH_ESCAPES" in modes',
+        replacement="    no_backslash = False",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-missing-global-trigger-priv-allowed",
+        source_path="matview/view_drop.py",
+        original='        if not (has_all or "TRIGGER" in global_privs):',
+        replacement='        if False and not (has_all or "TRIGGER" in global_privs):',
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_dependents_mysql_refuses_missing_global_privileges_offline"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-definer-not-skipped",
+        source_path="matview/view_drop.py",
+        original='            and text.upper() == "DEFINER"',
+        replacement='            and False and text.upper() == "DEFINER"',
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-exec-comment-not-unwrapped",
+        source_path="matview/view_drop.py",
+        original='            if i + 2 < n and sql[i + 2] == "!":',
+        replacement='            if False and i + 2 < n and sql[i + 2] == "!":',
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
 )
 
 

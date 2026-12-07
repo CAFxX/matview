@@ -162,6 +162,287 @@ def _identifier_like(tok: Any) -> bool:
     )
 
 
+def _tokenize_mysql_with_mode(sql: str, sql_mode: str = "") -> List[Tuple[str, str, bool]]:
+    """Tokenize MySQL/MariaDB SQL according to its exact ``sql_mode``.
+
+    Returns ``(kind, text, quoted)`` triples where ``kind`` is ``"IDENT"``,
+    ``"STRING"``, ``"DOT"``, or ``"PUNCT"``. Respects ``ANSI_QUOTES`` / ``ANSI``
+    (double-quoted identifiers) and ``NO_BACKSLASH_ESCAPES`` (disables backslash
+    escapes inside string literals), unwraps executable comments
+    (``/*! ... */`` and ``/*M! ... */``) so their bodies are scanned, and raises
+    ``sqlglot.errors.TokenError`` on unterminated quotes or comments.
+    """
+    modes = {m.strip().upper() for m in (sql_mode or "").split(",") if m.strip()}
+    ansi_quotes = "ANSI_QUOTES" in modes or "ANSI" in modes
+    no_backslash = "NO_BACKSLASH_ESCAPES" in modes
+    tokens: List[Tuple[str, str, bool]] = []
+    n = len(sql)
+    i = 0
+    exec_comment_depth = 0
+
+    def _read_quoted_ident(quote_ch: str, start: int) -> Tuple[str, int]:
+        buf: List[str] = []
+        j = start + 1
+        while j < n:
+            ch = sql[j]
+            if ch == quote_ch:
+                if j + 1 < n and sql[j + 1] == quote_ch:
+                    buf.append(quote_ch)
+                    j += 2
+                    continue
+                return "".join(buf), j + 1
+            buf.append(ch)
+            j += 1
+        raise sqlglot.errors.TokenError(f"Unterminated quoted identifier in MySQL definition at offset {start}")
+
+    def _read_string(quote_ch: str, start: int) -> Tuple[str, int]:
+        buf: List[str] = []
+        j = start + 1
+        while j < n:
+            ch = sql[j]
+            if not no_backslash and ch == "\\":
+                if j + 1 >= n:
+                    raise sqlglot.errors.TokenError(f"Unterminated escape in MySQL string at offset {j}")
+                nxt = sql[j + 1]
+                esc_map = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "b": "\b"}
+                buf.append(esc_map.get(nxt, nxt))
+                j += 2
+                continue
+            if ch == quote_ch:
+                if j + 1 < n and sql[j + 1] == quote_ch:
+                    buf.append(quote_ch)
+                    j += 2
+                    continue
+                return "".join(buf), j + 1
+            buf.append(ch)
+            j += 1
+        raise sqlglot.errors.TokenError(f"Unterminated string literal in MySQL definition at offset {start}")
+
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "#":
+            i += 1
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-" and (i + 2 == n or sql[i + 2].isspace() or ord(sql[i + 2]) < 32):
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "*" and exec_comment_depth > 0 and i + 1 < n and sql[i + 1] == "/":
+            exec_comment_depth -= 1
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                i += 3
+                digits = 0
+                while i < n and digits < 5 and "0" <= sql[i] <= "9":
+                    i += 1
+                    digits += 1
+                exec_comment_depth += 1
+                continue
+            if i + 3 < n and sql[i + 2] in ("M", "m") and sql[i + 3] == "!":
+                i += 4
+                digits = 0
+                while i < n and digits < 6 and "0" <= sql[i] <= "9":
+                    i += 1
+                    digits += 1
+                exec_comment_depth += 1
+                continue
+            end = i + 2
+            while end + 1 < n and not (sql[end] == "*" and sql[end + 1] == "/"):
+                end += 1
+            if end + 1 >= n:
+                raise sqlglot.errors.TokenError(f"Unterminated block comment in MySQL definition at offset {i}")
+            i = end + 2
+            continue
+        if ch == "`":
+            ident, i = _read_quoted_ident("`", i)
+            tokens.append(("IDENT", ident, True))
+            continue
+        if ch == '"':
+            if ansi_quotes:
+                ident, i = _read_quoted_ident('"', i)
+                tokens.append(("IDENT", ident, True))
+            else:
+                text, i = _read_string('"', i)
+                tokens.append(("STRING", text, False))
+            continue
+        if ch == "'":
+            text, i = _read_string("'", i)
+            tokens.append(("STRING", text, False))
+            continue
+        if ch == ".":
+            tokens.append(("DOT", ".", False))
+            i += 1
+            continue
+        if ch.isalpha() or ch in ("_", "$") or ord(ch) >= 0x80:
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in ("_", "$") or ord(sql[j]) >= 0x80):
+                j += 1
+            tokens.append(("IDENT", sql[i:j], False))
+            i = j
+            continue
+        if "0" <= ch <= "9":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in ("_", "$") or ord(sql[j]) >= 0x80):
+                j += 1
+            word = sql[i:j]
+            tokens.append(("PUNCT" if all("0" <= c <= "9" for c in word) else "IDENT", word, False))
+            i = j
+            continue
+        tokens.append(("PUNCT", ch, False))
+        i += 1
+    if exec_comment_depth > 0:
+        raise sqlglot.errors.TokenError("Unterminated executable comment in MySQL definition")
+    return tokens
+
+
+def _mysql_mentions(
+    sql: str,
+    targets: Set[str],
+    schema: str,
+    rules: NameRules,
+    *,
+    sql_mode: str = "",
+    declared_name: Optional[str] = None,
+    qualified_only: bool = False,
+    _depth: int = 0,
+) -> bool:
+    """MySQL/MariaDB-specific ``mentions()`` using ``_tokenize_mysql_with_mode``."""
+    tokens = _tokenize_mysql_with_mode(sql, sql_mode)
+    own_schema = rules.stored(schema)
+    pending_declared = rules.stored(declared_name) if declared_name else None
+    i = 0
+    ntoks = len(tokens)
+    while i < ntoks:
+        kind, text, quoted = tokens[i]
+        # Skip SHOW CREATE's DEFINER = `user`@`host` clause so usernames/hosts
+        # never falsely match targets or prematurely consume pending_declared.
+        if (
+            kind == "IDENT"
+            and not quoted
+            and text.upper() == "DEFINER"
+            and i + 2 < ntoks
+            and tokens[i + 1] == ("PUNCT", "=", False)
+        ):
+            i += 3  # skip DEFINER = <user>
+            if i + 1 < ntoks and tokens[i] == ("PUNCT", "@", False):
+                i += 2  # skip @ <host>
+            continue
+        if pending_declared is not None and kind == "IDENT":
+            if rules.written(text, quoted) == pending_declared:
+                pending_declared = None
+                i += 1
+                continue
+        if kind == "STRING":
+            if _depth < 3 and text:
+                try:
+                    if _mysql_mentions(
+                        text,
+                        targets,
+                        schema,
+                        rules,
+                        sql_mode=sql_mode,
+                        declared_name=None,
+                        qualified_only=qualified_only,
+                        _depth=_depth + 1,
+                    ):
+                        return True
+                except sqlglot.errors.TokenError:
+                    pass
+            i += 1
+            continue
+        if kind != "IDENT":
+            i += 1
+            continue
+        if rules.written(text, quoted) not in targets:
+            i += 1
+            continue
+        if i >= 2 and tokens[i - 1][0] == "DOT" and tokens[i - 2][0] == "IDENT":
+            qualifier = rules.written(tokens[i - 2][1], tokens[i - 2][2])
+            if qualifier != own_schema:
+                i += 1
+                continue
+        elif qualified_only:
+            i += 1
+            continue
+        return True
+    return False
+
+
+def _mysql_global_privileges(cur: Any, session_sql_mode: str = "") -> Optional[Set[str]]:
+    """Return global (``*.*``) privileges for ``CURRENT_USER()`` (including active
+    roles when available) from ``SHOW GRANTS``.
+
+    Returns ``None`` if grants cannot be read or parsed (fail closed).
+    """
+    grant_stmts: List[str] = []
+    try:
+        cur.execute("SHOW GRANTS FOR CURRENT_USER()")
+        rows = cur.fetchall()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    grant_stmts.extend(str(r[0] or "") for r in rows)
+    # Also expand active roles if CURRENT_ROLE() is supported and non-empty.
+    try:
+        cur.execute("SELECT CURRENT_ROLE()")
+        role_row = cur.fetchone()
+        role_str = str(role_row[0] or "").strip() if role_row and role_row[0] is not None else ""
+    except Exception:
+        role_str = ""
+    if role_str and role_str.upper() != "NONE":
+        try:
+            cur.execute(f"SHOW GRANTS FOR CURRENT_USER() USING {role_str}")
+            grant_stmts.extend(str(r[0] or "") for r in cur.fetchall())
+        except Exception:
+            # MariaDB uses SHOW GRANTS FOR <role> rather than USING <role>.
+            try:
+                cur.execute(f"SHOW GRANTS FOR {role_str}")
+                grant_stmts.extend(str(r[0] or "") for r in cur.fetchall())
+            except Exception:
+                pass
+    privs: Set[str] = set()
+    for stmt in grant_stmts:
+        try:
+            toks = _tokenize_mysql_with_mode(stmt, session_sql_mode)
+        except sqlglot.errors.TokenError:
+            return None
+        # Match: GRANT <priv1>, <priv2>, ... ON *.* TO ...
+        if not toks or toks[0][0] != "IDENT" or toks[0][1].upper() != "GRANT":
+            continue
+        on_idx: Optional[int] = None
+        for idx in range(1, len(toks)):
+            if toks[idx][0] == "IDENT" and toks[idx][1].upper() == "ON":
+                on_idx = idx
+                break
+        if on_idx is None or on_idx + 3 >= len(toks):
+            continue
+        if (
+            toks[on_idx + 1] == ("PUNCT", "*", False)
+            and toks[on_idx + 2] == ("DOT", ".", False)
+            and toks[on_idx + 3] == ("PUNCT", "*", False)
+        ):
+            cur_words: List[str] = []
+            for kind, text, _ in toks[1:on_idx]:
+                if kind == "PUNCT" and text == ",":
+                    if cur_words:
+                        privs.add(" ".join(cur_words))
+                        cur_words = []
+                elif kind == "IDENT":
+                    cur_words.append(text.upper())
+            if cur_words:
+                privs.add(" ".join(cur_words))
+    return privs
+
+
 def mentions(
     sql: str,
     targets: Set[str],
@@ -170,6 +451,7 @@ def mentions(
     declared_name: Optional[str] = None,
     qualified_only: bool = False,
     _depth: int = 0,
+    sql_mode: str = "",
 ) -> bool:
     """Whether any identifier in ``sql`` names one of ``targets`` (normalized with ``rules.stored``).
 
@@ -179,6 +461,17 @@ def mentions(
     ``declared_name`` (the name a ``CREATE`` statement declares). Raises
     sqlglot.errors.TokenError when ``sql`` cannot be tokenized.
     """
+    if rules.dialect == Dialect.MYSQL:
+        return _mysql_mentions(
+            sql,
+            targets,
+            schema,
+            rules,
+            sql_mode=sql_mode,
+            declared_name=declared_name,
+            qualified_only=qualified_only,
+            _depth=_depth,
+        )
     tokens = sqlglot.tokenize(sql, read=_sqlglot_dialect(rules.dialect))
     own_schema = rules.stored(schema)
     pending_declared = rules.stored(declared_name) if declared_name else None
@@ -446,36 +739,188 @@ def dependents_sqlite(cur: Any, plan: DropPlan, catalog: Dict[str, Dict[str, Any
     return found
 
 
+def _mysql_qual(schema_name: str, obj_name: str) -> str:
+    return (
+        f"{_ident(schema_name).sql(dialect='mysql')}."
+        f"{_ident(obj_name).sql(dialect='mysql')}"
+    )
+
+
 def dependents_mysql(
     cur: Any, schema: str, plan: DropPlan, catalog: Dict[str, Dict[str, Any]], rules: NameRules
 ) -> List[str]:
     targets = _targets(plan, rules)
     recorded = {"view": _recorded(catalog, "view", rules), "trigger": _recorded(catalog, "trigger", rules)}
-    system = "('mysql', 'sys', 'information_schema', 'performance_schema')"
-    queries = [
-        ("view", f"SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA NOT IN {system}"),
-        ("trigger", f"SELECT TRIGGER_SCHEMA, TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA NOT IN {system}"),
-        ("routine", f"SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN {system}"),
-        ("event", f"SELECT EVENT_SCHEMA, EVENT_NAME, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA NOT IN {system}"),
-    ]
     found: List[str] = []
-    for kind, sql in queries:
-        cur.execute(sql + " ORDER BY 1, 2")
-        for obj_schema, name, definition in cur.fetchall():
-            obj_schema_s, name_s = str(obj_schema), str(name)
-            here = rules.same(obj_schema_s, schema)
-            if here and rules.stored(name_s) in recorded.get(kind, set()):
-                continue  # matview's own (this catalog records it)
-            label = f"{kind} {obj_schema_s}.{name_s}"
-            if not definition:
-                found.append(f"{label} (its definition is hidden from this user)")
-                continue
-            try:
-                # Unqualified names in another database's objects resolve there.
-                if mentions(str(definition), targets, schema, rules, qualified_only=not here):
-                    found.append(label)
-            except sqlglot.errors.TokenError:
-                found.append(f"{label} (definition could not be analyzed)")
+
+    try:
+        cur.execute("SELECT @@sql_mode")
+        sm_row = cur.fetchone()
+        session_sql_mode = str(sm_row[0] or "") if sm_row else ""
+    except Exception:
+        found.append("session sql_mode could not be read (view definitions may be hidden or mis-tokenized)")
+        session_sql_mode = ""
+
+    # Verify the current user can enumerate all views, triggers, routines, and
+    # events across every database; without global visibility privileges,
+    # information_schema silently omits other databases' objects.
+    global_privs = _mysql_global_privileges(cur, session_sql_mode)
+    if global_privs is None:
+        found.append("other databases' objects may be hidden from this user (could not verify global privileges)")
+    else:
+        has_all = "ALL PRIVILEGES" in global_privs or "ALL" in global_privs
+        if not (has_all or "SHOW VIEW" in global_privs):
+            found.append("other databases' views may be hidden from this user (missing global SHOW VIEW privilege)")
+        if not (has_all or "TRIGGER" in global_privs):
+            found.append("other databases' triggers may be hidden from this user (missing global TRIGGER privilege)")
+        if not (has_all or "EVENT" in global_privs):
+            found.append("other databases' events may be hidden from this user (missing global EVENT privilege)")
+        if not (
+            has_all
+            or "SHOW_ROUTINE" in global_privs
+            or "SHOW ROUTINE" in global_privs
+            or "SHOW CREATE ROUTINE" in global_privs
+            or "SELECT" in global_privs
+            or "ALTER ROUTINE" in global_privs
+            or "CREATE ROUTINE" in global_privs
+        ):
+            found.append("other databases' routines may be hidden from this user (missing global SHOW_ROUTINE/SELECT privilege)")
+
+    system = "('mysql', 'sys', 'information_schema', 'performance_schema')"
+
+    def _check_definition(
+        label: str,
+        definition: Optional[str],
+        sql_mode: str,
+        declared_name: str,
+        qualified_only: bool,
+    ) -> None:
+        if not definition:
+            found.append(f"{label} (its definition is hidden from this user)")
+            return
+        try:
+            if _mysql_mentions(
+                definition,
+                targets,
+                schema,
+                rules,
+                sql_mode=sql_mode,
+                declared_name=declared_name,
+                qualified_only=qualified_only,
+            ):
+                found.append(label)
+        except sqlglot.errors.TokenError:
+            found.append(f"{label} (definition could not be analyzed)")
+
+    # 1. Views: SHOW CREATE VIEW avoids information_schema truncation/garbling.
+    # On MySQL, SHOW CREATE VIEW omits the qualifier for tables in the caller's
+    # current database (which is ``schema``), while qualifying tables in other
+    # databases (including ``obj_schema``), so unqualified names resolve in
+    # ``schema`` and ``qualified_only`` must be False.
+    try:
+        cur.execute(
+            f"SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEWS "
+            f"WHERE TABLE_SCHEMA NOT IN {system} ORDER BY 1, 2"
+        )
+        view_rows = cur.fetchall()
+    except Exception:
+        found.append("views could not be enumerated (information_schema.VIEWS unreadable)")
+        view_rows = ()
+    for obj_schema, name in view_rows:
+        obj_schema_s, name_s = str(obj_schema), str(name)
+        here = rules.same(obj_schema_s, schema)
+        if here and rules.stored(name_s) in recorded["view"]:
+            continue
+        label = f"view {obj_schema_s}.{name_s}"
+        try:
+            cur.execute(f"SHOW CREATE VIEW {_mysql_qual(obj_schema_s, name_s)}")
+            row = cur.fetchone()
+            definition = str(row[1]) if row and len(row) > 1 and row[1] else None
+        except Exception:
+            found.append(f"{label} (its definition is hidden or could not be read)")
+            continue
+        _check_definition(label, definition, session_sql_mode, name_s, qualified_only=False)
+
+    # 2. Triggers: SHOW CREATE TRIGGER preserves backtick-containing identifiers
+    # that MySQL 8.4/9.x garble in information_schema.TRIGGERS.ACTION_STATEMENT,
+    # and reports the trigger's exact sql_mode.
+    try:
+        cur.execute(
+            f"SELECT TRIGGER_SCHEMA, TRIGGER_NAME FROM information_schema.TRIGGERS "
+            f"WHERE TRIGGER_SCHEMA NOT IN {system} ORDER BY 1, 2"
+        )
+        trigger_rows = cur.fetchall()
+    except Exception:
+        found.append("triggers could not be enumerated (information_schema.TRIGGERS unreadable)")
+        trigger_rows = ()
+    for obj_schema, name in trigger_rows:
+        obj_schema_s, name_s = str(obj_schema), str(name)
+        here = rules.same(obj_schema_s, schema)
+        if here and rules.stored(name_s) in recorded["trigger"]:
+            continue
+        label = f"trigger {obj_schema_s}.{name_s}"
+        try:
+            cur.execute(f"SHOW CREATE TRIGGER {_mysql_qual(obj_schema_s, name_s)}")
+            row = cur.fetchone()
+            trg_mode = str(row[1] or "") if row and len(row) > 1 else ""
+            definition = str(row[2]) if row and len(row) > 2 and row[2] else None
+        except Exception:
+            found.append(f"{label} (its definition is hidden or could not be read)")
+            continue
+        _check_definition(label, definition, trg_mode, name_s, qualified_only=not here)
+
+    # 3. Routines (procedures & functions): SHOW CREATE PROCEDURE/FUNCTION.
+    try:
+        cur.execute(
+            f"SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES "
+            f"WHERE ROUTINE_SCHEMA NOT IN {system} ORDER BY 1, 2, 3"
+        )
+        routine_rows = cur.fetchall()
+    except Exception:
+        found.append("routines could not be enumerated (information_schema.ROUTINES unreadable)")
+        routine_rows = ()
+    for obj_schema, name, rtype in routine_rows:
+        obj_schema_s, name_s = str(obj_schema), str(name)
+        here = rules.same(obj_schema_s, schema)
+        label = f"routine {obj_schema_s}.{name_s}"
+        rtype_u = str(rtype or "").upper()
+        if rtype_u not in ("PROCEDURE", "FUNCTION"):
+            found.append(f"{label} (unknown routine type {rtype_u!r})")
+            continue
+        try:
+            cur.execute(f"SHOW CREATE {rtype_u} {_mysql_qual(obj_schema_s, name_s)}")
+            row = cur.fetchone()
+            r_mode = str(row[1] or "") if row and len(row) > 1 else ""
+            definition = str(row[2]) if row and len(row) > 2 and row[2] else None
+        except Exception:
+            found.append(f"{label} (its definition is hidden or could not be read)")
+            continue
+        _check_definition(label, definition, r_mode, name_s, qualified_only=not here)
+
+    # 4. Events: SHOW CREATE EVENT.
+    try:
+        cur.execute(
+            f"SELECT EVENT_SCHEMA, EVENT_NAME FROM information_schema.EVENTS "
+            f"WHERE EVENT_SCHEMA NOT IN {system} ORDER BY 1, 2"
+        )
+        event_rows = cur.fetchall()
+    except Exception:
+        found.append("events could not be enumerated (information_schema.EVENTS unreadable)")
+        event_rows = ()
+    for obj_schema, name in event_rows:
+        obj_schema_s, name_s = str(obj_schema), str(name)
+        here = rules.same(obj_schema_s, schema)
+        label = f"event {obj_schema_s}.{name_s}"
+        try:
+            cur.execute(f"SHOW CREATE EVENT {_mysql_qual(obj_schema_s, name_s)}")
+            row = cur.fetchone()
+            ev_mode = str(row[1] or "") if row and len(row) > 1 else ""
+            definition = str(row[3]) if row and len(row) > 3 and row[3] else None
+        except Exception:
+            found.append(f"{label} (its definition is hidden or could not be read)")
+            continue
+        _check_definition(label, definition, ev_mode, name_s, qualified_only=not here)
+
     return found
 
 
