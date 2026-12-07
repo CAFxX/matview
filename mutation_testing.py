@@ -1720,6 +1720,56 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="pg-drop-function-splits-dotted-schema",
+        source_path="matview/view_drop.py",
+        original=(
+            '                f"{_ident(schema).sql(dialect=\'postgres\')}."\n'
+            '                f"{_ident(str(row[1])).sql(dialect=\'postgres\')}({row[2]})"'
+        ),
+        replacement=(
+            '                f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."\n'
+            '                f"{quote_sql_identifier(str(row[1]), Dialect.POSTGRES, force=True)}({row[2]})"'
+        ),
+        target_test=(
+            "test_drop_view.PostgresDottedSchemaDropOfflineTest."
+            "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
+        ),
+    ),
+    Mutant(
+        name="pg-drop-function-unquoted-regprocedure",
+        source_path="matview/view_drop.py",
+        original=(
+            '            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure("\n'
+            '            "pg_catalog.quote_ident(?) || \'.\' || pg_catalog.quote_ident(?) || ?)",\n'
+            '            (schema, schema, fn_name, args_suffix),'
+        ),
+        replacement=(
+            '            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure("\n'
+            '            "pg_catalog.quote_ident(?) || \'.\' || ?)",\n'
+            '            (schema, schema, fn_name + args_suffix),'
+        ),
+        target_test=(
+            "test_drop_view.PostgresDottedSchemaDropOfflineTest."
+            "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
+        ),
+    ),
+    Mutant(
+        name="pg-schema-catalog-splits-dotted-schema",
+        source_path="matview/view_drop.py",
+        original=(
+            '        f"{_ident(schema).sql(dialect=\'postgres\')}."\n'
+            '        f"{_ident(catalog_table).sql(dialect=\'postgres\')}"'
+        ),
+        replacement=(
+            '        f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."\n'
+            '        f"{quote_sql_identifier(catalog_table, Dialect.POSTGRES, force=True)}"'
+        ),
+        target_test=(
+            "test_drop_view.PostgresDottedSchemaDropOfflineTest."
+            "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
+        ),
+    ),
 )
 
 

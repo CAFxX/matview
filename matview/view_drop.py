@@ -344,19 +344,21 @@ def plan_postgres(cur: Any, execute: Execute, schema: str, view: str, entry: Dic
 
     functions: List[Tuple[int, str, str]] = []  # (oid, name, DROP statement)
     for fn in entry["function_names"]:
-        signature = fn if "(" in fn else fn + "()"
+        fn_name, has_args, fn_args = str(fn).partition("(")
+        args_suffix = f"({fn_args}" if has_args else "()"
         execute(
             cur,
             "SELECT p.oid, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) "
             "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure(pg_catalog.quote_ident(?) || '.' || ?)",
-            (schema, schema, signature),
+            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure("
+            "pg_catalog.quote_ident(?) || '.' || pg_catalog.quote_ident(?) || ?)",
+            (schema, schema, fn_name, args_suffix),
         )
         row = cur.fetchone()
         if row:
             qualified = (
-                f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."
-                f"{quote_sql_identifier(str(row[1]), Dialect.POSTGRES, force=True)}({row[2]})"
+                f"{_ident(schema).sql(dialect='postgres')}."
+                f"{_ident(str(row[1])).sql(dialect='postgres')}({row[2]})"
             )
             functions.append((int(row[0]), str(row[1]), f"DROP FUNCTION {qualified};"))
     fn_oids = [f[0] for f in functions]
@@ -500,8 +502,8 @@ def _schema_catalog_functions(cur: Any, execute: Execute, schema: str, catalog_t
     if not cur.fetchall():
         return None
     qualified = (
-        f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."
-        f"{quote_sql_identifier(catalog_table, Dialect.POSTGRES, force=True)}"
+        f"{_ident(schema).sql(dialect='postgres')}."
+        f"{_ident(catalog_table).sql(dialect='postgres')}"
     )
     cur.execute(f"SELECT function_names_json FROM {qualified}")
     names: List[Any] = []

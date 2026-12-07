@@ -774,6 +774,78 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         self.exercise_dml()
         self.assert_exact(["v_join"])
 
+    def test_drop_view_in_dotted_schema(self) -> None:
+        """PostgreSQL: drop_view() succeeds in a schema whose name contains a dot
+        (including dotted view names, cross-schema matview catalogs in another
+        dotted schema, and user-function dependent refusal)."""
+        s_ab = f"{self.schema}.a.b"
+        s_cd = f"{self.schema}.c.d"
+        import psycopg2
+
+        q_ab = f'"{s_ab}"'
+        q_cd = f'"{s_cd}"'
+        conn = psycopg2.connect(self.dsn)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA IF EXISTS {q_ab} CASCADE")
+                cur.execute(f"DROP SCHEMA IF EXISTS {q_cd} CASCADE")
+                cur.execute(f"CREATE SCHEMA {q_ab}")
+                cur.execute(f"CREATE SCHEMA {q_cd}")
+                cur.execute(f"CREATE TABLE {q_ab}.t (id INT PRIMARY KEY, v INT NOT NULL)")
+                cur.execute(f"INSERT INTO {q_ab}.t VALUES (1, 10)")
+                cur.execute(f"CREATE TABLE {q_cd}.t (id INT PRIMARY KEY, v INT NOT NULL)")
+                cur.execute(f"INSERT INTO {q_cd}.t VALUES (1, 20)")
+                cur.execute(f"SET search_path TO {q_cd}")
+            conn.commit()
+            mgr_cd = MaterializedViewManager(conn, dialect=self.dialect)
+            mgr_cd.register_view("CREATE VIEW v AS SELECT id, v FROM t")
+
+            with conn.cursor() as cur:
+                cur.execute(f"SET search_path TO {q_ab}")
+            conn.commit()
+            mgr_ab = MaterializedViewManager(conn, dialect=self.dialect)
+            mgr_ab.register_view("CREATE VIEW v AS SELECT id, v FROM t")
+            mgr_ab.register_view('CREATE VIEW "my.v" AS SELECT id, v FROM t')
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"CREATE FUNCTION {q_ab}.user_reads_v() RETURNS BIGINT LANGUAGE SQL "
+                    f"AS $$ SELECT COUNT(*) FROM {q_ab}.v $$"
+                )
+            conn.commit()
+            with self.assertRaises(UnsafeDropError):
+                mgr_ab.drop_view("v")
+            with conn.cursor() as cur:
+                cur.execute(f"DROP FUNCTION {q_ab}.user_reads_v()")
+            conn.commit()
+
+            plan_v = mgr_ab.planned_drop("v")
+            self.assertTrue(any(step.kind == "function" and f'{q_ab}.' in step.sql for step in plan_v))
+
+            self.assertTrue(mgr_ab.drop_view("v"))
+            self.assertTrue(mgr_ab.drop_view("my.v"))
+            self.assertFalse(mgr_ab.drop_view("v"))
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT p.proname FROM pg_catalog.pg_proc p "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                    "WHERE n.nspname = %s",
+                    (s_ab,),
+                )
+                self.assertEqual(cur.fetchall(), [])
+                cur.execute(f"SELECT id, v FROM {q_ab}.t")
+                self.assertEqual(cur.fetchall(), [(1, 10)])
+                cur.execute(f"SELECT id, v FROM {q_cd}.v")
+                self.assertEqual(cur.fetchall(), [(1, 20)])
+            conn.commit()
+        finally:
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA IF EXISTS {q_ab} CASCADE")
+                cur.execute(f"DROP SCHEMA IF EXISTS {q_cd} CASCADE")
+            conn.commit()
+            conn.close()
+
     def _objects(self) -> Set[Tuple[str, str, str]]:
         ns = f"'{self.schema}'"
         rels = self.rows(
@@ -972,6 +1044,92 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
                 ),
             ]
         }
+
+
+class PostgresDottedSchemaDropOfflineTest(unittest.TestCase):
+    """Offline unit test verifying that PostgreSQL drop planning and cross-schema
+    catalog reads do not split dotted schema, function, or catalog names at '.'
+    and do not strip literal outer quotes/spaces from raw catalog names."""
+
+    def test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers(self) -> None:
+        from matview import view_drop
+
+        executed: List[str] = []
+        proc_calls: List[Tuple[str, Tuple[Any, ...]]] = []
+
+        class _FakeCur:
+            def __init__(self) -> None:
+                self._one: Any = None
+                self._many: List[Any] = []
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                executed.append(sql)
+                if "SELECT function_names_json FROM" in sql:
+                    self._many = [('["fn_one()"]',)]
+
+            def fetchone(self) -> Any:
+                return self._one
+
+            def fetchall(self) -> List[Any]:
+                return list(self._many)
+
+        cur = _FakeCur()
+
+        def fake_exec(c: Any, sql: str, params: Any) -> None:
+            executed.append(f"{sql} | {params!r}")
+            if "FROM pg_catalog.pg_class c" in sql and "c.relname::text = ANY" in sql:
+                c._many = [(10, "v", "v"), (11, "__matview_store_v", "r")]
+            elif "FROM pg_catalog.pg_proc p" in sql:
+                proc_calls.append((sql, tuple(params)))
+                c._one = (20, "my.fn", "integer")
+            elif "FROM pg_catalog.pg_trigger t" in sql:
+                c._many = []
+            elif "has_table_privilege" in sql:
+                c._many = [(99,)]
+
+        # Standard dotted schema + dotted function name with argument list.
+        plan = view_drop.plan_postgres(
+            cur,
+            fake_exec,
+            "a.b",
+            "v",
+            {
+                "backing_table": "__matview_store_v",
+                "aux_tables": [],
+                "trigger_names": [],
+                "function_names": ["my.fn(integer)"],
+            },
+        )
+        fn_steps = [s for s in plan.steps if s.kind == "function"]
+        self.assertEqual(len(fn_steps), 1)
+        self.assertEqual(fn_steps[0].sql, 'DROP FUNCTION "a.b"."my.fn"(integer);')
+        self.assertEqual(len(proc_calls), 1)
+        self.assertIn("pg_catalog.quote_ident(?) || '.' || pg_catalog.quote_ident(?) || ?", proc_calls[0][0])
+        self.assertEqual(proc_calls[0][1], ("a.b", "a.b", "my.fn", "(integer)"))
+
+        # Raw catalog schema containing literal outer quotes and spaces must be preserved verbatim.
+        plan_q = view_drop.plan_postgres(
+            cur,
+            fake_exec,
+            '"a.b"',
+            "v",
+            {
+                "backing_table": "__matview_store_v",
+                "aux_tables": [],
+                "trigger_names": [],
+                "function_names": ["my.fn(integer)"],
+            },
+        )
+        fn_steps_q = [s for s in plan_q.steps if s.kind == "function"]
+        self.assertEqual(fn_steps_q[0].sql, 'DROP FUNCTION """a.b"""."my.fn"(integer);')
+
+        fns = view_drop._schema_catalog_functions(cur, fake_exec, "c.d", "my.cat")
+        self.assertEqual(fns, {("fn_one", "")})
+        self.assertIn('SELECT function_names_json FROM "c.d"."my.cat"', executed)
+
+        fns_sp = view_drop._schema_catalog_functions(cur, fake_exec, " c.d ", "my.cat")
+        self.assertEqual(fns_sp, {("fn_one", "")})
+        self.assertIn('SELECT function_names_json FROM " c.d "."my.cat"', executed)
 
 
 if __name__ == "__main__":
