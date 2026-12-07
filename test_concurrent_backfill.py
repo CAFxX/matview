@@ -8605,10 +8605,6 @@ class TestMySqlChunkedBackfillConcurrency(unittest.TestCase):
             admin.close()
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class PostgresPercentLiteralBackfillTests(unittest.TestCase):
     """Regression: SQL percent signs must survive psycopg parameter binding."""
 
@@ -8670,3 +8666,9 @@ class PostgresPercentLiteralBackfillTests(unittest.TestCase):
                 conn.cursor().execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
             finally:
                 conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
