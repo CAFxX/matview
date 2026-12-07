@@ -238,7 +238,13 @@ _PINNING_NODES = (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ, sqlglot_exp.In)
 
 
 def _is_ordering_quantified(node: sqlglot_exp.Expr) -> bool:
-    return isinstance(node, _ORDERING_NODES) and isinstance(node.expression, (sqlglot_exp.Any, sqlglot_exp.All))
+    if not isinstance(node, _ORDERING_NODES):
+        return False
+    right = node.expression
+    # sqlglot reads ``ALL ((SELECT ..))`` as a call of a function named ALL.
+    return isinstance(right, (sqlglot_exp.Any, sqlglot_exp.All)) or (
+        isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in ("ANY", "SOME", "ALL")
+    )
 
 
 def _stands_in_condition(node: sqlglot_exp.Expr) -> bool:
@@ -481,11 +487,23 @@ def guard_mysql_quantified_comparisons(sql: str, mariadb: bool = False) -> str:
         sources: Optional[_Sources] = _Sources(root)
     except sqlglot.errors.SqlglotError:  # a query sqlglot cannot scope: guard every condition
         sources = None
+    toks = sqlglot.tokenize(sql, read="mysql")
+    bare_null_safe = any(a.text == "<=>" and b.text != "(" for a, b in zip(toks, toks[1:]))
     targets: List[sqlglot_exp.Expr] = []
     for node in root.walk():
         # A row left side is not rewritten by the server into a MIN/MAX comparison.
         if not (_is_ordering_quantified(node) and _stands_in_condition(node)) or isinstance(node.this, sqlglot_exp.Tuple):
             continue
+        parent, operand = node.parent, node
+        # sqlglot puts parentheses of its own after ``<=>``.
+        if isinstance(parent, sqlglot_exp.Paren) and isinstance(parent.parent, sqlglot_exp.NullSafeEQ) and bare_null_safe:
+            parent, operand = parent.parent, parent
+        if isinstance(parent, (sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.NullSafeEQ)) and operand is parent.expression:
+            # The server groups these from the left, the parser does not: the left side to guard is another one.
+            raise UnsupportedMaterializedViewError(
+                f"the server compares {parent.this.sql(dialect='mysql')!r} before the quantified comparison in "
+                f"{parent.sql(dialect='mysql')!r}. Parenthesize the comparison you mean."
+            )
         if mariadb and not _in_membership_subquery(node):
             continue
         varies, bound = sources.classify(node.this) if sources is not None else (False, True)
@@ -493,7 +511,6 @@ def guard_mysql_quantified_comparisons(sql: str, mariadb: bool = False) -> str:
             targets.append(node)
     if not targets:
         return sql
-    toks = sqlglot.tokenize(sql, read="mysql")
     located = _locate_left_sides(sql, toks, targets)
     refusal = UnsupportedMaterializedViewError(
         "MySQL 8.4 may keep the answer of a quantified comparison across trigger executions when its left "
