@@ -920,6 +920,19 @@ also supports other drivers (APSW, SQLCipher, libSQL on SQLite) and documents
 the per-driver behaviour: [Transactions and
 drivers](docs/internal-api.md#transactions-and-drivers).
 
+The stored column types are the engine's own result types of the view's query,
+read through a temporary view (PostgreSQL) or table (MySQL/MariaDB). matview
+reads them only where no transaction it did not open can be in progress: the
+CLI's own connection (MySQL/MariaDB with autocommit on), a Python API
+connection that is idle (on MySQL/MariaDB also with autocommit on), or right
+before a lifecycle operation's own DDL. Checks, diffs and no-op operations
+never read them: they reuse the types stored at registration while a
+fingerprint of the catalog they derive from (source column types and
+collations, called functions' return types) is unchanged, and report the view
+as drifted otherwise. A diff or `generate` that needs new types on a
+connection where they cannot be read refuses (exit code 4) instead of guessing;
+PostgreSQL also needs a read-write transaction and the `TEMPORARY` privilege.
+
 ### Name resolution in maintenance code
 
 Triggers run in the writer's session, so that session must not decide which

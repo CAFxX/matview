@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import uuid
 import re
 import sqlite3
 import sqlglot
@@ -1163,6 +1164,31 @@ def _rewrite_mysql_trim_trailing(sql: str) -> str:
         sql = f"{sql[:m.start()]}MV_TRIM_TRAILING({src}, {rem}){sql[i:]}"
 
 
+def _strip_mysql_index_prefix_lengths(sql: str) -> str:
+    """A MySQL ``CREATE INDEX`` with key prefix lengths (``col(768)``, emitted for
+    TEXT/BLOB columns) as the whole-column index SQLite understands; a prefix
+    only changes selectivity, never results. Read through the sqlglot AST."""
+    import sqlglot
+    from sqlglot import exp as _exp
+
+    try:
+        node = sqlglot.parse_one(sql.strip().rstrip(";"), read="mysql")
+    except sqlglot.errors.SqlglotError:
+        return sql
+    index = node.this if isinstance(node, _exp.Create) else None
+    params = index.args.get("params") if isinstance(index, _exp.Index) else None
+    cols = params.args.get("columns") if isinstance(params, _exp.IndexParameters) else None
+    if not cols:
+        return sql
+    changed = False
+    for col in cols:
+        inner = col.this if isinstance(col, _exp.Ordered) else col
+        if isinstance(inner, _exp.Anonymous) and len(inner.expressions) == 1 and isinstance(inner.expressions[0], _exp.Literal):
+            inner.replace(_exp.column(inner.name))
+            changed = True
+    return node.sql(dialect="mysql") + ";" if changed else sql
+
+
 def _transpile_mysql_expr_to_sqlite(sql: str, pk_cols: Sequence[str] = ("__mv_pk",)) -> str:
     s = _rewrite_mysql_trim_trailing(_strip_row_locking_clause(sql))
     s = re.sub(r"\bCREATE\s+ALGORITHM\s*=\s*\w+\s+VIEW\b", "CREATE VIEW", s, flags=re.IGNORECASE)
@@ -1227,8 +1253,32 @@ MYSQL_UNMODELLED_METADATA = ("null_ok", "decimal_precision", "string_length")
 _MYSQL_STRING_TYPE_CODES = (15, 252, 253, 254)
 
 
+# MySQL/MariaDB send some character results with a wire type that no stored
+# column has: COALESCE(text_col, 'x') is sent as VAR_STRING (253) although the
+# server's own column for it (CREATE TABLE ... AS SELECT) is TEXT (sent as 252).
+# A wire type-code difference inside this family is accepted only when the
+# catalog types (type, length, collation) the server derives for both results
+# are identical (see _mysql_catalog_types).
+_MYSQL_STRING_WIRE_FAMILY = frozenset({249, 250, 251, 252, 253})
+
+
+def _mysql_catalog_types(cur: Any, select_sql: str) -> List[Tuple[str, str, Any]]:
+    """(name, type, collation) of every column of the table MySQL/MariaDB
+    create for ``select_sql``'s result (the server's own result types)."""
+    name = f"__oracle_cat_{uuid.uuid4().hex[:12]}"
+    cur.execute(f"CREATE TEMPORARY TABLE {name} AS SELECT * FROM ({select_sql}) AS __q LIMIT 0")
+    try:
+        cur.execute(f"SHOW FULL COLUMNS FROM {name}")
+        return [(str(r[0]), str(r[1]), r[2]) for r in cur.fetchall()]
+    finally:
+        cur.execute(f"DROP TEMPORARY TABLE IF EXISTS {name}")
+
+
 def _result_description_mismatches(
-    family: str, mv_description: Optional[Sequence[Any]], live_description: Optional[Sequence[Any]]
+    family: str,
+    mv_description: Optional[Sequence[Any]],
+    live_description: Optional[Sequence[Any]],
+    catalog_types_equal: Optional[Callable[[], bool]] = None,
 ) -> List[str]:
     """Compare DB-API result metadata of the reader and the live SELECT.
 
@@ -1268,6 +1318,16 @@ def _result_description_mismatches(
             a = mv_t[pos] if len(mv_t) > pos else None
             b = live_t[pos] if len(live_t) > pos else None
             if a is None and b is None:
+                continue
+            if (
+                a != b
+                and family == "mysql"
+                and field_name == "type_code"
+                and a in _MYSQL_STRING_WIRE_FAMILY
+                and b in _MYSQL_STRING_WIRE_FAMILY
+                and catalog_types_equal is not None
+                and catalog_types_equal()
+            ):
                 continue
             if a != b:
                 out.append(f"column {index} ({live_name}) {field_name} differs (materialized={a!r}, live={b!r})")
@@ -1368,7 +1428,20 @@ def _verify_external_db_mv(
             f"  MV ({len(mv_rows)} rows):   {mv_rows[:10]}\n"
             f"  Live ({len(live_rows)} rows): {live_rows[:10]}"
         )
-    metadata = _result_description_mismatches(_driver_family(cur), mv_description, live_description)
+    catalogs: List[Any] = []
+
+    def _catalogs_equal() -> bool:
+        if type(cur).__name__ == "TranspiledCursorAdapter" or not _cursor_is_native_server(cur):
+            return False
+        if not catalogs:
+            mv_cat = _mysql_catalog_types(cur, f"SELECT * FROM {mv_name}")
+            live_cat = _mysql_catalog_types(cur, select_sql)
+            catalogs.extend([[(t, c) for _, t, c in mv_cat], [(t, c) for _, t, c in live_cat]])
+        return catalogs[0] == catalogs[1]
+
+    metadata = _result_description_mismatches(
+        _driver_family(cur), mv_description, live_description, catalog_types_equal=_catalogs_equal
+    )
     # A transpiled cursor runs PostgreSQL/MySQL-targeted SQL on SQLite: it
     # emulates the target's values, not its result types, so Python value
     # types are only meaningful on a real engine (or native SQLite).
@@ -1378,6 +1451,7 @@ def _verify_external_db_mv(
         raise AssertionError(
             f"[{context}] External DB MV result metadata mismatch on {mv_name}!\n"
             f"  Query: {select_sql}\n  " + "\n  ".join(metadata)
+            + (f"\n  catalog types: materialized={catalogs[0]}, live={catalogs[1]}" if catalogs else "")
         )
 
 
@@ -3255,6 +3329,8 @@ class TranspiledConnectionAdapter:
             if s_up == "START TRANSACTION":
                 s_exec = "BEGIN;"
             else:
+                if s_up.startswith("CREATE INDEX"):
+                    s = _strip_mysql_index_prefix_lengths(s)
                 s_exec = self._convert_mysql_dml_to_sqlite(s)
                 if s_up.startswith("CREATE INDEX") or s_up.startswith("CREATE UNIQUE INDEX"):
                     s_exec = re.sub(r"\(\(\((.*?)\)\)\)", r"((\1))", s_exec)
@@ -3718,7 +3794,9 @@ def _run_unified_50_view_battery(
     supported_views = 0
     limitation_override_views = 0
     for v_idx, (v_name, v_sel) in enumerate(view_specs):
-        schema_source: Any = conn if (v_idx % 2 == 1) else schema
+        # A live server compiles from the connection (engine result types, as
+        # through MaterializedViewManager); see run_batch.
+        schema_source: Any = conn if (v_idx % 2 == 1 or _cursor_is_native_server(cur)) else schema
         compile_options: Dict[str, Any] = {
             "dialect": dialect,
             "incremental_backfill": inc_mode,
@@ -4052,7 +4130,14 @@ class MVTestRunner:
                 batch_overrides = 0
                 for v_idx, (v_name, v_ddl) in enumerate(chunk):
                     eff_v_ddl = _adapt_view_ddl_for_dialect(v_ddl, eff_dialect)
-                    schema_source: Any = conn if (v_idx % 2 == 1) else eff_schema
+                    # A live server compiles from the connection (the stored
+                    # columns take the engine's own result types, as through
+                    # MaterializedViewManager); offline DDL is exercised on the
+                    # emulated engines. The static type model of offline DDL is
+                    # not exact on MySQL/MariaDB/PostgreSQL (TODO.md SEM-D3).
+                    schema_source: Any = (
+                        conn if (v_idx % 2 == 1 or _cursor_is_native_server(cur)) else eff_schema
+                    )
                     try:
                         plan, used_override, limitation_codes = _compile_plan_for_test(
                             schema_source,
@@ -6250,8 +6335,21 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             ignore_limitations=True,
             accept_limitations=FLOAT_OPT_IN,
         )
-        self.assertIn("PRIMARY KEY (tenant_id, category)", p_my_grp.backing_table_ddl)
-        self.assertNotIn("__mv_pk ", p_my_grp.backing_table_ddl)
+        # category is TEXT: InnoDB cannot key it whole (a prefix would merge
+        # distinct values, a VARCHAR copy would truncate them), so the group is
+        # keyed by the canonical __mv_pk text and the column keeps type TEXT.
+        self.assertIn("__mv_pk ", p_my_grp.backing_table_ddl)
+        self.assertIn("category TEXT", p_my_grp.backing_table_ddl)
+        p_my_grp_int = generate_materialized_view(
+            schema,
+            "CREATE VIEW v_my_grp_i AS SELECT tenant_id, mask_64, SUM(price) AS sp FROM rev_items "
+            "GROUP BY tenant_id, mask_64;",
+            dialect=Dialect.MYSQL,
+            ignore_limitations=True,
+            accept_limitations=FLOAT_OPT_IN,
+        )
+        self.assertIn("PRIMARY KEY (tenant_id, mask_64)", p_my_grp_int.backing_table_ddl)
+        self.assertNotIn("__mv_pk ", p_my_grp_int.backing_table_ddl)
 
         p_proj_partial = generate_materialized_view(
             schema,

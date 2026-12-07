@@ -38,7 +38,7 @@ from .aggregate_semantics import (
     iter_unordered_order_sensitive_calls,
 )
 from .diagnostics import Diagnostic, DiagnosticSeverity, Strategy, exact_fallback_message, relaxed_message
-from .engines import AggFunc, Dialect, MaintenanceStrategy, UnsupportedMaterializedViewError, _sqlglot_dialect
+from .engines import AggFunc, Dialect, MaintenanceStrategy, ResultTypeUnknownError, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .logical_ir import SelectItem
 from .native_functions import set_returning_functions, unclassified_calls
 from .sql_frontend import _unwrap_pg_catalog_agg_node, parse_sql_ast, rendered_call_head
@@ -954,7 +954,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         if self._has_unclassified_call(item):
             derived = self._routed_expr_storage_type(self._item_ast(item.raw_expr), allow_aggregate=True)
             if derived is None:
-                raise UnsupportedMaterializedViewError(
+                raise ResultTypeUnknownError(
                     f"Cannot determine the native result type of {item.raw_expr!r} (column {item.alias!r}) "
                     f"on {self.dialect.value} without asking the server; storing it with a guessed type "
                     f"would change the view's result. Wrap the expression in an explicit CAST(... AS <type>)."
@@ -998,7 +998,8 @@ class ExactAggregateRoutingMixin(MixinHost):
         not model (matview.native_functions.probe_result_types)."""
         if self.dialect == Dialect.SQLITE or not self.view.native_result_types:
             return None
-        native_t = dict(self.view.native_result_types).get(item.alias.lower())
+        native_types = dict(self.view.native_result_types)
+        native_t = native_types.get(item.alias) or native_types.get(item.alias.lower())
         if native_t is None:
             return None
         node = self._item_ast(item.raw_expr)

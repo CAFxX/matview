@@ -759,6 +759,12 @@ class UnsupportedMaterializedViewError(ValueError):
     """Raised when an unsupported materialized view operation or configuration is attempted."""
 
 
+class ResultTypeUnknownError(UnsupportedMaterializedViewError):
+    """The static model cannot type an output column (a call of a function it
+    does not model) and the engine was not asked: a refusal only where the
+    engine's result types could not be read."""
+
+
 _SQL_RESERVED_KEYWORDS = {
     "ABORT", "ADD", "ALL", "ALTER", "ANALYSE", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC",
     "ASYMMETRIC", "ATTACH", "AUTHORIZATION", "BEGIN", "BETWEEN", "BIGINT", "BINARY", "BIT",

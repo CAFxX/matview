@@ -437,6 +437,14 @@ class MaterializedViewPlan:
     # matview.diagnostics.Diagnostic objects: the maintenance strategy chosen
     # where the fast exact algebraic maintenance does not apply.
     strategy_diagnostics: Sequence[Diagnostic] = ()
+    # Engine result types of the output columns (MaterializedViewManager):
+    # the static signature they were read under (_typed_compile; part of the
+    # signature), and whether they still have to be read from the server
+    # because the plan was compiled where the probe may not run (installed
+    # or static types stand in). A pending plan is never installed nor shown
+    # as DDL.
+    static_signature: str = ""
+    result_types_pending: bool = False
 
     def __post_init__(self) -> None:
         for name in (

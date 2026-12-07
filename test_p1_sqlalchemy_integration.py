@@ -524,7 +524,10 @@ class TestSqlAlchemyConnectivityAndIntrospection(unittest.TestCase):
                     "ba_co_bf", "ba_expr_bf",
                 ):
                     self.assertEqual(mv_oids[col], live_oids[col], (col, mv_oids[col], live_oids[col]))
-                self.assertEqual(mv_oids["ba_vb"], 1562)
+                # bit_and(varbit) returns bit (1560) in the live view; the stored
+                # column takes the engine's own result type.
+                self.assertEqual(mv_oids["ba_vb"], live_oids["ba_vb"])
+                self.assertEqual(live_oids["ba_vb"], 1560)
                 self.assertTrue(mgr.drop_view("bit summary"))
             finally:
                 try:
