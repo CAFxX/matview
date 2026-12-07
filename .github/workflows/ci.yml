@@ -65,7 +65,7 @@ name: CI — Multi-Engine Materialized View Tests
 #   only by the SQLite jobs: PyYAML for scripts/test_presubmit.py, pyright for the
 #   static type check, which runs once (the oldest-Python SQLite cell) against
 #   pythonVersion 3.11 in pyrightconfig.json and fails the required gate.
-# - Timeouts: 25 minutes per gate job (40 for mysql-compat), 5 for bookkeeping
+# - Timeouts: 25 minutes per gate job, 5 for bookkeeping
 #   jobs. The budget is 15 minutes; `CI success` warns on every job above it.
 # - Optional SQLite drivers (apsw, apsw-sqlite3mc, sqlcipher3-binary,
 #   sqlean.py, libsql-experimental) have no declared lower bounds. CI therefore
@@ -120,8 +120,10 @@ name: CI — Multi-Engine Materialized View Tests
 # pool. The pool starts the longest task first, by the durations recorded in the
 # Actions cache (ci-durations.json; unrecorded tasks first, in hash order). The
 # runner never retries a task; it retries only its own database create/drop on
-# transient errors. Each PostgreSQL version is two cells (matrix `part`): the
-# test_matview_sync.py shards, and the modules. Dependencies are installed with a pinned uv. The
+# transient errors. Each PostgreSQL, MySQL and MariaDB version is two cells
+# (matrix `part`) on separate runners: the test_matview_sync.py shards, and the
+# modules. The SQLite jobs' Suite 12 runs in the sqlite-mutation job of the same
+# Python. Dependencies are installed with a pinned uv. The
 # MySQL/MariaDB data directory is a tmpfs (measured 1-11% per module).
 # Measured and not adopted: a tmpfs TMPDIR for SQLite and fsync=off for
 # PostgreSQL (no gain beyond runner noise).
@@ -296,9 +298,8 @@ jobs:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 test_matview_sync.py --suites 9,11" \
+            --task "python3 test_matview_sync.py --suites 10,13,unit" \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 1" \
             --task "python3 test_sqlite_exact_float_aggregates.py" \
@@ -405,7 +406,7 @@ jobs:
   sqlite-mutation:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
-    name: SQLite 3 mutation sensitivity (Python ${{ matrix.python-version }})
+    name: SQLite 3 mutation sensitivity + differential fuzzer (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -437,11 +438,15 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
-      - name: Run the curated mutation sensitivity shards in parallel (one TMPDIR per shard)
+      # Suite 12 (the differential fuzzer) is the sqlite job's, run here for runner
+      # time: that job alone took up to 12 minutes.
+      - name: Run Suite 12 and the curated mutation sensitivity shards in parallel (one TMPDIR per task)
         env:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
             --task "python3 mutation_testing.py --shard 0/12" \
             --task "python3 mutation_testing.py --shard 1/12" \
             --task "python3 mutation_testing.py --shard 2/12" \
@@ -461,6 +466,15 @@ jobs:
         with:
           path: ci-durations.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Archive fuzz campaign manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-campaign-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: fuzz-campaign*.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # One representative build per distinct SQLite-compatible implementation.
   sqlite-compat:
@@ -719,13 +733,15 @@ jobs:
   mysql:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
-    name: MySQL ${{ matrix.mysql-version }}
+    name: MySQL ${{ matrix.mysql-version }} (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         mysql-version: ["8.4", "9.7"]
+        # As in the postgres job: one version's work took up to 15 minutes.
+        part: ["suites", "modules"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -803,7 +819,22 @@ jobs:
       # test_generated_code_environment runs serially here: its triggers name a
       # table with a backtick, which MySQL's information_schema garbles, and
       # drop_view() on the shared server then refuses in other tasks (TODO.md).
-      - name: Run the full test suite + live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
+      - name: Run the full test suite on live MySQL ${{ matrix.mysql-version }} in parallel (one database per task)
+        if: matrix.part == 'suites'
+        env:
+          MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
+          MATVIEW_FUZZ_TARGET: "MySQL ${{ matrix.mysql-version }}"
+          MATVIEW_EMULATED_BACKENDS: skip
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --task "python3 test_matview_sync.py --suites 2-8" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+
+      - name: Run the live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
+        if: matrix.part == 'modules'
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MySQL ${{ matrix.mysql-version }}"
@@ -811,11 +842,6 @@ jobs:
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
@@ -880,32 +906,22 @@ jobs:
   mysql-compat:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
-    name: ${{ matrix.label }}
+    name: MariaDB ${{ matrix.mariadb-version }} LTS (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: "MariaDB 10.11 LTS"
-            image: "mariadb:10.11"
-            expected-product: "mariadb"
-            expected-version: "10.11"
-          - label: "MariaDB 11.8 LTS"
-            image: "mariadb:11.8"
-            expected-product: "mariadb"
-            expected-version: "11.8"
-          - label: "MariaDB 12.3 LTS"
-            image: "mariadb:12.3"
-            expected-product: "mariadb"
-            expected-version: "12.3"
+        mariadb-version: ["10.11", "11.8", "12.3"]
+        # As in the postgres job: one version's work took up to 15 minutes.
+        part: ["suites", "modules"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Start ${{ matrix.label }} container
+      - name: Start MariaDB ${{ matrix.mariadb-version }} LTS container
         env:
-          MYSQL_IMAGE: ${{ matrix.image }}
+          MYSQL_IMAGE: mariadb:${{ matrix.mariadb-version }}
         run: |
           docker pull "$MYSQL_IMAGE"
           # jemalloc (shipped in the MariaDB images) returns freed memory to the
@@ -928,7 +944,7 @@ jobs:
             --skip-log-bin
           for i in $(seq 1 60); do
             if docker exec mysql-compat-srv sh -c "mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent || mariadb-admin ping -h 127.0.0.1 -uroot -ppassword --silent" 2>/dev/null; then
-              echo "${{ matrix.label }} is ready!"
+              echo "MariaDB ${{ matrix.mariadb-version }} LTS is ready!"
               malloc=$(docker exec mysql-compat-srv mariadb -h 127.0.0.1 -uroot -ppassword -N -e "SELECT @@version_malloc_library")
               echo "malloc library: $malloc"
               case "$malloc" in jemalloc*) ;; *) echo "expected jemalloc"; exit 1 ;; esac
@@ -954,10 +970,10 @@ jobs:
       - name: Verify actual MariaDB product and version
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
-          EXPECTED_MYSQL_PRODUCT: ${{ matrix.expected-product }}
-          EXPECTED_MYSQL_VERSION: ${{ matrix.expected-version }}
-          MATVIEW_CI_REQUESTED_IMAGE: ${{ matrix.image }}
-          MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.image }}
+          EXPECTED_MYSQL_PRODUCT: mariadb
+          EXPECTED_MYSQL_VERSION: ${{ matrix.mariadb-version }}
+          MATVIEW_CI_REQUESTED_IMAGE: mariadb:${{ matrix.mariadb-version }}
+          MATVIEW_CI_ACTUAL_IMAGE: mariadb:${{ matrix.mariadb-version }}
         run: python3 verify_engine_matrix.py
 
       # Same layout as the postgres job: every task gets its own database.
@@ -977,19 +993,29 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
-      - name: Run the full test suite + live ${{ matrix.label }} modules in parallel (one database per task)
+      - name: Run the full test suite on live MariaDB ${{ matrix.mariadb-version }} LTS in parallel (one database per task)
+        if: matrix.part == 'suites'
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
-          MATVIEW_FUZZ_TARGET: "${{ matrix.label }}"
+          MATVIEW_FUZZ_TARGET: "MariaDB ${{ matrix.mariadb-version }} LTS"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
             --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
+            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+
+      - name: Run the live MariaDB ${{ matrix.mariadb-version }} LTS modules in parallel (one database per task)
+        if: matrix.part == 'modules'
+        env:
+          MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
+          MATVIEW_FUZZ_TARGET: "MariaDB ${{ matrix.mariadb-version }} LTS"
+          MATVIEW_EMULATED_BACKENDS: skip
+        run: |
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+            --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \

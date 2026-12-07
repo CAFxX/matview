@@ -927,10 +927,6 @@ class TestFuzzFailureReport(unittest.TestCase):
 CI_DEFERRED_WEEKLY_CRON = "17 3 * * 0"
 CI_DEFERRED_NIGHTLY_CRON = "17 3 * * 1-6"
 GATE_JOB_TIMEOUT_MAX = 25
-# Temporary per-job stopgaps above GATE_JOB_TIMEOUT_MAX. mysql-compat: the MariaDB
-# jobs ran at 23.7-25 min and were cancelled at 25 after the group-key collation
-# change; lower back to the budget once the slowdown is removed and headroom proven.
-GATE_JOB_TIMEOUT_EXCEPTIONS = {"mysql-compat": 40}
 DEFERRED_JOB_TIMEOUT_MAX = {"python-deferred": 30, "compatibility-sweep": 30, "dependency-minimum": 30,
                             "fuzz-stress": 90}
 DEFERRED_REPORTED_JOBS = {"python-deferred", "compatibility-sweep", "dependency-minimum", "fuzz-stress",
@@ -952,9 +948,8 @@ def timeout_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
             if not str(tmo or "").isdigit() or int(tmo) <= 0:
                 errors.append(f"{fname} {jid}: needs a positive integer timeout-minutes, got {tmo!r}")
                 continue
-            gate_max = GATE_JOB_TIMEOUT_EXCEPTIONS.get(jid, GATE_JOB_TIMEOUT_MAX)
-            if fname == "ci.yml" and int(tmo) > gate_max:
-                errors.append(f"ci.yml {jid}: timeout {tmo} exceeds the gate budget {gate_max}")
+            if fname == "ci.yml" and int(tmo) > GATE_JOB_TIMEOUT_MAX:
+                errors.append(f"ci.yml {jid}: timeout {tmo} exceeds the gate budget {GATE_JOB_TIMEOUT_MAX}")
             if fname == "ci-deferred.yml" and jid in DEFERRED_JOB_TIMEOUT_MAX and int(tmo) > DEFERRED_JOB_TIMEOUT_MAX[jid]:
                 errors.append(f"ci-deferred.yml {jid}: timeout {tmo} exceeds {DEFERRED_JOB_TIMEOUT_MAX[jid]}")
     return errors
@@ -1201,7 +1196,7 @@ _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
 """.split())
 GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
-    "sqlite-mutation": frozenset({"mutation_testing"}),
+    "sqlite-mutation": frozenset({"mutation_testing", "test_matview_sync"}),
     "sqlite-compat": frozenset(
         "test_matview_sync test_p1_manager_safety test_registration_lifecycle "
         "test_sqlite_distinct_filtered_aggregates".split()),
@@ -1245,6 +1240,10 @@ def gate_job_inventory_errors(workflows: Dict[str, Dict[str, Any]], root: Path =
     return errors
 
 
+# Gate jobs whose work is split over runners by the matrix axis ``part``.
+PART_SPLIT_JOBS = ("postgres", "mysql", "mysql-compat")
+
+
 def step_condition_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
     """A step restricted to ``matrix.KEY == 'VALUE'`` must have a cell that runs
     it: the job-level inventories would otherwise count a step that never runs.
@@ -1260,10 +1259,32 @@ def step_condition_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
                 if value not in values:
                     errors.append(f"ci.yml {jid}: no matrix cell has {key} == {value!r}: {step.get('name')}")
                 used.setdefault(key, set()).add(value)
-        if jid == "postgres":
+        if jid in PART_SPLIT_JOBS:
             unused = {str(v) for v in matrix.get("part") or []} - used.get("part", set())
             if unused or not used.get("part"):
-                errors.append(f"ci.yml postgres: matrix parts without their own step: {sorted(unused)}")
+                errors.append(f"ci.yml {jid}: matrix parts without their own step: {sorted(unused)}")
+    return errors
+
+
+def part_split_errors(workflow: Dict[str, Any]) -> List[str]:
+    """A job split over the matrix axis ``part`` runs every command in exactly one
+    part: each step that runs tests is conditioned on one part, and no pool task is
+    listed twice. (That none is lost is the job's inventory, GATE_JOB_PROGRAMS, and
+    the suite partition of matview_sync_partition_errors.)"""
+    errors: List[str] = []
+    for jid in PART_SPLIT_JOBS:
+        job = (workflow.get("jobs") or {}).get(jid) or {}
+        if "part" not in ((job.get("strategy") or {}).get("matrix") or {}):
+            errors.append(f"{jid}: not split over the matrix axis part")
+        tasks: List[str] = []
+        for step in job.get("steps") or []:
+            run = _strip_shell_comments(str(step.get("run", "")))
+            if "ci_parallel.py" not in run and not re.search(r"(?m)^\s*(python3|pytest)\b.*\btest_\w+\.py", run):
+                continue
+            if not re.fullmatch(r"matrix\.part == '\w+'", str(step.get("if", ""))):
+                errors.append(f"{jid}: step {step.get('name')!r} would run its tests in every part")
+            tasks += re.findall(r'--(?:task|serial) "([^"]*)"', run)
+        errors += [f"{jid}: task listed twice: {t}" for t in sorted(set(tasks)) if tasks.count(t) > 1]
     return errors
 
 
@@ -1630,6 +1651,18 @@ class TestWorkflowHygiene(unittest.TestCase):
             errors = step_condition_errors(wfs)
             self.assertTrue(any(needle in e for e in errors), errors)
 
+    def test_split_jobs_run_every_command_in_exactly_one_part(self) -> None:
+        import copy
+
+        self.assertEqual(part_split_errors(self.workflows["ci.yml"]), [])
+        wf = copy.deepcopy(self.workflows["ci.yml"])
+        suites, modules = [s for s in wf["jobs"]["mysql-compat"]["steps"] if "ci_parallel.py" in str(s.get("run"))]
+        modules["run"] += ' \\\n --task "python3 test_matview_sync.py --suites 1"'
+        del suites["if"]
+        errors = part_split_errors(wf)
+        self.assertTrue(any("listed twice" in e and "--suites 1" in e for e in errors), errors)
+        self.assertTrue(any("in every part" in e for e in errors), errors)
+
     def test_pytest_selections_split_a_module_without_losing_tests(self) -> None:
         self.assertEqual(pytest_selection_errors(self.workflows), [])
 
@@ -1909,8 +1942,14 @@ class TestEmulatedBackendSkip(unittest.TestCase):
 _SUITE_KEYS = [str(i) for i in range(1, 14)] + ["unit"]
 
 
+# Jobs that run part of another job's suites for runner time: same matrix, so
+# each cell of the two together is one engine cell of the gate.
+_SUITE_COMPANIONS = {"sqlite-mutation": "sqlite"}
+
+
 def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
-    """Every gate job that runs test_matview_sync.py must run every suite exactly once.
+    """Every gate job that runs test_matview_sync.py must run every suite exactly once
+    (a job in _SUITE_COMPANIONS counts together with the job it relieves).
 
     A job either runs it unsharded (no ``--suites``) or as ``--suites`` shards that
     partition suites 1-13 + unit; Suite 12 may be split further by ``--seed-shard i/n``
@@ -1920,10 +1959,16 @@ def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
     from test_matview_sync import parse_suite_selection
 
     errors: List[str] = []
-    for jid, job in (workflow.get("jobs") or {}).items():
-        calls: List[str] = []
+    jobs = workflow.get("jobs") or {}
+    cell_calls: Dict[str, List[str]] = {}
+    for jid, job in jobs.items():
+        owner = _SUITE_COMPANIONS.get(jid, jid)
+        if owner != jid and (job.get("strategy") or {}).get("matrix") != (jobs[owner].get("strategy") or {}).get("matrix"):
+            errors.append(f"{jid}: runs suites of {owner} but its matrix differs")
         for step in job.get("steps") or []:
-            calls += re.findall(r"test_matview_sync\.py((?: --[\w-]+(?: [^\s\"\\]+)?)*)", str(step.get("run") or ""))
+            cell_calls.setdefault(owner, []).extend(re.findall(
+                r"test_matview_sync\.py((?: --[\w-]+(?: [^\s\"\\]+)?)*)", str(step.get("run") or "")))
+    for jid, calls in cell_calls.items():
         calls = [c for c in calls if "--fuzz" not in c]
         if not calls:
             continue
@@ -1997,6 +2042,17 @@ class TestMatviewSyncSharding(unittest.TestCase):
 
     def test_ci_shards_partition_every_suite(self) -> None:
         self.assertEqual(matview_sync_partition_errors(_all_workflows()["ci.yml"]), [])
+
+    def test_companion_job_suites_count_with_the_job_they_relieve(self) -> None:
+        import copy
+
+        wf = copy.deepcopy(_all_workflows()["ci.yml"])
+        wf["jobs"]["sqlite-mutation"]["strategy"]["matrix"]["python-version"] = ["3.11"]
+        pool = next(s for s in wf["jobs"]["sqlite-mutation"]["steps"] if "ci_parallel.py" in str(s.get("run")))
+        pool["run"] = pool["run"].replace("--seed-shard 1/2", "--seed-shard 0/2")
+        errors = matview_sync_partition_errors(wf)
+        self.assertTrue(any("matrix differs" in e for e in errors), errors)
+        self.assertTrue(any("sqlite: Suite 12 seed shards" in e for e in errors), errors)
 
     def test_deferred_sweep_parts_partition_every_suite(self) -> None:
         PART_COUNT, part_tasks = _suite_parts().PART_COUNT, _suite_parts().part_tasks

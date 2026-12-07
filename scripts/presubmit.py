@@ -1572,9 +1572,9 @@ def _fast_plan(ex: Executor, repo: Path, jobs: List[Job], files: Sequence[str], 
                  for s in j.steps if s.kind == "run" and parse_ci_parallel(s.run or "") is not None]
     if len(companion) != 1:
         raise PlanError(f"fast tier requires one ci_parallel step in the '{FAST_COMPANION_JOB}' job for {chosen.key}")
-    chosen = dataclasses.replace(
-        chosen, steps=[*chosen.steps, dataclasses.replace(companion[0], index=FAST_COMPANION_INDEX)])
     sel.add(FAST_COMPANION_INDEX)
+    chosen = dataclasses.replace(
+        chosen, steps=[*chosen.steps, narrow(dataclasses.replace(companion[0], index=FAST_COMPANION_INDEX))])
     # Synthetic preflight (fast tier only): byte-compile every tracked Python
     # file and import each local module that some test file references.
     all_py = [p for p in listing.split("\0") if p.endswith(".py")]

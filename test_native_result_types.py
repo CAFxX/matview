@@ -1281,9 +1281,10 @@ class NativeResultTypeTests(unittest.TestCase):
                 conn.commit()
                 wrong = []
                 # Compile time grows quadratically with the number of keys of one
-                # view, so the expressions are checked in small views.
-                for start in range(0, len(exprs), 20):
-                    chunk = exprs[start:start + 20]
+                # view (TODO.md), so the expressions are checked in small views:
+                # 20 keys per view cost five times as much as 5.
+                for start in range(0, len(exprs), 5):
+                    chunk = exprs[start:start + 5]
                     keys = ", ".join(chunk)
                     cur.execute(f"SELECT {keys} FROM {table} GROUP BY {keys}")
                     fields = getattr(getattr(cur, "_result", None), "fields", None)
