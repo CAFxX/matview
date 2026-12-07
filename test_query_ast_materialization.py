@@ -1117,6 +1117,9 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
         ("SUM(x.g)", "NOT IN", "SELECT v.t + 0.0 FROM v", "x", True),
         ("AVG(x.g)", "IN", "SELECT v.t * 1.0 FROM v", "x", True),
         ("SUM(x.g)", "<> ALL", "WITH c(k, hd) AS (SELECT v.d + 0 AS hd, v.g AS k FROM v) SELECT c.k FROM c", "x", True),
+        # A BIGINT rounded to a column-valued scale is a decimal; to a non-negative literal one it stays an integer.
+        ("SUM(x.g)", "NOT IN", "SELECT ROUND(v.b, v.id - v.id) FROM v", "x", True),
+        ("SUM(x.g)", "NOT IN", "SELECT ROUND(v.b, 1) FROM v", "x", False),
         # An integer against BIT_OR (floating-point left sides are refused as plan dependent before this matters).
         ("BIT_OR(x.g)", "NOT IN", "SELECT v.g FROM v", "x", True),
         # Another type, or an integer subquery (a column, a MAX, a cast, a string), is answered correctly.
