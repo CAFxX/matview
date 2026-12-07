@@ -30,7 +30,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
 
+from .engines import Dialect, _sqlglot_dialect
 from .logical_ir import ColumnDef
+from .sql_type_text import parse_type_text
 
 BASE = "base"
 UNKNOWN = "unknown"
@@ -164,6 +166,107 @@ def _src_alias(node: Any) -> str:
     return (getattr(alias, "name", "") or "").lower() if alias is not None else ""
 
 
+_INT_WIDTHS: Mapping[Any, int] = {
+    sqlglot_exp.DataType.Type.TINYINT: 1, sqlglot_exp.DataType.Type.SMALLINT: 2,
+    sqlglot_exp.DataType.Type.MEDIUMINT: 3, sqlglot_exp.DataType.Type.INT: 4,
+    sqlglot_exp.DataType.Type.BIGINT: 8,
+}
+
+
+def integer_arithmetic_type(e: Any, declared_type: Callable[[Any], Optional[str]], dialect: Dialect) -> Optional[str]:
+    """The type a set-operation column gets from a branch that adds, subtracts
+    or multiplies signed integer base columns (``declared_type`` of a column
+    node, None if unknown) and integer literals. PostgreSQL: the widest operand
+    type (at least what holds each literal). MySQL/MariaDB: BIGINT, if an
+    operand is a BIGINT or full-width INT column (MariaDB sizes the result by
+    the operands' display widths and gives narrower arithmetic INT). None
+    otherwise: unsigned operands (the result depends on sql_mode), division,
+    other operand types, and other engines (SQLite integer arithmetic overflows
+    into REAL)."""
+    if dialect not in (Dialect.POSTGRES, Dialect.MYSQL):
+        return None
+    widths: List[int] = []
+    columns = operators = 0
+    wide = False  # a column wide enough for MariaDB to give BIGINT
+    pending: List[Any] = [e]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, sqlglot_exp.Paren):
+            pending.append(node.this)
+        elif isinstance(node, (sqlglot_exp.Add, sqlglot_exp.Sub, sqlglot_exp.Mul)):
+            pending += [node.this, node.expression]
+            operators += 1
+        elif isinstance(node, sqlglot_exp.Literal):
+            text = str(node.this)
+            if node.args.get("is_string") or not is_unsigned_int_literal(text) or int(text) >= 2**63:
+                return None
+            widths.append(4 if int(text) < 2**31 else 8)
+        elif isinstance(node, sqlglot_exp.Column):
+            data_type = declared_type(node)
+            if data_type is None:
+                return None
+            declared = parse_type_text(data_type, dialect)
+            if declared is None or len(declared.head_words) != 1 or declared.modifiers or declared.array_dims:
+                return None  # UNSIGNED, ZEROFILL, int[]
+            parsed = parse_data_type(norm_type(data_type), _sqlglot_dialect(dialect))
+            width = _INT_WIDTHS.get(parsed.this) if parsed is not None else None
+            if parsed is None or width is None:
+                return None
+            widths.append(width)
+            columns += 1
+            wide = wide or (width >= 4 and all(int(size.name) >= 11 for size in parsed.expressions))
+        else:
+            return None
+    if not columns or not operators:  # "(a)" keeps the column's own type
+        return None
+    if dialect == Dialect.MYSQL:
+        return "BIGINT" if wide else None
+    return {2: "SMALLINT", 4: "INTEGER"}.get(max(widths), "BIGINT")
+
+
+def reads_one_set_operation(root: Any, schemas_lower: Mapping[str, Any]) -> bool:
+    """True when ``root`` is a SELECT whose only source is one non-recursive set
+    operation (its sole CTE, named in FROM, or a derived table) of SELECTs that
+    each read one base table, with no other SELECT anywhere: a column name then
+    has exactly one possible meaning outside the branches."""
+    if not isinstance(root, sqlglot_exp.Select) or root.args.get("joins"):
+        return False
+    source = getattr(root.args.get("from_") or root.args.get("from"), "this", None)
+    with_node = root.args.get("with_") or root.args.get("with")
+    cte_name = ""
+    if with_node is None:
+        if not isinstance(source, sqlglot_exp.Subquery):
+            return False
+        body: Any = source.this
+    else:
+        if with_node.args.get("recursive") or len(with_node.expressions) != 1:
+            return False
+        cte_name = with_node.expressions[0].alias.lower()
+        if not isinstance(source, sqlglot_exp.Table) or source.args.get("db") or source.name.lower() != cte_name:
+            return False
+        body = with_node.expressions[0].this
+    if not isinstance(body, sqlglot_exp.SetOperation):
+        return False
+    branches = 0
+    pending: List[Any] = [body]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, sqlglot_exp.Subquery):
+            pending.append(node.this)
+        elif isinstance(node, sqlglot_exp.SetOperation):
+            pending += [node.this, node.expression]
+        else:
+            if not isinstance(node, sqlglot_exp.Select) or node.args.get("joins"):
+                return False
+            table = getattr(node.args.get("from_") or node.args.get("from"), "this", None)
+            if not isinstance(table, sqlglot_exp.Table):
+                return False
+            if table.name.lower() == cte_name or table.name.lower() not in schemas_lower:
+                return False
+            branches += 1
+    return len(list(root.find_all(sqlglot_exp.Select))) == branches + 1
+
+
 class ScopeResolver:
     def __init__(
         self,
@@ -172,6 +275,7 @@ class ScopeResolver:
         common_type: Optional[Callable[[List[str], bool], Optional[str]]] = None,
         literal_type: Optional[Callable[[Any], str]] = None,
         expr_type: Optional[Callable[[Any], Optional[str]]] = None,
+        int_arithmetic: Optional[Dialect] = None,
     ) -> None:
         self.root = root
         self.schemas = schemas_lower
@@ -181,6 +285,10 @@ class ScopeResolver:
         self.literal_type = literal_type  # the engine type of a numeric literal
         # The provable type of a branch expression (None: not provable).
         self.expr_type = expr_type
+        # Set (to the engine) only when reads_one_set_operation: a branch doing
+        # integer arithmetic then counts, if the whole set-operation column is
+        # an integer.
+        self.int_arithmetic = int_arithmetic
         self._ctes: Dict[str, Tuple[Any, bool]] = {}
         for cte in root.find_all(sqlglot_exp.CTE):
             if cte.alias:
@@ -329,11 +437,17 @@ class ScopeResolver:
     def _is_self_ref(self, e: Any) -> bool:
         return isinstance(e, sqlglot_exp.Column) and self.resolve(e).status == SELF
 
+    def _declared_type(self, column: Any) -> Optional[str]:
+        """The declared type of a column reference that resolves to a base column."""
+        res = self.resolve(column)
+        return res.column.data_type if res.ok and res.column is not None else None
+
     def _setop_column_types(self, src: _Source, name: str, pos: int) -> Resolution:
         assert self.common_type is not None
         kind_txt = "a recursive CTE" if src.recursive else "a set-operation derived table"
         types: List[str] = []
         has_null = False
+        int_arithmetic = False
         for br in src.branches or []:
             if pos >= len(br.expressions):
                 return Resolution(UNKNOWN, reason=f"column {name} of a set-operation derived table (arity)")
@@ -359,6 +473,9 @@ class ScopeResolver:
                 continue
             if not isinstance(inner, sqlglot_exp.Column) or isinstance(inner.this, sqlglot_exp.Star):
                 et = self.expr_type(inner) if self.expr_type is not None else None
+                if not et and self.int_arithmetic is not None:
+                    et = integer_arithmetic_type(inner, self._declared_type, self.int_arithmetic)
+                    int_arithmetic = int_arithmetic or bool(et)
                 if et:
                     types.append(et)
                     continue
@@ -370,6 +487,10 @@ class ScopeResolver:
                 return Resolution(UNKNOWN if r.status != CONFLICT else CONFLICT, reason=r.reason or f"a branch of column {name} is not a base column")
             types.append(r.column.data_type)
         common = self.common_type(types, has_null) if types else None
+        if int_arithmetic and self.int_arithmetic is not None and not (
+            common and numeric_type_family(norm_type(common), _sqlglot_dialect(self.int_arithmetic)) == "int"
+        ):
+            return Resolution(UNKNOWN, reason=f"column {name} of {kind_txt} is an expression in a branch")
         if not common:
             return Resolution(UNKNOWN, reason=f"column {name} of a set-operation derived table has no provable common type")
         return Resolution(BASE, ColumnDef(name=name, data_type=common), None)

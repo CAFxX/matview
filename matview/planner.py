@@ -32,6 +32,7 @@ from .scope_resolver import (
     UNKNOWN,
     FloatAuditNode,
     ScopeResolver,
+    reads_one_set_operation,
     decimal_scale_shape,
     is_unsigned_int_literal,
     norm_type,
@@ -420,6 +421,7 @@ class PlannerMixin(MixinHost):
             common_type=lambda ts, has_null: self._common_storage_type(list(ts), has_null=has_null),
             literal_type=lambda lit: self._literal_storage_type(lit),
             expr_type=lambda e: self._float_resolver_expr_type(e),
+            int_arithmetic=self.dialect if reads_one_set_operation(root, self._schemas_lower) else None,
         )
         self._float_resolver = resolver
         self._float_root = root
