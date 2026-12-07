@@ -1908,3 +1908,73 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestPgSpecialSyntaxFromFunctionItemNamesOffline(unittest.TestCase):
+    """PostgreSQL `schema.table.column` beside an unaliased special-syntax
+    function in FROM (trim, substring, overlay, normalize, ceil, floor, chr,
+    initcap, position, extract/date_part) must not falsely refuse unrelated
+    tables, while still refusing genuine item-name collisions."""
+
+    def test_allows_unrelated_table_and_refuses_true_collision(self) -> None:
+        from matview.name_binding import qualify_pg_query
+
+        # Unrelated table `s.t` beside each special-syntax function in FROM must succeed.
+        allowed_calls = (
+            "trim('  a  ')",
+            "trim(both ' ' from '  a  ')",
+            "trim(leading ' ' from '  a  ')",
+            "trim(trailing ' ' from '  a  ')",
+            "substring('abc' from 1 for 2)",
+            "substring('abc', 1, 2)",
+            "overlay('abc' placing 'x' from 2 for 1)",
+            "normalize('abc')",
+            "ceil(1.5)",
+            "ceiling(1.5)",
+            "floor(1.5)",
+            "chr(65)",
+            "initcap('abc')",
+            "position('a' in 'abc')",
+            "extract(year from date '2026-01-01')",
+            "date_part('year', date '2026-01-01')",
+            "myschema.trim(' a ')",
+        )
+        for call in allowed_calls:
+            q = f"SELECT s.t.id FROM s.t, {call}"
+            try:
+                out = qualify_pg_query(q, {"t": "s"})
+            except UnsupportedMaterializedViewError as exc:
+                self.fail(f"False refusal for {call}: {exc}")
+            self.assertIn("FROM s.t", out, f"Unexpectedly altered FROM for {call}")
+
+        # Genuine collisions (table named after PG's FROM-item name, including
+        # quoted mixed-case calls and pg_catalog.char) must still be refused.
+        collision_cases = (
+            ("btrim", "trim('  a  ')"),
+            ("btrim", "trim(both ' ' from '  a  ')"),
+            ("ltrim", "trim(leading ' ' from '  a  ')"),
+            ("rtrim", "trim(trailing ' ' from '  a  ')"),
+            ("trim", "myschema.trim(' a ')"),
+            ("trim", '"trim"(\' a \')'),
+            ("TRIM", '"TRIM"(\' a \')'),
+            ("TRIM", 'myschema."TRIM"(\' a \')'),
+            ("substring", "substring('abc' from 1 for 2)"),
+            ("overlay", "overlay('abc' placing 'x' from 2 for 1)"),
+            ("normalize", "normalize('abc')"),
+            ("ceil", "ceil(1.5)"),
+            ("CEIL", '"CEIL"(1.5)'),
+            ("ceiling", "ceiling(1.5)"),
+            ("floor", "floor(1.5)"),
+            ("chr", "chr(65)"),
+            ("char", "pg_catalog.char(65)"),
+            ("char", '"char"(65)'),
+            ("initcap", "initcap('abc')"),
+            ("position", "position('a' in 'abc')"),
+            ("extract", "extract(year from date '2026-01-01')"),
+            ("date_part", "date_part('year', date '2026-01-01')"),
+        )
+        for tbl, call in collision_cases:
+            q_tbl = f'"{tbl}"' if tbl != tbl.lower() else tbl
+            q = f"SELECT s.{q_tbl}.id FROM s.{q_tbl}, {call}"
+            with self.assertRaises(UnsupportedMaterializedViewError, msg=f"Expected refusal for {tbl} vs {call}"):
+                qualify_pg_query(q, {tbl: "s"})

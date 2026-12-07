@@ -1720,6 +1720,26 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="pg-special-fn-from-item-trim-position-ignored",
+        source_path="matview/name_binding.py",
+        original='        if pos == "LEADING":\n            return frozenset({"ltrim", *quoted})',
+        replacement='        if False and pos == "LEADING":\n            return frozenset({"ltrim", *quoted})',
+        target_test=(
+            "test_generated_code_environment.TestPgSpecialSyntaxFromFunctionItemNamesOffline."
+            "test_allows_unrelated_table_and_refuses_true_collision"
+        ),
+    ),
+    Mutant(
+        name="pg-special-fn-from-item-table-lookup-disabled",
+        source_path="matview/name_binding.py",
+        original="    for cls, names in _PG_SPECIAL_SYNTAX_ITEM_NAMES:\n        if isinstance(func, cls):\n            quoted = _quoted_call_spellings(tokens, names)",
+        replacement="    for cls, names in _PG_SPECIAL_SYNTAX_ITEM_NAMES:\n        if False and isinstance(func, cls):\n            quoted = _quoted_call_spellings(tokens, names)",
+        target_test=(
+            "test_generated_code_environment.TestPgSpecialSyntaxFromFunctionItemNamesOffline."
+            "test_allows_unrelated_table_and_refuses_true_collision"
+        ),
+    ),
 )
 
 

@@ -262,19 +262,67 @@ def _unaliased_functions(root: sqlglot_exp.Expr) -> Iterator[sqlglot_exp.Expr]:
             yield item
 
 
-def _function_item_name(item: sqlglot_exp.Expr, tokens: Sequence[Any]) -> Optional[str]:
-    """The name of the ``FROM`` item of a function without an alias, or None
-    when the AST does not record how the call is written."""
+_PG_SPECIAL_SYNTAX_ITEM_NAMES: Tuple[Tuple[type, FrozenSet[str]], ...] = (
+    (sqlglot_exp.Substring, frozenset({"substring"})),
+    (sqlglot_exp.Overlay, frozenset({"overlay"})),
+    (sqlglot_exp.Normalize, frozenset({"normalize"})),
+    (sqlglot_exp.Ceil, frozenset({"ceil"})),
+    (sqlglot_exp.Floor, frozenset({"floor"})),
+    (sqlglot_exp.Chr, frozenset({"chr", "char"})),
+    (sqlglot_exp.Initcap, frozenset({"initcap"})),
+    (sqlglot_exp.StrPosition, frozenset({"position"})),
+    (sqlglot_exp.Extract, frozenset({"extract", "date_part"})),
+)
+
+
+def _quoted_call_spellings(tokens: Sequence[Any], folded_keywords: FrozenSet[str]) -> Set[str]:
+    """Return verbatim spellings of double-quoted call tokens matching ``folded_keywords``.
+
+    sqlglot dispatches quoted calls like ``"TRIM"(...)`` or ``"CEIL"(...)`` through
+    ``FUNCTION_PARSERS`` without setting ``meta['start']``; PostgreSQL preserves their
+    quoted spelling as the ``FROM`` item name.
+    """
+    out: Set[str] = set()
+    for token, following in zip(tokens, tokens[1:]):
+        if (
+            token.token_type == SQLGlotTokenType.IDENTIFIER
+            and following.token_type == SQLGlotTokenType.L_PAREN
+            and str(token.text).translate(_ASCII_FOLD) in folded_keywords
+        ):
+            out.add(str(token.text))
+    return out
+
+
+def _function_item_names(item: sqlglot_exp.Expr, tokens: Sequence[Any]) -> Optional[FrozenSet[str]]:
+    """The possible PostgreSQL ``FROM`` item name(s) of a function without an
+    alias, or None when the item name cannot be bounded safely."""
     func = item.this if isinstance(item, sqlglot_exp.Table) else item
     if isinstance(func, sqlglot_exp.Unnest):
-        return "unnest"
+        return frozenset({"unnest"})
     start = func.meta.get("start") if isinstance(func, sqlglot_exp.Expr) else None
-    for token, following in zip(tokens, tokens[1:]):
-        if token.start == start and following.token_type == SQLGlotTokenType.L_PAREN:
-            if token.token_type == SQLGlotTokenType.IDENTIFIER:
-                return str(token.text)
-            name = str(token.text).translate(_ASCII_FOLD)
-            return None if name in _PG_RENAMED_CALLS else name
+    if start is not None:
+        for token, following in zip(tokens, tokens[1:]):
+            if token.start == start and following.token_type == SQLGlotTokenType.L_PAREN:
+                if token.token_type == SQLGlotTokenType.IDENTIFIER:
+                    return frozenset({str(token.text)})
+                name = str(token.text).translate(_ASCII_FOLD)
+                if name == "trim":
+                    break
+                return None if name in _PG_RENAMED_CALLS else frozenset({name})
+    if isinstance(func, sqlglot_exp.Trim):
+        quoted = _quoted_call_spellings(tokens, frozenset({"trim"}))
+        if isinstance(item, sqlglot_exp.Table) and item.args.get("db") is not None:
+            return frozenset({"trim", *quoted})
+        pos = str(func.args.get("position") or "").upper()
+        if pos == "LEADING":
+            return frozenset({"ltrim", *quoted})
+        if pos == "TRAILING":
+            return frozenset({"rtrim", *quoted})
+        return frozenset({"btrim", *quoted})
+    for cls, names in _PG_SPECIAL_SYNTAX_ITEM_NAMES:
+        if isinstance(func, cls):
+            quoted = _quoted_call_spellings(tokens, names)
+            return names | quoted if quoted else names
     return None
 
 
@@ -331,12 +379,14 @@ def _refuse_shadowed_qualified_columns(
         return
     tokens = _tokenize_sql(text, read="postgres", commands=False)
     for item in functions:
-        found = _function_item_name(item, tokens)
+        found = _function_item_names(item, tokens)
         if found is None:
             name = min(wanted)
             raise refuse(name, f"a function in FROM without an alias may also be named '{name}' (or give it an alias)")
-        if found in wanted:
-            raise refuse(found, taken.format(found))
+        conflict = found & wanted.keys()
+        if conflict:
+            hit = min(conflict)
+            raise refuse(hit, taken.format(hit))
 
 
 def _qualify_relations(
