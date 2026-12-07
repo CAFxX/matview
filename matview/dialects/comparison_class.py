@@ -10,7 +10,9 @@ an unknown table or type) widens to all of them and the caller refuses, never ad
 The rules were checked against the server's own result types
 (`test_comparison_class.py`): where MariaDB surprises (an unsigned, YEAR or BIT integer beside
 a signed one gives a decimal, NULL in arithmetic gives a double, a date plus a scale-0
-decimal gives an integer) the set is wider, never narrower.
+decimal gives an integer, so does the negation of a negative constant) the set is wider,
+never narrower. Where an argument picks the class (a rounding scale other than a non-negative
+integer literal, ``+ INTERVAL``) the answer is every class.
 """
 
 from __future__ import annotations
@@ -82,6 +84,8 @@ _STRING_AGGREGATES = frozenset({"JSON_ARRAYAGG", "JSON_OBJECTAGG"})  # parsed as
 
 # Predicates and connectives yield 0, 1 or NULL.
 _BOOLEAN_NODES = (_E.Boolean, _E.Predicate, _E.Connector, _E.Not, _E.Is, _E.Exists)
+# What an `INTERVAL n unit` may be written under: operators, predicates and parentheses.
+_OPERATOR_NODES = (_E.Interval, _E.Binary, _E.Unary, _E.Paren, _E.Predicate)
 
 
 def _reported(classes: ClassSet) -> ClassSet:
@@ -170,6 +174,14 @@ def _output_names(scope: Scope) -> Optional[List[str]]:
     return listed + names[len(listed):]
 
 
+def _source_of(column: sqlglot_exp.Column, scope: Scope) -> Optional[sqlglot_exp.Table | Scope]:
+    """The table, derived table or CTE of this query block that ``column`` names, or None where it is an
+    outer (correlated) or ambiguous reference."""
+    alias = column.table.lower()
+    candidates = [source for key, source in scope.sources.items() if not alias or key.lower() == alias]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 class ComparisonClasses:
     """Classes of the expressions of one parsed query. ``column_type(table, column)``
     gives the declared type of a base-table column (both lower-cased), or None."""
@@ -230,16 +242,21 @@ class ComparisonClasses:
             return ANY_CLASS
         if isinstance(node, (sqlglot_exp.Alias, sqlglot_exp.Paren)):
             return self._of(node.this, scope)
+        # With an INTERVAL anywhere beneath an operator the result may be a date, a time or a string, and the
+        # server binds unlike the parser: `a + INTERVAL 1 DAY ^ b` is `(a + INTERVAL 1 DAY) ^ b`, and
+        # `INTERVAL 1 DAY + a = b` is the string `INTERVAL 1 DAY + (a = b)`.
+        if isinstance(node, _OPERATOR_NODES) and node.find(sqlglot_exp.Interval) is not None:
+            return ANY_CLASS
+        if isinstance(node, _BOOLEAN_NODES):
+            return frozenset({INT})
         if isinstance(node, sqlglot_exp.Neg):
-            return _arithmetic(self._of(node.this, scope), frozenset({INT}))
+            return self._of_negation(node.this, scope)
         if isinstance(node, sqlglot_exp.Distinct) and len(node.expressions) == 1:
             return self._of(node.expressions[0], scope)
         if isinstance(node, sqlglot_exp.Cast):
             return _of_data_type(node.to)
         if isinstance(node, sqlglot_exp.Null):
             return _NO_CLASS
-        if isinstance(node, _BOOLEAN_NODES):
-            return frozenset({INT})
         if isinstance(node, sqlglot_exp.Literal):
             if node.is_string:
                 return frozenset({STR})
@@ -255,12 +272,17 @@ class ComparisonClasses:
             operands = _arithmetic(self._of(node.this, scope), self._of(node.expression, scope))
             return frozenset(DEC if c in (INT, ODD_INT) else c for c in operands)
         if isinstance(node, (sqlglot_exp.Abs, sqlglot_exp.Round, sqlglot_exp.Trunc, sqlglot_exp.Floor, sqlglot_exp.Ceil)):
+            scale = node.args.get("decimals")
+            if scale is not None and not (isinstance(scale, sqlglot_exp.Literal) and scale.name.isdigit()):
+                return ANY_CLASS  # negative, NULL or computed: ROUND(bigint, -1) is a decimal, ROUND(1.5, NULL) a double
             argument = self._of(node.this, scope)
             result = _arithmetic(argument, frozenset({INT}))
             if isinstance(node, sqlglot_exp.Abs):
                 return result
-            # Rounding keeps a temporal value temporal; a decimal may come out as an integer.
-            return result | ({TEMPORAL} if TEMPORAL in argument else set()) | ({INT} if DEC in result else set())
+            # Rounding keeps a temporal value temporal; a decimal may come out as an integer. The parser reads
+            # MariaDB 12's TRUNC, a datetime whatever its arguments, as TRUNCATE.
+            temporal = TEMPORAL in argument or isinstance(node, sqlglot_exp.Trunc)
+            return result | ({TEMPORAL} if temporal else set()) | ({INT} if DEC in result else set())
         if isinstance(node, (sqlglot_exp.Subquery, sqlglot_exp.Select)):
             inner = self._scopes.get(id(node.unnest()))
             return ANY_CLASS if inner is None else self._output(inner)
@@ -295,16 +317,21 @@ class ComparisonClasses:
             result = arm_class if result is None else _arms(result, arm_class, mixed_with_string)
         return ANY_CLASS if result is None else result
 
-    def _of_column(self, column: sqlglot_exp.Column, scope: Scope) -> ClassSet:
-        sources = scope.sources
-        name = column.name.lower()
-        alias = column.table.lower()
-        candidates = [source for key, source in sources.items() if key.lower() == alias] if alias else list(
-            sources.values()
+    def _of_negation(self, operand: sqlglot_exp.Expr, scope: Scope) -> ClassSet:
+        """``-operand``. The negation of a negative integer constant is a decimal (``-(1 - 2)``, also through a
+        derived table), which only a literal or a base-table column is surely not."""
+        result = _arithmetic(self._of(operand, scope), frozenset({INT}))
+        bare = operand.unnest()
+        plain = isinstance(bare, sqlglot_exp.Literal) or (
+            isinstance(bare, sqlglot_exp.Column) and isinstance(_source_of(bare, scope), sqlglot_exp.Table)
         )
-        if len(candidates) != 1:  # outer (correlated) or ambiguous
+        return result if plain or INT not in result and ODD_INT not in result else result | {DEC}
+
+    def _of_column(self, column: sqlglot_exp.Column, scope: Scope) -> ClassSet:
+        name = column.name.lower()
+        source = _source_of(column, scope)
+        if source is None:
             return ANY_CLASS
-        source = candidates[0]
         if isinstance(source, sqlglot_exp.Table):
             data_type = self._column_type(source.name.lower(), name)
             return ANY_CLASS if data_type is None else _of_data_type(data_type)

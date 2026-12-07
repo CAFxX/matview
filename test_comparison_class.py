@@ -12,9 +12,12 @@ of its result column is read back (`cursor.description`); the classifier, which 
 text and the declared column types, must contain it, and the refusal built on it must fire for
 every aggregate/subquery pair whose result classes are the same number class on the server
 (`ComparisonClassServerOracleTests`). The space is schema-aware: every column type, every
-operator and function family against every column type, CASE / COALESCE / IF / CAST, aliases,
-derived tables, CTEs (with column lists), set operations, scalar subqueries, aggregates (seeded
-random queries up to depth 3 on top of the exhaustive family cross product). Where the classifier
+operator and function family against every column type, every second argument that can pick the
+result's class (a rounding scale, an interval), every built-in of the server's own catalog that
+the classifier answers for, CASE / COALESCE / IF / CAST, aliases, derived tables, CTEs (with
+column lists), set operations, scalar subqueries, aggregates (seeded random queries up to depth
+3, unparenthesized operator chains included, on top of the exhaustive cross products). Not
+generated: sql_mode values that change the grammar, user-defined functions. Where the classifier
 is wrong the fix is a wider answer, never a narrower one; where it answers "every class" too
 often the precision bounds fail. Run natively on MariaDB 10.11, 11.8 and 12.3.
 
@@ -36,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
 import sqlglot.errors
+from sqlglot import exp as sqlglot_exp
 
 from matview.dialects.comparison_class import ANY_CLASS, NUMERIC_CLASSES, ComparisonClass, ComparisonClasses
 from matview.dialects.mysql import refuse_mariadb_aggregate_left_sides
@@ -75,11 +79,13 @@ def classify_output(sql: str) -> FrozenSet[ComparisonClass]:
 
 LITERALS = (
     "1", "-3", "18446744073709551615", "1.5", "0.0", "1e0", "'a'", "'12'", "'1.5'", "NULL", "DATE '2020-01-02'",
-    "TIME '10:11:12'",
+    "TIME '10:11:12'", "(1 - 2)",
 )
 BINARY_OPERATORS = ("+", "-", "*", "/", "%", "DIV", "&", "|", "^", "<<", ">>", "=", "<")
 UNARY_FUNCTIONS = (
     "ABS({})", "ROUND({})", "ROUND({}, 1)", "FLOOR({})", "CEIL({})", "TRUNCATE({}, 1)", "SIGN({})", "LENGTH({})",
+    "-({} - 2)", "-(SELECT {} FROM v LIMIT 1)", "TIMESTAMPDIFF(SECOND, {}, v.dtm)", "EXTRACT(YEAR FROM {})",
+    "CONVERT({} USING utf8mb4)", "CONVERT({}, DECIMAL(10,2))", "CONVERT({}, SIGNED)",
     "CHAR_LENGTH({})", "YEAR({})", "MONTH({})", "DAY({})", "DAYOFWEEK({})", "HOUR({})", "MINUTE({})", "SECOND({})",
     "QUARTER({})", "WEEK({})", "ASCII({})", "ORD({})", "UPPER({})", "LOWER({})", "TRIM({})", "REVERSE({})",
     "HEX({})", "MD5({})", "LEFT({}, 2)", "REPEAT({}, 2)", "SUBSTRING({}, 1, 2)", "BIT_COUNT({})", "EXP({})",
@@ -94,7 +100,21 @@ BINARY_FUNCTIONS = (
 )
 CAST_TYPES = (
     "SIGNED", "UNSIGNED", "DECIMAL(10,2)", "DOUBLE", "FLOAT", "CHAR", "BINARY", "DATE", "DATETIME", "TIME", "JSON",
+    "UNSIGNED INTEGER", "DECIMAL", "DECIMAL(65,30)", "FLOAT(53)", "CHAR(3)", "BINARY(3)", "TIME(3)", "DATETIME(6)",
 )
+# A second argument that is negative, NULL, a string, a fraction, column-valued or a folded constant, in the
+# positions where it can pick the class of the result (ROUND(bigint, -1) is a decimal, `date + INTERVAL` a date).
+SECOND_ARGUMENTS = ("1", "-1", "-20", "30", "NULL", "'1'", "1.5", "v.ti", "v.dm", "(1 - 2)", "NULLIF(1, 1)")
+SECOND_ARGUMENT_FORMS = (
+    "ROUND({}, {p})", "TRUNCATE({}, {p})", "-ROUND({}, {p})", "ROUND({p}, {})", "{} + INTERVAL {p} DAY",
+    "{} - INTERVAL {p} SECOND", "{} + INTERVAL {p} HOUR ^ 3", "INTERVAL {p} MONTH + {} = 1", "DATE_ADD({}, INTERVAL {p} DAY)",
+)
+# The operand kinds a built-in of the server's catalog meets with each second argument, and those never called.
+BUILTIN_OPERANDS = ("v.i", "v.bi", "v.bu", "v.dm", "v.db", "v.vc", "v.tm3", "v.dtm")
+BLOCKING_BUILTINS = frozenset({
+    "SLEEP", "BENCHMARK", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "IS_FREE_LOCK", "IS_USED_LOCK",
+    "MASTER_POS_WAIT", "MASTER_GTID_WAIT", "WSREP_SYNC_WAIT_UPTO_GTID", "LOAD_FILE",
+})
 AGGREGATES = (
     "SUM({})", "AVG({})", "MIN({})", "MAX({})", "COUNT({})", "COUNT(DISTINCT {})", "SUM(DISTINCT {})",
     "AVG(DISTINCT {})", "BIT_OR({})", "BIT_AND({})", "BIT_XOR({})", "STDDEV({})", "STDDEV_SAMP({})", "VARIANCE({})",
@@ -121,7 +141,9 @@ class Grammar:
         """An expression of at most ``depth`` nested productions (aggregates not inside aggregates)."""
         if depth == 0:
             return self.leaf()
-        kind = self.rng.choice(("binary", "binary", "unary", "function2", "cast", "aggregate", "subquery", "leaf"))
+        kind = self.rng.choice(
+            ("binary", "binary", "unary", "second", "chain", "function2", "cast", "aggregate", "subquery", "leaf")
+        )
 
         def inner() -> str:
             return self.scalar(depth - 1, aggregates)
@@ -130,6 +152,11 @@ class Grammar:
             return f"({inner()} {self.rng.choice(BINARY_OPERATORS)} {inner()})"
         if kind == "unary":
             return self.rng.choice(UNARY_FUNCTIONS).format(inner())
+        if kind == "second":
+            second = self.rng.choice(SECOND_ARGUMENTS) if self.rng.random() < 0.6 else f"({inner()})"
+            return self.rng.choice(SECOND_ARGUMENT_FORMS).format(inner(), p=second)
+        if kind == "chain":
+            return self.chain()
         if kind == "function2":
             return self.rng.choice(BINARY_FUNCTIONS).format(inner(), inner(), inner())
         if kind == "cast":
@@ -140,6 +167,18 @@ class Grammar:
             wrapper = self.rng.choice(("MAX({})", "MIN({})", "SUM({})", "{}"))
             return f"(SELECT {wrapper.format(self.scalar(depth - 1, False))} FROM v)"
         return self.leaf()
+
+    def chain(self) -> str:
+        """An unparenthesized operator chain, where the parser may bind differently from the server."""
+        def term() -> str:
+            if self.rng.random() < 0.15:
+                return f"INTERVAL {self.rng.choice(('1', 'v.ti'))} DAY"
+            return self.rng.choice(("", "", "", "-", "~", "!", "BINARY ")) + self.leaf()
+
+        text = term()
+        for _ in range(self.rng.randrange(1, 4)):
+            text += f" {self.rng.choice(BINARY_OPERATORS)} {term()}"
+        return text
 
     def projections(self, count: int, depth: int, names: Sequence[str]) -> List[str]:
         return [f"{self.scalar(self.rng.randrange(depth + 1))} AS {names[i]}" for i in range(count)]
@@ -203,6 +242,38 @@ def exhaustive_flat_expressions() -> Iterator[str]:
         yield family.format(operand)
     for operand, cast_type in itertools.product(operands, CAST_TYPES):
         yield f"CAST({operand} AS {cast_type})"
+    for operand, form, second in itertools.product(operands, SECOND_ARGUMENT_FORMS, SECOND_ARGUMENTS):
+        yield form.format(operand, p=second)
+
+
+def answered_builtins(names: Sequence[str]) -> List[str]:
+    """The built-ins for which the classifier says less than "every class" (for the others it cannot be wrong)."""
+    def answers(call: str) -> bool:
+        try:
+            return classify_output(f"SELECT {call} FROM v") != ANY_CLASS
+        except sqlglot.errors.ParseError:
+            return False
+
+    return [n for n in sorted(names) if n not in BLOCKING_BUILTINS and (answers(f"{n}(v.i)") or answers(f"{n}(v.i, v.i)"))]
+
+
+def builtin_expressions(names: Sequence[str]) -> Iterator[str]:
+    for name in names:
+        for column in COLUMNS:
+            yield f"{name}(v.{column})"
+        for operand, second in itertools.product(BUILTIN_OPERANDS, SECOND_ARGUMENTS):
+            yield f"{name}({operand}, {second})"
+
+
+# Negated constants reached through a derived table, a CTE or a scalar subquery, and the server's leading-interval
+# form, which takes the whole of what follows as its date.
+STRUCTURAL_QUERIES = (
+    "SELECT -t.a FROM (SELECT -1 AS a FROM v) AS t",
+    "WITH t AS (SELECT 1 - 2 AS a FROM v) SELECT -t.a FROM t",
+    "SELECT -(SELECT -1) FROM v",
+    "SELECT INTERVAL 1 DAY + 1 = 1 FROM v",
+    "SELECT INTERVAL 1 DAY + v.i BETWEEN 1 AND 2 FROM v",
+)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -293,17 +364,28 @@ def _chunks(items: Sequence[Any], count: int = 8) -> List[Sequence[Any]]:
     return [items[i::count] for i in range(count)]
 
 
-# What the classifier says against what the server says (one chunk of (query, server class)).
+# What the classifier says against what the server says.
+
+Classified = Tuple[str, Optional[ComparisonClass], Optional[FrozenSet[ComparisonClass]]]
 
 
-def _soundness_of_chunk(chunk: Sequence[Tuple[str, Optional[ComparisonClass]]]) -> Tuple[int, int, int, List[str]]:
-    """(parsed, answered with one class, not parsed by the front end, unsound answers)."""
-    parsed = precise = unparsed = 0
-    wrong: List[str] = []
+def _classify_chunk(chunk: Sequence[Tuple[str, Optional[ComparisonClass]]]) -> List[Classified]:
+    """(query, server class, the classifier's classes: None where the front end does not parse the query)."""
+    classified: List[Classified] = []
     for sql, server in chunk:
         try:
-            classes = classify_output(sql)
+            classified.append((sql, server, classify_output(sql)))
         except sqlglot.errors.ParseError:  # the front end rejects it before any class matters
+            classified.append((sql, server, None))
+    return classified
+
+
+def _soundness(classified: Sequence[Classified]) -> Tuple[int, int, int, List[str]]:
+    """(parsed, answered with one class, not parsed by the front end, answers that leave out the server's class)."""
+    parsed = precise = unparsed = 0
+    wrong: List[str] = []
+    for sql, server, classes in classified:
+        if classes is None:
             unparsed += 1
             continue
         parsed += 1
@@ -336,22 +418,15 @@ def _refused(view: str) -> Optional[bool]:
     return False
 
 
-def _decisions_of_chunk(chunk: Sequence[Tuple[str, str, Optional[ComparisonClass], Optional[ComparisonClass]]]) -> Tuple[int, List[str]]:
-    """(pairs of equal numeric server classes, those the refusal let through)."""
-    required = 0
-    missed: List[str] = []
-    for left, subquery, left_class, subquery_class in chunk:
-        if left_class is None or left_class != subquery_class or left_class not in NUMERIC_CLASSES:
-            continue
+def _admitted_of_chunk(chunk: Sequence[Tuple[str, str]]) -> List[str]:
+    """The views over (left side, subquery) pairs that the refusal let through."""
+    admitted: List[str] = []
+    for left, subquery in chunk:
         operator = OPERATORS[len(subquery) % len(OPERATORS)]  # (all four, deterministically spread)
         view = _view(left, operator, subquery)
-        refused = _refused(view)
-        if refused is None:
-            continue
-        required += 1
-        if not refused:
-            missed.append(f"{view}: both {left_class.name} on the server, not refused")
-    return required, missed
+        if _refused(view) is False:
+            admitted.append(view)
+    return admitted
 
 
 class ComparisonClassOfflineTests(unittest.TestCase):
@@ -389,6 +464,14 @@ class ComparisonClassOfflineTests(unittest.TestCase):
         ("SELECT ABS(v.i) FROM v", {INT}),
         ("SELECT ABS(v.dm) FROM v", {DEC}),
         ("SELECT ROUND(v.db, 1) FROM v", {REAL}),
+        # B1: only a non-negative integer literal as a rounding scale keeps an integer an integer.
+        ("SELECT ROUND(v.bi, 0) FROM v", {INT}),
+        ("SELECT TRUNCATE(v.bi, 1) FROM v", {INT, TEMPORAL}),  # or MariaDB 12's TRUNC, a datetime
+        # The negation of a negative constant is a decimal; of a literal or a base column it is not.
+        ("SELECT -v.i FROM v", {INT}),
+        ("SELECT -(1) FROM v", {INT}),
+        ("SELECT -(1 - 2) FROM v", {INT, DEC}),
+        ("SELECT -t.a FROM (SELECT -1 AS a FROM v) AS t", {INT, DEC}),
         ("SELECT GROUP_CONCAT(v.i) FROM v", {STR}),
         ("SELECT JSON_ARRAYAGG(v.i) FROM v", {STR}),
         # Aggregates.
@@ -433,6 +516,17 @@ class ComparisonClassOfflineTests(unittest.TestCase):
         "SELECT UNKNOWN_FUNCTION(v.i) FROM v",
         "SELECT w.i FROM w",  # an unknown table
         "SELECT v.i FROM v UNION SELECT v.tm FROM v",  # a temporal beside another kind
+        # B1: a negative, NULL or computed rounding scale picks the class.
+        "SELECT ROUND(v.bi, -1) FROM v",
+        "SELECT ROUND(v.bu, -1) FROM v",
+        "SELECT ROUND(v.dm, NULL) FROM v",
+        "SELECT TRUNCATE(v.bi, v.ti) FROM v",
+        # INTERVAL arithmetic is a date, a time or a string, and binds unlike the parser's reading.
+        "SELECT v.dt + INTERVAL 1 DAY FROM v",
+        "SELECT 1 - INTERVAL 1 DAY FROM v",
+        "SELECT v.dm + INTERVAL 1 DAY ^ 3 FROM v",
+        "SELECT INTERVAL 1 DAY + 1 = 1 FROM v",
+        "SELECT (INTERVAL 1 DAY + v.i BETWEEN 1 AND 2) FROM v",
     )
 
     def test_exact_answers(self) -> None:
@@ -476,6 +570,10 @@ class MariaDBRefusalDecisionTests(unittest.TestCase):
         # What it did before: a decimal column, a float against a float sum.
         ("SUM(x.i)", "IN", "SELECT v.dm FROM v"),
         ("SUM(x.fl)", "IN", "SELECT v.db FROM v"),
+        # B1: these are decimals on the server, as SUM and AVG of integers are.
+        ("SUM(x.i)", "NOT IN", "SELECT ROUND(v.bi, -1) FROM v"),
+        ("AVG(x.i)", "NOT IN", "SELECT ROUND(v.i, v.id - 2) FROM v"),
+        ("SUM(x.i)", "IN", "SELECT -(1 - 2) FROM v"),
         ("BIT_OR(x.i)", "NOT IN", "SELECT v.i FROM v"),
         ("SUM(x.i)", "IN", "SELECT CASE WHEN v.i > 1 THEN v.i ELSE v.dm END FROM v"),
         # What cannot be read is refused (INET6 does not parse as a type; the remedy is the same).
@@ -492,6 +590,8 @@ class MariaDBRefusalDecisionTests(unittest.TestCase):
         ("SUM(x.i)", "= ANY", "SELECT LENGTH(v.vc) FROM v"),
         ("AVG(x.i)", "IN", "SELECT v.bt + 0 FROM v"),
         ("SUM(x.i)", "IN", "SELECT UPPER(v.vc) FROM v"),
+        ("SUM(x.i)", "IN", "SELECT ROUND(v.bi, 1) FROM v"),  # a literal scale keeps an integer an integer
+        ("SUM(x.i)", "IN", "SELECT -v.i FROM v"),
         ("SUM(x.i)", "IN", "SELECT v.tm FROM v"),
         ("SUM(x.tm)", "NOT IN", "SELECT v.i + 0 FROM v"),
         ("SUM(x.i)", "IN", "WITH t(g, hd) AS (SELECT v.dm + 0 AS hd, v.i AS g FROM v) SELECT t.hd FROM t"),
@@ -524,10 +624,11 @@ class ComparisonClassServerOracleTests(unittest.TestCase):
     SEED = 20261207
     RANDOM_QUERIES = 2500
     BATCH = 400
-    SUBQUERIES_PER_LEFT_SIDE = 220
+    SPREAD = 2000
 
-    flat: List[Tuple[str, Optional[ComparisonClass]]]
-    random_queries: List[Tuple[str, Optional[ComparisonClass]]]
+    builtins: List[str]
+    flat: List[Classified]
+    queries: List[Classified]  # random and structural
     left_classes: Dict[str, Optional[ComparisonClass]]
 
     @classmethod
@@ -550,34 +651,35 @@ class ComparisonClassServerOracleTests(unittest.TestCase):
             cur.execute("SET SESSION sql_mode = ''")  # (aggregates beside plain columns are fine)
             for ddl in DDLS:
                 cur.execute(ddl)
-            expressions = list(exhaustive_flat_expressions())
+            cur.execute("SELECT `FUNCTION` FROM information_schema.SQL_FUNCTIONS")
+            cls.builtins = answered_builtins([str(row[0]) for row in cur.fetchall()])
+            expressions = list(dict.fromkeys(itertools.chain(exhaustive_flat_expressions(), builtin_expressions(cls.builtins))))
             # Asked over several connections: the server's time per statement dominates.
             with connections(parsed, database) as ask:
                 batches = [expressions[i:i + cls.BATCH] for i in range(0, len(expressions), cls.BATCH)]
                 flat_results = ask(accepted_expressions, batches)
-                cls.flat = [(f"SELECT {e} FROM v", c) for part in flat_results for e, c in part]
+                flat = [(f"SELECT {e} FROM v", c) for part in flat_results for e, c in part]
                 grammar = Grammar(cls.SEED)
-                queries = [grammar.query(depth=3) for _ in range(cls.RANDOM_QUERIES)]
-                cls.random_queries = [each for part in ask(accepted_queries, _chunks(queries, 16)) for each in part]
+                queries = [grammar.query(depth=3) for _ in range(cls.RANDOM_QUERIES)] + list(STRUCTURAL_QUERIES)
+                accepted = [each for part in ask(accepted_queries, _chunks(queries, 16)) for each in part]
             on_v = dict(accepted_expressions(cur, [left.replace("x.", "v.") for left in LEFT_SIDES]))
             cls.left_classes = {left: on_v.get(left.replace("x.", "v.")) for left in LEFT_SIDES}
         finally:
             cur.execute(f"DROP DATABASE IF EXISTS {database}")
             conn.close()
+        cls.flat = [each for part in _in_parallel(_classify_chunk, _chunks(flat)) for each in part]
+        cls.queries = [each for part in _in_parallel(_classify_chunk, _chunks(accepted)) for each in part]
 
     def test_flat_expressions_over_every_family_and_type(self) -> None:
-        results = _in_parallel(_soundness_of_chunk, _chunks(self.flat))
-        parsed, precise, unparsed = (sum(r[i] for r in results) for i in range(3))
-        wrong = [w for r in results for w in r[3]]
+        parsed, precise, unparsed, wrong = _soundness(self.flat)
         self.assertEqual(wrong[:20], [], f"{len(wrong)} of {parsed} accepted expressions have a class the classifier leaves out")
-        self.assertGreater(parsed, 30000)
+        self.assertGreater(parsed, 40000)
+        self.assertGreater(len(self.builtins), 40, "the server catalog yields too few built-ins")
         self.assertEqual(unparsed, 0)
         self.assertGreater(precise / parsed, 0.5, "the classifier answers 'every class' too often to be of use")
 
     def test_random_queries_with_derived_tables_ctes_and_set_operations(self) -> None:
-        results = _in_parallel(_soundness_of_chunk, _chunks(self.random_queries))
-        parsed, precise, unparsed = (sum(r[i] for r in results) for i in range(3))
-        wrong = [w for r in results for w in r[3]]
+        parsed, precise, unparsed, wrong = _soundness(self.queries)
         self.assertEqual(wrong[:10], [], f"{len(wrong)} of {parsed}")
         self.assertGreater(parsed, self.RANDOM_QUERIES // 2)
         self.assertLess(unparsed, parsed // 100)
@@ -586,18 +688,24 @@ class ComparisonClassServerOracleTests(unittest.TestCase):
     def test_refusal_fires_wherever_the_server_gives_both_sides_the_same_number_class(self) -> None:
         """MariaDB answers the predicate wrongly exactly when the aggregate and the subquery have the same
         numeric class (measured natively in test_query_ast_materialization): the refusal must cover each
-        such pair, which the server's own result types say."""
-        subqueries = self.flat[:: max(1, len(self.flat) // self.SUBQUERIES_PER_LEFT_SIDE)] + self.random_queries[::5]
-        chunks = [
-            [(left, subquery, self.left_classes[left], server) for subquery, server in subqueries[i::4]]
-            for left in LEFT_SIDES
-            for i in range(4)
-        ]
-        results = _in_parallel(_decisions_of_chunk, chunks)
-        required = sum(r[0] for r in results)
-        missed = [m for r in results for m in r[1]]
-        self.assertEqual(missed[:10], [], f"{len(missed)} of {required}")
-        self.assertGreater(required, 1000, "too few same-class pairs: the property would be vacuous")
+        such pair, which the server's own result types say. The decision reads only the subquery's classes, so
+        each left side goes through the refusal against one subquery of every distinct (server class, answer),
+        which covers every generated pair; a spread of all the subqueries goes through it as well."""
+        distinct: Dict[Tuple[ComparisonClass, FrozenSet[ComparisonClass]], str] = {}
+        subqueries: Dict[ComparisonClass, List[str]] = {c: [] for c in NUMERIC_CLASSES}
+        for sql, server, classes in self.flat + self.queries:
+            if server in NUMERIC_CLASSES and classes is not None:
+                distinct.setdefault((server, classes), sql)
+                subqueries[server].append(sql)
+        lefts = {c: [left for left, each in self.left_classes.items() if each is c] for c in NUMERIC_CLASSES}
+        pairs = [(left, sql) for (server, _), sql in distinct.items() for left in lefts[server]]
+        for server, queries in subqueries.items():
+            spread = queries[:: max(1, len(queries) // (self.SPREAD // len(subqueries)))]
+            pairs += [(lefts[server][n % len(lefts[server])], sql) for n, sql in enumerate(spread)]
+        admitted = [view for part in _in_parallel(_admitted_of_chunk, _chunks(pairs)) for view in part]
+        self.assertEqual(admitted[:10], [], f"{len(admitted)} of {len(pairs)}: one number class on the server, not refused")
+        covered = sum(len(lefts[c]) * len(subqueries[c]) for c in NUMERIC_CLASSES)
+        self.assertGreater(covered, 200_000, "too few same-class pairs: the property would be vacuous")
 
 
 if __name__ == "__main__":

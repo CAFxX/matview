@@ -574,7 +574,8 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
     such as `v.g + 0.0`, a `SUM`/`AVG`, grouped or not), approximate real for
     the statistics, integer for `BIT_*`. The type is read from the declared
     column types, so a subquery whose type cannot be read (a function, a column
-    of the outer query) is refused too. Measured on MariaDB 10.11, 11.8 and
+    of the outer query, `INTERVAL` arithmetic, `ROUND`/`TRUNCATE` to a scale
+    other than a non-negative integer literal) is refused too. Measured on MariaDB 10.11, 11.8 and
     12.3;
   - any aggregate or window result outside a `HAVING`, and an aggregate
     predicate that is not a boolean term of the `HAVING` (`(.. IN ..) IS NULL`).
