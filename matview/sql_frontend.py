@@ -3938,11 +3938,17 @@ def _parse_single_create_view_stmt(
     plain_views: Optional[Mapping[str, str]] = None,
     current_schema: Optional[str] = None,
     schemas: Optional[Mapping[str, TableSchema]] = None,
+    *,
+    _strict_command: bool = True,
 ) -> ViewSpec:
     """Parses a single `CREATE VIEW ... AS SELECT ...` statement into a `ViewSpec` using `sqlglot.parse_one`."""
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
     try:
-        create_ast = _parse_sql_ast_strict_view(clean, dialect=dialect)
+        create_ast = (
+            _parse_sql_ast_strict_view(clean, dialect=dialect)
+            if _strict_command
+            else parse_sql_ast(clean, dialect=dialect)
+        )
     except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"Invalid CREATE VIEW syntax: {stmt_sql!r}") from exc
 
