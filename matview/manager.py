@@ -198,7 +198,11 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-MATVIEW_GENERATOR_VERSION = "38"
+# 39: SQLite SUM overflow hardening: scan-order-safe integer fold bound
+#     (__mv_sumabs_* < 2**62), non-raising Tier 1 SUM(DISTINCT ...) resolution
+#     in first-seen scan order, and non-raising join/UNION ALL initial
+#     population and offset-batch backfill.
+MATVIEW_GENERATOR_VERSION = "39"
 
 
 def _definition_digest(select_sql: str) -> str:

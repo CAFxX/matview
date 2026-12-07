@@ -174,6 +174,7 @@ tables keep the view's output columns plus (names start with `__mv_`):
 | `__mv_acnt_<col>`, `__mv_fold_dirty` (SQLite) | `SUM`/`TOTAL`/`AVG` | Count of non-INTEGER values per group: while zero the integer fold is exact, otherwise the group is recomputed (any SQLite column can hold `REAL`). `__mv_acnt_*` is not created for a bare STRICT `INTEGER` argument; `__mv_fold_dirty` (the overflow/accumulator guard) still is, its removal is a `TODO.md` item. |
 | `__mv_tcnt_*` | `BOOL_AND` / `BOOL_OR` | Count of true values. |
 | `__mv_sumraise_*` (SQLite) | `SUM`/`TOTAL`/`AVG` over integers | Flag (0 or 1): SQLite's own `SUM` over the group raises `integer overflow`, so reading the view raises it too (a group with the flag set is never folded; only a recompute clears it). |
+| `__mv_sumabs_*` (SQLite) | Non-DISTINCT `SUM` | Saturated integer sum of `ABS(x)` capped at `2^62`: single-table folds run only while `< 2^62` (where no scan order can overflow an intermediate prefix sum), otherwise the group is recomputed in scan order. |
 | `__mv_branch_id`, `__mv_pk_<n>` | Non-aggregate `UNION ALL` projections | Which branch and which source key a row came from (the table's primary key). Aggregates over `UNION ALL` are recomputed and add no such columns. |
 | `__matview_dist_*` / `__matview_aux_*` tables with `__ref_cnt` | `COUNT/SUM/AVG(DISTINCT ...)`, `DISTINCT` aggregates | Multiplicity of each distinct value per group. |
 | PostgreSQL `__matview_lock_*`, `__matview_stg_*` | Group-scoped, join and full-refresh views (`__matview_lock_*`); every view (`__matview_stg_*`) | Serialisation of writers of one group (or of the whole view); staging of the signed delta when one statement modifies several sources of a view. |
@@ -1583,12 +1584,13 @@ views, each key value is mapped to a canonical text by a per-view function
   intermediate states would overflow). Where the stored value is not certain
   (TEXT/BLOB values, or integers whose magnitudes add up to 2^62 or more) the
   maintenance replays `SUM` over the group in its scan order, one more pass
-  over that group. Exclusions, rejected with `integer overflow` instead:
-  `SUM(DISTINCT ...)` keeps the native aggregate (a write after which it
-  overflows is rejected), and registering a join or `UNION ALL` view while its
-  `SUM` overflows fails. An integer fold that never overflowed in trigger order
-  is not re-checked in the view's scan order:
-  [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
+  over that group. Tier 1 `SUM(DISTINCT ...)` and join/`UNION ALL` initial
+  population (including offset-batch backfill) use the same non-raising replay,
+  and single-table integer folds are guarded by `__mv_sumabs_* < 2^62` so
+  trigger-order cancellation cannot hide a scan-order overflow. Remaining
+  exclusions, rejected with `integer overflow` at write time: Tier 2
+  group-scoped recompute and Tier 3 full refresh still evaluate native `SUM`
+  inside the trigger: [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
   their own plan-order limitation:
   [Make SQLite Join SUM/TOTAL/AVG Recompute Visit Rows in the Original View's Order (or Reject)](TODO.md).
 - Group keys follow the grouped expression's collation: values the engine groups
