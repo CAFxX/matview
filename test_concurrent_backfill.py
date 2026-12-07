@@ -8610,6 +8610,16 @@ if __name__ == "__main__":
 
 
 class PostgresPercentLiteralBackfillTests(unittest.TestCase):
+    def test_percent_escaper_does_not_confuse_modulo_with_bind(self) -> None:
+        from matview.manager import _escape_pg_percent_literals
+
+        sql = "SELECT amount%s, amount % 7, 'G%', $x%y$ WHERE id > %s AND id <= %s"
+        self.assertEqual(
+            _escape_pg_percent_literals(sql),
+            "SELECT amount%%s, amount %% 7, 'G%%', $x%%y$ WHERE id > %s AND id <= %s",
+        )
+
+
     """Regression: SQL percent signs must survive psycopg parameter binding."""
 
     def test_pg_pk_range_backfill_preserves_literal_and_modulo_percent(self) -> None:
