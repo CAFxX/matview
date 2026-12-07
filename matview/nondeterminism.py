@@ -30,7 +30,7 @@ from sqlglot.dialects.sqlite import SQLite as _SQLiteDialect
 from sqlglot.optimizer.scope import Scope, build_scope
 
 from .engines import Dialect, EngineVersion, _sqlglot_dialect
-from .scope_resolver import norm_type
+from .scope_resolver import ScopeResolver, norm_type
 
 
 class Kind(enum.Enum):
@@ -42,6 +42,19 @@ class Kind(enum.Enum):
     SESSION_VARIABLE = "a session variable"
     SESSION_SETTING = "a session setting (time_zone, block_encryption_mode)"
     DATA_DEPENDENT_CLOCK = "a stored value that may name the clock or the time zone"
+
+
+# Rewrites of a session-dependent call that compute without the session's zone (a native test runs each).
+_SESSION_SETTING_REMEDIES = {
+    "UNIX_TIMESTAMP": (
+        "UNIX_TIMESTAMP is taken only of a TIMESTAMP column read directly from a base table (it returns the stored "
+        "instant); for a DATETIME column c that holds UTC write TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', c), or "
+    ),
+    **dict.fromkeys(
+        ("FROM_UNIXTIME", "UNIXTOTIME"),
+        "write CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL c SECOND) AS DATETIME) instead of FROM_UNIXTIME(c), or ",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -67,9 +80,9 @@ class NondeterministicUse:
         if self.kind is Kind.SESSION_SETTING:
             return (
                 "The result depends on a setting of the session that evaluates it (time_zone, block_encryption_mode), "
-                "which differs between the writer and a reader: compute in UTC (for example "
-                "CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL c SECOND) AS DATETIME) instead of FROM_UNIXTIME(c)) or have the writer "
-                "store the converted value in a column."
+                "which differs between the writer and a reader: "
+                + _SESSION_SETTING_REMEDIES.get(self.name, "")
+                + "have the writer store the converted value in a column."
             )
         if self.kind is Kind.DATA_DEPENDENT_CLOCK:
             return (
@@ -187,6 +200,37 @@ def _classify(
     return None
 
 
+def _is_stored_epoch(call: sqlglot_exp.Expr, root: sqlglot_exp.Expr, schemas: Mapping[str, Any]) -> bool:
+    """Whether ``call`` is ``UNIX_TIMESTAMP(c)`` of a TIMESTAMP column read directly from a base table: the
+    server then returns the stored instant and no time zone takes part. A DATETIME, an expression, a generated
+    column or a value passed through a derived table, CTE or alias may be converted in the session's zone, a
+    set operation's result column gets another type, and a column that is itself a group key is grouped by the
+    session's wall time (a DST zone folds two instants into one)."""
+    if not isinstance(call, sqlglot_exp.Anonymous) or len(call.expressions) != 1:
+        return False
+    column = call.expressions[0].unnest()
+    if not isinstance(column, sqlglot_exp.Column) or column.args.get("db"):
+        return False
+    # The resolver reads through derived tables and CTEs, and knows the tables of the view's own database only.
+    derived = (s for s in root.find_all(sqlglot_exp.Subquery) if isinstance(s.parent, (sqlglot_exp.From, sqlglot_exp.Join)))
+    if root.find(sqlglot_exp.CTE, sqlglot_exp.Lateral, sqlglot_exp.SetOperation) or any(derived) or any(
+        table.args.get("db") for table in root.find_all(sqlglot_exp.Table)
+    ):
+        return False
+    keys = (key.unnest() for group in root.find_all(sqlglot_exp.Group) for key in group.expressions)
+    if any(isinstance(key, sqlglot_exp.Column) and key.name.lower() == column.name.lower() for key in keys):
+        return False
+    # In these clauses a bare name may be a select list's alias for something else.
+    if not column.table and call.find_ancestor(sqlglot_exp.Group, sqlglot_exp.Having, sqlglot_exp.Order) and any(
+        alias.alias.lower() == column.name.lower() for alias in root.find_all(sqlglot_exp.Alias)
+    ):
+        return False
+    found = ScopeResolver(root, schemas).resolve(column)
+    if not found.ok or found.column is None or found.column.generated:
+        return False
+    return norm_type(found.column.data_type).partition("(")[0].strip() == "TIMESTAMP"
+
+
 def _use(node: sqlglot_exp.Expr, name: str, kind: Kind, dialect: Dialect) -> NondeterministicUse:
     return NondeterministicUse(node.sql(dialect=_sqlglot_dialect(dialect)), name, kind)
 
@@ -206,8 +250,9 @@ def first_nondeterministic_use(
     """The first expression of ``sql`` whose value depends on the clock, a random
     generator, the calling connection or session (see ``Kind``), or None.
 
-    ``schemas`` (lower-cased table name -> TableSchema) tells SQLite's date
-    functions which stored values cannot be a clock keyword; ``engine`` (MySQL dialect) tells
+    ``schemas`` (lower-cased table name -> TableSchema) tells which columns are
+    MySQL TIMESTAMPs and which stored values cannot be a clock keyword of SQLite's
+    date functions; ``engine`` (MySQL dialect) tells
     MariaDB, whose AES and KDF calls can pin the setting or lack it, from MySQL. Names inside
     string literals and comments are not calls; a column that is named like a
     function is no call either."""
@@ -232,6 +277,8 @@ def first_nondeterministic_use(
             return _use(node, name, _classify(name, node, catalog, engine) or Kind.CLOCK, dialect)
         for name in sorted(_call_names(node)):
             kind = _classify(name, node, catalog, engine)
+            if name == "UNIX_TIMESTAMP" and kind is Kind.SESSION_SETTING and _is_stored_epoch(node, root, schemas or {}):
+                continue
             if kind is not None:
                 return _use(node, name, kind, dialect)
     if dialect == Dialect.SQLITE:

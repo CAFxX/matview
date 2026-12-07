@@ -36,7 +36,8 @@ import uuid
 import warnings
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
-from matview.nondeterminism import SQLITE_KEYWORD_GUARD
+from matview.engines import Dialect
+from matview.nondeterminism import SQLITE_KEYWORD_GUARD, first_nondeterministic_use
 from matview_sync import (
     EngineLimitationError,
     EngineLimitationWarning,
@@ -45,6 +46,7 @@ from matview_sync import (
     UnsupportedMaterializedViewError,
     detect_engine_version,
 )
+from matview.sql_frontend import parse_table_schema
 from test_matview_sync import engine_independent
 
 T1 = MaintenanceStrategy.ALGEBRAIC_DELTA
@@ -1013,14 +1015,15 @@ class MysqlTests(unittest.TestCase):
         lacking: set = set()
 
         def observe(chunk: Sequence[str]) -> Tuple[dict, dict]:
-            """One session as the account the test runs as, one as another account on another database."""
+            """One session as the account the test runs as, one as another account on another database. Their
+            time zones are over a day apart, so the local dates differ at every time of day."""
             mine = connect(p.username or "root", p.password or "", self.database)
             other = connect(user, "pw", f"{self.database}_o")
             try:
                 mc, oc = mine.cursor(), other.cursor()
-                mc.execute("SET time_zone = '+00:00'")
+                mc.execute("SET time_zone = '-12:00'")
                 for setting in (
-                    "time_zone = '+10:00'", "lc_time_names = 'de_DE'", "block_encryption_mode = 'aes-256-ecb'",
+                    "time_zone = '+12:30'", "lc_time_names = 'de_DE'", "block_encryption_mode = 'aes-256-ecb'",
                     "div_precision_increment = 10",
                 ):
                     try:
@@ -1066,8 +1069,6 @@ class MysqlTests(unittest.TestCase):
         return calls, varying, lacking
 
     def test_builtin_functions_are_refused_exactly_when_their_value_varies(self) -> None:
-        from matview.engines import Dialect
-        from matview.nondeterminism import first_nondeterministic_use
 
         calls, varying, lacking = self._observe_varying_builtins()
         flagged = {
@@ -1099,8 +1100,6 @@ class MysqlTests(unittest.TestCase):
 
         import pymysql
 
-        from matview.engines import Dialect
-        from matview.nondeterminism import first_nondeterministic_use
 
         engine = detect_engine_version(self.conn, hint_dialect=Dialect.MYSQL)
         p = urlparse(os.environ["MYSQL_DSN"])
@@ -1224,12 +1223,18 @@ class MysqlTests(unittest.TestCase):
         self.assertEqual(cur.fetchall(), ())
         self.assertGreaterEqual(len(reached), len(self._CALLS) + len(self._WRAPPERS) + len(self._POSITIONS))
 
-    def test_remedies_register_and_match_across_sessions(self) -> None:
-        """The advice the refusals give: store the writer's value in a column, or compute in UTC."""
+    def _second_session(self) -> Any:
+        """Another connection to the test's database, committing each statement."""
         from urllib.parse import urlparse
 
         import pymysql
 
+        p = urlparse(os.environ["MYSQL_DSN"])
+        return pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=p.username or "root",
+                               password=p.password or "", database=self.database, autocommit=True)
+
+    def test_remedies_register_and_match_across_sessions(self) -> None:
+        """The advice the refusals give: store the writer's value in a column, or compute in UTC."""
         cur = self.conn.cursor()
         cur.execute("CREATE TABLE ev (id INT PRIMARY KEY, at DATETIME, tag VARCHAR(40), secs BIGINT)")
         self.conn.commit()
@@ -1239,9 +1244,7 @@ class MysqlTests(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             MaterializedViewManager(self.conn, ignore_limitations=True).register_view(f"CREATE VIEW ev_mv AS {sql}")
-        p = urlparse(os.environ["MYSQL_DSN"])
-        writer = pymysql.connect(host=p.hostname or "127.0.0.1", port=p.port or 3306, user=p.username or "root",
-                                 password=p.password or "", database=self.database, autocommit=True)
+        writer = self._second_session()
         try:
             wc = writer.cursor()
             wc.execute("SET time_zone = '+10:00'")
@@ -1257,6 +1260,98 @@ class MysqlTests(unittest.TestCase):
                 cur.execute("SET time_zone = '+00:00'")
         finally:
             writer.close()
+            cur.execute("SET time_zone = DEFAULT")
+
+    # Berlin's clocks read 02:30 at both instants: only the stored epoch tells them apart.
+    _FALL_BACK = ("2024-10-27 00:30:00", "2024-10-27 01:30:00")
+    _STORED_EPOCH_VIEWS = (
+        "SELECT id, UNIX_TIMESTAMP(ts) AS e, UNIX_TIMESTAMP((ev.ts6)) AS e6 FROM ev",
+        "SELECT id, CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP(ts) SECOND) AS DATETIME) AS utc FROM ev",
+        "SELECT id FROM ev WHERE UNIX_TIMESTAMP(ts) > 1729990800",
+        "SELECT g, COUNT(*) AS n, MIN(UNIX_TIMESTAMP(ts)) AS lo, MAX(UNIX_TIMESTAMP(ts)) AS hi FROM ev GROUP BY g",
+        "SELECT UNIX_TIMESTAMP(ts) AS e, COUNT(*) AS n FROM ev GROUP BY UNIX_TIMESTAMP(ts)",
+        "SELECT DISTINCT UNIX_TIMESTAMP(ts) AS e FROM ev",
+        "SELECT ev.id, UNIX_TIMESTAMP(ev.ts) AS e, k.label FROM ev JOIN k ON k.g = ev.g",
+        "SELECT id, MAX(UNIX_TIMESTAMP(ts)) OVER (PARTITION BY g) AS m FROM ev",
+        "SELECT k.g FROM k WHERE EXISTS (SELECT 1 FROM ev WHERE ev.g = k.g AND UNIX_TIMESTAMP(ev.ts) > 1729990800)",
+        # The rewrite a refused UNIX_TIMESTAMP of a DATETIME that holds UTC names.
+        "SELECT id, TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', at) AS e FROM ev",
+        # The rewrite a refused FROM_UNIXTIME names.
+        "SELECT id, CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL secs SECOND) AS DATETIME) AS utc FROM ev",
+    )
+
+    def test_unix_timestamp_of_a_timestamp_column_and_the_named_rewrites_match_across_zones(self) -> None:
+        """UNIX_TIMESTAMP of a stored TIMESTAMP ignores every session's zone, a DST one included; of a
+        DATETIME it does not, so it stays refused with a rewrite. Every accepted view and named rewrite is
+        maintained by writers and compared by readers in zones that differ."""
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE ev (id INT PRIMARY KEY, g INT, at DATETIME, ts TIMESTAMP NULL, "
+                    "ts6 TIMESTAMP(6) NULL, secs BIGINT)")
+        cur.execute("CREATE TABLE k (g INT PRIMARY KEY, label INT)")
+        cur.execute("INSERT INTO k VALUES (1, 10), (2, 20)")
+        cur.execute("SET time_zone = '+00:00'")
+        first, second = self._FALL_BACK
+        cur.execute(f"INSERT INTO ev VALUES (1, 1, '{first}', '{first}', '{first}.25', 5), "
+                    f"(2, 1, '{second}', '{second}', '{second}.75', 3600)")
+        self.conn.commit()
+        try:
+            cur.execute("SET time_zone = 'Europe/Berlin'")  # registration and backfill under DST too
+            readings = {}
+            for zone in ("+00:00", "Europe/Berlin"):
+                cur.execute(f"SET time_zone = '{zone}'")
+                cur.execute("SELECT UNIX_TIMESTAMP(at), UNIX_TIMESTAMP(ts) FROM ev ORDER BY id")
+                readings[zone] = list(zip(*cur.fetchall()))
+            self.assertNotEqual(readings["+00:00"][0], readings["Europe/Berlin"][0], "DATETIME: converted per session")
+            self.assertEqual(readings["+00:00"][1], readings["Europe/Berlin"][1], "TIMESTAMP: the stored epoch")
+            self.conn.commit()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager = MaterializedViewManager(self.conn)
+                for call, rewrite in (
+                    ("UNIX_TIMESTAMP(at)", "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', c)"),
+                    ("UNIX_TIMESTAMP(MAX(ts))", "TIMESTAMP column read directly"),
+                    ("UNIX_TIMESTAMP(COALESCE(ts, ts6))", "TIMESTAMP column read directly"),
+                    ("FROM_UNIXTIME(secs)", "CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL c SECOND) AS DATETIME)"),
+                ):
+                    with self.assertRaises(EngineLimitationError) as refused:
+                        manager.register_view(f"CREATE VIEW bad_mv AS SELECT id, {call} AS e FROM ev GROUP BY id")
+                    self.assertIn(rewrite, str(refused.exception), call)
+                    self.conn.rollback()
+                manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                for i, sql in enumerate(self._STORED_EPOCH_VIEWS):
+                    plan = manager.register_view(f"CREATE VIEW ev_mv{i} AS {sql}")
+                    self.assertNotIn("NONDETERMINISTIC_EXPR", [lim.code for lim in plan.limitations], sql)
+            self.conn.commit()
+
+            def compare(context: str) -> None:
+                for zone in ("Europe/Berlin", "+00:00", "-07:00"):
+                    cur.execute(f"SET time_zone = '{zone}'")
+                    for i, sql in enumerate(self._STORED_EPOCH_VIEWS):
+                        cur.execute(f"SELECT * FROM ev_mv{i}")
+                        stored = sorted(map(repr, cur.fetchall()))
+                        cur.execute(sql)
+                        self.assertEqual(stored, sorted(map(repr, cur.fetchall())), f"{sql}\n{zone} after {context}")
+                    self.conn.commit()
+
+            compare("population")
+            writer = self._second_session()
+            try:
+                wc = writer.cursor()
+                for zone, statement in (
+                    ("Europe/Berlin", "UPDATE ev SET secs = secs + 1 WHERE id = 2"),
+                    ("Europe/Berlin", "UPDATE ev SET g = 2 WHERE id = 2"),
+                    ("+00:00", f"INSERT INTO ev VALUES (3, 2, '{second}', '{second}', '{second}.5', 0)"),
+                    ("Europe/Berlin", "UPDATE ev SET g = 1"),
+                    ("Europe/Berlin", "INSERT INTO ev VALUES (4, 1, NOW(), NOW(), NOW(6), 7), (5, 2, NULL, NULL, NULL, NULL)"),
+                    ("+10:00", "INSERT INTO ev VALUES (1, 2, NULL, NULL, NULL, 9) ON DUPLICATE KEY UPDATE g = 2"),
+                    ("Europe/Berlin", "DELETE FROM ev WHERE id = 3"),
+                ):
+                    wc.execute(f"SET time_zone = '{zone}'")
+                    wc.execute(statement)
+                    compare(f"{statement} written in {zone}")
+            finally:
+                writer.close()
+        finally:
             cur.execute("SET time_zone = DEFAULT")
 
     def _restricted_user(self) -> None:
@@ -1351,6 +1446,37 @@ class OfflineTests(unittest.TestCase):
     """Offline generation has no catalog: a call of a function that is
     neither modelled nor a known built-in gets the exact full refresh; its
     type needs a CAST where the engine has typed columns."""
+
+    def test_unix_timestamp_is_taken_only_of_a_timestamp_column_read_from_its_table(self) -> None:
+        schemas = parse_table_schema(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, ts TIMESTAMP, t6 TIMESTAMP(6) NULL, dt DATETIME, "
+            "gen TIMESTAMP AS (dt) VIRTUAL); CREATE TABLE u (id INT PRIMARY KEY, ts DATETIME)",
+            dialect=Dialect.MYSQL,
+        )
+        taken = (
+            "SELECT UNIX_TIMESTAMP(ts) FROM t", "SELECT unix_timestamp((t.t6)) FROM t",
+            "SELECT id FROM t WHERE UNIX_TIMESTAMP(ts) > 1", "SELECT g, UNIX_TIMESTAMP(ts) AS ts FROM t",
+            "SELECT UNIX_TIMESTAMP(a.ts) FROM t AS a JOIN u ON u.id = a.id",
+            "SELECT id FROM u WHERE EXISTS (SELECT 1 FROM t WHERE UNIX_TIMESTAMP(t.ts) > u.id)",
+            "SELECT UNIX_TIMESTAMP(ts) AS e, COUNT(*) FROM t GROUP BY UNIX_TIMESTAMP(ts)",
+        )
+        refused = (
+            "SELECT UNIX_TIMESTAMP(dt) FROM t", "SELECT UNIX_TIMESTAMP(gen) FROM t",
+            "SELECT UNIX_TIMESTAMP(missing) FROM t", "SELECT UNIX_TIMESTAMP(ts) FROM nowhere",
+            "SELECT UNIX_TIMESTAMP(MAX(ts)) FROM t", "SELECT UNIX_TIMESTAMP(COALESCE(ts, ts)) FROM t",
+            "SELECT UNIX_TIMESTAMP('2024-01-01') FROM t", "SELECT UNIX_TIMESTAMP(ts, 1) FROM t",
+            "SELECT UNIX_TIMESTAMP(u.ts) FROM t JOIN u ON u.id = t.id", "SELECT UNIX_TIMESTAMP(ts) FROM other.t",
+            "SELECT UNIX_TIMESTAMP(other.t.ts) FROM t", "SELECT UNIX_TIMESTAMP(d.ts) FROM (SELECT ts FROM t) AS d",
+            "WITH t AS (SELECT dt AS ts FROM t) SELECT UNIX_TIMESTAMP(ts) FROM t",
+            "SELECT UNIX_TIMESTAMP(ts) FROM t UNION SELECT id FROM u",
+            "SELECT UNIX_TIMESTAMP(ts), COUNT(*) FROM t GROUP BY ts",
+            "SELECT MAX(dt) AS ts FROM t GROUP BY g HAVING UNIX_TIMESTAMP(ts) > 0",
+            "SELECT UNIX_TIMESTAMP(ts), FROM_UNIXTIME(id) FROM t",
+        )
+        for sql in taken + refused:
+            with self.subTest(sql=sql):
+                found = first_nondeterministic_use(sql, Dialect.MYSQL, schemas)
+                self.assertEqual(found is None, sql in taken, found)
 
     def test_builtin_aggregate_names_are_scoped_by_engine(self) -> None:
         from matview.aggregate_semantics import known_aggregate_names
