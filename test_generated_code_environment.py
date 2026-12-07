@@ -2085,44 +2085,162 @@ class TestWithCteSourceScopingOffline(unittest.TestCase):
         )
         self.assertEqual({r.lower() for r in plan_sq_strict.view_spec.referenced_tables}, {"t"})
 
+    def test_generated_cte_scoping_storage_types_and_mariadb_recursive(self) -> None:
+        from matview.compiler import IncrementalViewCompiler
+        from matview.engines import EngineSubdialect, EngineVersion
+        from matview.sql_frontend import parse_table_schema, parse_view_definition
+
+        pg_schemas = parse_table_schema(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, n NUMERIC(12,2) NOT NULL);",
+            dialect=Dialect.POSTGRES,
+        )
+        my_schemas = parse_table_schema(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, n DECIMAL(12,2) NOT NULL);",
+            dialect=Dialect.MYSQL,
+        )
+        my_ver = EngineVersion(dialect=Dialect.MYSQL, subdialect=EngineSubdialect.MYSQL, version=(8, 4, 0), raw_version="8.4.0")
+        mdb_ver = EngineVersion(dialect=Dialect.MYSQL, subdialect=EngineSubdialect.MARIADB, version=(11, 8, 0), raw_version="11.8.0-MariaDB")
+
+        # 1. Seeded generated non-recursive WITH chains: earlier CTE `a` reads
+        #    base table `u(n DECIMAL(12,2))`, later CTE `u` projects `t.v (INT)`.
+        #    Storage types for SUM(n)/AVG(n)/n from `a` must be NUMERIC/DECIMAL,
+        #    never INT/BIGINT from the later CTE `u`.
+        for idx, (vname, body) in enumerate(_generate_cte_scoping_queries(seed=405, include_recursive=False)):
+            for dialect, schemas, ver in (
+                (Dialect.POSTGRES, pg_schemas, None),
+                (Dialect.MYSQL, my_schemas, my_ver),
+                (Dialect.MYSQL, my_schemas, mdb_ver),
+            ):
+                subd = ver.subdialect if ver is not None else None
+                vspec = parse_view_definition(
+                    f"CREATE VIEW {vname}_{idx} AS {body};",
+                    known_tables=set(schemas),
+                    dialect=dialect,
+                    schemas=schemas,
+                    subdialect=subd,
+                )
+                plan = IncrementalViewCompiler(
+                    schemas,
+                    vspec,
+                    dialect=dialect,
+                    ignore_limitations=True,
+                    engine_version=ver,
+                ).compile()
+                self.assertIn("u", {r.lower() for r in vspec.referenced_tables}, f"{dialect}/{subd} {body}")
+                ddl_up = plan.backing_table_ddl.upper()
+                self.assertTrue(
+                    ("NUMERIC" in ddl_up) or ("DECIMAL" in ddl_up),
+                    f"Expected exact decimal storage type for {dialect}/{subd} {body}, got: {ddl_up}",
+                )
+
+        # 2. WITH RECURSIVE forward sibling: MariaDB exposes later sibling `u`
+        #    (INT from `t`), whereas MySQL 8.4 exposes only earlier+self so `a`
+        #    reads base table `u` (DECIMAL(12,2)).
+        rec_sql = (
+            "CREATE VIEW v_rec_fwd_type AS "
+            "WITH RECURSIVE a AS (SELECT g, n FROM u), u AS (SELECT g, v AS n FROM t) "
+            "SELECT g, n FROM a;"
+        )
+        v_my = parse_view_definition(
+            rec_sql, known_tables=set(my_schemas), dialect=Dialect.MYSQL, schemas=my_schemas, subdialect=EngineSubdialect.MYSQL
+        )
+        p_my = IncrementalViewCompiler(
+            my_schemas, v_my, dialect=Dialect.MYSQL, ignore_limitations=True, engine_version=my_ver
+        ).compile()
+        self.assertIn("u", {r.lower() for r in v_my.referenced_tables})
+        self.assertIn("DECIMAL", p_my.backing_table_ddl.upper())
+
+        v_mdb = parse_view_definition(
+            rec_sql, known_tables=set(my_schemas), dialect=Dialect.MYSQL, schemas=my_schemas, subdialect=EngineSubdialect.MARIADB
+        )
+        p_mdb = IncrementalViewCompiler(
+            my_schemas, v_mdb, dialect=Dialect.MYSQL, ignore_limitations=True, engine_version=mdb_ver
+        ).compile()
+        self.assertEqual({r.lower() for r in v_mdb.referenced_tables}, {"t"})
+        self.assertNotIn("DECIMAL", p_mdb.backing_table_ddl.upper())
+
+
+def _generate_cte_scoping_queries(seed: int, *, include_recursive: bool = False) -> list[tuple[str, str]]:
+    """Procedurally generate CTE-scoping differential queries over
+    t(id, g, v INT) and u(id, g, n DECIMAL/NUMERIC(12,2))."""
+    rng = random.Random(seed)
+    cases: list[tuple[str, str]] = [
+        # Canonical blocking repros: SUM(n) and AVG(n) over base u.n shadowed by later CTE u.
+        (
+            "v_cte_sum_avg_fwd",
+            "WITH a AS (SELECT g, n FROM u), u AS (SELECT g, v AS n FROM t) "
+            "SELECT g, SUM(n) AS s, AVG(n) AS av FROM a GROUP BY g",
+        ),
+        (
+            "v_cte_setop_fwd",
+            "WITH a AS (SELECT g, n FROM u), "
+            "u AS (SELECT g, v AS n FROM t UNION ALL SELECT g, v AS n FROM t) "
+            "SELECT g, SUM(n) AS s FROM a GROUP BY g",
+        ),
+    ]
+    if include_recursive:
+        cases.append(
+            (
+                "v_cte_rec_fwd_typed",
+                "WITH RECURSIVE a AS (SELECT g, n FROM u), u AS (SELECT g, v AS n FROM t) "
+                "SELECT g, n FROM a",
+            )
+        )
+    outer_kinds = ("sum", "avg", "direct", "join_u")
+    for i in range(6):
+        kind = outer_kinds[i % len(outer_kinds)]
+        chain_len = rng.choice((2, 3))
+        if chain_len == 2:
+            cte_prefix = "WITH a AS (SELECT g, n FROM u), u AS (SELECT g, v AS n FROM t)"
+            leaf = "a"
+        else:
+            cte_prefix = "WITH a AS (SELECT g, n FROM u), b AS (SELECT g, n FROM a), u AS (SELECT g, v AS n FROM t)"
+            leaf = "b"
+        if kind == "sum":
+            body = f"{cte_prefix} SELECT g, SUM(n) AS s FROM {leaf} GROUP BY g"
+        elif kind == "avg":
+            body = f"{cte_prefix} SELECT g, AVG(n) AS av FROM {leaf} GROUP BY g"
+        elif kind == "direct":
+            body = f"{cte_prefix} SELECT g, n FROM {leaf}"
+        else:
+            body = f"{cte_prefix} SELECT {leaf}.g, {leaf}.n + u.n AS tot FROM {leaf} JOIN u ON {leaf}.g = u.g"
+        cases.append((f"v_cte_gen_{i}_{kind}", body))
+    return cases
+
 
 @needs_pg
 def test_pg_with_earlier_cte_reads_real_table_shadowed_by_later_cte(pg: _Pg) -> None:
-    """Native PostgreSQL: an earlier WITH member reading real table `u` while a later
-    member is named `u` (and a non-recursive CTE named `u` reading real table `u`)
-    must install triggers on `u` and match the live view after writes to `u` and `t`."""
+    """Native PostgreSQL: earlier WITH members reading real table `u` (DECIMAL) while a later
+    member is named `u` (INT), plus non-recursive self-named `u` and seeded generated chains,
+    must install triggers on `u`, preserve exact DECIMAL/NUMERIC types, and match live views."""
     _run(
         pg.admin,
         "DROP TABLE IF EXISTS t, u CASCADE; "
-        "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL); "
-        "CREATE TABLE u (id INT PRIMARY KEY, v INT NOT NULL); "
-        "INSERT INTO t VALUES (1, 10), (2, 20); "
-        "INSERT INTO u VALUES (1, 100), (2, 200);",
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL); "
+        "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, n NUMERIC(12,2) NOT NULL); "
+        "INSERT INTO t VALUES (1, 1, 10), (2, 2, 20); "
+        "INSERT INTO u VALUES (1, 1, 1.25), (2, 1, 0.00), (3, 2, 2.50);",
     )
     conn = pg.connect()
     shapes = [
         (
-            "v_cte_later_join",
-            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v + 1 AS v FROM t) "
-            "SELECT a.id, a.v + u.v AS total FROM a JOIN u ON a.id = u.id",
-        ),
-        (
-            "v_cte_later_only",
-            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT id, v FROM a",
-        ),
-        (
             "v_cte_self_nonrec",
-            "WITH u AS (SELECT id, v * 2 AS v FROM u) SELECT id, v FROM u",
+            "WITH u AS (SELECT id, g, n * 2 AS n FROM u) SELECT id, g, n FROM u",
         ),
+        *_generate_cte_scoping_queries(seed=405, include_recursive=False),
     ]
     for vname, body in shapes:
         pg.register(conn, vname, body)
         conn.commit()
+    for vname, body in shapes:
+        _assert_live(pg.admin, vname, body)
     for stmt in (
-        "INSERT INTO u VALUES (3, 300)",
-        "UPDATE u SET v = 150 WHERE id = 1",
+        "INSERT INTO u VALUES (4, 1, 3.75)",
+        "UPDATE u SET n = 4.50 WHERE id = 1",
         "DELETE FROM u WHERE id = 2",
-        "INSERT INTO t VALUES (3, 30)",
+        "INSERT INTO t VALUES (3, 1, 30)",
         "UPDATE t SET v = 15 WHERE id = 1",
     ):
         _run(pg.admin, stmt)
@@ -2132,42 +2250,32 @@ def test_pg_with_earlier_cte_reads_real_table_shadowed_by_later_cte(pg: _Pg) -> 
 
 @needs_my
 def test_mysql_with_earlier_cte_reads_real_table_shadowed_by_later_cte(my: _My) -> None:
-    """Native MySQL/MariaDB: an earlier WITH member reading real table `u` while a later
-    member is named `u` (plus non-recursive self-named `u` and WITH RECURSIVE) must stay
-    exact across writes to `u` and `t`."""
+    """Native MySQL/MariaDB: earlier WITH members reading real table `u` (DECIMAL) while a later
+    member is named `u` (INT), non-recursive self-named `u`, MariaDB/MySQL WITH RECURSIVE forward
+    siblings, and seeded generated chains must stay exact across writes to `u` and `t`."""
     _run(my.admin, "DROP TABLE IF EXISTS t, u")
-    _run(my.admin, "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
-    _run(my.admin, "CREATE TABLE u (id INT PRIMARY KEY, v INT NOT NULL)")
-    _run(my.admin, "INSERT INTO t VALUES (1, 10), (2, 20)")
-    _run(my.admin, "INSERT INTO u VALUES (1, 100), (2, 200)")
+    _run(my.admin, "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)")
+    _run(my.admin, "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, n DECIMAL(12,2) NOT NULL)")
+    _run(my.admin, "INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)")
+    _run(my.admin, "INSERT INTO u VALUES (1, 1, 1.25), (2, 1, 0.00), (3, 2, 2.50)")
     conn = my.connect()
     shapes = [
         (
-            "v_cte_later_join",
-            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v + 1 AS v FROM t) "
-            "SELECT a.id, a.v + u.v AS total FROM a JOIN u ON a.id = u.id",
-        ),
-        (
-            "v_cte_later_only",
-            "WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT id, v FROM a",
-        ),
-        (
             "v_cte_self_nonrec",
-            "WITH u AS (SELECT id, v * 2 AS v FROM u) SELECT id, v FROM u",
+            "WITH u AS (SELECT id, g, n * 2 AS n FROM u) SELECT id, g, n FROM u",
         ),
-        (
-            "v_cte_rec_fwd",
-            "WITH RECURSIVE a AS (SELECT id, v FROM u), u AS (SELECT id, v FROM t) SELECT id, v FROM a",
-        ),
+        *_generate_cte_scoping_queries(seed=405, include_recursive=True),
     ]
     for vname, body in shapes:
         my.register(conn, vname, body)
         conn.commit()
+    for vname, body in shapes:
+        _assert_live(my.admin, vname, body)
     for stmt in (
-        "INSERT INTO u VALUES (3, 300)",
-        "UPDATE u SET v = 150 WHERE id = 1",
+        "INSERT INTO u VALUES (4, 1, 3.75)",
+        "UPDATE u SET n = 4.50 WHERE id = 1",
         "DELETE FROM u WHERE id = 2",
-        "INSERT INTO t VALUES (3, 30)",
+        "INSERT INTO t VALUES (3, 1, 30)",
         "UPDATE t SET v = 15 WHERE id = 1",
     ):
         _run(my.admin, stmt)

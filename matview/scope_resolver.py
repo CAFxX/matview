@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
 
-from .engines import Dialect
+from .engines import Dialect, EngineSubdialect
 
 
 def cte_ident_key(ident: Any, dialect: Optional[Dialect] = None) -> Optional[str]:
@@ -52,16 +52,44 @@ def cte_ident_key(ident: Any, dialect: Optional[Dialect] = None) -> Optional[str
     return None
 
 
-def _cte_alias_key(cte: sqlglot_exp.CTE, dialect: Optional[Dialect] = None) -> Optional[str]:
+def cte_alias_key(cte: sqlglot_exp.Expr, dialect: Optional[Dialect] = None) -> Optional[str]:
     alias_node = cte.args.get("alias")
     if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(alias_node.this, sqlglot_exp.Identifier):
         return cte_ident_key(alias_node.this, dialect)
     return cte_ident_key(cte.alias, dialect) if cte.alias else None
 
 
+def cte_visible_members(
+    with_node: sqlglot_exp.With,
+    member_idx: int,
+    dialect: Optional[Dialect] = None,
+    subdialect: Optional[EngineSubdialect] = None,
+) -> List[sqlglot_exp.Expr]:
+    """Single source of truth for which CTE members of ``with_node`` are visible
+    inside the body of ``with_node.expressions[member_idx]``.
+
+    - SQLite exposes all siblings in any ``WITH`` list.
+    - Under ``WITH RECURSIVE``, PostgreSQL and MariaDB expose all siblings
+      (allowing forward references), while MySQL exposes only earlier siblings
+      plus self (``members[: member_idx + 1]``).
+    - Under non-recursive ``WITH``, PostgreSQL, MySQL, and MariaDB expose only
+      strictly earlier siblings (``members[:member_idx]``).
+    """
+    members = list(with_node.expressions or ())
+    is_rec = bool(with_node.args.get("recursive"))
+    if dialect == Dialect.SQLITE:
+        return members
+    if is_rec:
+        if dialect == Dialect.MYSQL and subdialect != EngineSubdialect.MARIADB:
+            return members[: member_idx + 1]
+        return members
+    return members[:member_idx]
+
+
 def resolve_visible_cte(
     src: sqlglot_exp.Table,
     dialect: Optional[Dialect] = None,
+    subdialect: Optional[EngineSubdialect] = None,
 ) -> Optional[Tuple[sqlglot_exp.CTE, bool]]:
     """Return ``(cte_node, is_recursive)`` for the lexically visible CTE that
     ``src`` resolves to, or ``None`` if ``src`` is schema/catalog-qualified or
@@ -78,23 +106,16 @@ def resolve_visible_cte(
             is_rec = bool(node.args.get("recursive"))
             members = list(node.expressions)
             idx = next((i for i, m in enumerate(members) if m is child), len(members))
-            if dialect == Dialect.SQLITE or (
-                is_rec and dialect in (None, Dialect.POSTGRES)
-            ):
-                visible = members
-            elif is_rec:
-                visible = members[: idx + 1]
-            else:
-                visible = members[:idx]
+            visible = cte_visible_members(node, idx, dialect, subdialect)
             for m in visible:
-                if isinstance(m, sqlglot_exp.CTE) and _cte_alias_key(m, dialect) == tkey:
+                if isinstance(m, sqlglot_exp.CTE) and cte_alias_key(m, dialect) == tkey:
                     return m, is_rec
         else:
             w = node.args.get("with_") or node.args.get("with")
             if isinstance(w, sqlglot_exp.With) and child is not w:
                 is_rec = bool(w.args.get("recursive"))
                 for m in w.expressions:
-                    if isinstance(m, sqlglot_exp.CTE) and _cte_alias_key(m, dialect) == tkey:
+                    if isinstance(m, sqlglot_exp.CTE) and cte_alias_key(m, dialect) == tkey:
                         return m, is_rec
         child, node = node, node.parent
     return None
@@ -242,10 +263,12 @@ class ScopeResolver:
         literal_type: Optional[Callable[[Any], str]] = None,
         expr_type: Optional[Callable[[Any], Optional[str]]] = None,
         dialect: Optional[Dialect] = None,
+        subdialect: Optional[EngineSubdialect] = None,
     ) -> None:
         self.root = root
         self.schemas = schemas_lower
         self.dialect = dialect
+        self.subdialect = subdialect
         # The engine's UNION result-type rule over declared column types
         # (None: a set-operation column is never provable).
         self.common_type = common_type
@@ -258,7 +281,7 @@ class ScopeResolver:
         self._rec_active: Set[Tuple[int, int]] = set()
 
     def _resolve_visible_cte(self, src: sqlglot_exp.Table, _tname: str) -> Optional[Tuple[Any, bool]]:
-        return resolve_visible_cte(src, self.dialect)
+        return resolve_visible_cte(src, self.dialect, self.subdialect)
 
     # ---- scope construction -------------------------------------------------
 

@@ -26,7 +26,12 @@ from ..engines import (
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
-from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
+from ..scope_resolver import (
+    BASE as SCOPE_BASE,
+    CONFLICT as SCOPE_CONFLICT,
+    ScopeResolver,
+    resolve_visible_cte,
+)
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -914,7 +919,8 @@ class DialectBaseMixin(MixinHost):
         return None
 
     def _resolve_cte_column_expression(self, column: Any) -> Optional[Any]:
-        """Resolve a projected CTE column through chained CTEs to its source expression."""
+        """Resolve a projected CTE column through chained CTEs to its source expression
+        using the unified lexical CTE resolver (``resolve_visible_cte``)."""
         if not isinstance(column, sqlglot_exp.Column):
             return None
         try:
@@ -922,16 +928,7 @@ class DialectBaseMixin(MixinHost):
         except sqlglot.errors.SqlglotError:
             return None
 
-        cte_queries: Dict[str, Any] = {}
-        cte_hdr_cols: Dict[str, List[str]] = {}
-        for cte in query_ast.find_all(sqlglot_exp.CTE):
-            cte_name = cte.alias
-            if cte_name:
-                cte_low = cte_name.lower()
-                cte_queries[cte_low] = cte.this
-                tbl_alias = cte.args.get("alias")
-                if isinstance(tbl_alias, sqlglot_exp.TableAlias) and tbl_alias.columns:
-                    cte_hdr_cols[cte_low] = [c.name.lower() for c in tbl_alias.columns]
+        from ..scope_resolver import resolve_visible_cte
 
         def unwrap_select(query: Any) -> Any:
             while isinstance(query, sqlglot_exp.Subquery) and query.this is not None:
@@ -940,42 +937,43 @@ class DialectBaseMixin(MixinHost):
                 query = query.this
             return query
 
-        def select_table_aliases(select: Any) -> Dict[str, str]:
-            aliases: Dict[str, str] = {}
+        def select_table_nodes(select: Any) -> Tuple[Dict[str, sqlglot_exp.Table], Optional[sqlglot_exp.Table]]:
+            nodes: Dict[str, sqlglot_exp.Table] = {}
+            first_tbl: Optional[sqlglot_exp.Table] = None
             from_clause = select.args.get("from_") if hasattr(select, "args") else None
             source = getattr(from_clause, "this", None)
             if isinstance(source, sqlglot_exp.Table) and source.name:
+                first_tbl = source
                 sname = source.name.lower()
-                aliases[sname] = sname
+                nodes[sname] = source
                 if source.alias:
-                    aliases[source.alias.lower()] = sname
+                    nodes[source.alias.lower()] = source
             for j in (select.args.get("joins") or ()):
                 j_tbl = getattr(j, "this", None)
                 if isinstance(j_tbl, sqlglot_exp.Table) and j_tbl.name:
                     jname = j_tbl.name.lower()
-                    aliases[jname] = jname
+                    nodes[jname] = j_tbl
                     if j_tbl.alias:
-                        aliases[j_tbl.alias.lower()] = jname
-            return aliases
+                        nodes[j_tbl.alias.lower()] = j_tbl
+            return nodes, first_tbl
 
-        def source_cte_name(select: Any) -> Optional[str]:
-            from_clause = select.args.get("from_") if hasattr(select, "args") else None
-            source = getattr(from_clause, "this", None)
-            if isinstance(source, sqlglot_exp.Table):
-                return source.name.lower()
-            return None
+        def bind_select_sources(node: Any, inner_nodes: Dict[str, sqlglot_exp.Table], default_tbl: Optional[sqlglot_exp.Table]) -> Any:
+            def _target_name(tbl_ref: Optional[str]) -> Optional[str]:
+                t_node = inner_nodes.get(tbl_ref) if tbl_ref else default_tbl
+                if t_node is not None and t_node.name:
+                    return t_node.name.lower()
+                return tbl_ref
 
-        def bind_select_sources(node: Any, inner_aliases: Dict[str, str], default_src: Optional[str]) -> Any:
             if isinstance(node, sqlglot_exp.Column):
-                raw_up = node.table.lower() if node.table else default_src
-                actual_up = inner_aliases.get(raw_up, raw_up) if raw_up else None
+                raw_up = node.table.lower() if node.table else None
+                actual_up = _target_name(raw_up)
                 if actual_up:
                     return sqlglot_exp.column(node.name, table=actual_up)
                 return node
             copied = node.copy()
             for col_n in list(copied.find_all(sqlglot_exp.Column)):
-                raw_up = col_n.table.lower() if col_n.table else default_src
-                actual_up = inner_aliases.get(raw_up, raw_up) if raw_up else None
+                raw_up = col_n.table.lower() if col_n.table else None
+                actual_up = _target_name(raw_up)
                 if actual_up:
                     col_n.replace(sqlglot_exp.column(col_n.name, table=actual_up))
             return copied
@@ -992,14 +990,11 @@ class DialectBaseMixin(MixinHost):
                 return _set_operation_arms(node.this) + _set_operation_arms(node.expression)
             return [node]
 
-        def _arm_references_relation(arm: sqlglot_exp.Select, rel_low: str) -> bool:
-            from_c = arm.args.get("from_")
-            src = getattr(from_c, "this", None)
-            if isinstance(src, sqlglot_exp.Table) and (src.name or "").lower() == rel_low:
-                return True
-            for j in (arm.args.get("joins") or ()):
-                jt = getattr(j, "this", None)
-                if isinstance(jt, sqlglot_exp.Table) and (jt.name or "").lower() == rel_low:
+        def _arm_references_cte(arm: sqlglot_exp.Select, owner_cte_node: sqlglot_exp.CTE) -> bool:
+            arm_nodes, _ = select_table_nodes(arm)
+            for t_node in arm_nodes.values():
+                hit = resolve_visible_cte(t_node, self.dialect, self.subdialect)
+                if hit is not None and hit[0] is owner_cte_node:
                     return True
             return False
 
@@ -1007,17 +1002,17 @@ class DialectBaseMixin(MixinHost):
             query: Any,
             name: str,
             *,
-            owner_cte: Optional[str],
+            owner_cte_node: Optional[sqlglot_exp.CTE],
             hdr_cols: Optional[List[str]],
-            seen: set[Tuple[str, str]],
+            seen: set[Tuple[int, str]],
         ) -> Optional[Any]:
             arms = _set_operation_arms(query)
             if not arms or not all(isinstance(a, sqlglot_exp.Select) for a in arms):
                 return None
             # For recursive CTEs, exclude self-referencing recursive arms so
             # anchor-branch types are inferred without infinite recursion.
-            if owner_cte is not None and len(arms) > 1:
-                non_rec = [a for a in arms if not _arm_references_relation(a, owner_cte)]
+            if owner_cte_node is not None and len(arms) > 1:
+                non_rec = [a for a in arms if not _arm_references_cte(a, owner_cte_node)]
                 if non_rec:
                     arms = non_rec
             col_idx: Optional[int] = None
@@ -1048,15 +1043,14 @@ class DialectBaseMixin(MixinHost):
                     return None
                 proj = arm.expressions[col_idx]
                 arm_e = proj.this if isinstance(proj, sqlglot_exp.Alias) else proj
-                arm_aliases = select_table_aliases(arm)
-                arm_default = source_cte_name(arm)
+                arm_nodes, arm_default = select_table_nodes(arm)
                 if len(arms) == 1 and isinstance(arm_e, sqlglot_exp.Column):
-                    raw_up = arm_e.table.lower() if arm_e.table else arm_default
-                    actual_up = arm_aliases.get(raw_up, raw_up) if raw_up else None
-                    resolved = resolve(actual_up, arm_e.name, seen)
-                    if resolved is not None:
-                        return resolved
-                arm_exprs.append(bind_select_sources(arm_e, arm_aliases, arm_default))
+                    t_node = arm_nodes.get(arm_e.table.lower()) if arm_e.table else arm_default
+                    if t_node is not None:
+                        resolved = resolve(t_node, arm_e.name, seen)
+                        if resolved is not None:
+                            return resolved
+                arm_exprs.append(bind_select_sources(arm_e, arm_nodes, arm_default))
             if not arm_exprs:
                 return None
             if len(arm_exprs) == 1:
@@ -1067,30 +1061,31 @@ class DialectBaseMixin(MixinHost):
         if not isinstance(root_select, sqlglot_exp.Select):
             return None
 
-        def resolve(relation: Optional[str], name: str, seen: set[Tuple[str, str]]) -> Optional[Any]:
-            if not relation:
+        def resolve(table_node: Optional[sqlglot_exp.Table], name: str, seen: set[Tuple[int, str]]) -> Optional[Any]:
+            if table_node is None:
                 return None
-            relation = relation.lower()
-            key = (relation, name.lower())
+            hit = resolve_visible_cte(table_node, self.dialect, self.subdialect)
+            if hit is None:
+                return None
+            cte_node, _is_rec = hit
+            key = (id(cte_node), name.lower())
             if key in seen:
-                return None
-            cte_query = cte_queries.get(relation)
-            if cte_query is None:
                 return None
             next_seen = set(seen)
             next_seen.add(key)
+            ta = cte_node.args.get("alias")
+            hdr = [c.name.lower() for c in ta.columns] if (isinstance(ta, sqlglot_exp.TableAlias) and ta.columns) else None
             return _resolve_query_column(
-                cte_query,
+                cte_node.this,
                 name,
-                owner_cte=relation,
-                hdr_cols=cte_hdr_cols.get(relation),
+                owner_cte_node=cte_node,
+                hdr_cols=hdr,
                 seen=next_seen,
             )
 
-        root_aliases = select_table_aliases(root_select)
-        raw_root_rel = column.table.lower() if column.table else source_cte_name(root_select)
-        root_relation = root_aliases.get(raw_root_rel, raw_root_rel) if raw_root_rel else None
-        resolved_cte = resolve(root_relation, column.name, set())
+        root_nodes, root_default = select_table_nodes(root_select)
+        root_tbl = root_nodes.get(column.table.lower()) if column.table else root_default
+        resolved_cte = resolve(root_tbl, column.name, set())
         if resolved_cte is not None:
             return resolved_cte
 
@@ -1115,7 +1110,7 @@ class DialectBaseMixin(MixinHost):
                 res_sub = _resolve_query_column(
                     sub_src.this,
                     column.name,
-                    owner_cte=None,
+                    owner_cte_node=None,
                     hdr_cols=sub_hdr,
                     seen=set(),
                 )
@@ -2280,7 +2275,9 @@ class DialectBaseMixin(MixinHost):
             root_query: Any,
             header_cols: Optional[List[str]] = None,
             owner_cte_name: Optional[str] = None,
+            col_ident: Optional[str] = None,
         ) -> Optional[str]:
+            target_ident = col_ident if col_ident is not None else ident
             if owner_cte_name and (owner_cte_name in seen_ctes or owner_cte_name in active_ctes):
                 return None
             all_arms, arm_tree = _set_operation_arm_tree(root_query)
@@ -2294,12 +2291,12 @@ class DialectBaseMixin(MixinHost):
                 return None
             inner_query = branches[0]
             col_pos: Optional[int] = None
-            if header_cols and ident.lower() in header_cols:
-                col_pos = header_cols.index(ident.lower())
+            if header_cols and target_ident.lower() in header_cols:
+                col_pos = header_cols.index(target_ident.lower())
             if col_pos is None:
                 for p_i, proj in enumerate(inner_query.expressions):
                     c_name = proj.alias or (proj.this.name if isinstance(proj, sqlglot_exp.Alias) else proj.name)
-                    if c_name.lower() == ident.lower():
+                    if c_name.lower() == target_ident.lower():
                         col_pos = p_i
                         break
             if col_pos is None:
@@ -2357,40 +2354,58 @@ class DialectBaseMixin(MixinHost):
                         # The column's own scope chain first (scope_resolver); a provably
                         # ambiguous column (conflicting types, e.g. a USING/NATURAL merged
                         # column of differently typed tables) is refused, never guessed.
-                        scoped = ScopeResolver(q_ast, self._schemas_lower, dialect=self.dialect).resolve(src_e)
+                        scoped = ScopeResolver(q_ast, self._schemas_lower, dialect=self.dialect, subdialect=self.subdialect).resolve(src_e)
                         if scoped.status == SCOPE_CONFLICT:
                             raise UnsupportedMaterializedViewError(
                                 f"The type of set-operation column {ident} cannot be derived: its arm reads "
                                 f"{src_e.sql(sg_d)}, which resolves to columns of different types ({scoped.reason}); "
                                 "cast the arm to an explicit type."
                             )
-                        c_src = (
-                            scoped.column
-                            if scoped.status == SCOPE_BASE and scoped.column is not None
-                            else br_ctx._lookup_col_def(br_expr_sql) or br_ctx._lookup_col_def(src_e.name)
-                        )
-                        if c_src is not None:
-                            b_types.append(c_src.data_type)
+                        if scoped.status == SCOPE_BASE and scoped.column is not None:
+                            b_types.append(scoped.column.data_type)
                             b_exp_colls.append(exp_c)
                             b_ids.append(branch_arm_ids[br_i])
                             continue
-                        # Column may come from an earlier CTE referenced in this branch's FROM/JOIN.
-                        ref_cte: Optional[str] = None
-                        if src_e.table:
-                            cand_t = br_alias_map.get(src_e.table.lower(), src_e.table.lower())
-                            if cand_t in cte_by_name and cand_t not in next_seen:
-                                ref_cte = cand_t
-                        else:
-                            for t_name in br_alias_map.values():
-                                if t_name in cte_by_name and t_name not in next_seen:
-                                    ref_cte = t_name
+                        # Check whether the branch's FROM/JOIN table resolves to a
+                        # lexically visible CTE (never fall through to a shadowed
+                        # base table of the same name).
+                        br_tbl_nodes: List[sqlglot_exp.Table] = []
+                        _fn = br.args.get("from_") or br.args.get("from")
+                        if _fn is not None and isinstance(_fn.this, sqlglot_exp.Table):
+                            br_tbl_nodes.append(_fn.this)
+                        for _jn in br.args.get("joins") or ():
+                            if isinstance(_jn.this, sqlglot_exp.Table):
+                                br_tbl_nodes.append(_jn.this)
+                        matched_vis_cte: Optional[sqlglot_exp.CTE] = None
+                        src_tbl_low = (src_e.table or "").lower()
+                        for _tn in br_tbl_nodes:
+                            _t_alias_low = (_tn.alias_or_name or _tn.name or "").lower()
+                            if src_tbl_low and _t_alias_low != src_tbl_low and (_tn.name or "").lower() != src_tbl_low:
+                                continue
+                            _vis = resolve_visible_cte(_tn, self.dialect, self.subdialect)
+                            if _vis is not None:
+                                _cand_cte = _vis[0]
+                                _cand_name = (_cand_cte.alias_or_name or "").lower()
+                                if _cand_name not in next_seen:
+                                    matched_vis_cte = _cand_cte
                                     break
-                        if ref_cte is not None:
-                            cte_ref_t = self._infer_cte_or_subquery_col_type(
-                                f"{ref_cte}.{src_e.name}", _seen_ctes=next_seen
+                        if matched_vis_cte is not None:
+                            _cand_name = (matched_vis_cte.alias_or_name or "").lower()
+                            cte_ref_t = _infer_relation_branches_col_type(
+                                matched_vis_cte.this,
+                                _cte_hdr_cols(matched_vis_cte),
+                                owner_cte_name=_cand_name,
+                                col_ident=src_e.name,
                             )
                             if cte_ref_t is not None:
                                 b_types.append(cte_ref_t)
+                                b_exp_colls.append(exp_c)
+                                b_ids.append(branch_arm_ids[br_i])
+                                continue
+                        else:
+                            c_src = br_ctx._lookup_col_def(br_expr_sql) or br_ctx._lookup_col_def(src_e.name)
+                            if c_src is not None:
+                                b_types.append(c_src.data_type)
                                 b_exp_colls.append(exp_c)
                                 b_ids.append(branch_arm_ids[br_i])
                                 continue
@@ -2481,9 +2496,10 @@ class DialectBaseMixin(MixinHost):
                     if res is not None:
                         return res
                 elif isinstance(rel_node, sqlglot_exp.Table):
-                    t_low = rel_node.name.lower()
-                    if t_low in cte_by_name:
-                        cte_n = cte_by_name[t_low]
+                    vis_outer = resolve_visible_cte(rel_node, self.dialect, self.subdialect)
+                    if vis_outer is not None:
+                        cte_n = vis_outer[0]
+                        t_low = (cte_n.alias_or_name or rel_node.name).lower()
                         res = _infer_relation_branches_col_type(
                             cte_n.this, _cte_hdr_cols(cte_n), owner_cte_name=t_low
                         )
@@ -2573,7 +2589,7 @@ class DialectBaseMixin(MixinHost):
         to through its own scope chain (scope_resolver.ScopeResolver); a column
         the resolver cannot prove falls back to the unscoped name lookup ONLY
         when it is not provably ambiguous (never for a conflicting type)."""
-        res = ScopeResolver(root, self._schemas_lower, dialect=self.dialect).resolve(col)
+        res = ScopeResolver(root, self._schemas_lower, dialect=self.dialect, subdialect=self.subdialect).resolve(col)
         if res.status == SCOPE_BASE and res.column is not None:
             return res.column
         if res.status == SCOPE_CONFLICT:
@@ -2584,10 +2600,6 @@ class DialectBaseMixin(MixinHost):
         """(name or alias, base table name | None) of a SELECT's FROM/JOIN
         sources. None marks a derived table, a CTE or anything else whose
         columns are not declared base-table columns."""
-        root = select
-        while root.parent is not None:
-            root = root.parent
-        cte_names = {c.alias.lower() for c in root.find_all(sqlglot_exp.CTE) if c.alias}
         out: List[Tuple[str, Optional[str]]] = []
         from_clause = select.args.get("from_") or select.args.get("from")
         srcs: List[Any] = [getattr(from_clause, "this", None)] if from_clause is not None else []
@@ -2597,7 +2609,8 @@ class DialectBaseMixin(MixinHost):
                 continue
             if isinstance(src, sqlglot_exp.Table) and src.name:
                 t_name = src.name.lower()
-                base = None if t_name in cte_names else (t_name if t_name in self._schemas_lower else None)
+                is_cte = resolve_visible_cte(src, self.dialect, self.subdialect) is not None
+                base = None if is_cte else (t_name if t_name in self._schemas_lower else None)
                 out.append(((src.alias or src.name).lower(), base))
                 if src.alias:
                     out.append((src.name.lower(), base))
@@ -2682,17 +2695,36 @@ class DialectBaseMixin(MixinHost):
         if getattr(self, "_setop_typing_active", False):
             return None
         sources: List[Tuple[Any, Any]] = []
-        for cte in q_ast.find_all(sqlglot_exp.CTE):
-            with_node = cte.parent
-            if isinstance(with_node, sqlglot_exp.With) and with_node.args.get("recursive"):
-                # A recursive CTE's type is its non-recursive term's (typed
-                # by the existing CTE path), not a union of both terms.
-                continue
-            sources.append((cte.this, cte.args.get("alias")))
-        for sub in q_ast.find_all(sqlglot_exp.Subquery):
-            if isinstance(sub.parent, sqlglot_exp.SetOperation):
-                continue
-            sources.append((sub.this, sub.args.get("alias")))
+        seen_cte_ids: Set[int] = set()
+
+        def _collect_rel_sources(sel_node: Any) -> None:
+            while isinstance(sel_node, sqlglot_exp.Subquery):
+                sel_node = sel_node.this
+            if not isinstance(sel_node, sqlglot_exp.Select):
+                return
+            fn = sel_node.args.get("from_") or sel_node.args.get("from")
+            rels: List[Any] = [getattr(fn, "this", None)] if fn is not None else []
+            rels += [getattr(jn, "this", None) for jn in (sel_node.args.get("joins") or ())]
+            for rel in rels:
+                if rel is None:
+                    continue
+                if isinstance(rel, sqlglot_exp.Subquery):
+                    if not isinstance(rel.parent, sqlglot_exp.SetOperation):
+                        sources.append((rel.this, rel.args.get("alias")))
+                elif isinstance(rel, sqlglot_exp.Table):
+                    vis = resolve_visible_cte(rel, self.dialect, self.subdialect)
+                    if vis is not None:
+                        cte_n = vis[0]
+                        if id(cte_n) in seen_cte_ids:
+                            continue
+                        seen_cte_ids.add(id(cte_n))
+                        with_n = cte_n.parent
+                        if isinstance(with_n, sqlglot_exp.With) and with_n.args.get("recursive"):
+                            continue
+                        sources.append((cte_n.this, cte_n.args.get("alias")))
+                        _collect_rel_sources(cte_n.this)
+
+        _collect_rel_sources(q_ast)
         if qualifier:
             # q.x: only the relation named q defines it.
             q_low = qualifier.lower()
@@ -2838,10 +2870,20 @@ class DialectBaseMixin(MixinHost):
         if self.view.has_cte and self.view.raw_select_sql:
             try:
                 _q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-                for _cte in _q_ast.find_all(sqlglot_exp.CTE):
-                    _cn = (_cte.alias_or_name or "").lower()
-                    if _cn:
-                        cte_names_lower.add(_cn)
+                _outer_s = _q_ast
+                while isinstance(_outer_s, sqlglot_exp.Subquery):
+                    _outer_s = _outer_s.this
+                if isinstance(_outer_s, sqlglot_exp.Select):
+                    _fn = _outer_s.args.get("from_") or _outer_s.args.get("from")
+                    _outer_tbls: List[Any] = [getattr(_fn, "this", None)] if _fn is not None else []
+                    _outer_tbls += [getattr(_jn, "this", None) for _jn in (_outer_s.args.get("joins") or ())]
+                    for _ot in _outer_tbls:
+                        if isinstance(_ot, sqlglot_exp.Table) and resolve_visible_cte(_ot, self.dialect, self.subdialect) is not None:
+                            _tn_low = (_ot.name or "").lower()
+                            if _tn_low:
+                                cte_names_lower.add(_tn_low)
+                            if _ot.alias:
+                                cte_names_lower.add(_ot.alias.lower())
             except sqlglot.errors.SqlglotError:
                 pass
         base_table_aliases_lower: Set[str] = set()

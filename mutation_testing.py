@@ -1733,11 +1733,21 @@ MUTANTS = (
     Mutant(
         name="scope-resolver-cte-ignores-lexical-order",
         source_path="matview/scope_resolver.py",
-        original="            else:\n                visible = members[:idx]",
-        replacement="            else:\n                visible = members",
+        original="    return members[:member_idx]",
+        replacement="    return members",
         target_test=(
             "test_generated_code_environment.TestWithCteSourceScopingOffline."
             "test_earlier_cte_reading_real_table_shadowed_by_later_cte"
+        ),
+    ),
+    Mutant(
+        name="mariadb-recursive-cte-drops-forward-sibling",
+        source_path="matview/scope_resolver.py",
+        original="        if dialect == Dialect.MYSQL and subdialect != EngineSubdialect.MARIADB:",
+        replacement="        if dialect == Dialect.MYSQL:",
+        target_test=(
+            "test_generated_code_environment.TestWithCteSourceScopingOffline."
+            "test_generated_cte_scoping_storage_types_and_mariadb_recursive"
         ),
     ),
 )

@@ -35,8 +35,9 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
-from .engines import Dialect, UnsupportedMaterializedViewError
+from .engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
 from .logical_ir import ViewSpec
+from .scope_resolver import cte_visible_members
 from .sql_frontend import _tokenize_sql
 
 _ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
@@ -137,10 +138,13 @@ def _with_of(node: sqlglot_exp.Expr) -> Optional[sqlglot_exp.With]:
     return w if isinstance(w, sqlglot_exp.With) else None
 
 
-def _visible_ctes(table: sqlglot_exp.Table, dialect: Dialect) -> Set[str]:
-    """CTE names a relation reference at ``table`` resolves to: every name of an
-    enclosing query's ``WITH`` list, but inside the list only the earlier
-    members (all of them under ``WITH RECURSIVE``)."""
+def _visible_ctes(
+    table: sqlglot_exp.Table,
+    dialect: Dialect,
+    subdialect: Optional[EngineSubdialect] = None,
+) -> Set[str]:
+    """CTE names a relation reference at ``table`` resolves to, using the shared
+    ``cte_visible_members`` visibility rules."""
     names: Set[str] = set()
     child: sqlglot_exp.Expr = table
     node = table.parent
@@ -148,12 +152,7 @@ def _visible_ctes(table: sqlglot_exp.Table, dialect: Dialect) -> Set[str]:
         if isinstance(node, sqlglot_exp.With):
             members = list(node.expressions)
             idx = next((i for i, m in enumerate(members) if m is child), len(members))
-            if node.args.get("recursive"):
-                # PostgreSQL resolves all siblings under WITH RECURSIVE; MySQL
-                # never resolves forward siblings (only earlier + self).
-                visible = members[: idx + 1] if dialect == Dialect.MYSQL else members
-            else:
-                visible = members[:idx]
+            visible = cte_visible_members(node, idx, dialect, subdialect)
             names.update(n for n in (_cte_name(m, dialect) for m in visible) if n is not None)
         else:
             w = _with_of(node)

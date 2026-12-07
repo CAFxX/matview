@@ -410,6 +410,7 @@ class PlannerMixin(MixinHost):
             literal_type=lambda lit: self._literal_storage_type(lit),
             expr_type=lambda e: self._float_resolver_expr_type(e),
             dialect=self.dialect,
+            subdialect=self.subdialect,
         )
         self._float_resolver = resolver
         self._float_root = root

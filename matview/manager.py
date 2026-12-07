@@ -198,9 +198,7 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-# 39: WITH list CTE members are scoped lexically per dialect across source
-#     extraction, plain-view inlining, name binding, and ScopeResolver.
-MATVIEW_GENERATOR_VERSION = "39"
+MATVIEW_GENERATOR_VERSION = "38"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -1378,6 +1376,7 @@ class MaterializedViewManager:
                     dialect=self.dialect,
                     plain_views=plain_views,
                     current_schema=cur_schema,
+                    subdialect=self.subdialect,
                 )
                 referenced = {_strip_outer_ident_quotes(r).lower() for s in specs for r in s.referenced_tables}
                 referenced.update(pv_name.lower() for s in specs for pv_name, _ in s.referenced_plain_views)
@@ -2954,6 +2953,7 @@ class MaterializedViewManager:
                 plain_views=plain_views,
                 current_schema=current_schema,
                 schemas=schemas,
+                subdialect=self.subdialect,
             )
         if not isinstance(spec, ViewSpec):
             return view
@@ -3411,6 +3411,7 @@ class MaterializedViewManager:
             plain_views=plain_views,
             current_schema=cur_schema,
             schemas=schemas,
+            subdialect=self.subdialect,
         )
         sub_plans: List[MaterializedViewPlan] = []
         for vs in specs:
@@ -3512,6 +3513,7 @@ class MaterializedViewManager:
             plain_views=plain_views,
             current_schema=cur_schema,
             schemas=schemas,
+            subdialect=self.subdialect,
         )
 
         planned: List[Tuple[Any, MaterializedViewPlan, str]] = []
@@ -5628,6 +5630,7 @@ class MaterializedViewManager:
             plain_views=plain_views,
             current_schema=cur_schema,
             schemas=schemas,
+            subdialect=self.subdialect,
         )
 
         compiled_plans: List[MaterializedViewPlan] = []

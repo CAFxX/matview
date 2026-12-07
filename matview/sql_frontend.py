@@ -3216,6 +3216,7 @@ def _extract_all_referenced_tables(
     cte_names: Set[str],
     known_tables: Optional[Set[str]] = None,
     dialect: Dialect = Dialect.SQLITE,
+    subdialect: Optional[Any] = None,
 ) -> List[str]:
     """Extracts all referenced base tables across CTEs, FROM/JOIN clauses, set operations, and subqueries via `sqlglot` AST."""
     cte_lower = {c.lower() for c in cte_names}
@@ -3229,17 +3230,7 @@ def _extract_all_referenced_tables(
         "false", "dual", "lateral", "values",
     }
 
-    def _cte_key(ident: Any) -> str:
-        if isinstance(ident, sqlglot_exp.Identifier):
-            name = ident.name or ""
-            return name if (dialect == Dialect.POSTGRES and ident.quoted) else name.lower()
-        return str(ident or "").lower()
-
-    def _cte_alias_k(cte: sqlglot_exp.CTE) -> str:
-        alias_node = cte.args.get("alias")
-        if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(alias_node.this, sqlglot_exp.Identifier):
-            return _cte_key(alias_node.this)
-        return _cte_key(cte.alias)
+    from .scope_resolver import cte_alias_key, cte_ident_key, cte_visible_members
 
     def _add_candidate(
         cand: str,
@@ -3271,29 +3262,19 @@ def _extract_all_referenced_tables(
             if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation, sqlglot_exp.Subquery)):
                 with_node = node.args.get("with_") or node.args.get("with")
                 if isinstance(with_node, sqlglot_exp.With):
-                    is_rec = bool(with_node.args.get("recursive"))
-                    # SQLite exposes all siblings in any WITH list; PostgreSQL does so
-                    # under WITH RECURSIVE; MySQL never resolves forward siblings (even
-                    # under WITH RECURSIVE), while MariaDB allows forward refs under
-                    # WITH RECURSIVE (treating only earlier+self as visible on Dialect.MYSQL
-                    # ensures MySQL never misses a trigger on a real table).
-                    all_siblings_visible = (dialect == Dialect.SQLITE) or (
-                        is_rec and dialect == Dialect.POSTGRES
-                    )
-                    inner_ctes: Set[str] = set(scope_ctes)
-                    if all_siblings_visible:
-                        for cte in with_node.expressions:
-                            if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
-                                inner_ctes.add(_cte_alias_k(cte))
-                    for cte in with_node.expressions:
+                    all_ctes: Set[str] = set(scope_ctes)
+                    for idx, cte in enumerate(with_node.expressions):
                         if isinstance(cte, sqlglot_exp.CTE):
-                            if is_rec and not all_siblings_visible and cte.alias:
-                                inner_ctes.add(_cte_alias_k(cte))
+                            vis = cte_visible_members(with_node, idx, dialect, subdialect)
+                            cte_scope = scope_ctes | {
+                                k for k in (cte_alias_key(m, dialect) for m in vis) if k is not None
+                            }
                             if isinstance(cte.this, sqlglot_exp.Expr):
-                                _walk_tables(cte.this, frozenset(inner_ctes))
-                            if not is_rec and not all_siblings_visible and cte.alias:
-                                inner_ctes.add(_cte_alias_k(cte))
-                    frozen_inner = frozenset(inner_ctes)
+                                _walk_tables(cte.this, frozenset(cte_scope))
+                            ck = cte_alias_key(cte, dialect)
+                            if ck is not None:
+                                all_ctes.add(ck)
+                    frozen_inner = frozenset(all_ctes)
                     for key, val in node.args.items():
                         if key in ("with_", "with"):
                             continue
@@ -3309,7 +3290,7 @@ def _extract_all_referenced_tables(
                 was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
                 # A schema- or catalog-qualified table can never refer to a CTE.
                 eff_ctes = frozenset() if (node.db or node.catalog) else scope_ctes
-                t_key = _cte_key(id_node) if isinstance(id_node, sqlglot_exp.Identifier) else node.name.lower()
+                t_key = cte_ident_key(id_node, dialect) or node.name.lower()
                 _add_candidate(node.name, was_quoted=was_q, scope_ctes=eff_ctes, cte_lookup_key=t_key)
                 return
             for val in node.args.values():
@@ -3539,6 +3520,7 @@ def inline_plain_views(
     plain_views: Mapping[str, str],
     *,
     dialect: Dialect = Dialect.SQLITE,
+    subdialect: Optional[Any] = None,
     known_tables: Optional[Set[str]] = None,
     current_schema: Optional[str] = None,
     schemas: Optional[Mapping[str, TableSchema]] = None,
@@ -3755,38 +3737,25 @@ def inline_plain_views(
     used_views: Dict[str, str] = {}
     expansions = [0]
 
-    def _pv_cte_key(ident: Any) -> str:
-        if isinstance(ident, sqlglot_exp.Identifier):
-            name = ident.name or ""
-            return name if (dialect == Dialect.POSTGRES and ident.quoted) else name.lower()
-        return str(ident or "").lower()
-
-    def _pv_cte_alias(cte: sqlglot_exp.CTE) -> str:
-        alias_node = cte.args.get("alias")
-        if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(alias_node.this, sqlglot_exp.Identifier):
-            return _pv_cte_key(alias_node.this)
-        return _pv_cte_key(cte.alias)
+    from .scope_resolver import cte_alias_key, cte_ident_key, cte_visible_members
 
     def _walk(node: sqlglot_exp.Expr, scope_ctes: FrozenSet[str], active_stack: Tuple[str, ...]) -> None:
         if isinstance(node, (sqlglot_exp.Select, sqlglot_exp.SetOperation, sqlglot_exp.Subquery)):
             with_node = node.args.get("with_") or node.args.get("with")
             if isinstance(with_node, sqlglot_exp.With):
-                is_rec = bool(with_node.args.get("recursive"))
-                all_siblings_visible = is_rec and dialect != Dialect.MYSQL
-                inner_ctes: Set[str] = set(scope_ctes)
-                if all_siblings_visible:
-                    for cte in with_node.expressions:
-                        if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
-                            inner_ctes.add(_pv_cte_alias(cte))
-                for cte in with_node.expressions:
+                all_ctes: Set[str] = set(scope_ctes)
+                for idx, cte in enumerate(with_node.expressions):
                     if isinstance(cte, sqlglot_exp.CTE):
-                        if is_rec and not all_siblings_visible and cte.alias:
-                            inner_ctes.add(_pv_cte_alias(cte))
+                        vis = cte_visible_members(with_node, idx, dialect, subdialect)
+                        cte_scope = scope_ctes | {
+                            k for k in (cte_alias_key(m, dialect) for m in vis) if k is not None
+                        }
                         if isinstance(cte.this, sqlglot_exp.Expr):
-                            _walk(cte.this, frozenset(inner_ctes), active_stack)
-                        if not is_rec and not all_siblings_visible and cte.alias:
-                            inner_ctes.add(_pv_cte_alias(cte))
-                frozen_inner = frozenset(inner_ctes)
+                            _walk(cte.this, frozenset(cte_scope), active_stack)
+                        ck = cte_alias_key(cte, dialect)
+                        if ck is not None:
+                            all_ctes.add(ck)
+                frozen_inner = frozenset(all_ctes)
                 for key, val in list(node.args.items()):
                     if key in ("with_", "with"):
                         continue
@@ -3802,7 +3771,7 @@ def inline_plain_views(
             tbl_db = (node.db or "").strip()
             tbl_cat = (node.catalog or "").strip()
             t_low = (node.name or "").lower()
-            t_cte_key = _pv_cte_key(node.this) if isinstance(node.this, sqlglot_exp.Identifier) else t_low
+            t_cte_key = cte_ident_key(node.this, dialect) if isinstance(node.this, sqlglot_exp.Identifier) else t_low
             matched_entry: Optional[Tuple[str, str]] = None
             stack_key = t_low
             if not tbl_cat and t_low and (tbl_db or t_cte_key not in scope_ctes):
@@ -3887,6 +3856,7 @@ def _parse_single_create_view_stmt(
     plain_views: Optional[Mapping[str, str]] = None,
     current_schema: Optional[str] = None,
     schemas: Optional[Mapping[str, TableSchema]] = None,
+    subdialect: Optional[Any] = None,
 ) -> ViewSpec:
     """Parses a single `CREATE VIEW ... AS SELECT ...` statement into a `ViewSpec` using `sqlglot.parse_one`."""
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
@@ -3918,6 +3888,7 @@ def _parse_single_create_view_stmt(
             raw_select,
             plain_views,
             dialect=dialect,
+            subdialect=subdialect,
             known_tables=known_tables,
             current_schema=current_schema,
             schemas=schemas,
@@ -4077,7 +4048,9 @@ def _parse_single_create_view_stmt(
     having_clause = having_raw if having_raw else None
 
     joins, has_subquery_in_from = _parse_from_and_joins(from_clause, cte_names, dialect=dialect)
-    ref_tables = _extract_all_referenced_tables(raw_select, cte_names, known_tables=known_tables, dialect=dialect)
+    ref_tables = _extract_all_referenced_tables(
+        raw_select, cte_names, known_tables=known_tables, dialect=dialect, subdialect=subdialect
+    )
     cte_lower = {c.lower() for c in cte_names}
     if (
         not has_subquery_in_from
@@ -4122,6 +4095,7 @@ def parse_view_definitions(
     plain_views: Optional[Mapping[str, str]] = None,
     current_schema: Optional[str] = None,
     schemas: Optional[Mapping[str, TableSchema]] = None,
+    subdialect: Optional[Any] = None,
 ) -> List[ViewSpec]:
     """
     Parses one or more CREATE VIEW statements (and optional inline `CREATE [UNIQUE] INDEX`
@@ -4133,7 +4107,7 @@ def parse_view_definitions(
     """
     try:
         return _parse_view_definitions(
-            view_sql_or_list, known_tables, indexes, dialect, plain_views, current_schema, schemas
+            view_sql_or_list, known_tables, indexes, dialect, plain_views, current_schema, schemas, subdialect
         )
     except sqlglot.errors.TokenError as exc:
         raise UnsupportedMaterializedViewError(
@@ -4151,6 +4125,7 @@ def _parse_view_definitions(
     plain_views: Optional[Mapping[str, str]],
     current_schema: Optional[str],
     schemas: Optional[Mapping[str, TableSchema]],
+    subdialect: Optional[Any] = None,
 ) -> List[ViewSpec]:
     raw_inputs: List[ViewSpec | str]
     if isinstance(view_sql_or_list, (str, ViewSpec)):
@@ -4173,6 +4148,7 @@ def _parse_view_definitions(
             plain_views=plain_views,
             current_schema=current_schema,
             schemas=schemas,
+            subdialect=subdialect,
         )
         return re_parsed if re_parsed.referenced_plain_views else vs
 
@@ -4198,6 +4174,7 @@ def _parse_view_definitions(
                         plain_views=plain_views,
                         current_schema=current_schema,
                         schemas=schemas,
+                        subdialect=subdialect,
                     )
                 )
             elif isinstance(st_ast, sqlglot_exp.Create) and (st_ast.kind or "").upper() == "INDEX":
@@ -4331,6 +4308,7 @@ def parse_view_definition(
     plain_views: Optional[Mapping[str, str]] = None,
     current_schema: Optional[str] = None,
     schemas: Optional[Mapping[str, TableSchema]] = None,
+    subdialect: Optional[Any] = None,
 ) -> ViewSpec:
     """
     Parses a single-view or multi-view SQL script into a `ViewSpec`.
@@ -4346,6 +4324,7 @@ def parse_view_definition(
         plain_views=plain_views,
         current_schema=current_schema,
         schemas=schemas,
+        subdialect=subdialect,
     )
     if len(specs) == 1:
         return specs[0]
