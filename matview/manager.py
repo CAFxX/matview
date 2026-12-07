@@ -674,7 +674,6 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 
-
 def _escape_pg_percent_literals(sql: str) -> str:
     """Escape SQL percent signs while preserving generated psycopg bind markers.
 
@@ -684,7 +683,7 @@ def _escape_pg_percent_literals(sql: str) -> str:
     including those inside literals, comments, and dollar-quoted strings.
     """
     tokens = sqlglot.tokenize(sql, read="postgres")
-    bind_spans: Set[Tuple[int, int]] = set()
+    bind_spans: Dict[int, int] = {}
     for i, token in enumerate(tokens[:-1]):
         following = tokens[i + 1]
         if token.text != "%" or following.text != "s" or following.start != token.end + 1:
@@ -692,12 +691,12 @@ def _escape_pg_percent_literals(sql: str) -> str:
         previous = tokens[i - 1].text.upper() if i else ""
         cast_marker = i >= 2 and previous == "(" and tokens[i - 2].text.upper() == "CAST"
         if previous in {">", "<="} or cast_marker:
-            bind_spans.add((token.start, following.end + 1))
+            bind_spans[token.start] = following.end + 1
 
     out: List[str] = []
     i = 0
     while i < len(sql):
-        span = next((end for start, end in bind_spans if start == i), None)
+        span = bind_spans.get(i)
         if span is not None:
             out.append(sql[i:span])
             i = span
