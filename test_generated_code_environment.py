@@ -54,6 +54,13 @@ def _bag(rows: Sequence[tuple]) -> Counter:
     return Counter(tuple((type(v).__name__, v) for v in r) for r in rows)
 
 
+def _typed(conn: Any, sql: str) -> tuple:
+    """Column names, column type OIDs and the bag of rows."""
+    with conn.cursor() as cur:
+        cur.execute(sql)
+        return [(d.name, d.type_code) for d in cur.description], _bag(cur.fetchall())
+
+
 def _assert_live(conn: Any, mv: str, live: str) -> None:
     got, want = _run(conn, f"SELECT * FROM {mv}"), _run(conn, live)
     assert _bag(got) == _bag(want), f"{mv}: materialized {got} != live {want}"
@@ -1995,7 +2002,7 @@ def test_pg_join_using_alias_refused_and_remedy_matches_live_view(pg: _Pg) -> No
     """Native PostgreSQL: `JOIN v USING (g) AS t` is valid on PG 14+ and is
     refused cleanly at registration (nothing installed), both directly and via
     a plain view, while the advised `ON`-join + `COALESCE` remedy registers
-    and stays exact across DML."""
+    and keeps values and types across DML, also for differently typed keys."""
     sc = "mv_jua_test"
     _run(pg.admin, f"DROP SCHEMA IF EXISTS {sc} CASCADE")
     _run(pg.admin, f"CREATE SCHEMA {sc}")
@@ -2003,7 +2010,7 @@ def test_pg_join_using_alias_refused_and_remedy_matches_live_view(pg: _Pg) -> No
     try:
         _run(conn, f"SET search_path TO {sc}")
         _run(conn, "CREATE TABLE u (g INT PRIMARY KEY, a INT NOT NULL)")
-        _run(conn, "CREATE TABLE v (g INT PRIMARY KEY, b INT NOT NULL)")
+        _run(conn, "CREATE TABLE v (g BIGINT PRIMARY KEY, b INT NOT NULL)")
         _run(conn, "INSERT INTO u VALUES (1, 10), (2, 20)")
         _run(conn, "INSERT INTO v VALUES (1, 100), (3, 300)")
         _run(conn, "CREATE VIEW pv_jua AS SELECT t.g, u.a, v.b FROM u JOIN v USING (g) AS t")
@@ -2022,18 +2029,25 @@ def test_pg_join_using_alias_refused_and_remedy_matches_live_view(pg: _Pg) -> No
         assert mgr.drop_view("mv_jua") is False
         assert mgr.drop_view("mv_jua_pv") is False
 
-        # Advised ON-join + COALESCE remedy for FULL OUTER JOIN registers and matches live view.
-        remedy_body = "SELECT COALESCE(u.g, v.g) AS g, u.a, v.b FROM u FULL OUTER JOIN v ON u.g = v.g"
-        mgr.register_view(f"CREATE VIEW mv_jua_ok AS {remedy_body}")
-        _run(conn, "INSERT INTO u VALUES (3, 30)")
-        _run(conn, "UPDATE v SET b = 150 WHERE g = 1")
-        _run(conn, "DELETE FROM u WHERE g = 2")
-        with conn.cursor() as cur:
-            cur.execute("SELECT g, a, b FROM mv_jua_ok ORDER BY g")
-            mv_rows = cur.fetchall()
-            cur.execute(f"SELECT g, a, b FROM ({remedy_body}) AS q ORDER BY g")
-            live_rows = cur.fetchall()
-        assert mv_rows == live_rows == [(1, 10, 150), (3, 30, 300)]
+        # The advised remedy, per join type.
+        remedies = {
+            f"mv_jua_{n}": f"SELECT {key} AS g, u.a, v.b FROM u {join} JOIN v ON u.g = v.g"
+            for n, (join, key) in enumerate(
+                (("INNER", "u.g"), ("LEFT", "u.g"), ("RIGHT", "COALESCE(u.g, v.g)"), ("FULL OUTER", "COALESCE(u.g, v.g)"))
+            )
+        }
+        for name, body in remedies.items():
+            mgr.register_view(f"CREATE VIEW {name} AS {body}")
+        for stmt in (
+            "INSERT INTO u VALUES (3, 30), (4, 40)",
+            "UPDATE v SET b = 150 WHERE g = 1",
+            "DELETE FROM u WHERE g = 2",
+        ):
+            _run(conn, stmt)
+            conn.commit()
+            for name, body in remedies.items():
+                assert _typed(conn, f"SELECT * FROM {name}") == _typed(conn, body), (stmt, body)
+            conn.commit()
     finally:
         conn.rollback()
         _run(pg.admin, f"DROP SCHEMA IF EXISTS {sc} CASCADE")

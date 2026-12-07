@@ -313,8 +313,7 @@ def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:
                     f"PostgreSQL `JOIN ... USING (...) AS {alias_tok.text}` join-column aliases "
                     f"are not supported because the SQL parser cannot parse `USING (...) AS <alias>`. "
                     f"Remedy: rewrite the join with `ON` (e.g. `JOIN v ON u.g = v.g`, using "
-                    f"`COALESCE(u.g, v.g)` for `RIGHT`/`FULL OUTER` joins), or omit `AS {alias_tok.text}` "
-                    f"and reference the merged `USING` column unqualified."
+                    f"`COALESCE(u.g, v.g)` for `RIGHT`/`FULL OUTER` joins)."
                 )
         i += 1
 
