@@ -68,6 +68,11 @@ class DropObject(NamedTuple):
 
 
 class DropPlan(NamedTuple):
+    """What to drop. ``steps`` depend only on the catalog entry and the objects that exist,
+    never on the order a catalog query returns rows (which no engine guarantees without
+    ORDER BY): ``drop_view()`` compares them, in order, with the reviewed ones.
+    """
+
     steps: List[DropObject]
     relations: List[str]  # the view's relations that exist in the registered schema
     functions: List[str]  # PostgreSQL: names of the view's functions that exist
@@ -271,7 +276,7 @@ def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) ->
             raise _kind_mismatch("main", name, role, found[0])
         relations.append(found[1])
     owned = {rules.stored(r) for r in relations}
-    recorded = {rules.stored(t) for t in entry["trigger_names"]}
+    recorded = {rules.stored(t): i for i, t in enumerate(entry["trigger_names"])}
     triggers: List[str] = []
     for t, n, tbl in rows:
         if t != "trigger":
@@ -280,6 +285,7 @@ def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) ->
             triggers.append(n)
         elif rules.stored(tbl) in owned:
             raise _user_trigger_error(view, n, tbl, "is attached to it and would be dropped with it")
+    triggers.sort(key=lambda n: recorded[rules.stored(n)])
     if relations and rules.same(relations[0], view):
         steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.SQLITE, "main")))
     steps += [DropObject("trigger", t, _drop_sql("TRIGGER", t, Dialect.SQLITE, "main")) for t in triggers]
@@ -303,7 +309,7 @@ def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[s
             raise _kind_mismatch(schema, name, role, found[1])
         relations.append(found[0])
     owned = {rules.stored(r) for r in relations}
-    recorded = {rules.stored(t) for t in entry["trigger_names"]}
+    recorded = {rules.stored(t): i for i, t in enumerate(entry["trigger_names"])}
     execute(cur, "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?", (schema,))
     triggers: List[str] = []
     for n, tbl in cur.fetchall():
@@ -311,6 +317,7 @@ def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[s
             triggers.append(str(n))
         elif rules.stored(str(tbl)) in owned:
             raise _user_trigger_error(view, str(n), str(tbl), "is attached to it and would be dropped with it")
+    triggers.sort(key=lambda n: recorded[rules.stored(n)])
     steps: List[DropObject] = []
     if relations and rules.same(relations[0], view):
         steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.MYSQL, schema)))
