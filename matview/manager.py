@@ -673,6 +673,38 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+
+
+def _escape_pg_percent_literals(sql: str) -> str:
+    """Escape literal percent signs for psycopg's pyformat parameter protocol.
+
+    Token positions distinguish generated %s bind markers from SQL text;
+    every other percent is doubled for DB-API binding, including in strings,
+    comments, operators, and dollar-quoted bodies.
+    """
+    tokens = sqlglot.tokenize(sql, read="postgres")
+    bind_spans: Set[Tuple[int, int]] = set()
+    for i, token in enumerate(tokens[:-1]):
+        following = tokens[i + 1]
+        if token.text == "%" and following.text == "s" and following.start == token.end + 1:
+            bind_spans.add((token.start, following.end + 1))
+
+    out: List[str] = []
+    i = 0
+    while i < len(sql):
+        span = next((end for start, end in bind_spans if start == i), None)
+        if span is not None:
+            out.append(sql[i:span])
+            i = span
+        elif sql[i] == "%":
+            out.append("%%")
+            i += 1
+        else:
+            out.append(sql[i])
+            i += 1
+    return "".join(out)
+
+
 class MaterializedViewManager:
     """
     Setup/migration manager that connects to a database (SQLite connection/path or
@@ -2497,7 +2529,7 @@ class MaterializedViewManager:
         still_active = 1 if upper_pk < max_pk else 0
         try:
             for tmpl in spec.chunk_sql_templates:
-                cur.execute(tmpl, (cursor_pk, upper_pk))
+                cur.execute(_escape_pg_percent_literals(tmpl) if self.dialect == Dialect.POSTGRES else tmpl, (cursor_pk, upper_pk))
             self._advance_backfill_watermark(cur, plan.view_name, cursor_pk, upper_pk, max_pk, still_active)
         except Exception as exc:
             if (
