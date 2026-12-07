@@ -474,16 +474,22 @@ class PlannerMixin(MixinHost):
                         )
                 elif status == BASE and arg is not None and not isinstance(arg, str):
                     scoped = arg.copy()
+                    resolved_cols: Dict[Tuple[str, str], ColumnDef] = {}
                     for orig, cp in zip(list(arg.find_all(sqlglot_exp.Column)), list(scoped.find_all(sqlglot_exp.Column))):
                         res = next(r for c, r in per if c is orig)
-                        new = sqlglot_exp.column(orig.name, table=res.table)
+                        col_name = res.column.name if res.column is not None else orig.name
+                        new = sqlglot_exp.column(col_name, table=res.table)
+                        if res.column is not None:
+                            resolved_cols[((res.table or "").lower(), col_name.lower())] = res.column
                         if cp is scoped:
                             scoped = new
                         else:
                             cp.replace(new)
                     exact = (
                         self._exact_numeric_precision_scale(
-                            scoped.sql(dialect=sg), skip_cte_resolution=True
+                            scoped.sql(dialect=sg),
+                            skip_cte_resolution=True,
+                            resolved_columns=resolved_cols,
                         )
                         is not None
                     )

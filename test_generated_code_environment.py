@@ -2019,6 +2019,40 @@ class TestWithCteSourceScopingOffline(unittest.TestCase):
                 dialect=Dialect.POSTGRES,
             )
 
+        # Float audit must NOT resolve canonical base qualifier `t` through an outer
+        # alias `ints AS t` (MySQL: t.v is DOUBLE, ints.v is INT).
+        schema_flt_alias = (
+            "CREATE TABLE t (v DOUBLE NOT NULL);"
+            "CREATE TABLE b (v DOUBLE NOT NULL);"
+            "CREATE TABLE ints (v INT NOT NULL);"
+        )
+        with self.assertRaises(UnsupportedMaterializedViewError):
+            generate_materialized_view(
+                schema_flt_alias,
+                "CREATE VIEW v_flt_outer_alias AS "
+                "WITH q AS (SELECT SUM(v) AS s FROM t), "
+                "t AS (SELECT v FROM b UNION ALL SELECT v FROM b) "
+                "SELECT q.s FROM q JOIN ints AS t ON 1=1;",
+                dialect=Dialect.MYSQL,
+                ignore_limitations=True,
+            )
+
+        # Float audit must use the resolver-proven base column name (`x`), not the
+        # CTE projection alias (`y`), when checking whether SUM(y) is over DOUBLE.
+        schema_flt_col_alias = (
+            "CREATE TABLE t (x DOUBLE PRECISION NOT NULL, y INTEGER NOT NULL);"
+            "CREATE TABLE u (y INTEGER NOT NULL);"
+        )
+        with self.assertRaises(UnsupportedMaterializedViewError):
+            generate_materialized_view(
+                schema_flt_col_alias,
+                "CREATE VIEW v_flt_col_alias AS "
+                "WITH c AS (SELECT x AS y FROM t), "
+                "t AS (SELECT CAST(y AS INTEGER) AS x FROM u) "
+                "SELECT SUM(y) AS s FROM c;",
+                dialect=Dialect.POSTGRES,
+            )
+
         # Pseudotype in a later CTE `u` must NOT falsely refuse earlier CTE `a` reading real `u`.
         plan_pseudo = generate_materialized_view(
             schema,

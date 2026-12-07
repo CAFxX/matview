@@ -1124,7 +1124,11 @@ class DialectBaseMixin(MixinHost):
         return None
 
     def _exact_numeric_precision_scale(
-        self, expr: str, *, skip_cte_resolution: bool = False
+        self,
+        expr: str,
+        *,
+        skip_cte_resolution: bool = False,
+        resolved_columns: Optional[Dict[Tuple[str, str], ColumnDef]] = None,
     ) -> Optional[Tuple[int, int]]:
         """Infer exact numeric precision/scale for SUM/AVG/window arguments conservatively."""
         if not expr or not expr.strip():
@@ -1277,6 +1281,11 @@ class DialectBaseMixin(MixinHost):
             kind = node.__class__.__name__
             if kind == "Column":
                 col_key = ((node.table or "").lower(), (node.name or "").lower())
+                if resolved_columns is not None:
+                    column = resolved_columns.get(col_key)
+                    if column is not None:
+                        return self._numeric_precision_scale_from_type(column.data_type)
+                    return None
                 if not skip_cte_resolution:
                     # A multi-branch set-operation column: its common type.
                     setop_def = self._lookup_source_col_def(node.sql())
