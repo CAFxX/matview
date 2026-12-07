@@ -735,7 +735,13 @@ jobs:
           MYSQL_IMAGE: mysql:${{ matrix.mysql-version }}
         run: |
           docker pull "$MYSQL_IMAGE"
+          # glibc malloc keeps freed memory in up to 8 arenas per core; parsed
+          # trigger bodies (GiBs per trigger-heavy statement, freed with their
+          # tables) then accumulate as resident memory until the kernel kills the
+          # server (14.7 GiB resident, ~1.2 GiB in use). Two arenas make the
+          # server reuse what it freed. Allocator only: no SQL semantics.
           docker run -d --name mysql-srv \
+            -e MALLOC_ARENA_MAX=2 \
             -e MYSQL_ROOT_PASSWORD=password \
             -e MYSQL_DATABASE=matview_test \
             -p 3306:3306 \
@@ -749,6 +755,8 @@ jobs:
           for i in $(seq 1 60); do
             if docker exec mysql-srv mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent; then
               echo "MySQL is ready!"
+              docker cp scripts/ci_server_watch.sh mysql-srv:/var/tmp/watch.sh
+              docker exec -d mysql-srv sh -c 'sh /var/tmp/watch.sh > /var/tmp/server-watch.log 2>&1'
               exit 0
             fi
             sleep 2
@@ -779,9 +787,10 @@ jobs:
       # Server memory is bounded by the native suites installing at most 16
       # views per base table (MySQL/MariaDB per-statement trigger memory grows
       # with the square of the views on a table; TODO.md "Share Float-Recompute
-      # Triggers Per Table on MySQL/MariaDB"): 3 workers peaked at ~3.2 GiB on
-      # MariaDB 11.8, so 4 workers and the tmpfs data directory (~0.2 GiB) fit
-      # the 16 GB runner; a memory kill shows in the server-log dump below.
+      # Triggers Per Table on MySQL/MariaDB") and by the allocator settings of
+      # the server start above. Measured on MySQL 8.4 with this pool: 9 GiB
+      # peak, of which up to 7 GiB in use; with default glibc arenas the server
+      # is OOM-killed. A kill shows in the failure step below.
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
       - name: Restore recorded task durations
@@ -863,6 +872,9 @@ jobs:
           # A host-wide OOM kill (no container limit) is logged by the kernel.
           sudo dmesg | grep -iE "out of memory|killed process" | tail -5 || true
           docker logs --tail 120 mysql-srv
+          # Memory and statements in flight in the samples before the failure
+          # (they stop when the server dies).
+          docker cp mysql-srv:/var/tmp/server-watch.log - | tar -xO | tail -n 120
 
   # Representative LTS boundaries for MariaDB: oldest, previous, newest LTS.
   mysql-compat:
@@ -919,7 +931,10 @@ jobs:
               echo "${{ matrix.label }} is ready!"
               malloc=$(docker exec mysql-compat-srv mariadb -h 127.0.0.1 -uroot -ppassword -N -e "SELECT @@version_malloc_library")
               echo "malloc library: $malloc"
-              case "$malloc" in jemalloc*) exit 0 ;; *) echo "expected jemalloc"; exit 1 ;; esac
+              case "$malloc" in jemalloc*) ;; *) echo "expected jemalloc"; exit 1 ;; esac
+              docker cp scripts/ci_server_watch.sh mysql-compat-srv:/var/tmp/watch.sh
+              docker exec -d mysql-compat-srv sh -c 'sh /var/tmp/watch.sh > /var/tmp/server-watch.log 2>&1'
+              exit 0
             fi
             sleep 2
           done
@@ -949,9 +964,10 @@ jobs:
       # Server memory is bounded by the native suites installing at most 16
       # views per base table (MySQL/MariaDB per-statement trigger memory grows
       # with the square of the views on a table; TODO.md "Share Float-Recompute
-      # Triggers Per Table on MySQL/MariaDB"): 3 workers peaked at ~3.2 GiB on
-      # MariaDB 11.8, so 4 workers and the tmpfs data directory (~0.2 GiB) fit
-      # the 16 GB runner; a memory kill shows in the server-log dump below.
+      # Triggers Per Table on MySQL/MariaDB") and by the allocator settings of
+      # the server start above. Measured on MySQL 8.4 with this pool: 9 GiB
+      # peak, of which up to 7 GiB in use; with default glibc arenas the server
+      # is OOM-killed. A kill shows in the failure step below.
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
       - name: Restore recorded task durations
@@ -1028,6 +1044,9 @@ jobs:
           # A host-wide OOM kill (no container limit) is logged by the kernel.
           sudo dmesg | grep -iE "out of memory|killed process" | tail -5 || true
           docker logs --tail 120 mysql-compat-srv
+          # Memory and statements in flight in the samples before the failure
+          # (they stop when the server dies).
+          docker cp mysql-compat-srv:/var/tmp/server-watch.log - | tar -xO | tail -n 120
 
   # Bug-class lint, run in parallel with the matrix (no `needs`: it never delays
   # or is delayed by another job). NOT part of `CI success` and not a required

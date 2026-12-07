@@ -1455,6 +1455,28 @@ def pg_readiness_probe_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]
     return errors
 
 
+def mysql_server_errors(workflow: Dict[str, Any]) -> List[str]:
+    """The gate's MySQL/MariaDB servers hold GiBs of parsed triggers: each one
+    must bound its allocator's retention (jemalloc, or capped glibc arenas) and
+    be watched, with the watch log printed when the job fails -- an OOM kill
+    leaves nothing in the server's own log."""
+    errors: List[str] = []
+    for jid in ("mysql", "mysql-compat"):
+        steps = (workflow["jobs"].get(jid) or {}).get("steps") or []
+        start = [str(s.get("run", "")) for s in steps if "docker run" in str(s.get("run", ""))]
+        on_failure = "\n".join(str(s.get("run", "")) for s in steps if str(s.get("if", "")) == "failure()")
+        if len(start) != 1:
+            errors.append(f"{jid}: expected one server start step, found {len(start)}")
+            continue
+        if "MALLOC_ARENA_MAX=" not in start[0] and "libjemalloc" not in start[0]:
+            errors.append(f"{jid}: the server's allocator retention is unbounded")
+        if "scripts/ci_server_watch.sh" not in start[0]:
+            errors.append(f"{jid}: the server is not watched")
+        if "server-watch.log" not in on_failure or "docker logs" not in on_failure:
+            errors.append(f"{jid}: a failure prints neither the watch log nor the server log")
+    return errors
+
+
 class TestWorkflowHygiene(unittest.TestCase):
     """Timeouts, CI coverage of every test file, and the deferred sweep's contract."""
 
@@ -1484,6 +1506,18 @@ class TestWorkflowHygiene(unittest.TestCase):
         errors = timeout_errors(wfs)
         self.assertTrue(any("ci.yml postgres" in e for e in errors), errors)
         self.assertTrue(any("ci.yml mysql" in e and "exceeds" in e for e in errors), errors)
+
+    def test_gate_mysql_servers_bound_memory_retention_and_report_their_death(self) -> None:
+        import copy
+        self.assertEqual(mysql_server_errors(self.workflows["ci.yml"]), [])
+        for lost, expected in (("MALLOC_ARENA_MAX=", "unbounded"), ("scripts/ci_server_watch.sh", "not watched"),
+                               ("server-watch.log -", "neither the watch log")):
+            wf = copy.deepcopy(self.workflows["ci.yml"])
+            for step in wf["jobs"]["mysql"]["steps"]:
+                if "run" in step:
+                    step["run"] = str(step["run"]).replace(lost, "x")
+            errors = mysql_server_errors(wf)
+            self.assertTrue(any(expected in e for e in errors), (lost, errors))
 
     def test_every_test_file_is_executed_by_a_workflow(self) -> None:
         self.assertEqual(unexecuted_test_files(self.workflows), [])
