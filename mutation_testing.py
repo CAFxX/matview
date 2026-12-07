@@ -1720,6 +1720,36 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="mysql-timestamp-tz-guard-disabled",
+        source_path="matview/planner.py",
+        original="        elif self.dialect == Dialect.MYSQL:\n            self._enforce_mysql_no_session_timezone_exprs()",
+        replacement="        elif False and self.dialect == Dialect.MYSQL:\n            self._enforce_mysql_no_session_timezone_exprs()",
+        target_test=(
+            "test_generated_code_environment.TestMysqlTimestampTimezoneRefusalOffline."
+            "test_refuses_tz_dependent_and_allows_tz_independent_timestamp_views"
+        ),
+    ),
+    Mutant(
+        name="mysql-timestamp-tz-allows-from-unixtime",
+        source_path="matview/dialects/mysql.py",
+        original='            if isinstance(node, sqlglot_exp.UnixToTime) or (\n                isinstance(node, sqlglot_exp.Anonymous) and str(node.name or "").upper() == "FROM_UNIXTIME"\n            ):',
+        replacement='            if False and (isinstance(node, sqlglot_exp.UnixToTime) or (\n                isinstance(node, sqlglot_exp.Anonymous) and str(node.name or "").upper() == "FROM_UNIXTIME"\n            )):',
+        target_test=(
+            "test_generated_code_environment.TestMysqlTimestampTimezoneRefusalOffline."
+            "test_refuses_tz_dependent_and_allows_tz_independent_timestamp_views"
+        ),
+    ),
+    Mutant(
+        name="mysql-timestamp-tz-allows-setop-mix",
+        source_path="matview/dialects/mysql.py",
+        original='                    m_kind = _check_ts_compatible(\n                        node,\n                        [l_kind, r_kind],\n                        f"set operation column position {idx + 1}",\n                    )',
+        replacement='                    m_kind = l_kind if l_kind == r_kind else _OTHER',
+        target_test=(
+            "test_generated_code_environment.TestMysqlTimestampTimezoneRefusalOffline."
+            "test_refuses_tz_dependent_and_allows_tz_independent_timestamp_views"
+        ),
+    ),
 )
 
 

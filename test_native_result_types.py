@@ -987,7 +987,7 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
                     "COALESCE(txt, dt) AS c_txtdt, COALESCE(tm, dt6) AS c_tmdt, "
                     "COALESCE(tm, d) AS c_tmd, "
                     "CASE WHEN g = 1 THEN tm ELSE tm6 END AS k_tm, "
-                    "CASE WHEN g = 1 THEN dt ELSE ts END AS k_dt, "
+                    "CASE WHEN g = 1 THEN dt ELSE dt6 END AS k_dt, "
                     "CASE WHEN g = 1 THEN tm ELSE NULL END AS kn_tm, "
                     "CAST(tm AS TIME(5)) AS ct_tm, CAST(dt AS DATETIME(5)) AS ct_dt, "
                     "CAST(s AS CHAR(191)) AS ct_ch191, "
@@ -1050,7 +1050,7 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
                 self.assertIn("c_tmdt DATETIME(6)", p_expr.backing_table_ddl)
                 self.assertIn("c_tmd DATETIME(3)", p_expr.backing_table_ddl)
                 self.assertIn("k_tm TIME(6)", p_expr.backing_table_ddl)
-                self.assertIn("k_dt DATETIME(4)", p_expr.backing_table_ddl)
+                self.assertIn("k_dt DATETIME(6)", p_expr.backing_table_ddl)
                 self.assertIn("kn_tm TIME(3)", p_expr.backing_table_ddl)
                 self.assertIn("ct_tm TIME(5)", p_expr.backing_table_ddl)
                 self.assertIn("ct_dt DATETIME(5)", p_expr.backing_table_ddl)
@@ -3586,7 +3586,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
                 "temporal_proj_exprs",
                 f"SELECT id, COALESCE(tm, tm6) AS c_tm, COALESCE(ts, ts_nn) AS c_ts, "
                 f"COALESCE(tm, dt6) AS c_tmdt, COALESCE(s500, dt) AS c_s500dt, "
-                f"CASE WHEN g = 1 THEN dt ELSE ts END AS k_dt, "
+                f"CASE WHEN g = 1 THEN dt ELSE dt6 END AS k_dt, "
                 f"CASE WHEN g = 1 THEN ts ELSE ts_nn END AS k_ts, "
                 f"CAST(tm AS TIME(5)) AS ct_tm, CAST(dt AS DATETIME(5)) AS ct_dt FROM {t}",
             ),
