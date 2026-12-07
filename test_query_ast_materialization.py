@@ -877,6 +877,8 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     # MySQL 8.4: the guard of a quantified comparison that may be constant (the generated contexts do the rest).
     # Not a left side it cannot fold: a grouped column of a HAVING, qualified or not, beside a filter or not.
     ("SELECT w, COUNT(*) AS n FROM x GROUP BY w HAVING w >= ANY (SELECT g FROM v)", False),
+    # MariaDB 11.8 too kept the answer here after the inner subquery's table was emptied.
+    ("SELECT x.id FROM x WHERE x.w IN (SELECT u.g FROM u WHERE u.id = 1 AND u.g <= ALL (SELECT v.g FROM v))", False),
     ("SELECT x.w, COUNT(*) AS n FROM x WHERE x.id > 0 GROUP BY x.w HAVING x.w > ALL (SELECT v.g FROM v)", False),
     ("SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE d.m < ALL (SELECT v.g FROM v WHERE v.id = x.w) OR x.w = 9", False),
     ("SELECT x.id FROM x CROSS JOIN (SELECT 3 AS m) AS d WHERE d.m <= ALL (SELECT v.g FROM v WHERE d.m > ALL (SELECT u.g FROM u))", False),

@@ -1261,10 +1261,9 @@ class SQLiteDialectMixin(MixinHost):
             idx += 1
 
         if self.dialect == Dialect.MYSQL:
+            s = guard_mysql_quantified_comparisons(s, mariadb=self.engine_version.is_mariadb)
             if self.engine_version.is_mariadb:
                 s = guard_mariadb_in_subqueries(s, self._native_aggregate_names())
-            else:
-                s = guard_mysql_quantified_comparisons(s)
             # Full outer join lowering via sqlglot AST
             try:
                 sel_ast = parse_sql_ast(s.strip(), dialect=Dialect.MYSQL)
