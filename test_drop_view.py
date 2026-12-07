@@ -1226,6 +1226,54 @@ class MySQLDropDependencyOfflineTests(unittest.TestCase):
         cur_maria = _FakeCur([("GRANT SHOW VIEW, TRIGGER, EVENT, SHOW CREATE ROUTINE ON *.* TO `u`@`%`",)])
         self.assertEqual(dependents_mysql(cur_maria, "db1", plan, {}, rules), [])
 
+    def test_dependents_mysql_skips_concurrently_dropped_but_refuses_access_denied(self) -> None:
+        from matview.view_drop import DropPlan, NameRules, dependents_mysql
+
+        class _DriverErr(Exception):
+            pass
+
+        class _RaceCur:
+            def __init__(self, show_err: Exception) -> None:
+                self._show_err = show_err
+                self._last: List[Tuple[Any, ...]] = []
+
+            def execute(self, sql: str) -> None:
+                u = sql.strip().upper()
+                if u.startswith("SHOW GRANTS"):
+                    self._last = [("GRANT ALL PRIVILEGES ON *.* TO `root`@`%`",)]
+                elif u.startswith("SELECT @@SQL_MODE"):
+                    self._last = [("",)]
+                elif "INFORMATION_SCHEMA.VIEWS" in u:
+                    self._last = [("other_db", "v_gone")]
+                elif "INFORMATION_SCHEMA.TRIGGERS" in u:
+                    self._last = [("other_db", "trg_gone")]
+                elif "INFORMATION_SCHEMA.ROUTINES" in u:
+                    self._last = [("other_db", "p_gone", "PROCEDURE")]
+                elif "INFORMATION_SCHEMA.EVENTS" in u:
+                    self._last = [("other_db", "ev_gone")]
+                elif u.startswith("SHOW CREATE "):
+                    raise self._show_err
+                else:
+                    self._last = []
+
+            def fetchall(self) -> List[Tuple[Any, ...]]:
+                return list(self._last)
+
+            def fetchone(self) -> Optional[Tuple[Any, ...]]:
+                return self._last[0] if self._last else None
+
+        plan = DropPlan([], ["mv"], [], [], [], [])
+        rules = NameRules(Dialect.MYSQL, mysql_case_sensitive=True)
+        for errno in (1049, 1146, 1305, 1360, 1539):
+            self.assertEqual(
+                dependents_mysql(_RaceCur(_DriverErr(errno, "gone")), "db1", plan, {}, rules),
+                [],
+                f"errno={errno} should be treated as concurrently dropped",
+            )
+        for errno in (1044, 1142, 1227, 1370):
+            deps = dependents_mysql(_RaceCur(_DriverErr(errno, "denied")), "db1", plan, {}, rules)
+            self.assertEqual(len(deps), 4, f"errno={errno} must fail closed: {deps}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

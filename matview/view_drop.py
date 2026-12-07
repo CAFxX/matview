@@ -739,6 +739,26 @@ def dependents_sqlite(cur: Any, plan: DropPlan, catalog: Dict[str, Dict[str, Any
     return found
 
 
+_MYSQL_NOT_FOUND_ERRNOS: frozenset[int] = frozenset({
+    1049,  # ER_BAD_DB_ERROR (Unknown database)
+    1146,  # ER_NO_SUCH_TABLE (Table/view doesn't exist)
+    1305,  # ER_SP_DOES_NOT_EXIST (PROCEDURE/FUNCTION does not exist)
+    1360,  # ER_TRG_DOES_NOT_EXIST (Trigger does not exist)
+    1539,  # ER_EVENT_DOES_NOT_EXIST (Unknown event)
+})
+
+
+def _is_mysql_not_found_error(exc: Exception) -> bool:
+    """True only when a MySQL/MariaDB driver reports that the target object or
+    its database was concurrently dropped between enumeration and SHOW CREATE."""
+    errno = getattr(exc, "errno", None)
+    if isinstance(errno, int):
+        return errno in _MYSQL_NOT_FOUND_ERRNOS
+    if exc.args and isinstance(exc.args[0], int):
+        return exc.args[0] in _MYSQL_NOT_FOUND_ERRNOS
+    return False
+
+
 def _mysql_qual(schema_name: str, obj_name: str) -> str:
     return (
         f"{_ident(schema_name).sql(dialect='mysql')}."
@@ -836,8 +856,9 @@ def dependents_mysql(
             cur.execute(f"SHOW CREATE VIEW {_mysql_qual(obj_schema_s, name_s)}")
             row = cur.fetchone()
             definition = str(row[1]) if row and len(row) > 1 and row[1] else None
-        except Exception:
-            found.append(f"{label} (its definition is hidden or could not be read)")
+        except Exception as exc:
+            if not _is_mysql_not_found_error(exc):
+                found.append(f"{label} (its definition is hidden or could not be read)")
             continue
         _check_definition(label, definition, session_sql_mode, name_s, qualified_only=False)
 
@@ -864,8 +885,9 @@ def dependents_mysql(
             row = cur.fetchone()
             trg_mode = str(row[1] or "") if row and len(row) > 1 else ""
             definition = str(row[2]) if row and len(row) > 2 and row[2] else None
-        except Exception:
-            found.append(f"{label} (its definition is hidden or could not be read)")
+        except Exception as exc:
+            if not _is_mysql_not_found_error(exc):
+                found.append(f"{label} (its definition is hidden or could not be read)")
             continue
         _check_definition(label, definition, trg_mode, name_s, qualified_only=not here)
 
@@ -892,8 +914,9 @@ def dependents_mysql(
             row = cur.fetchone()
             r_mode = str(row[1] or "") if row and len(row) > 1 else ""
             definition = str(row[2]) if row and len(row) > 2 and row[2] else None
-        except Exception:
-            found.append(f"{label} (its definition is hidden or could not be read)")
+        except Exception as exc:
+            if not _is_mysql_not_found_error(exc):
+                found.append(f"{label} (its definition is hidden or could not be read)")
             continue
         _check_definition(label, definition, r_mode, name_s, qualified_only=not here)
 
@@ -916,8 +939,9 @@ def dependents_mysql(
             row = cur.fetchone()
             ev_mode = str(row[1] or "") if row and len(row) > 1 else ""
             definition = str(row[3]) if row and len(row) > 3 and row[3] else None
-        except Exception:
-            found.append(f"{label} (its definition is hidden or could not be read)")
+        except Exception as exc:
+            if not _is_mysql_not_found_error(exc):
+                found.append(f"{label} (its definition is hidden or could not be read)")
             continue
         _check_definition(label, definition, ev_mode, name_s, qualified_only=not here)
 
