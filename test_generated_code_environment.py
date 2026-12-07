@@ -2268,6 +2268,7 @@ def test_pg_distinct_on_matches_live_view_and_types(pg: _Pg) -> None:
         writer = pg.connect(autocommit=True, path="mv_do_test")
         shapes = [
             ("v_do_ord", "SELECT DISTINCT ON (g) g, v FROM t ORDER BY g, id DESC"),
+            ("v_do_alias", "SELECT DISTINCT ON (g) g AS grp, id FROM t ORDER BY g, id"),
             ("v_do_expr", "SELECT DISTINCT ON (g, COALESCE(k, 0)) g, v FROM t ORDER BY g, COALESCE(k, 0), id"),
             ("v_do_star", "SELECT DISTINCT ON (g) * FROM t ORDER BY g, id"),
             ("v_do_join", "SELECT DISTINCT ON (t.g) t.g, u.w FROM t JOIN u ON t.g = u.g ORDER BY t.g, t.id, u.id DESC"),
