@@ -877,6 +877,11 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     # MySQL 8.4: the guard of a quantified comparison that may be constant (the generated contexts do the rest).
     # Not a left side it cannot fold: a grouped column of a HAVING, qualified or not, beside a filter or not.
     ("SELECT w, COUNT(*) AS n FROM x GROUP BY w HAVING w >= ANY (SELECT g FROM v)", False),
+    # A parenthesized comparison before the quantified one (the remedy for a refused chain), and a doubly
+    # parenthesized subquery, are guarded like any other left side.
+    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE (d.m <=> 4) > ALL (SELECT v.g FROM v)", False),
+    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE (d.m = 4) > ALL (SELECT v.g FROM v)", False),
+    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m > ALL ((SELECT v.g FROM v))", False),
     # MariaDB 11.8 too kept the answer here after the inner subquery's table was emptied.
     ("SELECT x.id FROM x WHERE x.w IN (SELECT u.g FROM u WHERE u.id = 1 AND u.g <= ALL (SELECT v.g FROM v))", False),
     ("SELECT x.w, COUNT(*) AS n FROM x WHERE x.id > 0 GROUP BY x.w HAVING x.w > ALL (SELECT v.g FROM v)", False),
@@ -1707,6 +1712,12 @@ class MembershipPredicateTests(unittest.TestCase):
         }
         for sql, guarded in cases.items():
             self.assertEqual(guard_mysql_quantified_comparisons(sql) != sql, guarded, sql)
+        for chain in ("d.m = 4", "d.m <> 0", "d.m <=> 4"):
+            with self.subTest(chain=chain), self.assertRaisesRegex(UnsupportedMaterializedViewError, "Parenthesize"):
+                guard_mysql_quantified_comparisons(f"SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE {chain} > ALL ({body})")
+            # The parenthesized forms the refusal asks for are accepted, whichever comparison is meant.
+            for meant in (f"({chain}) > ALL ({body})", f"{chain.split()[0]} {chain.split()[1]} ({chain.split()[2]} > ALL ({body}))"):
+                guard_mysql_quantified_comparisons(f"SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE {meant}")
 
     def test_mysql_guard_wraps_exactly_the_left_side_the_text_shows(self) -> None:
         """Where a left side starts and ends is decided by the text, not by what else parses: the longest
