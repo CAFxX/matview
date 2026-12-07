@@ -1720,6 +1720,16 @@ MUTANTS = (
             "test_codegen_and_refusals"
         ),
     ),
+    Mutant(
+        name="pg-long-ident-truncation-disabled",
+        source_path="matview/sql_frontend.py",
+        original="        if isinstance(raw_name, str) and len(raw_name.encode(\"utf-8\")) > 63:",
+        replacement="        if False and isinstance(raw_name, str) and len(raw_name.encode(\"utf-8\")) > 63:",
+        target_test=(
+            "test_generated_code_environment.TestPgLongTableNameTruncationOffline."
+            "test_long_table_names_truncate_to_63_utf8_bytes"
+        ),
+    ),
 )
 
 

@@ -1934,6 +1934,8 @@ def parse_table_schema(
                 continue
         if not isinstance(stmt_ast, sqlglot_exp.Create) or (stmt_ast.kind or "").upper() != "TABLE":
             continue
+        if eff_dialect == Dialect.POSTGRES:
+            _truncate_pg_ast_identifiers(stmt_ast)
         if eff_dialect == Dialect.SQLITE and not raw_col_types:
             raw_col_types, _ = _extract_declared_types_and_sanitized_ddl(
                 raw_stmt_s,
@@ -3087,6 +3089,58 @@ def _extract_cte_names_and_strip_with(
     return cte_names, (main_select if main_select else s), True
 
 
+def _pg_truncate_ident(name: str, max_bytes: int = 63) -> str:
+    """Truncate a PostgreSQL identifier to at most ``max_bytes`` UTF-8 bytes
+    without splitting a multi-byte character (matches PostgreSQL's
+    ``truncate_identifier`` with ``NAMEDATALEN = 64``)."""
+    raw = name.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return name
+    end = max_bytes
+    while end > 0 and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    return raw[:end].decode("utf-8")
+
+
+def _truncate_pg_ast_identifiers(node: sqlglot_exp.Expr) -> bool:
+    """Truncate every ``sqlglot_exp.Identifier`` in ``node`` longer than 63 UTF-8
+    bytes to ``NAMEDATALEN - 1 = 63`` bytes (matching PostgreSQL's lexer).
+    Returns True if any identifier was modified."""
+    changed = False
+    for ident in node.find_all(sqlglot_exp.Identifier):
+        raw_name = ident.this
+        if isinstance(raw_name, str) and len(raw_name.encode("utf-8")) > 63:
+            ident.set("this", _pg_truncate_ident(raw_name))
+            changed = True
+    return changed
+
+
+def _truncate_pg_identifier_tokens(sql: str) -> str:
+    """Rewrite only ``>63``-byte identifier tokens in PostgreSQL ``sql`` to
+    ``NAMEDATALEN - 1 = 63`` UTF-8 bytes, leaving all other tokens, operators,
+    literals, casts, and function spellings byte-for-byte verbatim."""
+    try:
+        toks = sqlglot.tokenize(sql, read="postgres")
+    except sqlglot.errors.TokenError:
+        return sql
+    edits: List[Tuple[int, int, str]] = []
+    for tok in toks:
+        if tok.token_type in (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER) and len(tok.text.encode("utf-8")) > 63:
+            trunc = _pg_truncate_ident(tok.text)
+            rep = (
+                ('"' + trunc.replace('"', '""') + '"')
+                if tok.token_type == SQLGlotTokenType.IDENTIFIER
+                else trunc
+            )
+            edits.append((tok.start, tok.end + 1, rep))
+    if not edits:
+        return sql
+    out = sql
+    for s_off, e_off, rep in reversed(edits):
+        out = out[:s_off] + rep + out[e_off:]
+    return out
+
+
 def _parse_from_and_joins(
     from_clause: str,
     cte_names: Set[str],
@@ -3155,6 +3209,8 @@ def _parse_from_and_joins(
     first_target = from_node.this
     if isinstance(first_target, sqlglot_exp.Table):
         t_name = first_target.name or "t"
+        if dialect == Dialect.POSTGRES:
+            t_name = _pg_truncate_ident(t_name)
         al = first_target.alias or t_name
         joins.append(JoinSpec(join_type="FROM", table_name=t_name, alias=al))
     else:
@@ -3187,6 +3243,8 @@ def _parse_from_and_joins(
         j_target = j_node.this
         if isinstance(j_target, sqlglot_exp.Table):
             t_name = j_target.name or f"t_{idx}"
+            if dialect == Dialect.POSTGRES:
+                t_name = _pg_truncate_ident(t_name)
             al = j_target.alias or t_name
         else:
             has_subquery = True
@@ -3546,7 +3604,24 @@ def inline_plain_views(
     except sqlglot.errors.SqlglotError:
         return select_sql, ()
 
-    cur_schema_low = current_schema.lower() if current_schema else None
+    if dialect == Dialect.POSTGRES:
+        _truncate_pg_ast_identifiers(root_ast)
+        # Normalize plain-view map keys to PG's 63-byte catalog limit as well.
+        norm_pv: Dict[str, Tuple[str, str]] = {}
+        for k, val in pv_map.items():
+            if "." in k:
+                s_part, v_part = k.split(".", 1)
+                nk = f"{_pg_truncate_ident(s_part)}.{_pg_truncate_ident(v_part)}"
+            else:
+                nk = _pg_truncate_ident(k)
+            norm_pv.setdefault(nk, val)
+        pv_map = norm_pv
+
+    cur_schema_low = (
+        (_pg_truncate_ident(current_schema) if dialect == Dialect.POSTGRES else current_schema).lower()
+        if current_schema
+        else None
+    )
 
     def _needs_ident_quote(name: str) -> bool:
         # `name` is a raw (unquoted) identifier: anything but a bare ASCII word,
@@ -3672,6 +3747,8 @@ def inline_plain_views(
             ast = parse_sql_ast(cleaned, dialect=dialect).copy()
         except sqlglot.errors.SqlglotError as exc:
             raise ValueError(f"Unable to parse plain SQL view {view_name!r}: {def_sql!r}") from exc
+        if dialect == Dialect.POSTGRES:
+            _truncate_pg_ast_identifiers(ast)
         view_cols: List[str] = []
         if isinstance(ast, sqlglot_exp.Create) and (ast.kind or "").upper() == "VIEW":
             if _is_materialized_view_create(ast):
@@ -3756,6 +3833,10 @@ def inline_plain_views(
             tbl_db = (node.db or "").strip()
             tbl_cat = (node.catalog or "").strip()
             t_low = (node.name or "").lower()
+            if dialect == Dialect.POSTGRES and t_low and t_low not in pv_map:
+                t_trunc = _pg_truncate_ident(node.name or "").lower()
+                if t_trunc in pv_map or (tbl_db and f"{tbl_db.lower()}.{t_trunc}" in pv_map):
+                    t_low = t_trunc
             matched_entry: Optional[Tuple[str, str]] = None
             stack_key = t_low
             if not tbl_cat and t_low and (tbl_db or t_low not in scope_ctes):
@@ -3863,6 +3944,8 @@ def _parse_single_create_view_stmt(
     sg_d = _sqlglot_dialect(dialect)
     as_tok = _find_top_level_token(clean, (SQLGlotTokenType.ALIAS,), dialect=dialect)
     raw_select = clean[as_tok.end + 1 :].strip() if as_tok is not None else query_ast.sql(sg_d).strip()
+    if dialect == Dialect.POSTGRES and _truncate_pg_ast_identifiers(query_ast):
+        raw_select = _truncate_pg_identifier_tokens(raw_select)
 
     original_select: Optional[str] = None
     ref_plain_views: Tuple[Tuple[str, str], ...] = ()
