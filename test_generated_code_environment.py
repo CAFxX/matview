@@ -1908,3 +1908,182 @@ def test_mysql_db_qualified_columns_match_live_view_and_refuse_shadowed(my: _My)
     conn.commit()
     _run(my.admin, "INSERT INTO t VALUES (6, 30, 4)")
     _assert_live(my.admin, "v_dq_remedy", remedy_body)
+
+
+class TestMysqlTimestampTimezoneRefusalOffline(unittest.TestCase):
+    """SEM-F6: MySQL/MariaDB TIMESTAMP conversions and session-time_zone-dependent
+    functions (DATE(ts), HOUR(ts), CAST(ts AS CHAR), CONVERT_TZ(ts, ...),
+    FROM_UNIXTIME(...), UNIX_TIMESTAMP(dt), ts > '...', UNION mixing TIMESTAMP/DATETIME,
+    etc.) must be refused with UnsupportedMaterializedViewError and a remedy, while
+    timezone-independent TIMESTAMP uses (raw projection, GROUP BY ts, MIN/MAX(ts),
+    UNIX_TIMESTAMP(ts), ts = ts2) remain allowed."""
+
+    def test_refuses_tz_dependent_and_allows_tz_independent_timestamp_views(self) -> None:
+        schema = (
+            "CREATE TABLE t ("
+            "  id INT PRIMARY KEY,"
+            "  ts TIMESTAMP NOT NULL,"
+            "  ts2 TIMESTAMP NULL,"
+            "  dt DATETIME NOT NULL,"
+            "  epoch_s BIGINT NOT NULL"
+            ");"
+            "CREATE TABLE u ("
+            "  id INT PRIMARY KEY,"
+            "  ts DATETIME NOT NULL"
+            ");"
+        )
+        refused = (
+            "CREATE VIEW v_date AS SELECT id, DATE(ts) AS d FROM t;",
+            "CREATE VIEW v_hour AS SELECT id, HOUR(ts) AS h FROM t;",
+            "CREATE VIEW v_fmt AS SELECT id, DATE_FORMAT(ts, '%Y-%m-%d') AS s FROM t;",
+            "CREATE VIEW v_cast AS SELECT id, CAST(ts AS CHAR) AS s FROM t;",
+            "CREATE VIEW v_conv AS SELECT id, CONVERT_TZ(ts, '+00:00', '+02:00') AS c FROM t;",
+            "CREATE VIEW v_where_lit AS SELECT id, ts FROM t WHERE ts > '2026-06-16 00:00:00';",
+            "CREATE VIEW v_where_dt AS SELECT id, ts FROM t WHERE ts = dt;",
+            "CREATE VIEW v_gb_date AS SELECT DATE(ts) AS d, COUNT(*) AS c FROM t GROUP BY DATE(ts);",
+            "CREATE VIEW v_from_unix AS SELECT id, FROM_UNIXTIME(epoch_s) AS f FROM t;",
+            "CREATE VIEW v_unix_dt AS SELECT id, UNIX_TIMESTAMP(dt) AS u FROM t;",
+            "CREATE VIEW v_unix_lit AS SELECT id, UNIX_TIMESTAMP('2026-06-15 00:00:00') AS u FROM t;",
+            "CREATE VIEW v_coal_mix AS SELECT id, COALESCE(ts2, dt) AS x FROM t;",
+            "CREATE VIEW v_union_mix AS SELECT id, ts AS x FROM t UNION ALL SELECT id, dt AS x FROM t;",
+            "CREATE VIEW v_cte_date AS WITH c AS (SELECT id, ts FROM t) SELECT id, DATE(ts) AS d FROM c;",
+            "CREATE VIEW v_cte_sub AS WITH c AS (SELECT id, ts FROM t) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM c WHERE DATE(c.ts) = '2026-06-15');",
+            "CREATE VIEW v_cte_cols AS WITH c(a, b) AS (SELECT id, ts FROM t) SELECT a, DATE(b) AS d FROM c;",
+            "CREATE VIEW v_sub_cols AS SELECT a, DATE(b) AS d FROM (SELECT id, ts FROM t) AS q(a, b);",
+            "CREATE VIEW v_rec_cte AS WITH RECURSIVE c AS (SELECT id, ts FROM t UNION ALL SELECT c.id, t2.ts FROM c JOIN t AS t2 ON c.id = t2.id WHERE DATE(c.ts) = '2026-06-15') SELECT id, ts FROM c;",
+            "CREATE VIEW v_paren_join AS SELECT t.id, DATE(t.ts) AS d FROM (t JOIN u ON t.id = u.id);",
+            "CREATE VIEW v_lat AS SELECT t.id, q.d FROM t JOIN LATERAL (SELECT DATE(t.ts) AS d) q ON TRUE;",
+            "CREATE VIEW v_setop_ord AS SELECT id, ts FROM t UNION ALL SELECT id, ts2 FROM t ORDER BY DATE(ts);",
+            "CREATE VIEW v_named_win AS SELECT id, ROW_NUMBER() OVER w AS rn FROM t WINDOW w AS (PARTITION BY DATE(ts));",
+            "CREATE VIEW v_range_iv AS SELECT id, COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS c FROM t;",
+            "CREATE VIEW v_using_mix AS SELECT u.id FROM u JOIN t USING (ts);",
+            "CREATE VIEW v_nat_mix AS SELECT u.id FROM u NATURAL JOIN t;",
+            "CREATE VIEW v_row_cmp AS SELECT id FROM t WHERE (id, dt) = (SELECT id, ts FROM t LIMIT 1);",
+            "CREATE VIEW v_row_in AS SELECT id FROM t WHERE (id, dt) IN (SELECT id, ts FROM t);",
+            "CREATE VIEW v_sysvar AS SELECT id, CONVERT_TZ(dt, @@time_zone, '+00:00') AS c FROM t;",
+            "CREATE VIEW v_sub_cast AS SELECT id, CAST(q.ts AS CHAR) AS s FROM (SELECT id, ts FROM t) AS q;",
+            "CREATE VIEW v_arith AS SELECT id, ts + 0 AS n FROM t;",
+        )
+        for d in (Dialect.MYSQL, "mariadb:11.8"):
+            for bad_sql in refused:
+                try:
+                    generate_materialized_view(schema, bad_sql, dialect=d, ignore_limitations=True)
+                except UnsupportedMaterializedViewError as exc:
+                    self.assertIn("time_zone", str(exc))
+                    self.assertIn("Remedy", str(exc))
+                except Exception as exc:
+                    self.fail(f"Expected UnsupportedMaterializedViewError for {bad_sql!r} on {d}, got {type(exc).__name__}: {exc}")
+                else:
+                    self.fail(f"Expected UnsupportedMaterializedViewError for {bad_sql!r} on {d}")
+
+        # Timezone-independent TIMESTAMP uses and DATETIME expressions must succeed.
+        allowed = (
+            "CREATE VIEW v_raw AS SELECT id, ts FROM t;",
+            "CREATE VIEW v_gb_ts AS SELECT ts, COUNT(*) AS c FROM t GROUP BY ts;",
+            "CREATE VIEW v_agg_ts AS SELECT id, MIN(ts) AS lo, MAX(ts) AS hi FROM t GROUP BY id;",
+            "CREATE VIEW v_unix_ts AS SELECT id, UNIX_TIMESTAMP(ts) AS u FROM t;",
+            "CREATE VIEW v_unix_null AS SELECT id, UNIX_TIMESTAMP(NULL) AS u FROM t;",
+            "CREATE VIEW v_cmp_ts AS SELECT id, ts FROM t WHERE ts2 IS NOT NULL AND ts >= ts2;",
+            "CREATE VIEW v_coal_ts AS SELECT id, COALESCE(ts2, ts) AS eff FROM t;",
+            "CREATE VIEW v_union_null AS SELECT id, NULL AS x FROM t UNION ALL SELECT id, ts AS x FROM t;",
+            "CREATE VIEW v_any_ts AS SELECT id, ts FROM t WHERE ts = ANY (SELECT ts2 FROM t);",
+            "CREATE VIEW v_row_ok AS SELECT id FROM t WHERE (id, ts) = (id, ts2);",
+            "CREATE VIEW v_cte_unix AS WITH c(a, b) AS (SELECT id, ts FROM t) SELECT a, UNIX_TIMESTAMP(b) AS u FROM c;",
+            "CREATE VIEW v_remedy_where AS SELECT id, UNIX_TIMESTAMP(ts) AS u FROM t WHERE UNIX_TIMESTAMP(ts) > 1700000000;",
+            "CREATE VIEW v_remedy_date AS SELECT id, DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND) AS d FROM t;",
+            "CREATE VIEW v_dt_date AS SELECT id, DATE(dt) AS d, HOUR(dt) AS h FROM t;",
+        )
+        for d in (Dialect.MYSQL, "mariadb:11.8"):
+            for good_sql in allowed:
+                try:
+                    plan = generate_materialized_view(schema, good_sql, dialect=d, ignore_limitations=True)
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"Unexpected refusal for {good_sql!r} on {d}: {exc}")
+                self.assertTrue(plan.backing_table_ddl)
+
+        # Fail closed if SQL parsing raises SqlglotError inside the timezone guard.
+        from unittest import mock
+        import sqlglot.errors
+
+        with mock.patch("matview.dialects.mysql.parse_sql_ast", side_effect=sqlglot.errors.ParseError("boom")):
+            with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                generate_materialized_view(
+                    schema,
+                    "CREATE VIEW v_parse_fail AS SELECT id, ts FROM t;",
+                    dialect=Dialect.MYSQL,
+                    ignore_limitations=True,
+                )
+            self.assertIn("time_zone", str(ctx.exception))
+
+
+@needs_my
+def test_mysql_timestamp_timezone_refusal_and_exact_cross_tz_maintenance(my: _My) -> None:
+    """Native MySQL/MariaDB: session-time_zone-dependent TIMESTAMP conversions are
+    refused, while raw TIMESTAMP projection and GROUP BY ts stay exact when writers
+    and readers use different session time_zone values."""
+    conn = my.connect()
+    try:
+        _run(my.admin, "DROP TABLE IF EXISTS mv_tz_t")
+        _run(my.admin, "CREATE TABLE mv_tz_t (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, dt DATETIME NOT NULL)")
+        _run(my.admin, "SET time_zone = '+00:00'")
+        _run(my.admin, "INSERT INTO mv_tz_t VALUES (1, '2026-06-15 23:30:00', '2026-06-15 23:30:00')")
+
+        # Session-time_zone-dependent views are refused at registration with concrete remedies.
+        for bad_name, bad_body, expected_remedy in (
+            ("v_tz_date", "SELECT id, DATE(ts) AS d FROM mv_tz_t", "DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND)"),
+            ("v_tz_where", "SELECT id, ts FROM mv_tz_t WHERE ts > '2026-06-16 00:00:00'", "UNIX_TIMESTAMP(ts) > N"),
+            ("v_tz_from_unix", "SELECT id, FROM_UNIXTIME(1781566200) AS f FROM mv_tz_t", "FROM_UNIXTIME"),
+            ("v_tz_unix_dt", "SELECT id, UNIX_TIMESTAMP(dt) AS u FROM mv_tz_t", "UNIX_TIMESTAMP(ts)"),
+        ):
+            with pytest.raises(UnsupportedMaterializedViewError) as exc_info:
+                my.register(conn, bad_name, bad_body)
+            assert "time_zone" in str(exc_info.value)
+            assert expected_remedy in str(exc_info.value)
+            conn.rollback()
+
+        # Verify the documented remedies register and stay exact across both fixed
+        # offsets and a DST timezone (Europe/Berlin).
+        remedy_where_sql = "SELECT id, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t WHERE UNIX_TIMESTAMP(ts) > 1781560000"
+        remedy_date_sql = "SELECT id, DATE(TIMESTAMP('1970-01-01') + INTERVAL UNIX_TIMESTAMP(ts) SECOND) AS utc_day FROM mv_tz_t"
+        my.register(conn, "v_tz_remedy_where", remedy_where_sql)
+        conn.commit()
+        my.register(conn, "v_tz_remedy_date", remedy_date_sql)
+        conn.commit()
+
+        # Timezone-independent raw TIMESTAMP views register and remain exact across differing timezones.
+        my.register(conn, "v_tz_raw", "SELECT id, ts, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t")
+        conn.commit()
+        my.register(conn, "v_tz_gb", "SELECT ts, COUNT(*) AS c, MIN(ts) AS lo, MAX(ts) AS hi FROM mv_tz_t GROUP BY ts")
+        conn.commit()
+
+        # Writer in +05:00 inserts the SAME UTC instant as row 1 plus a distinct instant,
+        # then updates and deletes across time zones.
+        _run(my.admin, "SET time_zone = '+05:00'")
+        _run(my.admin, "INSERT INTO mv_tz_t VALUES (2, '2026-06-16 04:30:00', '2026-06-16 04:30:00')")
+        _run(my.admin, "INSERT INTO mv_tz_t VALUES (3, '2026-06-16 05:00:00', '2026-06-16 05:00:00')")
+        _run(my.admin, "UPDATE mv_tz_t SET ts = '2026-06-16 04:30:00' WHERE id = 3")
+        _run(my.admin, "DELETE FROM mv_tz_t WHERE id = 2")
+
+        # Also exercise a DST timezone (Europe/Berlin) across summer/winter instants
+        # when named timezones are loaded on the server.
+        dst_loaded = False
+        try:
+            _run(my.admin, "SET time_zone = 'Europe/Berlin'")
+            dst_loaded = True
+        except Exception:
+            dst_loaded = False
+        if dst_loaded:
+            _run(my.admin, "INSERT INTO mv_tz_t VALUES (4, '2026-07-01 01:30:00', '2026-07-01 01:30:00')")
+            _run(my.admin, "INSERT INTO mv_tz_t VALUES (5, '2026-12-15 00:30:00', '2026-12-15 00:30:00')")
+
+        # Reader in -04:00 (and Europe/Berlin if loaded) sees exact match with the live view.
+        check_zones = ["-04:00", *(["Europe/Berlin"] if dst_loaded else [])]
+        for rz in check_zones:
+            _run(my.admin, f"SET time_zone = '{rz}'")
+            _assert_live(my.admin, "v_tz_remedy_where", remedy_where_sql)
+            _assert_live(my.admin, "v_tz_remedy_date", remedy_date_sql)
+            _assert_live(my.admin, "v_tz_raw", "SELECT id, ts, UNIX_TIMESTAMP(ts) AS epoch_s FROM mv_tz_t")
+            _assert_live(my.admin, "v_tz_gb", "SELECT ts, COUNT(*) AS c, MIN(ts) AS lo, MAX(ts) AS hi FROM mv_tz_t GROUP BY ts")
+    finally:
+        _run(my.admin, "SET time_zone = '+00:00'")
+        _run(my.admin, "DROP TABLE IF EXISTS mv_tz_t")
