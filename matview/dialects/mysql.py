@@ -432,8 +432,20 @@ def _locate_left_sides(
     return spans
 
 
-def guard_mysql_quantified_comparisons(sql: str) -> str:
-    """Keep MySQL's answer to ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a WHERE or JOIN .. ON
+def _in_membership_subquery(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` stands inside the subquery of an ``IN`` (or ``= ANY``) predicate."""
+    child, parent = node, node.parent
+    while parent is not None:
+        if isinstance(parent, sqlglot_exp.In) and child is parent.args.get("query"):
+            return True
+        if isinstance(parent, sqlglot_exp.EQ) and child is parent.expression and isinstance(child, sqlglot_exp.Any):
+            return True
+        child, parent = parent, parent.parent
+    return False
+
+
+def guard_mysql_quantified_comparisons(sql: str, mariadb: bool = False) -> str:
+    """Keep the MySQL or MariaDB answer to ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a WHERE or JOIN .. ON
     condition fresh when the comparison may be constant for the rows the query scans.
 
     MySQL 8.4 rewrites such a comparison into a ``MAX``/``MIN`` comparison. When its left side is a
@@ -445,6 +457,10 @@ def guard_mysql_quantified_comparisons(sql: str) -> str:
     stale for these left sides (and for const tables this analysis cannot see, see TODO.md), and never
     for a literal, an uncorrelated scalar subquery, a column of a scanned table, nor in a HAVING,
     select list, GROUP BY or ORDER BY.
+
+    MariaDB 11.8 goes stale the same way only inside an ``IN`` subquery (``< ALL`` and the like over a
+    table read by its primary key), and the wrapper makes it stale elsewhere (two nested ``ALL`` over a
+    derived constant): ``mariadb`` guards the comparisons inside ``IN`` subqueries only.
 
     The guard makes such a left side non-constant: ``lhs`` becomes ``IF(RAND() < 0, NULL, lhs)`` (the
     condition is never true, so value and type stay; checked over every pair of column types). The
@@ -469,6 +485,8 @@ def guard_mysql_quantified_comparisons(sql: str) -> str:
     for node in root.walk():
         # A row left side is not rewritten by the server into a MIN/MAX comparison.
         if not (_is_ordering_quantified(node) and _stands_in_condition(node)) or isinstance(node.this, sqlglot_exp.Tuple):
+            continue
+        if mariadb and not _in_membership_subquery(node):
             continue
         varies, bound = sources.classify(node.this) if sources is not None else (False, True)
         if bound and not varies:
