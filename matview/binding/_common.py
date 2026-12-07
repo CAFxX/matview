@@ -13,6 +13,7 @@ from matview.binding import BindFailure, CannotBind
 from matview.connectivity import dbapi_connection_layers, dbapi_transaction_state
 
 BIND_OBJECT_PREFIX = "__matview_bind_"
+_TOKEN_BYTES = 8
 
 _SQLGLOT_DIALECT = {"sqlite": "sqlite", "postgres": "postgres", "mysql": "mysql", "mariadb": "mysql"}
 
@@ -80,9 +81,22 @@ def single_statement_body(text: str, engine: str) -> Union[str, CannotBind]:
 
 def bind_object_name(server_time: Optional[int] = None) -> str:
     """A fresh bind-object name. MySQL/MariaDB embed the server's UNIX time
-    of creation (``<prefix><time>_<random>``) so orphans can be aged."""
+    of creation (``<prefix><time>_<random>``) so leftovers can be aged."""
     stamp = "" if server_time is None else f"{server_time}_"
-    return f"{BIND_OBJECT_PREFIX}{stamp}{secrets.token_hex(8)}"
+    return f"{BIND_OBJECT_PREFIX}{stamp}{secrets.token_hex(_TOKEN_BYTES)}"
+
+
+def bind_object_time(name: str) -> Optional[int]:
+    """The time embedded in a name of exactly the shape ``bind_object_name``
+    generates with a server time, else None."""
+    if not name.startswith(BIND_OBJECT_PREFIX):
+        return None
+    stamp, _, token = name[len(BIND_OBJECT_PREFIX):].partition("_")
+    if not (stamp.isascii() and stamp.isdigit()):
+        return None
+    if len(token) != 2 * _TOKEN_BYTES or not set(token) <= set("0123456789abcdef"):
+        return None
+    return int(stamp)
 
 
 def close_quietly(conn: Any) -> None:

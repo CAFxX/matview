@@ -299,6 +299,7 @@ jobs:
           POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
           MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
           SQLITE_COMPAT_ENGINE: ${{ matrix.sqlite-engine || '' }}
+          MATVIEW_BINDING_SHADOW_FULL: "1"
         run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
       - name: Save recorded task durations
         if: always()

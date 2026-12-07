@@ -57,9 +57,9 @@ __all__ = [
     "capture_session",
 ]
 
-# A MySQL/MariaDB bind view older than this is an orphan of a crashed client:
-# every statement of a bind runs under lock_wait_timeout/max_execution_time
-# bounds far below it.
+# A MySQL/MariaDB bind view older than this is a leftover of a crashed client
+# and is reported: every statement of a bind runs under lock_wait_timeout and a
+# statement time limit far below it.
 STALE_BIND_VIEW_SECONDS = 3600
 
 
@@ -77,6 +77,7 @@ class BindFailure(str, enum.Enum):
     SESSION_DEPENDENT = "session_dependent"  # needs state private to the caller's session
     TIMEOUT = "timeout"  # lock wait or statement timeout while binding
     CATALOG_INCOMPLETE = "catalog_incomplete"  # the engine did not report something required
+    UNSTORABLE_TYPE = "unstorable_type"  # an output column has a type no table column can have
     CLEANUP_FAILED = "cleanup_failed"  # the bind object could not be dropped
 
 
@@ -93,13 +94,20 @@ class CannotBind:
 class OutputColumn:
     """One output column, in the engine's own type vocabulary.
 
-    ``native_type`` is ``format_type()`` on PostgreSQL, ``COLUMN_TYPE`` on
-    MySQL/MariaDB and the declared type on SQLite (empty for an expression,
-    which has no declared type and so no affinity). ``collation`` is the
-    engine's collation name for a collatable column (PostgreSQL ``default``
-    means the database default), None where the column is not collatable or
-    the engine does not report it (SQLite). ``nullable`` is None where the
-    engine does not report it (PostgreSQL and SQLite views)."""
+    ``native_type`` is the type a table column stores the values in:
+    ``format_type()`` on PostgreSQL, with a domain unwrapped to its base type (a
+    NOT NULL domain would reject the NULLs an outer join produces),
+    ``COLUMN_TYPE`` on MySQL/MariaDB and the declared type on SQLite (empty for
+    an expression, which has no declared type and so no affinity).
+
+    ``collation`` is the engine's collation name for a collatable column, None
+    where the column is not collatable. PostgreSQL: ``default`` means the
+    database default; other names are quoted, and schema-qualified outside
+    ``pg_catalog``. SQLite: ``BINARY``, ``NOCASE`` or ``RTRIM``; ``BINARY`` also
+    stands for an expression with no collation of its own.
+
+    ``nullable`` is None where the engine does not report it (PostgreSQL and
+    SQLite views)."""
 
     name: str
     native_type: str
@@ -138,7 +146,7 @@ class ColumnRead:
 @dataclass(frozen=True, order=True)
 class FunctionRef:
     """A non-built-in function the engine recorded as a dependency (PostgreSQL
-    ``pg_depend``, MySQL ``VIEW_ROUTINE_USAGE``) or every function call
+    ``pg_depend``, MySQL ``VIEW_ROUTINE_USAGE``, MariaDB the canonical text) or every function call
     (SQLite authorizer). ``volatility`` is ``immutable``/``stable``/``volatile``
     (SQLite: ``deterministic``/``volatile``) or None when not reported."""
 
@@ -155,16 +163,23 @@ class BoundView:
     canonical_sql: str
     outputs: Tuple[OutputColumn, ...]
     relations: Tuple[RelationRef, ...]
+    # False when the definition may read relations that ``relations`` and
+    # ``base_reads`` do not list (a user function's body, inheritance
+    # children): the set must not be used to decide what to watch.
+    relations_complete: bool
     base_reads: Tuple[ColumnRead, ...]
-    # False when the engine reports only table-level reads for some relation
-    # (the canonical text could not be analysed): treat every column of
-    # ``base_tables`` as read.
+    # False when the columns read of some relation are not known (a whole-row
+    # reference, text that could not be analysed, or incomplete relations):
+    # treat every column of ``base_tables`` as read.
     column_reads_complete: bool
     functions: Tuple[FunctionRef, ...]
     settings: Tuple[Tuple[str, str], ...]
     # Assumptions the engine could not verify for this bind (for example MySQL
     # temporary tables of the caller's session, which no catalog lists).
     caveats: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        assert self.relations_complete or not self.column_reads_complete, "columns of unlisted relations are unknown"
 
     @property
     def output_names(self) -> Tuple[str, ...]:

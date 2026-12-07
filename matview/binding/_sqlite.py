@@ -4,7 +4,7 @@ The caller's connection is only read: its main schema (tables and views) is
 replayed into a private in-memory database, where the definition becomes a
 TEMP view. SQLite stores view text verbatim, so the canonical text is the
 definition as written. Output names and declared types come from
-``PRAGMA table_xinfo``; reads from the authorizer callback while the view is
+``PRAGMA table_xinfo``, collations from compound-SELECT probes; reads from the authorizer callback while the view is
 prepared (``SQLITE_READ`` per table and column, ``SQLITE_FUNCTION``), plus the
 tables the program opens (``EXPLAIN`` ``OpenRead``) for a relation read with no
 column. The authorizer does not report USING/NATURAL join columns; those are
@@ -36,6 +36,10 @@ _SQLITE_READ = 20
 _SQLITE_FUNCTION = 31
 _SQLITE_OK = 0
 _SQLITE_DETERMINISTIC = 0x800
+
+# Literal pairs that are duplicates under exactly one built-in collation.
+_COLLATION_PROBES = (("NOCASE", "a", "A"), ("RTRIM", "a", "a "))
+_BUILTIN_COLLATIONS = frozenset({"binary", "nocase", "rtrim"})
 
 _SESSION_ERRORS = ("no such collation", "no such module", "unknown database")
 _NO_SUCH_FUNCTION = "no such function: "
@@ -195,10 +199,6 @@ def _opened_tables(conn: Any, name: str) -> Set[str]:
 
 
 def _read_back(conn: Any, session: RegistrationSession, name: str, body: str) -> Union[BoundView, CannotBind]:
-    outputs = tuple(
-        OutputColumn(name=str(r[1]), native_type=str(r[2] or ""), collation=None, nullable=None)
-        for r in _rows(conn, f"PRAGMA temp.table_xinfo({_quote(name)})")
-    )
     kinds = {str(r[0]).lower(): (str(r[0]), str(r[1]), r[2]) for r in _rows(
         conn, "SELECT name, type, sql FROM main.sqlite_schema WHERE type IN ('table', 'view')")}
     raw_reads, calls = _authorized_reads(conn, name)
@@ -223,6 +223,22 @@ def _read_back(conn: Any, session: RegistrationSession, name: str, body: str) ->
             f"the registering connection has temp objects named {', '.join(shadowed)}, which its own reads of "
             "the definition would resolve to",
         )
+    foreign: Set[str] = set()
+    for text in [body] + [str(kinds[r.name.lower()][2]) for r in relations]:
+        named = _text_deps.collation_names(text, "sqlite")
+        if named is None:
+            return CannotBind(BindFailure.CATALOG_INCOMPLETE, "the collations named by the schema cannot be determined")
+        foreign |= named - _BUILTIN_COLLATIONS
+    if foreign:
+        return CannotBind(
+            BindFailure.SESSION_DEPENDENT,
+            f"the output collations cannot be determined under application collations ({', '.join(sorted(foreign))})",
+        )
+    outputs = tuple(
+        OutputColumn(name=str(r[1]), native_type=str(r[2] or ""), collation=_collation(conn, name, str(r[1])),
+                     nullable=None)
+        for r in _rows(conn, f"PRAGMA temp.table_xinfo({_quote(name)})")
+    )
     texts = [body] + [str(kinds[r.name.lower()][2]) for r in relations if r.kind == "view"]
     caveats: Tuple[str, ...] = ()
     complete = True
@@ -247,12 +263,29 @@ def _read_back(conn: Any, session: RegistrationSession, name: str, body: str) ->
         canonical_sql=body,
         outputs=outputs,
         relations=tuple(sorted(relations)),
+        relations_complete=True,
         base_reads=reads,
         column_reads_complete=complete,
         functions=_functions(conn, calls),
         settings=(),
         caveats=caveats,
     )
+
+
+def _collation(conn: Any, view: str, column: str) -> str:
+    """The collation the engine compares the view's column with. In a compound
+    SELECT the leftmost column's collation decides which rows are duplicates,
+    also when that arm returns no row."""
+    for collation, left, right in _COLLATION_PROBES:
+        distinct = _rows(
+            conn,
+            f"SELECT count(*) FROM (SELECT v.{_quote(column)} FROM temp.{_quote(view)} AS v WHERE 0 "
+            "UNION SELECT ? UNION SELECT ?)",
+            (left, right),
+        )[0][0]
+        if distinct == 1:
+            return collation
+    return "BINARY"
 
 
 def _add_join_columns(conn: Any, tables_read: Dict[str, Set[Optional[str]]], joins: _text_deps.JoinColumns) -> None:

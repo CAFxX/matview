@@ -1,10 +1,15 @@
 """PostgreSQL binder: a TEMP view inside an owned transaction that is always
 rolled back; canonical text from ``pg_get_viewdef`` under an empty
 ``search_path``; reads from ``pg_depend`` through ``pg_rewrite``; output types
-from ``pg_attribute``."""
+from ``pg_attribute``.
+
+``pg_depend`` does not tell a whole-row reference from naming the relation, and
+lists neither inheritance children nor what a function body reads: those mark
+the dependencies incomplete."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from matview.binding import (
@@ -45,6 +50,11 @@ _RELKIND = {
 }
 
 _VOLATILITY = {"i": "immutable", "s": "stable", "v": "volatile"}
+
+_CAVEAT_WHOLE_ROW = "a whole-row reference: which columns it reads is not reported"
+_CAVEAT_INHERITANCE = "a table with inheritance children is read: the children are not listed"
+_CAVEAT_FUNCTIONS = "a user function is called: relations its body reads are not listed"
+_PSEUDO_TYPE_REMEDY = "cast the expression to a named composite type or to TEXT"
 
 # Nested views are followed at most this deep (PostgreSQL itself has no limit;
 # a deeper chain is reported as incomplete rather than walked without bound).
@@ -103,6 +113,8 @@ def _classify(exc: BaseException) -> BindFailure:
         return BindFailure.READ_ONLY
     if code in ("55P03", "57014", "40P01"):
         return BindFailure.TIMEOUT
+    if code == "42P16" and "pseudo-type" in str(exc).lower():
+        return BindFailure.UNSTORABLE_TYPE
     if code.startswith("08") or not code:
         return BindFailure.CONNECTION
     return BindFailure.REJECTED
@@ -120,7 +132,9 @@ def bind(conn: Any, session: RegistrationSession, body: str) -> Union[BoundView,
         finally:
             cur.close()
     except Exception as exc:  # every engine error becomes an explicit outcome
-        return CannotBind(_classify(exc), _common.message(exc))
+        reason = _classify(exc)
+        remedy = f"; {_PSEUDO_TYPE_REMEDY}" if reason == BindFailure.UNSTORABLE_TYPE else ""
+        return CannotBind(reason, _common.message(exc) + remedy)
     finally:
         try:
             conn.rollback()
@@ -147,27 +161,16 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
     # one statement): binding it as written is the point.
     cur.execute(f'CREATE TEMP VIEW pg_temp."{name}" AS {body}')
     oid = _rows(cur, "SELECT %s::regclass::oid", (f'pg_temp."{name}"',))[0][0]
-    outputs = tuple(
-        OutputColumn(name=str(att), native_type=str(typ), collation=None if coll is None else str(coll),
-                     nullable=None)
-        for att, typ, coll in _rows(
-            cur,
-            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), "
-            "CASE WHEN a.attcollation = 0 THEN NULL "
-            "WHEN a.attcollation = 'pg_catalog.default'::regcollation THEN 'default' "
-            "ELSE a.attcollation::regcollation::text END "
-            "FROM pg_attribute a WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
-            (oid,),
-        )
-    )
-    relations, reads, functions, complete = _dependencies(cur, oid)
+    outputs = _outputs(cur, oid)
+    if isinstance(outputs, CannotBind):
+        return outputs
+    deps = _dependencies(cur, oid)
     # Under an empty search_path the text qualifies every relation (and any
     # function or operator outside pg_catalog).
     canonical = str(_rows(cur, "SELECT set_config('search_path', '', true), pg_get_viewdef(%s::oid, false)",
                           (oid,))[0][1])
-    caveats: Tuple[str, ...] = ()
     shadowed = sorted(
-        r.name for r in relations if session.temp_relations and r.name.lower() in session.temp_relations
+        r.name for r in deps.relations if session.temp_relations and r.name.lower() in session.temp_relations
     )
     if shadowed:
         return CannotBind(
@@ -180,32 +183,81 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
         server_version=session.server_version,
         canonical_sql=canonical,
         outputs=outputs,
-        relations=relations,
-        base_reads=reads,
-        column_reads_complete=complete,
-        functions=functions,
+        relations=deps.relations,
+        relations_complete=deps.relations_complete,
+        base_reads=deps.reads,
+        column_reads_complete=deps.columns_complete,
+        functions=deps.functions,
         settings=session.settings,
-        caveats=caveats,
+        caveats=deps.caveats,
     )
 
 
+# A domain chain is followed to its base type; the collation stays the column's.
+_OUTPUTS_SQL = (
+    "WITH RECURSIVE d(attnum, attname, typid, typmod, coll) AS ("
+    "SELECT a.attnum, a.attname, a.atttypid, a.atttypmod, a.attcollation FROM pg_attribute a "
+    "WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped "
+    "UNION ALL "
+    "SELECT d.attnum, d.attname, t.typbasetype, t.typtypmod, d.coll "
+    "FROM d JOIN pg_type t ON t.oid = d.typid WHERE t.typtype = 'd') "
+    "SELECT d.attname, format_type(d.typid, d.typmod), "
+    "CASE WHEN d.coll = 0 THEN NULL "
+    "WHEN d.coll = 'pg_catalog.default'::regcollation THEN 'default' "
+    "WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname) "
+    "ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END, "
+    "bt.typtype = 'p' OR COALESCE(et.typtype = 'p', false) "
+    "FROM d JOIN pg_type bt ON bt.oid = d.typid "
+    "LEFT JOIN pg_type et ON et.oid = bt.typelem AND bt.typlen = -1 "
+    "LEFT JOIN pg_collation co ON co.oid = d.coll "
+    "LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace "
+    "WHERE bt.typtype <> 'd' ORDER BY d.attnum"
+)
+
+
+def _outputs(cur: Any, view_oid: int) -> Union[Tuple[OutputColumn, ...], CannotBind]:
+    outputs: List[OutputColumn] = []
+    for att, typ, coll, pseudo in _rows(cur, _OUTPUTS_SQL, (view_oid,)):
+        if pseudo:
+            return CannotBind(
+                BindFailure.UNSTORABLE_TYPE,
+                f"column {str(att)!r} has pseudo-type {typ}, which no table column can have; {_PSEUDO_TYPE_REMEDY}",
+            )
+        outputs.append(OutputColumn(name=str(att), native_type=str(typ),
+                                    collation=None if coll is None else str(coll), nullable=None))
+    return tuple(outputs)
+
+
+# ``:varattno 0`` in the rule's node tree is a whole-row Var.
 _DEPS_SQL = (
     "SELECT d.refclassid = 'pg_class'::regclass, d.refobjid, d.refobjsubid, n.nspname, c.relname, c.relkind, "
-    "a.attname, pn.nspname, p.proname, p.provolatile, p.proretset "
+    "a.attname, pn.nspname, p.proname, p.provolatile, p.proretset, "
+    "position(':varattno 0 ' IN r.ev_action::text) > 0, "
+    "c.relkind <> 'p' AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid) "
     "FROM pg_depend d JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
     "LEFT JOIN pg_class c ON d.refclassid = 'pg_class'::regclass AND c.oid = d.refobjid "
     "LEFT JOIN pg_namespace n ON n.oid = c.relnamespace "
     "LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 "
-    "LEFT JOIN pg_proc p ON d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid "
+    "LEFT JOIN pg_operator o ON d.refclassid = 'pg_operator'::regclass AND o.oid = d.refobjid "
+    "LEFT JOIN pg_proc p ON p.oid = CASE WHEN d.refclassid = 'pg_proc'::regclass THEN d.refobjid "
+    "ELSE o.oprcode::oid END "
     "LEFT JOIN pg_namespace pn ON pn.oid = p.pronamespace "
     "WHERE r.ev_class = %s AND d.refobjid <> %s "
-    "AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass)"
+    "AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_operator'::regclass)"
 )
 
 
-def _dependencies(
-    cur: Any, view_oid: int
-) -> Tuple[Tuple[RelationRef, ...], Tuple[ColumnRead, ...], Tuple[FunctionRef, ...], bool]:
+@dataclass(frozen=True)
+class _Dependencies:
+    relations: Tuple[RelationRef, ...]
+    reads: Tuple[ColumnRead, ...]
+    functions: Tuple[FunctionRef, ...]
+    relations_complete: bool
+    columns_complete: bool
+    caveats: Tuple[str, ...]
+
+
+def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
     """Relations, base-column reads and functions of the view, following
     nested views. A nested view's reads are attributed wholesale (every base
     column it reads): PostgreSQL records which of the nested view's output
@@ -213,23 +265,32 @@ def _dependencies(
     relations: Set[RelationRef] = set()
     reads: Set[ColumnRead] = set()
     functions: Set[FunctionRef] = set()
-    complete = True
+    # Why the relations (True) or only their columns (False) are incomplete.
+    gaps: Dict[str, bool] = {}
     seen: Set[int] = {view_oid}
     pending: List[Tuple[int, int]] = [(view_oid, 0)]
     while pending:
         oid, depth = pending.pop()
         if depth > _MAX_VIEW_DEPTH:
-            complete = False
+            gaps[f"views are nested more than {_MAX_VIEW_DEPTH} deep"] = True
             continue
         by_relation: Dict[int, Tuple[RelationRef, Set[Optional[str]]]] = {}
-        for is_rel, ref, sub, nsp, rel, kind, att, fnsp, fname, fvol, fset in _rows(cur, _DEPS_SQL, (oid, oid)):
+        for is_rel, ref, sub, nsp, rel, kind, att, fnsp, fname, fvol, fset, whole_row, children in _rows(
+            cur, _DEPS_SQL, (oid, oid)
+        ):
+            if whole_row:
+                gaps[_CAVEAT_WHOLE_ROW] = False
             if not is_rel:
                 if fname is not None:
                     functions.add(FunctionRef(schema=str(fnsp), name=str(fname),
                                               volatility=_VOLATILITY.get(str(fvol)), returns_set=bool(fset)))
+                    if str(fnsp) != "pg_catalog":
+                        gaps[_CAVEAT_FUNCTIONS] = True
                 continue
             if kind is None or str(kind) not in _RELKIND:
                 continue  # sequences, composite types, indexes: not row sources
+            if children:
+                gaps[_CAVEAT_INHERITANCE] = True
             relation = RelationRef(schema=str(nsp), name=str(rel), kind=_RELKIND[str(kind)])
             entry = by_relation.setdefault(int(ref), (relation, set()))
             entry[1].add(None if int(sub) == 0 or att is None else str(att))
@@ -243,10 +304,15 @@ def _dependencies(
             named = {c for c in columns if c is not None}
             for column in named or {None}:
                 reads.add(ColumnRead(schema=relation.schema, table=relation.name, column=column))
-    return tuple(sorted(relations)), tuple(sorted(reads, key=_read_key)), tuple(
-        sorted(functions, key=lambda f: (f.schema or "", f.name))), complete
+    return _Dependencies(
+        relations=tuple(sorted(relations)),
+        reads=tuple(sorted(reads, key=_read_key)),
+        functions=tuple(sorted(functions, key=lambda f: (f.schema or "", f.name))),
+        relations_complete=not any(gaps.values()),
+        columns_complete=not gaps,
+        caveats=tuple(sorted(gaps)),
+    )
 
 
 def _read_key(read: ColumnRead) -> Tuple[str, str, str]:
     return (read.schema, read.table, read.column or "")
-

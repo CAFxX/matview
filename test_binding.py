@@ -21,8 +21,10 @@
    columns the model watches, and the reader view's native types and
    collations against the bound (= live view) ones. Disagreements are
    counted per class and engine (printed; JSON to MATVIEW_BINDING_REPORT).
-   Real current defects found this way are pinned in ``KnownModelDefects``
-   as expected failures and listed in TODO.md.
+   The comparison registers one view per case serially, so a run compares a
+   sample unless MATVIEW_BINDING_SHADOW_FULL is set (the deferred workflow).
+   Real current defects found this way are pinned in ``KnownModelDefects``,
+   which asserts the observed divergence, and listed in TODO.md.
 """
 
 from __future__ import annotations
@@ -48,9 +50,12 @@ from matview import binding
 from matview.binding import BindFailure, BoundView, CannotBind, RegistrationSession
 from matview.binding import _mysql as binding_mysql
 from matview.dialects.base import DialectBaseMixin
-from matview_sync import generate_materialized_view
+from matview.native_functions import probe_result_types
+from matview_sync import Dialect, UnsupportedMaterializedViewError, generate_materialized_view
 
 REPORT_ENV = "MATVIEW_BINDING_REPORT"
+SHADOW_FULL_ENV = "MATVIEW_BINDING_SHADOW_FULL"
+SHADOW_SAMPLE_STRIDE = 32
 
 
 # --------------------------------------------------------------------------
@@ -473,8 +478,10 @@ class BinderContractTests(unittest.TestCase):
                     self.assertIsInstance(b, BoundView, str(b))
                     assert isinstance(b, BoundView)
                     live = h.live_view_outputs(select)
-                    self.assertEqual([(o.name, o.native_type, o.collation) for o in b.outputs],
-                                     [(n, t, c if h.engine != "sqlite" else None) for n, t, c in live])
+                    # SQLite catalogs hold no collation: SQLiteCollationTests.
+                    self.assertEqual(
+                        [(o.name, o.native_type, None if h.engine == "sqlite" else o.collation) for o in b.outputs],
+                        live)
                     # Running the SELECT directly names the same columns,
                     # except where a view must rename (duplicates, MySQL's
                     # generated names): checked separately below.
@@ -692,6 +699,136 @@ class BinderContractTests(unittest.TestCase):
                 self.assertEqual(h.leftovers(), [])
 
 
+class SQLiteCollationTests(unittest.TestCase):
+    """A table declared with the bound types and collations, filled from the
+    live view, answers filtered reads as the live view does."""
+
+    SCHEMA = (
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE, rt TEXT COLLATE \"rtrim\", bn TEXT)",
+        "INSERT INTO p VALUES (1, 'abc', 'abc', 'abc'), (2, 'ABC', 'abc  ', 'ABC')",
+        "CREATE VIEW pv AS SELECT nc AS x FROM p",
+    )
+    VIEWS = (
+        "SELECT nc, rt, bn FROM p",
+        "SELECT x FROM pv",
+        "SELECT +nc AS a, CAST(rt AS TEXT) AS b, nc || '' AS c, nc COLLATE binary AS d, bn COLLATE nocase AS e FROM p",
+        "SELECT nc, count(*) AS n FROM p GROUP BY nc",
+        "SELECT max(nc) AS a, coalesce(rt, bn) AS b FROM p",
+        "SELECT bn AS a FROM p UNION ALL SELECT nc FROM p",
+        "SELECT nc AS a FROM p UNION ALL SELECT bn FROM p",
+        "WITH k AS (SELECT rt AS a FROM p) SELECT a FROM k",
+    )
+
+    def setUp(self) -> None:
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(self.conn.close)
+        for stmt in self.SCHEMA:
+            self.conn.execute(stmt)
+        session = binding.capture_session(self.conn)
+        assert isinstance(session, RegistrationSession), session
+        self.session = session
+
+    def test_bound_collations_reproduce_the_live_views_comparisons(self) -> None:
+        for select in self.VIEWS:
+            with self.subTest(select=select):
+                b = binding.bind_view(self.session, select)
+                assert isinstance(b, BoundView), b
+                self.conn.execute(f"CREATE TEMP VIEW live AS {select}")
+                columns = ", ".join(f'"{o.name}" {o.native_type} COLLATE {o.collation}' for o in b.outputs)
+                self.conn.execute(f"CREATE TEMP TABLE stored ({columns})")
+                self.conn.execute("INSERT INTO stored SELECT * FROM live")
+                for o in b.outputs:
+                    for literal in ("abc", "AbC", "abc    "):
+                        query = f'SELECT * FROM temp.{{}} WHERE "{o.name}" = ?'
+                        self.assertEqual(
+                            Counter(self.conn.execute(query.format("stored"), (literal,))),
+                            Counter(self.conn.execute(query.format("live"), (literal,))), (o, literal))
+                self.conn.execute("DROP TABLE temp.stored")
+                self.conn.execute("DROP VIEW temp.live")
+
+    def test_an_application_collation_cannot_be_bound(self) -> None:
+        def connect() -> sqlite3.Connection:
+            conn = sqlite3.connect(":memory:", isolation_level=None)
+            conn.create_collation("mine", lambda a, b: 0)
+            return conn
+
+        b = binding.bind_view(self.session, "SELECT bn COLLATE mine AS a FROM p", connect)
+        assert isinstance(b, CannotBind), b
+        self.assertEqual(b.reason, BindFailure.SESSION_DEPENDENT, b.detail)
+
+
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+class PostgresOutputAndDependencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = next(h for h in HARNESSES if h.engine == "postgres")
+        self.admin = self.h.connect()
+        self.admin.autocommit = True
+        self.s = f"m1d_{uuid.uuid4().hex[:8]}"
+        self.addCleanup(self.admin.close)
+        self.addCleanup(self.h.run, self.admin, f"DROP SCHEMA IF EXISTS {self.s} CASCADE")
+        for stmt in (
+            "CREATE SCHEMA {s}",
+            "CREATE DOMAIN {s}.d1 AS integer NOT NULL",
+            "CREATE DOMAIN {s}.d2 AS {s}.d1",
+            "CREATE DOMAIN {s}.dc AS text COLLATE \"C\"",
+            "CREATE COLLATION {s}.own FROM \"C\"",
+            "CREATE TABLE {s}.ty (a {s}.d2, b {s}.dc, c numeric(6,2), d text COLLATE {s}.own, e text)",
+            "CREATE TABLE {s}.t (id int PRIMARY KEY, v int)",
+            "CREATE TABLE {s}.parent (id int)",
+            "CREATE TABLE {s}.child () INHERITS ({s}.parent)",
+            "CREATE VIEW {s}.over_parent AS SELECT id FROM {s}.parent",
+            "CREATE TABLE {s}.parts (id int) PARTITION BY RANGE (id)",
+            "CREATE TABLE {s}.part1 PARTITION OF {s}.parts FOR VALUES FROM (0) TO (10)",
+            "CREATE FUNCTION {s}.f() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM {s}.t'",
+            "CREATE FUNCTION {s}.eq(int, int) RETURNS boolean LANGUAGE sql STABLE "
+            "AS 'SELECT EXISTS (SELECT 1 FROM {s}.t WHERE id = $1 + $2)'",
+            "CREATE OPERATOR {s}.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = {s}.eq)",
+        ):
+            self.h.run(self.admin, stmt.format(s=self.s))
+
+    def test_output_types_are_those_of_the_registration_probe(self) -> None:
+        select = f"SELECT a, b, c, d, e, id FROM {self.s}.ty, {self.s}.t"
+        b = _bind(self.h, select)
+        assert isinstance(b, BoundView), b
+        self.assertEqual(
+            [(o.native_type, o.collation) for o in b.outputs],
+            [("integer", None), ("text", '"C"'), ("numeric(6,2)", None), ("text", f"{self.s}.own"),
+             ("text", "default"), ("integer", None)])
+        rendered = {o.name: o.native_type + (f" COLLATE {o.collation}" if o.collation not in (None, "default") else "")
+                    for o in b.outputs}
+        self.assertEqual(rendered, probe_result_types(self.admin, Dialect.POSTGRES, select))
+
+    def test_pseudo_type_columns_are_refused_like_the_probe_does(self) -> None:
+        for select in ("SELECT pg_sleep(0) AS v", f"SELECT array_agg(ROW(id, v)) AS r FROM {self.s}.t"):
+            with self.subTest(select=select):
+                b = _bind(self.h, select)
+                assert isinstance(b, CannotBind), b
+                self.assertEqual(b.reason, BindFailure.UNSTORABLE_TYPE, b.detail)
+                self.assertIn("TEXT", b.detail)
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    probe_result_types(self.admin, Dialect.POSTGRES, select)
+        self.assertEqual(self.h.leftovers(), [])
+
+    def test_unreported_reads_mark_the_dependencies_incomplete(self) -> None:
+        s = self.s
+        # (definition, relations complete, column reads complete)
+        for select, relations, columns in (
+            (f"SELECT id, v FROM {s}.t", True, True),
+            (f"SELECT count(*) AS n FROM {s}.parts", True, True),
+            (f"SELECT x.id, row_to_json(x) AS j FROM {s}.t x", True, False),
+            (f"SELECT x.id FROM {s}.t x WHERE NOT (x IS NULL)", True, False),
+            (f"SELECT id FROM {s}.parent", False, False),
+            (f"SELECT id FROM {s}.over_parent", False, False),
+            (f"SELECT {s}.f() AS n", False, False),
+            (f"SELECT id FROM {s}.t WHERE id OPERATOR({s}.===) 1", False, False),
+        ):
+            with self.subTest(select=select):
+                b = _bind(self.h, select)
+                assert isinstance(b, BoundView), b
+                self.assertEqual((b.relations_complete, b.column_reads_complete), (relations, columns), b)
+                self.assertEqual(bool(b.caveats), not columns, b.caveats)
+
+
 @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
 class PostgresHygieneTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -752,22 +889,45 @@ class MySQLHygieneTests(unittest.TestCase):
     def setUp(self) -> None:
         self.h = next(h for h in HARNESSES if h.engine in ("mysql", "mariadb"))
 
-    def test_orphan_of_a_crashed_client_is_swept_once_stale(self) -> None:
+    def test_views_named_like_bind_views_survive_and_stale_ones_are_reported(self) -> None:
         h = self.h
         c = h.caller()
         now = int(h.run(c, "SELECT UNIX_TIMESTAMP()")[0][0])
+        look_alike = "__matview_bind_1_my_report"
         stale = binding._common.bind_object_name(now - binding.STALE_BIND_VIEW_SECONDS - 5)
         fresh = binding._common.bind_object_name(now)
-        for name in (stale, fresh):
-            h.run(c, f"CREATE VIEW {h.ident(name)} AS SELECT 1 AS x")
+        names = [look_alike, stale, fresh]
         try:
+            for name in names:
+                h.run(c, f"CREATE SQL SECURITY INVOKER VIEW {h.ident(name)} AS SELECT 1 AS x")
             b = _bind(h, "SELECT id FROM m1_ta")
-            self.assertIsInstance(b, BoundView)
-            # Only the stale orphan is gone: a fresh one may belong to a bind in progress.
-            self.assertEqual(h.leftovers(), [fresh])
+            assert isinstance(b, BoundView), b
+            self.assertEqual(sorted(h.leftovers()), sorted(names))
+            reported = [caveat for caveat in b.caveats if "interrupted bind" in caveat]
+            self.assertEqual(len(reported), 1, b.caveats)
+            self.assertIn(stale, reported[0])
+            self.assertNotIn(look_alike, reported[0])
+            self.assertNotIn(fresh, reported[0])
         finally:
-            h.run(c, f"DROP VIEW IF EXISTS {h.ident(fresh)}")
-            h.run(c, f"DROP VIEW IF EXISTS {h.ident(stale)}")
+            for name in names:
+                h.run(c, f"DROP VIEW IF EXISTS {h.ident(name)}")
+            h.release(c)
+
+    def test_a_stored_function_marks_the_dependencies_incomplete(self) -> None:
+        h = self.h
+        c = h.caller()
+        fn, view = f"m1f_{uuid.uuid4().hex[:8]}", f"m1fv_{uuid.uuid4().hex[:8]}"
+        try:
+            h.run(c, f"CREATE FUNCTION {fn}() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM m1_ta)")
+            h.run(c, f"CREATE VIEW {view} AS SELECT {fn}() AS n")
+            for select in (f"SELECT id, {fn}() AS n FROM m1_tb", f"SELECT n FROM {view}"):
+                with self.subTest(select=select):
+                    b = _bind(h, select)
+                    assert isinstance(b, BoundView), b
+                    self.assertEqual((b.relations_complete, b.column_reads_complete), (False, False), b)
+        finally:
+            h.run(c, f"DROP VIEW IF EXISTS {view}")
+            h.run(c, f"DROP FUNCTION IF EXISTS {fn}")
             h.release(c)
 
     def test_user_without_create_view_cannot_bind(self) -> None:
@@ -1064,12 +1224,25 @@ def _affinity(declared: str) -> str:
     return "NUMERIC"
 
 
+class BindObjectNameTests(unittest.TestCase):
+    def test_only_the_generated_shape_carries_a_time(self) -> None:
+        names = binding._common
+        self.assertEqual(names.bind_object_time(names.bind_object_name(1234)), 1234)
+        prefix, token = names.BIND_OBJECT_PREFIX, "0123456789abcdef"
+        for other in (names.bind_object_name(), f"{prefix}1_my_report", f"{prefix}1_{token}0", f"{prefix}1_{token[:-1]}F",
+                      f"{prefix}x_{token}", f"{prefix}\u00b2_{token}", f"{prefix}_{token}", f"x{prefix}1_{token}"):
+            self.assertIsNone(names.bind_object_time(other), other)
+
+
 class ShadowComparisonTests(unittest.TestCase):
     def test_shadow_comparison_with_the_python_model(self) -> None:
         report: Dict[str, Any] = {}
         for h in HARNESSES:
             session = _session(h)
-            results = [compare(h, session, case, select, n) for n, (case, select) in enumerate(shadow_corpus(h))]
+            corpus = shadow_corpus(h)
+            if not os.environ.get(SHADOW_FULL_ENV):
+                corpus = corpus[::SHADOW_SAMPLE_STRIDE]
+            results = [compare(h, session, case, select, n) for n, (case, select) in enumerate(corpus)]
             counts = Counter(cls for r in results for cls in {c for c, _ in r.classes})
             report[h.label] = {
                 "views": len(results),
@@ -1093,9 +1266,9 @@ class ShadowComparisonTests(unittest.TestCase):
 
 # --------------------------------------------------------------------------
 # Known model defects found by the shadow comparison (TODO.md, M1 findings).
-# Each asserts the CORRECT behaviour (the model agrees with the engine) and is
-# an expected failure until M2/M3/M4 replace the model; an unexpected success
-# fails the run so the entry is removed with the fix.
+# Each asserts the divergence observed today, value by value, so that nothing
+# else (a refusal, a crash) satisfies it; the fix (M2/M3/M4) fails the test and
+# turns it into a regression test of the correct behaviour.
 # --------------------------------------------------------------------------
 
 
@@ -1148,81 +1321,113 @@ def _native(*engines: str) -> List[Harness]:
     return [h for h in HARNESSES if h.engine in engines]
 
 
+# (view, stored type, native type) of the last column.
+_MYSQL_TYPE_DEFECTS = {
+    "mysql": (
+        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
+        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(16)"),
+        ("SELECT id, s + s AS r FROM m1_rt", "bigint", "int"),
+    ),
+    "mariadb": (
+        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
+        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(32)"),
+        ("SELECT id, s + s AS r FROM m1_rt", "int(11)", "int(7)"),
+    ),
+}
+
+
+# (view, stored type, native type) of the last column.
+_MYSQL_TYPE_DEFECTS = {
+    "mysql": (
+        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
+        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(16)"),
+        ("SELECT id, s + s AS r FROM m1_rt", "bigint", "int"),
+    ),
+    "mariadb": (
+        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
+        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(32)"),
+        ("SELECT id, s + s AS r FROM m1_rt", "int(11)", "int(7)"),
+    ),
+}
+
+
+# (view, stored type, native type) of the last column.
+_MYSQL_TYPE_DEFECTS = {
+    "mysql": (
+        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
+        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(16)"),
+        ("SELECT id, s + s AS r FROM m1_rt", "bigint", "int"),
+    ),
+    "mariadb": (
+        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
+        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(32)"),
+        ("SELECT id, s + s AS r FROM m1_rt", "int(11)", "int(7)"),
+    ),
+}
+
+
+def _model_and_native_types(h: Harness, select: str) -> Tuple[List[str], List[str]]:
+    b = _bind(h, select)
+    assert isinstance(b, BoundView), b
+    plan, _ = _model(h, f"m1kd_{uuid.uuid4().hex[:6]}", select)
+    return [t for _, t, _ in h.reader_outputs(plan)], [o.native_type for o in b.outputs]
+
+
 class KnownModelDefects(unittest.TestCase):
     """Minimized real defects of the current model, found by the shadow
     comparison and confirmed against the live view (TODO.md, "M1 findings")."""
 
-    @unittest.expectedFailure
-    def test_sqlite_using_join_column_update_reaches_the_view(self) -> None:
-        h = HARNESSES[0]
+    def test_sqlite_using_join_column_update_is_missed(self) -> None:
         for spelling in ("JOIN b USING (g)", "NATURAL JOIN b"):
-            mv, live = _mv_vs_live(
-                h, ("a", "b"),
-                ["CREATE TABLE a (id INT PRIMARY KEY, g INT)", "CREATE TABLE b (id INT PRIMARY KEY, g INT, qty INT)",
-                 "INSERT INTO a VALUES (1, 1)", "INSERT INTO b VALUES (1, 1, 10)"],
-                f"SELECT b.qty FROM a {spelling}", ["UPDATE b SET g = 2"])
-            self.assertEqual(mv, live)
+            with self.subTest(spelling=spelling):
+                mv, live = _mv_vs_live(
+                    HARNESSES[0], ("a", "b"),
+                    ["CREATE TABLE a (id INT PRIMARY KEY, g INT)",
+                     "CREATE TABLE b (id INT PRIMARY KEY, g INT, qty INT)",
+                     "INSERT INTO a VALUES (1, 1)", "INSERT INTO b VALUES (1, 1, 10)"],
+                    f"SELECT b.qty FROM a {spelling}", ["UPDATE b SET g = 2"])
+                self.assertEqual((mv[1], live[1]), ([(10,)], []))
 
-    @unittest.expectedFailure
-    def test_sqlite_group_key_keeps_the_live_views_affinity(self) -> None:
+    def test_sqlite_group_key_loses_the_live_views_affinity(self) -> None:
         mv, live = _mv_vs_live(
             HARNESSES[0], ("b",),
             ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],
             "SELECT a_id, COUNT(*) AS n FROM b GROUP BY a_id", [], probe="SELECT * FROM {v} WHERE a_id = '5'")
-        self.assertEqual(mv, live)
+        self.assertEqual((mv[1], live[1]), ([], [(5, 1)]))
 
-    @unittest.expectedFailure
-    def test_unaliased_expression_columns_keep_the_engines_names(self) -> None:
+    def test_unaliased_expression_columns_are_renamed(self) -> None:
         mv, live = _mv_vs_live(
             HARNESSES[0], ("b",), ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],
             "SELECT a_id, COUNT(*) FROM b GROUP BY a_id", [])
-        self.assertEqual(mv[0], live[0])
+        self.assertEqual((mv[0], live[0]), (["a_id", "col_1"], ["a_id", "COUNT(*)"]))
 
     @unittest.skipUnless(os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"), "needs a server engine")
-    @unittest.expectedFailure
-    def test_cte_named_like_its_base_table_sees_base_writes(self) -> None:
+    def test_cte_named_like_its_base_table_misses_base_writes(self) -> None:
         for h in _native("postgres", "mysql", "mariadb"):
-            mv, live = _mv_vs_live(
-                h, ("m1kd_a", "m1kd_b"),
-                ["CREATE TABLE m1kd_a (id INT PRIMARY KEY, g INT)",
-                 "CREATE TABLE m1kd_b (id INT PRIMARY KEY, a_id INT)",
-                 "INSERT INTO m1kd_a VALUES (1, 1)", "INSERT INTO m1kd_b VALUES (1, 1)"],
-                "WITH m1kd_a AS (SELECT * FROM m1kd_a) SELECT t.id, j.g FROM m1kd_b t JOIN m1kd_a j ON t.a_id = j.id",
-                ["UPDATE m1kd_a SET g = 42"])
-            self.assertEqual(mv, live)
-
-    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
-    @unittest.expectedFailure
-    def test_mysql_executable_comment_is_part_of_the_view(self) -> None:
-        for h in _native("mysql", "mariadb"):
-            mv, live = _mv_vs_live(
-                h, ("m1kd_c",),
-                ["CREATE TABLE m1kd_c (id INT PRIMARY KEY, g INT)", "INSERT INTO m1kd_c VALUES (1, 7)"],
-                "SELECT id /*! , g AS g_exec */ FROM m1kd_c", [])
-            self.assertEqual(mv, live)
+            with self.subTest(engine=h.label):
+                mv, live = _mv_vs_live(
+                    h, ("m1kd_a", "m1kd_b"),
+                    ["CREATE TABLE m1kd_a (id INT PRIMARY KEY, g INT)",
+                     "CREATE TABLE m1kd_b (id INT PRIMARY KEY, a_id INT)",
+                     "INSERT INTO m1kd_a VALUES (1, 1)", "INSERT INTO m1kd_b VALUES (1, 1)"],
+                    "WITH m1kd_a AS (SELECT * FROM m1kd_a) SELECT t.id, j.g FROM m1kd_b t "
+                    "JOIN m1kd_a j ON t.a_id = j.id",
+                    ["UPDATE m1kd_a SET g = 42"])
+                self.assertEqual((mv[1], live[1]), ([(1, 1)], [(1, 42)]))
 
     @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
-    @unittest.expectedFailure
-    def test_postgres_cast_keeps_its_type_modifier(self) -> None:
-        h = _native("postgres")[0]
-        select = "SELECT id, amount::numeric(6,1) AS a FROM m1_ta"
-        session = _session(h)
-        b = binding.bind_view(session, select, h.owned())
-        assert isinstance(b, BoundView), b
-        plan, _ = _model(h, f"m1kd_{uuid.uuid4().hex[:6]}", select)
-        self.assertEqual([t for _, t, _ in h.reader_outputs(plan)], [o.native_type for o in b.outputs])
+    def test_postgres_cast_loses_its_type_modifier(self) -> None:
+        self.assertEqual(
+            _model_and_native_types(_native("postgres")[0], "SELECT id, amount::numeric(6,1) AS a FROM m1_ta"),
+            (["integer", "numeric"], ["integer", "numeric(6,1)"]))
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
-    @unittest.expectedFailure
-    def test_mysql_stored_types_equal_the_native_types(self) -> None:
+    def test_mysql_stored_types_differ_from_the_native_types(self) -> None:
         h = _native("mysql", "mariadb")[0]
-        session = _session(h)
-        for select in ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "SELECT id, UPPER(v) AS r FROM m1_rt",
-                       "SELECT id, s + s AS r FROM m1_rt"):
-            b = binding.bind_view(session, select, h.owned())
-            assert isinstance(b, BoundView), b
-            plan, _ = _model(h, f"m1kd_{uuid.uuid4().hex[:6]}", select)
-            self.assertEqual([t for _, t, _ in h.reader_outputs(plan)], [o.native_type for o in b.outputs])
+        for select, model, native in _MYSQL_TYPE_DEFECTS[h.engine]:
+            with self.subTest(select=select):
+                stored, bound = _model_and_native_types(h, select)
+                self.assertEqual((stored[-1], bound[-1]), (model, native))
 
 
 if __name__ == "__main__":

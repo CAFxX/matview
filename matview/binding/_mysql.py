@@ -2,15 +2,17 @@
 
 There are no temporary views and DDL autocommits, so the binder creates a
 uniquely named ``SQL SECURITY INVOKER`` view in the registration session's
-default database and drops it on every path. Its name embeds the server time
-of creation: a view orphaned by a crashed client is dropped by the next bind
-in that schema once it is ``STALE_BIND_VIEW_SECONDS`` old (every statement of
-a bind is bounded by ``lock_wait_timeout`` and the statement time limit).
+default database and drops it on every path. A view left behind by a crashed
+client is never dropped by another bind, since nothing proves whose it is: once
+``STALE_BIND_VIEW_SECONDS`` old (by the server time in its name) later binds in
+that schema report it as a caveat.
 
 Output types and collations come from ``information_schema.COLUMNS``; the
 canonical text from ``information_schema.VIEWS``; relations from
 ``VIEW_TABLE_USAGE`` (MySQL 8.0.13+) or the canonical text (MariaDB, which
 lacks it); column reads from the canonical text, which qualifies every column.
+Stored functions (``VIEW_ROUTINE_USAGE``, on MariaDB the canonical text) mark
+the dependencies incomplete: what their bodies read is not listed.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ _MARIADB_SETTINGS = _COMMON_SETTINGS + ("old_mode",)
 _LOCK_WAIT_TIMEOUT_SECONDS = 10
 _STATEMENT_LIMIT_SECONDS = 60
 _MAX_VIEW_DEPTH = 64
+_MAX_REPORTED_LEFTOVERS = 10
 
 _PRIVILEGE_ERRORS = {1044, 1045, 1142, 1143, 1227, 1370}
 _READ_ONLY_ERRORS = {1290, 1792, 1836}
@@ -51,6 +54,7 @@ _TIMEOUT_ERRORS = {1205, 1213, 3024, 1969}
 _SESSION_ERRORS = {1352}
 
 _CLIENT_MULTI_STATEMENTS = 1 << 16
+_CAVEAT_FUNCTIONS = "a stored function is called: relations its body reads are not listed"
 _CAVEAT_TEMP_TABLES = (
     "temporary tables of the registering session are not listed by this engine: one that shadows a dependency "
     "is not detected"
@@ -179,7 +183,8 @@ def bind(conn: Any, session: RegistrationSession, body: str) -> Union[BoundView,
             prepared = _prepare(cur, session)
             if isinstance(prepared, CannotBind):
                 return prepared
-            candidate = _common.bind_object_name(prepared)
+            now, leftovers = prepared
+            candidate = _common.bind_object_name(now)
             # Probe DROP first (no object exists yet): a user who may create
             # but not drop would otherwise leave the view behind.
             cur.execute(f"DROP VIEW IF EXISTS {_quote(candidate)}")
@@ -190,17 +195,17 @@ def bind(conn: Any, session: RegistrationSession, body: str) -> Union[BoundView,
                     view_name = candidate
                 raise
             view_name = candidate
-            result: Union[BoundView, CannotBind] = _read_back(cur, session, view_name)
+            result: Union[BoundView, CannotBind] = _read_back(cur, session, view_name, leftovers)
         except Exception as exc:  # every engine error becomes an explicit outcome
             result = CannotBind(_classify(exc), _common.message(exc))
         if view_name is not None:
             try:
                 cur.execute(f"DROP VIEW IF EXISTS {_quote(view_name)}")
-            except Exception as exc:  # the orphan is swept by a later bind (STALE_BIND_VIEW_SECONDS)
+            except Exception as exc:  # reported, and again by later binds once stale
                 return CannotBind(
                     BindFailure.CLEANUP_FAILED,
                     f"view {session.default_schema}.{view_name} could not be dropped ({_common.message(exc)}); "
-                    f"a bind in that schema drops it after {STALE_BIND_VIEW_SECONDS} s",
+                    "drop it by hand",
                 )
         return result
     finally:
@@ -210,9 +215,9 @@ def bind(conn: Any, session: RegistrationSession, body: str) -> Union[BoundView,
             pass
 
 
-def _prepare(cur: Any, session: RegistrationSession) -> Union[int, CannotBind]:
-    """Check the server, apply the registration settings, sweep orphans;
-    return the server's UNIX time for the bind view's name."""
+def _prepare(cur: Any, session: RegistrationSession) -> Union[Tuple[int, Tuple[str, ...]], CannotBind]:
+    """Check the server and apply the registration settings; return the
+    server's UNIX time for the bind view's name and the leftover caveats."""
     uuid_expr = "@@server_uuid" if session.engine == "mysql" else "''"
     row = _rows(cur, f"SELECT VERSION(), @@hostname, @@port, @@server_id, {uuid_expr}, @@GLOBAL.read_only, "
                      "UNIX_TIMESTAMP()")[0]
@@ -233,24 +238,34 @@ def _prepare(cur: Any, session: RegistrationSession) -> Union[int, CannotBind]:
                 tuple(int(v) if v.isdigit() else v for _, v in assignments))
     assert session.default_schema is not None
     cur.execute(f"USE {_quote(session.default_schema)}")
-    _sweep_orphans(cur, now)
-    return now
+    return now, _leftover_caveats(cur, session.default_schema, now)
 
 
-def _sweep_orphans(cur: Any, now: int) -> None:
-    pattern = _common.BIND_OBJECT_PREFIX.replace("_", "\\_") + "%"
-    for (raw,) in _rows(cur, "SELECT TABLE_NAME FROM information_schema.VIEWS "
-                             "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE %s", (pattern,)):
-        view_name = _text(raw)
-        stamp = view_name[len(_common.BIND_OBJECT_PREFIX):].partition("_")[0]
-        if stamp.isdigit() and now - int(stamp) > STALE_BIND_VIEW_SECONDS:
-            try:
-                cur.execute(f"DROP VIEW IF EXISTS {_quote(view_name)}")
-            except Exception:  # another session's orphan we may not drop: left for a privileged bind
-                pass
+def _leftover_caveats(cur: Any, schema: str, now: int) -> Tuple[str, ...]:
+    """Name the stale bind views of ``schema``. Report only: a view of that
+    name shape may still be the user's."""
+    prefix = _common.BIND_OBJECT_PREFIX
+    names = [_text(r[0]) for r in _rows(
+        cur,
+        "SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() "
+        "AND LEFT(TABLE_NAME, %s) = %s ORDER BY TABLE_NAME",
+        (len(prefix), prefix),
+    )]
+    stale: List[str] = []
+    for name in names:
+        created = _common.bind_object_time(name)
+        if created is not None and now - created > STALE_BIND_VIEW_SECONDS:
+            stale.append(name)
+    if not stale:
+        return ()
+    listed = ", ".join(stale[:_MAX_REPORTED_LEFTOVERS])
+    more = f" and {len(stale) - _MAX_REPORTED_LEFTOVERS} more" if len(stale) > _MAX_REPORTED_LEFTOVERS else ""
+    return (f"views left in {schema} by an interrupted bind (check and drop them by hand): {listed}{more}",)
 
 
-def _read_back(cur: Any, session: RegistrationSession, view_name: str) -> Union[BoundView, CannotBind]:
+def _read_back(
+    cur: Any, session: RegistrationSession, view_name: str, leftovers: Tuple[str, ...]
+) -> Union[BoundView, CannotBind]:
     schema = session.default_schema
     assert schema is not None
     rows = _rows(cur, "SELECT VIEW_DEFINITION FROM information_schema.VIEWS "
@@ -273,11 +288,13 @@ def _read_back(cur: Any, session: RegistrationSession, view_name: str) -> Union[
     walked = _walk(cur, session, view_name, canonical)
     if isinstance(walked, CannotBind):
         return walked
-    relations, reads, complete = walked
-    functions = _functions(cur, session, view_name)
-    caveats: Tuple[str, ...] = ()
+    relations, reads, complete, quoted = walked
+    views = [(schema, view_name)] + [(r.schema, r.name) for r in relations if r.kind == "view"]
+    functions = quoted if session.engine == "mariadb" else _functions(cur, session, views)
+    relations_complete = not functions
+    caveats = leftovers + (() if relations_complete else (_CAVEAT_FUNCTIONS,))
     if session.temp_relations is None:
-        caveats = (_CAVEAT_TEMP_TABLES,)
+        caveats += (_CAVEAT_TEMP_TABLES,)
     else:
         shadowed = sorted(r.name for r in relations if r.name.lower() in session.temp_relations)
         if shadowed:
@@ -292,8 +309,9 @@ def _read_back(cur: Any, session: RegistrationSession, view_name: str) -> Union[
         canonical_sql=canonical,
         outputs=outputs,
         relations=relations,
+        relations_complete=relations_complete,
         base_reads=reads,
-        column_reads_complete=complete,
+        column_reads_complete=complete and relations_complete,
         functions=functions,
         settings=session.settings,
         caveats=caveats,
@@ -317,12 +335,14 @@ def _kinds(cur: Any, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
 
 def _walk(
     cur: Any, session: RegistrationSession, view_name: str, canonical: str
-) -> Union[Tuple[Tuple[RelationRef, ...], Tuple[ColumnRead, ...], bool], CannotBind]:
+) -> Union[Tuple[Tuple[RelationRef, ...], Tuple[ColumnRead, ...], bool, Tuple[FunctionRef, ...]], CannotBind]:
     """Relations and base-column reads, following nested views (whose base
-    reads are attributed wholesale, as on PostgreSQL)."""
+    reads are attributed wholesale, as on PostgreSQL), and on MariaDB the
+    stored functions those texts call."""
     assert session.default_schema is not None
     relations: Set[RelationRef] = set()
     reads: Set[ColumnRead] = set()
+    calls: Set[FunctionRef] = set()
     complete = True
     seen: Set[Tuple[str, str]] = {(session.default_schema, view_name)}
     pending: List[Tuple[str, str, int]] = [(session.default_schema, canonical, 0)]
@@ -338,6 +358,13 @@ def _walk(
                 return CannotBind(BindFailure.CATALOG_INCOMPLETE,
                                   "MariaDB reports no view dependencies and the canonical text could not be parsed")
             found = _text_deps.TextReads(relations=frozenset(), reads=frozenset(), complete=False)
+        if session.engine == "mariadb":
+            quoted = _text_deps.quoted_calls(text, "mysql")
+            if quoted is None:
+                return CannotBind(BindFailure.CATALOG_INCOMPLETE,
+                                  "the stored functions called by the canonical text cannot be determined")
+            calls.update(FunctionRef(schema=s or schema, name=name, volatility=None, returns_set=False)
+                         for s, name in quoted)
         keys = set(found.relations) | {(s, t) for s, t, _ in found.reads}
         kinds = _kinds(cur, keys)
         complete = complete and found.complete and set(kinds) == keys
@@ -369,20 +396,21 @@ def _walk(
     if set(_kinds(cur, usage - walked)):
         complete = False
     return (tuple(sorted(relations)), tuple(sorted(reads, key=lambda r: (r.schema, r.table, r.column or ""))),
-            complete)
+            complete, tuple(sorted(calls, key=lambda f: (f.schema or "", f.name))))
 
 
-def _functions(cur: Any, session: RegistrationSession, view_name: str) -> Tuple[FunctionRef, ...]:
-    if session.engine != "mysql":
-        return ()  # MariaDB has no VIEW_ROUTINE_USAGE
+def _functions(cur: Any, session: RegistrationSession, views: List[Tuple[str, str]]) -> Tuple[FunctionRef, ...]:
+    """Stored functions MySQL records for any of ``views`` (the bind view and
+    those it reads through)."""
     out: List[FunctionRef] = []
+    match = " OR ".join("(u.TABLE_SCHEMA = %s AND u.TABLE_NAME = %s)" for _ in views)
     for schema, name, deterministic in _rows(
         cur,
-        "SELECT u.SPECIFIC_SCHEMA, u.SPECIFIC_NAME, r.IS_DETERMINISTIC FROM information_schema.VIEW_ROUTINE_USAGE u "
+        "SELECT DISTINCT u.SPECIFIC_SCHEMA, u.SPECIFIC_NAME, r.IS_DETERMINISTIC FROM information_schema.VIEW_ROUTINE_USAGE u "
         "LEFT JOIN information_schema.ROUTINES r ON r.ROUTINE_SCHEMA = u.SPECIFIC_SCHEMA "
         "AND r.ROUTINE_NAME = u.SPECIFIC_NAME AND r.ROUTINE_TYPE = 'FUNCTION' "
-        "WHERE u.TABLE_SCHEMA = %s AND u.TABLE_NAME = %s",
-        (session.default_schema, view_name),
+        f"WHERE {match}",
+        tuple(v for key in views for v in key),
     ):
         volatility = None if deterministic is None else ("deterministic" if _text(deterministic) == "YES"
                                                          else "volatile")
