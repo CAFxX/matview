@@ -112,7 +112,7 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 Semantics
 
 - [ ] **PostgreSQL `drop_view()` fails for a view in a schema whose name contains a dot** (found reviewing PR 388, predates it; PG 18 reproduced: `InvalidSchemaName: schema "b" does not exist` for schema `"a.b"`): a quoted schema name is split at the dot.
-- [ ] **MySQL `drop_view()` dependency analysis is unreliable** (found reviewing PR 388, predates it; MySQL 9.7 unless stated; its own PR, with review):
+- [x] **MySQL `drop_view()` dependency analysis is unreliable** (found reviewing PR 388, predates it; MySQL 9.7 unless stated; its own PR, with review):
   - One trigger anywhere on the server whose body names a table containing a backtick makes every `drop_view()` refuse (8.4 and 9.7: `information_schema` garbles the doubled backtick; MariaDB 11.8 does not). This is why the MySQL CI job runs `test_generated_code_environment.py` serially.
   - A garbled body that still tokenizes hides names: a user trigger `SELECT .. FROM <backtick table> AS x, mv, <backtick table> AS y` does not stop `DROP` of `mv`.
   - A string such as `"\""` is read without its backslash escape and swallows the names after it (analyzer reproduced offline; end to end by review).
