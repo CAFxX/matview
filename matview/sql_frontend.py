@@ -443,6 +443,7 @@ def quote_sql_identifier(
         force
         or raw.upper() in _SQL_RESERVED_KEYWORDS
         or not _is_plain_ascii_identifier(raw)
+        or (dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in raw))
     )
     if not needs_q:
         return raw

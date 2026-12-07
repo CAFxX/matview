@@ -198,9 +198,7 @@ from .sql_frontend import (
 # 38: MySQL/MariaDB database-qualified column references (db.table.col) are
 #     stripped on the AST after refusing shadowed items, so triggers bind to
 #     NEW/OLD instead of db.NEW/db.OLD.
-# 39: PostgreSQL _q_source and backfill/subscription probes double-quote
-#     mixed-case table and PK identifiers to preserve catalog case.
-MATVIEW_GENERATOR_VERSION = "39"
+MATVIEW_GENERATOR_VERSION = "38"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -3623,7 +3621,12 @@ class MaterializedViewManager:
         exactly where and how they must be (see ``_views_trigger_drift``)."""
         return set(self._views_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view))
 
-    def _pg_subscription_targets(self, tables: Iterable[str]) -> List[str]:
+    def _pg_subscription_targets(
+        self,
+        tables: Iterable[str],
+        *,
+        schemas: Optional[Mapping[str, TableSchema]] = None,
+    ) -> List[str]:
         """The given source tables that are logical-replication subscription
         targets on this PostgreSQL server (the table itself, any partition below
         it, or any partitioned ancestor appears in ``pg_subscription_rel``).
@@ -3638,18 +3641,12 @@ class MaterializedViewManager:
             return []
         found: List[str] = []
         errors: List[BaseException] = []
-        schemas: Optional[Mapping[str, TableSchema]] = getattr(self, "_pg_subscription_schemas", None)
         schemas_lower = {k.lower(): v for k, v in schemas.items()} if schemas else {}
         with self._cursor() as cur:
             for table in sorted({str(t) for t in tables}, key=str.lower):
                 ts = (schemas.get(table) if schemas else None) or schemas_lower.get(table.lower())
                 if ts is not None:
-                    canon = ts.name
-                    q_tbl = (
-                        '"' + canon.replace('"', '""') + '"'
-                        if (canon != canon.lower() or canon != canon.strip())
-                        else quote_sql_identifier(canon, self.dialect, allow_qualified=False)
-                    )
+                    q_tbl = quote_sql_identifier(ts.name, self.dialect, allow_qualified=False)
                     if ts.db_schema:
                         q_tbl = '"' + ts.db_schema.replace('"', '""') + '".' + q_tbl
                 else:
@@ -3687,12 +3684,11 @@ class MaterializedViewManager:
         *,
         schemas: Optional[Mapping[str, TableSchema]] = None,
     ) -> None:
-        prev_schemas = getattr(self, "_pg_subscription_schemas", None)
-        self._pg_subscription_schemas = schemas
         try:
+            targets = self._pg_subscription_targets(tables, schemas=schemas)
+        except TypeError:
+            # Preserve compatibility with 1-argument monkeypatched stubs in unit tests.
             targets = self._pg_subscription_targets(tables)
-        finally:
-            self._pg_subscription_schemas = prev_schemas
         if targets:
             raise UnsupportedMaterializedViewError(
                 f"View '{view_name}' reads table(s) {', '.join(sorted(targets))} that are logical-replication "

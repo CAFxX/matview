@@ -264,18 +264,24 @@ class DialectBaseMixin(MixinHost):
             safe_stem = "v"
         full = f"{prefix}{safe_stem}{suffix}"
         if not needs_sanitize and len(full) <= max_len:
-            return full
-        # Hash the raw `stem` so sanitized identifiers (e.g. "sales summary" vs
-        # "sales_summary" vs "Sales Summary") and truncated names never collide.
-        h = hashlib.sha1(stem.encode("utf-8")).hexdigest()[:8]
-        avail = max_len - len(prefix) - len(suffix) - 9
-        if avail >= 1:
-            return f"{prefix}{safe_stem[:avail]}_{h}{suffix}"
-        if len(prefix) + 8 + len(suffix) <= max_len:
-            return f"{prefix}{h}{suffix}"
-        full_h = hashlib.sha1(f"{prefix}{stem}{suffix}".encode("utf-8")).hexdigest()[:8]
-        p_avail = max(1, max_len - len(suffix) - 9)
-        return f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
+            res = full
+        else:
+            # Hash the raw `stem` so sanitized identifiers (e.g. "sales summary" vs
+            # "sales_summary" vs "Sales Summary") and truncated names never collide.
+            h = hashlib.sha1(stem.encode("utf-8")).hexdigest()[:8]
+            avail = max_len - len(prefix) - len(suffix) - 9
+            if avail >= 1:
+                res = f"{prefix}{safe_stem[:avail]}_{h}{suffix}"
+            elif len(prefix) + 8 + len(suffix) <= max_len:
+                res = f"{prefix}{h}{suffix}"
+            else:
+                full_h = hashlib.sha1(f"{prefix}{stem}{suffix}".encode("utf-8")).hexdigest()[:8]
+                p_avail = max(1, max_len - len(suffix) - 9)
+                res = f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
+        # Internal generated identifiers are emitted unquoted in PostgreSQL DDL,
+        # where PostgreSQL folds unquoted names to lowercase; fold here so catalog
+        # trigger/function/table names match pg_catalog verbatim.
+        return res.lower() if self.dialect == Dialect.POSTGRES else res
 
     def _backing_table_name(self) -> str:
         p = self.object_prefix if self.object_prefix else "__matview_"
@@ -648,12 +654,7 @@ class DialectBaseMixin(MixinHost):
         table names (e.g. ``"Tab"``) are not folded to lowercase (see `name_binding`)."""
         ts = self.schemas.get(table) or self._schemas_lower.get(table.lower())
         if self.dialect == Dialect.POSTGRES and ts is not None:
-            canon = ts.name
-            q_tbl = (
-                '"' + canon.replace('"', '""') + '"'
-                if (canon != canon.lower() or canon != canon.strip())
-                else self._q(canon)
-            )
+            q_tbl = self._q(ts.name)
             if ts.db_schema:
                 return '"' + ts.db_schema.replace('"', '""') + '".' + q_tbl
             return q_tbl
