@@ -1321,48 +1321,16 @@ def _native(*engines: str) -> List[Harness]:
     return [h for h in HARNESSES if h.engine in engines]
 
 
-# (view, stored type, native type) of the last column.
-_MYSQL_TYPE_DEFECTS = {
-    "mysql": (
-        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
-        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(16)"),
-        ("SELECT id, s + s AS r FROM m1_rt", "bigint", "int"),
-    ),
-    "mariadb": (
-        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
-        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(32)"),
-        ("SELECT id, s + s AS r FROM m1_rt", "int(11)", "int(7)"),
-    ),
-}
-
-
-# (view, stored type, native type) of the last column.
-_MYSQL_TYPE_DEFECTS = {
-    "mysql": (
-        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
-        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(16)"),
-        ("SELECT id, s + s AS r FROM m1_rt", "bigint", "int"),
-    ),
-    "mariadb": (
-        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
-        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(32)"),
-        ("SELECT id, s + s AS r FROM m1_rt", "int(11)", "int(7)"),
-    ),
-}
-
-
-# (view, stored type, native type) of the last column.
-_MYSQL_TYPE_DEFECTS = {
-    "mysql": (
-        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
-        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(16)"),
-        ("SELECT id, s + s AS r FROM m1_rt", "bigint", "int"),
-    ),
-    "mariadb": (
-        ("SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g", "decimal(65,0)", "decimal(32,0)"),
-        ("SELECT id, UPPER(v) AS r FROM m1_rt", "varchar(191)", "varchar(32)"),
-        ("SELECT id, s + s AS r FROM m1_rt", "int(11)", "int(7)"),
-    ),
+_MYSQL_TYPE_VIEWS = (
+    "SELECT g, SUM(i) AS r FROM m1_rt GROUP BY g",
+    "SELECT id, UPPER(v) AS r FROM m1_rt",
+    "SELECT id, s + s AS r FROM m1_rt",
+)
+# What the model stores for the last column of each; the native types vary with
+# the server's version and character set.
+_MYSQL_STORED_TYPES = {
+    "mysql": ("decimal(65,0)", "varchar(191)", "bigint"),
+    "mariadb": ("decimal(65,0)", "varchar(191)", "int(11)"),
 }
 
 
@@ -1424,10 +1392,12 @@ class KnownModelDefects(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
     def test_mysql_stored_types_differ_from_the_native_types(self) -> None:
         h = _native("mysql", "mariadb")[0]
-        for select, model, native in _MYSQL_TYPE_DEFECTS[h.engine]:
+        for select, expected in zip(_MYSQL_TYPE_VIEWS, _MYSQL_STORED_TYPES[h.engine]):
             with self.subTest(select=select):
                 stored, bound = _model_and_native_types(h, select)
-                self.assertEqual((stored[-1], bound[-1]), (model, native))
+                live = h.live_view_outputs(select)[-1][1]
+                self.assertEqual((stored[-1], bound[-1]), (expected, live))
+                self.assertNotEqual(stored[-1], live)
 
 
 if __name__ == "__main__":
