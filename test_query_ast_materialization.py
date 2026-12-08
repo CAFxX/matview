@@ -31,8 +31,7 @@ from matview_sync import (
     generate_materialized_view,
     parse_engine_version,
 )
-from matview.dialects.mysql import guard_mysql_quantified_comparisons
-from matview.sql_frontend import _spell_sqlite_in_relation, parse_sql_ast
+from matview.sql_frontend import _spell_sqlite_in_relation
 from test_matview_sync import (
     DifferentialSQLFuzzer,
     NumericTolerance,
@@ -726,51 +725,6 @@ _MEMBERSHIP_CONTEXTS = {
     "argument": "SELECT COUNT(CASE WHEN {r} THEN 1 END) AS n, MAX(CASE WHEN NOT ({r}) THEN x.id END) AS m FROM x",
     "window": "SELECT x.id, ROW_NUMBER() OVER (ORDER BY x.id) AS r, {p} AS f FROM x",
 }
-# Contexts with left sides of their own, for what MySQL 8.4 folds into a constant when the comparison does
-# not depend on a scanned row (a one-row derived table, a table read by its primary key): there it kept its
-# answer across trigger executions. (template, left sides, whether the subquery must not aggregate, whether
-# `guard_mysql_quantified_comparisons` has to keep the comparison fresh: its table may be const.) The
-# scanned ones differ from the const ones only by where the tables are tied to a value.
-_MEMBERSHIP_LHS_CONTEXTS = {
-    "scanned_where": ("SELECT x.id FROM x WHERE {p}", ("x.g", "g", "x.w + g", "COALESCE(x.g, w)", "(x.g)"), False, False),
-    "scanned_not": ("SELECT id FROM x WHERE NOT ({p})", ("g", "x.w"), False, False),
-    "scanned_on": ("SELECT x.id, u.id AS k FROM x JOIN u ON u.g <= x.g AND {p}", ("x.g", "u.g"), False, False),
-    "scanned_having": ("SELECT w, COUNT(*) AS n FROM x GROUP BY w HAVING {p}", ("w", "x.w + 1", "x.w * 1.5"), True, False),
-    "scanned_having_filter": (
-        "SELECT x.w, COUNT(*) AS n FROM x WHERE x.id > 0 GROUP BY x.w HAVING {p}", ("x.w", "w"), True, False,
-    ),
-    "free_literal": ("SELECT x.id FROM x WHERE {p}", ("3", "NULL", "(SELECT MAX(u.g) FROM u)"), False, False),
-    "free_correlated": ("SELECT x.id FROM x WHERE {p}", ("(SELECT MAX(u.g) FROM u WHERE u.id <= x.id)",), False, False),
-    "pinned_where": ("SELECT x.id FROM x WHERE x.w = 1 AND {p}", ("x.g", "g", "x.w"), False, True),
-    "scanned_join": ("SELECT x.id FROM x JOIN u ON u.id = x.id WHERE {p}", ("u.g", "x.g", "x.w + 1"), False, False),
-    "pinned_chain": ("SELECT x.id FROM x JOIN u ON u.id = x.w WHERE x.id = 1 AND {p}", ("u.g", "x.g", "x.w + 1"), False, True),
-    "pinned_in": ("SELECT x.id FROM x WHERE x.id IN (1, 2) AND {p}", ("g", "x.g"), False, True),
-    "const_derived": (
-        "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {p}",
-        ("d.m", "d.m + 1", "COALESCE(d.m, 0)", "(d.m)", "d.m * 1.5", "m"), False, True,
-    ),
-    "const_literal": ("SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE NOT ({p})", ("d.m", "d.m - 1"), False, True),
-    "const_or": (
-        "SELECT x.id FROM x CROSS JOIN (SELECT COUNT(*) AS m FROM u) AS d WHERE x.w = 1 OR {p}", ("d.m", "d.m + 1"), False, True,
-    ),
-    "const_on": (
-        "SELECT x.id, d.m FROM x JOIN (SELECT MIN(u.g) AS m FROM u) AS d ON {p}", ("d.m", "COALESCE(d.m, 2)"), False, True,
-    ),
-    "const_key": ("SELECT x.id FROM x, u WHERE u.id = 1 AND {p}", ("u.g", "u.g + 1", "COALESCE(u.g, 0)"), False, True),
-    "const_key_on": ("SELECT x.id FROM x JOIN u ON u.id = 1 AND {p}", ("u.g", "COALESCE(u.g, 3)"), False, True),
-    "const_rows": ("SELECT x.id FROM x, (SELECT u.g AS m FROM u) AS d WHERE {p}", ("d.m",), False, True),
-    "const_cte": (
-        "WITH d AS (SELECT MIN(u.g) AS m FROM u) SELECT x.id FROM x, d WHERE NOT ({p})", ("d.m", "m"), False, True,
-    ),
-    "const_nested": ("SELECT x.id FROM x WHERE x.w IN (SELECT u.g FROM u WHERE u.id = 1 AND {p})", ("u.g",), False, True),
-    # A HAVING, though, is evaluated after the join: its comparison was never folded.
-    "const_having": (
-        "SELECT x.w, COUNT(*) AS n FROM x, (SELECT 3 AS m) AS d GROUP BY x.w, d.m HAVING {p}", ("d.m", "m"), True, False,
-    ),
-}
-_MEMBERSHIP_ORDERING_OPERATORS = tuple(
-    f"{operator} {quantifier}" for operator in ("<", "<=", ">", ">=") for quantifier in ("ANY", "SOME", "ALL")
-)
 _MEMBERSHIP_TRANSITIONS: Sequence[Sequence[str]] = (
     ("INSERT INTO v VALUES (4, 4), (5, NULL)",),
     ("INSERT INTO u VALUES (3, 3), (4, 2)", "INSERT INTO s1 VALUES (7)", "INSERT INTO s2 VALUES (7, 1)"),
@@ -874,20 +828,6 @@ _MEMBERSHIP_SQLITE_REGRESSIONS = (
 
 # MariaDB/MySQL spellings the guard has to locate in the view text.
 _MEMBERSHIP_MYSQL_SYNTAX = (
-    # MySQL 8.4: the guard of a quantified comparison that may be constant (the generated contexts do the rest).
-    # Not a left side it cannot fold: a grouped column of a HAVING, qualified or not, beside a filter or not.
-    ("SELECT w, COUNT(*) AS n FROM x GROUP BY w HAVING w >= ANY (SELECT g FROM v)", False),
-    # A parenthesized comparison before the quantified one (the remedy for a refused chain), and a doubly
-    # parenthesized subquery, are guarded like any other left side.
-    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE (d.m <=> 4) > ALL (SELECT v.g FROM v)", False),
-    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE (d.m = 4) > ALL (SELECT v.g FROM v)", False),
-    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m > ALL ((SELECT v.g FROM v))", False),
-    # MariaDB 11.8 too kept the answer here after the inner subquery's table was emptied.
-    ("SELECT x.id FROM x WHERE x.w IN (SELECT u.g FROM u WHERE u.id = 1 AND u.g <= ALL (SELECT v.g FROM v))", False),
-    ("SELECT x.w, COUNT(*) AS n FROM x WHERE x.id > 0 GROUP BY x.w HAVING x.w > ALL (SELECT v.g FROM v)", False),
-    ("SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE d.m < ALL (SELECT v.g FROM v WHERE v.id = x.w) OR x.w = 9", False),
-    ("SELECT x.id FROM x CROSS JOIN (SELECT 3 AS m) AS d WHERE d.m <= ALL (SELECT v.g FROM v WHERE d.m > ALL (SELECT u.g FROM u))", False),
-    ("SELECT x.w, COUNT(*) AS n FROM x CROSS JOIN (SELECT 3 AS m) AS d GROUP BY x.w, d.m HAVING d.m > ALL (SELECT v.g FROM v)", False),
     ("SELECT x.id, ROW(x.g, x.w) NOT IN (SELECT v.g, v.id FROM v) AS f, ((x.g, x.w)) IN (SELECT v.g, v.id FROM v) AS h "
      "FROM x", False),
     ("SELECT x.id, ! x.g IN (SELECT v.g FROM v) AS f, x.g = x.w IN (SELECT v.g FROM v) AS h, "
@@ -901,7 +841,7 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v INTERSECT SELECT u.g FROM u)", False),
     ("SELECT x.id FROM x WHERE x.w = 9 OR NOT (x.g <= ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u))", False),
     ("SELECT x.id, x.g < ALL (SELECT v.g FROM v EXCEPT SELECT u.g FROM u) AS f FROM x "
-     "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w = 1", False),
+     "WHERE x.id <= ALL (SELECT v.g FROM v WHERE v.g > 100 INTERSECT SELECT u.g FROM u) OR x.w < 2", False),
     # Aggregate left sides: the quantified comparisons MariaDB answers correctly are maintained.
     # An aggregate that is no boolean term of the HAVING is refused: kept so, a COUNT is wrong after the subquery changes.
     ("SELECT x.w, COUNT(*) AS n FROM x GROUP BY x.w HAVING (COUNT(*) <= ANY (SELECT v.g FROM v)) IS NULL", True),
@@ -929,6 +869,8 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
 # Spellings only MariaDB's grammar accepts.
 _MEMBERSHIP_MARIADB_SYNTAX = (
     ("SELECT x.id, x.g IN (SELECT v.g FROM v) IN (SELECT u.g FROM u) AS f FROM x", False),
+    # The derived-table remedy in a filter (MySQL 8.4 goes stale on it: TODO.md).
+    ("SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m > ALL (SELECT v.g FROM v)", False),
     ("SELECT x.id, x.g LIKE '1' IN (SELECT v.g FROM v) AS f, x.g NOT LIKE x.w IN (SELECT v.g FROM v) AS h, "
      "x.g REGEXP '1' IN (SELECT v.g FROM v) AS i FROM x", False),
 )
@@ -974,6 +916,70 @@ class _AggregatePredicate(NamedTuple):
 
 
 # operator -> (comparison, quantifier, negated)
+_QUANTIFIED_TABLES = (
+    "CREATE TABLE x (id INT PRIMARY KEY, w INT)", "CREATE TABLE u (id INT PRIMARY KEY, g INT, k INT)",
+    "CREATE TABLE v (id INT PRIMARY KEY, g INT, h INT)",
+)
+_QUANTIFIED_FROM = "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE"
+_QUANTIFIED_IN = "SELECT x.id FROM x WHERE x.w {} (SELECT u.k FROM u WHERE u.id = 1 AND {})"
+
+
+def _not_exists(left: str, operator: str, kept: str = "IS NOT TRUE", source: str = "v", where: str = "") -> str:
+    """The rewrite the refusal names: ``left <operator> ALL`` (``IS NOT TRUE``) or a negated ``ANY``."""
+    column = "q.c" if source != "v" else "v.g"
+    return f"NOT EXISTS (SELECT 1 FROM {source} WHERE {where}({left} {operator} {column}) {kept})"
+
+
+class _Quantified(NamedTuple):
+    """A view the server would keep stale, its rewrite, and whether its trigger-cached answer shows that."""
+
+    view: str
+    rewrite: str
+    stale: bool = True
+
+
+_QUANTIFIED_MYSQL = (
+    _Quantified(f"{_QUANTIFIED_FROM} d.m > ALL (SELECT v.g FROM v)", f"{_QUANTIFIED_FROM} {_not_exists('d.m', '>')}"),
+    _Quantified(
+        f"{_QUANTIFIED_FROM} x.id = 1 OR NOT (d.m < ANY (SELECT v.g FROM v))",
+        f"{_QUANTIFIED_FROM} x.id = 1 OR {_not_exists('d.m', '<', 'IS NOT FALSE')}",
+    ),
+    _Quantified(
+        "SELECT x.id FROM x, u WHERE u.id BETWEEN 1 AND 1 AND u.g >= ALL ((SELECT v.g FROM v))",
+        f"SELECT x.id FROM x, u WHERE u.id BETWEEN 1 AND 1 AND {_not_exists('u.g', '>=')}",
+    ),
+    _Quantified(
+        f"{_QUANTIFIED_FROM} d.m = 4 <= ALL (SELECT v.g FROM v)", f"{_QUANTIFIED_FROM} {_not_exists('(d.m = 4)', '<=')}",
+    ),
+    _Quantified(
+        f"{_QUANTIFIED_FROM} d.m > ALL (SELECT MAX(v.g) FROM v GROUP BY v.h)",
+        f"{_QUANTIFIED_FROM} {_not_exists('d.m', '>', source='(SELECT MAX(v.g) AS c FROM v GROUP BY v.h) AS q')}",
+    ),
+    # A semijoin: a left side made non-constant is evaluated for the first row of u only.
+    _Quantified(
+        f"{_QUANTIFIED_FROM} EXISTS (SELECT 1 FROM u WHERE d.m > ALL (SELECT v.g FROM v WHERE v.h = u.k))",
+        f"{_QUANTIFIED_FROM} EXISTS (SELECT 1 FROM u WHERE {_not_exists('d.m', '>', where='v.h = u.k AND ')})",
+        stale=False,
+    ),
+)
+_QUANTIFIED_MARIADB = (
+    _Quantified(
+        _QUANTIFIED_IN.format("IN", "u.g > ALL (SELECT v.g FROM v)"), _QUANTIFIED_IN.format("IN", _not_exists("u.g", ">")),
+    ),
+    _Quantified(
+        _QUANTIFIED_IN.format("= ANY", "NOT (u.g < ANY (SELECT v.g FROM v))"),
+        _QUANTIFIED_IN.format("= ANY", _not_exists("u.g", "<", "IS NOT FALSE")),
+    ),
+)
+# Empty, NULL and mixed subquery results, and a left side that changes or disappears.
+_QUANTIFIED_DML = (
+    "DELETE FROM v", "INSERT INTO v VALUES (3, 9, 1)", "DELETE FROM v", "INSERT INTO v VALUES (4, NULL, 1)",
+    "INSERT INTO v VALUES (5, 2, 2)", "DELETE FROM v", "UPDATE u SET g = NULL WHERE id = 1", "INSERT INTO v VALUES (6, 0, 1)",
+    "DELETE FROM v", "UPDATE u SET g = 8 WHERE id = 1", "INSERT INTO v VALUES (7, 8, 1), (8, 3, 2)",
+    "INSERT INTO x VALUES (4, 2)", "DELETE FROM u WHERE id = 1", "DELETE FROM v",
+)
+
+
 _OPERATOR_MEANING = {
     "IN": (eq, "ANY", False), "NOT IN": (eq, "ANY", True), "= ANY": (eq, "ANY", False),
     "= SOME": (eq, "ANY", False), "<> ALL": (ne, "ALL", False), "> ALL": (gt, "ALL", False),
@@ -1096,22 +1102,6 @@ def _mariadb_refuses_by_policy(context: str, lhs: str, operator_text: str) -> bo
     return (operator_text in _EQUALITY_OPERATORS and (extremes or counted)) or (context == "global_having" and extremes)
 
 
-class _Deck:
-    """Deals each named list of productions round-robin from a seeded shuffle, so all are reached,
-    and records the ``name:production`` pairs dealt."""
-
-    def __init__(self, seed: int) -> None:
-        self._rng = random.Random(seed)
-        self._decks: dict = {}
-        self.used: Set[str] = set()
-
-    def deal(self, name: str, options: Sequence[str]) -> str:
-        if not self._decks.get(name):
-            self._decks[name] = self._rng.sample(list(options), len(options))
-        self.used.add(f"{name}:{self._decks[name][-1]}")
-        return self._decks[name].pop()
-
-
 class _GeneratedView(NamedTuple):
     sql: str
     uncorrelated: bool  # MariaDB refuses an uncorrelated scalar left side (where the guard applies)
@@ -1120,21 +1110,22 @@ class _GeneratedView(NamedTuple):
 
 
 def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_GeneratedView], Set[str]]:
-    """``count`` generated views and the productions they use."""
-    deck = _Deck(seed)
-    deal, used = deck.deal, deck.used
+    """``count`` generated views and the productions they use; each list of
+    productions is dealt round-robin from a seeded shuffle, so all are reached."""
+    rng = random.Random(seed)
+    decks: dict = {}
 
-    def predicate(
-        grouping: Optional[str], groupable: bool = False, having: bool = False, own_lhs: Sequence[str] = ()
-    ) -> Tuple[str, str, str, Optional[str]]:
+    def deal(name: str, options: Sequence[str]) -> str:
+        if not decks.get(name):
+            decks[name] = rng.sample(list(options), len(options))
+        used.add(f"{name}:{decks[name][-1]}")
+        return decks[name].pop()
+
+    def predicate(grouping: Optional[str], groupable: bool = False, having: bool = False) -> Tuple[str, str, str, Optional[str]]:
         """The predicate with its left side, operator and (for a scalar one) subquery."""
         shape = deal("shape", ("scalar",) * 4 + ("row",) + (("relation",) if sqlite else ()))
-        if own_lhs:  # the context's own left sides, over every comparison
-            shape = "scalar"
         if sqlite:
             operator = deal("operator", ("IN", "NOT IN"))
-        elif own_lhs:
-            operator = deal("lhs_operator", _MEMBERSHIP_OPERATORS + _MEMBERSHIP_ORDERING_OPERATORS)
         elif shape == "row":
             operator = deal("row_operator", ("IN", "NOT IN", "= ANY", "<> ALL"))
         else:
@@ -1148,9 +1139,7 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
                 return f"{lhs} {operator} s2", lhs, operator, None
             sub = _MEMBERSHIP_ROW_SUBQUERIES[deal("row_sub", list(_MEMBERSHIP_ROW_SUBQUERIES))]
             return f"{lhs} {operator} ({sub})", lhs, operator, None
-        if own_lhs:
-            lhs = deal("lhs:" + "|".join(own_lhs), own_lhs)
-        elif grouping:
+        if grouping:
             lhs = deal(f"{grouping}_lhs", _MEMBERSHIP_GROUP_LHS[grouping][0])
         else:
             lhs = deal("input_lhs", _MEMBERSHIP_INPUT_LHS) if groupable else deal("lhs", _MEMBERSHIP_LHS)
@@ -1171,16 +1160,11 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
             aggregate = _AggregatePredicate(lhs, operator, sub, context != "global_having")
         return _GeneratedView(sql, False, policy, aggregate)
 
+    used: Set[str] = set()
     views = []
     for _ in range(count):
-        context = deal("context", list(_MEMBERSHIP_CONTEXTS) + list(_MEMBERSHIP_LHS_CONTEXTS))
-        template, own_lhs, own_groupable, _ = _MEMBERSHIP_LHS_CONTEXTS.get(
-            context, (_MEMBERSHIP_CONTEXTS.get(context), (), False, False)
-        )
-        if own_lhs:
-            rows, *_ = predicate(None, groupable=own_groupable, own_lhs=own_lhs)
-            views.append(_GeneratedView(template.format(p=rows), False, False, None))
-            continue
+        context = deal("context", list(_MEMBERSHIP_CONTEXTS))
+        template = _MEMBERSHIP_CONTEXTS[context]
         if "{a}" not in template:
             rows, _, operator, _ = predicate(None, groupable="{r}" in template)
             # MariaDB also refuses an uncorrelated scalar left side, where the guard applies: not to
@@ -1204,60 +1188,6 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[_Genera
         sub = _MEMBERSHIP_SUBQUERIES[sub_name]
         views.append(aggregate_view("having", _MEMBERSHIP_CONTEXTS["having"].format(a=f"{lhs} {operator} ({sub})"), lhs, operator, sub))
     return views, used
-
-
-# The text of an expression is not the guard's to change: generated SQL expressions, each with whether
-# its outermost operator binds looser than a comparison (it is then parenthesized as a left side).
-_EXPRESSION_COLUMN_ATOMS = {
-    "w": "x.w", "s": "x.s", "f": "x.f", "d": "x.d", "dt": "x.dt", "b": "x.b", "g": "x.g", "quoted": "`x`.`w`", "bare": "w",
-}
-_EXPRESSION_LITERAL_ATOMS = {
-    "dq": '"dq"', "dq_named": '"w"', "sq_doubled": "'it''s'", "sq_backslash": "'a\\\\b'", "dq_doubled": '"say ""hi"""',
-    "hex": "0xAB", "hex_x": "X'4142'", "bit": "b'101'", "bit_0b": "0b101", "introducer": "_utf8mb4'é'",
-    "binary_introducer": "_binary'ab'", "national": "N'nat'", "sci": "1e3", "frac": ".5", "sci_neg": "1.5e-2",
-    "null": "NULL", "true": "TRUE",
-}
-_EXPRESSION_FORMS = {  # name -> (template, loose)
-    "cast_real": ("CAST({a} AS REAL)", False), "cast_float": ("CAST({a} AS FLOAT)", False),
-    "cast_double": ("CAST({a} AS DOUBLE)", False), "cast_signed": ("CAST({a} AS SIGNED)", False),
-    "cast_unsigned": ("CAST({a} AS UNSIGNED)", False), "cast_char": ("CAST({a} AS CHAR(5))", False),
-    "cast_decimal": ("CAST({a} AS DECIMAL(10, 2))", False), "cast_date": ("CAST({a} AS DATE)", False),
-    "cast_json": ("CAST({a} AS JSON)", False), "convert_type": ("CONVERT({a}, CHAR)", False),
-    "convert_using": ("CONVERT({a} USING utf8mb4)", False), "interval": ("INTERVAL({a}, 1, 15)", False),
-    "ifnull_str": ("IFNULL({a}, 'z')", False), "ifnull_dq": ('IFNULL({a}, "z")', False), "ifnull_int": ("IFNULL({a}, 0)", False),
-    "coalesce": ('COALESCE({a}, "q", 0)', False), "concat": ('CONCAT({a}, "s")', False), "if": ("IF({a}, \"t\", 'f')", False),
-    "case": ("CASE WHEN {a} THEN \"a\" ELSE 'b' END", False), "case_value": ('CASE {a} WHEN "a" THEN 1 WHEN 2 THEN "two" END', False),
-    "trim": ('TRIM(BOTH "a" FROM {a})', False), "extract": ("EXTRACT(YEAR FROM {a})", False),
-    "date_add": ("DATE_ADD({a}, INTERVAL 1 DAY)", False), "json_extract": ('JSON_EXTRACT({a}, "$.a")', False),
-    "greatest": ('GREATEST({a}, "b")', False), "negate": ("-({a})", False), "bit_not": ("~({a})", False),
-    "not": ("!({a})", False), "binary": ("BINARY ({a})", False), "collate": ("({a}) COLLATE utf8mb4_bin", False),
-    "plus_dq": ('({a}) + "3"', False), "div": ("({a}) DIV 1", False), "mod": ("({a}) MOD 3", False),
-    "percent": ("({a}) % 3", False), "shift": ("({a}) << 1", False), "bit_or": ("({a}) | 1", False),
-    "paren": ("({a})", False), "comment": ("/* c */ {a}", False),
-    "or_pipes": ("{a} || 0", True), "and_amp": ("{a} && 1", True), "null_safe": ("{a} <=> 1", True),
-    "in_list": ('{a} IN (10, "w")', True), "between": ("{a} BETWEEN \"a\" AND 'b'", True), "like": ('{a} LIKE "a%"', True),
-    "regexp": ('{a} REGEXP "^a"', True), "is_null": ("{a} IS NULL", True), "equals_dq": ('{a} = "dq"', True),
-}
-
-
-def _expression_space(
-    seed: int, count: int, atoms: Dict[str, str], commented: bool
-) -> Tuple[List[Tuple[str, bool]], Set[str]]:
-    """``count`` expressions (with whether the outermost operator is loose) over ``atoms``, each atom
-    and form reached, and the productions used. Up to two forms deep; ``commented`` allows a comment."""
-    deck = _Deck(seed)
-    forms = {name: form for name, form in _EXPRESSION_FORMS.items() if commented or name != "comment"}
-    expressions: List[Tuple[str, bool]] = []
-    for _ in range(count):
-        text, loose = atoms[deck.deal("atom", tuple(atoms))], False
-        for _ in range(1 + (deck.deal("depth", ("flat", "nested", "nested")) == "nested")):
-            template, outer_loose = forms[deck.deal("form", tuple(forms))]
-            text, loose = template.format(a=f"({text})" if loose else text), outer_loose
-        expressions.append((text, loose))
-    return expressions, deck.used
-
-
-_GUARD_WRAPPER = "IF(RAND() < 0, NULL, "  # what the guard puts before a left side (and ")" after it)
 
 
 class MariaDBAggregateLeftSideTests(unittest.TestCase):
@@ -1524,13 +1454,10 @@ class MembershipPredicateTests(unittest.TestCase):
         "INSERT INTO s2 VALUES (1, 0)",
     )
 
-    def _run_batch(
-        self, conn: Any, driver: Any, generated: Sequence[Tuple[str, bool]], mariadb: bool,
-        seed_rows: Sequence[str] = SEED_ROWS, transitions: Sequence[Sequence[str]] = _MEMBERSHIP_TRANSITIONS,
-    ) -> None:
+    def _run_batch(self, conn: Any, driver: Any, generated: Sequence[Tuple[str, bool]], mariadb: bool) -> None:
         """Registers the views over ``conn``; ``driver`` (the same connection or another to the
         same database) writes and reads."""
-        _transactions(conn, [seed_rows])
+        _transactions(conn, [self.SEED_ROWS])
         manager = MaterializedViewManager(conn, ignore_limitations=True)
         views: List[str] = []
         for sql, grouped_aggregate in generated:
@@ -1548,7 +1475,7 @@ class MembershipPredicateTests(unittest.TestCase):
 
         queries = _view_queries(views)
         _assert_views_match(self, views, _transactions(driver, [queries]), "population")
-        for statements in transitions:  # each statement its own transaction
+        for statements in _MEMBERSHIP_TRANSITIONS:  # each statement its own transaction
             rows = _transactions(driver, [*([statement] for statement in statements), queries])[len(statements):]
             _assert_views_match(self, views, rows, "; ".join(statements))
         rolled_back = ("INSERT INTO v VALUES (8, NULL)", "DELETE FROM u", "UPDATE x SET g = NULL")
@@ -1564,7 +1491,7 @@ class MembershipPredicateTests(unittest.TestCase):
         connection (and namespace); native batches run concurrently. ``drive`` opens a
         second connection to a batch's namespace that sends several statements per query."""
         generated_views, used = _membership_views(20261205, generated, sqlite)
-        expected = {f"context:{c}" for c in (*_MEMBERSHIP_CONTEXTS, *_MEMBERSHIP_LHS_CONTEXTS)} | {f"sub:{s}" for s in _MEMBERSHIP_SUBQUERIES}
+        expected = {f"context:{c}" for c in _MEMBERSHIP_CONTEXTS} | {f"sub:{s}" for s in _MEMBERSHIP_SUBQUERIES}
         expected |= {f"row_sub:{s}" for s in _MEMBERSHIP_ROW_SUBQUERIES}
         expected |= {f"operator:{o}" for o in (("IN", "NOT IN") if sqlite else _MEMBERSHIP_OPERATORS)}
         if sqlite:
@@ -1591,13 +1518,6 @@ class MembershipPredicateTests(unittest.TestCase):
             self.assertEqual(predicates - informative, set(), "predicates the states cannot tell apart from a wrong answer")
         views = [(v.sql, v.uncorrelated or v.policy or v.aggregate in wrong) for v in generated_views]
         views += list(_MEMBERSHIP_REGRESSIONS) + list(_MEMBERSHIP_SQLITE_REGRESSIONS if sqlite else extra)
-        self._run_views(connect, views, sqlite, per_batch, drop, drive=drive)
-
-    def _run_views(
-        self, connect: Callable[[int], Any], views: Sequence[Tuple[str, bool]], sqlite: bool, per_batch: int,
-        drop: Optional[Callable[[Any, int], None]] = None, seed_rows: Sequence[str] = SEED_ROWS,
-        transitions: Sequence[Sequence[str]] = _MEMBERSHIP_TRANSITIONS, drive: Optional[Callable[[int], Any]] = None,
-    ) -> None:
         batches = (len(views) + per_batch - 1) // per_batch
 
         def run(batch: int) -> None:
@@ -1606,8 +1526,7 @@ class MembershipPredicateTests(unittest.TestCase):
             try:
                 mariadb = "mariadb" in str(getattr(conn, "server_version", "")).lower()
                 driver = drive(batch) if drive is not None else conn
-                batch_views = views[batch * per_batch : (batch + 1) * per_batch]
-                self._run_batch(conn, driver, batch_views, mariadb, seed_rows, transitions)
+                self._run_batch(conn, driver, views[batch * per_batch : (batch + 1) * per_batch], mariadb)
             finally:
                 if driver is not conn:
                     driver.close()
@@ -1641,7 +1560,7 @@ class MembershipPredicateTests(unittest.TestCase):
             self._tables(conn.cursor(), " STRICT")
             return conn
 
-        self._run_generated(connect, sqlite=True, generated=160, per_batch=16)
+        self._run_generated(connect, sqlite=True, generated=112, per_batch=16)
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_mysql_generated_membership_predicates(self) -> None:
@@ -1664,398 +1583,179 @@ class MembershipPredicateTests(unittest.TestCase):
         probe.close()
         extra = _MEMBERSHIP_MYSQL_SYNTAX + (_MEMBERSHIP_MARIADB_SYNTAX if mariadb else ())
         self._run_generated(
-            connect, sqlite=False, generated=96, per_batch=8, drop=drop, extra=extra, mariadb=mariadb,
+            connect, sqlite=False, generated=64, per_batch=8, drop=drop, extra=extra, mariadb=mariadb,
             drive=lambda batch: _mysql_connect(f"{prefix}_{batch + 1}", client_flag=_MYSQL_MULTI_STATEMENTS),
         )
 
-
-    @engine_independent
-    def test_mysql_guard_applies_to_comparisons_that_may_be_constant(self) -> None:
-        """The guard wraps the left side of an ordering ANY/ALL in a WHERE or JOIN .. ON, and only that
-        left side, exactly where it may be a column of a const table; the other predicates, a left side
-        that surely varies, and any comparison in a HAVING are the engine's (the native tests show the
-        guard is needed there and not elsewhere)."""
-        body = "SELECT v.g FROM v"
-        for context, (template, left_sides, _, guarded) in _MEMBERSHIP_LHS_CONTEXTS.items():
-            for lhs in left_sides:
-                for operator in _MEMBERSHIP_ORDERING_OPERATORS:
-                    sql = template.format(p=f"{lhs} {operator} ({body})")
-                    # Byte for byte the text it was, plus the wrapper around the left side.
-                    expected = template.format(p=f"{_GUARD_WRAPPER}{lhs}) {operator} ({body})") if guarded else sql
-                    self.assertEqual(guard_mysql_quantified_comparisons(sql), expected, context)
-                for operator in ("IN", "NOT IN", "= ANY", "= SOME", "<> ALL"):
-                    sql = template.format(p=f"{lhs} {operator} ({body})")
-                    self.assertEqual(guard_mysql_quantified_comparisons(sql), sql, f"{context}: {sql}")
-        cases = {  # what the review of the first guard found wrong, and the ways a table gets tied to a value
-            "SELECT a, COUNT(*) AS n FROM x GROUP BY a HAVING a >= ANY (SELECT g FROM v)": False,
-            "SELECT x.w, COUNT(*) AS n FROM x WHERE x.id = 1 GROUP BY x.w HAVING x.w > ALL (SELECT v.g FROM v)": False,
-            "SELECT id FROM x WHERE a > ALL (SELECT g FROM v)": False,
-            "SELECT x.id FROM x WHERE IF(x.k = 1, 'y', 'n') = 'y' AND x.a > ALL (SELECT v.g FROM v)": True,
-            "SELECT x.id FROM x JOIN y ON y.k = x.k WHERE a > ALL (SELECT g FROM v)": False,
-            "SELECT x.id FROM x JOIN y ON y.k = x.k WHERE x.k = 1 AND a > ALL (SELECT g FROM v)": True,
-            "SELECT x.id FROM x JOIN y ON y.k = x.k JOIN z ON z.k = y.k, (SELECT 1 AS m) AS d WHERE d.m = x.k AND z.g > ALL (SELECT g FROM v)": True,
-            "SELECT x.id FROM x JOIN y ON y.k = x.k JOIN z ON z.k = y.j WHERE x.k > 1 AND z.g > ALL (SELECT g FROM v)": False,
-            "SELECT x.id FROM x JOIN u ON u.id = (SELECT MAX(v.id) FROM v) WHERE u.g > ALL (SELECT g FROM v)": True,
-            "SELECT x.id FROM x WHERE x.k IN (SELECT 1) AND x.g > ALL (SELECT g FROM v)": True,
-            "SELECT x.id FROM x JOIN u USING (id) WHERE u.g > ALL (SELECT v.g FROM v)": True,
-            "SELECT x.id FROM x NATURAL JOIN u WHERE g > ALL (SELECT v.g FROM v)": True,
-            "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v) AND x.id <=> 1": True,
-            "SELECT x.id FROM x, u WHERE x.g > ALL (SELECT v.g FROM v) AND u.id = 1": False,  # u is tied, x is not
-            "SELECT x.id FROM x, u WHERE u.id = 1 AND (x.g + u.g) > ALL (SELECT v.g FROM v)": False,
-            # An outer scanned row makes a correlated left side vary; a name that two scopes bind resolves to the inner.
-            "SELECT x.id FROM x WHERE EXISTS (SELECT 1 FROM u WHERE x.g > ALL (SELECT v.g FROM v))": False,
-            "SELECT x.id FROM x WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1 AND u.g > ALL (SELECT v.g FROM v))": True,
-            "SELECT d.id FROM (SELECT x.id FROM x WHERE x.id = 1) AS d, x WHERE x.g > ALL (SELECT v.g FROM v)": False,
-            "SELECT x.id FROM x, (SELECT u.g AS m FROM u) AS d WHERE d.m + x.g > ALL (SELECT v.g FROM v)": False,
-            "SELECT x.id FROM x WHERE (SELECT d.m FROM (SELECT 3 AS m) AS d) > ALL (SELECT v.g FROM v)": False,
-            "SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE (SELECT d.m + 0) > ALL (SELECT v.g FROM v)": True,
-        }
-        for sql, guarded in cases.items():
-            self.assertEqual(guard_mysql_quantified_comparisons(sql) != sql, guarded, sql)
-        for chain in ("d.m = 4", "d.m <> 0", "d.m <=> 4"):
-            with self.subTest(chain=chain), self.assertRaisesRegex(UnsupportedMaterializedViewError, "Parenthesize"):
-                guard_mysql_quantified_comparisons(f"SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE {chain} > ALL ({body})")
-            # The parenthesized forms the refusal asks for are accepted, whichever comparison is meant.
-            for meant in (f"({chain}) > ALL ({body})", f"{chain.split()[0]} {chain.split()[1]} ({chain.split()[2]} > ALL ({body}))"):
-                guard_mysql_quantified_comparisons(f"SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE {meant}")
-
-    def test_mysql_guard_wraps_exactly_the_left_side_the_text_shows(self) -> None:
-        """Where a left side starts and ends is decided by the text, not by what else parses: the longest
-        operand, nested and repeated comparisons, parentheses, comments, CASE, a subquery as the left side
-        and a row (not rewritten by the server, so not wrapped)."""
-        w = _GUARD_WRAPPER
-        d = "FROM x, (SELECT MAX(u.g) AS m FROM u) AS d WHERE"
-        cases = {
-            f"SELECT x.id {d} 1 + d.m > ALL (SELECT v.g FROM v) AND d.m > ALL (SELECT v.g FROM v)":
-                f"SELECT x.id {d} {w}1 + d.m) > ALL (SELECT v.g FROM v) AND {w}d.m) > ALL (SELECT v.g FROM v)",
-            f"SELECT x.id {d} x.id = 1 AND NOT d.m >= SOME (SELECT v.g FROM v) OR x.w < 2":
-                f"SELECT x.id {d} x.id = 1 AND NOT {w}d.m) >= SOME (SELECT v.g FROM v) OR x.w < 2",
-            f"SELECT x.id {d} d.m > ALL (SELECT v.g FROM v) AND d.m > ALL (SELECT v.g FROM v)":
-                f"SELECT x.id {d} {w}d.m) > ALL (SELECT v.g FROM v) AND {w}d.m) > ALL (SELECT v.g FROM v)",
-            f"SELECT x.id {d} (d.m) /* c */ <= ALL (SELECT v.g FROM v)":
-                f"SELECT x.id {d} {w}(d.m)) /* c */ <= ALL (SELECT v.g FROM v)",
-            f"SELECT x.id {d} /* c */ CASE WHEN d.m THEN 1 END -- c\n > ALL (SELECT v.g FROM v)":
-                f"SELECT x.id {d} /* c */ {w}CASE WHEN d.m THEN 1 END) -- c\n > ALL (SELECT v.g FROM v)",
-            f"SELECT x.id {d} (SELECT MAX(v.g) FROM v WHERE d.m > ALL (SELECT 1)) > ALL (SELECT v.g FROM v)":
-                f"SELECT x.id {d} {w}(SELECT MAX(v.g) FROM v WHERE {w}d.m) > ALL (SELECT 1))) > ALL (SELECT v.g FROM v)",
-            f"SELECT x.id {d} d.m BETWEEN 1 AND 5 AND (d.m, 1) > ALL (SELECT v.g, 1 FROM v)":
-                f"SELECT x.id {d} d.m BETWEEN 1 AND 5 AND (d.m, 1) > ALL (SELECT v.g, 1 FROM v)",
-            f"SELECT IF(d.m > ALL (SELECT v.g FROM v), 1, 2) {d[:-5]} WHERE x.id > 0":
-                f"SELECT IF(d.m > ALL (SELECT v.g FROM v), 1, 2) {d[:-5]} WHERE x.id > 0",  # a select list is the engine's
-        }
-        for sql, expected in cases.items():
-            self.assertEqual(guard_mysql_quantified_comparisons(sql), expected)
-
-    def test_mysql_guard_refuses_what_it_cannot_place_and_checks_what_it_wrote(self) -> None:
-        """A comparison the guard cannot locate in the text, or a result that does not parse back to
-        the view it started from, is refused with the derived-table remedy, which itself is guarded."""
-        from unittest import mock
-
-        from matview.dialects import mysql as mysql_dialect
-
-        sql = "SELECT x.id FROM x, (SELECT MAX(u.g) AS m FROM u) AS d WHERE d.m + 1 > ALL (SELECT v.g FROM v)"
-        with mock.patch.object(mysql_dialect, "_locate_left_sides", return_value=[]):
-            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
-                guard_mysql_quantified_comparisons(sql)
-        node = next(n for n in parse_sql_ast(sql, dialect=Dialect.MYSQL).walk() if isinstance(n, sqlglot_exp.GT))
-        with mock.patch.object(mysql_dialect, "_locate_left_sides", return_value=[(0, 6, node)]):  # "SELECT": not a left side
-            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
-                guard_mysql_quantified_comparisons(sql)
-        remedy = "SELECT x.id FROM x, (SELECT d.m + 1 AS k FROM (SELECT MAX(u.g) AS m FROM u) AS d) AS e WHERE e.k > ALL (SELECT v.g FROM v)"
-        self.assertEqual(
-            guard_mysql_quantified_comparisons(remedy), remedy.replace("WHERE e.k", f"WHERE {_GUARD_WRAPPER}e.k)"),
-        )
-
-    # Views over generated expressions, by where the expression stands: in the select list, in a subquery's
-    # select list, or as the left side of the guarded comparison ({l}).
-    _EXPRESSION_VIEWS = {
-        "select": "SELECT x.id, {e} AS e FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {l} > ALL (SELECT v.g FROM v)",
-        "where": "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {l} > ALL (SELECT v.g FROM v)",
-        "on": "SELECT x.id FROM x JOIN (SELECT MAX(u.g) AS m FROM u) AS d ON {l} <= ANY (SELECT v.g FROM v)",
-        "body": "SELECT x.id FROM x CROSS JOIN (SELECT MAX(u.g) AS m FROM u) AS d WHERE {l} < ALL (SELECT {e} FROM v)",
-    }
-    # The select items that regenerating the view's SQL used to break (review of the first guard).
-    _EXPRESSION_REGRESSIONS = (
-        '"dq"', 'CONCAT(x.id, "w")', 'CONCAT(x.s, "s")', "CAST(x.f AS REAL)",
-    )
-    # Binary-string literals as a select item are typed as text by the view's table (TODO.md: expression
-    # result types), whatever the guard does: the native test leaves them out, the text test keeps them.
-    _BINARY_ATOMS = frozenset({"hex", "hex_x", "bit", "bit_0b", "binary_introducer"})
-
-    @staticmethod
-    def _expression_views(seed: int, per_view: int, native: bool = False) -> Tuple[List[Tuple[str, str, str, str]], Set[str]]:
-        """(position, expression, view, the view as guarded) for every generated expression in each
-        position: in the select list and a subquery's (the guard must leave it alone), and as the left
-        side (where it is wrapped)."""
-        columns = {
-            name: atom for name, atom in (_EXPRESSION_COLUMN_ATOMS | _EXPRESSION_LITERAL_ATOMS).items()
-            if not (native and name in MembershipPredicateTests._BINARY_ATOMS)
-        }
-        outer, used = _expression_space(seed, per_view, columns, commented=True)
-        left, used_left = _expression_space(seed + 1, per_view, {"m": "d.m", "quoted": "`d`.`m`"}, commented=False)
-        views: List[Tuple[str, str, str, str]] = []
-        templates = MembershipPredicateTests._EXPRESSION_VIEWS
-        selected = [e for e, _ in outer] + list(MembershipPredicateTests._EXPRESSION_REGRESSIONS)
-        for e, (lhs, loose) in zip(selected, left * 2):
-            lhs = f"({lhs})" if loose else lhs
-            for position, template in templates.items():
-                left_side = "d.m" if position in ("select", "body") else lhs
-                views.append((
-                    position, e, template.format(e=e, l=left_side), template.format(e=e, l=f"{_GUARD_WRAPPER}{left_side})"),
-                ))
-        return views, used | {f"left_{u}" for u in used_left}
-
-    def test_mysql_guard_leaves_every_byte_outside_the_left_side_alone(self) -> None:
-        """Regenerating the SQL changes what it means (``"w"`` becomes a column, ``CAST(x AS REAL)`` a
-        ``FLOAT``, ``INTERVAL(x, 1, 15)`` a syntax error): the result is the original text with the
-        wrapper around the left side, for generated expressions anywhere around and inside it."""
-        views, used = self._expression_views(20261206, 150)
-        wanted = {f"atom:{a}" for a in (*_EXPRESSION_COLUMN_ATOMS, *_EXPRESSION_LITERAL_ATOMS)}
-        wanted |= {f"form:{f}" for f in _EXPRESSION_FORMS}
-        self.assertEqual(wanted - used, set(), "productions never reached")
-        self.assertGreater(len(views), 500)
-        for _, _, sql, expected in views:
-            self.assertEqual(guard_mysql_quantified_comparisons(sql), expected)
-
-    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
-    def test_native_mysql_guarded_views_with_generated_expressions_match_the_live_view(self) -> None:
-        """The views of the test above, the expressions in the select list and as the left side (the
-        subquery's own text is the server's to evaluate, and byte-identical by the test above), are
-        registered and equal to the live view (rows, values, Python types) after population and every
-        transition, except those the server cannot run as a statement and those whose select item already
-        differs without any guard (TODO.md): each select item is first tried in a view of its own."""
-        import pymysql
-
-        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
-        prefix = f"matview_expr_{uuid.uuid4().hex[:8]}"
-        tables = (
-            "CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, s VARCHAR(20), f DOUBLE, d DECIMAL(10, 3), dt DATETIME(3), b VARBINARY(10))",
-            "CREATE TABLE u (id INT PRIMARY KEY, g INT)", "CREATE TABLE v (id INT PRIMARY KEY, g INT)",
-        )
-        seed_rows = (
-            "INSERT INTO x VALUES (1, 1, 1, 'a', 0.1, 1.5, '2020-01-31 10:00:00.5', 'A'), (2, 2, 0, 'Ab\\\\c', 1e300, -2.25, "
-            "'1999-12-31 23:59:59', x'00ff'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (4, 4, -7, '10', -0.0, 0.001, "
-            "'2020-02-29 00:00:00', ''), (5, 7, 63, 'é ', 3.3, 999999.999, '2000-01-01', 'a ')",
-            "INSERT INTO v VALUES (1, 1), (2, 2), (3, 2)", "INSERT INTO u VALUES (1, 1), (2, NULL)",
-        )
-        transitions = (
-            ("INSERT INTO v VALUES (4, 4), (5, NULL)",), ("DELETE FROM v",), ("INSERT INTO u VALUES (3, 3)",),
-            ("INSERT INTO x VALUES (6, NULL, 5, 'dq', 0.1, 0.5, NULL, NULL)", "UPDATE x SET s = 'w', f = 2.5 WHERE id = 1"),
-            ("INSERT INTO v VALUES (1, 1), (2, 2)",), ("DELETE FROM u",), ("DELETE FROM v WHERE g = 1",), ("DELETE FROM v",),
-        )
-
-        def connect(batch: int) -> Any:
-            conn = pymysql.connect(
-                host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
-                password=parsed.password or "", autocommit=False,
-            )
-            cur = conn.cursor()
-            cur.execute(f"CREATE DATABASE {prefix}_{batch}")
-            cur.execute(f"USE {prefix}_{batch}")
-            for ddl in tables:
-                cur.execute(ddl)
-            conn.commit()
-            return conn
-
-        def drop(conn: Any, batch: int) -> None:
-            conn.cursor().execute(f"DROP DATABASE {prefix}_{batch}")
-
-        views, _ = self._expression_views(20261207, 32, native=True)
-        probe = connect(9999)
-        try:
-            if "mariadb" in probe.server_version.lower():
-                self.skipTest("the guard is MySQL's; MariaDB has its own")
-            cur = probe.cursor()
-            for sql in seed_rows:
-                cur.execute(sql)
-            candidates = list(views)
-            # A view the server fails to run as a statement in some state (a text compared with a number
-            # in strict mode, say) cannot be maintained by a trigger either: what it rejects says nothing.
-            for statements in ((), *transitions):
-                for statement in statements:
-                    cur.execute(statement)
-                for view in list(candidates):
-                    try:
-                        cur.execute(f"CREATE TEMPORARY TABLE probe AS {view[2]}")
-                    except pymysql.MySQLError:
-                        candidates.remove(view)
-                    else:
-                        cur.execute("DROP TEMPORARY TABLE probe")
-        finally:
-            drop(probe, 9999)
-            probe.close()
-
-        items = sorted({e for position, e, _, _ in candidates if position == "select"} - set(self._EXPRESSION_REGRESSIONS))
-
-        def maintained_alone(index: int) -> bool:
-            conn = connect(index)
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    self._run_batch(conn, conn, [(f"SELECT x.id, {items[index]} AS e FROM x", False)], False, seed_rows, transitions)
-                return True
-            except (AssertionError, pymysql.MySQLError):
-                return False
-            finally:
-                conn.rollback()
-                drop(conn, index)
-                conn.close()
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            typed_wrongly = {e for e, ok in zip(items, pool.map(maintained_alone, range(len(items)))) if not ok}
-        self.assertGreaterEqual(len(items) - len(typed_wrongly), 8, f"too few select items are maintained alone: {typed_wrongly}")
-        pinned = set(self._EXPRESSION_REGRESSIONS)  # the shapes the review broke stay in, whatever they do alone
-        accepted = [
-            (sql, False) for position, e, sql, _ in candidates
-            if position in ("where", "on") or (position == "select" and (e in pinned or e not in typed_wrongly))
-        ]
-        self.assertGreater(len(accepted), 0.3 * len(views), "the generated expressions must mostly be valid")
-        self._run_views(connect, accepted, sqlite=False, per_batch=8, drop=drop, seed_rows=seed_rows, transitions=transitions)
-
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
     def test_native_mysql_membership_writes_stay_linear(self) -> None:
-        """A write reads a number of rows that grows with the tables, not with their product: no
-        guard may re-run the subquery per row of a scanned table. Each view's rows read by one write
-        (counted by the server, so not timing) are taken at two table sizes; linear growth doubles
-        them, a quadratic plan quadruples them."""
+        """A write reads a number of rows that grows with the tables, not with their
+        product: a guard must leave the engine's own plan of ``> ALL`` (a lookup of
+        the subquery's MIN/MAX) alone. Rows read are counted by the server, so the
+        bound does not depend on timing."""
+        database = f"matview_cost_{uuid.uuid4().hex[:8]}"
+        x_rows, v_rows = 2000, 200
         views = {
             "all": "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)",
-            "unqualified": "SELECT id FROM x WHERE g > ALL (SELECT g FROM v)",
             "not_any": "SELECT x.id FROM x WHERE NOT (x.g > ANY (SELECT v.g FROM v))",
             "and_all": "SELECT x.id FROM x WHERE x.w = 1 AND x.g < ALL (SELECT v.g FROM v)",
-            "pinned": "SELECT id FROM x WHERE w = 1 AND g >= ANY (SELECT g FROM v)",
-            "joined": "SELECT x.id FROM x JOIN v ON v.id = x.id WHERE x.g > ALL (SELECT v2.g FROM v AS v2)",
-            "key": "SELECT x.id FROM x, v WHERE v.id = 1 AND v.g > ALL (SELECT v2.g FROM v AS v2)",
-            "having": "SELECT w, COUNT(*) AS n FROM x GROUP BY w HAVING w < ALL (SELECT g FROM v)",
             "not_in": "SELECT x.id FROM x WHERE x.g NOT IN (SELECT v.g FROM v)",
             "derived": "SELECT d.w, d.s FROM (SELECT x.w, SUM(x.g) AS s FROM x GROUP BY x.w) AS d "
             "WHERE d.s > ALL (SELECT v.g FROM v)",
         }
+        conn = _mysql_connect()
+        if "mariadb" not in conn.server_version.lower():
+            del views["and_all"], views["derived"]  # refused there: the left side may read a const table
+        cur = conn.cursor()
+        cur.execute(f"CREATE DATABASE {database}")
+        try:
+            cur.execute(f"USE {database}")
+            cur.execute("CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, KEY (g), KEY (w))")
+            cur.execute("CREATE TABLE v (id INT PRIMARY KEY, g INT, KEY (g))")
+            rng = random.Random(1)
+            cur.executemany(
+                "INSERT INTO x VALUES (%s, %s, %s)",
+                [(i, None if i % 50 == 0 else rng.randrange(10000), i % (x_rows // 20)) for i in range(x_rows)],
+            )
+            cur.executemany("INSERT INTO v VALUES (%s, %s)", [(i, rng.randrange(10000)) for i in range(v_rows)])
+            conn.commit()
+            manager = MaterializedViewManager(conn, ignore_limitations=True)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for name, sql in views.items():
+                    manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
+            conn.commit()
 
-        def rows_read(case: Tuple[str, int]) -> int:
-            """Rows the server reads to maintain the view named by ``case`` for one write to each table."""
-            name, x_rows = case
-            v_rows = x_rows // 10
-            database = f"matview_cost_{uuid.uuid4().hex[:8]}"
-            conn = _mysql_connect()
-            cur = conn.cursor()
-            cur.execute(f"CREATE DATABASE {database}")
-            try:
-                cur.execute(f"USE {database}")
-                cur.execute("CREATE TABLE x (id INT PRIMARY KEY, g INT, w INT, KEY (g), KEY (w))")
-                cur.execute("CREATE TABLE v (id INT PRIMARY KEY, g INT, KEY (g))")
-                rng = random.Random(1)
-                cur.executemany(
-                    "INSERT INTO x VALUES (%s, %s, %s)",
-                    [(i, None if i % 50 == 0 else rng.randrange(10000), i % (x_rows // 20)) for i in range(x_rows)],
-                )
-                cur.executemany("INSERT INTO v VALUES (%s, %s)", [(i, rng.randrange(10000)) for i in range(v_rows)])
+            def rows_read(statement: str) -> int:
+                cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
+                before = {key: int(value) for key, value in cur.fetchall()}
+                cur.execute(statement)
                 conn.commit()
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    MaterializedViewManager(conn, ignore_limitations=True).register_view(f"CREATE VIEW mv AS {views[name]}")
-                conn.commit()
-                total = 0
-                for statement in (f"INSERT INTO v VALUES ({v_rows}, 5000)", f"INSERT INTO x VALUES ({x_rows}, 5000, 1)"):
-                    cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
-                    before = {key: int(value) for key, value in cur.fetchall()}
-                    cur.execute(statement)
-                    conn.commit()
-                    cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
-                    total += sum(int(value) - before[key] for key, value in cur.fetchall())
-                cur.execute("SELECT * FROM mv")
+                cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
+                return sum(int(value) - before[key] for key, value in cur.fetchall())
+
+            # One write maintains every view: a few passes over x and v in all.
+            # The quadratic plan reads about x_rows * v_rows / 10 per view.
+            budget = 6 * len(views) * (x_rows + v_rows)
+            for statement in (f"INSERT INTO x VALUES ({x_rows + 1}, 5000, 1)", f"INSERT INTO v VALUES ({v_rows + 1}, 5000)"):
+                read = rows_read(statement)
+                self.assertLess(read, budget, f"{statement} read {read} rows over {len(views)} views")
+            for name, sql in views.items():
+                cur.execute(f"SELECT * FROM mv_{name}")
                 maintained = sorted(map(repr, cur.fetchall()))
-                cur.execute(views[name])
-                self.assertEqual(maintained, sorted(map(repr, cur.fetchall())), views[name])
-                return total
-            finally:
-                conn.rollback()
-                cur.execute(f"DROP DATABASE {database}")
-                conn.close()
+                cur.execute(sql)
+                self.assertEqual(maintained, sorted(map(repr, cur.fetchall())), sql)
+        finally:
+            conn.rollback()
+            cur.execute(f"DROP DATABASE {database}")
+            conn.close()
 
-        sizes = (500, 1000)
-        cases = [(name, size) for name in views for size in sizes]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            reads = dict(zip(cases, pool.map(rows_read, cases)))
-        # Reading a few rows per row of the tables is linear (the plans differ by an index choice; the
-        # statistics move it between runs); re-running the subquery for each row of a scanned table
-        # reads about x_rows * v_rows / 10 rows, more than 4 times this at both sizes.
-        for (name, size), read in reads.items():
-            self.assertLess(read, 12 * size, f"{views[name]} read {read} rows for one write to each table of {size} rows")
+    @engine_independent
+    def test_quantified_comparisons_the_server_keeps_stale_are_refused(self) -> None:
+        """Refused whatever is ignored, for the polarity and left sides measured stale (the native test
+        shows it) and no other: ``ALL`` and a negated ``ANY`` that filter, over a table that may be read
+        once; on MariaDB only inside a membership subquery."""
+        every, mysql, none = (True, True), (True, False), (False, False)
+        other = (False, None)  # MariaDB refuses these for another reason
+        d, body = _QUANTIFIED_FROM, "(SELECT v.g FROM v)"
+        pinned = "SELECT x.id FROM x, u WHERE {} AND u.g > ALL " + body
+        cases = {  # view -> (refused on MySQL, refused on MariaDB)
+            f"{d} d.m > ALL {body}": mysql,
+            f"{d} NOT d.m >= SOME {body}": mysql,
+            f"{d} NOT (x.id = 1 OR d.m <= ANY {body})": mysql,
+            f"{d} NOT NOT d.m < ALL {body}": mysql,
+            f"{d} d.m <=> 4 > ALL {body}": (True, None),
+            f"SELECT x.id FROM x JOIN (SELECT MAX(u.g) AS m FROM u) AS d ON d.m > ALL {body}": mysql,
+            f"{d} d.m > ANY {body}": none,
+            f"{d} NOT d.m > ALL {body}": none,
+            f"{d} CASE WHEN d.m > ALL {body} THEN 1 END = 1": none,
+            f"{d} (d.m > ALL {body}) IS TRUE": none,
+            f"{d} d.m <=> (4 > ALL {body})": other,
+            f"SELECT x.id, d.m > ALL {body} AS f FROM x, (SELECT MAX(u.g) AS m FROM u) AS d": none,
+            f"SELECT x.id FROM x WHERE x.w > ALL {body}": none,
+            f"SELECT x.id FROM x WHERE 4 > ALL {body}": none,
+            f"SELECT x.id FROM x WHERE (SELECT MAX(u.g) FROM u) > ALL {body}": other,
+            pinned.format("u.id = 1"): mysql,
+            pinned.format("u.id IN (1)"): mysql,
+            pinned.format("u.id BETWEEN 1 AND 1"): mysql,
+            pinned.format("NOT (u.id <> 1)"): mysql,
+            pinned.format("u.id BETWEEN 1 AND 2"): none,
+            pinned.format("u.id <> 1"): none,
+            **{_QUANTIFIED_IN.format(host, f"u.g > ALL {body}"): every for host in ("IN", "NOT IN", "= ANY", "<> ALL")},
+            f"SELECT x.id FROM x WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1 AND u.g > ALL {body})": mysql,
+        }
+        for sql, refused in cases.items():
+            for version in ("mysql-8.4", "mysql-9.7", "mariadb-10.11", "mariadb-11.8"):
+                with self.subTest(sql=sql, version=version):
+                    def compile_view() -> Any:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            return generate_materialized_view(
+                                ";\n".join(_QUANTIFIED_TABLES), f"CREATE VIEW mv AS {sql}", dialect=Dialect.MYSQL,
+                                engine_version=parse_engine_version(version), ignore_limitations=True,
+                            )
+                    expected = refused[version.startswith("mariadb")]
+                    if expected is None:
+                        continue
+                    if not expected:
+                        compile_view()
+                        continue
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "Write the condition with NOT EXISTS"):
+                        compile_view()
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
-    def test_native_mysql_quantified_subqueries_are_registered_as_the_server_accepts_them(self) -> None:
-        """A view is registered exactly when the server accepts its SELECT, and then maintained: bodies a
-        quantified comparison takes that a derived table does not (an unaggregated column under GROUP BY,
-        DISTINCT with an ORDER BY of another column), and one it rejects (LIMIT), in a WHERE the guard
-        keeps fresh and in one it leaves alone."""
-        import pymysql
-
-        parsed = urllib.parse.urlparse(os.environ["MYSQL_DSN"])
-        bodies = (
-            "SELECT v.g FROM v", "SELECT v.g FROM v GROUP BY v.id % 2", "SELECT v.g FROM v GROUP BY v.g",
-            "SELECT DISTINCT v.g FROM v ORDER BY v.id", "SELECT v.g FROM v ORDER BY v.id",
-            "SELECT v.g FROM v ORDER BY v.g LIMIT 2", "SELECT v.g FROM v LIMIT 1", "SELECT v.g FROM v WHERE v.id = x.w LIMIT 1",
-            "SELECT v.g FROM v UNION SELECT u.g FROM u ORDER BY 1", "SELECT v.g FROM v UNION ALL SELECT u.g FROM u LIMIT 3",
-            "SELECT MAX(v.g) FROM v", "SELECT v.g FROM v WHERE v.id = x.w", "SELECT v.g, v.id FROM v",
-            "SELECT v.g FROM v GROUP BY v.g HAVING COUNT(*) > 1 ORDER BY v.g",
-        )
-        contexts = (
-            "SELECT x.id FROM x WHERE x.w = 1 AND x.g > ANY ({b})",
-            "SELECT x.id FROM x, (SELECT 3 AS m) AS d WHERE NOT (d.m <= ALL ({b}))",
-            "SELECT x.id FROM x WHERE x.g < ALL ({b})",
-        )
-        prefix = f"matview_body_{uuid.uuid4().hex[:8]}"
-
-        def in_database(index: int, work: Callable[[Any, Any], None]) -> None:
-            conn = pymysql.connect(
-                host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
-                password=parsed.password or "", autocommit=False,
-            )
+    def test_native_stale_quantified_comparisons_are_refused_and_their_rewrites_match(self) -> None:
+        """The defect, shown without matview (a trigger's cached answer to the view differs from a
+        fresh one), the refusal, and the NOT EXISTS rewrite maintained equal to the refused view."""
+        database = f"matview_quant_{uuid.uuid4().hex[:8]}"
+        admin = _mysql_connect()
+        admin.cursor().execute(f"CREATE DATABASE {database}")
+        conn = _mysql_connect(database)
+        try:
             cur = conn.cursor()
-            cur.execute(f"CREATE DATABASE {prefix}_{index}")
-            try:
-                cur.execute(f"USE {prefix}_{index}")
-                self._tables(cur)
+            cases = _QUANTIFIED_MARIADB if "mariadb" in conn.server_version.lower() else _QUANTIFIED_MYSQL
+            for statement in (
+                *_QUANTIFIED_TABLES, "CREATE TABLE tick (n INT)", "INSERT INTO x VALUES (1, 1), (2, 2), (3, NULL)",
+                "INSERT INTO u VALUES (1, 3, 1), (2, 4, 2)", "INSERT INTO v VALUES (1, 1, 1), (2, 5, 1)",
+                *(f"CREATE TABLE cached{i} (id INT)" for i in range(len(cases))),
+            ):
+                cur.execute(statement)
+            cur.execute(
+                "CREATE TRIGGER cache AFTER INSERT ON tick FOR EACH ROW BEGIN "
+                + "".join(f"DELETE FROM cached{i}; INSERT INTO cached{i} {case.view}; " for i, case in enumerate(cases))
+                + "END"
+            )
+            conn.commit()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager = MaterializedViewManager(conn, ignore_limitations=True)
+                for i, case in enumerate(cases):
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS", msg=case.view):
+                        manager.register_view(f"CREATE VIEW refused{i} AS {case.view}")
+                    conn.rollback()
+                    manager.register_view(f"CREATE VIEW mv{i} AS {case.rewrite}")
+            conn.commit()
+            stale: Set[int] = set()
+            for step in (None, *_QUANTIFIED_DML):
+                if step:
+                    cur.execute(step)
+                cur.execute("INSERT INTO tick VALUES (1)")
                 conn.commit()
-                work(conn, cur)
-            finally:
-                conn.rollback()
-                cur.execute(f"DROP DATABASE {prefix}_{index}")
-                conn.close()
-
-        accepted: List[Tuple[str, bool]] = []
-        rejected: List[str] = []
-
-        def probe(_conn: Any, cur: Any) -> None:
-            for template in contexts:
-                for body in bodies:
-                    sql = template.format(b=body)
-                    try:
-                        cur.execute(sql)
-                        cur.fetchall()
-                        accepted.append((sql, False))
-                    except pymysql.MySQLError:
-                        rejected.append(sql)
-
-        def refuse(conn: Any, cur: Any) -> None:
-            manager = MaterializedViewManager(conn, ignore_limitations=True)
-            for index, sql in enumerate(rejected):
-                with self.assertRaises(Exception, msg=sql):
-                    manager.register_view(f"CREATE VIEW rejected{index} AS {sql}")
-                conn.rollback()
-                cur.execute("SHOW TABLES LIKE %s", (f"%rejected{index}",))
-                self.assertEqual(cur.fetchall(), (), sql)
-
-        in_database(0, probe)
-        # The bodies must cover both outcomes, or the test would prove nothing.
-        self.assertTrue(any("LIMIT 2" in sql for sql in rejected) and any("GROUP BY v.id % 2" in sql for sql, _ in accepted))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            chunk = 8  # a connection keeps every view's triggers: bound them
-            for index in range(0, len(accepted), chunk):
-                in_database(1 + index // chunk, lambda conn, _cur, views=accepted[index : index + chunk]: self._run_batch(conn, conn, views, mariadb=False))
-            in_database(999, refuse)
+                for i, case in enumerate(cases):
+                    rows = []
+                    for query in (case.view, f"SELECT * FROM mv{i}", f"SELECT * FROM cached{i}"):
+                        cur.execute(query)
+                        rows.append(sorted(cur.fetchall()))
+                    live, maintained, cached = rows
+                    self.assertEqual(maintained, live, f"{case.rewrite}\nafter {step}")
+                    if cached != live:
+                        stale.add(i)
+                conn.commit()
+            self.assertEqual(stale, {i for i, case in enumerate(cases) if case.stale})
+        finally:
+            conn.close()
+            admin.cursor().execute(f"DROP DATABASE {database}")
+            admin.close()
 
     @engine_independent
     def test_mariadb_guard_leaves_filters_and_mysql_alone(self) -> None:

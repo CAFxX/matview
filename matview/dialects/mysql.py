@@ -233,28 +233,16 @@ def _refuse_aggregate_left_side(
 
 
 _ORDERING_NODES = (sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE)
-# What can make a table a ``const`` table (read once, before the join): a unique-key lookup needs an equality.
-_PINNING_NODES = (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ, sqlglot_exp.In)
 
 
-def _is_ordering_quantified(node: sqlglot_exp.Expr) -> bool:
-    if not isinstance(node, _ORDERING_NODES):
-        return False
-    right = node.expression
-    # sqlglot reads ``ALL ((SELECT ..))`` as a call of a function named ALL.
-    return isinstance(right, (sqlglot_exp.Any, sqlglot_exp.All)) or (
-        isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in ("ANY", "SOME", "ALL")
-    )
-
-
-def _stands_in_condition(node: sqlglot_exp.Expr) -> bool:
-    """Whether ``node`` is part of a WHERE or JOIN .. ON condition."""
-    parent = node.parent
-    while parent is not None and not isinstance(parent, (sqlglot_exp.Select, sqlglot_exp.Subquery, sqlglot_exp.SetOperation)):
-        if isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Join)):
-            return True
-        parent = parent.parent
-    return False
+def _pins(node: sqlglot_exp.Expr) -> bool:
+    """Whether MySQL can read ``node`` as the equality that makes a table ``const`` (read once, before
+    the join, by a unique key): also ``x BETWEEN a AND a`` and, under a NOT, ``x <> a``."""
+    if isinstance(node, (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ, sqlglot_exp.In)):
+        return True
+    if isinstance(node, sqlglot_exp.Between):
+        return node.args["low"] == node.args["high"]
+    return isinstance(node, sqlglot_exp.NEQ) and node.find_ancestor(sqlglot_exp.Not) is not None
 
 
 class _Sources:
@@ -279,7 +267,7 @@ class _Sources:
         for scope in scopes:
             if any(j.args.get("using") or j.args.get("method") for j in scope.expression.args.get("joins") or ()):
                 self._const.update(id(t) for t in self._sources[id(scope)].values() if isinstance(t, sqlglot_exp.Table))
-        equalities = [n for n in root.walk() if isinstance(n, _PINNING_NODES)]
+        equalities = [n for n in root.walk() if _pins(n)]
         while any([self._tie(node) for node in equalities]):  # a table tied to a const table is const too
             pass
 
@@ -331,7 +319,8 @@ class _Sources:
         if isinstance(node, sqlglot_exp.In):
             pairs = [(node.this, [*(node.expressions or ()), *([node.args["query"]] if node.args.get("query") else [])])]
         else:
-            pairs = [(node.this, [node.expression]), (node.expression, [node.this])]
+            other = node.args["low"] if isinstance(node, sqlglot_exp.Between) else node.expression
+            pairs = [(node.this, [other]), (other, [node.this])]
         block = self._scope_holding(node)
         changed = False
         for tied, others in pairs:
@@ -365,177 +354,101 @@ def _inside(node: sqlglot_exp.Expr, ancestor: sqlglot_exp.Expr) -> bool:
     return current is ancestor
 
 
-def _paren_pairs(toks: Sequence[Any]) -> Dict[int, int]:
-    """Token index of each "(" -> index of its ")"."""
-    close_of: Dict[int, int] = {}
-    stack: List[int] = []
-    for i, tok in enumerate(toks):
-        if tok.token_type == SQLGlotTokenType.L_PAREN:
-            stack.append(i)
-        elif tok.token_type == SQLGlotTokenType.R_PAREN and stack:
-            close_of[stack.pop()] = i
-    return close_of
-
-
-_GUARD_PREFIX = "IF(RAND() < 0, NULL, "
-_ORDERING_TOKENS = {SQLGlotTokenType.LT, SQLGlotTokenType.LTE, SQLGlotTokenType.GT, SQLGlotTokenType.GTE}
-# Outside a CASE, an operand of a comparison reaches back no further than one of these.
-_OPERAND_BOUNDARIES = _PREDICATE_BOUNDARIES | {SQLGlotTokenType.JOIN, SQLGlotTokenType.USING, SQLGlotTokenType.UNION}
-
-
-def _is_guard(node: sqlglot_exp.Expr) -> bool:
-    return (
-        isinstance(node, sqlglot_exp.If)
-        and isinstance(node.args.get("this"), sqlglot_exp.LT)
-        and isinstance(node.this.this, sqlglot_exp.Rand)
-        and isinstance(node.args.get("true"), sqlglot_exp.Null)
-    )
-
-
-def _without_guards(tree: sqlglot_exp.Expr) -> Tuple[sqlglot_exp.Expr, int]:
-    """``tree`` with every ``IF(RAND() < 0, NULL, x)`` (below its root) replaced by ``x``, and how many there were."""
-    guards = [n for n in tree.walk() if _is_guard(n)]
-    for node in reversed(guards):  # innermost first
-        node.replace(node.args["false"])
-    return tree, len(guards)
-
-
-def _locate_left_sides(
-    sql: str, toks: Sequence[Any], targets: Sequence[sqlglot_exp.Expr]
-) -> List[Tuple[int, int, sqlglot_exp.Expr]]:
-    """``(start, end, comparison)``: the character span in ``sql`` of the left side of every ordering
-    quantified comparison that is (structurally) one of ``targets``, and that target.
-
-    For each ``<|<=|>|>= ANY|SOME|ALL (`` it tries the balanced spans that end just before the operator,
-    longest last, and keeps the longest one such that the span plus the rest of the comparison parses to
-    a target: the text decides what the left side is, the parser only confirms it."""
-    close_of = _paren_pairs(toks)
-    spans: List[Tuple[int, int, sqlglot_exp.Expr]] = []
-    for i, tok in enumerate(toks):
-        if tok.text.upper() not in _QUANTIFIERS or i < 2 or toks[i - 1].token_type not in _ORDERING_TOKENS:
-            continue
-        if i + 1 not in close_of:
-            continue
-        op, tail = i - 1, toks[close_of[i + 1]].end + 1
-        depth = cases = 0
-        best: Optional[Tuple[int, sqlglot_exp.Expr]] = None
-        for first in range(op - 1, -1, -1):
-            kind = toks[first].token_type
-            depth += {SQLGlotTokenType.R_PAREN: 1, SQLGlotTokenType.L_PAREN: -1}.get(kind, 0)
-            cases += {SQLGlotTokenType.END: 1, SQLGlotTokenType.CASE: -1}.get(kind, 0)
-            if depth < 0 or (depth == 0 and cases == 0 and kind in _OPERAND_BOUNDARIES):
-                break
-            if depth or cases:
-                continue
-            try:
-                candidate = parse_sql_ast(sql[toks[first].start : tail], dialect=Dialect.MYSQL)
-            except sqlglot.errors.SqlglotError:
-                continue
-            if candidate in targets:
-                best = (first, candidate)
-        if best is not None:
-            spans.append((toks[best[0]].start, toks[op - 1].end + 1, best[1]))
-    return spans
+def _negations_up_to_filter(node: sqlglot_exp.Expr) -> Optional[int]:
+    """How many NOTs separate ``node`` from the WHERE or JOIN .. ON it is a boolean term of; None if it
+    is not one (inside IS, CASE, IF, a comparison.. it is evaluated as written)."""
+    negations = 0
+    child, parent = node, node.parent
+    while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Not, sqlglot_exp.Paren)):
+        negations += isinstance(parent, sqlglot_exp.Not)
+        child, parent = parent, parent.parent
+    if isinstance(parent, sqlglot_exp.Where) or (isinstance(parent, sqlglot_exp.Join) and parent.args.get("on") is child):
+        return negations
+    return None
 
 
 def _in_membership_subquery(node: sqlglot_exp.Expr) -> bool:
-    """Whether ``node`` stands inside the subquery of an ``IN`` (or ``= ANY``) predicate."""
+    """Whether ``node`` stands inside the subquery of an ``[NOT] IN``, ``= ANY`` or ``<> ALL``."""
     child, parent = node, node.parent
     while parent is not None:
-        if isinstance(parent, sqlglot_exp.In) and child is parent.args.get("query"):
-            return True
-        if isinstance(parent, sqlglot_exp.EQ) and child is parent.expression and isinstance(child, sqlglot_exp.Any):
+        if _is_subquery_predicate(parent) and _is_membership_equality(parent) and child.arg_key != "this":
             return True
         child, parent = parent, parent.parent
     return False
 
 
-def guard_mysql_quantified_comparisons(sql: str, mariadb: bool = False) -> str:
-    """Keep the MySQL or MariaDB answer to ``lhs <|<=|>|>= ANY|SOME|ALL (subquery)`` in a WHERE or JOIN .. ON
-    condition fresh when the comparison may be constant for the rows the query scans.
+def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None:
+    """Refuse a view with a quantified comparison the server answers from an earlier trigger execution.
 
-    MySQL 8.4 rewrites such a comparison into a ``MAX``/``MIN`` comparison. When its left side is a
-    column of a ``const`` table (a one-row derived table or CTE, a table read by a unique key) it folds
-    the whole condition to a constant once, keeping one fact -- whether the subquery produced a row --
-    across the executions of a cached trigger statement: after the subquery's table is emptied the
-    predicate keeps answering for the rows it had, and the stored view goes stale. Measured on 8.4
-    over all operators and their negations, with random fillings and emptyings of the subquery's table:
-    stale for these left sides (and for const tables this analysis cannot see, see TODO.md), and never
-    for a literal, an uncorrelated scalar subquery, a column of a scanned table, nor in a HAVING,
-    select list, GROUP BY or ORDER BY.
+    MySQL (measured on 8.4 and 9.7) rewrites ``lhs <|<=|>|>= ALL (subquery)`` (and a negated ``ANY``)
+    in a WHERE or JOIN .. ON condition into a ``MAX``/``MIN`` comparison. When ``lhs`` reads only
+    ``const`` tables (a one-row derived table or CTE, a table read by a unique key) it folds the
+    condition once and keeps one fact, whether the subquery had rows, across the executions of a cached
+    trigger statement, so the stored view goes stale. Not affected: the opposite polarity, a literal or
+    uncorrelated scalar subquery or column of a scanned table on the left, and the comparison as a value
+    (select list, HAVING, GROUP BY, ORDER BY, inside IS, CASE or IF). Where the text cannot show that a
+    table is scanned (a derived table may hold one row) the view is refused. A one-row MyISAM or MEMORY
+    table is const too, and the text cannot show that either (TODO.md).
 
-    MariaDB 11.8 goes stale the same way only inside an ``IN`` subquery (``< ALL`` and the like over a
-    table read by its primary key), and the wrapper makes it stale elsewhere (two nested ``ALL`` over a
-    derived constant): ``mariadb`` guards the comparisons inside ``IN`` subqueries only.
+    MariaDB (10.11 to 13.0) goes stale the same way only inside the subquery of an ``[NOT] IN``,
+    ``= ANY`` or ``<> ALL``.
 
-    The guard makes such a left side non-constant: ``lhs`` becomes ``IF(RAND() < 0, NULL, lhs)`` (the
-    condition is never true, so value and type stay; checked over every pair of column types). The
-    subquery is untouched, so the server accepts and rejects the same bodies as for the live view, and
-    keeps evaluating it once against its cached MIN/MAX, so the cost stays linear. Where the text cannot
-    decide whether the table behind a column is const (a derived table may hold one row, a table behind
-    an equality may be read by a unique key) the guard applies, costing a function call per row; a left
-    side with a column that surely varies, or with none, is left to the engine.
-
-    Only the left side changes: the wrapper is inserted at its character offsets, everything else is
-    returned byte for byte (regenerating the SQL would change what it means: a double-quoted string
-    becomes an identifier, ``CAST(x AS REAL)`` a ``FLOAT``). Two comparisons with the same text and
-    structure are guarded alike. The result is checked by parsing it: without the wrappers it must be
-    the tree it started from, else the view is refused. The text is returned unchanged when nothing is
-    guarded."""
+    Rewriting the left side to be non-constant is no way out: it changes the answer inside a semijoin."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
-    try:
-        sources: Optional[_Sources] = _Sources(root)
-    except sqlglot.errors.SqlglotError:  # a query sqlglot cannot scope: guard every condition
-        sources = None
-    toks = sqlglot.tokenize(sql, read="mysql")
-    bare_null_safe = any(a.text == "<=>" and b.text != "(" for a, b in zip(toks, toks[1:]))
-    targets: List[sqlglot_exp.Expr] = []
+    sources: Optional[_Sources] = None
+    bare_null_safe: Optional[bool] = None
     for node in root.walk():
-        # A row left side is not rewritten by the server into a MIN/MAX comparison.
-        if not (_is_ordering_quantified(node) and _stands_in_condition(node)) or isinstance(node.this, sqlglot_exp.Tuple):
+        if not isinstance(node, _ORDERING_NODES):
             continue
-        parent, operand = node.parent, node
-        # sqlglot puts parentheses of its own after ``<=>``.
-        if isinstance(parent, sqlglot_exp.Paren) and isinstance(parent.parent, sqlglot_exp.NullSafeEQ) and bare_null_safe:
-            parent, operand = parent.parent, parent
-        if isinstance(parent, (sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.NullSafeEQ)) and operand is parent.expression:
-            # The server groups these from the left, the parser does not: the left side to guard is another one.
-            raise UnsupportedMaterializedViewError(
-                f"the server compares {parent.this.sql(dialect='mysql')!r} before the quantified comparison in "
-                f"{parent.sql(dialect='mysql')!r}. Parenthesize the comparison you mean."
-            )
-        if mariadb and not _in_membership_subquery(node):
+        right = node.expression
+        if isinstance(right, (sqlglot_exp.Any, sqlglot_exp.All)):
+            universal = isinstance(right, sqlglot_exp.All)
+        # sqlglot reads ``ALL ((SELECT ..))`` as a call of a function named ALL.
+        elif isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in _QUANTIFIERS:
+            universal = str(right.this).upper() == "ALL"
+        else:
             continue
-        varies, bound = sources.classify(node.this) if sources is not None else (False, True)
-        if bound and not varies:
-            targets.append(node)
-    if not targets:
-        return sql
-    located = _locate_left_sides(sql, toks, targets)
-    refusal = UnsupportedMaterializedViewError(
-        "MySQL 8.4 may keep the answer of a quantified comparison across trigger executions when its left "
-        "side is a constant table, and this view's comparison could not be located in the text to guard "
-        "it. Compute the left side in a derived table and compare its column: "
-        "FROM (SELECT <expr> AS k FROM ...) AS d WHERE d.k > ALL (SELECT ...)."
-    )
-    if any(all(node != found for _, _, found in located) for node in targets):
-        raise refusal
-    # Nested left sides: a prefix at every start and a ")" at every end, in text order.
-    inserts = sorted([(start, True) for start, _, _ in located] + [(end, False) for _, end, _ in located])
-    pieces: List[str] = []
-    cursor = 0
-    for position, opens in inserts:
-        pieces += [sql[cursor:position], _GUARD_PREFIX if opens else ")"]
-        cursor = position
-    result = "".join(pieces) + sql[cursor:]
-    try:
-        before, existing = _without_guards(root)
-        after, found = _without_guards(parse_sql_ast(result, dialect=Dialect.MYSQL))
-    except sqlglot.errors.SqlglotError:
-        raise refusal from None
-    if found != existing + len(located) or before != after:
-        raise refusal
-    return result
+        # The server groups ``a = b > ALL (..)`` from the left, the parser does not.
+        term, left_sides = node, [node.this]
+        while True:
+            parent, operand = term.parent, term
+            # sqlglot puts parentheses of its own after ``<=>``.
+            if isinstance(parent, sqlglot_exp.Paren) and isinstance(parent.parent, sqlglot_exp.NullSafeEQ):
+                if bare_null_safe is None:
+                    toks = sqlglot.tokenize(sql, read="mysql")
+                    bare_null_safe = any(a.text == "<=>" and b.text != "(" for a, b in zip(toks, toks[1:]))
+                if bare_null_safe:
+                    parent, operand = parent.parent, parent
+            if not isinstance(parent, (sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.NullSafeEQ)) or operand is not parent.expression:
+                break
+            term = parent
+            left_sides.append(parent.this)
+        negations = _negations_up_to_filter(term)
+        if negations is None or universal != (negations % 2 == 0) or (mariadb and not _in_membership_subquery(term)):
+            continue
+        if sources is None:
+            try:
+                sources = _Sources(root)
+            except sqlglot.errors.SqlglotError:  # a query sqlglot cannot scope: no table is surely scanned
+                sources = None
+        read = [(False, True)] if sources is None else [sources.classify(lhs) for lhs in left_sides]
+        if any(varies for varies, _ in read) or not any(bound for _, bound in read):
+            continue
+        operator = {sqlglot_exp.GT: ">", sqlglot_exp.GTE: ">=", sqlglot_exp.LT: "<", sqlglot_exp.LTE: "<="}[type(node)]
+        written = f"a {operator} ALL (SELECT c FROM t WHERE p)" if universal else f"NOT (a {operator} ANY (SELECT c FROM t WHERE p))"
+        kept = "IS NOT TRUE" if universal else "IS NOT FALSE"
+        no_remedy = (
+            " MariaDB cannot read an outer column inside a derived table: if such a subquery does, there is no "
+            "rewrite." if mariadb else ""
+        )
+        raise UnsupportedMaterializedViewError(
+            f"{'MariaDB' if mariadb else 'MySQL'} keeps the answer of {term.sql(dialect='mysql')!r} across trigger executions, so the view "
+            f"would go stale. Write the condition with NOT EXISTS, which keeps the same rows (NULLs and an empty "
+            f"subquery included): {written} becomes NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a {operator} c) "
+            f"{kept}). Qualify every column of a, and give t an alias a does not use. A subquery with an aggregate, "
+            f"GROUP BY, HAVING, DISTINCT, LIMIT or UNION goes into a derived table, its column named c: NOT EXISTS "
+            f"(SELECT 1 FROM (<subquery>) AS q WHERE (a {operator} q.c) {kept}).{no_remedy}"
+        )
 
 
 def refuse_mariadb_aggregate_left_sides(
@@ -581,7 +494,13 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
     if not wanted and not loose:
         return sql
     toks = sqlglot.tokenize(sql, read="mysql")
-    close_of = _paren_pairs(toks)
+    close_of: Dict[int, int] = {}
+    stack: List[int] = []
+    for i, tok in enumerate(toks):
+        if tok.token_type == SQLGlotTokenType.L_PAREN:
+            stack.append(i)
+        elif tok.token_type == SQLGlotTokenType.R_PAREN and stack:
+            close_of[stack.pop()] = i
 
     def locate(op: int, open_: int) -> Optional[Tuple[sqlglot_exp.Expr, int]]:
         """The longest text ending at ``open_``'s ")" that parses to a subquery predicate."""
@@ -919,6 +838,9 @@ class MySQLDialectMixin(MixinHost):
             refuse_mariadb_aggregate_left_sides(
                 self.view.raw_select_sql, self._native_aggregate_names(), self._declared_column_type
             )
+
+    def _enforce_quantified_comparisons(self) -> None:
+        refuse_stale_quantified_comparisons(self.view.raw_select_sql, self.subdialect == EngineSubdialect.MARIADB)
 
     def _enforce_mysql_minmax_typing(self) -> None:
         issues = self._mysql_untyped_minmax_uses()

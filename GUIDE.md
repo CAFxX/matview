@@ -590,6 +590,14 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   (`BETWEEN` before it, `LIKE`/`REGEXP` before `NOT IN`, `=` or `<>` before
   `< ALL` and the like; add parentheses); and so are guarded predicates nested
   more than six deep.
+- On MySQL, a filtering `<`/`<=`/`>`/`>=` `ALL` (or negated `ANY`) whose left
+  side may read a constant table: a derived table or CTE, or a table that an
+  equality ties to a value. The server keeps the answer across trigger
+  executions (measured on 8.4 and 9.7); MariaDB does so (10.11 to 13.0) only
+  inside the subquery of an `[NOT] IN`, `= ANY` or `<> ALL`, where it is refused
+  too. The refusal names the exact `NOT EXISTS` rewrite: `a > ALL (SELECT c FROM
+  t WHERE p)` becomes `NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a > c) IS NOT
+  TRUE)`, a negated `ANY` the same with `IS NOT FALSE`.
 - An engine limitation: the view or the engine has a known limitation that
   would break the guarantee (`WARNING: Refusing to create materialized view
   ...`). Each limitation has a code:
