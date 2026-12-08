@@ -37,7 +37,9 @@ _BIND_SETTINGS = (
 )
 
 _IDENTITY_SQL = (
-    "SELECT version(), current_database(), pg_postmaster_start_time()::text, "
+    # The start time as epoch seconds: its text form follows the session's
+    # TimeZone and DateStyle, which the caller may have set.
+    "SELECT version(), current_database(), extract(epoch FROM pg_postmaster_start_time())::text, "
     "current_setting('server_version'), current_user::text, pg_is_in_recovery()"
 )
 
@@ -213,6 +215,15 @@ _OUTPUTS_SQL = (
     "LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace "
     "WHERE bt.typtype <> 'd' ORDER BY d.attnum"
 )
+
+
+def relation_outputs(cur: Any, relation: str) -> Union[Tuple[OutputColumn, ...], CannotBind]:
+    """The columns of an existing relation (``relation`` is a quoted, possibly
+    qualified name), read exactly as a bound view's outputs are."""
+    oid = _rows(cur, "SELECT to_regclass(%s)::oid", (relation,))[0][0]
+    if oid is None:
+        return CannotBind(BindFailure.CATALOG_INCOMPLETE, f"relation {relation} does not exist")
+    return _outputs(cur, int(oid))
 
 
 def _outputs(cur: Any, view_oid: int) -> Union[Tuple[OutputColumn, ...], CannotBind]:

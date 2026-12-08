@@ -1,4 +1,4 @@
-"""Engine-native binding of a view definition (shadow mode, roadmap step M1).
+"""Engine-native binding of a view definition (roadmap steps M1, M2).
 
 The binder has the engine itself create the original view on a connection
 matview owns, reads back what the engine resolved, and leaves nothing behind:
@@ -33,8 +33,12 @@ Contract (every engine):
   dropped by the next bind on the same schema an hour later
   (``STALE_BIND_VIEW_SECONDS``). A failed drop is ``CannotBind(CLEANUP_FAILED)``.
 
-This module is not wired into registration yet: it runs only in tests, which
-compare it with the current Python model (see ``test_binding.py``).
+Registration on PostgreSQL and MySQL/MariaDB stores every output column with
+the bound type and collation (``OutputColumn.column_type``) and checks, before
+it commits, that the installed view reads back with exactly those
+(``relation_outputs``); a view that cannot be bound is refused with
+``CannotBind.remedy``. Relations, reads and functions are still shadowed: tests
+compare them with the Python model (see ``test_binding.py``).
 """
 
 from __future__ import annotations
@@ -55,6 +59,9 @@ __all__ = [
     "STALE_BIND_VIEW_SECONDS",
     "bind_view",
     "capture_session",
+    "driver_family",
+    "owned_connector",
+    "relation_outputs",
 ]
 
 # A MySQL/MariaDB bind view older than this is a leftover of a crashed client
@@ -81,6 +88,32 @@ class BindFailure(str, enum.Enum):
     CLEANUP_FAILED = "cleanup_failed"  # the bind object could not be dropped
 
 
+_REMEDIES = {
+    BindFailure.CALLER_BUSY: "run the operation on a connection with no open transaction",
+    BindFailure.UNSUPPORTED_ENGINE: "use psycopg2, PyMySQL or sqlite3, or pass bind_connect",
+    BindFailure.CONNECTION: (
+        "pass bind_connect (a callable that opens a new connection to the same database) to "
+        "MaterializedViewManager, or create the manager from a database URL"
+    ),
+    BindFailure.CONNECTION_MISMATCH: "make bind_connect open a connection to the same server and database",
+    BindFailure.NOT_ONE_STATEMENT: "register exactly one SELECT statement",
+    BindFailure.REJECTED: "fix the definition so that the engine accepts it as a view",
+    BindFailure.PRIVILEGE: (
+        "grant the registering role TEMP on the database and SELECT on the pg_catalog tables it reads "
+        "(PostgreSQL), or CREATE VIEW and DROP on its default schema (MySQL/MariaDB)"
+    ),
+    BindFailure.READ_ONLY: "register the view on the primary server",
+    BindFailure.SESSION_DEPENDENT: (
+        "drop the session's temporary tables named like the view's sources, select a default database "
+        "(MySQL/MariaDB), or do not call functions registered on the connection (SQLite)"
+    ),
+    BindFailure.TIMEOUT: "retry when no other session holds locks on the view's tables",
+    BindFailure.CATALOG_INCOMPLETE: "grant the registering role read access to the catalog of the view's sources",
+    BindFailure.UNSTORABLE_TYPE: "cast the column to a type a table can store",
+    BindFailure.CLEANUP_FAILED: "drop the named bind view by hand, then retry",
+}
+
+
 @dataclass(frozen=True)
 class CannotBind:
     reason: BindFailure
@@ -88,6 +121,11 @@ class CannotBind:
 
     def __str__(self) -> str:
         return f"cannot bind ({self.reason.value}): {self.detail}"
+
+    @property
+    def remedy(self) -> str:
+        """What the user can change so that the view binds."""
+        return _REMEDIES[self.reason]
 
 
 @dataclass(frozen=True)
@@ -113,6 +151,13 @@ class OutputColumn:
     native_type: str
     collation: Optional[str]
     nullable: Optional[bool]
+
+    def column_type(self, engine: str) -> str:
+        """The type of a table column that stores this output: the native type
+        with the output's collation (none for PostgreSQL's database default)."""
+        if self.collation is None or (engine == "postgres" and self.collation == "default"):
+            return self.native_type
+        return f"{self.native_type} COLLATE {self.collation}"
 
 
 @dataclass(frozen=True, order=True)
@@ -280,3 +325,42 @@ def bind_view(session: RegistrationSession, select_sql: str, connect: Optional[C
         return module.bind(conn, session, body)
     finally:
         _common.close_quietly(conn)
+
+
+def driver_family(conn: Any) -> Optional[str]:
+    """``postgres``, ``mysql`` (MySQL or MariaDB) or ``sqlite``: the DB-API
+    driver of ``conn`` (through SQLAlchemy proxies), None when unrecognised."""
+    from matview.binding import _common
+
+    return _common.driver_family(conn)
+
+
+def owned_connector(conn: Any) -> Optional[Connector]:
+    """A ``connect`` for ``bind_view`` that opens connections with the
+    parameters of ``conn`` (psycopg2, PyMySQL), or None where they
+    cannot be read back. SQLite needs none."""
+    from matview.binding import _common
+
+    return _common.owned_connector(conn)
+
+
+def relation_outputs(conn: Any, engine: str, relation: str) -> Union[Tuple[OutputColumn, ...], CannotBind]:
+    """The columns of an existing table or view, read on ``conn`` (in its
+    current transaction) exactly as a bound view's outputs are: what a
+    registration compares with the bound view's outputs. ``relation`` is the
+    name as SQL text on PostgreSQL (resolved like the DDL that created it),
+    the plain name in the current database on MySQL/MariaDB."""
+    cur = conn.cursor()
+    try:
+        if engine == "postgres":
+            from matview.binding import _postgres
+
+            return _postgres.relation_outputs(cur, relation)
+        if engine in ("mysql", "mariadb"):
+            from matview.binding import _mysql
+
+            cur.execute("SELECT DATABASE()")
+            return _mysql.relation_outputs(cur, str(cur.fetchall()[0][0]), relation)
+        return CannotBind(BindFailure.UNSUPPORTED_ENGINE, f"no catalog reader for {engine}")
+    finally:
+        cur.close()

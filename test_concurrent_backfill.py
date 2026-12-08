@@ -4062,6 +4062,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingCursor:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
                     res = self._inner.execute(sql, *args, **kwargs)
@@ -4076,6 +4077,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingConn:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def cursor(self, *args: Any, **kwargs: Any) -> Any:
                     return _PausingCursor(self._inner.cursor(*args, **kwargs))
@@ -4309,6 +4311,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingCursor:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
                     res = self._inner.execute(sql, *args, **kwargs)
@@ -4323,6 +4326,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingConn:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def cursor(self, *args: Any, **kwargs: Any) -> Any:
                     return _PausingCursor(self._inner.cursor(*args, **kwargs))
@@ -4454,6 +4458,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingCursor:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
                     res = self._inner.execute(sql, *args, **kwargs)
@@ -4468,6 +4473,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingConn:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def cursor(self, *args: Any, **kwargs: Any) -> Any:
                     return _PausingCursor(self._inner.cursor(*args, **kwargs))
@@ -4744,6 +4750,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingCursor:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
                     res = self._inner.execute(sql, *args, **kwargs)
@@ -4758,6 +4765,7 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
             class _PausingConn:
                 def __init__(self, inner: Any) -> None:
                     self._inner = inner
+                    self.dbapi_connection = inner  # the driver, for matview.binding
 
                 def cursor(self, *args: Any, **kwargs: Any) -> Any:
                     return _PausingCursor(self._inner.cursor(*args, **kwargs))

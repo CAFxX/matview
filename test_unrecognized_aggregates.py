@@ -182,6 +182,10 @@ MY_CASES: List[Case] = [
         "SELECT g, SUM(v) AS sv, COUNT(*) AS n, GROUPING(g) AS gr FROM {t} GROUP BY g WITH ROLLUP",
         T3,
         engines=("mysql",),  # MariaDB has no GROUPING()
+        # MySQL types the ROLLUP key BIGINT in a view (its catalog and a read
+        # of it) but INT in the bare query; the materialized view stores the
+        # view's type. Values are compared all the same.
+        skip_type_code=("g",),
     ),
     # (Ungrouped full refresh: covered on PostgreSQL and SQLite; each MySQL
     # registration costs several DDL commits.)

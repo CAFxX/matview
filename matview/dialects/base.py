@@ -5342,11 +5342,9 @@ class DialectBaseMixin(MixinHost):
         """Like ``_infer_expr_storage_type`` but ``None`` where the expression's type is not
         modelled at all (the plain-string guess would be a guess)."""
         inferred = self._infer_expr_storage_type_or_none_base(item)
-        if inferred is None or self._server_result_storage_type(item) is not None:
-            # A server-reported type already carries the result's collation
-            # (probe_result_types appends a non-default one): inferring it
-            # again from the SQL text cannot add to it, and fails on exactly
-            # the expressions the server had to type.
+        if inferred is None or self._bound_output_type(item.alias) is not None:
+            # A bound type already carries the result's collation: inferring
+            # it again from the SQL text cannot add to it.
             return inferred
         return self._pg_with_expr_collation(item, inferred)
 

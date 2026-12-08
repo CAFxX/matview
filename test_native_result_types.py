@@ -21,10 +21,11 @@ from the server).
 
 from __future__ import annotations
 
+import os
 import unittest
 import uuid
 import warnings
-from typing import Any, List, Tuple
+from typing import Any, Dict, FrozenSet, List, Sequence, Tuple
 
 from matview_sync import (
     Dialect,
@@ -1490,7 +1491,7 @@ class NativeResultTypeTests(unittest.TestCase):
                     f"CREATE VIEW {v_u} AS SELECT bu DIV 1 AS k, COUNT(*) AS c FROM {t_u} GROUP BY bu DIV 1;",
                     ignore_limitations=True,
                 )
-                self.assertIn("BIGINT UNSIGNED", plan_u.backing_table_ddl)
+                self.assertIn("BIGINT UNSIGNED", plan_u.backing_table_ddl.upper())
                 cur.execute(f"SELECT k, c FROM {v_u} ORDER BY k")
                 mv_rows = cur.fetchall()
                 cur.execute(f"SELECT bu DIV 1 AS k, COUNT(*) AS c FROM {t_u} GROUP BY bu DIV 1 ORDER BY k")
@@ -4679,6 +4680,476 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertRegex(ddl_tt, r"\badd_dtmtz TIMESTAMP WITH TIME ZONE\b")
         self.assertRegex(ddl_tt, r"\bext_d NUMERIC\b")
         self.assertRegex(ddl_tt, r"\bdp_d DOUBLE PRECISION\b")
+
+
+
+# ---------------------------------------------------------------------------
+# Expression result types (salvaged from closed PR 391; TODO.md M1 findings):
+# every stored column takes the engine's bound type (roadmap step M2), so a
+# date, decimal, long text or JSON expression returns what the live view does.
+# ---------------------------------------------------------------------------
+
+LONG = 300  # characters: longer than any length matview used to invent (191/255)
+
+_PG_DDL = (
+    "CREATE TABLE {t} (id int PRIMARY KEY, g int, v int, s2 smallint, bi bigint, n numeric, n2 numeric(10,2), "
+    "h text, vc varchar(5), vu varchar, c3 char(3), d date, ts timestamp, bo boolean, j jsonb, js json, "
+    "ar int[], iv interval)"
+)
+_PG_ROWS = [
+    "(1, 1, 2, 3, 9000000000, 1.50, 1.25, repeat('a', {L}), 'ab', repeat('u', {L}), 'ab', '2024-02-29', "
+    "'2024-03-01 10:11:12', true, '{{\"a\": 1}}', '{{\"a\": 1.0}}', '{{1,2}}', '1 day')",
+    "(2, 1, NULL, -3, NULL, -2.500, -2.50, 'B', 'b ', 'x', 'a  ', '2023-12-31', '2023-12-31 23:59:59', false, "
+    "'{{\"a\": \"s\"}}', '{{\"a\": \"s\"}}', '{{}}', '25 hours')",
+    "(3, 2, 5, 16000, -1, 0.000, 0.00, 'ab ', NULL, NULL, NULL, NULL, NULL, NULL, '{{\"a\": [1, 2]}}', NULL, NULL, NULL)",
+]
+_PG_DML = [
+    "UPDATE {t} SET v = v + 1, n = n * 2, n2 = n2 * 2, h = h || repeat('x', {L}), vu = vu || 'x' WHERE id = 1",
+    "DELETE FROM {t} WHERE id = 2",
+    "INSERT INTO {t} (id, g, v, n, n2, h, vu, d, ts, bo) VALUES (4, 2, 0, 3.10, 3.10, repeat('A', {L}), "
+    "repeat('w', {L}), '2000-01-01', '2000-01-01 00:00:00', true)",
+    "UPDATE {t} SET g = 1, h = 'z' WHERE id = 3",
+]
+_PG_EXPRS = [
+    "EXTRACT(YEAR FROM d)", "d + 1", "d - DATE '2024-01-01'", "v / 2", "n / 3", "n2 * n2", "round(n, 1)",
+    "trunc(n2)", "floor(n2)", "v + 0.5", "power(v, 2)", "sqrt(v)", "abs(s2)", "s2 + s2", "greatest(n2, v)",
+    "coalesce(n2, v)", "CASE WHEN v > 1 THEN v ELSE n2 END", "length(c3)", "c3 || 'x'", "upper(vc)",
+    "left(h, 2)", "lpad(h, 4, '*')", "md5(h)", "h || v", "lower(h)", "h", "vu", "upper(vu)", "j -> 'a'",
+    "j ->> 'a'", "j #> '{a}'", "js -> 'a'", "ar[1]", "iv * 2", "justify_hours(iv)", "date_trunc('month', ts)",
+    "ts::date", "bo", "NOT bo", "v > 1", "v IS DISTINCT FROM 1", "starts_with(h, 'a')", "j @> '{\"a\":1}'",
+    "width_bucket(v, 0, 10, 5)", "nullif(v, 1)", "bi / 2", "n::numeric(5,1)", "h::varchar(2)", "vc || vc",
+]
+
+_MY_DDL = (
+    "CREATE TABLE {t} (id INT PRIMARY KEY, g INT, v INT, u INT UNSIGNED, ti TINYINT, dc DECIMAL(10,2), "
+    "h VARCHAR(300), hb VARCHAR(10) COLLATE utf8mb4_bin, hl VARCHAR(40) CHARACTER SET latin1, tx TEXT, "
+    "c3 CHAR(3), d DATE, dt DATETIME, tm TIME, y YEAR, bo BOOLEAN, j JSON, e ENUM('x','y','z'), bn VARBINARY(4)) "
+    "ENGINE=InnoDB"
+)
+_MY_ROWS = [
+    "(1, 1, 2, 3, -4, 1.25, REPEAT('a', {L}), 'A', 'l', REPEAT('t', {L}), 'ab', '2024-02-29', "
+    "'2024-03-01 10:11:12', '10:00:00', 2024, 1, '{{\"a\": 1}}', 'y', x'00ff')",
+    "(2, 1, NULL, 7, 127, -2.50, 'B', 'b', 'L', 'x', 'a  ', '2023-12-31', '2023-12-31 23:59:59', '-01:00:00', "
+    "1999, 0, '{{\"a\": \"s\"}}', 'x', x'61')",
+    "(3, 2, 5, 4294967295, -128, 0.00, 'ab ', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, "
+    "'{{\"a\": [1, 2]}}', NULL, NULL)",
+]
+_MY_DML = [
+    "UPDATE {t} SET v = v + 1, dc = dc * 2, h = CONCAT(LEFT(h, 10), REPEAT('x', {L} - 10)), "
+    "tx = CONCAT(tx, REPEAT('y', {L})) WHERE id = 1",
+    "DELETE FROM {t} WHERE id = 2",
+    "INSERT INTO {t} (id, g, v, dc, h, tx, d, dt) VALUES (4, 2, 0, 3.10, REPEAT('A', {L}), REPEAT('T', {L}), "
+    "'2000-01-01', '2000-01-01 00:00:00')",
+    "UPDATE {t} SET g = 1, h = 'z', tx = 'z' WHERE id = 3",
+]
+_MY_EXPRS = [
+    "DATE(dt)", "HOUR(dt)", "YEAR(d)", "MONTH(d)", "DATE_FORMAT(d, '%Y-%m')", "LEFT(h, 2)", "ROUND(dc, 1)",
+    "TRUNCATE(dc, 1)", "FLOOR(dc)", "CEIL(dc)", "SIGN(dc)", "POW(v, 2)", "SQRT(u)", "EXP(0)", "ROUND(v / 3, 2)",
+    "IFNULL(v, dc)", "GREATEST(v, dc)", "CONCAT(h, v)", "LENGTH(h)", "SUBSTRING(h, 2)",
+    "LPAD(h, 4, '*')", "UPPER(hb)", "LOWER(h)", "h", "tx", "LOWER(tx)",
+    "CONCAT(tx, '|')", "COALESCE(tx, h)", "hl", "CONCAT(hl, 'x')", "v DIV 2", "u - 1", "ti + 100", "v / 2",
+    "dc / 3", "dc * dc", "DATE_ADD(d, INTERVAL 1 DAY)", "DATEDIFF(d, '2024-01-01')", "LAST_DAY(d)",
+    "TIMESTAMP(d)", "JSON_EXTRACT(j, '$.a')", "j->>'$.a'", "v > 1",
+    "v IS NULL", "NOT bo", "NULLIF(v, 1)", "e", "CONCAT(e)", "bn", "y", "y + 1", "tm", "TIME_TO_SEC(tm)",
+    "QUARTER(d)", "TO_DAYS(d)", "EXTRACT(YEAR_MONTH FROM d)", "BINARY h", "HEX(h)",
+]
+
+# Must register (never refused): the shapes the review found diverging.
+_MUST_REGISTER = {
+    Dialect.POSTGRES: {"power(v, 2)", "sqrt(v)", "lpad(h, 4, '*')", "j -> 'a'", "j ->> 'a'", "v > 1", "vu", "h"},
+    Dialect.MYSQL: {"DATE(dt)", "FLOOR(dc)", "ROUND(dc, 1)", "tx", "LOWER(h)", "LOWER(tx)", "DATE_FORMAT(d, '%Y-%m')",
+                    "LPAD(h, 4, '*')", "j->>'$.a'", "h", "hl"},
+}
+
+# Known exclusions (pre-existing, recorded in TODO.md, not result-type
+# defects): MySQL REPLACE(...) is re-rendered invalidly by the SQL generator
+# (raw syntax error at registration); MySQL returns a CASE/IF mixing INT and
+# DECIMAL branches with the scale of the branch taken (Decimal('3') next to
+# Decimal('2.50')), which no DECIMAL column reproduces.
+
+_SHAPES = (
+    ("proj", "SELECT id, {e} AS e FROM {t}"),
+    # Unaliased: the engine names the column by the expression text (MySQL) or
+    # ?column? (PostgreSQL); the stored type must still be the engine's.
+    ("bare", "SELECT id, {e} FROM {t}"),
+    ("key", "SELECT {e} AS e, COUNT(*) AS c FROM {t} GROUP BY {e}"),
+    ("max", "SELECT g, MAX({e}) AS e FROM {t} GROUP BY g"),
+)
+# MAX is swept over a subset (per-type representatives) to bound the runtime.
+_MAX_EXPRS = {
+    "h", "tx", "LOWER(tx)", "hl", "DATE(dt)", "FLOOR(dc)", "ROUND(dc, 1)", "SQRT(u)", "j->>'$.a'", "e", "bn",
+    "YEAR(d)", "TIMESTAMP(d)", "lower(h)", "vu", "power(v, 2)", "j -> 'a'", "ts::date", "n::numeric(5,1)",
+    "round(n, 1)", "h::varchar(2)", "v > 1", "c3 || 'x'", "justify_hours(iv)",
+}
+
+# Views per base table: keeps the trigger count per table (and per DML) small.
+# MySQL/MariaDB trigger memory grows with the square of the views on a table:
+# at 24 this sweep alone held 1.5 GiB of MySQL 8.4 server memory (and the
+# MySQL 8.4 CI job was OOM-killed twice), at 8 it holds 0.55 GiB in the same
+# time; the CI workflow bounds every native suite to 16 views per table.
+_VIEWS_PER_TABLE = 8
+
+
+def _catalog(engine: Dialect, cur: Any, view: str, mariadb: bool) -> List[Tuple[Any, ...]]:
+    """Catalog type of each column: PostgreSQL format_type plus collation; MySQL
+    COLUMN_TYPE (with length) plus character set and collation."""
+    if engine == Dialect.POSTGRES:
+        cur.execute(
+            "SELECT format_type(atttypid, atttypmod), attcollation::regcollation::text FROM pg_attribute "
+            "WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+            (view,),
+        )
+        return [tuple(r) for r in cur.fetchall()]
+    cur.execute(
+        "SELECT DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION",
+        (view,),
+    )
+    out = []
+    for data_type, column_type, cs, coll in cur.fetchall():
+        dt = str(data_type).lower()
+        ct = str(column_type).lower()
+        if dt in ("tinyint", "smallint", "mediumint", "int", "bigint"):
+            # Integer display widths are cosmetic; on MySQL `int` and `bigint`
+            # are one family here because the server reports some results as
+            # `int` in the catalog but sends them as BIGINT on the wire (no
+            # stored column matches both); the wire type is compared exactly.
+            unsigned = " unsigned" in ct
+            fam = dt if mariadb or dt not in ("int", "bigint") else "int|bigint"
+            ct = fam + (" unsigned" if unsigned else "")
+        elif dt in ("float", "double") and mariadb:
+            ct = dt  # MariaDB prints the result's display width as double(M,D)
+        elif mariadb and ct.endswith(" /* mariadb-5.3 */"):
+            # MariaDB marks a temporal column kept in the pre-10.0 storage
+            # format (a CREATE ... AS SELECT of TIMESTAMP(d)); the SQL type,
+            # values and wire type are the same.
+            ct = ct[: -len(" /* mariadb-5.3 */")]
+        elif dt == "decimal":
+            # DECIMAL precision of expressions is a documented unmodelled gap
+            # (test_matview_sync.MYSQL_UNMODELLED_METADATA); the scale is kept.
+            ct = "decimal(*," + ct.rsplit(",", 1)[-1]
+        out.append((ct, cs, coll))
+    return out
+
+
+def _catalog_quirk(engine: Dialect, mv_cat: Sequence[Any], live_cat: Sequence[Any]) -> bool:
+    """MySQL lists a grouped YEAR() result as `year` in a view's catalog but
+    sends it as INT UNSIGNED (wire LONG, checked natively: no YEAR column
+    reproduces that); the wire type and values are compared exactly below."""
+    if engine != Dialect.MYSQL or len(mv_cat) != len(live_cat):
+        return False
+    return all(
+        m == lv or (lv[0] == "year" and m[0] == "int|bigint unsigned") for m, lv in zip(mv_cat, live_cat)
+    )
+
+
+# MySQL string wire codes: VARCHAR/VAR_STRING (15, 253) and the BLOB family
+# (249-252). The server sends an expression result by its maximum length
+# (TINY/MEDIUM/LONG_BLOB, or VAR_STRING for a long VARCHAR the catalog lists as
+# TEXT) but a stored TEXT/BLOB column always as BLOB (252); no stored column
+# reproduces those codes. Within this family the catalog types (compared
+# exactly above), the decoded Python types and the rows are compared exactly.
+_MY_STRING_WIRE = (15, 249, 250, 251, 252, 253)
+
+
+def _wire_mismatches(engine: Dialect, mv: Sequence[Any], live: Sequence[Any], mv_cat: Any, live_cat: Any) -> List[str]:
+    meta = _metadata_mismatches(engine, mv, live)
+    if engine != Dialect.MYSQL or not meta or mv_cat != live_cat:
+        return meta
+    out = []
+    for m in meta:
+        codes = [int(x) for x in m.split("materialized=", 1)[1].rstrip(")").split(", live=")] if "materialized=" in m else []
+        if "type_code differs" in m and len(codes) == 2 and all(c in _MY_STRING_WIRE for c in codes):
+            continue
+        if "scale differs" in m and len(codes) == 2 and codes[1] in (31, 39) and codes[0] in (0, codes[1]):
+            # NOT_FIXED_DEC (31 MySQL, 39 MariaDB) is the "decimals" of a
+            # string/JSON expression result: no scale (see
+            # MYSQL_UNMODELLED_METADATA string scale).
+            continue
+        out.append(m)
+    return out
+
+
+
+# Group-key defects also on master (TODO.md "P0 MySQL group keys"): a TEXT key
+# needs an index prefix in every key matview creates, a boolean key's
+# encoding collides in __mv_pk, and BINARY keys merge groups. Labels as the
+# failures spell them ("<shape> <expression>").
+_KNOWN_GROUP_KEY_DEFECTS: Dict[Dialect, FrozenSet[str]] = {
+    Dialect.MYSQL: frozenset({"key tx", "key NOT bo", "key bn"}),
+}
+
+
+class NativeExpressionResultTypesTest(unittest.TestCase):
+    def test_expression_result_types_match_live_view(self) -> None:
+        engines = _native_engines()
+        if not engines:
+            self.skipTest("set POSTGRES_DSN and/or MYSQL_DSN")
+        for engine, dsn in engines:
+            with self.subTest(engine=engine.value):
+                self._run_engine(engine, dsn)
+
+    def test_set_operation_arithmetic_column_types(self) -> None:
+        """Aggregates over a UNION ALL derived table whose arms widen the type
+        (SMALLINT vs c*5 over BIGINT, NUMERIC vs INT, UNSIGNED, YEAR; a third
+        arm; an arm aliased as another arm's table): the stored columns take
+        the engine's own types, so a write that only fits the wider type (or
+        changes the scale) keeps MV == live view. Refusals are allowed only as
+        explicit refusals; a raw error or any divergence fails."""
+        engines = _native_engines()
+        if not engines:
+            self.skipTest("set POSTGRES_DSN and/or MYSQL_DSN")
+        pairs = {
+            Dialect.POSTGRES: [("smallint", "bigint", 10_000_000_000), ("numeric(10,2)", "int", 300_000_000),
+                               ("int", "bigint", 10_000_000_000)],
+            Dialect.MYSQL: [("SMALLINT", "BIGINT", 10_000_000_000), ("DECIMAL(10,2)", "INT", 300_000_000),
+                            ("INT UNSIGNED", "BIGINT", 10_000_000_000), ("YEAR", "INT", 300_000_000)],
+        }
+        for engine, dsn in engines:
+            with self.subTest(engine=engine.value):
+                self._run_set_operation_types(engine, dsn, pairs[engine])
+
+    def _run_set_operation_types(self, engine: Dialect, dsn: str, pairs: Sequence[Tuple[str, str, int]]) -> None:
+        conn = _connect(engine, dsn)
+        cur = conn.cursor()
+        mariadb = False
+        if engine == Dialect.MYSQL:
+            cur.execute("SELECT VERSION()")
+            row = cur.fetchone()
+            mariadb = row is not None and "mariadb" in str(row[0]).lower()
+        manager = MaterializedViewManager(conn, dialect=engine)
+        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"] if engine == Dialect.MYSQL else []
+        failures: List[str] = []
+        refused: List[str] = []
+        created: List[Tuple[str, str]] = []
+        try:
+            for p_i, (ta, tb, big) in enumerate(pairs):
+                tag = uuid.uuid4().hex[:6]
+                a, b = f"sa{p_i}_{tag}", f"sb{p_i}_{tag}"
+                cur.execute(f"CREATE TABLE {a} (id INT PRIMARY KEY, k INT, c {ta})")
+                cur.execute(f"CREATE TABLE {b} (id INT PRIMARY KEY, k INT, c {tb})")
+                a_val = 1999 if ta.upper() == "YEAR" else 7
+                cur.execute(f"INSERT INTO {a} VALUES (1, 1, {a_val}), (2, 2, NULL)")
+                cur.execute(f"INSERT INTO {b} VALUES (1, 1, 3)")
+                conn.commit()
+                created.append(("TABLE", a))
+                created.append(("TABLE", b))
+                arms = {
+                    "two": f"SELECT k, c AS x FROM {a} UNION ALL SELECT k, c * 5 FROM {b}",
+                    "three": f"SELECT k, c AS x FROM {a} UNION ALL SELECT k, c * 5 FROM {b} UNION ALL SELECT k, c FROM {a}",
+                    "alias": f"SELECT k, c AS x FROM {a} UNION ALL SELECT a.k, a.c * 5 FROM {b} AS a",
+                }
+                views: List[Tuple[str, str, str]] = []
+                shapes = [(arm, agg) for arm in arms for agg in ("MIN(x) AS lo, MAX(x) AS hi", "SUM(x) AS s", "AVG(x) AS av")]
+                for i, (arm_name, agg) in enumerate(shapes):
+                    body = arms[arm_name]
+                    select = f"SELECT k, {agg} FROM ({body}) u GROUP BY k"
+                    live, mv = f"lso{p_i}_{i}_{tag}", f"mso{p_i}_{i}_{tag}"
+                    label = f"{ta}/{tb} {arm_name} {agg.split('(')[0]}"
+                    cur.execute(f"CREATE VIEW {live} AS {select}")
+                    conn.commit()
+                    created.insert(0, ("VIEW", live))
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        try:
+                            manager.register_view(f"CREATE VIEW {mv} AS {select};", accept_limitations=accept)
+                            conn.commit()
+                        except (UnsupportedMaterializedViewError, EngineLimitationError) as exc:
+                            conn.rollback()
+                            refused.append(f"{label}: {str(exc).splitlines()[0][:120]}")
+                            continue
+                        except Exception as exc:
+                            conn.rollback()
+                            failures.append(f"{label}: registration failed with {type(exc).__name__}: {exc}")
+                            continue
+                    views.append((label, mv, live))
+                steps = [
+                    ("initial", None),
+                    ("insert wide", f"INSERT INTO {b} VALUES (2, 2, {big})"),
+                    ("update", f"UPDATE {b} SET c = c - 1 WHERE id = 2"),
+                    ("delete", f"DELETE FROM {a} WHERE id = 1"),
+                ]
+                for step, dml in steps:
+                    if dml is not None:
+                        try:
+                            cur.execute(dml)
+                            conn.commit()
+                        except Exception as exc:
+                            conn.rollback()
+                            failures.append(f"{ta}/{tb} {step}: base write failed with {type(exc).__name__}: {exc}")
+                            continue
+                    for label, mv, live in views:
+                        rows = []
+                        for q in (f"SELECT * FROM {mv}", f"SELECT * FROM {live}"):
+                            cur.execute(q)
+                            rows.append(sorted((tuple(_exact(x) for x in r) for r in cur.fetchall()), key=repr))
+                        if rows[0] != rows[1]:
+                            failures.append(f"{label} {step}: rows {rows[0]} != live {rows[1]}")
+                        mv_cat = _catalog(engine, cur, mv, mariadb)
+                        live_cat = _catalog(engine, cur, live, mariadb)
+                        conn.commit()
+                        if mv_cat != live_cat and not _catalog_quirk(engine, mv_cat, live_cat):
+                            failures.append(f"{label} {step}: catalog {mv_cat} != live {live_cat}")
+                for label, mv, _ in views:
+                    manager.drop_view(mv)
+                    conn.commit()
+        finally:
+            conn.rollback()
+            for kind, name in created:
+                try:
+                    cur.execute(f"DROP {kind} IF EXISTS {name}")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+            conn.close()
+        if refused:
+            print(f"[{engine.value}] explicitly refused: " + "; ".join(refused))
+        self.assertEqual(failures, [], "\n".join(failures))
+
+
+    def _run_engine(self, engine: Dialect, dsn: str) -> None:
+        conn = _connect(engine, dsn)
+        cur = conn.cursor()
+        mariadb = False
+        server_version: Tuple[int, ...] = ()
+        if engine == Dialect.MYSQL:
+            cur.execute("SELECT VERSION()")
+            version_row = cur.fetchone()
+            mariadb = version_row is not None and "mariadb" in str(version_row[0]).lower()
+            if version_row is not None:
+                server_version = tuple(int(x) for x in str(version_row[0]).split("-", 1)[0].split(".")[:2])
+        tag = uuid.uuid4().hex[:8]
+        schema = f"rx_{tag}"
+        ddl, rows, dml, exprs = (
+            (_PG_DDL, _PG_ROWS, _PG_DML, _PG_EXPRS) if engine == Dialect.POSTGRES
+            else (_MY_DDL, _MY_ROWS, _MY_DML, _MY_EXPRS)
+        )
+        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"] if engine == Dialect.MYSQL else []
+        failures: List[str] = []
+        refused: Dict[str, str] = {}
+        # (expr, shape, mv, live, select, catalog types of mv and live): the
+        # catalog types are fixed by the DDL, so they are read once.
+        pairs: List[Tuple[str, str, str, str, str, Tuple[Any, Any]]] = []
+        tables: List[str] = []
+        lives: List[str] = []
+        if engine == Dialect.POSTGRES:
+            cur.execute(f'CREATE SCHEMA "{schema}"')
+            cur.execute(f'SET search_path TO "{schema}"')
+            conn.commit()
+        manager = MaterializedViewManager(conn, dialect=engine)
+        try:
+            candidates = [
+                (e, shape, tmpl) for e in exprs for shape, tmpl in _SHAPES if shape not in ("max", "bare") or e in _MAX_EXPRS
+            ]
+            for i, (expr, shape, tmpl) in enumerate(candidates):
+                if i % _VIEWS_PER_TABLE == 0:
+                    t = f"t{len(tables)}_{tag}"
+                    tables.append(t)
+                    cur.execute(ddl.format(t=t))
+                    for r in rows:
+                        cur.execute(f"INSERT INTO {t} VALUES {r.format(L=LONG)}")
+                    conn.commit()
+                t = tables[-1]
+                select = tmpl.format(e=expr, t=t)
+                live, mv = f"lv{i}_{tag}", f"mv{i}_{tag}"
+                try:
+                    cur.execute(f"CREATE VIEW {live} AS {select}")
+                    conn.commit()
+                    lives.append(live)
+                except Exception:
+                    conn.rollback()  # not a valid view on this engine/version
+                    continue
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        manager.register_view(f"CREATE VIEW {mv} AS {select};", accept_limitations=accept)
+                        conn.commit()
+                    except (UnsupportedMaterializedViewError, EngineLimitationError) as exc:
+                        conn.rollback()
+                        refused[f"{shape} {expr}"] = str(exc).splitlines()[0][:160]
+                        continue
+                    except Exception as exc:  # a raw driver error is a defect, not a refusal
+                        conn.rollback()
+                        if (
+                            engine == Dialect.MYSQL
+                            and not mariadb
+                            and server_version >= (9, 7)
+                            and f"{shape} {expr}" == "max DATE(dt)"
+                            and "1292" in str(exc)
+                        ):
+                            # MySQL 9.7 server defect (TODO.md "MySQL 9.7 INSERT ... SELECT
+                            # MAX(DATE(x))"): the population INSERT ... SELECT raises
+                            # "Incorrect date value '0000-00-00'" for a group whose MAX is
+                            # NULL; the registration fails and installs nothing.
+                            continue
+                        failures.append(f"{shape} {expr}: registration failed with {type(exc).__name__}: {exc}")
+                        continue
+                mv_cat = _catalog(engine, cur, mv, mariadb)
+                live_cat = _catalog(engine, cur, live, mariadb)
+                conn.commit()
+                if mv_cat != live_cat and not _catalog_quirk(engine, mv_cat, live_cat):
+                    failures.append(f"{shape} {expr}: catalog {mv_cat} != live {live_cat}")
+                pairs.append((expr, shape, mv, live, select, (mv_cat, live_cat)))
+
+            for expr in sorted(_MUST_REGISTER[engine]):
+                for shape, _ in _SHAPES:
+                    if f"{shape} {expr}" in refused and shape != "max":
+                        failures.append(f"{shape} {expr}: refused ({refused[f'{shape} {expr}']})")
+
+            def check(step: str) -> None:
+                for expr, shape, mv, live, _, cats in pairs:
+                    cur.execute(f"SELECT * FROM {mv}")
+                    a = sorted((tuple(_exact(x) for x in r) for r in cur.fetchall()), key=repr)
+                    da = _description(cur)
+                    cur.execute(f"SELECT * FROM {live}")
+                    b = sorted((tuple(_exact(x) for x in r) for r in cur.fetchall()), key=repr)
+                    db = _description(cur)
+                    conn.commit()
+                    if a != b:
+                        failures.append(f"{step} {shape} {expr}: rows {a} != live {b}")
+                        continue
+                    meta = _wire_mismatches(engine, da, db, *cats)
+                    if meta:
+                        failures.append(f"{step} {shape} {expr}: {meta}")
+
+            check("initial")
+            for k, stmt in enumerate(dml):
+                for t in tables:
+                    try:
+                        cur.execute(stmt.format(t=t, L=LONG))
+                        conn.commit()
+                    except Exception as exc:  # maintenance rejecting a valid write is a defect
+                        conn.rollback()
+                        failures.append(f"dml{k} on {t}: {type(exc).__name__}: {exc}")
+                check(f"dml{k}")
+        finally:
+            conn.rollback()
+            try:
+                if engine == Dialect.POSTGRES:
+                    cur.execute(f'DROP SCHEMA "{schema}" CASCADE')
+                else:
+                    for _, _, mv, _, _, _ in pairs:
+                        manager.drop_view(mv)
+                    for live in lives:
+                        cur.execute(f"DROP VIEW IF EXISTS {live}")
+                    for t in tables:
+                        cur.execute(f"DROP TABLE IF EXISTS {t}")
+                conn.commit()
+            finally:
+                conn.close()
+        if os.environ.get("MATVIEW_SWEEP_VERBOSE"):
+            print(f"{engine.value}: {len(pairs)} views compared, {len(refused)} refused: {sorted(refused)}")
+        known = _KNOWN_GROUP_KEY_DEFECTS.get(engine, frozenset())
+        def label(failure: str) -> str:  # "<step> <shape> <expr>" or "<shape> <expr>"
+            words = failure.split(":")[0].split(" ")
+            return " ".join(words[1:] if words[0] == "initial" or words[0].startswith("dml") else words)
+
+        # The known MySQL/MariaDB group-key defects (TODO.md), excluded here
+        # only; every other divergence fails.
+        failures = [f for f in failures if label(f) not in known]
+        self.assertEqual(failures, [], f"{len(failures)} divergences from the live view:\n" + "\n".join(failures))
+
+
 
 
 if __name__ == "__main__":

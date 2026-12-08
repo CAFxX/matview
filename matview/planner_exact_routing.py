@@ -57,36 +57,6 @@ SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
 SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
 
-# MySQL/MariaDB result-metadata types that matview.native_functions decodes with
-# their family and modifiers intact (sign, DECIMAL precision/scale, fractional
-# seconds). Character and binary types are not: the protocol length is in bytes
-# and the collation is not carried, so the static inference keeps those.
-_MYSQL_COMPLETE_METADATA_TYPES = frozenset(
-    {
-        sqlglot_exp.DataType.Type.TINYINT, sqlglot_exp.DataType.Type.UTINYINT,
-        sqlglot_exp.DataType.Type.SMALLINT, sqlglot_exp.DataType.Type.USMALLINT,
-        sqlglot_exp.DataType.Type.MEDIUMINT, sqlglot_exp.DataType.Type.UMEDIUMINT,
-        sqlglot_exp.DataType.Type.INT, sqlglot_exp.DataType.Type.UINT,
-        sqlglot_exp.DataType.Type.BIGINT, sqlglot_exp.DataType.Type.UBIGINT,
-        sqlglot_exp.DataType.Type.FLOAT, sqlglot_exp.DataType.Type.DOUBLE,
-        sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.DATE,
-        sqlglot_exp.DataType.Type.TIME, sqlglot_exp.DataType.Type.DATETIME,
-        sqlglot_exp.DataType.Type.TIMESTAMP, sqlglot_exp.DataType.Type.TIMESTAMPTZ,
-        sqlglot_exp.DataType.Type.YEAR, sqlglot_exp.DataType.Type.JSON,
-    }
-)
-
-
-def _mysql_metadata_type_is_complete(native_t: str) -> bool:
-    """True when a server-reported MySQL/MariaDB type (see
-    ``_MYSQL_COMPLETE_METADATA_TYPES``) describes the column completely."""
-    try:
-        parsed = sqlglot_exp.DataType.build(native_t, dialect=_sqlglot_dialect(Dialect.MYSQL))
-    except sqlglot.errors.SqlglotError:
-        return False
-    return parsed.this in _MYSQL_COMPLETE_METADATA_TYPES
-
-
 @dataclass(frozen=True)
 
 class ExactRoutingFallback:
@@ -920,7 +890,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         regular inference applies. Raises when the native result type cannot
         be determined on PostgreSQL/MySQL: storing it with a guessed type
         would change the view's result type."""
-        server_t = self._server_result_storage_type(item)
+        server_t = self._bound_output_type(item.alias)
         if server_t is not None:
             return server_t
         scalar_t = self._native_scalar_storage_type(item)
@@ -947,7 +917,7 @@ class ExactAggregateRoutingMixin(MixinHost):
                     f"Cannot determine the native result type of {item.raw_expr!r} (column {item.alias!r}) "
                     f"on {self.dialect.value} without asking the server, because the view calls a "
                     f"set-returning function; storing it with a guessed type would change the view's "
-                    f"result. Register it through MaterializedViewManager on a live connection, or wrap "
+                    f"result. Register it on a live connection (the server types it), or wrap "
                     f"the expression in an explicit CAST(... AS <type>)."
                 )
             return derived
@@ -957,7 +927,8 @@ class ExactAggregateRoutingMixin(MixinHost):
                 raise UnsupportedMaterializedViewError(
                     f"Cannot determine the native result type of {item.raw_expr!r} (column {item.alias!r}) "
                     f"on {self.dialect.value} without asking the server; storing it with a guessed type "
-                    f"would change the view's result. Wrap the expression in an explicit CAST(... AS <type>)."
+                    f"would change the view's result. Register it on a live connection (the server types it), "
+                    f"or wrap the expression in an explicit CAST(... AS <type>)."
                 )
             return derived
         is_opaque = not item.is_aggregate and any(
@@ -976,49 +947,19 @@ class ExactAggregateRoutingMixin(MixinHost):
             )
         return resolved
 
-    def _pg_stored_as_server_typed(self) -> bool:
-        """Whether this PostgreSQL view is kept by the full refresh of a query
-        whose result types the server alone knows (an unclassified or a
-        set-returning call): every backing column then takes the server's type."""
-        return self.dialect == Dialect.POSTGRES and bool(
-            self.view.unclassified_functions or set_returning_functions(self.view, self.dialect)
-        )
-
     def _server_result_column_types(self) -> Optional[List[str]]:
-        """The server's type of every output column, in order, when
-        ``_pg_stored_as_server_typed`` and the server reported all of them."""
-        if not self._pg_stored_as_server_typed():
-            return None
+        """The engine's bound type of every output column, in order (None
+        offline)."""
         server = dict(self.view.native_result_types)
         types = [server.get(it.alias.lower()) for it in self.view.select_items]
         return [t for t in types if t is not None] if all(t is not None for t in types) else None
 
-    def _server_result_storage_type(self, item: SelectItem) -> Optional[str]:
-        """The server-reported type of an item calling a function sqlglot does
-        not model (matview.native_functions.probe_result_types)."""
-        if self.dialect == Dialect.SQLITE or not self.view.native_result_types:
-            return None
-        native_t = dict(self.view.native_result_types).get(item.alias.lower())
-        if native_t is None:
-            return None
-        node = self._item_ast(item.raw_expr)
-        # An unclassified call forces a full refresh of the original query,
-        # which stores what the server computes. PostgreSQL format_type()
-        # describes every output exactly; MySQL/MariaDB metadata is exact only
-        # for the protocol types decoded below (not character lengths/collations).
-        all_server = self._pg_stored_as_server_typed()
-        mysql_server_type_is_complete = (
-            self.dialect == Dialect.MYSQL
-            and bool(self.view.unclassified_functions)
-            and _mysql_metadata_type_is_complete(native_t)
-        )
-        if not all_server and not mysql_server_type_is_complete and (
-            node is None or (node.find(sqlglot_exp.Anonymous) is None and not self._has_unclassified_call(item))
-        ):
-            return None
-        # Verbatim: the server's own spelling is valid DDL (PostgreSQL
-        # format_type, MySQL SHOW COLUMNS) and keeps modifiers such as UNSIGNED.
-        return native_t if self.dialect == Dialect.POSTGRES else native_t.upper()
+    def _bound_output_type(self, column: str) -> Optional[str]:
+        """The engine's bound type of the view's output column ``column``
+        (MaterializedViewManager._with_bound_types), verbatim: its spelling is
+        valid DDL and keeps modifiers, UNSIGNED and the collation. None for a
+        name that is not an output column, and offline."""
+        return dict(self.view.native_result_types).get(column.lower())
 
     def _native_scalar_storage_type(self, item: SelectItem) -> Optional[str]:
         """Native result type of a non-aggregate item that is one call of a

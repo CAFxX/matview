@@ -4,7 +4,7 @@ delimiting (sqlglot tokenizer, never regex), owned-connection hygiene."""
 from __future__ import annotations
 
 import secrets
-from typing import Any, Optional, Union
+from typing import Any, Callable, Dict, Optional, Union
 
 from sqlglot.dialects.dialect import Dialect as SqlglotDialect
 from sqlglot import TokenType
@@ -32,6 +32,33 @@ def driver_family(conn: Any) -> Optional[str]:
         return "mysql"
     if module in ("sqlite3", "_sqlite3", "apsw", "pysqlite3", "sqlcipher3", "libsql", "libsql_experimental"):
         return "sqlite"
+    return None
+
+
+def owned_connector(conn: Any) -> Optional[Callable[[], Any]]:
+    """A callable that opens a new connection with the parameters of ``conn``
+    (through SQLAlchemy proxies), or None for a driver whose parameters cannot
+    be read back. SQLite needs none: the binder uses a private database."""
+    raw = _innermost(conn)
+    module = type(raw).__module__.split(".")[0]
+    if module == "psycopg2":
+        import psycopg2
+
+        params = {k: v for k, v in raw.info.dsn_parameters.items() if v != ""}
+        if raw.info.password:
+            params["password"] = raw.info.password
+        return lambda: psycopg2.connect(**params)
+    if module == "pymysql":
+        import pymysql
+
+        kw: Dict[str, Any] = dict(
+            host=raw.host, port=raw.port, user=raw.user, password=raw.password, database=raw.db,
+            unix_socket=raw.unix_socket, charset=raw.charset, collation=raw.collation,
+            connect_timeout=raw.connect_timeout,
+        )
+        if getattr(raw, "_ssl_required", False):
+            kw["ssl"] = raw.ctx  # the caller's SSLContext: same verification
+        return lambda: pymysql.connect(**kw)
     return None
 
 

@@ -585,6 +585,9 @@ def _rename_tables(sql: str, names: Dict[str, str]) -> str:
 
 
 _NATIVE_REFUSED = [(l, s) for l, s, _ in _REFUSED if l != "recursive_cte" and "te" not in _table_names(s)]
+# Refused offline (the model cannot type the CTE column), registered on a live
+# PostgreSQL, which types STDDEV_POP of an integer, and its SUM, as NUMERIC.
+_BOUND_EXACT_ON_POSTGRES = {"cte_stddev_of_int"}
 # MariaDB has no LATERAL; the shapes above use none.
 
 
@@ -715,6 +718,14 @@ class NativeDifferential(unittest.TestCase):
                 registered.append((f"rewrite:{label}", sql, plan))
             # Refusals through the manager: clear message, not a raw error.
             for label, select in _NATIVE_REFUSED:
+                if engine == Dialect.POSTGRES and label in _BOUND_EXACT_ON_POSTGRES:
+                    # Offline the model cannot type it; PostgreSQL binds the
+                    # sum as NUMERIC (exact): it registers, compared below.
+                    sql = render(select)
+                    plan = mgr.register_view(f"CREATE VIEW b_{label}_{sfx} AS {sql};")
+                    conn.commit()
+                    registered.append((f"bound:{label}", sql, plan))
+                    continue
                 with self.subTest(refused=label):
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")

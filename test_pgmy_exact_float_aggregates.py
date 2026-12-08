@@ -1832,23 +1832,15 @@ class NativeSubqueryScopes(_ExactCase):
                         f"SELECT g, COUNT(*) AS n, (SELECT SUM(k) FROM {u}) AS s FROM {t} GROUP BY g",
                         f"SELECT g, (SELECT SUM({u}.k) FROM {u} WHERE {u}.g = {t}.g) AS s FROM {t} GROUP BY g",
                     ]
+                    # A projected subquery whose aggregate reads a derived table:
+                    # the model types neither (offline they are refused); the
+                    # engine binds the stored type, and the refresh is announced.
+                    float_views += [
+                        f"SELECT g, (SELECT SUM(x) FROM (SELECT x FROM {u}) d) AS s FROM {t} GROUP BY g",
+                        f"SELECT g, (SELECT SUM(x) FROM (SELECT x * 2 AS x FROM {u}) d) AS s FROM {t} GROUP BY g",
+                    ]
                     plans = [(fx.register(v, relaxed=False, expect_diagnostic=True), v) for v in float_views]
                     plans += [(fx.register(v, relaxed=False), v) for v in exact_views]
-                    # A subquery in the projection whose aggregate reads a derived
-                    # table is typed by neither the typed-expression inference nor a
-                    # provable declared column: refused (server-derived types lift it).
-                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "projected subquery"):
-                        fx.register(
-                            f"SELECT g, (SELECT SUM(x) FROM (SELECT x FROM {u}) d) AS s FROM {t} GROUP BY g",
-                            relaxed=False,
-                        )
-                    fx.conn.rollback()
-                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
-                        fx.register(
-                            f"SELECT g, (SELECT SUM(x) FROM (SELECT x * 2 AS x FROM {u}) d) AS s FROM {t} GROUP BY g",
-                            relaxed=False,
-                        )
-                    fx.conn.rollback()
                     cur = fx.conn.cursor()
                     rng = random.Random(255)
                     writes = [
@@ -1876,11 +1868,11 @@ class NativeSubqueryScopes(_ExactCase):
 
 
 class NativeRecursiveCteSources(_ExactCase):
-    """Natively, default mode: SUM/AVG over a recursive CTE's column is
-    refused (the live view returns int on PostgreSQL and Decimal on MySQL/
-    MariaDB for an INT anchor and a `v * 2` term, Decimal for `v * 1.5`; the
-    refresh stored float). A recursive CTE joined to a table with only
-    exact aggregates is accepted and equals the live view (types and values)."""
+    """Natively, default mode: SUM over a recursive CTE's column (int on
+    PostgreSQL and Decimal on MySQL/MariaDB for an INT anchor and a `v * 2`
+    term, Decimal for `v * 1.5`) is stored with the engine's bound type and
+    equals the live view (types and values), as does a recursive CTE joined to
+    a table with only exact aggregates."""
 
     def test_recursive_cte_sources(self) -> None:
         engines = _native_engines()
@@ -1892,20 +1884,30 @@ class NativeRecursiveCteSources(_ExactCase):
                 try:
                     int_t = "INT" if engine == Dialect.POSTGRES else "SIGNED"
                     t = fx.table("rc", "id BIGINT PRIMARY KEY, g INT, k INT")
-                    for term in ("v * 2", "v * 1.5"):
-                        sel = (
+                    # SUM over a recursive CTE's column: the model cannot type it
+                    # (offline it is refused); the engine binds the sum as an
+                    # exact type, so it registers and equals the live view.
+                    def recursive(term: str) -> str:
+                        return (
                             f"WITH RECURSIVE c(n, v) AS (SELECT 1, CAST(1 AS {int_t}) UNION ALL "
                             f"SELECT n + 1, {term} FROM c WHERE n < 3) "
-                            f"SELECT {t}.g, SUM(c.v + {t}.k) AS s FROM {t} CROSS JOIN c GROUP BY {t}.g"
+                            f"SELECT {t}.g, SUM(c.v + {t}.g) AS s FROM {t} CROSS JOIN c GROUP BY {t}.g"
                         )
-                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "recursive CTE|table instances"):
-                            fx.register(sel, relaxed=False)
+
+                    sels = [recursive("v * 2")]
+                    if engine == Dialect.POSTGRES:
+                        # PostgreSQL rejects the view itself (column 2 is integer in
+                        # the anchor, numeric overall): refused with the server's reason.
+                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, r"cannot bind \(rejected\)"):
+                            fx.register(recursive("v * 1.5"), relaxed=False)
                         fx.conn.rollback()
-                    ok_sel = (
+                    else:
+                        sels.append(recursive("v * 1.5"))
+                    sels.append(
                         f"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) "
                         f"SELECT {t}.g, COUNT(*) AS cnt, SUM({t}.k) AS sk FROM {t} CROSS JOIN c GROUP BY {t}.g"
                     )
-                    plan = fx.register(ok_sel, relaxed=False, expect_diagnostic=False)
+                    plans = [(fx.register(sel, relaxed=False, expect_diagnostic=False), sel) for sel in sels]
                     cur = fx.conn.cursor()
                     for sql, params in (
                         (f"INSERT INTO {t} VALUES (%s, %s, %s), (%s, %s, %s)", (1, 1, 5, 2, 1, 7)),
@@ -1915,13 +1917,14 @@ class NativeRecursiveCteSources(_ExactCase):
                     ):
                         cur.execute(sql, params)
                         fx.conn.commit()
-                        mv_cur = fx.conn.cursor()
-                        mv_cur.execute(f"SELECT * FROM {plan.view_name}")
-                        mv = sorted(tuple((type(v).__name__, _exact(v)) for v in r) for r in mv_cur.fetchall())
-                        mv_cur.execute(ok_sel)
-                        lv = sorted(tuple((type(v).__name__, _exact(v)) for v in r) for r in mv_cur.fetchall())
-                        fx.conn.commit()
-                        self.assertEqual(mv, lv, f"{engine.value}: {sql}")
+                        for plan, sel in plans:
+                            mv_cur = fx.conn.cursor()
+                            mv_cur.execute(f"SELECT * FROM {plan.view_name}")
+                            mv = sorted(tuple((type(v).__name__, _exact(v)) for v in r) for r in mv_cur.fetchall())
+                            mv_cur.execute(sel)
+                            lv = sorted(tuple((type(v).__name__, _exact(v)) for v in r) for r in mv_cur.fetchall())
+                            fx.conn.commit()
+                            self.assertEqual(mv, lv, f"{engine.value}: {sql}: {sel}")
                 finally:
                     fx.close()
 

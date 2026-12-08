@@ -296,8 +296,9 @@ class ViewSpec:
     # ("UPPER_NAME/arity", native result type) of scalar functions sqlglot
     # does not model, from the same catalog lookup.
     native_scalar_types: Tuple[Tuple[str, str], ...] = ()
-    # (lower-case output column, native result type) reported by the server
-    # for select items that call functions sqlglot does not model.
+    # (lower-case output column, the engine's type with collation) of every
+    # output column, bound on a live server (manager._with_bound_types);
+    # empty offline and on SQLite.
     native_result_types: Tuple[Tuple[str, str], ...] = ()
     # (UPPER function name, why) of calls the engine could not classify as
     # aggregate or scalar (catalog unreadable / unavailable): the view is

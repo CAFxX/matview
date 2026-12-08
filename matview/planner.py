@@ -201,6 +201,19 @@ def _mixes_outer_and_subquery_aggregates(sql_text: str, dialect: Dialect) -> boo
             return True
     return False
 
+
+def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
+    """An integer or DECIMAL/NUMERIC type: an aggregate result the engine
+    types so was accumulated exactly (a binary float argument, or a string
+    read as one, gives a float result)."""
+    family = numeric_type_family(norm_type(data_type), sg_dialect)
+    if family is not None:
+        return family == "int"
+    dt = parse_data_type(norm_type(data_type), sg_dialect)
+    return dt is not None and dt.this in (
+        sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL, sqlglot_exp.DataType.Type.BIGDECIMAL,
+    )
+
 class PlannerMixin(MixinHost):
     """Planner methods for view unwrapping, decomposition, validation, strategy selection, and indexing."""
 
@@ -510,6 +523,12 @@ class PlannerMixin(MixinHost):
                     ):
                         float8_stat = False
                         exact = True
+                if not exact and self._bound_output_is_exact(site, root):
+                    # The engine itself types this output column: an exact
+                    # numeric result means an exact accumulator. (A float
+                    # result does not mean a float accumulator: PERCENTILE_CONT
+                    # of integers is DOUBLE PRECISION.)
+                    exact = True
                 sensitive = (is_stat and self.dialect == Dialect.MYSQL) or float8_stat or not exact
             nodes.append(FloatAuditNode(
                 site=site, fn_node=fn, sql=site.sql(dialect=sg), fn_sql=fn.sql(dialect=sg), is_window=window is not None,
@@ -542,6 +561,19 @@ class PlannerMixin(MixinHost):
                 if n.derived_name is not None and n.derived_name not in referenced:
                     n.reaches = False
         return nodes
+
+    def _bound_output_is_exact(self, site: Any, root: Any) -> bool:
+        """For the output column that ``site`` is the whole expression of, in
+        the outermost SELECT: whether the engine's bound type
+        (MaterializedViewManager._with_bound_types) is an exact numeric type.
+        False offline and for any other node."""
+        if not self.view.native_result_types or not isinstance(root, sqlglot_exp.Select):
+            return False
+        node = site.parent if isinstance(site.parent, sqlglot_exp.Alias) else site
+        types = self.view.native_result_types
+        if node.parent is not root or node.arg_key != "expressions" or node.index is None or len(types) != len(root.expressions):
+            return False
+        return _is_exact_numeric_type(types[node.index][1], _sqlglot_dialect(self.dialect))
 
     @staticmethod
     def _float_node_in_derived(node: Any) -> bool:
@@ -709,17 +741,26 @@ class PlannerMixin(MixinHost):
                 # refresh, or that refusal when the refresh is typed by the same
                 # model). Other aggregates (MIN/MAX, COUNT) are never order-sensitive.
                 check_ctx = None
-        out: List[Tuple[str, str]] = [
-            (it.alias, it.raw_expr) for it in items
-            if it.is_aggregate and (
-                it.agg_func in (
+        bound = dict(self.view.native_result_types)
+        sg = _sqlglot_dialect(self.dialect)
+
+        def sensitive(it: SelectItem) -> bool:
+            if not it.is_aggregate:
+                return False
+            t = bound.get(it.alias.lower())
+            if t is not None and _is_exact_numeric_type(t, sg):
+                # The engine's own type of the output column (live
+                # registration): an exact numeric result has an exact
+                # accumulator.
+                return False
+            if check_ctx is None:
+                return it.agg_func in (
                     AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG,
                     AggFunc.VAR_POP, AggFunc.VAR_SAMP, AggFunc.STDDEV_POP, AggFunc.STDDEV_SAMP,
                 )
-                if check_ctx is None
-                else check_ctx._is_order_sensitive_aggregate(it)
-            )
-        ]
+            return check_ctx._is_order_sensitive_aggregate(it)
+
+        out: List[Tuple[str, str]] = [(it.alias, it.raw_expr) for it in items if sensitive(it)]
         norm = lambda t: "".join(t.split()).lower()  # noqa: E731
         # The resolver-based verdicts plus the legacy window classification
         # (the union only ever classifies MORE aggregates as order-sensitive,
@@ -995,8 +1036,10 @@ class PlannerMixin(MixinHost):
         unresolved), an aggregate nested in a derived table, CTE, LATERAL or
         subquery projection, and an argument the legacy type derivation does not
         resolve to the same declared type. Applies to the views the default newly
-        accepts (see _float_guard_applies). Server-derived result types would
-        lift this (TODO)."""
+        accepts (see _float_guard_applies), and only offline: a live registration
+        stores the engine's bound types and checks them before it commits."""
+        if self.view.native_result_types:
+            return
         nodes = self._float_audit_nodes()
         if not self._float_guard_applies(nodes):
             return
@@ -3480,6 +3523,21 @@ class PlannerMixin(MixinHost):
                         f"does not reference any view column. Available view columns: {exposed}"
                     )
 
+    # InnoDB indexes TEXT/BLOB columns only by a prefix; 191 characters of
+    # utf8mb4 keep four such key parts within the 3072-byte key limit.
+    _MYSQL_KEY_PREFIX_CHARS = 191
+
+    def _mysql_prefixed_key_part(self, column: str) -> Optional[str]:
+        """``col(191)`` for a MySQL/MariaDB column stored with a bound TEXT or
+        BLOB type (it has no index without a prefix), else None."""
+        if self.dialect != Dialect.MYSQL:
+            return None
+        bound = self._bound_output_type(column)
+        head = bound.split("(")[0].split()[0].upper() if bound else ""
+        if head not in ("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", *_MYSQL_PREFIX_ONLY_TYPES):
+            return None
+        return f"{self._q(column)}({self._MYSQL_KEY_PREFIX_CHARS})"
+
     def _indexed_column_names_lower(self, auto_group_cols: Sequence[str] = ()) -> Set[str]:
         out: Set[str] = {c.lower() for c in auto_group_cols}
         for idx_spec in self.user_indexes:
@@ -3684,17 +3742,24 @@ class PlannerMixin(MixinHost):
         if q_auto_group_cols and not has_pk_on_group_cols:
             idx_name = self._bounded_ident(f"{p}idx_", log_vname, "__grp")
             use_nnd = bool(unique_group_nulls_not_distinct and self.engine_version.supports_pg_nulls_not_distinct)
-            ddls.append(
-                build_create_index_sql(
-                    idx_name,
-                    mv_table,
-                    q_auto_group_cols,
-                    dialect=self.dialect,
-                    unique=use_nnd,
-                    nulls_not_distinct=use_nnd,
-                    allow_qualified=False,
+            prefixed = [self._mysql_prefixed_key_part(c) for c in auto_group_cols]
+            if any(prefixed) and not use_nnd:
+                # A non-unique lookup index: a prefix only widens the rows
+                # it finds (the group's rows are matched on the whole value).
+                parts = ", ".join(pf or q for pf, q in zip(prefixed, q_auto_group_cols))
+                ddls.append(f"CREATE INDEX {self._q(idx_name)} ON {mv_table} ({parts});")
+            else:
+                ddls.append(
+                    build_create_index_sql(
+                        idx_name,
+                        mv_table,
+                        q_auto_group_cols,
+                        dialect=self.dialect,
+                        unique=use_nnd,
+                        nulls_not_distinct=use_nnd,
+                        allow_qualified=False,
+                    )
                 )
-            )
             names.append(idx_name)
 
         if len(auto_group_cols) > 1:

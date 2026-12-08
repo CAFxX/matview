@@ -72,6 +72,9 @@ class CursorTrackingConnection:
 
     def __init__(self, real_conn: Any, cursor_factory: Optional[Any] = None) -> None:
         self._real_conn = real_conn
+        # The physical connection, as SQLAlchemy proxies expose it: what
+        # matview.binding reads the driver and its parameters from.
+        self.dbapi_connection = real_conn
         self.cursor_factory = cursor_factory
         self.open_cursors: Set[CursorTrackingWrapper] = set()
         self.closed_cursors: Set[CursorTrackingWrapper] = set()
@@ -2027,6 +2030,8 @@ class TestPgPartitionDropAndTruncateTriggerDrift(unittest.TestCase):
         pref_mgr.fetch_schema = lambda extra_schema_sql=None: parse_table_schema(schema_sql, dialect=Dialect.POSTGRES)  # type: ignore[method-assign]
         pref_mgr.get_catalog = lambda: pref_cat  # type: ignore[method-assign]
         pref_mgr._fetch_plain_views = lambda **_kw: ({}, "app")  # type: ignore[method-assign]
+        # No server behind the fake connection: compiled as offline, like `compiled`.
+        pref_mgr._classify_native_functions = lambda _schemas, view, **_kw: view  # type: ignore[method-assign]
         pref_mgr._get_live_table_names = lambda: {compiled.backing_table_name.lower(), "mv_pref"}  # type: ignore[method-assign]
         pref_mgr._get_live_trigger_names = lambda: {t.lower() for t in compiled.trigger_names}  # type: ignore[method-assign]
 

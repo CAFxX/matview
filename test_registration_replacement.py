@@ -96,6 +96,7 @@ class _FailingCatalogDeleteConnection:
 
     def __init__(self, raw: Any, catalog_table: str) -> None:
         self._raw = raw
+        self.dbapi_connection = raw  # the driver, for matview.binding
         self._needle = f"DELETE FROM {catalog_table}".upper()
         self.dropped: List[str] = []
         self.injected = False

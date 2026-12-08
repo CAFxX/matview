@@ -29,7 +29,6 @@ from .native_functions import (
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     items_with_unmodelled_calls,
-    probe_result_types,
     query_has_unmodelled_call,
     overridden_modelled_functions,
     set_returning_functions,
@@ -69,7 +68,7 @@ from .logical_ir import (
     ViewIndexSpec,
     ViewSpec,
 )
-from . import view_drop
+from . import binding, view_drop
 from .view_drop import DropObject, UnsafeDropError
 from .sql_frontend import (
     _extract_created_object,
@@ -661,6 +660,8 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
         if getattr(self, "_lifecycle_depth", 0):
             return fn(self, *args, **kwargs)
         owned = dbapi_transaction_state(self.conn) is False
+        if owned:
+            self._capture_bind_session()
         self._lifecycle_depth = 1
         try:
             return fn(self, *args, **kwargs)
@@ -728,6 +729,7 @@ class MaterializedViewManager:
         sqlite_without_rowid: bool = True,
         accept_limitations: Optional[Sequence[str]] = None,
         silence_diagnostics: Optional[Sequence[str]] = None,
+        bind_connect: Optional[Callable[[], Any]] = None,
     ) -> None:
         hint_d: Optional[Dialect] = None
         if isinstance(dialect, Dialect):
@@ -806,12 +808,34 @@ class MaterializedViewManager:
         self.catalog_table = (
             f"{self.object_prefix}catalog" if self.object_prefix else "matview_catalog"
         )
+        # Engine-native binding (matview.binding): the stored column types of a
+        # server view are the engine's own. The binder opens its own
+        # connections (bind_connect, else ones with this connection's
+        # parameters) and binds under the registration session's settings,
+        # read while this connection is idle: at construction and at the start
+        # of each operation that finds it idle (a read operation inside a
+        # caller's transaction uses the last ones read).
+        self._bind_connect: Optional[Callable[[], Any]] = bind_connect or binding.owned_connector(self.conn)
+        self._bind_session: Optional[binding.RegistrationSession | binding.CannotBind] = None
+        # A SQLite connection under a server dialect (an emulation, as the
+        # transpiling test adapters are): no server to bind on, so the stored
+        # types are the model's, as offline.
+        self._emulated_server = self.dialect != Dialect.SQLITE and binding.driver_family(self.conn) == "sqlite"
+        if owns_connection:
+            self._capture_bind_session()
 
         if not skip_ensure_catalog:
             self._ensure_catalog()
         if owns_connection and dbapi_transaction_state(self.conn) is True:
             # Only reads (version detection) can be left open here.
             self._rollback()
+
+    def _capture_bind_session(self) -> None:
+        """Read the registration session's binding settings (the connection
+        must be idle); SQLite views are typed by the Python model (no bind)."""
+        if self.dialect == Dialect.SQLITE or self._emulated_server:
+            return
+        self._bind_session = _registration_bind_session(self.conn)
 
     def _require_idle_connection(self, operation: str) -> None:
         """Raise TransactionOwnershipError unless the manager can own the next transaction."""
@@ -857,6 +881,7 @@ class MaterializedViewManager:
         failure it is rolled back. Both are manager-owned by construction.
         """
         self._require_idle_connection(operation)
+        self._capture_bind_session()
         restore_autocommit: List[Any] = []
         if self.dialect == Dialect.POSTGRES:
             # Only the physical driver connection: pool proxies (SQLAlchemy's
@@ -2994,14 +3019,16 @@ class MaterializedViewManager:
                 )
             )
         ):
-            return self._with_server_result_types(spec) if spec.unclassified_functions else view
+            if self.dialect == Dialect.SQLITE:
+                return spec if spec.unclassified_functions else view
+            return self._with_bound_types(spec)
         is_mariadb = self.subdialect == EngineSubdialect.MARIADB
         spec = apply_catalog_classification(
             spec,
             self.dialect,
             lambda calls: classify_native_functions(self.conn, self.dialect, is_mariadb, calls),
         )
-        return self._with_server_result_types(spec)
+        return self._with_bound_types(spec)
 
     def _with_catalog_set_returning(self, spec: ViewSpec) -> ViewSpec:
         """Record the calls of ``spec`` (and its additional views) that
@@ -3012,26 +3039,49 @@ class MaterializedViewManager:
         found = catalog_set_returning_functions(self.conn, spec)
         return replace(spec, catalog_set_returning=found) if found else spec
 
-    def _with_server_result_types(self, spec: ViewSpec) -> ViewSpec:
-        """Attach the server-reported result types of select items that call
-        functions sqlglot does not model (their type cannot be derived from
-        the SQL text). PostgreSQL: a temporary view's pg_attribute types,
-        typmod included; MySQL/MariaDB: a temporary ``CREATE TABLE ... AS
-        SELECT ... LIMIT 0``. SQLite stores such columns without affinity."""
-        additional = tuple(self._with_server_result_types(a) for a in spec.additional_views)
-        if additional != spec.additional_views:
-            spec = replace(spec, additional_views=additional)
-        if self.dialect == Dialect.SQLITE or not (
-            items_with_unmodelled_calls(spec, self.dialect)
-            or spec.unclassified_functions
-            or set_returning_functions(spec, self.dialect)
-            or (self.dialect == Dialect.POSTGRES and query_has_unmodelled_call(spec, self.dialect))
-        ):
+    def _with_bound_types(self, spec: ViewSpec) -> ViewSpec:
+        """``spec`` with the engine's bound output types (see _with_bound_types)."""
+        if self.dialect == Dialect.SQLITE or self._emulated_server:
             return spec
-        types = probe_result_types(self.conn, self.dialect, spec.raw_select_sql)
-        if not types:
-            return spec
-        return replace(spec, native_result_types=tuple(sorted(types.items())))
+        session = self._bind_session or binding.CannotBind(
+            binding.BindFailure.CALLER_BUSY, "the connection was never idle while this manager used it"
+        )
+        return _with_bound_types(spec, session, self._bind_connect, self.subdialect)
+
+    def _check_stored_types(self, plan: MaterializedViewPlan) -> None:
+        """Postcondition of installing ``plan``: the materialized view, as
+        users read it, has exactly the bound types and collations of the
+        original view's output columns, read back from the engine's catalog in
+        the installing transaction. A difference is a matview defect: the
+        registration fails (and is rolled back) instead of storing other
+        values than the live view returns."""
+        engine = self.subdialect.value
+        for p in (plan, *plan.sub_plans):
+            expected = [t for _, t in p.view_spec.native_result_types]
+            if not expected:
+                continue
+            relation = (p.db_view_name or p.view_name) if p.reader_view_ddl else p.backing_table_name
+            if self.dialect == Dialect.POSTGRES:
+                relation = _created_relation_sql(p, relation, self.dialect)
+            read = binding.relation_outputs(self.conn, engine, relation)
+            if isinstance(read, binding.CannotBind):
+                raise UnsupportedMaterializedViewError(f"View {p.view_name!r}: the installed view {read}")
+            if not p.reader_view_ddl:
+                wanted = {c.lower() for c in p.user_columns}
+                read = tuple(o for o in read if o.name.lower() in wanted)
+            stored = [o.column_type(engine) for o in read]
+            if stored != expected:
+                names = [n for n, _ in p.view_spec.native_result_types]
+                diff = "; ".join(
+                    f"{names[i] if i < len(names) else '?'}: stored {stored[i] if i < len(stored) else 'nothing'}, "
+                    f"engine {expected[i] if i < len(expected) else 'nothing'}"
+                    for i in range(max(len(stored), len(expected)))
+                    if stored[i:i + 1] != expected[i:i + 1]
+                )
+                raise UnsupportedMaterializedViewError(
+                    f"View {p.view_name!r}: matview would store other column types than the view returns ({diff}); "
+                    f"nothing was registered. This is a matview defect: please report it."
+                )
 
     def _stored_plan(
         self,
@@ -3246,6 +3296,7 @@ class MaterializedViewManager:
                     cur.execute(stmt)
                     if obj:
                         created_objects.append(obj)
+                self._check_stored_types(plan)
 
                 for stmt in plan.trigger_ddls:
                     obj = _extract_created_object(stmt)
@@ -5670,6 +5721,11 @@ class MaterializedViewManager:
             # schemas), so an unchanged view compares equal.
             schemas = self._pg_with_source_schemas(schemas)
         for v_spec in all_specs:
+            # Classified and bound as registration does, so the plan (and its
+            # stored types) of an unchanged view compares equal.
+            v_spec = self._classify_native_functions(
+                schemas, v_spec, plain_views=plain_views, current_schema=cur_schema
+            )
             compiled_plans.append(
                 generate_materialized_view(
                     schemas,
@@ -6132,6 +6188,77 @@ def _resolve_dialect_and_engine_version(
     return resolved
 
 
+
+def _registration_bind_session(conn: Any) -> binding.RegistrationSession | binding.CannotBind:
+    """The binding session of a registration on ``conn``. On PostgreSQL
+    matview resolves the view's names with pg_temp searched last (pinned
+    search_path), as the owned connection, which has no temporary tables,
+    binds them: the caller's temporary tables never capture them."""
+    session = binding.capture_session(conn)
+    if isinstance(session, binding.RegistrationSession) and session.engine == "postgres":
+        session = replace(session, temp_relations=frozenset())
+    return session
+
+
+def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialect) -> str:
+    """The relation named ``name`` as the plan's own CREATE statement spells
+    it (quoting and schema), so the catalog resolves it as the DDL did."""
+    sg = _sqlglot_dialect(dialect)
+    for ddl in (plan.reader_view_ddl, *plan.create_structure_statements()):
+        if not ddl:
+            continue
+        try:
+            tree = sqlglot.parse_one(ddl, read=sg)
+        except sqlglot.errors.SqlglotError:
+            continue
+        target = tree.this if isinstance(tree, sqlglot_exp.Create) else None
+        if isinstance(target, sqlglot_exp.Schema):
+            target = target.this
+        if isinstance(target, sqlglot_exp.Table) and target.name == name:
+            return target.sql(dialect=sg)
+    raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
+
+def _with_bound_types(
+    spec: ViewSpec,
+    session: binding.RegistrationSession | binding.CannotBind,
+    connect: Optional[Callable[[], Any]],
+    engine: EngineSubdialect,
+) -> ViewSpec:
+    """Attach the engine's type (with collation) of every output column of a
+    PostgreSQL/MySQL/MariaDB view, bound from its own definition
+    (matview.binding), as ``native_result_types`` in select-item order: the
+    stored columns take exactly these types. A view that cannot be bound is
+    refused with the binder's reason and remedy, never typed by a guess."""
+    additional = tuple(_with_bound_types(a, session, connect, engine) for a in spec.additional_views)
+    if additional != spec.additional_views:
+        spec = replace(spec, additional_views=additional)
+    bound = (
+        session
+        if isinstance(session, binding.CannotBind)
+        else binding.bind_view(session, spec.original_select_sql or spec.raw_select_sql, connect)
+    )
+    if isinstance(bound, binding.CannotBind):
+        raise UnsupportedMaterializedViewError(
+            f"View {spec.view_name!r}: the engine's result types are needed to store it, and the view {bound}. "
+            f"Remedy: {bound.remedy}."
+        )
+    # Keyed by matview's column names, matched by position; a definition with
+    # a * (expanded by matview later) by the engine's own names, which the
+    # expanded columns take. Either way registration checks every stored type.
+    names = [it.alias.lower() for it in spec.select_items]
+    if len(names) != len(bound.outputs):
+        names = [o.name.lower() for o in bound.outputs]
+    if len(set(names)) != len(names):
+        raise UnsupportedMaterializedViewError(
+            f"View {spec.view_name!r}: its output columns ({', '.join(o.name for o in bound.outputs)}) do not have "
+            f"distinct names, so the stored columns cannot be typed. Remedy: give every output column a distinct "
+            f"alias."
+        )
+    return replace(
+        spec, native_result_types=tuple((n, o.column_type(engine.value)) for n, o in zip(names, bound.outputs))
+    )
+
+
 def generate_materialized_view(
     schema_sql_or_dict: str | Dict[str, TableSchema] | sqlite3.Connection | Any,
     view_sql_or_spec: str | ViewSpec,
@@ -6232,6 +6359,21 @@ def generate_materialized_view(
         )
     else:
         view_spec = view_sql_or_spec
+
+    if (
+        eff_dialect != Dialect.SQLITE
+        and not view_spec.native_result_types
+        and binding.driver_family(schema_sql_or_dict) in ("postgres", "mysql")
+    ):
+        # A connection to a live server: its own result types, as registration
+        # stores them. Any other connection (an emulation on SQLite, a driver
+        # matview does not know) is compiled like a schema text, offline.
+        view_spec = _with_bound_types(
+            view_spec,
+            _registration_bind_session(schema_sql_or_dict),
+            binding.owned_connector(schema_sql_or_dict),
+            resolved_ev.subdialect,
+        )
 
     try:
         compiler = IncrementalViewCompiler(
