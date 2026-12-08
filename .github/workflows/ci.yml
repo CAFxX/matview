@@ -316,6 +316,7 @@ jobs:
             --task "python3 test_oracle_adversarial_boundaries.py" \
             --task "pytest -v test_p1_hypothesis_stateful.py" \
             --task "python3 test_p1_manager_safety.py" \
+            --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
@@ -664,6 +665,7 @@ jobs:
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
+            --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_query_ast_materialization.py" \
@@ -849,6 +851,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
             --task "python3 test_group_key_collation.py" \
+            --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
@@ -1024,6 +1027,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
             --task "python3 test_group_key_collation.py" \
+            --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \

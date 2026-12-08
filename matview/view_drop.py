@@ -33,10 +33,11 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType
 
+from .bound_sql import BoundSQL, Slot, bound_sql
 from .engines import Dialect, _sqlglot_dialect
 from .sql_frontend import quote_sql_identifier
 
-Execute = Callable[[Any, str, Sequence[Any]], Any]
+Execute = Callable[[Any, BoundSQL, Sequence[Any]], Any]
 
 
 class UnsafeDropError(RuntimeError):
@@ -227,9 +228,11 @@ def registered_schema(cur: Any, execute: Execute, dialect: Dialect, catalog_tabl
         return str(row[0])
     execute(
         cur,
-        "SELECT n.nspname FROM pg_catalog.pg_class c "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(?))",
+        bound_sql(
+            "SELECT n.nspname FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(", Slot.NEXT, "))"
+        ),
         (catalog_table,),
     )
     row = cur.fetchone()
@@ -298,7 +301,7 @@ def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) ->
 
 
 def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[str, Any], rules: NameRules) -> DropPlan:
-    execute(cur, "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?", (schema,))
+    execute(cur, bound_sql("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ", Slot.NEXT), (schema,))
     by_name = {rules.stored(str(n)): (str(n), "view" if str(t).upper() == "VIEW" else "table") for n, t in cur.fetchall()}
     relations: List[str] = []
     for name, role in _relation_roles(view, entry):
@@ -310,7 +313,7 @@ def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[s
         relations.append(found[0])
     owned = {rules.stored(r) for r in relations}
     recorded = {rules.stored(t): i for i, t in enumerate(entry["trigger_names"])}
-    execute(cur, "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?", (schema,))
+    execute(cur, bound_sql("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ", Slot.NEXT), (schema,))
     triggers: List[str] = []
     for n, tbl in cur.fetchall():
         if rules.stored(str(n)) in recorded:
@@ -332,9 +335,11 @@ def plan_postgres(cur: Any, execute: Execute, schema: str, view: str, entry: Dic
     roles = _relation_roles(view, entry)
     execute(
         cur,
-        "SELECT c.oid, c.relname, c.relkind FROM pg_catalog.pg_class c "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = ? AND c.relname::text = ANY(?::text[])",
+        bound_sql(
+            "SELECT c.oid, c.relname, c.relkind FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = ", Slot.NEXT, " AND c.relname::text = ANY(", Slot.NEXT, "::text[])"
+        ),
         (schema, [n for n, _ in roles]),
     )
     found = {str(name): (int(oid), str(kind)) for oid, name, kind in cur.fetchall()}
@@ -355,10 +360,12 @@ def plan_postgres(cur: Any, execute: Execute, schema: str, view: str, entry: Dic
         args_suffix = f"({fn_args}" if has_args else "()"
         execute(
             cur,
-            "SELECT p.oid, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) "
-            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure("
-            "pg_catalog.quote_ident(?) || '.' || pg_catalog.quote_ident(?) || ?)",
+            bound_sql(
+                "SELECT p.oid, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) "
+                "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname = ", Slot.NEXT, " AND p.oid = pg_catalog.to_regprocedure("
+                "pg_catalog.quote_ident(", Slot.NEXT, ") || '.' || pg_catalog.quote_ident(", Slot.NEXT, ") || ", Slot.NEXT, ")"
+            ),
             (schema, schema, fn_name, args_suffix),
         )
         row = cur.fetchone()
@@ -376,14 +383,16 @@ def plan_postgres(cur: Any, execute: Execute, schema: str, view: str, entry: Dic
     recorded = set(entry["trigger_names"])
     execute(
         cur,
-        "SELECT t.oid, t.tgname, t.tgfoid, t.tgrelid, n.nspname, c.relname, "
-        "EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass "
-        "AND d.objid = t.oid AND d.refclassid = 'pg_catalog.pg_trigger'::pg_catalog.regclass) "
-        "FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE NOT t.tgisinternal AND (t.tgrelid = ANY(?::pg_catalog.oid[]) "
-        "OR t.tgfoid = ANY(?::pg_catalog.oid[]) OR t.tgname::text = ANY(?::text[])) "
-        "ORDER BY n.nspname, c.relname, t.tgname",
+        bound_sql(
+            "SELECT t.oid, t.tgname, t.tgfoid, t.tgrelid, n.nspname, c.relname, "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass "
+            "AND d.objid = t.oid AND d.refclassid = 'pg_catalog.pg_trigger'::pg_catalog.regclass) "
+            "FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE NOT t.tgisinternal AND (t.tgrelid = ANY(", Slot.NEXT, "::pg_catalog.oid[]) "
+            "OR t.tgfoid = ANY(", Slot.NEXT, "::pg_catalog.oid[]) OR t.tgname::text = ANY(", Slot.NEXT, "::text[])) "
+            "ORDER BY n.nspname, c.relname, t.tgname"
+        ),
         (rel_oids, fn_oids, sorted(recorded)),
     )
     rows = [(int(o), str(tg), int(fo), int(rel), str(ns), str(rn), bool(clone)) for o, tg, fo, rel, ns, rn, clone in cur.fetchall()]
@@ -501,9 +510,11 @@ def _schema_catalog_functions(cur: Any, execute: Execute, schema: str, catalog_t
     """Function signatures recorded by the matview catalog in ``schema``; None when it has none or it is unreadable."""
     execute(
         cur,
-        "SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = ? AND c.relname = ? AND c.relkind IN ('r', 'p') "
-        "AND pg_catalog.has_table_privilege(c.oid, 'SELECT')",
+        bound_sql(
+            "SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = ", Slot.NEXT, " AND c.relname = ", Slot.NEXT, " AND c.relkind IN ('r', 'p') "
+            "AND pg_catalog.has_table_privilege(c.oid, 'SELECT')"
+        ),
         (schema, catalog_table),
     )
     if not cur.fetchall():
@@ -538,30 +549,34 @@ def dependents_postgres(
     # bodies, foreign keys, defaults, ...), other than the view's own.
     execute(
         cur,
-        "SELECT DISTINCT pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_depend d "
-        "WHERE d.deptype = 'n' AND ("
-        "  (d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid = ANY(?::pg_catalog.oid[])) "
-        "  OR (d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid = ANY(?::pg_catalog.oid[]))) "
-        "AND NOT (d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND EXISTS ("
-        "  SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY(?::pg_catalog.oid[]))) "
-        "AND NOT (d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass AND d.objid = ANY(?::pg_catalog.oid[])) "
-        "AND NOT (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ANY(?::pg_catalog.oid[])) "
-        "ORDER BY 1",
+        bound_sql(
+            "SELECT DISTINCT pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_depend d "
+            "WHERE d.deptype = 'n' AND ("
+            "  (d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid = ANY(", Slot.NEXT, "::pg_catalog.oid[])) "
+            "  OR (d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid = ANY(", Slot.NEXT, "::pg_catalog.oid[]))) "
+            "AND NOT (d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY(", Slot.NEXT, "::pg_catalog.oid[]))) "
+            "AND NOT (d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass AND d.objid = ANY(", Slot.NEXT, "::pg_catalog.oid[])) "
+            "AND NOT (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ANY(", Slot.NEXT, "::pg_catalog.oid[])) "
+            "ORDER BY 1"
+        ),
         (rel_oids, fn_oids, rel_oids, trg_oids, rel_oids),
     )
     found += [str(r[0]) for r in cur.fetchall()]
     # Procedural bodies are not tracked by pg_depend: scan them.
     execute(
         cur,
-        "SELECT n.nspname, p.proname, l.lanname, p.prosrc, pg_catalog.oidvectortypes(p.proargtypes) FROM pg_catalog.pg_proc p "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
-        "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
-        "WHERE l.lanname NOT IN ('c', 'internal') "
-        "AND n.nspname <> 'information_schema' AND pg_catalog.left(n.nspname, 3) <> 'pg_' "
-        "AND NOT (p.oid = ANY(?::pg_catalog.oid[])) "
-        "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e WHERE e.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass "
-        "AND e.objid = p.oid AND e.deptype = 'e') "
-        "ORDER BY 1, 2",
+        bound_sql(
+            "SELECT n.nspname, p.proname, l.lanname, p.prosrc, pg_catalog.oidvectortypes(p.proargtypes) FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+            "WHERE l.lanname NOT IN ('c', 'internal') "
+            "AND n.nspname <> 'information_schema' AND pg_catalog.left(n.nspname, 3) <> 'pg_' "
+            "AND NOT (p.oid = ANY(", Slot.NEXT, "::pg_catalog.oid[])) "
+            "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e WHERE e.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass "
+            "AND e.objid = p.oid AND e.deptype = 'e') "
+            "ORDER BY 1, 2"
+        ),
         (fn_oids,),
     )
     targets = _targets(plan, rules)

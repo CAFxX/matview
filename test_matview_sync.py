@@ -87,6 +87,11 @@ from matview.diagnostics import DiagnosedRefusal
 # refused by default). Opted-in SQLite views stay compared exactly.
 SQLITE_FLOAT_OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
 
+def template_sql(template: "BoundSQL") -> str:
+    """A bound statement's text with ``?`` in every slot, for structural assertions."""
+    return "".join(part if isinstance(part, str) else "?" for part in template.parts)
+
+
 FLOAT_OPT_IN = (
     "FLOAT_REASSOCIATION_ALLOWED",
     "ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE",
@@ -7765,7 +7770,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         )
         self.assertIn("variance NUMERIC", exact_plan.backing_table_ddl)
         chunk_sql = "\\n".join(
-            exact_plan.incremental_backfill_spec.chunk_sql_templates
+            map(template_sql, exact_plan.incremental_backfill_spec.chunk_sql_templates)
         )
         self.assertIn("SELECT VAR_POP(", chunk_sql)
         self.assertIn("SELECT STDDEV_SAMP(", chunk_sql)
@@ -7783,7 +7788,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             exact_schema, exact_view, dialect="mysql", ignore_limitations=True, accept_limitations=FLOAT_OPT_IN
         )
         mysql_chunk_sql = "\\n".join(
-            mysql_exact_plan.incremental_backfill_spec.chunk_sql_templates
+            map(template_sql, mysql_exact_plan.incremental_backfill_spec.chunk_sql_templates)
         )
         self.assertIn("SELECT VAR_POP(", mysql_chunk_sql)
         self.assertIn("SELECT STDDEV_SAMP(", mysql_chunk_sql)
@@ -7811,7 +7816,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             derived_group_schema, derived_group_view, dialect="postgres"
         )
         derived_group_chunk = "\\n".join(
-            derived_group_plan.incremental_backfill_spec.chunk_sql_templates
+            map(template_sql, derived_group_plan.incremental_backfill_spec.chunk_sql_templates)
         )
         backing_name = (
             derived_group_plan.backing_table_name.lower().replace('"', '').replace('`', '')
@@ -8779,6 +8784,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
 import random
 
 import secrets
+from matview.bound_sql import BoundSQL
 
 class DifferentialSQLFuzzer:
     def __init__(self, seed: int = 20261106) -> None:

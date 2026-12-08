@@ -6,7 +6,17 @@ from typing import Any, Dict
 
 from jinja2 import BaseLoader, DictLoader, Environment, StrictUndefined
 
+from ..engines import Dialect
 from ..name_binding import pg_dollar_quote
+
+# The variables the pk-range backfill scripts below declare for a chunk's
+# (lower, upper) bounds, and SQLite's highest folded pk (one statement folds all).
+SCRIPT_CHUNK_BOUNDS = {
+    Dialect.SQLITE: ("__mv_b.lo", "__mv_b.hi"),
+    Dialect.POSTGRES: ("__mv_cur_pk", "__mv_top_pk"),
+    Dialect.MYSQL: ("__mv_cur_pk", "__mv_top_pk"),
+}
+SCRIPT_SQLITE_FOLDED_UPPER = "(SELECT MAX(max_id) FROM __mv_bounds)"
 
 PROCEDURAL_SQL_TEMPLATES: Dict[str, str] = {
     "ro_trigger_sqlite": """CREATE TRIGGER {{ trg_name }}

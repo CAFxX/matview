@@ -34,6 +34,7 @@ from matview_sync import (
     parse_table_schema,
 )
 from matview.diagnostics import DiagnosedRefusal, Strategy
+from test_matview_sync import template_sql
 
 
 def _pg_distinct_aux_ddls(ddls: list[str]) -> list[str]:
@@ -225,7 +226,7 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
                 ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
             )
             self.assertIsNotNone(plan.incremental_backfill_spec)
-            chunk_sql = "\n".join(plan.incremental_backfill_spec.chunk_sql_templates)
+            chunk_sql = "\n".join(map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates))
             self.assertIn("AS __mv_src", chunk_sql, f"Expected derived table alias in {ver_str}")
             self.assertIn("__mv_src.", chunk_sql, f"Expected __mv_src column reference in {ver_str}")
             self.assertNotIn("VALUES(", chunk_sql, f"Deprecated VALUES() found in {ver_str}")
@@ -318,7 +319,7 @@ class TestMySQLRowAliasUpsertCodegen(unittest.TestCase):
                 for stmt in captured[0][key] or []
             ]
             # Chunk templates are bound with (cursor_pk, upper_pk), like the backfill does.
-            stmts += [tmpl % ("0", "1000") for tmpl in plan.incremental_backfill_spec.chunk_sql_templates]
+            stmts += [tmpl.substitute("0", "1000") for tmpl in plan.incremental_backfill_spec.chunk_sql_templates]
             self.assertGreater(len(stmts), 4, ver_str)
             assigned = [(stmt, col, val) for stmt in stmts for col, val in assignments(stmt)]
             self_assigned = [
@@ -390,7 +391,7 @@ class TestPostgresMergeAndFillfactor(unittest.TestCase):
                 incremental_backfill=True, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
             )
             self.assertIsNotNone(plan.incremental_backfill_spec)
-            chunk_sql = "\n".join(plan.incremental_backfill_spec.chunk_sql_templates)
+            chunk_sql = "\n".join(map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates))
             self.assertIn("MERGE INTO", chunk_sql, f"Expected MERGE INTO in {ver_str}")
             self.assertIn("USING (", chunk_sql, f"Expected USING (...) in {ver_str}")
             self.assertIn("AS __mv_src", chunk_sql, f"Expected source alias __mv_src in {ver_str}")
@@ -409,7 +410,7 @@ class TestPostgresMergeAndFillfactor(unittest.TestCase):
             incremental_backfill=True, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
         self.assertIsNotNone(plan.incremental_backfill_spec)
-        chunk_sql = "\n".join(plan.incremental_backfill_spec.chunk_sql_templates)
+        chunk_sql = "\n".join(map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates))
         self.assertIn("ON CONFLICT", chunk_sql, "Expected ON CONFLICT in PostgreSQL 14")
         self.assertNotIn("MERGE INTO", chunk_sql, "PostgreSQL 14 does not support MERGE")
 
@@ -673,7 +674,7 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
             incremental_backfill=True,
             ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
-        self._assert_subquery_aliases_cover_refs(p_grp.incremental_backfill_spec.chunk_sql_templates[0], "__mv_src", "mysql")
+        self._assert_subquery_aliases_cover_refs(template_sql(p_grp.incremental_backfill_spec.chunk_sql_templates[0]), "__mv_src", "mysql")
 
         # 2. global aggregate incremental populate HAVING placement
         p_glob = generate_materialized_view(
@@ -698,15 +699,15 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
             ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
         for tmpl in p_dist.incremental_backfill_spec.chunk_sql_templates:
-            self._assert_subquery_aliases_cover_refs(tmpl.format(placeholders="'A'"), "__mv_src", "mysql")
+            self._assert_subquery_aliases_cover_refs(template_sql(tmpl), "__mv_src", "mysql")
 
     def test_postgres_15_merge_using_aliases_across_pk_and_group_key_batch(self) -> None:
         schemas = parse_table_schema(
             "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(32) NOT NULL, tag VARCHAR(32), val INT NOT NULL);"
         )
-        for view_sql, fmt_ph in (
-            ("CREATE VIEW mv_grp AS SELECT grp, SUM(val) AS tot FROM items GROUP BY grp;", False),
-            ("CREATE VIEW mv_dist AS SELECT grp, COUNT(DISTINCT tag) AS dc, SUM(val) AS sv FROM items GROUP BY grp;", True),
+        for view_sql in (
+            "CREATE VIEW mv_grp AS SELECT grp, SUM(val) AS tot FROM items GROUP BY grp;",
+            "CREATE VIEW mv_dist AS SELECT grp, COUNT(DISTINCT tag) AS dc, SUM(val) AS sv FROM items GROUP BY grp;",
         ):
             plan = generate_materialized_view(
                 schemas,
@@ -716,8 +717,7 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
                 incremental_backfill=True,
             )
             for tmpl in plan.incremental_backfill_spec.chunk_sql_templates:
-                sql = tmpl.format(placeholders="'A'") if fmt_ph else tmpl
-                self._assert_subquery_aliases_cover_refs(sql, "__mv_src", "postgres")
+                self._assert_subquery_aliases_cover_refs(template_sql(tmpl), "__mv_src", "postgres")
 
     def test_mysql_84_projection_chunk_upsert_aliases(self) -> None:
         schemas = parse_table_schema(
@@ -734,7 +734,7 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
             incremental_backfill=True,
             ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
-        self._assert_subquery_aliases_cover_refs(p_proj.incremental_backfill_spec.chunk_sql_templates[0], "__mv_src", "mysql")
+        self._assert_subquery_aliases_cover_refs(template_sql(p_proj.incremental_backfill_spec.chunk_sql_templates[0]), "__mv_src", "mysql")
         p_proj_bag = generate_materialized_view(
             schemas,
             "CREATE VIEW mv_proj_bag AS SELECT grp, val FROM items;",
@@ -743,7 +743,7 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
             incremental_backfill=True,
             ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
         )
-        self._assert_subquery_aliases_cover_refs(p_proj_bag.incremental_backfill_spec.chunk_sql_templates[0], "__mv_src", "mysql")
+        self._assert_subquery_aliases_cover_refs(template_sql(p_proj_bag.incremental_backfill_spec.chunk_sql_templates[0]), "__mv_src", "mysql")
         p_no_pk = generate_materialized_view(
             schemas_no_pk,
             "CREATE VIEW mv_proj_npk AS SELECT grp, val FROM logs;",
@@ -815,7 +815,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             ev = mgr.engine_version
             if ev.supports_mysql_row_alias_upsert:
                 self.assertIn("AS __mv_new", "\n".join(p_proj.trigger_ddls))
-                self.assertIn("AS __mv_src", "\n".join(p_proj.incremental_backfill_spec.chunk_sql_templates))
+                self.assertIn("AS __mv_src", "\n".join(map(template_sql, p_proj.incremental_backfill_spec.chunk_sql_templates)))
                 self.assertIn("AS __mv_init", "\n".join(p_agg.get_populate_statements(incremental_backfill=True)))
                 self.assertNotIn("VALUES(", "\n".join(p_proj.trigger_ddls))
             else:
@@ -912,7 +912,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             )
 
             if mgr.engine_version.supports_pg_merge:
-                self.assertIn("MERGE INTO", "\n".join(p_agg.incremental_backfill_spec.chunk_sql_templates))
+                self.assertIn("MERGE INTO", "\n".join(map(template_sql, p_agg.incremental_backfill_spec.chunk_sql_templates)))
                 self.assertIn("fillfactor = 80", p_agg.backing_table_ddl)
 
             cur.execute(f"INSERT INTO {base_tbl} VALUES (6, 'ops', 't2', 90.0), (7, 'solo', 's1', 42.0);")

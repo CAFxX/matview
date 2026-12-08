@@ -320,55 +320,6 @@ def unwrap_dbapi_connection(
     return conn_or_sa, None, None, None
 
 
-def render_parameterized_sql(qmark_sql: str, dialect: Dialect) -> str:
-    """
-    Convert a `?`-placeholder SQL query into the dialect's DB-API bind syntax
-    without modifying `?` characters inside string literals or comments.
-    """
-    if dialect == Dialect.SQLITE or "?" not in qmark_sql:
-        return qmark_sql
-    out: List[str] = []
-    i = 0
-    n = len(qmark_sql)
-    in_sq = False
-    in_dq = False
-    while i < n:
-        ch = qmark_sql[i]
-        if in_sq:
-            out.append(ch)
-            if ch == "'" and i + 1 < n and qmark_sql[i + 1] == "'":
-                out.append("'")
-                i += 2
-                continue
-            if ch == "'":
-                in_sq = False
-            i += 1
-        elif in_dq:
-            out.append(ch)
-            if ch == '"' and i + 1 < n and qmark_sql[i + 1] == '"':
-                out.append('"')
-                i += 2
-                continue
-            if ch == '"':
-                in_dq = False
-            i += 1
-        elif ch == "'":
-            in_sq = True
-            out.append(ch)
-            i += 1
-        elif ch == '"':
-            in_dq = True
-            out.append(ch)
-            i += 1
-        elif ch == "?":
-            out.append("%s")
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
 def dbapi_connection_layers(conn: Any) -> List[Any]:
     """Return ``conn`` followed by the physical DB-API connections it wraps.
 

@@ -39,13 +39,6 @@ class TestSqlAlchemyConnectivityAndIntrospection(unittest.TestCase):
             self.assertEqual(dial, exp_dialect, raw_url)
             self.assertEqual(cargs, exp_cargs, raw_url)
 
-    def test_render_parameterized_sql_preserves_quoted_question_marks(self) -> None:
-        sql = "SELECT '?' AS q_lit, \"col?\" FROM tbl WHERE a = ? AND b = ?"
-        self.assertEqual(ms.render_parameterized_sql(sql, ms.Dialect.SQLITE), sql)
-        expected_pg = "SELECT '?' AS q_lit, \"col?\" FROM tbl WHERE a = %s AND b = %s"
-        self.assertEqual(ms.render_parameterized_sql(sql, ms.Dialect.POSTGRES), expected_pg)
-        self.assertEqual(ms.render_parameterized_sql(sql, ms.Dialect.MYSQL), expected_pg)
-
     def test_sqlite_file_url_engine_and_connection_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_file = os.path.join(tmpdir, "mv_sa.db")

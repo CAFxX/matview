@@ -15,6 +15,7 @@ from matview_sync import (
     MaterializedViewManager,
     generate_materialized_view,
 )
+from test_matview_sync import template_sql
 
 
 def _assert_matches_live(
@@ -65,7 +66,7 @@ class TestCompilerAliasAuxPkSafety(unittest.TestCase):
                 mgr.register_view(f"CREATE VIEW mv_kw AS {live_sql};", populate=False, ignore_limitations=ignore)
             self.assertEqual(ctx.exception.diagnostic.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
         plan = mgr.register_view(f"CREATE VIEW mv_kw AS {live_sql};", populate=False, accept_limitations=SQLITE_ACCEPT)
-        for stmt in [*plan.initial_populate_sql, *plan.incremental_backfill_spec.chunk_sql_templates]:
+        for stmt in [*plan.initial_populate_sql, *map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates)]:
             m = re.search(r"INSERT INTO\s+\S+\s*\(([^)]+)\)", stmt, re.IGNORECASE)
             if m:
                 cols = [c.strip().strip('"').strip("`").lower() for c in m.group(1).split(",")]
@@ -93,7 +94,7 @@ class TestCompilerAliasAuxPkSafety(unittest.TestCase):
             )
             for stmt in [
                 *d_plan.initial_populate_sql,
-                *d_plan.incremental_backfill_spec.chunk_sql_templates,
+                *map(template_sql, d_plan.incremental_backfill_spec.chunk_sql_templates),
             ]:
                 m = re.search(r"INSERT INTO\s+\S+\s*\(([^)]+)\)", stmt, re.IGNORECASE)
                 if m:

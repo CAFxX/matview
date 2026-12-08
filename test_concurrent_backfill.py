@@ -30,6 +30,7 @@ from matview_sync import (
 )
 from matview.diagnostics import DiagnosedRefusal
 from test_matview_sync import FLOAT_OPT_IN, _register_sqlite_compat_udfs, pin_native_plan
+from matview.bound_sql import Slot, bound_sql
 
 # Explicit SQLite opt-in keeping the previous incremental maintenance.
 SQLITE_FLOAT_OPT_IN = ("FLOAT_REASSOCIATION_ALLOWED",)
@@ -351,7 +352,7 @@ class IndependentSessionBackfillTests(unittest.TestCase):
             plan,
             incremental_backfill_spec=replace(
                 spec,
-                chunk_sql_templates=(*spec.chunk_sql_templates, "SELECT __mv_test_fault(?, ?);"),
+                chunk_sql_templates=(*spec.chunk_sql_templates, bound_sql("SELECT __mv_test_fault(", Slot.NEXT, ", ", Slot.NEXT, ");")),
             ),
         )
         # Treat only the injected victim (surfaced by sqlite3 as an
@@ -3220,7 +3221,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
                         monitor = self._session(Dialect.POSTGRES, dsn, fx)
                         monitor.autocommit = True
                         t = fx["table"]
-                        templates = set(fx["plan"].incremental_backfill_spec.chunk_sql_templates)
+                        templates = {t.render(Dialect.POSTGRES, (0, 0))[0] for t in fx["plan"].incremental_backfill_spec.chunk_sql_templates}
                         run_a, join_a = self._pg_writer(dsn, fx, monitor)
                         run_b, join_b = self._pg_writer(dsn, fx, monitor)
                         progress = None
@@ -3268,7 +3269,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
                 fx = self._pg_spaced_fixture(dsn)
                 try:
                     t = fx["table"]
-                    templates = set(fx["plan"].incremental_backfill_spec.chunk_sql_templates)
+                    templates = {t.render(Dialect.POSTGRES, (0, 0))[0] for t in fx["plan"].incremental_backfill_spec.chunk_sql_templates}
                     monitor = self._session(Dialect.POSTGRES, dsn, fx)
                     monitor.autocommit = True
                     writer = self._session(Dialect.POSTGRES, dsn, fx)

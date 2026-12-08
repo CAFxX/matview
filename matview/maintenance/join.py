@@ -12,6 +12,7 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
+from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import (
     EVENTS as PG_EVENTS,
@@ -636,12 +637,12 @@ class Tier1JoinMixin(MixinHost):
         )
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
-            offset_insert_template=(
+            offset_insert_template=bound_sql(
                 f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
                 f"SELECT {', '.join(q_target_cols)}\n"
                 f"FROM (\n{sel_kw} {', '.join(f'{ex} AS {col}' for col, ex in zip(q_target_cols, select_exprs))}\n"
                 f"FROM {full_from_sql}{where_sql}{group_sql}\n) AS __mv_init\n"
-                f"LIMIT ? OFFSET ?;"
+                "LIMIT ", Slot.NEXT, " OFFSET ", Slot.NEXT, ";",
             ),
         )
 

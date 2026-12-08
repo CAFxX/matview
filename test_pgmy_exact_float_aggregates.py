@@ -87,6 +87,7 @@ from test_avg_concurrent_maintenance import (
     _session_id,
     _wait_until_lock_waiting,
 )
+from test_matview_sync import template_sql
 
 
 def _exact(v: Any) -> Any:
@@ -1282,7 +1283,7 @@ class OfflineShapeGuards(unittest.TestCase):
         for dialect, version, ty, tt in self.CASES:
             with self.subTest(dialect=dialect.value, version=version, ty=ty, tt=tt):
                 plan = _plan(dialect, version, _VIEW, _SCHEMA.format(ty=ty), tt=tt)
-                stmts = list(plan.trigger_ddls) + list(plan.incremental_backfill_spec.chunk_sql_templates)
+                stmts = list(plan.trigger_ddls) + list(map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates))
                 body = "\n".join(stmts)
                 # Native SUM/AVG/VAR recomputes read the original rows after
                 # locking the group; their non-NULL counts are not part of the

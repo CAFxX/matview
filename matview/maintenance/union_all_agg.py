@@ -847,7 +847,6 @@ class Tier1UnionAllAggMixin(MixinHost):
 
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
-            chunk_sql_templates=[initial_populate_sql],
         )
         return MaterializedViewPlan(
             dialect=self.dialect,

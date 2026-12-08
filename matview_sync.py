@@ -30,7 +30,6 @@ from matview.connectivity import (
     introspect_schemas_with_sqlalchemy,
     introspect_sqlite_schemas,
     normalize_sqlalchemy_url,
-    render_parameterized_sql,
     unwrap_dbapi_connection,
 )
 from matview.dialects import (

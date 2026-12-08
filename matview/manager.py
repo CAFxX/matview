@@ -35,6 +35,7 @@ from .native_functions import (
     set_returning_functions,
     unclassified_calls,
 )
+from .bound_sql import BoundSQL, Slot, bound_sql
 from .connectivity import (
     connect_database_via_sqlalchemy,
     dbapi_connection_layers,
@@ -42,7 +43,6 @@ from .connectivity import (
     detect_engine_version,
     introspect_database_schemas,
     introspect_plain_views,
-    render_parameterized_sql,
     unwrap_dbapi_connection,
     with_probed_pg_nondet_collations,
 )
@@ -61,7 +61,6 @@ from .engines import (
     with_probed_sqlite_statistics,
 )
 from .logical_ir import (
-    GROUP_KEY_PLACEHOLDERS,
     ColumnDef,
     MaterializedViewPlan,
     TableSchema,
@@ -930,7 +929,7 @@ class MaterializedViewManager:
             pinned = pg_pinned_search_path([str(s) for s in row[1]])
             if pinned is None:
                 return None
-            self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (pinned,))
+            self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (pinned,))
         self._pg_pinned_search_path = pinned
         return str(row[0])
 
@@ -945,7 +944,7 @@ class MaterializedViewManager:
                 if dbapi_transaction_state(self.conn) is not False:
                     self._rollback()  # a failed commit left it open
                 with self._cursor() as cur:
-                    self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (value,))
+                    self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (value,))
                 self._commit()
                 return
             except Exception as exc:  # A cancelled statement, a broken connection.
@@ -973,11 +972,13 @@ class MaterializedViewManager:
         with self._cursor() as cur:
             self._execute_param(
                 cur,
-                "SELECT v.t, n.nspname FROM (VALUES "
-                + ", ".join("(?)" for _ in names)
-                + ") AS v(t) "
-                "JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(v.t)) "
-                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+                bound_sql(
+                    "SELECT v.t, n.nspname FROM (VALUES ",
+                    *[part for i in range(len(names)) for part in (", (" if i else "(", Slot.NEXT, ")")],
+                    ") AS v(t) "
+                    "JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(v.t)) "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+                ),
                 tuple(names),
             )
             for row in cur.fetchall() or []:
@@ -1010,7 +1011,9 @@ class MaterializedViewManager:
                 if self.dialect == Dialect.POSTGRES:
                     self._execute_param(
                         cur,
-                        "SELECT pg_catalog.to_regclass(?) IS DISTINCT FROM pg_catalog.to_regclass(?)",
+                        bound_sql(
+                            "SELECT pg_catalog.to_regclass(", Slot.NEXT, ") IS DISTINCT FROM pg_catalog.to_regclass(", Slot.NEXT, ")"
+                        ),
                         (qualified, ident.sql(dialect="postgres")),
                     )
                     row = cur.fetchone()
@@ -1213,11 +1216,14 @@ class MaterializedViewManager:
             except Exception:
                 pass
 
-    def _param_placeholder(self) -> str:
-        return "?" if self.dialect == Dialect.SQLITE else "%s"
-
-    def _execute_param(self, cur: Any, qmark_sql: str, params: Sequence[Any]) -> Any:
-        return cur.execute(render_parameterized_sql(qmark_sql, self.dialect), params)
+    def _execute_param(self, cur: Any, statement: BoundSQL, params: Sequence[Any]) -> Any:
+        # mysql-connector replaces every ``%s`` by search and sends ``%%`` as is:
+        # a ``%s`` in user text makes it raise "Not enough parameters", never bind
+        # the wrong value. Asked of the connection, as cursors may be proxied.
+        searches = any(
+            type(layer).__module__.startswith("mysql.connector") for layer in dbapi_connection_layers(self.conn)
+        )
+        return statement.execute(cur, self.dialect, params, escape_percent=not searches)
 
     @staticmethod
     def _savepoint_create(cur: Any, name: str) -> None:
@@ -1334,14 +1340,14 @@ class MaterializedViewManager:
                 # The caller's DDL resolves and creates objects under the
                 # caller's own search_path (a schema it creates first included);
                 # only generated code runs with the pinned one.
-                self._execute_param(cur, "SELECT pg_catalog.set_config('search_path', ?, true)", (caller_path,))
+                self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", true)"), (caller_path,))
             for stmt in statements:
                 cur.execute(stmt)
             if caller_path is not None:
                 # Whatever the script set (SET search_path, set_config, RESET),
                 # views are synchronized under the pinned path again.
                 self._execute_param(
-                    cur, "SELECT pg_catalog.set_config('search_path', ?, false)", (self._pg_pinned_search_path,)
+                    cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
                 )
             self._commit()
         if auto_sync_views:
@@ -1727,7 +1733,7 @@ class MaterializedViewManager:
     # Lock names are limited to 64 characters: database and catalog names are
     # cut to fit (a collision only makes two drops wait for each other). No
     # hash function: not every supported server has the same ones.
-    _MYSQL_DROP_LOCK = "CONCAT('__matview_drop:', LEFT(CONCAT(DATABASE(), '.', ?), 48))"
+    _MYSQL_DROP_LOCK = bound_sql("CONCAT('__matview_drop:', LEFT(CONCAT(DATABASE(), '.', ", Slot.NEXT, "), 48))")
 
     def _acquire_drop_lock(self, cur: Any) -> bool:
         """MySQL/MariaDB: take the per-catalog drop lock (session-level, so it survives DDL commits)."""
@@ -1735,7 +1741,7 @@ class MaterializedViewManager:
             return False
         self._execute_param(
             cur,
-            f"SELECT GET_LOCK({self._MYSQL_DROP_LOCK}, @@SESSION.lock_wait_timeout)",
+            bound_sql("SELECT GET_LOCK(", self._MYSQL_DROP_LOCK, ", @@SESSION.lock_wait_timeout)"),
             (self.catalog_table,),
         )
         row = cur.fetchone()
@@ -1747,7 +1753,7 @@ class MaterializedViewManager:
         return True
 
     def _release_drop_lock(self, cur: Any) -> None:
-        self._execute_param(cur, f"DO RELEASE_LOCK({self._MYSQL_DROP_LOCK})", (self.catalog_table,))
+        self._execute_param(cur, bound_sql("DO RELEASE_LOCK(", self._MYSQL_DROP_LOCK, ")"), (self.catalog_table,))
 
     @staticmethod
     def _recorded_object_names(view_name: str, entry: Dict[str, Any], rules: view_drop.NameRules) -> Set[str]:
@@ -1840,7 +1846,9 @@ class MaterializedViewManager:
             if self.dialect == Dialect.SQLITE and self.engine_version.supports_sqlite_returning:
                 self._execute_param(
                     cur,
-                    f"DELETE FROM {self.catalog_table} WHERE view_name = ? RETURNING view_name;",
+                    bound_sql(
+                        f"DELETE FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT, " RETURNING view_name;"
+                    ),
                     (resolved_name,),
                 )
                 try:
@@ -1850,7 +1858,9 @@ class MaterializedViewManager:
             else:
                 self._execute_param(
                     cur,
-                    f"DELETE FROM {self.catalog_table} WHERE view_name = ?;",
+                    bound_sql(
+                        f"DELETE FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT, ";"
+                    ),
                     (resolved_name,),
                 )
 
@@ -1909,9 +1919,11 @@ class MaterializedViewManager:
     ) -> None:
         self._execute_param(
             cur,
-            f"UPDATE {self.catalog_table} "
-            f"SET backfill_cursor_pk = ?, backfill_max_pk = ?, backfill_active = ? "
-            f"WHERE view_name = ?",
+            bound_sql(
+                f"UPDATE {self.catalog_table} "
+                "SET backfill_cursor_pk = ", Slot.NEXT, ", backfill_max_pk = ", Slot.NEXT, ", backfill_active = ", Slot.NEXT, " "
+                "WHERE view_name = ", Slot.NEXT
+            ),
             (cursor_pk, max_pk, active, view_name),
         )
 
@@ -2062,8 +2074,10 @@ class MaterializedViewManager:
                 # base tables so no concurrent writer can interleave.
                 self._execute_param(
                     cur,
-                    f"UPDATE {self.catalog_table} SET backfill_active = backfill_active "
-                    f"WHERE view_name = ? AND backfill_cursor_pk IS NULL",
+                    bound_sql(
+                        f"UPDATE {self.catalog_table} SET backfill_active = backfill_active "
+                        "WHERE view_name = ", Slot.NEXT, " AND backfill_cursor_pk IS NULL"
+                    ),
                     (plan.view_name,),
                 )
 
@@ -2155,8 +2169,10 @@ class MaterializedViewManager:
     def _catalog_entry(self, cur: Any, view_name: str, for_update: bool = False) -> Optional[Dict[str, Any]]:
         self._execute_param(
             cur,
-            f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active "
-            f"FROM {self.catalog_table} WHERE view_name = ?" + (" FOR UPDATE" if for_update else ""),
+            bound_sql(
+                f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active "
+                f"FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT, " FOR UPDATE" if for_update else "",
+            ),
             (view_name,),
         )
         row = cur.fetchone()
@@ -2250,10 +2266,12 @@ class MaterializedViewManager:
             try:
                 self._execute_param(
                     cur,
-                    f"UPDATE {self.catalog_table} "
-                    f"SET backfill_cursor_pk = ?, backfill_max_pk = ?, backfill_active = ?, "
-                    f"backfill_owner = ? "
-                    f"WHERE view_name = ? AND backfill_cursor_pk IS NULL",
+                    bound_sql(
+                        f"UPDATE {self.catalog_table} "
+                        "SET backfill_cursor_pk = ", Slot.NEXT, ", backfill_max_pk = ", Slot.NEXT, ", backfill_active = ", Slot.NEXT, ", "
+                        "backfill_owner = ", Slot.NEXT, " "
+                        "WHERE view_name = ", Slot.NEXT, " AND backfill_cursor_pk IS NULL"
+                    ),
                     (cursor_pk, max_pk, active, token, view_name),
                 )
                 break
@@ -2284,8 +2302,10 @@ class MaterializedViewManager:
             # drivers report one): verify the claim by re-reading the row.
             self._execute_param(
                 cur,
-                f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active, backfill_owner "
-                f"FROM {self.catalog_table} WHERE view_name = ?",
+                bound_sql(
+                    f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active, backfill_owner "
+                    f"FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT
+                ),
                 (view_name,),
             )
             row = cur.fetchone()
@@ -2324,10 +2344,12 @@ class MaterializedViewManager:
         try:
             self._execute_param(
                 cur,
-                f"UPDATE {self.catalog_table} "
-                f"SET backfill_cursor_pk = ?, backfill_max_pk = ?, backfill_active = ? "
-                f"WHERE view_name = ? AND backfill_cursor_pk = ? AND backfill_max_pk = ? "
-                f"AND backfill_active = 1 AND backfill_owner = ?",
+                bound_sql(
+                    f"UPDATE {self.catalog_table} "
+                    "SET backfill_cursor_pk = ", Slot.NEXT, ", backfill_max_pk = ", Slot.NEXT, ", backfill_active = ", Slot.NEXT, " "
+                    "WHERE view_name = ", Slot.NEXT, " AND backfill_cursor_pk = ", Slot.NEXT, " AND backfill_max_pk = ", Slot.NEXT, " "
+                    "AND backfill_active = 1 AND backfill_owner = ", Slot.NEXT
+                ),
                 (upper_pk, max_pk, active, view_name, cursor_pk, max_pk, token),
             )
         except Exception as exc:
@@ -2345,8 +2367,10 @@ class MaterializedViewManager:
         if owned is None or owned < 0:
             self._execute_param(
                 cur,
-                f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active, backfill_owner "
-                f"FROM {self.catalog_table} WHERE view_name = ?",
+                bound_sql(
+                    f"SELECT backfill_cursor_pk, backfill_max_pk, backfill_active, backfill_owner "
+                    f"FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT
+                ),
                 (view_name,),
             )
             row = cur.fetchone()
@@ -2471,7 +2495,9 @@ class MaterializedViewManager:
                 cur.execute(f"LOCK TABLE {self.catalog_table} IN ROW EXCLUSIVE MODE;")
                 self._execute_param(
                     cur,
-                    f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ? FOR UPDATE",
+                    bound_sql(
+                        f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT, " FOR UPDATE"
+                    ),
                     (plan.view_name,),
                 )
                 cur.fetchall()
@@ -2488,7 +2514,9 @@ class MaterializedViewManager:
                 cur.execute("START TRANSACTION;")
                 self._execute_param(
                     cur,
-                    f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ? AND {pk_col} <= ? FOR UPDATE",
+                    bound_sql(
+                        f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ", Slot.NEXT, f" AND {pk_col} <= ", Slot.NEXT, " FOR UPDATE"
+                    ),
                     (cursor_pk, upper_pk),
                 )
                 cur.fetchall()
@@ -2497,7 +2525,7 @@ class MaterializedViewManager:
         still_active = 1 if upper_pk < max_pk else 0
         try:
             for tmpl in spec.chunk_sql_templates:
-                cur.execute(tmpl, (cursor_pk, upper_pk))
+                self._execute_param(cur, tmpl, (cursor_pk, upper_pk))
             self._advance_backfill_watermark(cur, plan.view_name, cursor_pk, upper_pk, max_pk, still_active)
         except Exception as exc:
             if (
@@ -2553,7 +2581,9 @@ class MaterializedViewManager:
                     cur.execute("START TRANSACTION;")
                     self._execute_param(
                         cur,
-                        f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ? FOR UPDATE",
+                        bound_sql(
+                            f"SELECT view_name FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT, " FOR UPDATE"
+                        ),
                         (view_name,),
                     )
                     if cur.fetchone() is None:
@@ -2775,13 +2805,10 @@ class MaterializedViewManager:
                     cur.execute("RELEASE SAVEPOINT __mv_backfill_snap;")
                 self._commit()
                 return 0
-            ph = self._param_placeholder()
             for i in range(0, len(all_keys), batch_size):
                 batch_keys = all_keys[i : i + batch_size]
-                placeholders = ", ".join(ph for _ in batch_keys)
                 for tmpl in spec.chunk_sql_templates:
-                    sql = tmpl.replace(GROUP_KEY_PLACEHOLDERS, placeholders)
-                    cur.execute(sql, tuple(batch_keys))
+                    self._execute_param(cur, tmpl, batch_keys)
                 if not snapshot_isolation:
                     self._commit()
                 batches_run += 1
@@ -3186,14 +3213,14 @@ class MaterializedViewManager:
                 init_cursor = None if pending_backfill else self._COMPLETED_MARKER_PK
                 init_max = None if pending_backfill else self._COMPLETED_MARKER_PK
                 init_active = 1 if pending_backfill else 0
-                catalog_insert_sql = f"""
+                catalog_insert_sql = bound_sql(f"""
                     INSERT INTO {self.catalog_table} (
                         view_name, view_sql, strategy, signature_hash, backing_table,
                         aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json,
                         backfill_cursor_pk, backfill_max_pk, backfill_active,
                         accepted_limitations_json, partitions_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """
+                    ) VALUES (""", Slot.EVERY, """)
+                    """)
                 accepted_lim_json = json.dumps({
                     "definition": _definition_digest(
                         plan.view_spec.original_select_sql or plan.view_spec.raw_select_sql
@@ -3298,8 +3325,10 @@ class MaterializedViewManager:
                         try:
                             self._execute_param(
                                 cur,
-                                f"SELECT backfill_cursor_pk, signature_hash "
-                                f"FROM {self.catalog_table} WHERE view_name = ?",
+                                bound_sql(
+                                    f"SELECT backfill_cursor_pk, signature_hash "
+                                    f"FROM {self.catalog_table} WHERE view_name = ", Slot.NEXT
+                                ),
                                 (plan.view_name,),
                             )
                             cat_row = cur.fetchone()
@@ -3324,9 +3353,11 @@ class MaterializedViewManager:
                             try:
                                 self._execute_param(
                                     cur,
-                                    f"DELETE FROM {self.catalog_table} "
-                                    f"WHERE view_name = ? AND backfill_cursor_pk IS NULL "
-                                    f"AND signature_hash = ?",
+                                    bound_sql(
+                                        f"DELETE FROM {self.catalog_table} "
+                                        "WHERE view_name = ", Slot.NEXT, " AND backfill_cursor_pk IS NULL "
+                                        "AND signature_hash = ", Slot.NEXT
+                                    ),
                                     (plan.view_name, sig),
                                 )
                             except Exception:
@@ -4040,9 +4071,11 @@ class MaterializedViewManager:
         own = {str(n).lower() for n in own_names}
         self._execute_param(
             cur,
-            "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE() "
-            "AND event_object_table = ? AND event_manipulation = ? AND action_timing = 'AFTER' "
-            "ORDER BY action_order",
+            bound_sql(
+                "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE() "
+                "AND event_object_table = ", Slot.NEXT, " AND event_manipulation = ", Slot.NEXT, " AND action_timing = 'AFTER' "
+                "ORDER BY action_order"
+            ),
             (table, m.group(2).upper()),
         )
         first = next((str(r[0]) for r in cur.fetchall() or [] if str(r[0]).lower() not in own), None)
@@ -4771,16 +4804,20 @@ class MaterializedViewManager:
             with self._cursor() as cur:
                 self._execute_param(
                     cur,
-                    "SELECT column_name FROM information_schema.statistics "
-                    "WHERE table_schema = ? AND table_name = ? AND index_name = 'PRIMARY' "
-                    "ORDER BY seq_in_index",
+                    bound_sql(
+                        "SELECT column_name FROM information_schema.statistics "
+                        "WHERE table_schema = ", Slot.NEXT, " AND table_name = ", Slot.NEXT, " AND index_name = 'PRIMARY' "
+                        "ORDER BY seq_in_index"
+                    ),
                     (db, table),
                 )
                 pk_cols = [str(r[0]) for r in cur.fetchall()]
                 self._execute_param(
                     cur,
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+                    bound_sql(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = ", Slot.NEXT, " AND table_name = ", Slot.NEXT, " ORDER BY ordinal_position"
+                    ),
                     (db, table),
                 )
                 cols = [str(r[0]) for r in cur.fetchall()]
@@ -4861,10 +4898,12 @@ class MaterializedViewManager:
                     if parts_snapshot is not None:
                         self._execute_param(
                             cur,
-                            f"UPDATE {self.catalog_table} SET backfill_cursor_pk = ?, "
-                            f"backfill_max_pk = ?, backfill_active = 0, backfill_owner = NULL, "
-                            f"partitions_json = ? "
-                            f"WHERE view_name = ?",
+                            bound_sql(
+                                f"UPDATE {self.catalog_table} SET backfill_cursor_pk = ", Slot.NEXT, ", "
+                                "backfill_max_pk = ", Slot.NEXT, ", backfill_active = 0, backfill_owner = NULL, "
+                                "partitions_json = ", Slot.NEXT, " "
+                                "WHERE view_name = ", Slot.NEXT
+                            ),
                             (
                                 self._COMPLETED_MARKER_PK,
                                 self._COMPLETED_MARKER_PK,
@@ -4875,9 +4914,11 @@ class MaterializedViewManager:
                     else:
                         self._execute_param(
                             cur,
-                            f"UPDATE {self.catalog_table} SET backfill_cursor_pk = ?, "
-                            f"backfill_max_pk = ?, backfill_active = 0, backfill_owner = NULL "
-                            f"WHERE view_name = ?",
+                            bound_sql(
+                                f"UPDATE {self.catalog_table} SET backfill_cursor_pk = ", Slot.NEXT, ", "
+                                "backfill_max_pk = ", Slot.NEXT, ", backfill_active = 0, backfill_owner = NULL "
+                                "WHERE view_name = ", Slot.NEXT
+                            ),
                             (self._COMPLETED_MARKER_PK, self._COMPLETED_MARKER_PK, v_name),
                         )
                     self._run_lock_probes(cur, mysql_lock_stmts)
@@ -5138,9 +5179,11 @@ class MaterializedViewManager:
             )
             self._execute_param(
                 cur,
-                f"UPDATE {self.catalog_table} SET backfill_cursor_pk = ?, "
-                f"backfill_max_pk = ?, backfill_active = 0, backfill_owner = NULL "
-                f"WHERE view_name = ?",
+                bound_sql(
+                    f"UPDATE {self.catalog_table} SET backfill_cursor_pk = ", Slot.NEXT, ", "
+                    "backfill_max_pk = ", Slot.NEXT, ", backfill_active = 0, backfill_owner = NULL "
+                    "WHERE view_name = ", Slot.NEXT
+                ),
                 (self._COMPLETED_MARKER_PK, self._COMPLETED_MARKER_PK, entry["view_name"]),
             )
             if self.dialect == Dialect.MYSQL:

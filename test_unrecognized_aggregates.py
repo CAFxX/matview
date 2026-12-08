@@ -64,6 +64,7 @@ from matview_sync import (
     parse_table_schema,
 )
 from matview.diagnostics import EXACT_LEAD, MatviewDiagnosticWarning, Strategy
+from test_matview_sync import template_sql
 
 T2 = MaintenanceStrategy.GROUP_SCOPED_DELTA
 T3 = MaintenanceStrategy.ATOMIC_QUERY_SYNC
@@ -1368,13 +1369,13 @@ class OfflineRoutingTests(unittest.TestCase):
         p_ja_u = self._plan("postgres", "SELECT g, json_agg(v) FROM t GROUP BY g")
         self.assertEqual(tuple(p_ja_u.user_columns), tuple(["g", "json_agg"]))
         self.assertRegex(p_ja_u.backing_table_ddl, r"\bjson_agg\s+JSON\b")
-        self.assertIn("ROW(__mv_init.json_agg)::pg_catalog.text", p_ja_u.incremental_backfill_spec.offset_insert_template or "")
+        self.assertIn("ROW(__mv_init.json_agg)::pg_catalog.text", template_sql(p_ja_u.incremental_backfill_spec.offset_insert_template))
 
         p_ja_o = self._plan("postgres", "SELECT g, json_agg(v ORDER BY id) FROM t GROUP BY g")
         self.assertEqual(p_ja_o.strategy, T2)
         self.assertEqual(tuple(p_ja_o.user_columns), tuple(["g", "json_agg"]))
         self.assertIn("AS __mv_init (g, json_agg)", p_ja_o.initial_populate_sqls[0])
-        self.assertIn("ROW(__mv_init.json_agg)::pg_catalog.text", p_ja_o.incremental_backfill_spec.offset_insert_template or "")
+        self.assertIn("ROW(__mv_init.json_agg)::pg_catalog.text", template_sql(p_ja_o.incremental_backfill_spec.offset_insert_template))
 
         p_aa_o = self._plan("postgres", "SELECT g, array_agg(v ORDER BY id) FROM t GROUP BY g")
         self.assertEqual(p_aa_o.strategy, T2)
@@ -1422,7 +1423,7 @@ class OfflineRoutingTests(unittest.TestCase):
         )
         self.assertIn(
             'ROW(__mv_init."J-value")::pg_catalog.text',
-            p_case_alias.incremental_backfill_spec.offset_insert_template or "",
+            template_sql(p_case_alias.incremental_backfill_spec.offset_insert_template),
         )
 
         # 2. Compound expressions over ARRAY_AGG / JSON_AGG / STRING_AGG keep exact
@@ -1525,7 +1526,7 @@ class OfflineRoutingTests(unittest.TestCase):
             "CREATE VIEW mv AS SELECT id, xv, pt, ja, jp FROM nb ORDER BY id LIMIT 10",
             dialect="postgres",
         )
-        offset_tpl = p_nb.incremental_backfill_spec.offset_insert_template or ""
+        offset_tpl = template_sql(p_nb.incremental_backfill_spec.offset_insert_template)
         for col in ("xv", "pt", "ja", "jp"):
             self.assertIn(f"ROW(__mv_init.{col})::pg_catalog.text", offset_tpl)
 

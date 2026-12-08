@@ -34,6 +34,7 @@ from matview.name_binding import (
     view_relations,
 )
 from matview.sql_frontend import parse_table_schema, parse_view_definitions
+from test_matview_sync import template_sql
 
 PG_DSN = os.environ.get("POSTGRES_DSN")
 MY_DSN = os.environ.get("MYSQL_DSN")
@@ -834,7 +835,7 @@ def test_pg_search_path_that_cannot_be_restored_is_reported(
     original = manager._execute_param
 
     def refuse_restore(cur: Any, sql: str, params: Any = ()) -> Any:
-        if "set_config('search_path'" in sql and params == ('"$user", mv_env',):
+        if "set_config('search_path'" in template_sql(sql) and params == ('"$user", mv_env',):
             raise RuntimeError("canceling statement due to user request")
         return original(cur, sql, params)
 

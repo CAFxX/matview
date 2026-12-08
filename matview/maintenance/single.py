@@ -11,6 +11,8 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot.errors import SqlglotError
 
+from ..bound_sql import CHUNK_LOWER, CHUNK_UPPER, BoundSQL, Slot, bound_sql, sqlite_placeholder
+from ..dialects.templates import SCRIPT_CHUNK_BOUNDS, SCRIPT_SQLITE_FOLDED_UPPER
 from .. import key_collation
 from .._host import MixinHost
 from ..dialects.base import DialectBaseMixin
@@ -20,13 +22,11 @@ from ..engines import (
     Dialect,
     EngineSubdialect,
     MaintenanceStrategy,
-    UnsupportedMaterializedViewError,
     _SIMPLE_IDENT_RE,
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
 from ..logical_ir import (
-    GROUP_KEY_PLACEHOLDERS,
     ColumnDef,
     IncrementalBackfillSpec,
     JoinSpec,
@@ -332,12 +332,13 @@ class Tier1SingleMixin(MixinHost):
         )
 
     def _sqlite_resolved_insert_select(
-        self, q_target_cols: Sequence[str], select_exprs: Sequence[str], from_sql: str
-    ) -> Optional[str]:
+        self, q_target_cols: Sequence[str], select_exprs: Sequence[str]
+    ) -> Optional[Tuple[str, str]]:
         """``SELECT`` of a grouped single-table population whose UNRESOLVED
         SQLite SUMs are resolved per group in the same statement (the resolver
         reads the group's rows, correlated to the grouped row), or None when the
-        view stores no such SUM."""
+        view stores no such SUM. Returned as the text before and after the
+        grouped ``FROM`` clause."""
         resolved = {
             self._q(it.alias): it
             for it in self._working_select_items
@@ -382,8 +383,8 @@ class Tier1SingleMixin(MixinHost):
         inner = ", ".join(f"{e} AS {c}" for e, c in zip(select_exprs, q_target_cols))
         # WHERE true: an upsert's SELECT must not end in a bare FROM clause.
         return (
-            f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(mid)} FROM (\nSELECT {inner}\n{from_sql}\n) AS {init}) "
-            f"AS {res} WHERE true"
+            f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(mid)} FROM (\nSELECT {inner}\n",
+            f"\n) AS {init}) AS {res} WHERE true",
         )
 
     def _populate_agg_expr(self, item: SelectItem, qualify: Optional[Callable[[str], str]] = None) -> str:
@@ -925,15 +926,22 @@ class Tier1SingleMixin(MixinHost):
         return out
 
     def _pgmy_native_recompute_stmt(
+        self, mv_table: str, where_sql: str, *, record_prefix: Optional[str] = None
+    ) -> Optional[str]:
+        """The recompute of a trigger program, which binds no parameters."""
+        stmt = self._pgmy_native_recompute(mv_table, where_sql, record_prefix=record_prefix)
+        return None if stmt is None else stmt.substitute()
+
+    def _pgmy_native_recompute(
         self,
         mv_table: str,
         where_sql: str,
         *,
         processed_only: bool = True,
         rows_filter: Optional[str] = None,
-        from_params: Optional[str] = None,
+        from_params: Optional[BoundSQL] = None,
         record_prefix: Optional[str] = None,
-    ) -> Optional[str]:
+    ) -> Optional[BoundSQL]:
         """``UPDATE`` recomputing every order-sensitive column of the backing
         rows selected by ``where_sql`` from the base table natively.
 
@@ -969,7 +977,7 @@ class Tier1SingleMixin(MixinHost):
             sets = ", ".join(
                 f"{mv_table}.{self._q(item.alias)} = __mv_r.{self._q(item.alias)}" for item in items
             )
-            return (
+            return bound_sql(
                 f"UPDATE {mv_table} INNER JOIN {scan} AS __mv_r ON TRUE\n"
                 f"    SET {sets}\n"
                 f"    WHERE {where_sql};"
@@ -996,16 +1004,15 @@ class Tier1SingleMixin(MixinHost):
             assignments.append(f"{target} = {recompute}")
         sep = ",\n        "
         if from_params and self.dialect == Dialect.MYSQL:
-            return (
-                f"UPDATE {mv_table} INNER JOIN {from_params} ON TRUE\n"
+            return bound_sql(
+                f"UPDATE {mv_table} INNER JOIN ", from_params, " ON TRUE\n"
                 f"    SET {sep.join(assignments)}\n"
                 f"    WHERE {where_sql};"
             )
-        from_part = f"\n    FROM {from_params}" if from_params else ""
-        return (
+        from_part = bound_sql("\n    FROM ", from_params) if from_params else ""
+        return bound_sql(
             f"UPDATE {mv_table}\n"
-            f"    SET {sep.join(assignments)}{from_part}\n"
-            f"    WHERE {where_sql};"
+            f"    SET {sep.join(assignments)}", from_part, f"\n    WHERE {where_sql};"
         )
 
     def _mysql_group_prelock(self, mv_table: str, row_count_col: str) -> Optional[Dict[str, str]]:
@@ -1050,20 +1057,30 @@ class Tier1SingleMixin(MixinHost):
             new_first = "FALSE"
         return {"lock_new": lock("NEW"), "lock_old": lock("OLD"), "new_first": new_first}
 
-    def _pgmy_chunk_recompute_stmt(self, mv_table: str, pk_col: str) -> Optional[str]:
+    def _pgmy_chunk_recompute_stmt(self, mv_table: str, pk_col: str, *, script: bool) -> Optional[BoundSQL]:
         """Backfill-chunk follow-up: recompute the groups the chunk merged,
         over the rows folded once the chunk is merged (rows up to the chunk's
         upper bound, plus rows above the claimed range, which the triggers
-        maintain). Bound with (cursor_pk, upper_pk), in that order."""
+        maintain).
+
+        A driver binds the bounds into a one-row table. The standalone script
+        reads its variables directly: MariaDB rejects references to such a
+        table from the EXISTS subquery of a multi-table UPDATE inside a stored
+        procedure (1054 Unknown column '__mv_p.lo')."""
         if not self._pgmy_native_recompute_items():
             return None
         _, q_base_t = self._single_base_table_ref()
         q_pk = self._q(pk_col)
-        if self.dialect == Dialect.POSTGRES:
-            params = "(SELECT CAST(%s AS BIGINT) AS lo, CAST(%s AS BIGINT) AS hi) AS __mv_p"
+        params: Optional[BoundSQL] = None
+        if script:
+            lo, hi = SCRIPT_CHUNK_BOUNDS[self.dialect]
         else:
-            params = "(SELECT CAST(%s AS SIGNED) AS lo, CAST(%s AS SIGNED) AS hi) AS __mv_p"
-        folded = f"{q_base_t}.{q_pk} <= __mv_p.hi"
+            lo, hi = "__mv_p.lo", "__mv_p.hi"
+            int_type = "BIGINT" if self.dialect == Dialect.POSTGRES else "SIGNED"
+            params = bound_sql(
+                "(SELECT CAST(", CHUNK_LOWER, f" AS {int_type}) AS lo, CAST(", CHUNK_UPPER, f" AS {int_type}) AS hi) AS __mv_p"
+            )
+        folded = f"{q_base_t}.{q_pk} <= {hi}"
         if self.watermark_catalog_table:
             view_lit = self.db_view_name.replace("'", "''")
             folded += (
@@ -1073,9 +1090,9 @@ class Tier1SingleMixin(MixinHost):
             )
         touched = self._build_native_group_recompute(
             "1", mv_table, processed_only=False,
-            rows_filter=f"{q_base_t}.{q_pk} > __mv_p.lo AND {q_base_t}.{q_pk} <= __mv_p.hi",
+            rows_filter=f"{q_base_t}.{q_pk} > {lo} AND {q_base_t}.{q_pk} <= {hi}",
         )
-        return self._pgmy_native_recompute_stmt(
+        return self._pgmy_native_recompute(
             mv_table,
             f"EXISTS {touched}",
             processed_only=False,
@@ -1263,16 +1280,17 @@ class Tier1SingleMixin(MixinHost):
             f"    WHERE {where};"
         )
 
-    def _sqlite_chunk_rows_filter(self, pk_col: str) -> str:
+    def _sqlite_chunk_rows_filter(self, pk_col: str, folded_upper: str) -> str:
         """Rows folded once the current pk-range chunk is merged.
 
-        The chunk statements run with (cursor_pk, upper_pk) bound; ``?2`` is the
-        chunk's upper bound. Rows above the claimed backfill range are folded
+        ``folded_upper`` is the SQL for the highest pk folded so far (the
+        chunk's bound upper placeholder, or the script's maximum). Rows above
+        the claimed backfill range are folded
         by the triggers (see the trigger watermark guard). Qualified like the
         group recompute that embeds it (its FROM keeps the view's alias)."""
         q_base_t = self._single_base_table_ref()[1]
         q_pk = self._quote_pk_range_col(pk_col)
-        cond = f"{q_base_t}.{q_pk} <= ?2"
+        cond = f"{q_base_t}.{q_pk} <= {folded_upper}"
         if self.watermark_catalog_table:
             view_lit = self.db_view_name.replace("'", "''")
             cond += (
@@ -2113,119 +2131,124 @@ class Tier1SingleMixin(MixinHost):
             f"{sel_kw} {', '.join(select_exprs)}\n"
             f"FROM {q_base_t}{where_sql}{group_sql}{having_sql};"
         )
-        resolved_select = self._sqlite_resolved_insert_select(
-            q_target_cols, select_exprs, f"FROM {q_base_t}{where_sql}{group_sql}{having_sql}"
-        )
+        resolved_select = self._sqlite_resolved_insert_select(q_target_cols, select_exprs)
         if resolved_select is not None:
-            main_backfill_sql = f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n{resolved_select};"
+            head, tail = resolved_select
+            main_backfill_sql = (
+                f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                f"{head}FROM {q_base_t}{where_sql}{group_sql}{having_sql}{tail};"
+            )
         stmts.append(main_backfill_sql)
 
         has_holistic_or_distinct = bool(distinct_aux_tables) or self._has_holistic_or_distinct_aggs()
 
         pk_col = None if has_holistic_or_distinct else self._resolve_pk_range_column(allow_sqlite_rowid=True)
         if pk_col is not None:
-            ph = "?" if self.dialect == Dialect.SQLITE else "%s"
             q_pk_col = self._quote_pk_range_col(pk_col)
-            chunk_where = (
-                f"({self.view.where_clause}) AND ({q_pk_col} > {ph} AND {q_pk_col} <= {ph})"
-                if self.view.where_clause
-                else f"({q_pk_col} > {ph} AND {q_pk_col} <= {ph})"
-            )
+            q_pk_ref = f"{self._q(base_alias) if base_alias else q_base_t}.{q_pk_col}"
             is_pg_merge = (self.dialect == Dialect.POSTGRES and self.engine_version.supports_pg_merge)
             is_mysql_alias = (self.dialect == Dialect.MYSQL and self.engine_version.supports_mysql_row_alias_upsert)
             incoming_alias = "__mv_src" if (is_pg_merge or is_mysql_alias) else None
-            merge_assignments = self._build_tier1_chunk_merge_assignments(
-                mv_table=mv_table,
-                row_count_col=row_count_col,
-                col_nonnull_count_map=col_nonnull_count_map,
-                col_sum_map=col_sum_map,
-                col_sum2_map=col_sum2_map,
-                col_true_cnt_map=col_true_cnt_map,
-                expr_key_fn=expr_key_fn,
-                use_mysql_values=(self.dialect == Dialect.MYSQL and not is_mysql_alias),
-                incoming_alias=incoming_alias,
-                pk_col=pk_col,
-            )
             q_pk_cols = [self._q(c) for c in pk_cols]
             aliased_select_exprs = [
                 f"{expr} AS {col}" for expr, col in zip(select_exprs, q_target_cols)
             ]
-            if self.dialect == Dialect.MYSQL:
-                if is_mysql_alias:
-                    chunk_upsert_sql = (
-                        f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                        f"SELECT * FROM (\n"
-                        f"    {sel_kw} {', '.join(aliased_select_exprs)}\n"
-                        f"    FROM {q_base_t}\n"
-                        f"    WHERE {chunk_where}{group_sql}{having_sql}\n"
+
+            def chunk_upsert(script: bool) -> BoundSQL:
+                from_part, where_part = self._pk_range_clauses(
+                    q_base_t, q_pk_col, q_pk_ref, self.view.where_clause, script
+                )
+                # The script's chunk over no rows must not insert the global group.
+                having = "\nHAVING COUNT(*) > 0" if script and not grp_exprs and self.dialect != Dialect.SQLITE else having_sql
+                merge_assignments = self._build_tier1_chunk_merge_assignments(
+                    mv_table=mv_table,
+                    row_count_col=row_count_col,
+                    col_nonnull_count_map=col_nonnull_count_map,
+                    col_sum_map=col_sum_map,
+                    col_sum2_map=col_sum2_map,
+                    col_true_cnt_map=col_true_cnt_map,
+                    expr_key_fn=expr_key_fn,
+                    use_mysql_values=(self.dialect == Dialect.MYSQL and not is_mysql_alias),
+                    incoming_alias=incoming_alias,
+                    sqlite_chunk_filter=self._sqlite_chunk_rows_filter(
+                        pk_col, SCRIPT_SQLITE_FOLDED_UPPER if script else sqlite_placeholder(CHUNK_UPPER.index)
+                    ),
+                )
+                if self.dialect == Dialect.MYSQL:
+                    if is_mysql_alias:
+                        return bound_sql(
+                            f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                            f"SELECT * FROM (\n"
+                            f"    {sel_kw} {', '.join(aliased_select_exprs)}\n"
+                            "    FROM ", from_part, "\n"
+                            "    WHERE ", where_part, f"{group_sql}{having}\n"
+                            f") AS __mv_src\n"
+                            f"ON DUPLICATE KEY UPDATE\n"
+                            f"    {', '.join(merge_assignments)};"
+                        )
+                    else:
+                        return bound_sql(
+                            f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
+                            f"{sel_kw} {', '.join(select_exprs)}\n"
+                            "FROM ", from_part, "\n"
+                            "WHERE ", where_part, f"{group_sql}{having}\n"
+                            f"ON DUPLICATE KEY UPDATE\n"
+                            f"    {', '.join(merge_assignments)};"
+                        )
+                elif is_pg_merge:
+                    merge_on = " AND ".join(
+                        self._pg_nnd_key_eq(f"{mv_table}.{c}", f"__mv_src.{c}") if use_pg_nnd else f"{mv_table}.{c} = __mv_src.{c}"
+                        for c in q_pk_cols
+                    )
+                    return bound_sql(
+                        f"MERGE INTO {mv_table}\n"
+                        f"USING (\n"
+                        f"    SELECT {', '.join(aliased_select_exprs)}\n"
+                        "    FROM ", from_part, "\n"
+                        "    WHERE ", where_part, f"{group_sql}{having_sql}\n"
                         f") AS __mv_src\n"
-                        f"ON DUPLICATE KEY UPDATE\n"
-                        f"    {', '.join(merge_assignments)};"
+                        f"ON ({merge_on})\n"
+                        f"WHEN MATCHED THEN\n"
+                        f"    UPDATE SET\n"
+                        f"        {', '.join(merge_assignments)}\n"
+                        f"WHEN NOT MATCHED THEN\n"
+                        f"    INSERT ({', '.join(q_target_cols)})\n"
+                        f"    VALUES ({', '.join(f'__mv_src.{c}' for c in q_target_cols)});"
                     )
                 else:
-                    chunk_upsert_sql = (
+                    return bound_sql(
                         f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                        f"{sel_kw} {', '.join(select_exprs)}\n"
-                        f"FROM {q_base_t}\n"
-                        f"WHERE {chunk_where}{group_sql}{having_sql}\n"
-                        f"ON DUPLICATE KEY UPDATE\n"
+                        f"SELECT {', '.join(select_exprs)}\n"
+                        "FROM ", from_part, "\n"
+                        "WHERE ", where_part, f"{group_sql}{having}\n"
+                        f"ON CONFLICT ({', '.join(q_pk_cols)}) DO UPDATE SET\n"
                         f"    {', '.join(merge_assignments)};"
                     )
-            elif is_pg_merge:
-                merge_on = " AND ".join(
-                    self._pg_nnd_key_eq(f"{mv_table}.{c}", f"__mv_src.{c}") if use_pg_nnd else f"{mv_table}.{c} = __mv_src.{c}"
-                    for c in q_pk_cols
-                )
-                chunk_upsert_sql = (
-                    f"MERGE INTO {mv_table}\n"
-                    f"USING (\n"
-                    f"    SELECT {', '.join(aliased_select_exprs)}\n"
-                    f"    FROM {q_base_t}\n"
-                    f"    WHERE {chunk_where}{group_sql}{having_sql}\n"
-                    f") AS __mv_src\n"
-                    f"ON ({merge_on})\n"
-                    f"WHEN MATCHED THEN\n"
-                    f"    UPDATE SET\n"
-                    f"        {', '.join(merge_assignments)}\n"
-                    f"WHEN NOT MATCHED THEN\n"
-                    f"    INSERT ({', '.join(q_target_cols)})\n"
-                    f"    VALUES ({', '.join(f'__mv_src.{c}' for c in q_target_cols)});"
-                )
-            else:
-                chunk_upsert_sql = (
-                    f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                    f"SELECT {', '.join(select_exprs)}\n"
-                    f"FROM {q_base_t}\n"
-                    f"WHERE {chunk_where}{group_sql}{having_sql}\n"
-                    f"ON CONFLICT ({', '.join(q_pk_cols)}) DO UPDATE SET\n"
-                    f"    {', '.join(merge_assignments)};"
-                )
-            chunk_templates_pk = [chunk_upsert_sql]
+
+            follow_ups: List[BoundSQL] = []
             dirty_chunk_stmt = self._sqlite_recompute_dirty_stmt(
                 mv_table, None, col_sum_map, expr_key_fn,
-                rows_filter=self._sqlite_chunk_rows_filter(pk_col),
+                rows_filter=self._sqlite_chunk_rows_filter(pk_col, sqlite_placeholder(CHUNK_UPPER.index)),
             )
             if dirty_chunk_stmt:
-                chunk_templates_pk.append(dirty_chunk_stmt)
-            pgmy_chunk_stmt = self._pgmy_chunk_recompute_stmt(mv_table, pk_col)
+                follow_ups.append(bound_sql(dirty_chunk_stmt))
+            pgmy_chunk_stmt = self._pgmy_chunk_recompute_stmt(mv_table, pk_col, script=False)
             if pgmy_chunk_stmt:
-                chunk_templates_pk.append(pgmy_chunk_stmt)
-            inc_spec = IncrementalBackfillSpec(
-                mode="pk_range_fold",
-                pk_column=pk_col,
-                chunk_sql_templates=chunk_templates_pk,
+                follow_ups.append(pgmy_chunk_stmt)
+            pgmy_script_stmt = self._pgmy_chunk_recompute_stmt(mv_table, pk_col, script=True)
+            inc_spec = self._pk_range_backfill_spec(
+                pk_col,
+                chunk_upsert,
+                follow_ups,
+                [pgmy_script_stmt.substitute()] if pgmy_script_stmt else [],
             )
         elif grp_exprs and not (use_pg_nnd or self._pg_group_keys_have_nondet_collation(grp_exprs)):
-            if GROUP_KEY_PLACEHOLDERS in (self.view.raw_select_sql or ""):
-                raise UnsupportedMaterializedViewError(
-                    f"the view definition contains the reserved backfill token {GROUP_KEY_PLACEHOLDERS}"
-                )
             grp_expr = self._canonical_group_pk_expr(grp_exprs, key_types=self._group_key_output_types())
             w_grp = f" WHERE {self.view.where_clause}" if self.view.where_clause else ""
             dist_grp_query = (
                 f"SELECT DISTINCT {grp_expr} AS __gkey FROM {q_base_t}{w_grp} ORDER BY __gkey"
             )
-            chunk_templates: List[str] = []
+            chunk_templates: List[BoundSQL] = []
             for ekey, (aux_tbl, rep_item, _) in distinct_aux_tables.items():
                 eff = self._effective_agg_value_expr(rep_item, record_prefix=None)
                 dist_cols = [
@@ -2253,37 +2276,38 @@ class Tier1SingleMixin(MixinHost):
                 dist_aliased_sel = [
                     f"{expr} AS {col}" for expr, col in zip(dist_sel, q_dist_cols_flat)
                 ]
-                w_p = [f"({eff}) IS NOT NULL", f"({grp_expr}) IN ({GROUP_KEY_PLACEHOLDERS})"]
+                w_p = [f"({eff}) IS NOT NULL", f"({grp_expr}) IN ("]
                 if self.view.where_clause:
                     w_p.insert(0, f"({self.view.where_clause})")
+                keyed_where = bound_sql(" AND ".join(w_p), Slot.EVERY, ")")
                 if self.dialect == Dialect.MYSQL:
                     if self.engine_version.supports_mysql_row_alias_upsert:
-                        chunk_templates.append(
+                        chunk_templates.append(bound_sql(
                             f"INSERT INTO {aux_tbl} ({', '.join(q_dist_cols)})\n"
                             f"SELECT * FROM (\n"
                             f"    SELECT {', '.join(dist_aliased_sel)}\n"
                             f"    FROM {q_base_t}\n"
-                            f"    WHERE {' AND '.join(w_p)}\n"
+                            "    WHERE ", keyed_where, "\n"
                             f"    GROUP BY {', '.join(dist_grp_list)}\n"
                             f") AS __mv_src\n"
                             f"ON DUPLICATE KEY UPDATE {self._q('__ref_cnt')} = __mv_src.{self._q('__ref_cnt')};"
-                        )
+                        ))
                     else:
-                        chunk_templates.append(
+                        chunk_templates.append(bound_sql(
                             f"INSERT INTO {aux_tbl} ({', '.join(q_dist_cols)})\n"
                             f"SELECT {', '.join(dist_sel)}\n"
                             f"FROM {q_base_t}\n"
-                            f"WHERE {' AND '.join(w_p)}\n"
+                            "WHERE ", keyed_where, "\n"
                             f"GROUP BY {', '.join(dist_grp_list)}\n"
                             f"ON DUPLICATE KEY UPDATE {self._q('__ref_cnt')} = VALUES({self._q('__ref_cnt')});"
-                        )
+                        ))
                 elif self.dialect == Dialect.POSTGRES and self.engine_version.supports_pg_merge:
-                    chunk_templates.append(
+                    chunk_templates.append(bound_sql(
                         f"MERGE INTO {aux_tbl}\n"
                         f"USING (\n"
                         f"    SELECT {', '.join(dist_aliased_sel)}\n"
                         f"    FROM {q_base_t}\n"
-                        f"    WHERE {' AND '.join(w_p)}\n"
+                        "    WHERE ", keyed_where, "\n"
                         f"    GROUP BY {', '.join(dist_grp_list)}\n"
                         f") AS __mv_src\n"
                         f"ON ({' AND '.join(f'{aux_tbl}.{c} = __mv_src.{c}' for c in q_pk_cols)} AND {aux_tbl}.__val = __mv_src.__val)\n"
@@ -2292,20 +2316,21 @@ class Tier1SingleMixin(MixinHost):
                         f"WHEN NOT MATCHED THEN\n"
                         f"    INSERT ({', '.join(q_dist_cols)})\n"
                         f"    VALUES ({', '.join(f'__mv_src.{c}' for c in q_dist_cols_flat)});"
-                    )
+                    ))
                 else:
                     q_aux_conflict_cols = [self._q(c) for c in [*pk_cols, "__val"]]
                     aux_conflict = f"\nON CONFLICT ({', '.join(q_aux_conflict_cols)}) DO UPDATE SET {self._q('__ref_cnt')} = excluded.{self._q('__ref_cnt')}"
-                    chunk_templates.append(
+                    chunk_templates.append(bound_sql(
                         f"INSERT INTO {aux_tbl} ({', '.join(q_dist_cols)})\n"
                         f"SELECT {', '.join(dist_sel)}\n"
                         f"FROM {q_base_t}\n"
-                        f"WHERE {' AND '.join(w_p)}\n"
+                        "WHERE ", keyed_where, "\n"
                         f"GROUP BY {', '.join(dist_grp_list)}{aux_conflict};"
-                    )
-            w_main = [f"({grp_expr}) IN ({GROUP_KEY_PLACEHOLDERS})"]
+                    ))
+            w_main = [f"({grp_expr}) IN ("]
             if self.view.where_clause:
                 w_main.insert(0, f"({self.view.where_clause})")
+            keyed_main_where = bound_sql(" AND ".join(w_main), Slot.EVERY, ")")
             q_pk_cols = [self._q(c) for c in pk_cols]
             q_pk_set = set(q_pk_cols)
             non_pk_target = [c for c in q_target_cols if c not in q_pk_set] or list(q_pk_cols)
@@ -2313,29 +2338,29 @@ class Tier1SingleMixin(MixinHost):
             if self.dialect == Dialect.MYSQL:
                 if self.engine_version.supports_mysql_row_alias_upsert:
                     main_conflict = f"\nON DUPLICATE KEY UPDATE {', '.join(f'{c} = __mv_src.{c}' for c in non_pk_target)}"
-                    chunk_templates.append(
+                    chunk_templates.append(bound_sql(
                         f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
                         f"SELECT * FROM (\n"
                         f"    SELECT {', '.join(aliased_main_sel)}\n"
                         f"    FROM {q_base_t}\n"
-                        f"    WHERE {' AND '.join(w_main)}{group_sql}{having_sql}\n"
+                        "    WHERE ", keyed_main_where, f"{group_sql}{having_sql}\n"
                         f") AS __mv_src{main_conflict};"
-                    )
+                    ))
                 else:
                     main_conflict = f"\nON DUPLICATE KEY UPDATE {', '.join(f'{c} = VALUES({c})' for c in non_pk_target)}"
-                    chunk_templates.append(
+                    chunk_templates.append(bound_sql(
                         f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
                         f"SELECT {', '.join(select_exprs)}\n"
                         f"FROM {q_base_t}\n"
-                        f"WHERE {' AND '.join(w_main)}{group_sql}{having_sql}{main_conflict};"
-                    )
+                        "WHERE ", keyed_main_where, f"{group_sql}{having_sql}{main_conflict};"
+                    ))
             elif self.dialect == Dialect.POSTGRES and self.engine_version.supports_pg_merge:
-                chunk_templates.append(
+                chunk_templates.append(bound_sql(
                     f"MERGE INTO {mv_table}\n"
                     f"USING (\n"
                     f"    SELECT {', '.join(aliased_main_sel)}\n"
                     f"    FROM {q_base_t}\n"
-                    f"    WHERE {' AND '.join(w_main)}{group_sql}{having_sql}\n"
+                    "    WHERE ", keyed_main_where, f"{group_sql}{having_sql}\n"
                     f") AS __mv_src\n"
                     f"ON ({' AND '.join(f'{mv_table}.{c} = __mv_src.{c}' for c in q_pk_cols)})\n"
                     f"WHEN MATCHED THEN\n"
@@ -2343,27 +2368,23 @@ class Tier1SingleMixin(MixinHost):
                     f"WHEN NOT MATCHED THEN\n"
                     f"    INSERT ({', '.join(q_target_cols)})\n"
                     f"    VALUES ({', '.join(f'__mv_src.{c}' for c in q_target_cols)});"
-                )
+                ))
             else:
                 main_conflict = f"\nON CONFLICT ({', '.join(q_pk_cols)}) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in non_pk_target)}"
-                gk_from = f"FROM {q_base_t}\nWHERE {' AND '.join(w_main)}{group_sql}{having_sql}"
-                gk_select = self._sqlite_resolved_insert_select(q_target_cols, select_exprs, gk_from)
-                if gk_select is None:
-                    gk_select = f"SELECT {', '.join(select_exprs)}\n{gk_from}"
-                chunk_templates.append(
-                    f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n"
-                    f"{gk_select}{main_conflict};"
-                )
+                gk_from = bound_sql(f"FROM {q_base_t}\nWHERE ", keyed_main_where, f"{group_sql}{having_sql}")
+                resolved = self._sqlite_resolved_insert_select(q_target_cols, select_exprs)
+                gk_head, gk_tail = resolved or (f"SELECT {', '.join(select_exprs)}\n", "")
+                chunk_templates.append(bound_sql(
+                    f"INSERT INTO {mv_table} ({', '.join(q_target_cols)})\n",
+                    gk_head, gk_from, f"{gk_tail}{main_conflict};"
+                ))
             inc_spec = IncrementalBackfillSpec(
                 mode="group_key_batch",
                 distinct_group_query=dist_grp_query,
                 chunk_sql_templates=chunk_templates,
             )
         else:
-            inc_spec = IncrementalBackfillSpec(
-                mode="offset_batch",
-                chunk_sql_templates=stmts,
-            )
+            inc_spec = IncrementalBackfillSpec(mode="offset_batch")
 
         return stmts, inc_spec
 
@@ -2378,7 +2399,7 @@ class Tier1SingleMixin(MixinHost):
         expr_key_fn: Callable[[SelectItem], str],
         use_mysql_values: bool = False,
         incoming_alias: Optional[str] = None,
-        pk_col: Optional[str] = None,
+        sqlite_chunk_filter: Optional[str] = None,
     ) -> List[str]:
         assignments: List[str] = []
         updated: Set[str] = set()
@@ -2495,12 +2516,12 @@ class Tier1SingleMixin(MixinHost):
                 AggFunc.STDDEV_POP,
                 AggFunc.STDDEV_SAMP,
             ):
-                if self.dialect == Dialect.SQLITE and pk_col is not None:
+                if self.dialect == Dialect.SQLITE and sqlite_chunk_filter is not None:
                     recomputed = self._build_native_group_recompute(
                         self._sql_backfill_agg_expr(item),
                         mv_table,
                         processed_only=False,
-                        rows_filter=self._sqlite_chunk_rows_filter(pk_col),
+                        rows_filter=sqlite_chunk_filter,
                     )
                 else:
                     recomputed = self._build_recompute_subquery_raw(item, mv_table)
