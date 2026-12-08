@@ -821,3 +821,11 @@ def _sqlglot_dialect(
     if dialect_val == "sqlite":
         return "sqlite"
     return dialect_val
+
+
+def bound_cast_target(bound_type: str) -> str:
+    """An engine-bound DECIMAL/NUMERIC column type as a CAST target:
+    MySQL/MariaDB CAST takes no UNSIGNED (the value's sign is already the
+    engine's)."""
+    return " ".join(w for w in bound_type.split() if w.lower() != "unsigned")
+

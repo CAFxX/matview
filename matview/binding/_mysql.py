@@ -263,8 +263,14 @@ def _leftover_caveats(cur: Any, schema: str, now: int) -> Tuple[str, ...]:
     return (f"views left in {schema} by an interrupted bind (check and drop them by hand): {listed}{more}",)
 
 
-def relation_outputs(cur: Any, schema: str, name: str) -> Tuple[OutputColumn, ...]:
-    """The columns of a table or view, as the bound view's outputs are read."""
+def relation_outputs(cur: Any, schema: str, name: str) -> Union[Tuple[OutputColumn, ...], CannotBind]:
+    """The columns of a table or view as a read of it returns them: the
+    catalog, with integer and DECIMAL types from a read (as bound outputs)."""
+    outputs = _catalog_outputs(cur, schema, name)
+    return _executed_integer_types(cur, schema, name, outputs) if outputs else outputs
+
+
+def _catalog_outputs(cur: Any, schema: str, name: str) -> Tuple[OutputColumn, ...]:
     return tuple(
         OutputColumn(name=_text(n), native_type=_text(t), collation=None if c is None else _text(c),
                      nullable=_text(nl) == "YES")
@@ -313,7 +319,13 @@ def _executed_integer_types(
     for i, (out, desc) in enumerate(zip(outputs, description)):
         words = out.native_type.lower().split()
         family = words[0].split("(")[0]
-        if desc[1] == _FIELD_TYPE_NEWDECIMAL and family == "decimal" and fields is not None:
+        if desc[1] == _FIELD_TYPE_NEWDECIMAL and family == "decimal":
+            if fields is None:
+                return CannotBind(
+                    BindFailure.CATALOG_INCOMPLETE,
+                    f"column {out.name} is a DECIMAL whose precision a read of the view may give otherwise than the "
+                    "catalog, and the driver does not report it (use PyMySQL for bind_connect)",
+                )
             # The wire length counts the sign and the decimal point.
             unsigned = bool(fields[i].flags & _UNSIGNED_FLAG)
             scale = int(fields[i].scale)
@@ -350,12 +362,10 @@ def _read_back(
         return CannotBind(BindFailure.PRIVILEGE, "information_schema.VIEWS does not show the bind view's definition")
     canonical = _text(rows[0][0])
     outputs = relation_outputs(cur, schema, view_name)
+    if isinstance(outputs, CannotBind):
+        return outputs
     if not outputs:
         return CannotBind(BindFailure.CATALOG_INCOMPLETE, "information_schema.COLUMNS lists no column of the view")
-    executed = _executed_integer_types(cur, schema, view_name, outputs)
-    if isinstance(executed, CannotBind):
-        return executed
-    outputs = executed
     walked = _walk(cur, session, view_name, canonical)
     if isinstance(walked, CannotBind):
         return walked
