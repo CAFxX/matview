@@ -642,6 +642,8 @@ class Tier1JoinMixin(MixinHost):
                 f"SELECT {', '.join(q_target_cols)}\n"
                 f"FROM (\n{sel_kw} {', '.join(f'{ex} AS {col}' for col, ex in zip(q_target_cols, select_exprs))}\n"
                 f"FROM {full_from_sql}{where_sql}{group_sql}\n) AS __mv_init\n"
+                # The pages of one backfill must come from one total order.
+                f"ORDER BY {', '.join(self._q(c) for c in pk_cols)}\n"
                 "LIMIT ", Slot.NEXT, " OFFSET ", Slot.NEXT, ";",
             ),
         )
