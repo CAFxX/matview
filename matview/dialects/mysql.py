@@ -445,12 +445,12 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
         )
         raise UnsupportedMaterializedViewError(
             f"{'MariaDB' if mariadb else 'MySQL'} keeps the answer of {term.sql(dialect='mysql')!r} across trigger executions, so the view "
-            f"would go stale. Remove any NOT applied to another NOT around it (the server misreads that even in "
-            f"the live view), then write the condition with NOT EXISTS, which keeps the same rows (NULLs and an empty "
+            f"would go stale. Write the condition with NOT EXISTS, which keeps the same rows (NULLs and an empty "
             f"subquery included):{written} becomes NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a {operator} c) "
             f"{kept}). Qualify every column of a, and give t an alias a does not use. A subquery with an aggregate, "
             f"GROUP BY, HAVING, DISTINCT, LIMIT or UNION goes into a derived table, its column named c: NOT EXISTS "
-            f"(SELECT 1 FROM (<subquery>) AS q WHERE (a {operator} q.c) {kept}).{no_remedy}"
+            f"(SELECT 1 FROM (<subquery>) AS q WHERE (a {operator} q.c) {kept}). Remove any NOT applied to another NOT "
+            f"around the condition: the server misreads that even in the live view.{no_remedy}"
         )
 
 
