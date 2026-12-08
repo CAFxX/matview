@@ -36,6 +36,7 @@ import uuid
 import warnings
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
+from matview.diagnostics import DiagnosedRefusal
 from matview.engines import Dialect
 from matview.nondeterminism import SQLITE_KEYWORD_GUARD, first_nondeterministic_use
 from matview_sync import (
@@ -1276,6 +1277,8 @@ class MysqlTests(unittest.TestCase):
         "SELECT k.g FROM k WHERE EXISTS (SELECT 1 FROM ev WHERE ev.g = k.g AND UNIX_TIMESTAMP(ev.ts) > 1729990800)",
         # The rewrite a refused UNIX_TIMESTAMP of a DATETIME that holds UTC names.
         "SELECT id, TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', at) AS e FROM ev",
+        # The rewrite a refused SUM of UNIX_TIMESTAMP (floating point to matview) names.
+        "SELECT g, SUM(CAST(UNIX_TIMESTAMP(ts) AS SIGNED)) AS s FROM ev GROUP BY g",
         # The rewrite a refused FROM_UNIXTIME names.
         "SELECT id, CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL secs SECOND) AS DATETIME) AS utc FROM ev",
     )
@@ -1318,6 +1321,17 @@ class MysqlTests(unittest.TestCase):
                     self.assertIn(rewrite, str(refused.exception), call)
                     self.conn.rollback()
                 manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                # Whole seconds go to SIGNED; fractions would be rounded there, so they keep a decimal.
+                for column, cast in (("ts", "SIGNED"), ("ts6", "DECIMAL(65, 20)")):
+                    with self.assertRaises(DiagnosedRefusal) as summed:
+                        manager.register_view(
+                            f"CREATE VIEW bad_mv AS SELECT g, SUM(UNIX_TIMESTAMP({column})) AS s FROM ev GROUP BY g"
+                        )
+                    self.assertEqual(
+                        [r["replacement"] for r in summed.exception.diagnostic.remedies if r["kind"] == "rewrite"],
+                        [f"SUM(CAST(UNIX_TIMESTAMP({column}) AS {cast}))"],
+                    )
+                    self.conn.rollback()
                 for i, sql in enumerate(self._STORED_EPOCH_VIEWS):
                     plan = manager.register_view(f"CREATE VIEW ev_mv{i} AS {sql}")
                     self.assertNotIn("NONDETERMINISTIC_EXPR", [lim.code for lim in plan.limitations], sql)

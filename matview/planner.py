@@ -1379,8 +1379,14 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             return "NUMERIC"
         # MySQL/MariaDB: DECIMAL(M,D) of a FLOAT(M,D)/DOUBLE(M,D) column keeps its
-        # declared digits; otherwise 65 digits with 20 after the point.
+        # declared digits; UNIX_TIMESTAMP of a whole-second TIMESTAMP is an integer;
+        # otherwise 65 digits with 20 after the point.
         resolver = getattr(self, "_float_resolver", None)
+        if isinstance(arg, sqlglot_exp.Anonymous) and str(arg.this).upper() == "UNIX_TIMESTAMP" and resolver is not None:
+            column = arg.expressions[0].unnest() if len(arg.expressions) == 1 else None
+            res = resolver.resolve(column) if isinstance(column, sqlglot_exp.Column) else None
+            if res is not None and res.ok and res.column is not None and norm_type(res.column.data_type) in ("TIMESTAMP", "TIMESTAMP(0)"):
+                return "SIGNED"
         if isinstance(arg, sqlglot_exp.Column) and resolver is not None:
             res = resolver.resolve(arg)
             if res.ok and res.column is not None:
@@ -5142,6 +5148,7 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.MYSQL:
             self._enforce_mariadb_statistical_exactness(raw.reader_view_ddl or "")
             self._enforce_mariadb_aggregate_left_sides()
+            self._enforce_quantified_comparisons()
             self._enforce_mysql_minmax_typing()
         plan = self._finalize_plan_backfill(raw)
         diags = list(getattr(getattr(self, "_context", None), "strategy_diagnostics", ()) or ())

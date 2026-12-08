@@ -39,7 +39,7 @@ from ..sql_frontend import (
     quote_sql_identifier,
     tokenize_sql,
 )
-from .mysql import guard_mariadb_in_subqueries, guard_mysql_quantified_comparisons
+from .mysql import guard_mariadb_in_subqueries
 from .templates import render_procedural_sql
 
 
@@ -1261,7 +1261,6 @@ class SQLiteDialectMixin(MixinHost):
             idx += 1
 
         if self.dialect == Dialect.MYSQL:
-            s = guard_mysql_quantified_comparisons(s, mariadb=self.engine_version.is_mariadb)
             if self.engine_version.is_mariadb:
                 s = guard_mariadb_in_subqueries(s, self._native_aggregate_names())
             # Full outer join lowering via sqlglot AST
