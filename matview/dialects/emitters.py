@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -12,6 +12,8 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
 from .._host import MixinHost
+from ..bound_sql import CHUNK_LOWER, CHUNK_UPPER, BoundSQL, bound_sql
+from .templates import SCRIPT_CHUNK_BOUNDS
 from ..engines import (
     AggFunc,
     DEFAULT_OBJECT_PREFIX,
@@ -23,7 +25,7 @@ from ..engines import (
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
-from ..logical_ir import ColumnDef, JoinSpec, MaterializedViewPlan, SelectItem, TableSchema, ViewSpec
+from ..logical_ir import ColumnDef, IncrementalBackfillSpec, JoinSpec, MaterializedViewPlan, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _ast_table_expr,
     _find_top_level_token,
@@ -251,6 +253,36 @@ class DialectEmitMixin(MixinHost):
         )
         return reader_view_ddl, [fn_ddl, t_ddl], [t_ro], [fn_ro]
 
+    def _pk_range_clauses(
+        self, from_sql: str, q_pk: str, q_pk_ref: str, where_clause: Optional[str], script: bool
+    ) -> Tuple[BoundSQL, BoundSQL]:
+        """``FROM`` and ``WHERE`` of a pk-range backfill chunk. The standalone
+        SQLite script folds every range in one statement, by joining its
+        recursive CTE of ranges (``q_pk_ref`` is the qualified pk)."""
+        joins_ranges = script and self.dialect == Dialect.SQLITE
+        pk = q_pk_ref if joins_ranges else q_pk
+        in_range = bound_sql(f"({pk} > ", CHUNK_LOWER, f" AND {pk} <= ", CHUNK_UPPER, ")")
+        from_part = bound_sql(f"__mv_batches AS __mv_b JOIN {from_sql} ON ", in_range) if joins_ranges else bound_sql(from_sql)
+        where_part = bound_sql(f"({where_clause}) AND ", in_range) if where_clause else in_range
+        return from_part, where_part
+
+    def _pk_range_backfill_spec(
+        self,
+        pk_column: str,
+        chunk: Callable[[bool], BoundSQL],
+        follow_ups: Sequence[BoundSQL] = (),
+        script_follow_ups: Sequence[str] = (),
+    ) -> IncrementalBackfillSpec:
+        """``chunk(script)`` builds the fold of one pk range, for a driver or
+        for the standalone script (whose variables replace the bounds)."""
+        script = (chunk(True).substitute(*SCRIPT_CHUNK_BOUNDS[self.dialect]), *script_follow_ups)
+        return IncrementalBackfillSpec(
+            mode="pk_range_fold",
+            pk_column=pk_column,
+            chunk_sql_templates=[chunk(False), *follow_ups],
+            script_chunk_sqls=[s.strip().rstrip(";") for s in script],
+        )
+
     def _build_dialect_incremental_populate_sqls(self, raw_plan: MaterializedViewPlan) -> List[str]:
         spec = raw_plan.incremental_backfill_spec
         b_size = self.batch_size
@@ -258,178 +290,45 @@ class DialectEmitMixin(MixinHost):
             return list(raw_plan.initial_populate_sqls)
 
         # Case 1: PK / rowid range folding (`pk_range_fold`)
-        if spec.mode == "pk_range_fold" and spec.pk_column and spec.chunk_sql_templates:
-            base_t = raw_plan.view_spec.base_table
-            base_alias = raw_plan.view_spec.joins[0].alias if raw_plan.view_spec.joins else base_t
-            is_base_aliased = base_alias.lower() != base_t.lower()
-            pk_col = spec.pk_column
-            tmpl = spec.chunk_sql_templates[0].strip().rstrip(";")
-            ph = "?" if self.dialect == Dialect.SQLITE else "%s"
-            is_global_agg = (
-                any(it.is_aggregate for it in raw_plan.view_spec.select_items)
-                and not raw_plan.view_spec.group_by_cols
-                and not raw_plan.view_spec.has_top_level_distinct
-            )
-            q_base_t = self._q_source(base_t)
-            q_pk_col = self._quote_pk_range_col(pk_col)
-            q_table_ref = self._q(base_alias) if is_base_aliased else q_base_t
-            q_cond_pk = f"{q_table_ref}.{q_pk_col}" if is_base_aliased else q_pk_col
-            from_join_target = f"{q_base_t} AS {self._q(base_alias)}" if is_base_aliased else q_base_t
-            from_base_pat = (
-                rf"\nFROM\s+{re.escape(q_base_t)}(?:\s+AS\s+{re.escape(self._q(base_alias))})?(?=$|\s|[,;)])"
-                if is_base_aliased
-                else rf"\nFROM\s+{re.escape(q_base_t)}(?=$|\s|[,;)])"
-            )
-
-            def _bound_follow_up_templates() -> List[str]:
-                # Follow-up chunk statements (PostgreSQL/MySQL native
-                # recompute of order-sensitive aggregates) are bound with
-                # (cursor_pk, upper_pk) in that order, like the chunk itself.
-                out: List[str] = []
-                for extra in spec.chunk_sql_templates[1:]:
-                    bound = extra.strip().rstrip(";")
-                    # The procedural loop has the bounds in variables: drop the
-                    # one-row bounds table (MariaDB rejects references to it
-                    # from the EXISTS subquery of a multi-table UPDATE inside
-                    # a stored procedure: 1054 Unknown column '__mv_p.lo').
-                    for params_sql in (
-                        "\n    FROM (SELECT CAST(%s AS BIGINT) AS lo, CAST(%s AS BIGINT) AS hi) AS __mv_p",
-                        " INNER JOIN (SELECT CAST(%s AS SIGNED) AS lo, CAST(%s AS SIGNED) AS hi) AS __mv_p ON TRUE",
-                    ):
-                        if params_sql in bound:
-                            bound = bound.replace(params_sql, "")
-                            bound = bound.replace("__mv_p.lo", "__mv_cur_pk").replace("__mv_p.hi", "__mv_top_pk")
-                            # Single-table UPDATE now: unqualified SET targets.
-                            bound = re.sub(
-                                r"(\bSET\s+|,\n\s+)(?:`(?:``|[^`])+`|\w+)\.((?:`(?:``|[^`])+`|\w+) = \(SELECT\b)",
-                                r"\1\2",
-                                bound,
-                            )
-                    for var in ("__mv_cur_pk", "__mv_top_pk"):
-                        bound = bound.replace("%s", var, 1)
-                    out.append(bound)
-                return out
-
+        if spec.mode == "pk_range_fold" and spec.pk_column and spec.script_chunk_sqls:
+            q_base_t = self._q_source(raw_plan.view_spec.base_table)
+            q_pk_col = self._quote_pk_range_col(spec.pk_column)
             if self.dialect == Dialect.SQLITE:
-                # Replace `(pk_col > ? AND pk_col <= ?)` (or aliased `s.pk_col`) with recursive CTE batch join
-                cond_pat = f"({q_cond_pk} > {ph} AND {q_cond_pk} <= {ph})"
-                joined_tmpl = tmpl.replace(
-                    cond_pat,
-                    f"({q_table_ref}.{q_pk_col} > __mv_b.lo AND {q_table_ref}.{q_pk_col} <= __mv_b.hi)",
-                )
-                if joined_tmpl == tmpl and q_cond_pk != q_pk_col:
-                    joined_tmpl = tmpl.replace(
-                        f"({q_pk_col} > {ph} AND {q_pk_col} <= {ph})",
-                        f"({q_table_ref}.{q_pk_col} > __mv_b.lo AND {q_table_ref}.{q_pk_col} <= __mv_b.hi)",
-                    )
-                joined_tmpl = re.sub(
-                    from_base_pat,
-                    f"\nFROM __mv_batches AS __mv_b JOIN {from_join_target} ON ({q_table_ref}.{q_pk_col} > __mv_b.lo AND {q_table_ref}.{q_pk_col} <= __mv_b.hi)",
-                    joined_tmpl,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
-                # Standalone backfill_pk_sqlite folds the entire [min_id, max_id]
-                # range in one statement; replace any chunk-bound `?2` placeholder
-                # token inside ON CONFLICT recompute filters with the CTE's max_id
-                # without touching quoted string literals or identifiers.
-                try:
-                    _toks = _tokenize_sql(joined_tmpl, read="sqlite")
-                except sqlglot.errors.SqlglotError:
-                    _toks = []
-                _spans: List[Tuple[int, int]] = []
-                for _i in range(1, len(_toks) - 1):
-                    _prev, _t1, _t2 = _toks[_i - 1], _toks[_i], _toks[_i + 1]
-                    if (
-                        _prev.token_type == SQLGlotTokenType.LTE
-                        and _t1.token_type == SQLGlotTokenType.PLACEHOLDER
-                        and _t1.text == "?"
-                        and _t2.token_type == SQLGlotTokenType.NUMBER
-                        and _t2.text == "2"
-                        and _t2.start == _t1.end + 1
-                    ):
-                        _spans.append((_t1.start, _t2.end + 1))
-                for _s0, _s1 in reversed(_spans):
-                    joined_tmpl = (
-                        joined_tmpl[:_s0]
-                        + "(SELECT MAX(max_id) FROM __mv_bounds)"
-                        + joined_tmpl[_s1:]
-                    )
                 return [
                     render_procedural_sql(
                         "backfill_pk_sqlite",
                         q_pk_col=q_pk_col,
                         q_base_t=q_base_t,
                         batch_size=b_size,
-                        joined_tmpl=joined_tmpl,
+                        joined_tmpl=spec.script_chunk_sqls[0],
                     )
                 ]
 
-            elif self.dialect == Dialect.POSTGRES:
-                pg_chunk = tmpl.replace(
-                    f"({q_cond_pk} > %s AND {q_cond_pk} <= %s)",
-                    f"({q_cond_pk} > __mv_cur_pk AND {q_cond_pk} <= __mv_top_pk)",
-                )
-                if pg_chunk == tmpl and q_cond_pk != q_pk_col:
-                    pg_chunk = tmpl.replace(
-                        f"({q_pk_col} > %s AND {q_pk_col} <= %s)",
-                        f"({q_pk_col} > __mv_cur_pk AND {q_pk_col} <= __mv_top_pk)",
-                    )
-                if is_global_agg:
-                    pg_chunk = re.sub(
-                        r"\nON CONFLICT\b",
-                        "\nHAVING COUNT(*) > 0\nON CONFLICT",
-                        pg_chunk,
-                        count=1,
-                    )
-                pg_chunk = ";\n            ".join([pg_chunk, *_bound_follow_up_templates()])
-                fallback_populate_sqls = (
-                    [pop_s.strip().rstrip(";") for pop_s in raw_plan.initial_populate_sqls]
-                    if is_global_agg
-                    else []
-                )
+            chunk = ";\n            ".join(spec.script_chunk_sqls)
+            is_global_agg = (
+                any(it.is_aggregate for it in raw_plan.view_spec.select_items)
+                and not raw_plan.view_spec.group_by_cols
+                and not raw_plan.view_spec.has_top_level_distinct
+            )
+            fallback_populate_sqls = (
+                [pop_s.strip().rstrip(";") for pop_s in raw_plan.initial_populate_sqls]
+                if is_global_agg
+                else []
+            )
+            if self.dialect == Dialect.POSTGRES:
                 return [
                     render_procedural_sql(
                         "backfill_pk_pg",
                         batch_size=b_size,
                         q_pk_col=q_pk_col,
                         q_base_t=q_base_t,
-                        pg_chunk=pg_chunk,
+                        pg_chunk=chunk,
                         fallback_populate_sqls=fallback_populate_sqls,
                         q_backing_table=self._q(raw_plan.backing_table_name),
                     )
                 ]
 
             elif self.dialect == Dialect.MYSQL:
-                my_chunk = tmpl.replace(
-                    f"({q_cond_pk} > %s AND {q_cond_pk} <= %s)",
-                    f"({q_cond_pk} > __mv_cur_pk AND {q_cond_pk} <= __mv_top_pk)",
-                )
-                if my_chunk == tmpl and q_cond_pk != q_pk_col:
-                    my_chunk = tmpl.replace(
-                        f"({q_pk_col} > %s AND {q_pk_col} <= %s)",
-                        f"({q_pk_col} > __mv_cur_pk AND {q_pk_col} <= __mv_top_pk)",
-                    )
-                if is_global_agg:
-                    if "\n) AS __mv_src\nON DUPLICATE KEY UPDATE" in my_chunk:
-                        my_chunk = my_chunk.replace(
-                            "\n) AS __mv_src\nON DUPLICATE KEY UPDATE",
-                            "\n    HAVING COUNT(*) > 0\n) AS __mv_src\nON DUPLICATE KEY UPDATE",
-                            1,
-                        )
-                    else:
-                        my_chunk = re.sub(
-                            r"\nON DUPLICATE KEY UPDATE\b",
-                            "\nHAVING COUNT(*) > 0\nON DUPLICATE KEY UPDATE",
-                            my_chunk,
-                            count=1,
-                        )
-                my_chunk = ";\n            ".join([my_chunk, *_bound_follow_up_templates()])
-                fallback_populate_sqls = (
-                    [pop_s.strip().rstrip(";") for pop_s in raw_plan.initial_populate_sqls]
-                    if is_global_agg
-                    else []
-                )
                 proc_name = self._bounded_ident(f"{self.object_prefix}proc_backfill_", self.logical_view_name)
                 return [
                     render_procedural_sql("drop_procedure_mysql", proc_name=proc_name),
@@ -439,7 +338,7 @@ class DialectEmitMixin(MixinHost):
                         batch_size=b_size,
                         q_pk_col=q_pk_col,
                         q_base_t=q_base_t,
-                        my_chunk=my_chunk,
+                        my_chunk=chunk,
                         fallback_populate_sqls=fallback_populate_sqls,
                         q_backing_table=self._q(raw_plan.backing_table_name),
                     ),

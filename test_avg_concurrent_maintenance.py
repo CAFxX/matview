@@ -44,6 +44,7 @@ from matview_sync import (
     parse_table_schema,
 )
 from test_matview_sync import FLOAT_OPT_IN, pin_native_plan
+from test_matview_sync import template_sql
 
 LOCK_WAIT_TIMEOUT_S = 20.0
 # Once one lock-wait probe has timed out in this process, later probes wait at
@@ -88,7 +89,7 @@ def _plan_statements(
             incremental_backfill=True,
         )
     stmts = list(plan.trigger_ddls)
-    stmts.extend(plan.incremental_backfill_spec.chunk_sql_templates if plan.incremental_backfill_spec else [])
+    stmts.extend(map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates if plan.incremental_backfill_spec else []))
     stmts.extend(plan.incremental_populate_sqls or [])
     return plan.backing_table_name, plan.reader_view_ddl, stmts
 

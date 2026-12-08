@@ -19,6 +19,7 @@ from matview_sync import (
     generate_materialized_view,
     parse_table_schema,
 )
+from test_matview_sync import template_sql
 
 
 class TestSqlglotExpBuilders(unittest.TestCase):
@@ -370,7 +371,7 @@ class TestSqlglotExpBuilders(unittest.TestCase):
             self.assertNotIn(f"({q}net.q{q}", net_idx_ddl)
             # Incremental backfill SQL must reference the literal dotted base table, not schema.table.
             if plan.incremental_backfill_spec is not None:
-                chunk_joined = "\n".join(plan.incremental_backfill_spec.chunk_sql_templates)
+                chunk_joined = "\n".join(map(template_sql, plan.incremental_backfill_spec.chunk_sql_templates))
                 self.assertIn(f"{q}my.orders{q}", chunk_joined)
                 self.assertNotIn(f"{q}my{q}.{q}orders{q}", chunk_joined)
 

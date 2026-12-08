@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import sqlglot
 from sqlglot import exp as sqlglot_exp
 
+from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import PgStatementBracket
 from ..engines import (
@@ -280,11 +281,11 @@ class Tier3Mixin(MixinHost):
         projection = cols_csv if self.dialect == Dialect.POSTGRES else "*"
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
-            offset_insert_template=(
+            offset_insert_template=bound_sql(
                 f"INSERT INTO {mv_table} ({cols_csv})\n"
                 f"SELECT {projection} FROM (\n{raw_query}\n) AS __mv_init{pg_alias_list}\n"
                 f"ORDER BY {ord_t3}\n"
-                f"LIMIT ? OFFSET ?;"
+                "LIMIT ", Slot.NEXT, " OFFSET ", Slot.NEXT, ";",
             ),
         )
 

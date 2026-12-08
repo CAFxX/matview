@@ -12,7 +12,6 @@ from .connectivity import (
     introspect_schemas_with_sqlalchemy,
     introspect_sqlite_schemas,
     normalize_sqlalchemy_url,
-    render_parameterized_sql,
     unwrap_dbapi_connection,
 )
 from .diagnostics import Diagnostic, MatviewDiagnosticWarning
@@ -153,7 +152,6 @@ __all__ = [
     "normalize_sqlalchemy_url",
     "connect_database_via_sqlalchemy",
     "unwrap_dbapi_connection",
-    "render_parameterized_sql",
     "introspect_schemas_with_sqlalchemy",
     "introspect_sqlite_schemas",
     "introspect_database_schemas",

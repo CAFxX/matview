@@ -40,6 +40,7 @@ from urllib.parse import urlparse, urlunparse
 
 from matview import Dialect, DropObject, MaterializedViewManager, UnsafeDropError, view_drop
 from matview.cli import main as cli_main
+from test_matview_sync import template_sql
 
 # One view per maintenance family the drop has to clean up after:
 # algebraic delta (store only), DISTINCT/MIN (auxiliary tables), and a join
@@ -1123,7 +1124,8 @@ class PostgresDottedSchemaDropOfflineTest(unittest.TestCase):
 
         cur = _FakeCur()
 
-        def fake_exec(c: Any, sql: str, params: Any) -> None:
+        def fake_exec(c: Any, statement: Any, params: Any) -> None:
+            sql = template_sql(statement)
             executed.append(f"{sql} | {params!r}")
             if "FROM pg_catalog.pg_class c" in sql and "c.relname::text = ANY" in sql:
                 c._many = [(10, "v", "v"), (11, "__matview_store_v", "r")]

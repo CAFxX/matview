@@ -10,6 +10,7 @@ import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 
+from ..bound_sql import BoundSQL, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import SIGN, PgDeltaSource, PgStatementBracket
 from ..engines import (
@@ -1121,7 +1122,6 @@ class Tier1ZSetMixin(MixinHost):
 
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
-            chunk_sql_templates=initial_populate_sqls,
         )
         return MaterializedViewPlan(
             dialect=self.dialect,
@@ -1431,44 +1431,46 @@ class Tier1ZSetMixin(MixinHost):
                     f"    ON CONFLICT ({', '.join(q_mv_pk_cols)}) DO UPDATE SET {upd_set};"
                 )
             if wm_pk_col:
-                ph = "?" if self.dialect == Dialect.SQLITE else "%s"
                 q_wm_pk = f"{q_base_prefix}{self._quote_pk_range_col(wm_pk_col)}"
-                chunk_w = (
-                    f"({self.view.where_clause}) AND ({q_wm_pk} > {ph} AND {q_wm_pk} <= {ph})"
-                    if self.view.where_clause
-                    else f"({q_wm_pk} > {ph} AND {q_wm_pk} <= {ph})"
-                )
-                if self.dialect == Dialect.MYSQL:
-                    if self.engine_version.supports_mysql_row_alias_upsert:
-                        aliased_chunk_sel = [
-                            f"{expr} AS {col}" for expr, col in zip(all_select_exprs, q_all_backing_cols)
-                        ]
-                        chunk_upd = ", ".join(f"{c} = __mv_src.{c}" for c in q_all_backing_cols)
-                        chunk_upsert_sql: Optional[str] = (
-                            f"INSERT INTO {mv_table} ({', '.join(q_all_backing_cols)})\n"
-                            f"SELECT * FROM (\n"
-                            f"    SELECT {', '.join(aliased_chunk_sel)}\n"
-                            f"    FROM {from_base_sql}\n"
-                            f"    WHERE {chunk_w}\n"
-                            f") AS __mv_src\n"
-                            f"ON DUPLICATE KEY UPDATE {chunk_upd};"
-                        )
-                    else:
-                        chunk_upsert_sql = (
-                            f"INSERT INTO {mv_table} ({', '.join(q_all_backing_cols)})\n"
-                            f"SELECT {', '.join(all_select_exprs)}\nFROM {from_base_sql}\n"
-                            f"WHERE {chunk_w}\n"
-                            f"ON DUPLICATE KEY UPDATE {upd_set};"
-                        )
-                else:
-                    chunk_upsert_sql = (
-                        f"INSERT INTO {mv_table} ({', '.join(q_all_backing_cols)})\n"
-                        f"SELECT {', '.join(all_select_exprs)}\nFROM {from_base_sql}\n"
-                        f"WHERE {chunk_w}\n"
-                        f"ON CONFLICT ({', '.join(q_mv_pk_cols)}) DO UPDATE SET {upd_set};"
+                q_wm_ref = f"{q_base_prefix or f'{q_base_t}.'}{self._quote_pk_range_col(wm_pk_col)}"
+
+                def chunk_upsert(script: bool) -> BoundSQL:
+                    from_part, where_part = self._pk_range_clauses(
+                        from_base_sql, q_wm_pk, q_wm_ref, self.view.where_clause, script
                     )
+                    if self.dialect == Dialect.MYSQL:
+                        if self.engine_version.supports_mysql_row_alias_upsert:
+                            aliased_chunk_sel = [
+                                f"{expr} AS {col}" for expr, col in zip(all_select_exprs, q_all_backing_cols)
+                            ]
+                            chunk_upd = ", ".join(f"{c} = __mv_src.{c}" for c in q_all_backing_cols)
+                            return bound_sql(
+                                f"INSERT INTO {mv_table} ({', '.join(q_all_backing_cols)})\n"
+                                f"SELECT * FROM (\n"
+                                f"    SELECT {', '.join(aliased_chunk_sel)}\n"
+                                "    FROM ", from_part, "\n"
+                                "    WHERE ", where_part, "\n"
+                                f") AS __mv_src\n"
+                                f"ON DUPLICATE KEY UPDATE {chunk_upd};"
+                            )
+                        else:
+                            return bound_sql(
+                                f"INSERT INTO {mv_table} ({', '.join(q_all_backing_cols)})\n"
+                                f"SELECT {', '.join(all_select_exprs)}\nFROM ", from_part, "\n"
+                                "WHERE ", where_part, "\n"
+                                f"ON DUPLICATE KEY UPDATE {upd_set};"
+                            )
+                    else:
+                        return bound_sql(
+                            f"INSERT INTO {mv_table} ({', '.join(q_all_backing_cols)})\n"
+                            f"SELECT {', '.join(all_select_exprs)}\nFROM ", from_part, "\n"
+                            "WHERE ", where_part, "\n"
+                            f"ON CONFLICT ({', '.join(q_mv_pk_cols)}) DO UPDATE SET {upd_set};"
+                        )
+
+                pk_range_chunk = chunk_upsert
             else:
-                chunk_upsert_sql = None
+                pk_range_chunk = None
             pk_old_preds = [
                 f"{mv_table}.{self._q(mv_c)} = OLD.{self._q(src_c)}"
                 for mv_c, src_c in zip(mv_pk_cols, pk_names)
@@ -1551,47 +1553,49 @@ class Tier1ZSetMixin(MixinHost):
                     f"    ON CONFLICT (__mv_pk) DO UPDATE SET {upd_set}, __mv_row_count = {mv_table}.__mv_row_count + 1;"
                 )
             if wm_pk_col:
-                ph = "?" if self.dialect == Dialect.SQLITE else "%s"
                 q_wm_pk = f"{q_base_prefix}{self._quote_pk_range_col(wm_pk_col)}"
-                chunk_w = (
-                    f"({self.view.where_clause}) AND ({q_wm_pk} > {ph} AND {q_wm_pk} <= {ph})"
-                    if self.view.where_clause
-                    else f"({q_wm_pk} > {ph} AND {q_wm_pk} <= {ph})"
-                )
-                grouped_chunk_sel = (
-                    f"SELECT {', '.join(f'{oc} AS {tc}' for oc, tc in zip(outer_pop_cols, ['__mv_pk', *q_user_columns]))}, "
-                    f"COUNT(*) AS __mv_row_count\n"
-                    f"FROM (\n"
-                    f"SELECT {', '.join(inner_pop_cols)}\n"
-                    f"FROM {from_base_sql}\n"
-                    f"WHERE {chunk_w}\n"
-                    f") AS __mv_p\n"
-                    f"GROUP BY {', '.join(outer_pop_cols)}"
-                )
-                if self.dialect == Dialect.MYSQL:
-                    if self.engine_version.supports_mysql_row_alias_upsert:
-                        chunk_upd = ", ".join(f"{c} = __mv_src.{c}" for c in q_user_columns)
-                        chunk_upsert_sql = (
-                            f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
-                            f"SELECT * FROM (\n"
-                            f"{grouped_chunk_sel}\n"
-                            f") AS __mv_src\n"
-                            f"ON DUPLICATE KEY UPDATE {chunk_upd}, __mv_row_count = {mv_table}.__mv_row_count + __mv_src.__mv_row_count;"
-                        )
-                    else:
-                        chunk_upsert_sql = (
-                            f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
-                            f"{grouped_chunk_sel}\n"
-                            f"ON DUPLICATE KEY UPDATE {upd_set}, __mv_row_count = {mv_table}.__mv_row_count + VALUES(__mv_row_count);"
-                        )
-                else:
-                    chunk_upsert_sql = (
-                        f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
-                        f"{grouped_chunk_sel}\n"
-                        f"ON CONFLICT (__mv_pk) DO UPDATE SET {upd_set}, __mv_row_count = {mv_table}.__mv_row_count + excluded.__mv_row_count;"
+                q_wm_ref = f"{q_base_prefix or f'{q_base_t}.'}{self._quote_pk_range_col(wm_pk_col)}"
+
+                def chunk_upsert(script: bool) -> BoundSQL:
+                    from_part, where_part = self._pk_range_clauses(
+                        from_base_sql, q_wm_pk, q_wm_ref, self.view.where_clause, script
                     )
+                    grouped_chunk_sel = bound_sql(
+                        f"SELECT {', '.join(f'{oc} AS {tc}' for oc, tc in zip(outer_pop_cols, ['__mv_pk', *q_user_columns]))}, "
+                        f"COUNT(*) AS __mv_row_count\n"
+                        f"FROM (\n"
+                        f"SELECT {', '.join(inner_pop_cols)}\n"
+                        "FROM ", from_part, "\n"
+                        "WHERE ", where_part, "\n"
+                        f") AS __mv_p\n"
+                        f"GROUP BY {', '.join(outer_pop_cols)}"
+                    )
+                    if self.dialect == Dialect.MYSQL:
+                        if self.engine_version.supports_mysql_row_alias_upsert:
+                            chunk_upd = ", ".join(f"{c} = __mv_src.{c}" for c in q_user_columns)
+                            return bound_sql(
+                                f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n"
+                                f"SELECT * FROM (\n",
+                                grouped_chunk_sel, "\n"
+                                f") AS __mv_src\n"
+                                f"ON DUPLICATE KEY UPDATE {chunk_upd}, __mv_row_count = {mv_table}.__mv_row_count + __mv_src.__mv_row_count;"
+                            )
+                        else:
+                            return bound_sql(
+                                f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n",
+                                grouped_chunk_sel, "\n"
+                                f"ON DUPLICATE KEY UPDATE {upd_set}, __mv_row_count = {mv_table}.__mv_row_count + VALUES(__mv_row_count);"
+                            )
+                    else:
+                        return bound_sql(
+                            f"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\n",
+                            grouped_chunk_sel, "\n"
+                            f"ON CONFLICT (__mv_pk) DO UPDATE SET {upd_set}, __mv_row_count = {mv_table}.__mv_row_count + excluded.__mv_row_count;"
+                        )
+
+                pk_range_chunk = chunk_upsert
             else:
-                chunk_upsert_sql = None
+                pk_range_chunk = None
             minus_stmt = (
                 f"UPDATE {mv_table} SET __mv_row_count = {mv_table}.__mv_row_count - 1\n"
                 f"    WHERE {mv_table}.__mv_pk = ({pk_old});"
@@ -1793,16 +1797,11 @@ class Tier1ZSetMixin(MixinHost):
             trigger_ddls = [pg_reconcile_ddl, *trigger_ddls]
             fn_names = [pg_reconcile_fn, *fn_names]
 
-        if wm_pk_col and chunk_upsert_sql:
-            inc_spec = IncrementalBackfillSpec(
-                mode="pk_range_fold",
-                pk_column=wm_pk_col,
-                chunk_sql_templates=[chunk_upsert_sql],
-            )
+        if wm_pk_col and pk_range_chunk:
+            inc_spec = self._pk_range_backfill_spec(wm_pk_col, pk_range_chunk)
         else:
             inc_spec = IncrementalBackfillSpec(
                 mode="offset_batch",
-                chunk_sql_templates=[initial_populate_sql],
             )
         return MaterializedViewPlan(
             dialect=self.dialect,

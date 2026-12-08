@@ -8,6 +8,7 @@ import re
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .bound_sql import BoundSQL
 from .diagnostics import Diagnostic, DiagnosticSeverity
 from ._immutable import deep_freeze as _deep_freeze, deep_thaw as _deep_thaw
 from .engines import (
@@ -321,24 +322,20 @@ class ViewSpec:
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 
 
-# Marks where a ``group_key_batch`` chunk template takes its ``?, ?, ...`` key
-# placeholders. A literal token (replaced with ``str.replace``) rather than a
-# ``str.format`` field: the generated SQL itself contains braces and quotes
-# (regular-expression quantifiers in the MariaDB key text, JSON, string literals).
-GROUP_KEY_PLACEHOLDERS = "/*matview:group-key-placeholders*/"
-
-
 @dataclass(frozen=True)
 class IncrementalBackfillSpec:
     mode: str  # "pk_range_fold", "group_key_batch", "offset_batch"
     pk_column: Optional[str] = None
-    chunk_sql_templates: Sequence[str] = ()
+    # pk_range_fold: bound with (lower, upper); group_key_batch: with the keys.
+    chunk_sql_templates: Sequence[BoundSQL] = ()
+    # pk_range_fold: the chunk statements of the standalone backfill script.
+    script_chunk_sqls: Sequence[str] = ()
     distinct_group_query: Optional[str] = None
-    group_insert_template: Optional[str] = None
-    offset_insert_template: Optional[str] = None
+    offset_insert_template: Optional[BoundSQL] = None  # bound with (limit, offset)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "chunk_sql_templates", tuple(self.chunk_sql_templates))
+        object.__setattr__(self, "script_chunk_sqls", tuple(self.script_chunk_sqls))
 
 
 @dataclass(frozen=True)

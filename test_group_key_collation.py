@@ -31,6 +31,8 @@ from urllib.parse import urlparse
 from matview import MaterializedViewManager, key_collation
 from matview.diagnostics import DiagnosedRefusal, MatviewDiagnosticWarning
 from matview_sync import Dialect, MaintenanceStrategy
+from matview.bound_sql import Slot
+from test_matview_sync import template_sql
 
 # (declared column collation, spellings of one logical key, a different key)
 SQLITE_CASES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
@@ -750,11 +752,9 @@ class TestPlanOffline(unittest.TestCase):
     )
 
     def test_group_key_batch_templates_render_through_the_backfill_path(self) -> None:
-        """Every chunk template of the incremental backfill (group-key batches carry
-        the group key text, which contains braces, quotes and regular expressions) takes
-        its placeholders by replacing the reserved token, never by str.format."""
-        from matview.logical_ir import GROUP_KEY_PLACEHOLDERS
-
+        """Every group-key chunk template of the incremental backfill takes its keys
+        at one marked slot; the group key text it also carries (braces, quotes,
+        regular expressions) is never searched or formatted."""
         seen = 0
         for engine, schema in self.SCHEMAS.items():
             for view in self.BACKFILL_VIEWS:
@@ -762,38 +762,20 @@ class TestPlanOffline(unittest.TestCase):
                     continue
                 with self.subTest(engine=engine, view=view):
                     accept = SQLITE_ACCEPT if engine == "sqlite" else ()
-                    spec = self._plan(engine, schema, view, accept).incremental_backfill_spec
+                    plan = self._plan(engine, schema, view, accept)
+                    spec = plan.incremental_backfill_spec
                     self.assertIsNotNone(spec)
+                    if spec.mode != "group_key_batch":  # type: ignore[union-attr]
+                        continue
                     for tmpl in spec.chunk_sql_templates:  # type: ignore[union-attr]
-                        if spec.mode != "group_key_batch":  # type: ignore[union-attr]
-                            self.assertNotIn(GROUP_KEY_PLACEHOLDERS, tmpl)
-                            continue
                         seen += 1
-                        rendered = tmpl.replace(GROUP_KEY_PLACEHOLDERS, "?, ?, ?")
-                        self.assertNotIn(GROUP_KEY_PLACEHOLDERS, rendered)
-                        self.assertNotIn("{placeholders}", tmpl)
-                        if GROUP_KEY_PLACEHOLDERS in tmpl:
-                            self.assertEqual(rendered.count("?, ?, ?"), tmpl.count(GROUP_KEY_PLACEHOLDERS))
+                        self.assertEqual(tmpl.parts.count(Slot.EVERY), 1)
+                        self.assertEqual(tmpl.render(plan.dialect, ("a", "b", "c"))[1], ("a", "b", "c"))
         self.assertGreater(seen, 20)
-        # Group key text carries the grouped expression verbatim, braces included:
-        # the reason str.format cannot be used on generated SQL.
         view = "SELECT CONCAT(g, '{0}') AS k, COUNT(DISTINCT n) AS c FROM t GROUP BY CONCAT(g, '{0}')"
         spec = self._plan("mariadb:11.8", self.SCHEMAS["mariadb:11.8"], view).incremental_backfill_spec
         self.assertEqual(spec.mode, "group_key_batch")  # type: ignore[union-attr]
-        braced = [t for t in spec.chunk_sql_templates if "'{0}'" in t and GROUP_KEY_PLACEHOLDERS in t]  # type: ignore[union-attr]
-        self.assertTrue(braced)
-        for tmpl in braced:
-            self.assertIn("'{0}'", tmpl.replace(GROUP_KEY_PLACEHOLDERS, "?, ?, ?"))
-            with self.assertRaises((IndexError, KeyError, ValueError)):
-                tmpl.format(placeholders="?, ?, ?")
-
-    def test_reserved_backfill_token_in_a_view_is_refused(self) -> None:
-        from matview.logical_ir import GROUP_KEY_PLACEHOLDERS
-
-        view = f"SELECT g, COUNT(DISTINCT n) AS c FROM t WHERE '{GROUP_KEY_PLACEHOLDERS}' <> 'x' GROUP BY g"
-        with self.assertRaises(Exception) as ctx:
-            self._plan("mysql:8.4", self.SCHEMAS["mysql:8.4"], view)
-        self.assertIn("reserved backfill token", str(ctx.exception))
+        self.assertTrue([t for t in spec.chunk_sql_templates if "'{0}'" in template_sql(t)])  # type: ignore[union-attr]
 
     def test_mysql_pad_space_uca_collations_are_refused_as_plan_dependent(self) -> None:
         pad_schema = (
@@ -1428,12 +1410,10 @@ class TestNumericKeyEncodingOffline(unittest.TestCase):
 
     @staticmethod
     def _all_key_parts(plan: Any) -> List[Any]:
-        from matview.logical_ir import GROUP_KEY_PLACEHOLDERS
-
         sqls = [*plan.trigger_ddls, *plan.initial_populate_sqls]
         spec = plan.incremental_backfill_spec
         if spec is not None:
-            sqls.extend(t.replace(GROUP_KEY_PLACEHOLDERS, "?") for t in spec.chunk_sql_templates)
+            sqls.extend(map(template_sql, spec.chunk_sql_templates))
         return [p for s in sqls for p in _mysql_key_parts(s)]
 
     def _assert_every_key(self, plan: Any, check: Any, min_parts: int) -> None:

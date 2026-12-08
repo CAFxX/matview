@@ -342,7 +342,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/connectivity.py', 'introspect_sqlite_schemas', 're'): (4, SQL, ''),
     ('matview/connectivity.py', 'introspect_sqlite_schemas', 'str'): (1, SQL, ''),
     ('matview/connectivity.py', 'normalize_sqlalchemy_url', 'str'): (2, NON_SQL, 'inspects a SQLAlchemy connection URL and its query map, not SQL'),
-    ('matview/connectivity.py', 'render_parameterized_sql', 'str'): (1, SQL, ''),
     # matview/dialects/base.py
     ('matview/dialects/base.py', 'DialectBaseMixin', 're'): (4, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._canonical_group_pk_expr._clean_pk_arg', 're'): (2, SQL, ''),
@@ -379,9 +378,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_row_width_estimate', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_strict_columns', 're'): (2, SQL, ''),
     # matview/dialects/emitters.py
-    ('matview/dialects/emitters.py', 'DialectEmitMixin._build_dialect_incremental_populate_sqls', 're'): (6, SQL, ''),
-    ('matview/dialects/emitters.py', 'DialectEmitMixin._build_dialect_incremental_populate_sqls', 'str'): (6, SQL, ''),
-    ('matview/dialects/emitters.py', 'DialectEmitMixin._build_dialect_incremental_populate_sqls._bound_follow_up_templates', 're'): (1, SQL, ''),
     ('matview/dialects/emitters.py', 'DialectEmitMixin._emit_dialect_triggers_for_table._to_sqlite_values_upsert', 're'): (1, SQL, ''),
     # matview/dialects/mysql.py
     ('matview/dialects/mysql.py', 'MySQLDialectMixin._mariadb_statistical_result_scale', 're'): (4, SQL, ''),
@@ -443,7 +439,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/maintenance/zset.py', 'Tier1ZSetMixin._table_pk_is_nonnull', 're'): (1, SQL, ''),
     # matview/manager.py
     ('matview/manager.py', 'MaterializedViewManager', 're'): (9, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._backfill_incrementally_with_cursor', 'str'): (1, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 're'): (11, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 'str'): (2, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap.any_quoting', 're'): (1, SQL, ''),

@@ -11,6 +11,7 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
+from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import PG_GROUP_LOCK_BUCKETS, PgStatementBracket
 from ..engines import (
@@ -1471,11 +1472,11 @@ class Tier2Mixin(MixinHost):
         )
         inc_spec = IncrementalBackfillSpec(
             mode="offset_batch",
-            offset_insert_template=(
+            offset_insert_template=bound_sql(
                 f"INSERT INTO {mv_table} ({cols_csv})\n"
                 f"SELECT {cols_csv} FROM (\n{source_query_sql}\n) AS __mv_init{pg_alias_list}\n"
                 f"ORDER BY {ord_t2}\n"
-                f"LIMIT ? OFFSET ?;"
+                "LIMIT ", Slot.NEXT, " OFFSET ", Slot.NEXT, ";",
             ),
         )
 
