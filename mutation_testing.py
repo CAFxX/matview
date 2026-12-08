@@ -1152,8 +1152,8 @@ MUTANTS = (
     Mutant(
         name="mysql-pk-range-batch-swallows-for-update-error",
         source_path="matview/manager.py",
-        original='                self._execute_param(\n                    cur,\n                    f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ? AND {pk_col} <= ? FOR UPDATE",\n                    (cursor_pk, upper_pk),\n                )\n                cur.fetchall()',
-        replacement='                try:\n                    self._execute_param(\n                        cur,\n                        f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ? AND {pk_col} <= ? FOR UPDATE",\n                        (cursor_pk, upper_pk),\n                    )\n                    cur.fetchall()\n                except Exception as exc:\n                    if self._is_transient_lock_error(exc):\n                        raise',
+        original='                self._execute_param(\n                    cur,\n                    bound_sql(\n                        f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ", Slot.NEXT, f" AND {pk_col} <= ", Slot.NEXT, " FOR UPDATE"\n                    ),\n                    (cursor_pk, upper_pk),\n                )\n                cur.fetchall()',
+        replacement='                try:\n                    self._execute_param(\n                        cur,\n                        bound_sql(\n                            f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ", Slot.NEXT, f" AND {pk_col} <= ", Slot.NEXT, " FOR UPDATE"\n                        ),\n                        (cursor_pk, upper_pk),\n                    )\n                    cur.fetchall()\n                except Exception as exc:\n                    if self._is_transient_lock_error(exc):\n                        raise',
         target_test=(
             "test_concurrent_backfill.TestMySqlChunkedBackfillConcurrency."
             "test_mysql_pk_range_batch_sets_repeatable_read_and_fails_closed_on_for_update_error"
@@ -1509,8 +1509,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-exact-stat-chunk-merge-reads-unprocessed-rows",
         source_path="matview/maintenance/single.py",
-        original="                        rows_filter=self._sqlite_chunk_rows_filter(pk_col),",
-        replacement="                        rows_filter=None,",
+        original='                        rows_filter=sqlite_chunk_filter,',
+        replacement='                        rows_filter=None,',
         target_test=(
             "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
             "test_chunked_backfill_concurrent_delete_does_not_corrupt_sqlite_statistics"
@@ -1747,16 +1747,8 @@ MUTANTS = (
     Mutant(
         name="pg-drop-function-unquoted-regprocedure",
         source_path="matview/view_drop.py",
-        original=(
-            '            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure("\n'
-            '            "pg_catalog.quote_ident(?) || \'.\' || pg_catalog.quote_ident(?) || ?)",\n'
-            '            (schema, schema, fn_name, args_suffix),'
-        ),
-        replacement=(
-            '            "WHERE n.nspname = ? AND p.oid = pg_catalog.to_regprocedure("\n'
-            '            "pg_catalog.quote_ident(?) || \'.\' || ?)",\n'
-            '            (schema, schema, fn_name + args_suffix),'
-        ),
+        original='                "WHERE n.nspname = ", Slot.NEXT, " AND p.oid = pg_catalog.to_regprocedure("\n                "pg_catalog.quote_ident(", Slot.NEXT, ") || \'.\' || pg_catalog.quote_ident(", Slot.NEXT, ") || ", Slot.NEXT, ")"',
+        replacement='                "WHERE n.nspname = ", Slot.NEXT, " AND p.oid = pg_catalog.to_regprocedure("\n                "", Slot.NEXT, " || \'.\' || ", Slot.NEXT, " || ", Slot.NEXT, ")"',
         target_test=(
             "test_drop_view.PostgresDottedSchemaDropOfflineTest."
             "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
