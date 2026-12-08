@@ -390,8 +390,9 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
     table is scanned (a derived table may hold one row) the view is refused. A one-row MyISAM or MEMORY
     table is const too, and the text cannot show that either (TODO.md).
 
-    MariaDB (10.11 to 13.0) goes stale the same way only inside the subquery of an ``[NOT] IN``,
-    ``= ANY`` or ``<> ALL``.
+    MariaDB (10.11 to 13.0) is refused only inside the subquery of an ``[NOT] IN``, ``= ANY`` or
+    ``<> ALL``. It also goes stale outside them when an equality gives the left side a constant
+    (not refused yet, TODO.md).
 
     Rewriting the left side to be non-constant is no way out: it changes the answer inside a semijoin."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
@@ -438,13 +439,15 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
         written = f"a {operator} ALL (SELECT c FROM t WHERE p)" if universal else f"NOT (a {operator} ANY (SELECT c FROM t WHERE p))"
         kept = "IS NOT TRUE" if universal else "IS NOT FALSE"
         no_remedy = (
-            " MariaDB cannot read an outer column inside a derived table: if such a subquery does, there is no "
-            "rewrite." if mariadb else ""
+            " On MariaDB, define a derived table that a is read from as a CTE (WITH ...) instead. MariaDB cannot "
+            "read an outer column inside a derived table: if such a subquery does, there is no rewrite."
+            if mariadb else ""
         )
         raise UnsupportedMaterializedViewError(
             f"{'MariaDB' if mariadb else 'MySQL'} keeps the answer of {term.sql(dialect='mysql')!r} across trigger executions, so the view "
-            f"would go stale. Write the condition with NOT EXISTS, which keeps the same rows (NULLs and an empty "
-            f"subquery included): {written} becomes NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a {operator} c) "
+            f"would go stale. Remove any NOT applied to another NOT around it (the server misreads that even in "
+            f"the live view), then write the condition with NOT EXISTS, which keeps the same rows (NULLs and an empty "
+            f"subquery included):{written} becomes NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a {operator} c) "
             f"{kept}). Qualify every column of a, and give t an alias a does not use. A subquery with an aggregate, "
             f"GROUP BY, HAVING, DISTINCT, LIMIT or UNION goes into a derived table, its column named c: NOT EXISTS "
             f"(SELECT 1 FROM (<subquery>) AS q WHERE (a {operator} q.c) {kept}).{no_remedy}"
