@@ -39,7 +39,7 @@ import unittest
 import uuid
 import warnings
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 from unittest import mock
 from urllib.parse import urlparse
 
@@ -50,7 +50,6 @@ from matview import binding
 from matview.binding import BindFailure, BoundView, CannotBind, RegistrationSession
 from matview.binding import _mysql as binding_mysql
 from matview.dialects.base import DialectBaseMixin
-from matview.native_functions import probe_result_types
 from matview_sync import Dialect, UnsupportedMaterializedViewError, generate_materialized_view
 
 REPORT_ENV = "MATVIEW_BINDING_REPORT"
@@ -278,13 +277,29 @@ class MySQLHarness(Harness):
         rows = [(str(a), str(b), None if c is None else str(c)) for a, b, c in cur.fetchall()]
         return [r for r in rows if only is None or r[0] in only]
 
+    # MySQL/MariaDB wire codes of the integer types: a read of a view can
+    # return another integer type than its catalog lists (BIGINT for integer
+    # arithmetic and literals, MAX over a CTE column).
+    _WIRE_INTEGERS = {1: "tinyint", 2: "smallint", 9: "mediumint", 3: "int", 8: "bigint", 13: "year"}
+
     def live_view_outputs(self, select: str) -> List[Tuple[str, str, Optional[str]]]:
+        """The live view's columns: names and collations from its catalog,
+        integer types as a read of it returns them."""
         c = self.connect()
         name = f"m1live_{uuid.uuid4().hex[:8]}"
         try:
             cur = c.cursor()
             cur.execute(f"CREATE VIEW {name} AS {select}")
-            return self._columns(cur, name)
+            rows = self._columns(cur, name)
+            cur.execute(f"SELECT * FROM {name} LIMIT 0")
+            out = []
+            for (col, ty, coll), desc, field in zip(rows, cur.description, cur._result.fields):
+                read = self._WIRE_INTEGERS.get(desc[1])
+                if read is not None and ty.split("(")[0].split()[0] in (*self._WIRE_INTEGERS.values(), "bit") \
+                        and ty.split("(")[0].split()[0] != read:
+                    ty = f"{read} unsigned" if read != "year" and field.flags & 32 else read
+                out.append((col, ty, coll))
+            return out
         finally:
             c.cursor().execute(f"DROP VIEW IF EXISTS {name}")
             c.close()
@@ -786,27 +801,69 @@ class PostgresOutputAndDependencyTests(unittest.TestCase):
         ):
             self.h.run(self.admin, stmt.format(s=self.s))
 
-    def test_output_types_are_those_of_the_registration_probe(self) -> None:
-        select = f"SELECT a, b, c, d, e, id FROM {self.s}.ty, {self.s}.t"
+    def test_registration_stores_the_bound_types(self) -> None:
+        """Domains unwrapped to their base type, type modifiers and
+        collations kept: the registered view reads back with exactly the
+        engine's types (the catalog of the live view is the oracle, domains
+        aside: a NOT NULL domain would reject the NULLs an outer join gives)."""
+        from matview_sync import MaterializedViewManager
+
+        select = f"SELECT t.id, a, b, c, d, e FROM {self.s}.t JOIN {self.s}.ty ON ty.a = t.id"
         b = _bind(self.h, select)
         assert isinstance(b, BoundView), b
-        self.assertEqual(
-            [(o.native_type, o.collation) for o in b.outputs],
-            [("integer", None), ("text", '"C"'), ("numeric(6,2)", None), ("text", f"{self.s}.own"),
-             ("text", "default"), ("integer", None)])
-        rendered = {o.name: o.native_type + (f" COLLATE {o.collation}" if o.collation not in (None, "default") else "")
-                    for o in b.outputs}
-        self.assertEqual(rendered, probe_result_types(self.admin, Dialect.POSTGRES, select))
+        native = [("id", "integer", None), ("a", "integer", None), ("b", "text", '"C"'),
+                  ("c", "numeric(6,2)", None), ("d", "text", f"{self.s}.own"), ("e", "text", "default")]
+        self.assertEqual([(o.name, o.native_type, o.collation) for o in b.outputs], native)
+        live = self.h.live_view_outputs(select)
+        self.assertEqual([r for r in live if r[0] not in ("a", "b")], [r for r in native if r[0] not in ("a", "b")])
+        mv = f"m2_{uuid.uuid4().hex[:6]}"
+        cur = self.admin.cursor()
+        cur.execute(f"SET search_path TO {self.s}")  # the manager reads the tables of its search_path
+        self.admin.autocommit = False
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                MaterializedViewManager(self.admin).register_view(
+                    f"CREATE VIEW {mv} AS {select.replace(self.s + '.', '')}"
+                )
+            cur.execute("SET LOCAL search_path TO DEFAULT")  # names read back qualified, as bound
+            self.assertEqual(self.h._attrs(cur, f"{self.s}.{mv}"), native)
+        finally:
+            self.admin.rollback()
+            self.admin.autocommit = True
+            cur.execute("RESET search_path")
 
-    def test_pseudo_type_columns_are_refused_like_the_probe_does(self) -> None:
+    def test_a_caller_time_zone_and_date_style_do_not_look_like_another_server(self) -> None:
+        """The server identity is compared independent of the caller's
+        TimeZone and DateStyle (they format the server start time)."""
+        c = self.h.caller()
+        try:
+            cur = c.cursor()
+            cur.execute("SET TimeZone = 'Asia/Tokyo'")
+            cur.execute("SET DateStyle = 'SQL, DMY'")
+            c.commit()
+            session = binding.capture_session(c)
+            cur.execute("RESET TimeZone")
+            cur.execute("RESET DateStyle")
+            c.commit()
+        finally:
+            self.h.release(c)
+        assert isinstance(session, RegistrationSession), session
+        self.assertIsInstance(_bind(self.h, f"SELECT id FROM {self.s}.t", session), BoundView)
+
+    def test_pseudo_type_columns_are_refused_with_a_remedy(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        manager = MaterializedViewManager(self.admin)
         for select in ("SELECT pg_sleep(0) AS v", f"SELECT array_agg(ROW(id, v)) AS r FROM {self.s}.t"):
             with self.subTest(select=select):
                 b = _bind(self.h, select)
                 assert isinstance(b, CannotBind), b
                 self.assertEqual(b.reason, BindFailure.UNSTORABLE_TYPE, b.detail)
                 self.assertIn("TEXT", b.detail)
-                with self.assertRaises(UnsupportedMaterializedViewError):
-                    probe_result_types(self.admin, Dialect.POSTGRES, select)
+        # (pg_sleep is refused earlier, as VOLATILE)
+        with self.assertRaisesRegex(UnsupportedMaterializedViewError, r"unstorable_type.*Remedy: cast"):
+            manager.register_view(f"CREATE VIEW {self.s}.m2_pseudo AS SELECT array_agg(ROW(id, v)) AS r FROM {self.s}.t")
         self.assertEqual(self.h.leftovers(), [])
 
     def test_unreported_reads_mark_the_dependencies_incomplete(self) -> None:
@@ -1024,7 +1081,6 @@ _JOIN_SPELLINGS = [
 
 
 def _fuzz_queries(h: Harness, count: int) -> List[str]:
-    from matview_sync import Dialect
     from test_query_ast_fuzzer import ColumnInfo, SchemaAwareSelectFuzzer
 
     cols = {
@@ -1101,7 +1157,6 @@ _MODEL_OPT_INS = ["FLOAT_REASSOCIATION_ALLOWED", "ORDER_SENSITIVE_AGGREGATE_NO_R
 
 def shadow_corpus(h: Harness) -> List[Tuple[str, str]]:
     """(corpus/label, SELECT) for the shadow comparison."""
-    from matview_sync import Dialect
     from test_native_result_types import _views
 
     out: List[Tuple[str, str]] = []
@@ -1326,19 +1381,31 @@ _MYSQL_TYPE_VIEWS = (
     "SELECT id, UPPER(v) AS r FROM m1_rt",
     "SELECT id, s + s AS r FROM m1_rt",
 )
-# What the model stores for the last column of each; the native types vary with
-# the server's version and character set.
-_MYSQL_STORED_TYPES = {
-    "mysql": ("decimal(65,0)", "varchar(191)", "bigint"),
-    "mariadb": ("decimal(65,0)", "varchar(191)", "int(11)"),
-}
 
 
-def _model_and_native_types(h: Harness, select: str) -> Tuple[List[str], List[str]]:
+def _stored_and_native_types(h: Harness, select: str) -> Tuple[List[str], List[str]]:
+    """(types of the registered materialized view as users read it, bound
+    types of the definition)."""
+    from matview_sync import MaterializedViewManager
+
     b = _bind(h, select)
     assert isinstance(b, BoundView), b
-    plan, _ = _model(h, f"m1kd_{uuid.uuid4().hex[:6]}", select)
-    return [t for _, t, _ in h.reader_outputs(plan)], [o.native_type for o in b.outputs]
+    mv = f"m2kd_{uuid.uuid4().hex[:6]}"
+    conn = h.caller()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager = MaterializedViewManager(conn)
+            manager.register_view(f"CREATE VIEW {mv} AS {select}", ignore_limitations=True,
+                                  accept_limitations=_MODEL_OPT_INS)
+        cur = conn.cursor()
+        stored = h._attrs(cur, mv) if isinstance(h, PostgresHarness) else cast(MySQLHarness, h)._columns(cur, mv)
+        conn.commit()
+        manager.drop_view(mv)
+        conn.commit()
+    finally:
+        h.release(conn)
+    return [t for _, t, _ in stored], [o.native_type for o in b.outputs]
 
 
 class KnownModelDefects(unittest.TestCase):
@@ -1384,21 +1451,21 @@ class KnownModelDefects(unittest.TestCase):
                 self.assertEqual((mv[1], live[1]), ([(1, 1)], [(1, 42)]))
 
     @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
-    def test_postgres_cast_loses_its_type_modifier(self) -> None:
+    def test_postgres_cast_keeps_its_type_modifier(self) -> None:
+        """Fixed by M2 (stored types from the bound view)."""
         self.assertEqual(
-            _model_and_native_types(_native("postgres")[0], "SELECT id, amount::numeric(6,1) AS a FROM m1_ta"),
-            (["integer", "numeric"], ["integer", "numeric(6,1)"]))
+            _stored_and_native_types(_native("postgres")[0], "SELECT id, amount::numeric(6,1) AS a FROM m1_ta"),
+            (["integer", "numeric(6,1)"], ["integer", "numeric(6,1)"]))
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
-    def test_mysql_stored_types_differ_from_the_native_types(self) -> None:
+    def test_mysql_stored_types_are_the_native_types(self) -> None:
+        """Fixed by M2: SUM, string and integer expressions were widened to
+        decimal(65,s), varchar(191) and bigint."""
         h = _native("mysql", "mariadb")[0]
-        for select, expected in zip(_MYSQL_TYPE_VIEWS, _MYSQL_STORED_TYPES[h.engine]):
+        for select in _MYSQL_TYPE_VIEWS:
             with self.subTest(select=select):
-                stored, bound = _model_and_native_types(h, select)
-                live = h.live_view_outputs(select)[-1][1]
-                self.assertEqual((stored[-1], bound[-1]), (expected, live))
-                self.assertNotEqual(stored[-1], live)
-
+                stored, bound = _stored_and_native_types(h, select)
+                self.assertEqual((stored, bound), ([t for _, t, _ in h.live_view_outputs(select)],) * 2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

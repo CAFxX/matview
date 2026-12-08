@@ -263,6 +263,82 @@ def _leftover_caveats(cur: Any, schema: str, now: int) -> Tuple[str, ...]:
     return (f"views left in {schema} by an interrupted bind (check and drop them by hand): {listed}{more}",)
 
 
+def relation_outputs(cur: Any, schema: str, name: str) -> Tuple[OutputColumn, ...]:
+    """The columns of a table or view, as the bound view's outputs are read."""
+    return tuple(
+        OutputColumn(name=_text(n), native_type=_text(t), collation=None if c is None else _text(c),
+                     nullable=_text(nl) == "YES")
+        for n, t, c, nl in _rows(
+            cur,
+            "SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION",
+            (schema, name),
+        )
+    )
+
+
+# MySQL/MariaDB wire type codes of the integer types (and YEAR), and the
+# catalog spelling of each.
+_INTEGER_FIELD_TYPES = {1: "tinyint", 2: "smallint", 9: "mediumint", 3: "int", 8: "bigint", 13: "year"}
+_INTEGER_COLUMN_TYPES = frozenset(_INTEGER_FIELD_TYPES.values()) | {"bit"}
+_UNSIGNED_FLAG = 32
+_FIELD_TYPE_NEWDECIMAL = 246
+
+
+def _executed_integer_types(
+    cur: Any, schema: str, view_name: str, outputs: Tuple[OutputColumn, ...]
+) -> Union[Tuple[OutputColumn, ...], CannotBind]:
+    """``outputs`` with the integer type a read of the view returns where the
+    catalog lists another integer, BIT or YEAR type: MySQL lists the base
+    column's type for MAX over a CTE column (a read returns BIGINT, BIT values
+    as numbers) and for expressions of a GROUP BY key (a read returns INT
+    where the catalog says BIGINT or YEAR), and DECIMALs of window and nested
+    aggregates with another scale. A read of the view is its result, so its
+    type wins."""
+    try:
+        cur.execute(f"SELECT * FROM {_quote(schema)}.{_quote(view_name)} LIMIT 0")
+    except Exception as exc:  # the server's own error, classified below
+        if _classify(exc) != BindFailure.REJECTED:
+            raise
+        # MySQL prints some definitions so that the stored view cannot be
+        # read back (`! x IN (...)`): no read of such a view exists to
+        # differ from, so the catalog's types stand.
+        return outputs
+    description = cur.description or ()
+    fields = getattr(getattr(cur, "_result", None), "fields", None)
+    cur.fetchall()
+    if len(description) != len(outputs):
+        return CannotBind(BindFailure.CATALOG_INCOMPLETE, "a read of the view returns other columns than its catalog")
+    typed = list(outputs)
+    for i, (out, desc) in enumerate(zip(outputs, description)):
+        words = out.native_type.lower().split()
+        family = words[0].split("(")[0]
+        if desc[1] == _FIELD_TYPE_NEWDECIMAL and family == "decimal" and fields is not None:
+            # The wire length counts the sign and the decimal point.
+            unsigned = bool(fields[i].flags & _UNSIGNED_FLAG)
+            scale = int(fields[i].scale)
+            precision = int(fields[i].length) - (1 if scale else 0) - (0 if unsigned else 1)
+            spelled = f"decimal({precision},{scale})" + (" unsigned" if unsigned else "")
+            if spelled != out.native_type.lower():
+                typed[i] = OutputColumn(name=out.name, native_type=spelled, collation=None, nullable=out.nullable)
+            continue
+        executed = _INTEGER_FIELD_TYPES.get(desc[1])
+        if executed is None or family not in _INTEGER_COLUMN_TYPES or executed == family:
+            continue
+        if fields is None:
+            return CannotBind(
+                BindFailure.CATALOG_INCOMPLETE,
+                f"column {out.name} reads as {executed.upper()} where the catalog lists {out.native_type}, and the "
+                "driver does not report whether it is unsigned",
+            )
+        unsigned = executed != "year" and bool(fields[i].flags & _UNSIGNED_FLAG)
+        typed[i] = OutputColumn(
+            name=out.name, native_type=f"{executed} unsigned" if unsigned else executed, collation=None,
+            nullable=out.nullable,
+        )
+    return tuple(typed)
+
+
 def _read_back(
     cur: Any, session: RegistrationSession, view_name: str, leftovers: Tuple[str, ...]
 ) -> Union[BoundView, CannotBind]:
@@ -273,18 +349,13 @@ def _read_back(
     if not rows or not rows[0][0]:
         return CannotBind(BindFailure.PRIVILEGE, "information_schema.VIEWS does not show the bind view's definition")
     canonical = _text(rows[0][0])
-    outputs = tuple(
-        OutputColumn(name=_text(n), native_type=_text(t), collation=None if c is None else _text(c),
-                     nullable=_text(nl) == "YES")
-        for n, t, c, nl in _rows(
-            cur,
-            "SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION",
-            (schema, view_name),
-        )
-    )
+    outputs = relation_outputs(cur, schema, view_name)
     if not outputs:
         return CannotBind(BindFailure.CATALOG_INCOMPLETE, "information_schema.COLUMNS lists no column of the view")
+    executed = _executed_integer_types(cur, schema, view_name, outputs)
+    if isinstance(executed, CannotBind):
+        return executed
+    outputs = executed
     walked = _walk(cur, session, view_name, canonical)
     if isinstance(walked, CannotBind):
         return walked

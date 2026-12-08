@@ -515,9 +515,10 @@ class TestSqlAlchemyConnectivityAndIntrospection(unittest.TestCase):
                     "ba_b", "bo_b", "bx_b",
                     "ba_bf", "bo_bf", "bx_bf",
                     "ba_co_bf", "ba_expr_bf",
+                    # BIT_AND exists only for bit: a varbit argument gives bit (1560)
+                    "ba_vb",
                 ):
                     self.assertEqual(mv_oids[col], live_oids[col], (col, mv_oids[col], live_oids[col]))
-                self.assertEqual(mv_oids["ba_vb"], 1562)
                 self.assertTrue(mgr.drop_view("bit summary"))
             finally:
                 try:

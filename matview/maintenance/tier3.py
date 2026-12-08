@@ -23,6 +23,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..name_binding import pg_dollar_quote
+from ..native_functions import query_has_unmodelled_call
 from ..logical_ir import (
     ColumnDef,
     IncrementalBackfillSpec,
@@ -173,8 +174,9 @@ class Tier3Mixin(MixinHost):
                 if m_ctx.primary_schema:
                     for fb_it in expanded_bs[0].select_items:
                         user_columns.append(fb_it.alias)
-                        dt = m_ctx.primary_schema.columns[fb_it.alias].data_type
-                        if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and fb_it.alias.lower() in indexed_cols_lower:
+                        bound_t = self._bound_output_type(fb_it.alias)
+                        dt = bound_t or m_ctx.primary_schema.columns[fb_it.alias].data_type
+                        if self.dialect == Dialect.MYSQL and not bound_t and dt.upper() == "TEXT" and fb_it.alias.lower() in indexed_cols_lower:
                             dt = "VARCHAR(255)"
                         col_types_by_pos.append(dt)
                         col_defs_sql.append(f"{self._q(fb_it.alias)} {dt}")
@@ -186,16 +188,18 @@ class Tier3Mixin(MixinHost):
                         for c_def in t_schema.columns.values():
                             if c_def.name not in user_columns:
                                 user_columns.append(c_def.name)
-                                dt = "BLOB" if self.dialect == Dialect.SQLITE else self._normalize_dialect_type(c_def.data_type)
-                                if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and c_def.name.lower() in indexed_cols_lower:
+                                bound_t = self._bound_output_type(c_def.name)
+                                dt = "BLOB" if self.dialect == Dialect.SQLITE else bound_t or self._normalize_dialect_type(c_def.data_type)
+                                if self.dialect == Dialect.MYSQL and not bound_t and dt.upper() == "TEXT" and c_def.name.lower() in indexed_cols_lower:
                                     dt = "VARCHAR(255)"
                                 col_types_by_pos.append(dt)
                                 col_defs_sql.append(f"{self._q(c_def.name)} {dt}")
                 if not user_columns and self.primary_schema:
                     for c_def in self.primary_schema.columns.values():
                         user_columns.append(c_def.name)
-                        dt = "BLOB" if self.dialect == Dialect.SQLITE else self._normalize_dialect_type(c_def.data_type)
-                        if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and c_def.name.lower() in indexed_cols_lower:
+                        bound_t = self._bound_output_type(c_def.name)
+                        dt = "BLOB" if self.dialect == Dialect.SQLITE else bound_t or self._normalize_dialect_type(c_def.data_type)
+                        if self.dialect == Dialect.MYSQL and not bound_t and dt.upper() == "TEXT" and c_def.name.lower() in indexed_cols_lower:
                             dt = "VARCHAR(255)"
                         col_types_by_pos.append(dt)
                         col_defs_sql.append(f"{self._q(c_def.name)} {dt}")
@@ -207,7 +211,12 @@ class Tier3Mixin(MixinHost):
             # arm) takes the types the server reports for the set operation's output.
             setop_col_types: Optional[List[str]] = self._server_result_column_types()
             parsed = None
-            if setop_col_types is None:
+            # The branch typing also refuses arm conversions that the
+            # incremental casts cannot reproduce (a REAL pair holding an exact
+            # arm), whatever types are stored. It cannot type a call sqlglot
+            # does not model (only the engine can); such a view keeps the
+            # engine's types alone, as before the binder stored them.
+            if setop_col_types is None or not query_has_unmodelled_call(self.view, self.dialect):
                 try:
                     parsed = _parse_and_expand_setop_branches()
                 except UnsupportedMaterializedViewError:
@@ -217,7 +226,7 @@ class Tier3Mixin(MixinHost):
             if parsed is not None and len(parsed[0][0].select_items) == len(self.view.select_items):
                 parsed_bs, parsed_tree = parsed
                 m_ctx = self._union_all_common_ctx(parsed_bs, parsed_tree)
-                if m_ctx.primary_schema:
+                if setop_col_types is None and m_ctx.primary_schema:
                     setop_col_types = [
                         m_ctx.primary_schema.columns[fb_it.alias].data_type
                         for fb_it in parsed_bs[0].select_items
@@ -234,7 +243,7 @@ class Tier3Mixin(MixinHost):
                     col_type = setop_col_types[col_i]
                 else:
                     col_type = self._infer_expr_storage_type(item)
-                if self.dialect == Dialect.MYSQL and col_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
+                if self.dialect == Dialect.MYSQL and not self._bound_output_type(item.alias) and col_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
                     col_type = "VARCHAR(255)"
                 col_types_by_pos.append(col_type)
                 col_defs_sql.append(f"{self._q(item.alias)} {col_type}")

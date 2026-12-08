@@ -336,8 +336,8 @@ class Tier1ZSetMixin(MixinHost):
                 dt = "BLOB"
             else:
                 mc = merged_cols.get(it.alias)
-                dt = mc.data_type if mc is not None else self._infer_expr_storage_type(it)
-            if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and it.alias.lower() in indexed_cols_lower:
+                dt = self._bound_output_type(it.alias) or (mc.data_type if mc is not None else self._infer_expr_storage_type(it))
+            if self.dialect == Dialect.MYSQL and not self._bound_output_type(it.alias) and dt.upper() == "TEXT" and it.alias.lower() in indexed_cols_lower:
                 dt = "VARCHAR(255)"
             merged_col_types.append(dt)
             col_defs_sql.append(f"{self._q(it.alias)} {dt}")

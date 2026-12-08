@@ -432,12 +432,13 @@ class Tier1JoinMixin(MixinHost):
                     dt = "BLOB" + self._sqlite_key_collate_suffix(item.raw_expr)
                 else:
                     c_def = self._lookup_col_def(self._qualify_join_expr(item.raw_expr)) or self._lookup_col_def(item.raw_expr)
-                    dt = (
+                    bound_t = self._bound_output_type(item.alias)
+                    dt = bound_t or (
                         self._normalize_dialect_type(c_def.data_type)
                         if c_def
                         else self._infer_expr_storage_type(item)
                     )
-                    if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
+                    if self.dialect == Dialect.MYSQL and not bound_t and dt.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
                         dt = "VARCHAR(255)"
                 if self.dialect == Dialect.MYSQL:
                     dt = dt + self._key_col_collate_suffix(item.raw_expr, dt)
@@ -445,7 +446,7 @@ class Tier1JoinMixin(MixinHost):
                 col_defs_sql.append(f"{self._q(item.alias)} {dt}{nn}")
             else:
                 storage_type = self._infer_expr_storage_type(item)
-                if self.dialect == Dialect.MYSQL and storage_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
+                if self.dialect == Dialect.MYSQL and not self._bound_output_type(item.alias) and storage_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
                     storage_type = "VARCHAR(255)"
                 if item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL):
                     col_defs_sql.append(f"{self._q(item.alias)} {storage_type} NOT NULL DEFAULT 0")

@@ -809,7 +809,7 @@ class Tier1SingleMixin(MixinHost):
         if mode == "union_all_agg" and self.dialect == Dialect.POSTGRES:
             # Statement-level maintenance decides once over the UNION ALL
             # column (orig_work_items), so a per-branch type cannot disagree.
-            return self._is_order_sensitive_aggregate(item)
+            return self._is_order_sensitive_aggregate(item) or self._pg_union_sum_scale_may_vary(item)
         if mode != "single":
             return False
         return self._is_order_sensitive_aggregate(item, recomputed_anyway=True)
@@ -850,6 +850,30 @@ class Tier1SingleMixin(MixinHost):
             # folded; anything else, including expressions of unknown type, is
             # treated as approximate.
             return not exact_arg
+        return False
+
+    def _pg_union_sum_scale_may_vary(self, item: SelectItem) -> bool:
+        """A PostgreSQL SUM over a UNION ALL column that is not an integer
+        column in every branch: numeric addition keeps the larger display
+        scale, so a fold remembers the scale of removed rows (a NUMERIC(10,2)
+        branch's 7.00 deleted from 7.00 + 15 leaves 15.00; the view returns
+        15). Only all-integer branches fold."""
+        if item.agg_func != AggFunc.SUM or not _is_simple_column_expr(item.arg_expr or "", dialect=self.dialect):
+            return False
+        parts = _split_top_level((item.arg_expr or "").strip(), ".", dialect=self.dialect)
+        name = _unquote_ident(parts[-1], dialect=self.dialect).lower()
+        branches = self._union_all_branch_specs
+        aliases = [it.alias.lower() for it in branches[0].select_items]
+        if name not in aliases:
+            return True
+        pos = aliases.index(name)
+        for bs in branches:
+            b_it = bs.select_items[pos]
+            c_def = self._schemas_lower[bs.base_table.lower()].columns.get(b_it.source_col or "")
+            if c_def is None or not DialectBaseMixin._PG_INTEGER_TYPE_RE.fullmatch(
+                re.sub(r"\s+", " ", c_def.data_type.strip().upper())
+            ):
+                return True
         return False
 
     def _pg_numeric_scale_is_fixed(self, expr: str) -> bool:
@@ -1480,12 +1504,13 @@ class Tier1SingleMixin(MixinHost):
                     dt = "BLOB" + self._sqlite_key_collate_suffix(item.raw_expr)
                 else:
                     c_def = self._lookup_col_def(item.raw_expr)
-                    dt = (
+                    bound_t = self._bound_output_type(item.alias)
+                    dt = bound_t or (
                         self._normalize_dialect_type(c_def.data_type)
                         if c_def
                         else self._infer_expr_storage_type(item)
                     )
-                    if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
+                    if self.dialect == Dialect.MYSQL and not bound_t and dt.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
                         dt = "VARCHAR(255)"
                 if self.dialect == Dialect.MYSQL:
                     dt = dt + self._key_col_collate_suffix(item.raw_expr, dt)
@@ -1497,7 +1522,7 @@ class Tier1SingleMixin(MixinHost):
                 continue
             else:
                 storage_type = self._infer_expr_storage_type(item)
-                if self.dialect == Dialect.MYSQL and storage_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
+                if self.dialect == Dialect.MYSQL and not self._bound_output_type(item.alias) and storage_type.upper() == "TEXT" and item.alias.lower() in indexed_cols_lower:
                     storage_type = "VARCHAR(255)"
                 if item.agg_func in (AggFunc.COUNT_STAR, AggFunc.COUNT_COL):
                     col_defs_sql.append(f"{self._q(item.alias)} {storage_type} NOT NULL DEFAULT 0")
@@ -1747,6 +1772,14 @@ class Tier1SingleMixin(MixinHost):
                 derived = self._avg_from_sum_count_sql(item, q_sum, q_cnt)
                 derived_avg_reader_map[item.alias.lower()] = (
                     f"(CASE WHEN {q_cnt} = 0 THEN NULL ELSE {derived} END)"
+                )
+            bound_t = self._bound_output_type(item.alias)
+            if bound_t and bound_t.lower().startswith(("decimal", "numeric")):
+                # The division's own precision can exceed the engine's AVG
+                # result type; the value has the same scale and fits the
+                # engine's type (the engine returns it in that type).
+                derived_avg_reader_map[item.alias.lower()] = (
+                    f"CAST({derived_avg_reader_map[item.alias.lower()]} AS {bound_t})"
                 )
 
         # SQLite SUM columns hold the RAISE marker where the original view

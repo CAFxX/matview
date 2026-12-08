@@ -2393,6 +2393,12 @@ class TranspiledConnectionAdapter:
         self._skip_triggers: int = 0
         self._reset_sqlite()
 
+    @property
+    def dbapi_connection(self) -> Optional[sqlite3.Connection]:
+        """The SQLite connection this emulation runs on: matview treats a
+        SQLite driver under a server dialect as an emulation (no binding)."""
+        return self._sq_conn
+
     def _reset_sqlite(self) -> None:
         if self._sq_conn is not None:
             try:
@@ -3653,34 +3659,7 @@ def _compile_plan_for_test(
         return plan, True, tuple(sorted(relaxed_codes))
 
 
-def _is_expected_fuzz_refusal(
-    refusal: UnsupportedMaterializedViewError,
-    view_name: str,
-    refused_items: Optional[Sequence[str]],
-    engine_version: Any,
-) -> bool:
-    """True only for the one known false refusal the fuzzer tolerates (TODO.md).
 
-    MySQL cannot type a set-operation derived table's column that is an expression
-    in a branch. ``refused_items`` is what the generator declared for a view it
-    built that way (None for every other view). The default compile must have
-    refused with FLOAT_PLAN_DEPENDENT_REFUSED, and the opted-in compile must
-    refuse for exactly those items and that reason: anything else fails the run.
-    """
-    if refused_items is None or not engine_version.is_mysql:
-        return False
-    default_diagnostic = getattr(refusal.__context__, "diagnostic", None)
-    reasons = "; ".join(
-        f"{item}: column v of a set-operation derived table is an expression in a branch"
-        for item in refused_items
-    )
-    message = str(refusal)
-    return (
-        type(refusal) is UnsupportedMaterializedViewError
-        and getattr(default_diagnostic, "code", None) == "FLOAT_PLAN_DEPENDENT_REFUSED"
-        and message.startswith(f"View '{view_name}' needs the full refresh (floating-point aggregates)")
-        and f"cannot be proven from declared base-table columns for: {reasons}. " in message
-    )
 
 
 # Views installed together on one live MySQL/MariaDB database (run_batch and
@@ -3899,7 +3878,6 @@ class MVTestRunner:
         self.supported_plans: int = 0
         self.limitation_override_plans: int = 0
         self.sqlean_statistics_refusals: int = 0
-        self.expected_fuzz_refusals: int = 0
         self.pg_dsn: Optional[str] = os.environ.get("POSTGRES_DSN")
         self.mysql_dsn: Optional[str] = os.environ.get("MYSQL_DSN")
         self.sqlite_compat_engine: Optional[str] = os.environ.get("SQLITE_COMPAT_ENGINE")
@@ -4054,7 +4032,6 @@ class MVTestRunner:
         incremental_backfill: bool = False,
         batch_size: int = 1000,
         sqlite_strict_backing: bool = False,
-        expected_refusals: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> None:
         eff_dialect = dialect if dialect is not None else self.default_dialect
         if self.skips_emulated(eff_dialect, suite_name):
@@ -4079,7 +4056,6 @@ class MVTestRunner:
         )
         suite_supported = 0
         suite_overrides = 0
-        suite_refused = 0
         try:
             for i in range(0, len(views), chunk_size):
                 chunk = views[i : i + chunk_size]
@@ -4100,7 +4076,11 @@ class MVTestRunner:
                 batch_overrides = 0
                 for v_idx, (v_name, v_ddl) in enumerate(chunk):
                     eff_v_ddl = _adapt_view_ddl_for_dialect(v_ddl, eff_dialect)
-                    schema_source: Any = conn if (v_idx % 2 == 1) else eff_schema
+                    # Live servers: the connection, so the engine types the
+                    # stored columns as at registration. Otherwise alternate the
+                    # connection and the schema text (offline typing).
+                    live_server = engine_label.startswith("LIVE ") and eff_dialect != Dialect.SQLITE
+                    schema_source: Any = conn if (live_server or v_idx % 2 == 1) else eff_schema
                     try:
                         plan, used_override, limitation_codes = _compile_plan_for_test(
                             schema_source,
@@ -4112,16 +4092,6 @@ class MVTestRunner:
                             **({"sqlite_strict_backing": True} if sqlite_strict_backing else {}),
                         )
                     except UnsupportedMaterializedViewError as refusal:
-                        if _is_expected_fuzz_refusal(
-                            refusal, v_name, (expected_refusals or {}).get(v_name), engine_version
-                        ):
-                            self.expected_fuzz_refusals += 1
-                            suite_refused += 1
-                            print(
-                                f"  [EXPECTED REFUSAL] {v_name} [{engine_label}]: FLOAT_PLAN_DEPENDENT_REFUSED, "
-                                f"set-operation expression branch (false refusal, TODO.md)"
-                            )
-                            continue
                         if not (engine_version.sqlite_nonstandard_statistics and _STATISTICAL_CALL_RE.search(eff_v_ddl)):
                             raise
                         # The connection's own VAR_*/STDDEV_* (sqlean's stats) differ from
@@ -4182,9 +4152,9 @@ class MVTestRunner:
         finally:
             close_fn()
         print(
-            f"  [PASS] {suite_name} [{engine_label}]: {len(views) - suite_refused} views x {len(mutations) + 1} states = "
-            f"{(len(views) - suite_refused) * (len(mutations) + 1)} assertions "
-            f"(supported={suite_supported}, best_effort_override={suite_overrides}, expected_refusals={suite_refused})"
+            f"  [PASS] {suite_name} [{engine_label}]: {len(views)} views x {len(mutations) + 1} states = "
+            f"{len(views) * (len(mutations) + 1)} assertions "
+            f"(supported={suite_supported}, best_effort_override={suite_overrides})"
         )
 
 
@@ -6100,44 +6070,6 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertGreaterEqual(local_runner.total_views + local_runner.sqlean_statistics_refusals, 72)
 
     @engine_independent
-    def test_09b_fuzzer_tolerates_only_the_known_mysql_false_refusal(self) -> None:
-        fuzzer = DifferentialSQLFuzzer(seed=20261106)
-        schema, views, seed_sqls, _ = fuzzer.generate_scenario(1, Dialect.MYSQL)
-        # A server reports its string columns with a collation, which is what
-        # sends this view to the full refresh (and to the false refusal).
-        schema = schema.replace("TEXT", "VARCHAR(191) COLLATE utf8mb4_unicode_ci")
-        (name, items), = fuzzer.mysql_false_refusals.items()
-        ddl = dict(views)[name]
-        mysql = parse_engine_version(Dialect.MYSQL)
-
-        def refusal_of(view_ddl: str) -> UnsupportedMaterializedViewError:
-            with self.assertRaises(UnsupportedMaterializedViewError) as raised:
-                _compile_plan_for_test(schema, view_ddl, dialect=Dialect.MYSQL, engine_version=mysql)
-            return raised.exception
-
-        known = refusal_of(ddl)
-        self.assertTrue(_is_expected_fuzz_refusal(known, name, items, mysql))
-        # Same refusal, but not a declared view / other reason list / other engine.
-        mariadb = parse_engine_version(Dialect.MYSQL, "11.4.2-MariaDB")
-        self.assertTrue(mariadb.is_mariadb)
-        self.assertFalse(_is_expected_fuzz_refusal(known, name, None, mysql))
-        self.assertFalse(_is_expected_fuzz_refusal(known, name, items[:1], mysql))
-        self.assertFalse(_is_expected_fuzz_refusal(known, name, items, mariadb))
-        # Another float refusal under the declared name still fails the run:
-        # allowing "any float refusal" would be caught here.
-        other_ddl = ddl.replace("FROM u GROUP BY k", "FROM (SELECT k, SUM(v) AS v FROM u GROUP BY k) d GROUP BY k")
-        self.assertNotEqual(other_ddl, ddl)
-        self.assertFalse(_is_expected_fuzz_refusal(refusal_of(other_ddl), name, items, mysql))
-
-        runner = MVTestRunner()
-        if runner.mysql_dsn:
-            return  # the batches below exercise the offline (emulated MySQL) wiring
-        batch = dict(dialect=Dialect.MYSQL, expected_refusals=fuzzer.mysql_false_refusals)
-        runner.run_batch("ExpectedRefusal", schema, [(name, ddl)], seed_sqls, [], **batch)
-        self.assertEqual((runner.expected_fuzz_refusals, runner.total_views), (1, 0))
-        with self.assertRaises(UnsupportedMaterializedViewError):
-            runner.run_batch("OtherRefusal", schema, [(name, other_ddl)], seed_sqls, [], **batch)
-
     def test_10_fuzz_regression_corpus_invariants(self) -> None:
         """
         Verifies the structural invariants of every entry in the fuzzing regression corpus:
@@ -8823,9 +8755,6 @@ class DifferentialSQLFuzzer:
             raise ValueError("strict source tables exist only on SQLite")
         rng = random.Random((self.seed * 1000003) ^ (scenario_idx * 104729))
         p = f"fz{scenario_idx}"
-        # Views of the last generated scenario that MySQL is known to refuse
-        # falsely: name -> the items its refusal lists.
-        self.mysql_false_refusals: Dict[str, Tuple[str, ...]] = {}
 
         root_names = ["sectors", "regions", "hubs", "zones", "divisions"]
         dim_names = ["orgs", "customers", "accounts", "merchants", "tenants"]
@@ -8957,7 +8886,7 @@ class DifferentialSQLFuzzer:
         seen_sqls = set()
         v_idx_holder = [0]
 
-        def add_v(tag: str, select_sql: str, mysql_refused_items: Tuple[str, ...] = ()) -> None:
+        def add_v(tag: str, select_sql: str) -> None:
             if len(views) >= views_count:
                 return
             norm_s = select_sql.strip().lower()
@@ -8967,8 +8896,6 @@ class DifferentialSQLFuzzer:
             v_idx_holder[0] += 1
             vn = f"{p}_v{v_idx_holder[0]:03d}_{tag}"
             views.append((vn, f"CREATE VIEW {vn} AS {select_sql};"))
-            if mysql_refused_items:
-                self.mysql_false_refusals[vn] = mysql_refused_items
 
         w_filters = [
             "",
@@ -9144,7 +9071,7 @@ class DifferentialSQLFuzzer:
         add_v("set_intersect", f"SELECT parent_id AS ref_k FROM {t_fact} WHERE parent_id IS NOT NULL INTERSECT SELECT id AS ref_k FROM {t_dim} WHERE quota >= 20")
         add_v("set_except", f"SELECT id AS ref_key FROM {t_dim} EXCEPT SELECT parent_id AS ref_key FROM {t_fact} WHERE parent_id IS NOT NULL")
         add_v("cte_union_agg_1", f"WITH u AS (SELECT grp_str AS k, weight_cnt AS v FROM {t_fact} WHERE flag = 1 UNION ALL SELECT COALESCE(tier, 'NONE') AS k, quota AS v FROM {t_dim}) SELECT k, COUNT(*) AS cnt, SUM(v) AS sv, AVG(v) AS av, MIN(v) AS mnv, MAX(v) AS mxv FROM u GROUP BY k")
-        add_v("cte_union_agg_2", f"WITH u AS (SELECT tag_key AS k, pts AS v FROM {t_comp1} UNION ALL SELECT alloc_code AS k, slot_no * 5 AS v FROM {t_comp2}) SELECT k, COUNT(*) AS cnt, SUM(v) AS sv, MIN(v) AS mnv, MAX(v) AS mxv FROM u GROUP BY k", mysql_refused_items=("SUM(v)", "MIN(v)", "MAX(v)", "v"))
+        add_v("cte_union_agg_2", f"WITH u AS (SELECT tag_key AS k, pts AS v FROM {t_comp1} UNION ALL SELECT alloc_code AS k, slot_no * 5 AS v FROM {t_comp2}) SELECT k, COUNT(*) AS cnt, SUM(v) AS sv, MIN(v) AS mnv, MAX(v) AS mxv FROM u GROUP BY k")
         add_v("window_rank_1", f"SELECT id, grp_str, weight_cnt, ROW_NUMBER() OVER (PARTITION BY grp_str ORDER BY weight_cnt DESC, id ASC) AS rn, SUM(weight_cnt) OVER (PARTITION BY grp_str ORDER BY id ASC) AS run_w, CASE WHEN ROW_NUMBER() OVER (PARTITION BY grp_str ORDER BY id ASC) = 1 THEN 0 ELSE LAG(weight_cnt, 1) OVER (PARTITION BY grp_str ORDER BY id ASC) END AS prev_w FROM {t_fact}")
         add_v("window_rank_2", f"SELECT id, pname, tier, quota, DENSE_RANK() OVER (PARTITION BY tier ORDER BY quota DESC, id ASC) AS drk, CASE WHEN ROW_NUMBER() OVER (PARTITION BY tier ORDER BY id DESC) = 1 THEN -1 ELSE LEAD(quota, 1) OVER (PARTITION BY tier ORDER BY id ASC) END AS next_q FROM {t_dim}")
         add_v("topn_limit_1", f"SELECT id, grp_str, weight_cnt, val_int FROM {t_fact} WHERE flag = 1 ORDER BY weight_cnt DESC, id ASC LIMIT 5 OFFSET 1")
@@ -10345,7 +10272,6 @@ def run_suite_12_differential_random_fuzzer(runner: MVTestRunner) -> None:
                 m_def,
                 dialect=runner.default_dialect,
                 sqlite_strict_backing=use_strict,
-                expected_refusals=fuzzer.mysql_false_refusals,
             )
 
             # 2. PostgreSQL dialect (statement-level maintenance, without and with incremental backfill)
@@ -10384,7 +10310,6 @@ def run_suite_12_differential_random_fuzzer(runner: MVTestRunner) -> None:
                 dialect=Dialect.MYSQL,
                 incremental_backfill=True,
                 batch_size=2,
-                expected_refusals=fuzzer.mysql_false_refusals,
             )
 
 
@@ -10417,7 +10342,6 @@ def run_suite_12_differential_random_fuzzer(runner: MVTestRunner) -> None:
                 f"Suite 12e (Variable Schema seed={s_val} sc={sc_idx})",
                 s_var, v_var, seed_var, m_var, dialect=Dialect.SQLITE,
             )
-    print(f"  [FUZZ REFUSALS] expected false refusals (TODO.md): {runner.expected_fuzz_refusals}")
 
 
 # ==============================================================================
