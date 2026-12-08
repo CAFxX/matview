@@ -23,6 +23,7 @@ from typing import Any, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
 
 import pytest
+import sqlglot
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -34,6 +35,7 @@ ENGINES = ["sqlite", *(["pg"] if os.environ.get("POSTGRES_DSN") else []),
            *(["mysql"] if os.environ.get("MYSQL_DSN") else [])]
 
 DIALECTS = {"sqlite": Dialect.SQLITE, "pg": Dialect.POSTGRES, "mysql": Dialect.MYSQL}
+SQLGLOT_DIALECTS = {"sqlite": "sqlite", "pg": "postgres", "mysql": "mysql"}
 
 
 def _connect(engine: str) -> Any:
@@ -301,6 +303,11 @@ def test_chunked_backfill_and_triggers_match_live_view(engine: str, shape: str) 
         )
         assert plan.incremental_backfill_spec is not None
         assert plan.incremental_backfill_spec.mode == _expected_mode(engine, shape)
+        page = plan.incremental_backfill_spec.offset_insert_template
+        if page is not None:
+            # Unordered pages repeat and skip rows when the plan changes between them.
+            statement = sqlglot.parse_one(page.substitute("2", "0"), read=SQLGLOT_DIALECTS[engine])
+            assert statement.expression.args.get("order") is not None
         db.assert_matches(query, "after backfill")
         db.mutate()
         db.assert_matches(query, "after DML")
