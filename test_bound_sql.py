@@ -197,14 +197,29 @@ def test_pyformat_rendering_inverts_driver_formatting(statement: Tuple[List[str]
     # escaping would silently change the user's literals.
     ("mysql.connector.connection", "'a%%b', 'c%'"),
     ("pymysql.connections", "'a%%%%b', 'c%%'"),
+    ("psycopg2.extensions", "'a%%%%b', 'c%%'"),
+    # MariaDB Connector/Python skips literals and keeps ``%%`` there.
+    ("mariadb.connections", "'a%%b', 'c%'"),
+    # pg8000 keeps ``%%`` inside literals only, other drivers are unmeasured:
+    # neither spelling is safe, so the statement is refused.
+    ("pg8000.dbapi", None),
+    ("somevendor.driver", None),
 ])
-def test_percent_escaping_follows_the_driver_of_the_connection(module: str, sent_literals: str) -> None:
+def test_percent_escaping_follows_the_driver_of_the_connection(module: str, sent_literals: Optional[str]) -> None:
     sent: List[Tuple[Any, ...]] = []
     connection = type("Connection", (), {})
     connection.__module__ = module
     cursor = types.SimpleNamespace(execute=lambda *call: sent.append(call))  # a proxy, of no driver
     manager = types.SimpleNamespace(conn=connection(), dialect=Dialect.MYSQL)
-    MaterializedViewManager._execute_param(manager, cursor, bound_sql("SELECT 'a%%b', 'c%', ", Slot.NEXT), (1,))
+    statement = bound_sql("SELECT 'a%%b', 'c%', ", Slot.NEXT)
+    if sent_literals is None:
+        with pytest.raises(ValueError, match="not known to read"):
+            MaterializedViewManager._execute_param(manager, cursor, statement, (1,))
+        # Without a percent sign there is nothing to misread.
+        MaterializedViewManager._execute_param(manager, cursor, bound_sql("SELECT ", Slot.NEXT), (1,))
+        assert sent == [("SELECT %s", (1,))]
+        return
+    MaterializedViewManager._execute_param(manager, cursor, statement, (1,))
     assert sent == [(f"SELECT {sent_literals}, %s", (1,))]
 
 

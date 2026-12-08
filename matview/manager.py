@@ -1217,13 +1217,20 @@ class MaterializedViewManager:
                 pass
 
     def _execute_param(self, cur: Any, statement: BoundSQL, params: Sequence[Any]) -> Any:
-        # mysql-connector replaces every ``%s`` by search and sends ``%%`` as is:
-        # a ``%s`` in user text makes it raise "Not enough parameters", never bind
-        # the wrong value. Asked of the connection, as cursors may be proxied.
-        searches = any(
-            type(layer).__module__.startswith("mysql.connector") for layer in dbapi_connection_layers(self.conn)
-        )
-        return statement.execute(cur, self.dialect, params, escape_percent=not searches)
+        # Asked of the connection, as cursors may be proxied.
+        packages = {
+            klass.__module__.partition(".")[0]
+            for layer in dbapi_connection_layers(self.conn)
+            for klass in type(layer).__mro__
+        }
+        escape_percent: Optional[bool] = None
+        # mysql-connector and MariaDB Connector/Python send ``%%`` as written. A
+        # ``%s`` in user text makes the former raise, never bind the wrong value.
+        if packages & {"mysql", "mariadb"}:
+            escape_percent = False
+        elif packages & {"psycopg2", "psycopg", "pymysql", "MySQLdb"}:
+            escape_percent = True
+        return statement.execute(cur, self.dialect, params, escape_percent=escape_percent)
 
     @staticmethod
     def _savepoint_create(cur: Any, name: str) -> None:

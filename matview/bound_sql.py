@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, List, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 from .engines import Dialect
 
@@ -46,11 +46,11 @@ class BoundSQL:
         raise TypeError("compose BoundSQL with bound_sql(), not with string formatting")
 
     def render(
-        self, dialect: Dialect, params: Sequence[Any] = (), *, escape_percent: bool = True
+        self, dialect: Dialect, params: Sequence[Any] = (), *, escape_percent: Optional[bool] = True
     ) -> Tuple[str, Tuple[Any, ...]]:
         """The DB-API statement and arguments that execute this with ``params``.
-        ``escape_percent`` is False for a driver that substitutes ``%s`` by
-        search and never reads ``%%`` as ``%``."""
+        ``escape_percent`` says whether the driver reads ``%%`` as ``%`` (True),
+        sends it as written (False), or is unknown (None: a ``%`` is refused)."""
         if Slot.EVERY in self.parts and not params:
             raise ValueError("an every-parameter slot needs at least one parameter")
         if dialect == Dialect.SQLITE:
@@ -69,6 +69,11 @@ class BoundSQL:
         used: List[int] = []
         for part in self.parts:
             if isinstance(part, str):
+                if escape_percent is None and "%" in part:
+                    raise ValueError(
+                        "this database driver is not known to read '%%' as '%', so a statement with parameters "
+                        "and a '%' cannot be executed safely; connect with psycopg2, psycopg, PyMySQL or mysqlclient"
+                    )
                 out.append(part.replace("%", "%%") if escape_percent else part)
                 continue
             indexes = range(len(params)) if part is Slot.EVERY else (_index(part),)
@@ -79,7 +84,7 @@ class BoundSQL:
         return "".join(out), tuple(params[i] for i in used)
 
     def execute(
-        self, cur: Any, dialect: Dialect, params: Sequence[Any] = (), *, escape_percent: bool = True
+        self, cur: Any, dialect: Dialect, params: Sequence[Any] = (), *, escape_percent: Optional[bool] = True
     ) -> Any:
         text, args = self.render(dialect, params, escape_percent=escape_percent)
         return cur.execute(text, args) if args else cur.execute(text)
