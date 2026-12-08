@@ -8,6 +8,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tupl
 
 from .dialects import DialectMixin
 from .engines import (
+    bound_cast_target,
     DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineSubdialect,
@@ -499,6 +500,5 @@ def _cast_to_bound_decimal(stage: Any, reader_exprs: Dict[str, str]) -> Dict[str
         suffix = f" AS {stage._q(alias)}"
         if not bound or not bound.lower().startswith(("decimal", "numeric")) or not expr.endswith(suffix):
             continue
-        out[alias] = f"CAST({expr[: -len(suffix)]} AS {bound}){suffix}"
+        out[alias] = f"CAST({expr[: -len(suffix)]} AS {bound_cast_target(bound)}){suffix}"
     return out
-

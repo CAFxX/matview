@@ -56,7 +56,7 @@ def owned_connector(conn: Any) -> Optional[Callable[[], Any]]:
             unix_socket=raw.unix_socket, charset=raw.charset, collation=raw.collation,
             connect_timeout=raw.connect_timeout,
         )
-        if getattr(raw, "_ssl_required", False):
+        if raw.ssl:
             kw["ssl"] = raw.ctx  # the caller's SSLContext: same verification
         return lambda: pymysql.connect(**kw)
     return None

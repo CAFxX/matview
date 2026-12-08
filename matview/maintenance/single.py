@@ -18,6 +18,7 @@ from .._host import MixinHost
 from ..dialects.base import DialectBaseMixin
 from ..dialects.pg_statement import SIGN, PgAggregateSpec, PgDeltaSource, PgStatementBracket
 from ..engines import (
+    bound_cast_target,
     AggFunc,
     Dialect,
     EngineSubdialect,
@@ -1779,7 +1780,7 @@ class Tier1SingleMixin(MixinHost):
                 # result type; the value has the same scale and fits the
                 # engine's type (the engine returns it in that type).
                 derived_avg_reader_map[item.alias.lower()] = (
-                    f"CAST({derived_avg_reader_map[item.alias.lower()]} AS {bound_t})"
+                    f"CAST({derived_avg_reader_map[item.alias.lower()]} AS {bound_cast_target(bound_t)})"
                 )
 
         # SQLite SUM columns hold the RAISE marker where the original view

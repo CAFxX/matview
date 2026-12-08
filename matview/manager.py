@@ -5722,10 +5722,13 @@ class MaterializedViewManager:
             schemas = self._pg_with_source_schemas(schemas)
         for v_spec in all_specs:
             # Classified and bound as registration does, so the plan (and its
-            # stored types) of an unchanged view compares equal.
-            v_spec = self._classify_native_functions(
-                schemas, v_spec, plain_views=plain_views, current_schema=cur_schema
-            )
+            # stored types) of an unchanged view compares equal. A
+            # hypothetical schema (schema_sql) is not the live one the engine
+            # would bind against: compiled offline.
+            if schema_sql is None:
+                v_spec = self._classify_native_functions(
+                    schemas, v_spec, plain_views=plain_views, current_schema=cur_schema
+                )
             compiled_plans.append(
                 generate_materialized_view(
                     schemas,
