@@ -1756,7 +1756,7 @@ class TestWorkflowHygiene(unittest.TestCase):
 
 
 def lint_job_errors(workflow: Dict[str, Any], requirements_dev: str) -> List[str]:
-    """Contract of the non-required ``lint`` job: parallel, pinned plain tools, not gating."""
+    """Contract of the required ``lint`` job: parallel, pinned plain tools, and gating."""
     errors: List[str] = []
     job = workflow["jobs"].get("lint")
     if job is None:
@@ -1765,10 +1765,15 @@ def lint_job_errors(workflow: Dict[str, Any], requirements_dev: str) -> List[str
         errors.append("lint must have no `needs`: it runs in parallel with the matrix")
     if "if" in job:
         errors.append("lint must run on every event (no job-level `if`)")
-    if "lint" in workflow["jobs"]["ci-success"].get("needs", []):
-        errors.append("lint must not be in `CI success` needs while it is non-required")
-    if "lint" in (workflow["jobs"]["ci-success"]["steps"][0].get("run") or ""):
-        errors.append("lint must not be listed in the CI success required_jobs")
+    gate = workflow["jobs"].get("ci-success", {})
+    if "lint" not in gate.get("needs", []):
+        errors.append("lint must be a dependency of `CI success`")
+    verdict = next((str(st.get("run", "")) for st in gate.get("steps", [])
+                    if st.get("name") == "Require every CI gate job to succeed"), "")
+    if '["classify", "docs-only", "lint"]' not in verdict:
+        errors.append("lint must be required for documentation-only PRs")
+    if '"classify", "lint", "sqlite"' not in verdict:
+        errors.append("lint must be required for regular PRs")
     if "container" in job or "services" in job:
         errors.append("lint must use plain tools, not a container image")
     env = job.get("env", {})
@@ -1820,7 +1825,12 @@ class TestLintJob(unittest.TestCase):
             return lint_job_errors(wf, self.req)
 
         self.assertTrue(mutate(lambda j, w: j.update(needs=["classify"])))
-        self.assertTrue(mutate(lambda j, w: w["jobs"]["ci-success"]["needs"].append("lint")))
+        self.assertTrue(mutate(lambda j, w: w["jobs"]["ci-success"]["needs"].remove("lint")))
+        def omit_lint_from_verdict(j, w):
+            gate = w["jobs"]["ci-success"]
+            step = next(st for st in gate["steps"] if st.get("name") == "Require every CI gate job to succeed")
+            step["run"] = step["run"].replace('"lint", ', '')
+        self.assertTrue(mutate(omit_lint_from_verdict))
         self.assertTrue(mutate(lambda j, w: j["env"].update(RUFF_VERSION="0.17")))
         self.assertTrue(mutate(lambda j, w: j["env"].update(GITLEAKS_SHA256="deadbeef")))
         self.assertTrue(mutate(lambda j, w: j.update(container="oxsecurity/megalinter:v10")))
@@ -2402,6 +2412,26 @@ class TestCiParallelRunner(unittest.TestCase):
                          "postgresql://u:p@127.0.0.1:5432/mvw_task03")
         self.assertEqual(self.cp._replace_db("mysql://root:pw@127.0.0.1:3306/matview_test", "mvw_task00"),
                          "mysql://root:pw@127.0.0.1:3306/mvw_task00")
+
+
+class TestLintIsRequiredByCISuccess(unittest.TestCase):
+    """The stable branch-protection aggregator must fail when lint fails."""
+
+    def test_lint_is_a_required_dependency_for_all_pr_gate_modes(self) -> None:
+        workflow = _parse_yaml_minimal(CI_WORKFLOW.read_text(encoding="utf-8"))
+        gate = workflow.get("jobs", {}).get("ci-success", {})
+        self.assertIn("lint", gate.get("needs", []), "CI success must wait for the lint job")
+        steps = gate.get("steps", [])
+        verdict = next(
+            (step.get("run", "") for step in steps
+             if step.get("name") == "Require every CI gate job to succeed"),
+            "",
+        )
+        self.assertTrue(verdict, "CI success must have an explicit gate-verdict step")
+        self.assertIn('["classify", "docs-only", "lint"]', verdict,
+                      "documentation-only PRs must still require lint")
+        self.assertIn('"classify", "lint", "sqlite"', verdict,
+                      "regular PRs must require lint alongside the engine matrix")
 
 
 if __name__ == "__main__":
