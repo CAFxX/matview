@@ -2169,6 +2169,36 @@ class TestMutationSharding(unittest.TestCase):
         self.assertTrue(any("unexpected" in e for e in mutation_shard_errors(
             wf("python3 mutation_testing.py some-mutant-name"))))
 
+    def test_every_curated_mutant_matches_its_source_exactly_once(self) -> None:
+        """A refactor that moves or rewrites the mutated text must fail here, in
+        the per-change gate, not only in the mutation job (which first found three
+        mutants a refactor had moved). Every problem is listed, not only the first."""
+        import dataclasses
+
+        import mutation_testing as mt
+
+        def problems(mutants: Sequence[Any]) -> List[str]:
+            found = []
+            for m in mutants:
+                try:
+                    mt._require_single_site(mt.ROOT, m)
+                except RuntimeError as exc:
+                    found.append(str(exc))
+            return found
+
+        self.assertEqual(problems(mt.MUTANTS), [], "mutants whose original text no longer occurs exactly once")
+        mt.validate_catalog(mt.MUTANTS)  # unique names, existing target test modules
+
+        # The check must see a lost, a duplicated and a no-op mutation site.
+        sample = mt.MUTANTS[0]
+        lost = dataclasses.replace(sample, original=sample.original + "\0 text that is in no source file")
+        doubled = dataclasses.replace(sample, original="\n")
+        noop = dataclasses.replace(sample, replacement=sample.original)
+        for broken, expected in ((lost, "found 0"), (doubled, "found "), (noop, "identical")):
+            found = problems([broken])
+            self.assertEqual(len(found), 1, found)
+            self.assertIn(expected, found[0])
+
     def test_mutant_is_never_shadowed_by_the_pristine_bytecode(self) -> None:
         """Copies get precompiled bytecode; writing a mutant removes it, even when
         size and mtime of the mutated source equal the pristine ones."""
