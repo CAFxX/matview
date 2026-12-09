@@ -102,6 +102,9 @@ _PG_INTEGER_TYPE_NAMES = frozenset({
     "SMALLINT", "INTEGER", "INT", "INT2", "INT4", "INT8", "BIGINT",
     "SMALLSERIAL", "SERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "BIGSERIAL",
 })
+# Types a DISTINCT-aggregate value table cannot index (error 1170): its primary key
+# holds the value whole. (TEXT is stored as VARCHAR(191) there instead.)
+_MYSQL_UNINDEXABLE_ARGUMENT_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT"})
 _MYSQL_INTEGER_TYPE_NAMES = frozenset({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"})
 _MYSQL_NUMERIC_MODIFIERS = frozenset({(), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL")})
 
@@ -6114,26 +6117,35 @@ class DialectBaseMixin(MixinHost):
                 why = self._key_collation_refusal(cp)
                 if why:
                     return f"{label}: {why}"
-                if self.dialect == Dialect.MYSQL and label not in argument_labels:
+                if self.dialect == Dialect.MYSQL:
                     try:
                         key_node = parse_sql_ast(expr, dialect=self.dialect)
                     except sqlglot.errors.SqlglotError:
                         key_node = None
-                    binary_col = (
-                        key_collation.mysql_binary_string_source(key_node, res_proper) if key_node is not None else None
-                    )
-                    if binary_col is not None:
-                        return (
-                            f"{label}: it carries the bytes of the binary string column {binary_col.name} "
-                            f"({(binary_col.data_type or '').strip()}), and the key text cannot hold bytes that are "
-                            "not valid text (distinct values would share one key)"
-                        )
                     key_col = res_proper(key_node) if isinstance(key_node, sqlglot_exp.Column) else None
-                    if key_col is not None and type_head_word(key_col.data_type or "", Dialect.MYSQL) in ("MEDIUMTEXT", "LONGTEXT"):
-                        return (
-                            f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
-                            "(error 1170), and the group key is stored in an indexed backing column"
+                    key_type = type_head_word(key_col.data_type or "", Dialect.MYSQL) if key_col is not None else None
+                    if label in argument_labels:
+                        # The distinct values are kept in an indexed value table.
+                        if key_col is not None and key_type in _MYSQL_UNINDEXABLE_ARGUMENT_TYPES:
+                            return (
+                                f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
+                                "(error 1170), and the distinct values are stored in an indexed value table"
+                            )
+                    else:
+                        binary_col = (
+                            key_collation.mysql_binary_string_source(key_node, res_proper) if key_node is not None else None
                         )
+                        if binary_col is not None:
+                            return (
+                                f"{label}: it carries the bytes of the binary string column {binary_col.name} "
+                                f"({(binary_col.data_type or '').strip()}), and the key text cannot hold bytes that are "
+                                "not valid text (distinct values would share one key)"
+                            )
+                        if key_type in ("MEDIUMTEXT", "LONGTEXT"):
+                            return (
+                                f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
+                                "(error 1170), and the group key is stored in an indexed backing column"
+                            )
                 if (cp.kind, cp.collation) != (cn.kind, cn.collation):
                     return f"{label}: a column name is declared differently by several tables of the view"
                 keeps_member_value = strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA or (

@@ -6288,6 +6288,7 @@ def generate_materialized_view(
     bind_session = (
         _registration_bind_session(schema_sql_or_dict)
         if binding.driver_family(schema_sql_or_dict) in ("postgres", "mysql")
+        and not (isinstance(view_sql_or_spec, ViewSpec) and view_sql_or_spec.native_result_types)
         else None
     )
     resolved_ev = _resolve_dialect_and_engine_version(schema_sql_or_dict, dialect, engine_version)

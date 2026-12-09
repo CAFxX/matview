@@ -922,7 +922,7 @@ class PostgresHygieneTests(unittest.TestCase):
         killer.close()
         self.assertEqual(h.leftovers(), [])
 
-    def test_role_without_temp_privilege_binds_and_leaves_nothing(self) -> None:
+    def test_bind_needs_temp_or_a_schema_to_create_in_and_leaves_nothing(self) -> None:
         h = self.h
         admin = h.connect()
         admin.autocommit = True
@@ -931,6 +931,8 @@ class PostgresHygieneTests(unittest.TestCase):
         db = str(h.run(admin, "SELECT current_database()")[0][0])
         h.run(admin, f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
         h.run(admin, f"CREATE SCHEMA {schema} AUTHORIZATION {role}")
+        h.run(admin, f"CREATE SCHEMA {schema}_ro")
+        h.run(admin, f"GRANT USAGE ON SCHEMA {schema}_ro TO {role}")
         h.run(admin, f"REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC")
         h.run(admin, f"GRANT SELECT ON m1_ta TO {role}")
         h.run(admin, f"GRANT USAGE ON SCHEMA public TO {role}")
@@ -951,7 +953,7 @@ class PostgresHygieneTests(unittest.TestCase):
             b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect(f"{schema},public"))
             assert isinstance(b, BoundView), b
             self.assertEqual([o.name for o in b.outputs], ["id"])
-            self.assertEqual(h.run(admin, f"SELECT count(*) FROM pg_class WHERE relnamespace = '{schema}'::regnamespace")[0][0], 0)
+            self.assertEqual(h.leftovers(), [])
             # Registration itself (the manager binds on the same terms) needs no TEMP either.
             h.run(admin, f"CREATE TABLE {schema}.m1_nt (id INT PRIMARY KEY, g INT, n NUMERIC(10,2))")
             h.run(admin, f"ALTER TABLE {schema}.m1_nt OWNER TO {role}")
@@ -964,17 +966,29 @@ class PostgresHygieneTests(unittest.TestCase):
                 self.assertEqual(h.run(c, "SELECT g, s FROM m1_nt_v"), [(1, Decimal("3.75"))])
             finally:
                 c.close()
-            # No schema it can create in: an explicit privilege refusal.
-            c = connect("public")
+            # Neither TEMP nor a schema it can create in (only USAGE on one, or an empty
+            # search_path): an explicit privilege refusal.
+            for path in (f"{schema}_ro", "''"):
+                c = connect(path)
+                s = binding.capture_session(c)
+                c.close()
+                assert isinstance(s, RegistrationSession), s
+                b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect(path))
+                assert isinstance(b, CannotBind), (path, b)
+                self.assertEqual(b.reason, BindFailure.PRIVILEGE, (path, b.detail))
+            # With TEMP but no schema to create in, the TEMP view binds.
+            h.run(admin, f"GRANT TEMPORARY ON DATABASE {db} TO {role}")
+            c = connect(f"{schema}_ro")
             s = binding.capture_session(c)
             c.close()
             assert isinstance(s, RegistrationSession), s
-            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect("public"))
-            assert isinstance(b, CannotBind), b
-            self.assertEqual(b.reason, BindFailure.PRIVILEGE, b.detail)
+            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect(f"{schema}_ro"))
+            assert isinstance(b, BoundView), b
+            self.assertEqual(h.leftovers(), [])
         finally:
             h.run(admin, f"GRANT TEMPORARY ON DATABASE {db} TO PUBLIC")
             h.run(admin, f"DROP OWNED BY {role}")
+            h.run(admin, f"DROP SCHEMA IF EXISTS {schema}_ro")
             h.run(admin, f"DROP ROLE {role}")
             admin.close()
 

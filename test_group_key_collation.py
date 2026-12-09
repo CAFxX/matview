@@ -742,7 +742,8 @@ class TestPlanOffline(unittest.TestCase):
         self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)  # NO PAD binary: byte-exact
 
 
-    BINARY_TYPES = ("BINARY(4)", "VARBINARY(20)", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB")
+    BINARY_TYPES = ("BINARY(4)", "VARBINARY(20)", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "BIT(8)")
+    LOB_TYPES = ("TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB")
 
     def test_binary_string_keys_fall_back_to_a_full_refresh(self) -> None:
         """A key that carries the bytes of a binary string (they are not valid text, which the
@@ -754,13 +755,16 @@ class TestPlanOffline(unittest.TestCase):
             "SELECT k, g, COUNT(*) AS c FROM t GROUP BY k, g",
             "SELECT SUBSTRING(k, 1, 2) AS s, COUNT(*) AS c FROM t GROUP BY SUBSTRING(k, 1, 2)",
             "SELECT CONCAT(k, 'x') AS s, COUNT(*) AS c FROM t GROUP BY CONCAT(k, 'x')",
+            "SELECT CAST(k AS BINARY(4)) AS s, COUNT(*) AS c FROM t GROUP BY CAST(k AS BINARY(4))",
+            "SELECT CASE WHEN g > 1 THEN k ELSE NULL END AS s, COUNT(*) AS c FROM t GROUP BY CASE WHEN g > 1 THEN k ELSE NULL END",
         )
         incremental = (
             "SELECT HEX(k) AS h, COUNT(*) AS c FROM t GROUP BY HEX(k)",
             "SELECT LENGTH(k) AS n, COUNT(*) AS c FROM t GROUP BY LENGTH(k)",
-            "SELECT g, COUNT(DISTINCT k) AS c FROM t GROUP BY g",
             "SELECT g, COUNT(*) AS c FROM t GROUP BY g",
         )
+        # The value table of a DISTINCT aggregate indexes the value whole: bytes are fine, a LOB is not.
+        distinct_arg = "SELECT g, COUNT(DISTINCT k) AS c FROM t GROUP BY g"
         for engine in ("mysql:8.4", "mariadb:11.8"):
             for ty in self.BINARY_TYPES:
                 schema = f"CREATE TABLE t (id INT PRIMARY KEY, g INT, k {ty});"
@@ -774,6 +778,11 @@ class TestPlanOffline(unittest.TestCase):
                     with self.subTest(engine=engine, type=ty, view=view):
                         plan = self._plan(engine, schema, view)
                         self.assertEqual([d.code for d in plan.strategy_diagnostics], [])
+                with self.subTest(engine=engine, type=ty, view=distinct_arg):
+                    plan = self._plan(engine, schema, distinct_arg)
+                    self.assertEqual(
+                        [d.code for d in plan.strategy_diagnostics], ["COLLATION_KEY_FALLBACK"] if ty in self.LOB_TYPES else []
+                    )
 
     BACKFILL_VIEWS = (
         "SELECT g, COUNT(DISTINCT n) AS c, SUM(n) AS s FROM t GROUP BY g",
@@ -1240,6 +1249,7 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
             ("distinct", "SELECT DISTINCT k FROM t", True),
             ("multi", "SELECT k, g, COUNT(*) AS c FROM t GROUP BY k, g", True),
             ("substr", "SELECT SUBSTRING(k, 1, 1) AS s, COUNT(*) AS c FROM t GROUP BY SUBSTRING(k, 1, 1)", True),
+            ("cast", "SELECT CAST(k AS BINARY(4)) AS b, COUNT(*) AS c FROM t GROUP BY CAST(k AS BINARY(4))", True),
             ("hex", "SELECT HEX(k) AS h, COUNT(*) AS c FROM t GROUP BY HEX(k)", None),  # text key: the server's collation decides
             ("countd", "SELECT g, COUNT(DISTINCT k) AS c FROM t GROUP BY g", False),
         )
@@ -1250,17 +1260,25 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
             "DELETE FROM t WHERE id IN (2, 4)",
             "DELETE FROM t",
         )
+        def literals(sql: str, ty: str) -> str:  # a BIT column takes bit literals, not byte strings
+            if ty != "BIT(8)":
+                return sql
+            for hexlit, bitlit in (("X'00ff00'", "b'11111110'"), ("X'00ff'", "b'11111111'"), ("X'00'", "b'0'"),
+                                   ("X'ff'", "b'1'"), ("X'fe'", "b'10'"), ("X''", "b'0'")):
+                sql = sql.replace(hexlit, bitlit)
+            return sql
+
         try:
             # (A character type declared CHARACTER SET binary is a VARBINARY once created: the
             # native catalog says so, schema text does not.)
             for ty in (*TestPlanOffline.BINARY_TYPES, "VARCHAR(10) CHARACTER SET binary"):
                 for name, select, falls_back in shapes:
-                    if name == "countd" and "BLOB" in ty:
-                        continue  # refused by the server (error 1170) when its value table is indexed
+                    # A DISTINCT aggregate over a LOB cannot index its value table: full refresh.
+                    expect_fallback = "BLOB" in ty if name == "countd" else falls_back
                     with self.subTest(type=ty, shape=name):
                         cur.execute("DROP TABLE IF EXISTS t")
                         cur.execute(f"CREATE TABLE t (id INT PRIMARY KEY, g INT, k {ty})")
-                        cur.execute("INSERT INTO t VALUES (1, 1, X'00ff'), (2, 1, X'00')")
+                        cur.execute(literals("INSERT INTO t VALUES (1, 1, X'00ff'), (2, 1, X'00')", ty))
                         conn.commit()
                         mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
                         try:
@@ -1272,11 +1290,11 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
                                 if isinstance(w.message, MatviewDiagnosticWarning)
                                 and w.message.diagnostic.code == "COLLATION_KEY_FALLBACK"
                             ]
-                            if falls_back is not None:
-                                self.assertEqual(len(announced), 1 if falls_back else 0)
+                            if expect_fallback is not None:
+                                self.assertEqual(len(announced), 1 if expect_fallback else 0)
                             for stmt in (None, *writes):
                                 if stmt:
-                                    cur.execute(stmt)
+                                    cur.execute(literals(stmt, ty))
                                     conn.commit()
                                 cur.execute("SELECT * FROM gk_v_bin")
                                 got = sorted(cur.fetchall(), key=repr)

@@ -1,7 +1,6 @@
-"""PostgreSQL binder: a plain view, created in the first schema of the
-registration ``search_path`` inside an owned transaction that is always rolled
-back (DDL is transactional, so nothing is committed or visible to other
-sessions, and no TEMP privilege is needed); canonical text from ``pg_get_viewdef`` under an empty
+"""PostgreSQL binder: a TEMP view (a plain view where the role lacks TEMP),
+created inside an owned transaction that is always rolled back (DDL is
+transactional: nothing is committed or visible to other sessions); canonical text from ``pg_get_viewdef`` under an empty
 ``search_path``; reads from ``pg_depend`` through ``pg_rewrite``; output types
 from ``pg_attribute``.
 
@@ -111,7 +110,7 @@ def _restore_caller(conn: Any) -> None:
 
 def _classify(exc: BaseException) -> BindFailure:
     code = getattr(exc, "pgcode", None) or getattr(getattr(exc, "diag", None), "sqlstate", None) or ""
-    if code == "42501":
+    if code in ("42501", "3F000"):  # 3F000: no schema selected to create in (empty search_path)
         return BindFailure.PRIVILEGE
     if code == "25006":
         return BindFailure.READ_ONLY
@@ -162,9 +161,22 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
                 tuple(v for pair in pairs for v in pair))
     name = _common.bind_object_name()
     # The body is the user's own text, spliced verbatim (it was checked to be
-    # one statement): binding it as written is the point.
-    cur.execute(f'CREATE VIEW "{name}" AS {body}')
-    oid = _rows(cur, "SELECT %s::regclass::oid", (f'"{name}"',))[0][0]
+    # one statement): binding it as written is the point. A TEMP view needs
+    # the TEMP privilege on the database; without it a plain view is created
+    # (in the first schema of the search_path, which needs CREATE there) and
+    # rolled back with the transaction, so a role lacking either privilege is
+    # refused only when it has neither.
+    cur.execute("SAVEPOINT matview_bind")
+    try:
+        ref = f'pg_temp."{name}"'
+        cur.execute(f"CREATE TEMP VIEW {ref} AS {body}")
+    except Exception as exc:
+        if _classify(exc) != BindFailure.PRIVILEGE:
+            raise
+        cur.execute("ROLLBACK TO SAVEPOINT matview_bind")
+        ref = f'"{name}"'
+        cur.execute(f"CREATE VIEW {ref} AS {body}")
+    oid = _rows(cur, "SELECT %s::regclass::oid", (ref,))[0][0]
     outputs = _outputs(cur, oid)
     if isinstance(outputs, CannotBind):
         return outputs

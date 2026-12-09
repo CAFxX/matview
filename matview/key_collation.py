@@ -192,29 +192,52 @@ def mysql_column_is_character(col: ColumnDef) -> bool:
     return not _MYSQL_BINARY_CHARSET_RE.search(dt.upper().split("COLLATE")[0])
 
 
-_MYSQL_BINARY_STRING_TYPES = frozenset({"BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB"})
-_MYSQL_CHARACTER_TYPE_HEADS = frozenset(
-    {"NATIONAL", "CHAR", "NCHAR", "VARCHAR", "NVARCHAR", "CHARACTER", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"}
-)
+# Types whose values are bytes that need not be valid text (BIT(n) for n >= 8 included).
+_MYSQL_BINARY_STRING_TYPES = frozenset({"BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "BIT"})
+_MYSQL_UTF8_CHARSETS = frozenset({"utf8mb4", "utf8mb3", "utf8", "ascii"})
 
 
 def mysql_column_is_binary_string(col: ColumnDef) -> bool:
-    """True when the column holds a binary string: BINARY/VARBINARY/BLOB, or a
-    character type declared ``CHARACTER SET binary``."""
-    head = type_head_word(col.data_type or "", Dialect.MYSQL)
-    if head in _MYSQL_BINARY_STRING_TYPES:
-        return True
-    return head in _MYSQL_CHARACTER_TYPE_HEADS and not mysql_column_is_character(col)
+    """True when the column holds bytes that need not be valid text: BINARY,
+    VARBINARY, BLOB or BIT. (A character type declared ``CHARACTER SET binary``
+    is a VARBINARY once created, which is how the server catalog lists it.)"""
+    return type_head_word(col.data_type or "", Dialect.MYSQL) in _MYSQL_BINARY_STRING_TYPES
+
+
+def _mysql_cast_to_binary(node: E.Expr) -> bool:
+    to = node.args.get("to")
+    if not isinstance(to, E.DataType):
+        return False
+    name = to.this.name if hasattr(to.this, "name") else str(to.this)
+    if name == "CHARACTER_SET":  # CONVERT(x USING binary)
+        kind = to.args.get("kind")
+        return str(getattr(kind, "name", kind) or "").lower() == "binary"
+    return name.upper() in _MYSQL_BINARY_STRING_TYPES
 
 
 def mysql_binary_string_source(node: E.Expr, resolve: ColumnResolver) -> Optional[ColumnDef]:
-    """The binary string column whose bytes the key expression ``node`` carries
-    (the column itself, or one passed through the functions that return their
-    operand's bytes: ``SUBSTRING``, ``CONCAT``, ``COALESCE``, ...), else None.
-    ``HEX(k)`` and ``LENGTH(k)`` do not carry the bytes: they are text and numbers."""
+    """The column whose bytes the key expression ``node`` carries as a binary
+    string that need not be valid text: a binary string column itself, one
+    passed through the functions that return their operand's bytes
+    (``SUBSTRING``, ``CONCAT``, ``COALESCE``, ...) or through a cast to a binary
+    type, or a character column of another character set than utf8 cast to one
+    (its bytes are not utf8). ``HEX(k)`` and ``LENGTH(k)`` do not carry the
+    bytes: they are text and numbers. None otherwise."""
     if isinstance(node, E.Column):
         col = resolve(node)
         return col if col is not None and mysql_column_is_binary_string(col) else None
+    if isinstance(node, (E.Cast, E.TryCast)):
+        if not _mysql_cast_to_binary(node):
+            return None
+        inner = node.this
+        found = mysql_binary_string_source(inner, resolve)
+        if found is not None or not isinstance(inner, E.Column):
+            return found
+        col = resolve(inner)
+        if col is not None and mysql_column_is_character(col):
+            charset = (col.effective_collation or "").split("_", 1)[0].lower()
+            return col if charset and charset not in _MYSQL_UTF8_CHARSETS else None
+        return None
     if isinstance(node, E.If):
         children = [node.args.get("true"), node.args.get("false")]
     elif isinstance(node, E.Case):

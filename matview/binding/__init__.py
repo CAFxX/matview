@@ -26,8 +26,8 @@ Contract (every engine):
   database by default). It must reach the same server and database as the
   caller; a different server, database or version is
   ``CannotBind(CONNECTION_MISMATCH)``. The binder closes it on every path.
-* Nothing is left behind: PostgreSQL creates a plain view inside a transaction
-  that is always rolled back (no TEMP privilege needed); SQLite creates a TEMP view in a private
+* Nothing is left behind: PostgreSQL creates a TEMP view (a plain view where the role
+  lacks TEMP) inside a transaction that is always rolled back; SQLite creates a TEMP view in a private
   database; MySQL/MariaDB (whose DDL autocommits) create a uniquely named view
   that is dropped on every path, and a view orphaned by a client crash is
   dropped by the next bind on the same schema an hour later
@@ -99,8 +99,8 @@ _REMEDIES = {
     BindFailure.NOT_ONE_STATEMENT: "register exactly one SELECT statement",
     BindFailure.REJECTED: "fix the definition so that the engine accepts it as a view",
     BindFailure.PRIVILEGE: (
-        "grant the registering role CREATE on the first schema of its search_path and SELECT on the "
-        "pg_catalog tables it reads (PostgreSQL), or CREATE VIEW and DROP on its default schema (MySQL/MariaDB)"
+        "grant the registering role TEMP on the database or CREATE on the first schema of its search_path, "
+        "and SELECT on the pg_catalog tables it reads (PostgreSQL), or CREATE VIEW and DROP on its default schema (MySQL/MariaDB)"
     ),
     BindFailure.READ_ONLY: "register the view on the primary server",
     BindFailure.SESSION_DEPENDENT: (
