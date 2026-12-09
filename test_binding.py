@@ -1350,6 +1350,47 @@ class GenerateOnDefaultConnectionTests(unittest.TestCase):
                     h.release(conn)
                 self.assertEqual([n for n, _ in plan.view_spec.native_result_types], ["g", "n", "s"])
 
+    def test_generating_twice_on_one_connection_leaves_it_idle(self) -> None:
+        # matview's own schema read must not leave its transaction open on the
+        # caller's connection: the second call would find it "busy".
+        from matview.connectivity import dbapi_transaction_state
+
+        for h in HARNESSES:
+            if h.engine == "sqlite":
+                continue
+            with self.subTest(engine=h.label):
+                conn = h.caller()
+                try:
+                    conn.rollback()
+                    self.assertFalse(dbapi_transaction_state(conn))
+                    for i in range(2):
+                        plan = generate_materialized_view(
+                            conn, f"CREATE VIEW m1_twice{i} AS SELECT g, COUNT(*) AS n FROM m1_ta GROUP BY g",
+                            ignore_limitations=True)
+                        self.assertEqual([n for n, _ in plan.view_spec.native_result_types], ["g", "n"])
+                        self.assertFalse(dbapi_transaction_state(conn), f"call {i} left a transaction open")
+                finally:
+                    h.release(conn)
+
+    def test_callers_own_transaction_is_refused_and_left_untouched(self) -> None:
+        from matview.connectivity import dbapi_transaction_state
+
+        for h in HARNESSES:
+            if h.engine == "sqlite":
+                continue
+            with self.subTest(engine=h.label):
+                conn = h.caller()
+                try:
+                    h.run(conn, "INSERT INTO m1_ta (id, g) VALUES (900002, 1)")
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "caller_busy|open transaction"):
+                        generate_materialized_view(
+                            conn, "CREATE VIEW m1_busy AS SELECT g, COUNT(*) AS n FROM m1_ta GROUP BY g",
+                            ignore_limitations=True)
+                    self.assertTrue(dbapi_transaction_state(conn), "the caller's transaction was ended")
+                    self.assertEqual(h.run(conn, "SELECT id FROM m1_ta WHERE id = 900002"), [(900002,)])
+                finally:
+                    h.release(conn)
+
 
 class BindObjectNameTests(unittest.TestCase):
     def test_only_the_generated_shape_carries_a_time(self) -> None:
