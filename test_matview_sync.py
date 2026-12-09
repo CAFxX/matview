@@ -3750,8 +3750,10 @@ def _run_unified_50_view_battery(
     limitation_override_views = 0
     for v_idx, (v_name, v_sel) in enumerate(view_specs):
         schema_source: Any = conn if (v_idx % 2 == 1) else schema
-        if dialect != Dialect.SQLITE and binding.driver_family(conn) != "sqlite":
-            # A live server binds the definition: its own SQL (as _adapt_view_ddl_for_dialect).
+        if schema_source is conn and dialect != Dialect.SQLITE and binding.driver_family(conn) != "sqlite":
+            # A live server binds the definition: its own SQL (as
+            # _adapt_view_ddl_for_dialect). The schema-text half keeps the
+            # offline TOTAL / MySQL FULL JOIN emulations under the native oracle.
             v_sel = _rewrite_live_reference_select_for_dialect(v_sel, dialect)
         compile_options: Dict[str, Any] = {
             "dialect": dialect,

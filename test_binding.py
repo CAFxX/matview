@@ -267,14 +267,23 @@ class MySQLHarness(Harness):
         c = self.connect()
         try:
             return [str(r[0]) for r in self.run(
-                c, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME LIKE '\\_\\_matview\\_bind%'")]
+                c, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE '\\_\\_matview\\_bind%'")]
         finally:
             c.close()
 
     def _columns(self, cur: Any, rel: str, only: Optional[Sequence[str]] = None) -> List[Tuple[str, str, Optional[str]]]:
-        cur.execute("SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS "
+        """The columns' types as MySQL 8 lists them on both engines: MariaDB
+        also lists an integer's display width and a `/* mariadb-5.3 */`
+        storage mark, neither of which changes a value read."""
+        cur.execute("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS "
                     "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION", (rel,))
-        rows = [(str(a), str(b), None if c is None else str(c)) for a, b, c in cur.fetchall()]
+        rows = []
+        for name, data_type, column_type, coll in cur.fetchall():
+            ty = str(column_type).removesuffix(" /* mariadb-5.3 */")
+            words = ty.split()
+            if str(data_type) in self._WIRE_INTEGERS.values() and "zerofill" not in words and words[0] != "tinyint(1)":
+                ty = " ".join([str(data_type), *words[1:]])
+            rows.append((str(name), ty, None if coll is None else str(coll)))
         return [r for r in rows if only is None or r[0] in only]
 
     # MySQL/MariaDB wire codes of the integer types: a read of a view can
@@ -1289,21 +1298,25 @@ class BindObjectNameTests(unittest.TestCase):
             self.assertIsNone(names.bind_object_time(other), other)
 
     def test_owned_pymysql_connection_keeps_the_callers_tls_mode(self) -> None:
-        # A caller without TLS options gets PyMySQL's preferred mode (plain TCP
-        # where the server has no TLS); the owned connection must not turn it
-        # into required TLS (MariaDB 10.11 in CI has none).
+        # Preferred (no TLS options: plain TCP where the server has no TLS,
+        # as MariaDB 10.11 in CI), required and disabled TLS each stay as the
+        # caller set them: the owned connection is built with PyMySQL's own
+        # mode flags equal to the caller's.
         import pymysql
 
-        for options, required in (({}, False), ({"ssl_verify_cert": True}, True)):
-            caller = pymysql.connect(host="127.0.0.1", user="u", defer_connect=True, **options)
-            opened: List[Dict[str, Any]] = []
+        real_connect = pymysql.connect
+        for options in ({}, {"ssl_verify_cert": True}, {"ssl_disabled": True}):
+            caller = real_connect(host="127.0.0.1", user="u", defer_connect=True, **options)
+            opened: List[Any] = []
             connect = binding.owned_connector(caller)
             assert connect is not None
-            with mock.patch.object(pymysql, "connect", lambda **kw: opened.append(kw)):
+            with mock.patch.object(pymysql, "connect", lambda **kw: opened.append(real_connect(defer_connect=True, **kw))):
                 connect()
-            self.assertEqual("ssl" in opened[0], required, options)
-            if required:
-                self.assertIs(opened[0]["ssl"], caller.ctx)
+            owned = opened[0]
+            self.assertEqual((owned.ssl, getattr(owned, "_ssl_required", None)),
+                             (caller.ssl, getattr(caller, "_ssl_required", None)), options)
+            if caller.ssl and getattr(caller, "_ssl_required", True):
+                self.assertIs(owned.ctx, caller.ctx)
 
 
 class ShadowComparisonTests(unittest.TestCase):

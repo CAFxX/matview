@@ -57,10 +57,13 @@ def owned_connector(conn: Any) -> Optional[Callable[[], Any]]:
             connect_timeout=raw.connect_timeout,
         )
         # TLS as the caller asked for it: required (explicit SSL options) with
-        # the caller's SSLContext, else PyMySQL's default, preferred, which
-        # falls back to plain TCP where the server has no TLS. PyMySQL before
-        # 1.2 has no preferred mode: there `ssl` is set only when required.
-        if getattr(raw, "_ssl_required", raw.ssl):
+        # the caller's SSLContext, disabled (`ssl` unset), else PyMySQL's
+        # default, preferred, which falls back to plain TCP where the server
+        # has no TLS. PyMySQL before 1.2 has no preferred mode: there `ssl`
+        # is set only when required.
+        if not raw.ssl:
+            kw["ssl_disabled"] = True
+        elif getattr(raw, "_ssl_required", True):
             kw["ssl"] = raw.ctx
         return lambda: pymysql.connect(**kw)
     return None

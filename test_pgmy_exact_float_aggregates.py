@@ -1672,6 +1672,11 @@ class NativeMysqlStatisticsDefault(_ExactCase):
                     self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
                     accepted.append((plan, sel))
             self.assertTrue(accepted)
+            # A variance far beyond 10^(M-D) of the result's DOUBLE(M,D): M is
+            # a display width there, never a bound on the value (regression:
+            # a reader cast to DOUBLE(M,D) clamped it on MariaDB).
+            cur.execute(f"INSERT INTO {t} (id, g, dm) VALUES (900001, 1, 0), (900002, 1, 99999999)")
+            fx.conn.commit()
             rng = random.Random(255)
             vals = (None, 0, 1, -1, 1.5, 2.25, 123.456, 1e-3, 999.5, 7)
             ids: List[int] = []

@@ -28,8 +28,6 @@ from .native_functions import (
     catalog_set_returning_functions,
     classify as classify_native_functions,
     enforce_pg_function_volatility,
-    items_with_unmodelled_calls,
-    query_has_unmodelled_call,
     overridden_modelled_functions,
     set_returning_functions,
     unclassified_calls,
@@ -3008,20 +3006,12 @@ class MaterializedViewManager:
             if overridden:
                 spec = replace(spec, unclassified_functions=tuple(overridden), functions_classified=True)
         if (
-            not spec.additional_views
+            self.dialect == Dialect.SQLITE
+            and not spec.additional_views
             and not unclassified_calls(spec, self.dialect)
             and not set_returning_functions(spec, self.dialect)
-            and (
-                self.dialect == Dialect.SQLITE
-                or (
-                    not items_with_unmodelled_calls(spec, self.dialect)
-                    and not (self.dialect == Dialect.POSTGRES and query_has_unmodelled_call(spec, self.dialect))
-                )
-            )
         ):
-            if self.dialect == Dialect.SQLITE:
-                return spec if spec.unclassified_functions else view
-            return self._with_bound_types(spec)
+            return spec if spec.unclassified_functions else view
         is_mariadb = self.subdialect == EngineSubdialect.MARIADB
         spec = apply_catalog_classification(
             spec,

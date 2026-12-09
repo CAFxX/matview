@@ -286,7 +286,8 @@ def _catalog_outputs(cur: Any, schema: str, name: str) -> Tuple[OutputColumn, ..
             "SELECT COLUMN_NAME, CASE WHEN DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint') "
             "AND LOCATE('zerofill', COLUMN_TYPE) = 0 AND LEFT(COLUMN_TYPE, 10) <> 'tinyint(1)' "
             "THEN CONCAT(DATA_TYPE, IF(LOCATE(' unsigned', COLUMN_TYPE) > 0, ' unsigned', '')) "
-            "ELSE REPLACE(COLUMN_TYPE, ' /* mariadb-5.3 */', '') END, COLLATION_NAME, IS_NULLABLE "
+            "WHEN RIGHT(COLUMN_TYPE, 18) = ' /* mariadb-5.3 */' THEN LEFT(COLUMN_TYPE, CHAR_LENGTH(COLUMN_TYPE) - 18) "
+            "ELSE COLUMN_TYPE END, COLLATION_NAME, IS_NULLABLE "
             "FROM information_schema.COLUMNS "
             "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION",
             (schema, name),

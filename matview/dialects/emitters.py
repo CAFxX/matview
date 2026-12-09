@@ -517,7 +517,9 @@ class DialectEmitMixin(MixinHost):
                                 (
                                     self._pg_nnd_key_eq(
                                         f"__mv_dst.{self._q(c)}",
-                                        self._pg_cast_if_array_expr(f"__mv_src.{self._q(c)}", c, stored_col=c),
+                                        self._pg_cast_if_array_expr(
+                                            f"__mv_src.{self._q(c)}", c, stored_col=None if is_aux_dist else c
+                                        ),
                                     )
                                     if use_nnd_merge
                                     else f"__mv_dst.{self._q(c)} = __mv_src.{self._q(c)}"

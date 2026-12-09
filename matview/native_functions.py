@@ -428,16 +428,6 @@ def apply_catalog_classification(
     return mark_native_aggregates(replace(spec, native_aggregates=tuple(sorted(merged.items()))), dialect)
 
 
-def items_with_unmodelled_calls(spec: ViewSpec, dialect: Dialect) -> List[SelectItem]:
-    """Select items calling a function sqlglot does not model (windows included)."""
-    out: List[SelectItem] = []
-    for it in spec.select_items:
-        node = _parse(it.raw_expr, dialect)
-        if node is not None and node.find(sqlglot_exp.Anonymous) is not None:
-            out.append(it)
-    return out
-
-
 def query_has_unmodelled_call(spec: ViewSpec, dialect: Dialect) -> bool:
     """True when any expression in the view query (including CTEs, derived
     tables, or set-op branches) calls a function sqlglot does not model."""
