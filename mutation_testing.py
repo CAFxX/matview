@@ -1639,6 +1639,15 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="binary-string-key-carries-no-bytes",
+        source_path="matview/key_collation.py",
+        original="        return col if col is not None and mysql_column_is_binary_string(col) else None",
+        replacement="        return None",
+        target_test=(
+            "test_group_key_collation.TestPlanOffline.test_binary_string_keys_fall_back_to_a_full_refresh"
+        ),
+    ),
+    Mutant(
         name="pg-nondet-collation-drops-unique-nnd",
         source_path="matview/dialects/base.py",
         original="        return self._pg_group_keys_have_nondet_collation(grp_exprs)",

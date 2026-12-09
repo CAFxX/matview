@@ -4792,6 +4792,11 @@ class PlannerMixin(MixinHost):
                 "incremental), declare the key columns NOT NULL, or give the key an explicit deterministic "
                 'COLLATE (e.g. COLLATE "C").'
             )
+        elif self.dialect == Dialect.MYSQL and "binary string column" in reason:
+            how_to_change = (
+                "group by HEX(<column>) (one text value per byte string, so the key stays incremental), or "
+                "keep the binary column out of the GROUP BY / DISTINCT."
+            )
         else:
             how_to_change = (
                 "use a single-table GROUP BY over a plain base-table column (or an expression with an "
@@ -5435,7 +5440,11 @@ def _pg_key_bytes(data_type: str) -> Optional[int]:
 _MYSQL_INT_BYTES = {"TINYINT": 1, "SMALLINT": 2, "MEDIUMINT": 3, "INT": 4, "INTEGER": 4, "BIGINT": 8}
 _MYSQL_KEY_LIMIT_BYTES = 3072  # InnoDB DYNAMIC/COMPRESSED row formats
 _MYSQL_SIGN_WORDS = frozenset({"UNSIGNED", "SIGNED", "ZEROFILL"})
-_MYSQL_UNINDEXABLE_LOB_TYPES = frozenset({"MEDIUMTEXT", "LONGTEXT", "MEDIUMBLOB", "LONGBLOB"})
+# TEXT/BLOB columns have no index without a prefix length (error 1170), so an
+# auto-index candidate over one is left out.
+_MYSQL_UNINDEXABLE_LOB_TYPES = frozenset({
+    "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB",
+})
 _MYSQL_COLLATED_TYPES = frozenset({
     "CHAR", "VARCHAR", "CHARACTER", "NCHAR", "NVARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT",
     "ENUM", "SET", "JSON",

@@ -1881,9 +1881,18 @@ def _run_live_manager_lifecycle_check(conn, cur, dialect: Dialect) -> int:
         assert list(cur.fetchall()) == [(2, "a2", 100, "b2"), (None, None, 200, "b3")]
         checks += 1
 
-        p_full = mgr.register_view(
-            "CREATE VIEW v_mgr_full AS SELECT a.k AS ak, a.aval, b.k AS bk, b.bval FROM mgr_join_a a FULL OUTER JOIN mgr_join_b b ON a.k = b.k;"
-        )
+        # MySQL/MariaDB reject FULL OUTER JOIN themselves (error 1064), so the
+        # same full join is spelled as the native LEFT JOIN plus the unmatched
+        # right rows.
+        if dialect == Dialect.MYSQL:
+            full_from = (
+                "mgr_join_a a LEFT JOIN mgr_join_b b ON a.k = b.k "
+                "UNION ALL SELECT a.k, a.aval, b.k, b.bval FROM mgr_join_a a RIGHT JOIN mgr_join_b b ON a.k = b.k "
+                "WHERE a.k IS NULL"
+            )
+        else:
+            full_from = "mgr_join_a a FULL OUTER JOIN mgr_join_b b ON a.k = b.k"
+        p_full = mgr.register_view(f"CREATE VIEW v_mgr_full AS SELECT a.k AS ak, a.aval, b.k AS bk, b.bval FROM {full_from};")
         cur.execute("INSERT INTO mgr_join_a VALUES (3, 30, 'a3');")
         cur.execute("DELETE FROM mgr_join_b WHERE id = 100;")
         if hasattr(conn, "commit"):

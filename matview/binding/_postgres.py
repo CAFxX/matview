@@ -1,5 +1,7 @@
-"""PostgreSQL binder: a TEMP view inside an owned transaction that is always
-rolled back; canonical text from ``pg_get_viewdef`` under an empty
+"""PostgreSQL binder: a plain view, created in the first schema of the
+registration ``search_path`` inside an owned transaction that is always rolled
+back (DDL is transactional, so nothing is committed or visible to other
+sessions, and no TEMP privilege is needed); canonical text from ``pg_get_viewdef`` under an empty
 ``search_path``; reads from ``pg_depend`` through ``pg_rewrite``; output types
 from ``pg_attribute``.
 
@@ -153,7 +155,7 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
             "session",
         )
     if in_recovery:
-        return CannotBind(BindFailure.READ_ONLY, "the server is a hot standby: TEMP views cannot be created")
+        return CannotBind(BindFailure.READ_ONLY, "the server is a hot standby: no view can be created")
     # One round trip: the registration settings, then bounded waits.
     pairs = session.settings + (("lock_timeout", _LOCK_TIMEOUT), ("statement_timeout", _STATEMENT_TIMEOUT))
     cur.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in pairs),
@@ -161,8 +163,8 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
     name = _common.bind_object_name()
     # The body is the user's own text, spliced verbatim (it was checked to be
     # one statement): binding it as written is the point.
-    cur.execute(f'CREATE TEMP VIEW pg_temp."{name}" AS {body}')
-    oid = _rows(cur, "SELECT %s::regclass::oid", (f'pg_temp."{name}"',))[0][0]
+    cur.execute(f'CREATE VIEW "{name}" AS {body}')
+    oid = _rows(cur, "SELECT %s::regclass::oid", (f'"{name}"',))[0][0]
     outputs = _outputs(cur, oid)
     if isinstance(outputs, CannotBind):
         return outputs

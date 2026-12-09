@@ -6279,6 +6279,17 @@ def generate_materialized_view(
     into a `MaterializedViewPlan`. Autodetects the database dialect and version when passed
     a live connection, or accepts `engine_version` (e.g. `'postgres:17'`, `'mariadb:11.4'`, `'mysql:8.4'`).
     """
+    # A connection to a live server: its own result types, as registration
+    # stores them. Any other connection (an emulation on SQLite, a driver
+    # matview does not know) is compiled like a schema text, offline. The
+    # binding session is read first: detecting the engine and introspecting
+    # the schema below open a driver transaction on a connection that is not
+    # in autocommit, and a session is read only from an idle connection.
+    bind_session = (
+        _registration_bind_session(schema_sql_or_dict)
+        if binding.driver_family(schema_sql_or_dict) in ("postgres", "mysql")
+        else None
+    )
     resolved_ev = _resolve_dialect_and_engine_version(schema_sql_or_dict, dialect, engine_version)
     eff_dialect = resolved_ev.dialect
 
@@ -6353,17 +6364,10 @@ def generate_materialized_view(
     else:
         view_spec = view_sql_or_spec
 
-    if (
-        eff_dialect != Dialect.SQLITE
-        and not view_spec.native_result_types
-        and binding.driver_family(schema_sql_or_dict) in ("postgres", "mysql")
-    ):
-        # A connection to a live server: its own result types, as registration
-        # stores them. Any other connection (an emulation on SQLite, a driver
-        # matview does not know) is compiled like a schema text, offline.
+    if bind_session is not None and eff_dialect != Dialect.SQLITE and not view_spec.native_result_types:
         view_spec = _with_bound_types(
             view_spec,
-            _registration_bind_session(schema_sql_or_dict),
+            bind_session,
             binding.owned_connector(schema_sql_or_dict),
             resolved_ev.subdialect,
         )

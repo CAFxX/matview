@@ -742,6 +742,39 @@ class TestPlanOffline(unittest.TestCase):
         self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)  # NO PAD binary: byte-exact
 
 
+    BINARY_TYPES = ("BINARY(4)", "VARBINARY(20)", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB")
+
+    def test_binary_string_keys_fall_back_to_a_full_refresh(self) -> None:
+        """A key that carries the bytes of a binary string (they are not valid text, which the
+        key text cannot hold) is exact only under the full refresh; the diagnostic names the
+        remedy, and a key built from the bytes without carrying them stays incremental."""
+        keyed = (
+            "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
+            "SELECT DISTINCT k FROM t",
+            "SELECT k, g, COUNT(*) AS c FROM t GROUP BY k, g",
+            "SELECT SUBSTRING(k, 1, 2) AS s, COUNT(*) AS c FROM t GROUP BY SUBSTRING(k, 1, 2)",
+            "SELECT CONCAT(k, 'x') AS s, COUNT(*) AS c FROM t GROUP BY CONCAT(k, 'x')",
+        )
+        incremental = (
+            "SELECT HEX(k) AS h, COUNT(*) AS c FROM t GROUP BY HEX(k)",
+            "SELECT LENGTH(k) AS n, COUNT(*) AS c FROM t GROUP BY LENGTH(k)",
+            "SELECT g, COUNT(DISTINCT k) AS c FROM t GROUP BY g",
+            "SELECT g, COUNT(*) AS c FROM t GROUP BY g",
+        )
+        for engine in ("mysql:8.4", "mariadb:11.8"):
+            for ty in self.BINARY_TYPES:
+                schema = f"CREATE TABLE t (id INT PRIMARY KEY, g INT, k {ty});"
+                for view in keyed:
+                    with self.subTest(engine=engine, type=ty, view=view):
+                        plan = self._plan(engine, schema, view)
+                        self.assertNotEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                        self.assertEqual([d.code for d in plan.strategy_diagnostics], ["COLLATION_KEY_FALLBACK"])
+                        self.assertIn("group by HEX(", plan.strategy_diagnostics[0].message)
+                for view in incremental:
+                    with self.subTest(engine=engine, type=ty, view=view):
+                        plan = self._plan(engine, schema, view)
+                        self.assertEqual([d.code for d in plan.strategy_diagnostics], [])
+
     BACKFILL_VIEWS = (
         "SELECT g, COUNT(DISTINCT n) AS c, SUM(n) AS s FROM t GROUP BY g",
         "SELECT LOWER(g) AS k, COUNT(DISTINCT n) AS c FROM t GROUP BY LOWER(g)",
@@ -1193,6 +1226,68 @@ class TestMysqlGroupKeyCollation(unittest.TestCase):
             conn.rollback()
             for tbl in ("t", "u"):
                 cur.execute(f"DROP TABLE IF EXISTS {tbl}")
+            conn.commit()
+            conn.close()
+
+    def test_binary_string_keys_stay_exact(self) -> None:
+        """Native: group/DISTINCT keys that are BINARY/VARBINARY/BLOB values (bytes that are not
+        valid text: 0x00ff, 0xff, ...) match the live view after every kind of write, as the
+        full refresh the planner chooses for them (announced), and so does the HEX() remedy."""
+        conn = self._connect()
+        cur = conn.cursor()
+        shapes = (
+            ("raw", "SELECT k, COUNT(*) AS c FROM t GROUP BY k", True),
+            ("distinct", "SELECT DISTINCT k FROM t", True),
+            ("multi", "SELECT k, g, COUNT(*) AS c FROM t GROUP BY k, g", True),
+            ("substr", "SELECT SUBSTRING(k, 1, 1) AS s, COUNT(*) AS c FROM t GROUP BY SUBSTRING(k, 1, 1)", True),
+            ("hex", "SELECT HEX(k) AS h, COUNT(*) AS c FROM t GROUP BY HEX(k)", None),  # text key: the server's collation decides
+            ("countd", "SELECT g, COUNT(DISTINCT k) AS c FROM t GROUP BY g", False),
+        )
+        writes = (
+            "UPDATE t SET g = 2 WHERE id = 1",
+            "INSERT INTO t VALUES (3, 1, X'00ff00'), (4, 1, X'00ff'), (5, 2, X''), (6, 2, NULL), (7, 1, X'ff'), (8, 1, X'fe')",
+            "UPDATE t SET k = X'00' WHERE id = 7",
+            "DELETE FROM t WHERE id IN (2, 4)",
+            "DELETE FROM t",
+        )
+        try:
+            # (A character type declared CHARACTER SET binary is a VARBINARY once created: the
+            # native catalog says so, schema text does not.)
+            for ty in (*TestPlanOffline.BINARY_TYPES, "VARCHAR(10) CHARACTER SET binary"):
+                for name, select, falls_back in shapes:
+                    if name == "countd" and "BLOB" in ty:
+                        continue  # refused by the server (error 1170) when its value table is indexed
+                    with self.subTest(type=ty, shape=name):
+                        cur.execute("DROP TABLE IF EXISTS t")
+                        cur.execute(f"CREATE TABLE t (id INT PRIMARY KEY, g INT, k {ty})")
+                        cur.execute("INSERT INTO t VALUES (1, 1, X'00ff'), (2, 1, X'00')")
+                        conn.commit()
+                        mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+                        try:
+                            with warnings.catch_warnings(record=True) as caught:
+                                warnings.simplefilter("always")
+                                mgr.register_view(f"CREATE VIEW gk_v_bin AS {select};")
+                            announced = [
+                                w for w in caught
+                                if isinstance(w.message, MatviewDiagnosticWarning)
+                                and w.message.diagnostic.code == "COLLATION_KEY_FALLBACK"
+                            ]
+                            if falls_back is not None:
+                                self.assertEqual(len(announced), 1 if falls_back else 0)
+                            for stmt in (None, *writes):
+                                if stmt:
+                                    cur.execute(stmt)
+                                    conn.commit()
+                                cur.execute("SELECT * FROM gk_v_bin")
+                                got = sorted(cur.fetchall(), key=repr)
+                                cur.execute(select)
+                                self.assertEqual(got, sorted(cur.fetchall(), key=repr), f"{ty} {name} after {stmt}")
+                        finally:
+                            conn.rollback()
+                            mgr.drop_view("gk_v_bin")
+        finally:
+            conn.rollback()
+            cur.execute("DROP TABLE IF EXISTS t")
             conn.commit()
             conn.close()
 
