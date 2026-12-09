@@ -1744,7 +1744,7 @@ def test_mysql_manager_session_temp_table_over_a_source_is_refused(my: _My) -> N
     conn = my.connect()
     _run(conn, "CREATE TEMPORARY TABLE u (id int PRIMARY KEY, g int, w int)")
     conn.commit()
-    with pytest.raises(UnsupportedMaterializedViewError, match="TEMPORARY"):
+    with pytest.raises(UnsupportedMaterializedViewError, match="(?i)temporary"):
         my.register(conn, "v_s", MY_SHAPES["join"].format(s=""))
     conn.rollback()
     assert my.views() == []
@@ -1755,7 +1755,7 @@ def test_mysql_manager_session_temp_table_over_a_source_is_refused(my: _My) -> N
     manager = my.manager(my.connect())
     manager.conn.cursor().execute("CREATE TEMPORARY TABLE u (id int PRIMARY KEY, g int, w int)")
     manager.conn.commit()
-    with pytest.raises(UnsupportedMaterializedViewError, match="TEMPORARY"):
+    with pytest.raises(UnsupportedMaterializedViewError, match="(?i)temporary"):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             manager.repair_view("v_s")

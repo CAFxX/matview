@@ -271,12 +271,23 @@ def relation_outputs(cur: Any, schema: str, name: str) -> Union[Tuple[OutputColu
 
 
 def _catalog_outputs(cur: Any, schema: str, name: str) -> Tuple[OutputColumn, ...]:
+    # The type as MySQL 8 lists it on both engines. MariaDB also lists an
+    # integer's display width (BIGINT(21) for COUNT(*), BIGINT(22) for
+    # COUNT(*) + 1), which limits neither the range nor the values (MySQL 8
+    # dropped it, except TINYINT(1), the boolean spelling clients map), and
+    # marks a temporal value in the pre-10.1 storage format with
+    # `/* mariadb-5.3 */`, which a column declared from the type does not take:
+    # neither is part of the values a read returns.
     return tuple(
         OutputColumn(name=_text(n), native_type=_text(t), collation=None if c is None else _text(c),
                      nullable=_text(nl) == "YES")
         for n, t, c, nl in _rows(
             cur,
-            "SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
+            "SELECT COLUMN_NAME, CASE WHEN DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint') "
+            "AND LOCATE('zerofill', COLUMN_TYPE) = 0 AND LEFT(COLUMN_TYPE, 10) <> 'tinyint(1)' "
+            "THEN CONCAT(DATA_TYPE, IF(LOCATE(' unsigned', COLUMN_TYPE) > 0, ' unsigned', '')) "
+            "ELSE REPLACE(COLUMN_TYPE, ' /* mariadb-5.3 */', '') END, COLLATION_NAME, IS_NULLABLE "
+            "FROM information_schema.COLUMNS "
             "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION",
             (schema, name),
         )

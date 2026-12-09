@@ -2524,7 +2524,7 @@ class PlannerMixin(MixinHost):
                     result_scale = self._mariadb_statistical_result_scale(it)
                     if 0 <= result_scale < self.MARIADB_NOT_FIXED_DEC:
                         q_al = self._q(it.alias)
-                        reader_exprs[it.alias] = f"ROUND({q_al}, {result_scale}) AS {q_al}"
+                        reader_exprs[it.alias] = f"{self._read_as_bound_type(it.alias, f'ROUND({q_al}, {result_scale})')} AS {q_al}"
                     else:
                         reader_exprs[it.alias] = it.alias
                 elif self.dialect == Dialect.MYSQL and it.agg_func in (AggFunc.BIT_OR, AggFunc.BIT_XOR):
@@ -2544,7 +2544,7 @@ class PlannerMixin(MixinHost):
                     work_items.append(it)
                     reader_exprs[it.alias] = it.alias
                 else:
-                    reader_exprs[it.alias] = f"({rewritten_e}) AS {self._q(it.alias)}"
+                    reader_exprs[it.alias] = f"{self._read_as_bound_type(it.alias, f'({rewritten_e})')} AS {self._q(it.alias)}"
 
         rewritten_having: Optional[str] = None
         if v.having_clause:

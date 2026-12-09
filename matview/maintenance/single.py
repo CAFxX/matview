@@ -18,7 +18,6 @@ from .._host import MixinHost
 from ..dialects.base import DialectBaseMixin
 from ..dialects.pg_statement import SIGN, PgAggregateSpec, PgDeltaSource, PgStatementBracket
 from ..engines import (
-    bound_cast_target,
     AggFunc,
     Dialect,
     EngineSubdialect,
@@ -60,6 +59,13 @@ from ..sql_frontend import (
     parse_sql_ast,
     parse_view_ast,
     quote_sql_identifier,
+)
+from ..sql_type_text import parse_type_text
+
+# PostgreSQL integer column types (as written in DDL, aliases included).
+_PG_INTEGER_TYPES = tuple(
+    (name,) for name in ("SMALLINT", "INTEGER", "INT", "INT2", "INT4", "INT8", "BIGINT", "SMALLSERIAL", "SERIAL",
+                         "SERIAL2", "SERIAL4", "SERIAL8", "BIGSERIAL")
 )
 
 
@@ -577,7 +583,7 @@ class Tier1SingleMixin(MixinHost):
                 rhs_g = self._rewrite_expr_for_record(g_expr, record_prefix)
             lhs_g = self._rewrite_expr_for_record(g_expr, q_ref)
             if record_prefix == self._backing_table_name():
-                lhs_g = self._pg_cast_if_array_expr(lhs_g, g_expr)
+                lhs_g = self._pg_cast_if_array_expr(lhs_g, g_expr, stored_col=self._group_col_alias(g_expr))
             is_nn = self._is_simple_col_ref(g_expr) and self._col_def(g_expr).not_null
             if self.dialect == Dialect.POSTGRES and not is_nn:
                 # IS NOT DISTINCT FROM alone would scan the whole source per group.
@@ -871,9 +877,8 @@ class Tier1SingleMixin(MixinHost):
         for bs in branches:
             b_it = bs.select_items[pos]
             c_def = self._schemas_lower[bs.base_table.lower()].columns.get(b_it.source_col or "")
-            if c_def is None or not DialectBaseMixin._PG_INTEGER_TYPE_RE.fullmatch(
-                re.sub(r"\s+", " ", c_def.data_type.strip().upper())
-            ):
+            tt = parse_type_text(c_def.data_type, self.dialect) if c_def is not None else None
+            if tt is None or tt.params is not None or tt.array_dims or tt.head_words not in _PG_INTEGER_TYPES:
                 return True
         return False
 
@@ -1774,14 +1779,10 @@ class Tier1SingleMixin(MixinHost):
                 derived_avg_reader_map[item.alias.lower()] = (
                     f"(CASE WHEN {q_cnt} = 0 THEN NULL ELSE {derived} END)"
                 )
-            bound_t = self._bound_output_type(item.alias)
-            if bound_t and bound_t.lower().startswith(("decimal", "numeric")):
-                # The division's own precision can exceed the engine's AVG
-                # result type; the value has the same scale and fits the
-                # engine's type (the engine returns it in that type).
-                derived_avg_reader_map[item.alias.lower()] = (
-                    f"CAST({derived_avg_reader_map[item.alias.lower()]} AS {bound_cast_target(bound_t)})"
-                )
+            # The division's own precision can exceed the engine's AVG type.
+            derived_avg_reader_map[item.alias.lower()] = self._read_as_bound_type(
+                item.alias, derived_avg_reader_map[item.alias.lower()]
+            )
 
         # SQLite SUM columns hold the RAISE marker where the original view
         # raises "integer overflow" (see _sqlite_nonraising_sum_sql).
@@ -2734,7 +2735,7 @@ class Tier1SingleMixin(MixinHost):
         for g_expr in self._effective_group_by_exprs:
             lhs_g = self._rewrite_expr_for_record(g_expr, q_ref)
             if record_prefix == self._backing_table_name():
-                lhs_g = self._pg_cast_if_array_expr(lhs_g, g_expr)
+                lhs_g = self._pg_cast_if_array_expr(lhs_g, g_expr, stored_col=self._group_col_alias(g_expr))
             rhs_g = _group_record_expr(g_expr)
             is_nn = self._is_simple_col_ref(g_expr) and self._col_def(g_expr).not_null
             if self.dialect == Dialect.POSTGRES and not is_nn:
@@ -2819,7 +2820,9 @@ class Tier1SingleMixin(MixinHost):
             return " AND ".join(
                 self._pg_nnd_key_eq(
                     f"{target_table}.{self._q(self._group_col_alias(g))}",
-                    self._pg_cast_if_array_expr(self._rewrite_expr_for_record(g, record_prefix), g),
+                    self._pg_cast_if_array_expr(
+                        self._rewrite_expr_for_record(g, record_prefix), g, stored_col=self._group_col_alias(g)
+                    ),
                 )
                 for g in grp_exprs
             )

@@ -8,7 +8,6 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tupl
 
 from .dialects import DialectMixin
 from .engines import (
-    bound_cast_target,
     DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineSubdialect,
@@ -231,7 +230,6 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
             decomposed_ok,
         ) = stage3._decompose_compound_aggregates_and_having()
         eff_group_by = tuple(stage3._resolve_effective_group_by_exprs())
-        comp_reader_exprs = _cast_to_bound_decimal(stage3, comp_reader_exprs)
 
         stage4 = stage3.with_ir(
             working_select_items=tuple(work_items),
@@ -486,19 +484,3 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         if self._context.ir.uall_orig_item_map is not None:
             return self._context.ir.uall_orig_item_map
         return MappingProxyType({})
-
-
-def _cast_to_bound_decimal(stage: Any, reader_exprs: Dict[str, str]) -> Dict[str, str]:
-    """A reader expression computed from stored columns (``COALESCE(SUM)``,
-    ``AVG(x) * 2``) takes the precision of the stored columns, which can exceed
-    the engine's DECIMAL/NUMERIC result type of the column (the same scale):
-    cast it to the bound type, so the materialized view reads with exactly the
-    live view's type. The value fits that type: the engine returns it in it."""
-    out = dict(reader_exprs)
-    for alias, expr in reader_exprs.items():
-        bound = stage._bound_output_type(alias)
-        suffix = f" AS {stage._q(alias)}"
-        if not bound or not bound.lower().startswith(("decimal", "numeric")) or not expr.endswith(suffix):
-            continue
-        out[alias] = f"CAST({expr[: -len(suffix)]} AS {bound_cast_target(bound)}){suffix}"
-    return out

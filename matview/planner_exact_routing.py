@@ -961,6 +961,25 @@ class ExactAggregateRoutingMixin(MixinHost):
         name that is not an output column, and offline."""
         return dict(self.view.native_result_types).get(column.lower())
 
+    def _read_as_bound_type(self, column: str, expr: str) -> str:
+        """``expr``, a reader expression that computes the output column
+        ``column`` from stored columns, cast to the column's bound type where
+        its own type would read otherwise: a DECIMAL/NUMERIC takes the stored
+        columns' larger precision (same scale), a MariaDB DOUBLE(M,D) another
+        display width M (same decimals D, which round the output). The value
+        fits the bound type: the engine returns it in that type. A MySQL CAST
+        takes no UNSIGNED (the value's sign is already the engine's)."""
+        bound = self._bound_output_type(column)
+        tt = parse_type_text(bound, self.dialect) if bound else None
+        if tt is None or tt.head_words not in (("DECIMAL",), ("NUMERIC",), ("DOUBLE",)):
+            return expr
+        if tt.params is None:
+            return expr if tt.name == "DOUBLE" else f"CAST({expr} AS {tt.name})"
+        if not tt.params_are_ints:
+            return expr
+        params = ", ".join(str(tt.param_int(i)) for i in range(len(tt.params)))
+        return f"CAST({expr} AS {tt.name}({params}))"
+
     def _native_scalar_storage_type(self, item: SelectItem) -> Optional[str]:
         """Native result type of a non-aggregate item that is one call of a
         scalar function classified through the engine catalog."""

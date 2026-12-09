@@ -75,6 +75,7 @@ from matview_sync import (
     parse_view_index_spec,
 )
 import matview_sync as _matview_sync_module
+from matview import binding
 from matview.dialects.emitters import mysql_read_committed_guard_sql
 from matview.diagnostics import DiagnosedRefusal
 
@@ -3477,7 +3478,14 @@ def _adapt_suite_schema_for_dialect(schema_sql: str, dialect: Dialect) -> str:
     return schema_sql
 
 
-def _adapt_view_ddl_for_dialect(v_ddl: str, dialect: Dialect) -> str:
+def _adapt_view_ddl_for_dialect(v_ddl: str, dialect: Dialect, live_server: bool = False) -> str:
+    if live_server:
+        # A live server binds the definition itself, so it must be the
+        # engine's own SQL: the SQLite-only spellings (TOTAL, MySQL FULL JOIN)
+        # are written as the live reference writes them.
+        m_view = re.fullmatch(r"(?is)\s*(CREATE\s+VIEW\s+\S+\s+AS\s+)(.*?)\s*;?\s*", v_ddl)
+        if m_view:
+            v_ddl = f"{m_view.group(1)}{_rewrite_live_reference_select_for_dialect(m_view.group(2), dialect)};"
     if "WITH RECURSIVE tree(id, path, team, depth) AS (SELECT id, label, team, 1" in v_ddl:
         if dialect == Dialect.MYSQL:
             return v_ddl.replace(
@@ -3742,6 +3750,9 @@ def _run_unified_50_view_battery(
     limitation_override_views = 0
     for v_idx, (v_name, v_sel) in enumerate(view_specs):
         schema_source: Any = conn if (v_idx % 2 == 1) else schema
+        if dialect != Dialect.SQLITE and binding.driver_family(conn) != "sqlite":
+            # A live server binds the definition: its own SQL (as _adapt_view_ddl_for_dialect).
+            v_sel = _rewrite_live_reference_select_for_dialect(v_sel, dialect)
         compile_options: Dict[str, Any] = {
             "dialect": dialect,
             "incremental_backfill": inc_mode,
@@ -4075,11 +4086,11 @@ class MVTestRunner:
                 batch_supported = 0
                 batch_overrides = 0
                 for v_idx, (v_name, v_ddl) in enumerate(chunk):
-                    eff_v_ddl = _adapt_view_ddl_for_dialect(v_ddl, eff_dialect)
                     # Live servers: the connection, so the engine types the
                     # stored columns as at registration. Otherwise alternate the
                     # connection and the schema text (offline typing).
                     live_server = engine_label.startswith("LIVE ") and eff_dialect != Dialect.SQLITE
+                    eff_v_ddl = _adapt_view_ddl_for_dialect(v_ddl, eff_dialect, live_server)
                     schema_source: Any = conn if (live_server or v_idx % 2 == 1) else eff_schema
                     try:
                         plan, used_override, limitation_codes = _compile_plan_for_test(

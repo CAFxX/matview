@@ -2026,7 +2026,10 @@ def test_nondeterministic_collation_edge_cases_and_offline_guard(make_env) -> No
     cur.execute("DELETE FROM eda WHERE id = 1")
     env.conn.commit()
     cur.execute("SELECT k FROM v_edge_da")
-    assert cur.fetchall() == [(["a"],)]
+    mv_rows = cur.fetchall()
+    cur.execute(v_da.select)
+    # The live view's type, ci_dom[] (psycopg2 reads an array of a domain as text).
+    assert mv_rows == cur.fetchall() == [("{a}",)]
     cur.execute("DELETE FROM eda WHERE id = 2")
     env.conn.commit()
     cur.execute("SELECT k FROM v_edge_da")

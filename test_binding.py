@@ -1288,6 +1288,23 @@ class BindObjectNameTests(unittest.TestCase):
                       f"{prefix}x_{token}", f"{prefix}\u00b2_{token}", f"{prefix}_{token}", f"x{prefix}1_{token}"):
             self.assertIsNone(names.bind_object_time(other), other)
 
+    def test_owned_pymysql_connection_keeps_the_callers_tls_mode(self) -> None:
+        # A caller without TLS options gets PyMySQL's preferred mode (plain TCP
+        # where the server has no TLS); the owned connection must not turn it
+        # into required TLS (MariaDB 10.11 in CI has none).
+        import pymysql
+
+        for options, required in (({}, False), ({"ssl_verify_cert": True}, True)):
+            caller = pymysql.connect(host="127.0.0.1", user="u", defer_connect=True, **options)
+            opened: List[Dict[str, Any]] = []
+            connect = binding.owned_connector(caller)
+            assert connect is not None
+            with mock.patch.object(pymysql, "connect", lambda **kw: opened.append(kw)):
+                connect()
+            self.assertEqual("ssl" in opened[0], required, options)
+            if required:
+                self.assertIs(opened[0]["ssl"], caller.ctx)
+
 
 class ShadowComparisonTests(unittest.TestCase):
     def test_shadow_comparison_with_the_python_model(self) -> None:
