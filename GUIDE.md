@@ -1513,7 +1513,8 @@ unmaintained:
 - MariaDB replaces a trigger atomically (`CREATE OR REPLACE TRIGGER`).
 - MySQL has no such statement, so the swap fails closed: a guard trigger
   (`<trigger>_g`) that rejects every write to the table with SQLSTATE 45000
-  is created first, then the old trigger is dropped, the new one created and
+  (the failed statement is rolled back with everything its triggers did) is
+  created first, then the old trigger is dropped, the new one created and
   the guard dropped. A write that runs during the swap (milliseconds) fails
   and can be retried; it never runs unmaintained. No table is locked, so an
   open read of a materialized view does not delay the swap. If the client dies
@@ -1522,10 +1523,24 @@ unmaintained:
   `check_schema_drift()` reports the views as `triggers_swap_interrupted`.
   The old trigger is restored if the server rejects the new one.
 
+A trigger keeps the `sql_mode`, client character set and collations of the
+session that created it, and its body runs with its definer's privileges. A
+rebuild re-creates every view's block, so it never takes them from the session
+that happens to run it: every shared trigger is installed under the server's
+default `sql_mode`, client character set utf8mb4 and the database collation
+as connection collation (the session's own settings are restored after), and
+read back to check it. A registration or drop that would rebuild a shared
+trigger created by another account fails before changing anything: run it as
+that account. A client whose character set is not utf8mb4 cannot install a
+view whose trigger text is not ASCII (connect with `charset=utf8mb4`). With
+`lower_case_table_names` 1 or 2, prefixes that differ only in case name one
+catalog and share its triggers and locks.
+
 `check_schema_drift()` reports `triggers_missing` for every view whose block is
-absent from its shared trigger (dropped, or rebuilt without it out of band);
-as for any view on MySQL/MariaDB, restore it with `drop_view()` and
-`register_view()`. The standalone script of one view
+absent from its shared trigger (dropped, or rebuilt without it out of band),
+and `triggers_modified` when the trigger was re-created out of band under
+other session attributes; as for any view on MySQL/MariaDB, restore it with
+`drop_view()` and `register_view()`. The standalone script of one view
 (`generate`, `--diff` of an unregistered view) still shows per-view triggers
 that are valid on their own; apply scripts of several views on one table
 through `register` instead, which shares them.

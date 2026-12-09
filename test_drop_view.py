@@ -312,7 +312,13 @@ class _DropContract:
         self.assertGreater(len(triggers), 1)
         with reordered():
             self.assertEqual(mgr.planned_drop("v_dist"), planned)
-        self.q(f"DROP TRIGGER {triggers[0]}")
+        if any(step.kind == "shared trigger" for step in planned):
+            # MySQL/MariaDB take the shared trigger steps from the catalog (a drop rebuilds them
+            # whatever is installed): the real change is to one of the view's tables.
+            table = next(step.name for step in planned if step.kind == "table")
+            self.q(f"DROP TABLE {table}")
+        else:
+            self.q(f"DROP TRIGGER {triggers[0]}")
         s0 = self.snapshot()
         with reordered(), self.assertRaisesRegex(UnsafeDropError, "changed since they were reviewed"):
             mgr.drop_view("v_dist", expected_objects=planned)

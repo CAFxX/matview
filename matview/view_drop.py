@@ -304,8 +304,9 @@ def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) ->
 
 def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[str, Any], rules: NameRules) -> DropPlan:
     """The maintenance triggers are shared per table (``mysql_shared_triggers``): one step per shared
-    trigger the view takes part in, which rebuilds it without the view's block (and removes it when
-    no other view runs in it)."""
+    trigger the view records, which rebuilds it without the view's block (and removes it, with a stale
+    swap guard, when no other view runs in it). The steps come from the catalog, not from the live
+    trigger list, which MariaDB can return without a table under concurrent DDL."""
     execute(cur, bound_sql("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ", Slot.NEXT), (schema,))
     by_name = {rules.stored(str(n)): (str(n), "view" if str(t).upper() == "VIEW" else "table") for n, t in cur.fetchall()}
     relations: List[str] = []
@@ -317,23 +318,20 @@ def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[s
             raise _kind_mismatch(schema, name, role, found[1])
         relations.append(found[0])
     owned = {rules.stored(r) for r in relations}
-    recorded = {rules.stored(t): i for i, t in enumerate(entry["trigger_names"])}
-    # A swap guard left by an interrupted rebuild stands for its shared trigger (which may be gone).
-    guarded = {rules.stored(mysql_shared_triggers.guard_trigger_name(t)): t for t in entry["trigger_names"]}
-    execute(cur, bound_sql("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ", Slot.NEXT), (schema,))
-    triggers: List[str] = []
-    for n, tbl in cur.fetchall():
-        if rules.stored(str(n)) in recorded:
-            triggers.append(str(n))
-        elif rules.stored(str(n)) in guarded:
-            triggers.append(guarded[rules.stored(str(n))])
-        elif rules.stored(str(tbl)) in owned:
+    recorded = {rules.stored(t) for t in entry["trigger_names"]}
+    rows = mysql_shared_triggers.read_information_schema(
+        cur,
+        execute,
+        bound_sql("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ", Slot.NEXT),
+        (schema,),
+    )
+    for n, tbl in rows:
+        if rules.stored(str(tbl)) in owned and rules.stored(str(n)) not in recorded:
             raise _user_trigger_error(view, str(n), str(tbl), "is attached to it and would be dropped with it")
-    triggers = sorted(set(triggers), key=lambda n: recorded[rules.stored(n)])
     steps: List[DropObject] = []
     if relations and rules.same(relations[0], view):
         steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.MYSQL, schema)))
-    steps += [DropObject("shared trigger", t, "") for t in triggers]
+    steps += [DropObject("shared trigger", t, "") for t in dict.fromkeys(entry["trigger_names"])]
     steps += [
         DropObject("table", r, _drop_sql("TABLE", r, Dialect.MYSQL, schema)) for r in relations if not rules.same(r, view)
     ]

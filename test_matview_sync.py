@@ -2669,6 +2669,9 @@ class TranspiledConnectionAdapter:
         flags=re.I | re.S,
     )
 
+    # sql_mode, character_set_client, collation_connection, collation_database (and character_set_results).
+    _MYSQL_EMULATED_SESSION = ("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION", "utf8mb4", "utf8mb4_unicode_ci", "utf8mb4_unicode_ci")
+
     def _drop_mysql_shared_trigger(self, name: str) -> None:
         _, parts = self._mysql_shared_triggers.pop(name.lower(), ("", []))
         for part in parts:
@@ -2701,10 +2704,31 @@ class TranspiledConnectionAdapter:
             # can meet it; only its existence (drift, repair) is emulated.
             self._mysql_swap_guards.add(m_guard.group(1).lower())
             return [], 0
+        # The pinned session of a rebuild (one emulated session: its attributes are what it reads).
+        if s_up.startswith(("SET SESSION SQL_MODE", "SET SESSION COLLATION_CONNECTION", "SET SESSION CHARACTER_SET_RESULTS", "SET NAMES")):
+            return [], 0
+        if s_up == "SHOW WARNINGS":
+            return [], 0
+        if s_up == "SELECT CURRENT_USER()":
+            return [("root@%",)], 1
+        if s_up == "SELECT @@LOWER_CASE_TABLE_NAMES":
+            return [(0,)], 1
+        if s_up == "SELECT @@SESSION.COLLATION_DATABASE":
+            return [(self._MYSQL_EMULATED_SESSION[3],)], 1
+        if s_up == "SELECT @@SESSION.CHARACTER_SET_CLIENT":
+            return [("utf8mb4",)], 1
+        if s_up.startswith("SELECT @@SESSION.SQL_MODE, @@SESSION.CHARACTER_SET_CLIENT, @@SESSION.COLLATION_CONNECTION, "):
+            return [self._MYSQL_EMULATED_SESSION], 1
         m_show = re.match(r"SHOW\s+CREATE\s+TRIGGER\s+`?(\w+)`?\s*;?$", s, flags=re.I)
         if m_show:
-            entry = self._mysql_shared_triggers.get(m_show.group(1).lower())
-            return ([(m_show.group(1), "", entry[0])], 1) if entry else ([], 0)
+            name = m_show.group(1).lower()
+            entry = self._mysql_shared_triggers.get(name)
+            if entry is None and name not in self._mysql_swap_guards:
+                return [], 0
+            ddl = entry[0] if entry else f"CREATE TRIGGER `{name}` BEFORE INSERT ON `t` FOR EACH ROW\nBEGIN\nEND;"
+            shown = re.sub(r"^CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER", "CREATE DEFINER=`root`@`%` TRIGGER", ddl, flags=re.I)
+            attrs = self._MYSQL_EMULATED_SESSION
+            return [(m_show.group(1), attrs[0], shown, attrs[1], attrs[2], attrs[3], None)], 1
         if "INFORMATION_SCHEMA.TRIGGERS" in s_up and "ORDER BY ACTION_TIMING" in s_up:
             # (name, timing, event) of the shared triggers on the table the lookup names.
             table = str((params or [""])[-1]).strip("`").lower()

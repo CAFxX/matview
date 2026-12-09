@@ -434,7 +434,7 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
             class InterceptingCursor(CursorTrackingWrapper):
                 def execute(self, sql: str, *a: Any, **kw: Any) -> Any:
                     executed_statements.append(sql)
-                    if "CREATE TRIGGER" in sql.upper():
+                    if sql.lstrip().upper().startswith("CREATE TRIGGER"):
                         raise sqlite3.OperationalError("Simulated MySQL trigger error (e.g. syntax or permission)")
                     # If simulating MySQL on SQLite, adjust MySQL-specific clauses so DDL succeeds in SQLite
                     if "CREATE ALGORITHM" in sql:
@@ -445,6 +445,15 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
                         return self._real_cursor.execute("SELECT 1")
                     if "information_schema.TRIGGERS" in sql:
                         return self._real_cursor.execute("SELECT NULL, NULL, NULL WHERE 0")
+                    # Nor do the rebuild's pinned session and its reads of single triggers.
+                    upper = sql.lstrip().upper()
+                    if upper.startswith(("SET SESSION", "SET NAMES")):
+                        return self._real_cursor.execute("SELECT 1")
+                    if upper.startswith(("SHOW CREATE TRIGGER", "SHOW WARNINGS")):
+                        return self._real_cursor.execute("SELECT NULL WHERE 0")
+                    if upper.startswith(("SELECT @@", "SELECT CURRENT_USER()")):
+                        value = "'root@%'" if "CURRENT_USER" in upper else "'0'"
+                        return self._real_cursor.execute("SELECT " + ", ".join([value] * max(1, upper.count("@@"))))
                     if a:  # the pending catalog row (committed first on MySQL): pyformat -> qmark
                         sql = sql.replace("%s", "?")
                     return self._real_cursor.execute(sql, *a, **kw)
