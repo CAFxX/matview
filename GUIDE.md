@@ -366,7 +366,7 @@ hold several `CREATE VIEW` statements, and `CREATE INDEX` statements on a view
   The drift statuses are `ok`, `drifted` (a base table or the definition
   changed), `invalid` (the stored definition no longer compiles, or the source
   is unsupported), `backfill_incomplete`, `triggers_missing`,
-  `triggers_disabled`, `triggers_modified`, `triggers_out_of_order`,
+  `triggers_swap_interrupted` (MySQL), `triggers_disabled`, `triggers_modified`, `triggers_out_of_order`,
   `triggers_orphaned` and `partitions_changed`; the trigger and partition
   statuses are detected per engine, see [Replacement, schema changes and
   repair](#replacement-schema-changes-and-repair).
@@ -1136,6 +1136,8 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   rebuild is refused (exit code 3) because it cannot be atomic.
 - `--check-drift` compares each registered view with the live schema: `ok`,
   `drifted`, `invalid`, `backfill_incomplete`, or `triggers_missing`,
+  `triggers_swap_interrupted` (MySQL: an interrupted swap of a shared trigger
+  left the guard that fails every write; `--repair` completes it),
   `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE TRIGGER`),
   `triggers_modified` (PostgreSQL maintenance/helper function body,
   `search_path`, or trigger definition altered out of band),
@@ -1499,20 +1501,26 @@ table (measured on MySQL 8.4, one `UPDATE`: 20 float views 1.29 GiB; MariaDB
 11.8: 0.62 GiB resident; every pooled connection keeps its own copy).
 
 So the triggers are shared: a table has at most one trigger per timing and
-event (`__matview_trgs_<table>_ai` / `_ad` / `_au`, and `_bi` / `_bd` / `_bu`
-when a view locks rows before the write), whose body runs each registered view's
-block, views in the order of their names. Parsed memory is then linear in the
-views on a table (MySQL 8.4, same `UPDATE`: 20 views 78 MiB, 40 views 154 MiB).
-Registering or dropping a view rebuilds the shared triggers of its tables from
-the catalog, under a lock that serializes rebuilds. The swap leaves no window in
-which a write is unmaintained:
+event and catalog (`<prefix>trgs_<table>_ai` / `_ad` / `_au`, and `_bi` / `_bd` /
+`_bu` when a view locks rows before the write; `matview_trgs_...` for the empty
+prefix), whose body runs each registered view's block, views in the order of
+their names. Parsed memory is then linear in the views on a table (MySQL 8.4,
+same `UPDATE`: 20 views 78 MiB, 40 views 154 MiB). Registering or dropping a
+view rebuilds the shared triggers of its tables from the catalog, under a lock
+that serializes rebuilds. The swap leaves no window in which a write is
+unmaintained:
 
 - MariaDB replaces a trigger atomically (`CREATE OR REPLACE TRIGGER`).
-- MySQL has no such statement, so the table is held with `LOCK TABLES ... WRITE`
-  while its old triggers are dropped and the new ones created (writers wait for
-  milliseconds; the old trigger is restored if the server rejects the new one).
-  This needs the `LOCK TABLES` privilege, only when a trigger that already runs
-  views is replaced (the first view on a table creates plain triggers).
+- MySQL has no such statement, so the swap fails closed: a guard trigger
+  (`<trigger>_g`) that rejects every write to the table with SQLSTATE 45000
+  is created first, then the old trigger is dropped, the new one created and
+  the guard dropped. A write that runs during the swap (milliseconds) fails
+  and can be retried; it never runs unmaintained. No table is locked, so an
+  open read of a materialized view does not delay the swap. If the client dies
+  mid-swap the guard stays: writes to the table fail until `repair_view()`
+  (or the next registration or drop on the table) completes the swap, and
+  `check_schema_drift()` reports the views as `triggers_swap_interrupted`.
+  The old trigger is restored if the server rejects the new one.
 
 `check_schema_drift()` reports `triggers_missing` for every view whose block is
 absent from its shared trigger (dropped, or rebuilt without it out of band);

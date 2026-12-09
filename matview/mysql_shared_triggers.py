@@ -15,20 +15,31 @@ What a view stores. The generator still emits, per view, one standalone
 view is valid on its own). The catalog records those texts; the installed
 object is the shared trigger named by `shared_trigger_name`, whose body runs
 each recorded view's body as a nested ``BEGIN ... END`` block, views in the
-order of their names. A registration or a drop is a rebuild of the shared
-triggers of the tables it touches from the catalog (`sync_table`), so the
-catalog alone decides what is installed and a rebuild is idempotent. A rebuild
-interrupted by a lost connection between the DROP and the CREATE leaves the
-trigger missing: writes in between are not maintained until the next rebuild
-restores the trigger (drift reports it as ``triggers_missing``; the affected
-views are then re-registered).
+order of their names. A registration or a drop is a rebuild of the named
+shared triggers from the catalog (`sync_shared_triggers`), so the catalog alone
+decides what is installed and a rebuild is idempotent.
 
-Swapping a shared trigger. MySQL has no atomic ``CREATE OR REPLACE TRIGGER``:
-the table is held with ``LOCK TABLES ... WRITE`` while the old trigger is
-dropped and the new one created, so no write runs unmaintained in between (the
-privilege is needed only when a trigger that already runs views is replaced; a
-new definition that the server rejects restores the old one). MariaDB replaces
-atomically and keeps the old trigger when the new one is rejected.
+Ownership. A shared trigger belongs to exactly one catalog: its name is
+derived from the catalog table's name (`trigger_namespace`), which no other
+catalog has, and a rebuild only touches the triggers it names. A catalog entry
+records trigger DDLs only while the view's objects exist (the manager records
+them after creating the tables and clears them before dropping them), so a
+rebuild never installs the block of a view whose registration crashed before
+its tables existed, or whose drop removed them.
+
+Swapping a shared trigger. MariaDB replaces it atomically (``CREATE OR
+REPLACE TRIGGER``, the old trigger kept when the new one is rejected). MySQL
+has no such statement, so the swap fails closed: a guard trigger
+(`guard_trigger_name`), a ``BEFORE`` trigger that fires first and raises
+SQLSTATE 45000, is created, then the old trigger is dropped, the new one
+created and the guard dropped. Each statement takes the exclusive metadata lock
+on the table, which waits for the transactions that write it, so a write sees
+the old trigger, the guard or the new trigger, never none: a write during the
+swap fails (and can be retried) instead of running unmaintained, and a swap
+interrupted by a lost connection leaves the guard, failing every write until
+a rebuild of that trigger (`repair_view()`) completes it. No table lock is
+taken, so readers of materialized views never delay a swap. A new definition
+the server rejects restores the old trigger.
 
 Concurrent rebuilds are serialized by the caller (a named lock); this module
 only reads the catalog entries it is given.
@@ -53,8 +64,8 @@ Execute = Callable[[Any, BoundSQL, Sequence[Any]], Any]
 
 _TIMINGS = frozenset({"BEFORE", "AFTER"})
 _EVENTS = frozenset({"INSERT", "UPDATE", "DELETE"})
-# Server errors of a missing LOCK TABLES / TRIGGER privilege.
-_PRIVILEGE_ERRNOS = frozenset({1044, 1142, 1227})
+_NO_SUCH_TABLE = 1146  # ER_NO_SUCH_TABLE
+_CATALOG_SUFFIX = "catalog"
 
 
 class RowTrigger(NamedTuple):
@@ -126,20 +137,49 @@ def table_parts(table: str) -> Tuple[Optional[str], str]:
     return (names[0], names[1]) if len(names) == 2 else (None, names[0])
 
 
-def shared_trigger_name(object_prefix: str, trigger: RowTrigger) -> str:
-    """The shared trigger a block belongs to: one per (prefix, table, timing, event).
+def _case_proof(name: str) -> str:
+    """``name`` lower-cased, with a short hash of its exact spelling when that had upper case.
 
-    Two views on one table get the same name. A table name with upper-case
-    letters carries a short hash of its exact spelling, so that names differing
-    only in case stay distinct on servers that fold the case of trigger names,
-    and a table of another schema never shares a name with one of the same
-    name here.
+    Trigger names are compared without case, table and catalog names may not be."""
+    return name.lower() if name == name.lower() else f"{name.lower()}_{hashlib.sha1(name.encode()).hexdigest()[:6]}"
+
+
+def trigger_namespace(catalog_table: str) -> str:
+    """The name prefix of the shared triggers of the catalog ``catalog_table``.
+
+    Derived from the catalog's own name (``<object_prefix>catalog``, or
+    ``matview_catalog`` for the empty prefix), never from a default two
+    catalogs could share: distinct catalogs get distinct prefixes.
+    """
+    if not catalog_table.endswith(_CATALOG_SUFFIX):
+        raise ValueError(f"not a matview catalog table name: {catalog_table!r}")
+    stem = catalog_table[: -len(_CATALOG_SUFFIX)]
+    return stem if stem == stem.lower() else f"{_case_proof(stem)}_"
+
+
+def shared_trigger_name(catalog_table: str, trigger: RowTrigger) -> str:
+    """The shared trigger a block belongs to: one per (catalog, table, timing, event).
+
+    Two views of one catalog on one table get the same name. A table name with
+    upper-case letters carries a short hash of its exact spelling, so that
+    names differing only in case stay distinct on servers that fold the case
+    of trigger names, and a table of another schema never shares a name with
+    one of the same name here.
     """
     schema, table = table_parts(trigger.table)
     written = table if schema is None else f"{schema}.{table}"
-    stem = written.lower() if written == written.lower() else f"{written.lower()}_{hashlib.sha1(written.encode()).hexdigest()[:6]}"
     suffix = "_" + trigger.timing[0].lower() + trigger.event[0].lower()
-    return bounded_identifier(f"{object_prefix or '__matview_'}trgs_", stem, suffix)
+    return bounded_identifier(f"{trigger_namespace(catalog_table)}trgs_", _case_proof(written), suffix)
+
+
+def guard_trigger_name(shared_name: str) -> str:
+    """The guard trigger of a MySQL swap of ``shared_name`` (see the module docstring).
+
+    Shared names end in ``_<timing><event>`` and have at most 62 characters,
+    so guard names fit in 64 and never equal a shared name."""
+    guard = f"{shared_name}_g"
+    assert len(guard) <= 64, guard
+    return guard
 
 
 def _trigger_ddl(
@@ -179,25 +219,21 @@ def _q(name: str) -> str:
     return quote_sql_identifier(name, Dialect.MYSQL, allow_qualified=False)
 
 
-def entry_triggers(object_prefix: str, entry: Mapping[str, Any]) -> List[Tuple[str, RowTrigger]]:
+def entry_triggers(catalog_table: str, entry: Mapping[str, Any]) -> List[Tuple[str, RowTrigger]]:
     """``(shared name, block)`` for every trigger DDL a catalog entry records, in recorded order."""
-    return [(shared_trigger_name(object_prefix, rt), rt) for rt in map(parse_row_trigger, entry.get("trigger_ddls") or ())]
+    return [(shared_trigger_name(catalog_table, rt), rt) for rt in map(parse_row_trigger, entry.get("trigger_ddls") or ())]
 
 
-def shared_trigger_names(object_prefix: str, entry: Mapping[str, Any]) -> List[str]:
+def shared_trigger_names(catalog_table: str, entry: Mapping[str, Any]) -> List[str]:
     """The installed trigger names of a view's DDLs (first occurrence order, no repeats)."""
-    return list(dict.fromkeys(name for name, _ in entry_triggers(object_prefix, entry)))
+    return list(dict.fromkeys(name for name, _ in entry_triggers(catalog_table, entry)))
 
 
-def desired_triggers(
-    object_prefix: str, catalog: Mapping[str, Mapping[str, Any]], exclude: Optional[str] = None
-) -> Dict[str, SharedTrigger]:
-    """Every shared trigger the catalog calls for, views in name order, ``exclude`` left out."""
+def desired_triggers(catalog_table: str, catalog: Mapping[str, Mapping[str, Any]]) -> Dict[str, SharedTrigger]:
+    """Every shared trigger the catalog calls for, views in name order."""
     blocks: Dict[str, List[RowTrigger]] = {}
     for view in sorted(catalog):
-        if view == exclude:
-            continue
-        for name, rt in entry_triggers(object_prefix, catalog[view]):
+        for name, rt in entry_triggers(catalog_table, catalog[view]):
             blocks.setdefault(name, []).append(rt)
     out: Dict[str, SharedTrigger] = {}
     for name, items in blocks.items():
@@ -207,7 +243,7 @@ def desired_triggers(
 
 
 def missing_views(
-    object_prefix: str, catalog: Mapping[str, Mapping[str, Any]], live_bodies: Mapping[str, str]
+    catalog_table: str, catalog: Mapping[str, Mapping[str, Any]], live_bodies: Mapping[str, str]
 ) -> Set[str]:
     """Views with a recorded block that its live shared trigger does not contain.
 
@@ -217,7 +253,7 @@ def missing_views(
     """
     out: Set[str] = set()
     for view, entry in catalog.items():
-        for name, rt in entry_triggers(object_prefix, entry):
+        for name, rt in entry_triggers(catalog_table, entry):
             if rt.body not in live_bodies.get(name.lower(), ""):
                 out.add(view)
                 break
@@ -286,109 +322,107 @@ def _precedes(live: Sequence[_Live], target: SharedTrigger, own: Set[str]) -> Op
     )
 
 
-def sync_table(
+def _guard_ddl(guard: str, target: SharedTrigger, live: Sequence[_Live]) -> str:
+    """A ``BEFORE`` trigger, first of the table's triggers for the event, that fails the write."""
+    first_before = next((t.name for t in live if t.timing == "BEFORE" and t.event == target.event), None)
+    shown = "".join(c for c in target.name if c.isalnum() or c == "_")  # a plain literal under any sql_mode
+    message = f"matview {shown}: trigger swap; retry, or repair_view() if it persists"
+    body = f"BEGIN\nSIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}';\nEND"
+    return _trigger_ddl(guard, "BEFORE", target.event, target.table, body, precedes=first_before)
+
+
+def _errno(exc: BaseException) -> Any:
+    return getattr(exc, "args", (None,))[0] if getattr(exc, "args", None) else None
+
+
+def schema_trigger_names(cur: Any) -> Set[str]:
+    """The lower-cased names of every trigger of the current database."""
+    cur.execute("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()")
+    return {str(r[0]).lower() for r in cur.fetchall()}
+
+
+def sync_shared_triggers(
     cur: Any,
     execute: Execute,
     *,
-    table: str,
-    wanted: Mapping[str, Optional[SharedTrigger]],
-    own_names: Set[str],
-    mariadb: bool,
-) -> None:
-    """Make the shared triggers named in ``wanted`` on ``table`` what the catalog says.
-
-    ``wanted[name]`` is the trigger to install, or ``None`` to remove it.
-    ``own_names`` (lower-cased) are all shared triggers of this catalog, which a
-    ``PRECEDES`` clause must not name. Removing needs no lock. Replacing runs
-    atomically on MariaDB; on MySQL under ``LOCK TABLES table WRITE`` (see the
-    module docstring), restoring the old trigger when the new one is rejected.
-    """
-    live = _live_triggers(cur, execute, table)
-    live_by_name = {t.name.lower(): t for t in live}
-    for name, target in wanted.items():
-        if target is None:
-            if name.lower() in live_by_name:
-                cur.execute(build_drop_sql("TRIGGER", name, dialect=Dialect.MYSQL, allow_qualified=False))
-    installs = {n: t for n, t in wanted.items() if t is not None}
-    if not installs:
-        return
-    if mariadb:
-        for name, target in installs.items():
-            cur.execute(target.ddl(_precedes(live, target, own_names | {name.lower()}), or_replace=True))
-        return
-    replacing = any(n.lower() in live_by_name for n in installs)
-    if not replacing:
-        for name, target in installs.items():
-            cur.execute(target.ddl(_precedes(live, target, own_names | {name.lower()})))
-        return
-    try:
-        cur.execute(f"LOCK TABLES {table} WRITE;")
-    except Exception as exc:
-        if getattr(exc, "args", (None,))[0] in _PRIVILEGE_ERRNOS:
-            raise RuntimeError(
-                f"replacing the shared maintenance trigger of {table} needs the LOCK TABLES privilege "
-                f"(MySQL has no atomic CREATE OR REPLACE TRIGGER): {exc}"
-            ) from exc
-        raise
-    try:
-        for name, target in installs.items():
-            old = live_by_name.get(name.lower())
-            ddl = target.ddl(_precedes(live, target, own_names | {name.lower()}))
-            old_body = original_body(cur, name) if old is not None else None
-            if old is not None:
-                cur.execute(build_drop_sql("TRIGGER", name, dialect=Dialect.MYSQL, allow_qualified=False))
-            try:
-                cur.execute(ddl)
-            except Exception:
-                if old is not None and old_body is not None:
-                    cur.execute(
-                        _trigger_ddl(
-                            old.name, old.timing, old.event, table, old_body,
-                            precedes=_precedes(live, target, own_names | {name.lower()}),
-                        )
-                    )
-                raise
-    finally:
-        cur.execute("UNLOCK TABLES;")
-
-
-def sync_view_triggers(
-    cur: Any,
-    execute: Execute,
-    *,
-    object_prefix: str,
+    catalog_table: str,
     catalog: Mapping[str, Mapping[str, Any]],
-    view: str,
-    include: bool,
+    names: Collection[str],
     mariadb: bool,
-    only: Optional[Collection[str]] = None,
 ) -> None:
-    """Rebuild the shared triggers ``view`` takes part in (just ``only``, when given), from ``catalog``.
+    """Make each named shared trigger of ``catalog_table`` what ``catalog`` says.
 
-    ``include`` False rebuilds them without the view (its catalog entry may
-    still exist). Tables are processed in name order, each under one lock
-    section, so concurrent rebuilds take table locks in one order.
+    A name the catalog has no block for is removed (wherever it lives, e.g.
+    on a table renamed out of band), with a stale guard. A trigger whose table
+    no longer exists cannot be installed: the old one is removed and the views
+    that read the table are reported by the drift check. Names are processed in
+    order; each swap is atomic on MariaDB and guarded on MySQL (module docstring).
     """
-    selected = None if only is None else {n.lower() for n in only}
-    desired = desired_triggers(object_prefix, catalog, exclude=None if include else view)
-    own_names = {name.lower() for name in desired_triggers(object_prefix, catalog)}
-    by_table: Dict[Tuple[str, str], Tuple[str, Dict[str, Optional[SharedTrigger]]]] = {}
-    for name, rt in entry_triggers(object_prefix, catalog[view]):
-        if selected is not None and name.lower() not in selected:
-            continue
-        schema, tname = table_parts(rt.table)
-        key = ((schema or "").lower(), tname.lower())
-        wanted = by_table.setdefault(key, (rt.table, {}))[1]
-        wanted[name] = desired.get(name)
-    for key in sorted(by_table):
-        table, wanted = by_table[key]
-        sync_table(cur, execute, table=table, wanted=wanted, own_names=own_names, mariadb=mariadb)
+    desired = desired_triggers(catalog_table, catalog)
+    own = {n.lower() for n in desired} | {n.lower() for n in names}
+    present = schema_trigger_names(cur)
+    for name in sorted(set(names), key=str.lower):
+        _sync_one(cur, execute, name, desired.get(name), present, own, mariadb)
+
+
+def _drop(cur: Any, name: str) -> None:
+    cur.execute(build_drop_sql("TRIGGER", name, dialect=Dialect.MYSQL, allow_qualified=False))
+
+
+def _sync_one(
+    cur: Any,
+    execute: Execute,
+    name: str,
+    target: Optional[SharedTrigger],
+    present: Set[str],
+    own: Set[str],
+    mariadb: bool,
+) -> None:
+    guard = guard_trigger_name(name)
+    exists, guarded = name.lower() in present, guard.lower() in present
+    if target is None:
+        if exists:
+            _drop(cur, name)
+        if guarded:
+            _drop(cur, guard)
+        return
+    live = _live_triggers(cur, execute, target.table)
+    precedes = _precedes(live, target, own)
+    if mariadb or not (exists or guarded):
+        try:
+            cur.execute(target.ddl(precedes, or_replace=mariadb))
+        except Exception as exc:
+            if _errno(exc) != _NO_SUCH_TABLE:
+                raise
+            if exists:
+                _drop(cur, name)
+        return
+    old_body = original_body(cur, name) if exists else None
+    if not guarded:
+        try:
+            cur.execute(_guard_ddl(guard, target, live))
+        except Exception as exc:
+            if _errno(exc) != _NO_SUCH_TABLE:
+                raise
+            _drop(cur, name)
+            return
+    if exists:
+        _drop(cur, name)
+    try:
+        cur.execute(target.ddl(precedes))
+    except Exception:
+        # The guard stays (writes fail) unless the old trigger is back.
+        if old_body is not None:
+            cur.execute(_trigger_ddl(name, target.timing, target.event, target.table, old_body, precedes=precedes))
+            _drop(cur, guard)
+        raise
+    _drop(cur, guard)
 
 
 def pending_ddls(
-    object_prefix: str, catalog: Mapping[str, Mapping[str, Any]], view: str, trigger_ddls: Sequence[str]
+    catalog_table: str, catalog: Mapping[str, Mapping[str, Any]], view: str, trigger_ddls: Sequence[str]
 ) -> List[str]:
     """The shared triggers a registration of ``view`` with ``trigger_ddls`` would install (for a diff)."""
     entry = {"trigger_ddls": list(trigger_ddls)}
-    desired = desired_triggers(object_prefix, {**{k: v for k, v in catalog.items() if k != view}, view: entry})
-    return [desired[name].ddl() for name in shared_trigger_names(object_prefix, entry)]
+    desired = desired_triggers(catalog_table, {**{k: v for k, v in catalog.items() if k != view}, view: entry})
+    return [desired[name].ddl() for name in shared_trigger_names(catalog_table, entry)]

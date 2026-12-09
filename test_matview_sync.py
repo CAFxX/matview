@@ -2392,6 +2392,7 @@ class TranspiledConnectionAdapter:
         # Shared maintenance triggers (matview.mysql_shared_triggers): lower-cased name ->
         # (CREATE TRIGGER text as the manager sent it, its SQLite triggers, one per view block).
         self._mysql_shared_triggers: Dict[str, Tuple[str, List[str]]] = {}
+        self._mysql_swap_guards: Set[str] = set()  # lower-cased names
         self._table_pks: Dict[str, List[str]] = {}
         self._skip_triggers: int = 0
         self._reset_sqlite()
@@ -2410,6 +2411,7 @@ class TranspiledConnectionAdapter:
         self._pg_fn_triggers.clear()
         self._mysql_procs.clear()
         self._mysql_shared_triggers.clear()
+        self._mysql_swap_guards.clear()
         self._table_pks.clear()
         self._skip_triggers = 0
 
@@ -2686,11 +2688,18 @@ class TranspiledConnectionAdapter:
             return [(1,)], 1
         if s_up.startswith("DO RELEASE_LOCK(CONCAT('__MATVIEW_TRG:'") or s_up.startswith("DO RELEASE_LOCK(CONCAT('__MATVIEW_DROP:'"):
             return [], 0
-        if s_up in ("LOCK TABLES", "UNLOCK TABLES") or s_up.startswith("LOCK TABLES "):
-            return [], 0
         m_drop = re.match(r"DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?`?(\w+)`?\s*;?$", s, flags=re.I)
+        if m_drop and m_drop.group(1).lower() in self._mysql_swap_guards:
+            self._mysql_swap_guards.discard(m_drop.group(1).lower())
+            return [], 0
         if m_drop and m_drop.group(1).lower() in self._mysql_shared_triggers:
             self._drop_mysql_shared_trigger(m_drop.group(1))
+            return [], 0
+        m_guard = re.match(r"CREATE\s+TRIGGER\s+`?(\w*trgs_\w+_g)`?\s", s, flags=re.I)
+        if m_guard:
+            # The guard of a MySQL swap: one emulated session runs the whole swap, so no write
+            # can meet it; only its existence (drift, repair) is emulated.
+            self._mysql_swap_guards.add(m_guard.group(1).lower())
             return [], 0
         m_show = re.match(r"SHOW\s+CREATE\s+TRIGGER\s+`?(\w+)`?\s*;?$", s, flags=re.I)
         if m_show:
@@ -2707,7 +2716,7 @@ class TranspiledConnectionAdapter:
                     rows.append((m.group(1), m.group(2).upper(), m.group(3).upper()))
             return rows, len(rows)
         if s_up.startswith("SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS"):
-            names = [(n,) for n in self._mysql_shared_triggers]
+            names = [(n,) for n in [*self._mysql_shared_triggers, *self._mysql_swap_guards]]
             return names, len(names)
         m_create = self._SHARED_TRIGGER_HEADER.match(s) if s_up.startswith(("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER")) else None
         if m_create is None:

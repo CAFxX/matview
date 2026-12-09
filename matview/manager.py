@@ -3244,7 +3244,9 @@ class MaterializedViewManager:
                     "codes": sorted({lim.code for lim in plan.limitations}),
                 })
 
-                def _make_catalog_params(parts_json: Optional[str]) -> Tuple[Any, ...]:
+                installed_trigger_names = self._installed_trigger_names(plan.trigger_names, plan.trigger_ddls)
+
+                def _make_catalog_params(parts_json: Optional[str], *, with_triggers: bool = True) -> Tuple[Any, ...]:
                     return (
                         plan.view_name,
                         stored_view_sql,
@@ -3252,9 +3254,9 @@ class MaterializedViewManager:
                         sig,
                         plan.backing_table_name,
                         json.dumps(plan.auxiliary_table_names),
-                        json.dumps(self._installed_trigger_names(plan.trigger_names, plan.trigger_ddls)),
+                        json.dumps(installed_trigger_names if with_triggers else []),
                         json.dumps(plan.function_names),
-                        json.dumps(plan.trigger_ddls),
+                        json.dumps(plan.trigger_ddls if with_triggers else []),
                         init_cursor,
                         init_max,
                         init_active,
@@ -3272,7 +3274,10 @@ class MaterializedViewManager:
                     self._acquire_trigger_lock(cur)
                     trigger_lock_held = True
                 if mysql_pending_first:
-                    self._execute_param(cur, catalog_insert_sql, _make_catalog_params(None))
+                    # No trigger blocks yet: a rebuild by another session, after
+                    # this one crashed before its tables exist, must not
+                    # install them (every write would fail).
+                    self._execute_param(cur, catalog_insert_sql, _make_catalog_params(None, with_triggers=False))
                     catalog_inserted = True
                     self._commit()
                 for stmt in plan.create_structure_statements():
@@ -3282,8 +3287,9 @@ class MaterializedViewManager:
                         created_objects.append(obj)
 
                 if self.dialect == Dialect.MYSQL:
-                    # The catalog row is committed (above): the shared triggers
-                    # are rebuilt from it, this view's blocks included.
+                    # The tables exist: record the blocks, then rebuild the
+                    # shared triggers from the catalog, this view's included.
+                    self._record_trigger_blocks(cur, plan.view_name, installed_trigger_names, plan.trigger_ddls)
                     self._mysql_sync_shared_triggers(plan.view_name, include=True)
                     self._release_trigger_lock(cur)
                     trigger_lock_held = False
@@ -3556,10 +3562,11 @@ class MaterializedViewManager:
         Declaratively synchronizes a collection of materialized view definitions against
         the connected database (supporting multi-view SQL files/strings as well).
         Returns a status map `{view_name: "created" | "updated" | "unchanged" |
-        "backfill_incomplete" | "triggers_missing" | "triggers_disabled" |
+        "backfill_incomplete" | "triggers_missing" | "triggers_swap_interrupted" | "triggers_disabled" |
         "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" |
         "partitions_changed" | "dropped"}`
         ("triggers_missing": maintenance triggers or helper functions of an unchanged view are gone;
+        "triggers_swap_interrupted": an interrupted MySQL swap of a shared trigger left the guard that fails every write;
         "triggers_disabled": a PostgreSQL maintenance trigger is not ENABLE ALWAYS (disabled, ENABLE REPLICA or plain ENABLE);
         "triggers_modified": a PostgreSQL maintenance/helper function body, `search_path`, or trigger
         definition was altered out of band; "triggers_out_of_order": a newer SQLite user trigger
@@ -3931,13 +3938,16 @@ class MaterializedViewManager:
         catalog: Dict[str, Dict[str, Any]],
         extra_ddls_by_view: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> Dict[str, str]:
-        """``{view: "triggers_missing" | "triggers_disabled" | "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" | "partitions_changed"}``
+        """``{view: "triggers_missing" | "triggers_swap_interrupted" | "triggers_disabled" | "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" | "partitions_changed"}``
         for views whose maintenance triggers, functions, or PostgreSQL source
         partition sets drifted.
 
         "triggers_missing": a recorded trigger or helper function does not exist
         (PostgreSQL: on the source table or on one of its current partitions,
-        e.g. one attached or created after registration). "triggers_disabled"
+        e.g. one attached or created after registration).
+        "triggers_swap_interrupted" (MySQL): a swap of a shared trigger the
+        view runs in was interrupted and its guard fails every write to the
+        table (``repair_view()`` completes the swap). "triggers_disabled"
         (PostgreSQL): a source-table maintenance trigger is not ``ENABLE
         ALWAYS``: disabled, ``ENABLE REPLICA`` (not fired for ordinary
         sessions) or plain ``ENABLE`` (not fired under
@@ -3993,8 +4003,13 @@ class MaterializedViewManager:
         if self.dialect == Dialect.MYSQL:
             # A shared trigger that exists but lost a view's block (an
             # interrupted rebuild, an edit out of band) leaves the view unmaintained.
-            for name in mysql_shared_triggers.missing_views(self.object_prefix, catalog, live_bodies):
+            for name in mysql_shared_triggers.missing_views(self.catalog_table, catalog, live_bodies):
                 out.setdefault(name, "triggers_missing")
+            # A guard left by an interrupted MySQL swap fails every write to
+            # its table: repair_view() completes the swap.
+            for name, entry in catalog.items():
+                if any(mysql_shared_triggers.guard_trigger_name(str(t)).lower() in live for t in entry.get("trigger_names") or []):
+                    out[name] = "triggers_swap_interrupted"
         if self.dialect == Dialect.SQLITE:
             for name, status in self._sqlite_trigger_order_drift(catalog).items():
                 out.setdefault(name, status)
@@ -4121,13 +4136,13 @@ class MaterializedViewManager:
         """
         if self.dialect != Dialect.MYSQL:
             return list(trigger_names)
-        return mysql_shared_triggers.shared_trigger_names(self.object_prefix, {"trigger_ddls": trigger_ddls})
+        return mysql_shared_triggers.shared_trigger_names(self.catalog_table, {"trigger_ddls": trigger_ddls})
 
     def _pending_trigger_ddls(self, plan: MaterializedViewPlan, catalog: Mapping[str, Mapping[str, Any]]) -> List[str]:
         """The trigger DDLs registering ``plan`` would run (MySQL/MariaDB: the shared triggers)."""
         if self.dialect != Dialect.MYSQL:
             return list(plan.trigger_ddls)
-        return mysql_shared_triggers.pending_ddls(self.object_prefix, catalog, plan.view_name, plan.trigger_ddls)
+        return mysql_shared_triggers.pending_ddls(self.catalog_table, catalog, plan.view_name, plan.trigger_ddls)
 
     def _acquire_trigger_lock(self, cur: Any) -> None:
         """Take the catalog's trigger lock (re-entrant per session: every acquire is released once)."""
@@ -4151,14 +4166,17 @@ class MaterializedViewManager:
     ) -> None:
         """Rebuild the shared triggers ``view_name`` takes part in from the catalog.
 
-        ``include`` False rebuilds them without the view, whose catalog entry
-        must still exist (drop: before it is deleted); ``only`` limits the
-        rebuild to the named shared triggers. Takes the trigger lock itself;
-        a caller that must keep other sessions' rebuilds from interleaving
-        with its own steps (registration, drop, cleanup) holds it around them.
-        Idempotent: a rebuild interrupted by a lost connection is finished by
-        the next one (the writes in between are not maintained: the drift
-        check reports it).
+        ``include`` True: the view's recorded blocks are installed (the
+        registration records them once its tables exist). ``include`` False:
+        the view's entry, which must still exist (drop: before it is deleted),
+        stops recording blocks first, so that no later rebuild, after a crash
+        of this one included, installs them again; then the triggers are
+        rebuilt without them. ``only`` limits the rebuild to the named shared
+        triggers. Takes the trigger lock itself; a caller that must keep other
+        sessions' rebuilds from interleaving with its own steps (registration,
+        drop, cleanup) holds it around them. Idempotent: an interrupted rebuild
+        is finished by the next one (a MySQL swap fails closed meanwhile: see
+        ``mysql_shared_triggers``).
         """
         with self._cursor() as cur:
             self._acquire_trigger_lock(cur)
@@ -4170,16 +4188,60 @@ class MaterializedViewManager:
                 self._commit()
                 if view_name not in catalog:
                     raise RuntimeError(f"materialized view {view_name!r} is not in the catalog {self.catalog_table}")
-                mysql_shared_triggers.sync_view_triggers(
-                    cur,
-                    self._execute_param,
-                    object_prefix=self.object_prefix,
-                    catalog=catalog,
-                    view=view_name,
-                    include=include,
-                    mariadb=self.subdialect == EngineSubdialect.MARIADB,
-                    only=only,
-                )
+                entry = catalog[view_name]
+                selected = None if only is None else {n.lower() for n in only}
+                names = [str(n) for n in entry["trigger_names"] if selected is None or str(n).lower() in selected]
+                if not include and entry["trigger_ddls"]:
+                    self._record_trigger_blocks(cur, view_name, entry["trigger_names"], [])
+                    catalog = {**catalog, view_name: {**entry, "trigger_ddls": []}}
+                self._sync_named_triggers(cur, catalog, names)
+            finally:
+                self._release_trigger_lock(cur)
+
+    def _sync_named_triggers(self, cur: Any, catalog: Mapping[str, Mapping[str, Any]], names: Collection[str]) -> None:
+        mysql_shared_triggers.sync_shared_triggers(
+            cur,
+            self._execute_param,
+            catalog_table=self.catalog_table,
+            catalog=catalog,
+            names=names,
+            mariadb=self.subdialect == EngineSubdialect.MARIADB,
+        )
+
+    def _record_trigger_blocks(self, cur: Any, view_name: str, names: Sequence[str], ddls: Sequence[str]) -> None:
+        """Record (and commit) the shared trigger names and blocks of ``view_name``'s catalog row.
+
+        A row records blocks only while the view's objects exist: a rebuild
+        installs exactly the recorded blocks."""
+        self._execute_param(
+            cur,
+            bound_sql(
+                f"UPDATE {self.catalog_table} SET trigger_names_json = ", Slot.NEXT,
+                ", trigger_ddls_json = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT,
+            ),
+            (json.dumps(list(names)), json.dumps(list(ddls)), view_name),
+        )
+        self._commit()
+
+    def _mysql_finish_interrupted_swaps(self) -> List[str]:
+        """Complete every MySQL swap of this catalog's shared triggers that left its guard behind.
+
+        The guard fails every write to its table until the trigger is rebuilt
+        from the catalog and the guard dropped. Returns the rebuilt names."""
+        with self._cursor() as cur:
+            self._acquire_trigger_lock(cur)
+            try:
+                self._commit()
+                catalog = self._read_catalog(required=True)
+                self._commit()
+                live = mysql_shared_triggers.schema_trigger_names(cur)
+                names = sorted({
+                    str(n) for entry in catalog.values() for n in entry["trigger_names"]
+                    if mysql_shared_triggers.guard_trigger_name(str(n)).lower() in live
+                })
+                if names:
+                    self._sync_named_triggers(cur, catalog, names)
+                return names
             finally:
                 self._release_trigger_lock(cur)
 
@@ -4656,14 +4718,17 @@ class MaterializedViewManager:
         """
         Inspects all registered views in `__matview_catalog` against the current live base
         table schemas and returns `{view_name: "ok" | "drifted" | "invalid" |
-        "backfill_incomplete" | "triggers_missing" | "triggers_disabled" |
-        "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" |
-        "partitions_changed"}`;
+        "backfill_incomplete" | "triggers_missing" | "triggers_swap_interrupted" |
+        "triggers_disabled" | "triggers_modified" | "triggers_out_of_order" |
+        "triggers_orphaned" | "partitions_changed"}`;
         "backfill_incomplete" (definition current, but a pk-range backfill is
         running elsewhere or was interrupted) is never "ok"; "triggers_missing"
         means maintenance triggers or helper functions recorded for the view do
         not exist, also on a PostgreSQL partition attached or created later
-        (writes are not maintained); "triggers_disabled" means a PostgreSQL
+        (writes are not maintained); "triggers_swap_interrupted" means an
+        interrupted MySQL swap of a shared maintenance trigger left its guard,
+        which fails every write to the table until `repair_view()` completes the
+        swap; "triggers_disabled" means a PostgreSQL
         maintenance trigger is not ENABLE ALWAYS: disabled or ENABLE REPLICA
         (writes are not maintained) or plain ENABLE (writes under
         `session_replication_role = replica` are not maintained;
@@ -4789,6 +4854,9 @@ class MaterializedViewManager:
         where it rolls back its own read snapshots, discards the caller's
         uncommitted work.
         """
+        if self.dialect == Dialect.MYSQL:
+            # First, whatever view is repaired: until then the guard fails every write to its table.
+            self._mysql_finish_interrupted_swaps()
         catalog = self.get_catalog()
         if view_name:
             resolved = self._resolve_catalog_name(view_name, catalog)
