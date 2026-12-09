@@ -973,7 +973,7 @@ class PostgresHygieneTests(unittest.TestCase):
                 s = binding.capture_session(c)
                 c.close()
                 assert isinstance(s, RegistrationSession), s
-                b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect(path))
+                b = binding.bind_view(s, "SELECT id FROM public.m1_ta", lambda: connect(path))
                 assert isinstance(b, CannotBind), (path, b)
                 self.assertEqual(b.reason, BindFailure.PRIVILEGE, (path, b.detail))
             # With TEMP but no schema to create in, the TEMP view binds.
@@ -982,7 +982,7 @@ class PostgresHygieneTests(unittest.TestCase):
             s = binding.capture_session(c)
             c.close()
             assert isinstance(s, RegistrationSession), s
-            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect(f"{schema}_ro"))
+            b = binding.bind_view(s, "SELECT id FROM public.m1_ta", lambda: connect(f"{schema}_ro"))
             assert isinstance(b, BoundView), b
             self.assertEqual(h.leftovers(), [])
         finally:
