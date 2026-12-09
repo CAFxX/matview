@@ -1635,7 +1635,7 @@ class MaterializedViewManager:
         return [low_map[t] for t in sorted(seen) if t in low_map]
 
     @staticmethod
-    def _serialize_view_sql_with_indexes(plan: MaterializedViewPlan, raw_view_sql: Optional[str] = None) -> str:
+    def _serialize_view_sql_with_indexes(plan: MaterializedViewPlan) -> str:
         q_vname = quote_sql_identifier(plan.logical_view_name, plan.dialect, allow_qualified=False)
         src_select = plan.view_spec.original_select_sql or plan.view_spec.raw_select_sql
         exposed_low = {c.lower() for c in plan.user_columns if c} | {
@@ -1914,24 +1914,6 @@ class MaterializedViewManager:
             f"{reason}. The published view and its catalog entry are unchanged. To replace "
             f"it non-atomically (readers see the view disappear and then fill), call "
             f"drop_view() and then register_view()."
-        )
-
-    def _update_backfill_watermark(
-        self,
-        cur: Any,
-        view_name: str,
-        cursor_pk: Optional[int],
-        max_pk: Optional[int],
-        active: int,
-    ) -> None:
-        self._execute_param(
-            cur,
-            bound_sql(
-                f"UPDATE {self.catalog_table} "
-                "SET backfill_cursor_pk = ", Slot.NEXT, ", backfill_max_pk = ", Slot.NEXT, ", backfill_active = ", Slot.NEXT, " "
-                "WHERE view_name = ", Slot.NEXT
-            ),
-            (cursor_pk, max_pk, active, view_name),
         )
 
     @_manager_owned_operation("backfill_incrementally")

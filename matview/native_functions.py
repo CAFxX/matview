@@ -428,10 +428,6 @@ def apply_catalog_classification(
     return mark_native_aggregates(replace(spec, native_aggregates=tuple(sorted(merged.items()))), dialect)
 
 
-def native_aggregate_names(spec: ViewSpec) -> frozenset[str]:
-    return frozenset(n for n, _ in spec.native_aggregates)
-
-
 def items_with_unmodelled_calls(spec: ViewSpec, dialect: Dialect) -> List[SelectItem]:
     """Select items calling a function sqlglot does not model (windows included)."""
     out: List[SelectItem] = []

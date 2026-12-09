@@ -2631,10 +2631,6 @@ class DialectBaseMixin(MixinHost):
         # the reference as written.
         return self._OUTER_REFERENCE
 
-    def _scope_qualified_sql(self, expr: Any) -> Optional[str]:
-        q = self._scope_qualified_expr(expr)
-        return None if q is None else q.sql(dialect=_sqlglot_dialect(self.dialect))
-
     def _scope_qualified_expr(self, expr: Any) -> Optional[Any]:
         """``expr`` (inside its query tree) with every column qualified by
         the base table its scope resolves it to, or None when any column is
@@ -3081,19 +3077,6 @@ class DialectBaseMixin(MixinHost):
         if res is None or res[0] == "NULL":
             return None
         return res
-
-    def _mariadb_int_arithmetic_length(self, root: Any) -> Optional[int]:
-        """MariaDB's display length of an integer arithmetic expression.
-
-        MariaDB types an integer expression result as INT when its display
-        length is below 10 characters and as BIGINT otherwise, so `i % 7` over
-        INT is BIGINT while `s % 2` over SMALLINT is INT. Verified natively on
-        MariaDB 10.11, 11.8, and 12.3.
-        """
-        res = self._mysql_int_expr_shape(root, is_mariadb=True, include_cond=False)
-        if res is None or res[0] != "INT":
-            return None
-        return res[2]
 
     def _mysql_group_key_narrow_integer_type(self, expr: str) -> Optional[str]:
         """MySQL's result type of an integer expression used as a GROUP BY or

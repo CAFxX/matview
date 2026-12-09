@@ -418,10 +418,6 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         return MappingProxyType(dict(self._context.ir.compound_reader_exprs))
 
     @property
-    def _extra_having_select_items(self) -> Tuple[SelectItem, ...]:
-        return self._context.ir.extra_having_select_items
-
-    @property
     def _rewritten_having_clause(self) -> Optional[str]:
         return self._context.ir.rewritten_having_clause
 
