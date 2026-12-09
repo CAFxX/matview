@@ -33,6 +33,7 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType
 
+from . import mysql_shared_triggers
 from .bound_sql import BoundSQL, Slot, bound_sql
 from .engines import Dialect, _sqlglot_dialect
 from .sql_frontend import quote_sql_identifier
@@ -289,7 +290,7 @@ def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) ->
             triggers.append(n)
         elif rules.stored(tbl) in owned:
             raise _user_trigger_error(view, n, tbl, "is attached to it and would be dropped with it")
-    triggers.sort(key=lambda n: recorded[rules.stored(n)])
+    triggers = sorted(set(triggers), key=lambda n: recorded[rules.stored(n)])
     if relations and rules.same(relations[0], view):
         steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.SQLITE, "main")))
     steps += [DropObject("trigger", t, _drop_sql("TRIGGER", t, Dialect.SQLITE, "main")) for t in triggers]
@@ -317,14 +318,18 @@ def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[s
         relations.append(found[0])
     owned = {rules.stored(r) for r in relations}
     recorded = {rules.stored(t): i for i, t in enumerate(entry["trigger_names"])}
+    # A swap guard left by an interrupted rebuild stands for its shared trigger (which may be gone).
+    guarded = {rules.stored(mysql_shared_triggers.guard_trigger_name(t)): t for t in entry["trigger_names"]}
     execute(cur, bound_sql("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ", Slot.NEXT), (schema,))
     triggers: List[str] = []
     for n, tbl in cur.fetchall():
         if rules.stored(str(n)) in recorded:
             triggers.append(str(n))
+        elif rules.stored(str(n)) in guarded:
+            triggers.append(guarded[rules.stored(str(n))])
         elif rules.stored(str(tbl)) in owned:
             raise _user_trigger_error(view, str(n), str(tbl), "is attached to it and would be dropped with it")
-    triggers.sort(key=lambda n: recorded[rules.stored(n)])
+    triggers = sorted(set(triggers), key=lambda n: recorded[rules.stored(n)])
     steps: List[DropObject] = []
     if relations and rules.same(relations[0], view):
         steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.MYSQL, schema)))

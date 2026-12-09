@@ -83,7 +83,7 @@ MUTANTS = (
         name="shared-trigger-names-of-the-empty-prefix-fall-back-to-the-default-catalog",
         source_path="matview/mysql_shared_triggers.py",
         original="    stem = catalog_table[: -len(_CATALOG_SUFFIX)]\n",
-        replacement="    stem = \"__matview_\" if catalog_table == \"matview_catalog\" else catalog_table[: -len(_CATALOG_SUFFIX)]\n",
+        replacement="    catalog_table = \"__matview_catalog\" if catalog_table == \"matview_catalog\" else catalog_table\n    stem = catalog_table[: -len(_CATALOG_SUFFIX)]\n",
         target_test="test_mysql_shared_triggers.SharedNameTests.test_each_catalog_owns_its_trigger_names",
     ),
     Mutant(
@@ -103,8 +103,8 @@ MUTANTS = (
     Mutant(
         name="mysql-shared-trigger-rejected-swap-keeps-the-guard",
         source_path="matview/mysql_shared_triggers.py",
-        original="old_body, precedes=precedes))\n            _drop(cur, guard)\n",
-        replacement="old_body, precedes=precedes))\n",
+        original="old_body, precedes=again))\n            _drop(cur, guard)\n",
+        replacement="old_body, precedes=again))\n",
         target_test="test_mysql_shared_triggers.GuardedSwapTests.test_a_rejected_definition_restores_the_old_trigger_and_removes_the_guard",
     ),
     Mutant(

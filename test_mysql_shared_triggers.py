@@ -173,6 +173,11 @@ class SharedNameTests(unittest.TestCase):
         self.assertTrue(all(len(n) <= 64 for n in names + guards), names)
         with self.assertRaises(ValueError):
             mst.trigger_namespace("not_a_catalog_table")
+        # A prefix ending like a namespace, with a table name that completes the other's.
+        self.assertNotEqual(
+            mst.shared_trigger_name("x_catalog", self._rt("`y_trgs_z`")).lower(),
+            mst.shared_trigger_name("x_trgs_y_catalog", self._rt("`z`")).lower(),
+        )
 
 
 _block = st.text(alphabet="abcdef; \n", min_size=0, max_size=12).map(lambda s: f"BEGIN\n{s}\nEND")
@@ -461,6 +466,20 @@ class GuardedSwapTests(unittest.TestCase):
             remaining = {"b": catalog["b"]}
             mst.sync_shared_triggers(server, _execute, catalog_table="p_catalog", catalog=remaining, names=[name], mariadb=mariadb)
             self.assertEqual(self._live(server), {})
+        # The same after a swap killed with its guard in place, then the rename: the guard goes too.
+        a = [("t", "AFTER", "INSERT", "BEGIN -- a\nEND")]
+        catalog = self._catalog({"a": a})
+        grown = self._catalog({"a": a, "b": [("t", "AFTER", "INSERT", "BEGIN -- b\nEND")]})
+        server = _FakeTriggerServer(self.TABLES, check=lambda _s: None)
+        self._install(server, catalog, False)
+        server.crash_at, server.ddl_count = 3, 0  # after the guard and the drop
+        with self.assertRaises(_Crash):
+            mst.sync_shared_triggers(server, _execute, catalog_table="p_catalog", catalog=grown, names=list(self._wanted(grown)), mariadb=False)
+        server.crash_at = None
+        server.tables = {"t2", "u"}
+        server.triggers = {k: (v[0], "t2", *v[2:]) for k, v in server.triggers.items()}
+        mst.sync_shared_triggers(server, _execute, catalog_table="p_catalog", catalog=grown, names=list(self._wanted(grown)), mariadb=False)
+        self.assertEqual(self._live(server), {})
 
 
 @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN is not set; native MySQL/MariaDB test only")
@@ -576,7 +595,7 @@ class NativeSharedTriggerTests(unittest.TestCase):
         for table in (self.t, self.u):
             trigs = self._table_triggers(table)
             self.assertLessEqual(len(trigs), 6, [r[0] for r in trigs])
-            self.assertTrue(all(r[0].startswith(f"{self.prefix}trgs_") for r in trigs), [r[0] for r in trigs])
+            self.assertTrue(all(r[0].startswith(mst.trigger_namespace(self.mgr.catalog_table) + "trgs_") for r in trigs), [r[0] for r in trigs])
         self.assertEqual({r[0].rsplit("_", 1)[1] for r in self._table_triggers(self.t)}, {"bi", "bd", "bu", "ai", "ad", "au"})
         self.assertEqual({r[0].rsplit("_", 1)[1] for r in self._table_triggers(self.u)}, {"ai", "ad", "au"})
         self._dml(DML, names)
@@ -618,8 +637,8 @@ class NativeSharedTriggerTests(unittest.TestCase):
         self._register("sum_int")
         self._register("flt_sum", mgr=other)
         names = {r[0] for r in self._table_triggers(self.t)}
-        self.assertTrue(any(n.startswith(f"{self.prefix}trgs_") for n in names))
-        self.assertTrue(any(n.startswith(f"{self.prefix}o_trgs_") for n in names))
+        self.assertTrue(any(n.startswith(mst.trigger_namespace(self.mgr.catalog_table) + "trgs_") for n in names))
+        self.assertTrue(any(n.startswith(mst.trigger_namespace(other.catalog_table) + "trgs_") for n in names))
         self._dml(DML[:6], ["sum_int", "flt_sum"])
         self.assertTrue(other.drop_view(f"mv_flt_sum_{self.prefix}"))
         self._dml(DML[6:9], ["sum_int"])
@@ -780,7 +799,7 @@ class NativeSharedTriggerTests(unittest.TestCase):
         )
         self._register_killed(mgr, "flt_sum")
         self.assertEqual(hook.fired(), [True])
-        self.assertEqual(self._drift().get(crashed), "backfill_incomplete")
+        self.assertEqual(self._drift().get(crashed), "triggers_missing")  # none installed: repair_view() rebuilds it
         self._register("minmax")
         self.assertNotIn(f"store_{crashed}", " ".join(r[3] for r in self._table_triggers(self.t)))
         self._dml(DML[:6], ["sum_int", "minmax"])
@@ -904,6 +923,8 @@ class NativeSharedTriggerTests(unittest.TestCase):
         print(f"[concurrent writes during swaps] {dict(outcomes)}", file=sys.stderr)
         self.assertEqual(unexpected, [])
         self.assertGreater(outcomes["committed"], 0)
+        if not self.mariadb:
+            self.assertGreater(outcomes["guard"], 0, "no write met a swap: the window was not exercised")
         self._assert_equal_live(stable, "after the churn")
         self.assertEqual({v: s for v, s in self._drift().items() if s != "ok"}, {})
 
@@ -932,8 +953,8 @@ class NativeSharedTriggerTests(unittest.TestCase):
             self.addCleanup(self._drop_from, mgr.object_prefix, f"mv_{name}_{self.prefix}")
             self._register(name, mgr=mgr)
         names = sorted(r[0] for r in self._table_triggers(self.t))
-        self.assertTrue(any(n.startswith("matview_trgs_") for n in names), names)
-        self.assertTrue(any(n.startswith("__matview_trgs_") for n in names), names)
+        self.assertTrue(any(n.startswith(mst.trigger_namespace(empty.catalog_table) + "trgs_") for n in names), names)
+        self.assertTrue(any(n.startswith(mst.trigger_namespace(default.catalog_table) + "trgs_") for n in names), names)
         self._dml(DML[:6], ["sum_int", "flt_sum"])
         self.assertTrue(default.drop_view(f"mv_flt_sum_{self.prefix}"))
         self._dml(DML[6:9], ["sum_int"])

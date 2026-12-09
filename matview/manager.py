@@ -4005,6 +4005,12 @@ class MaterializedViewManager:
             # interrupted rebuild, an edit out of band) leaves the view unmaintained.
             for name in mysql_shared_triggers.missing_views(self.catalog_table, catalog, live_bodies):
                 out.setdefault(name, "triggers_missing")
+            # A row records its blocks only while the view's tables exist: none
+            # recorded means a registration stopped before them (or a drop
+            # after), so no trigger maintains the view; repair rebuilds it.
+            for name, entry in catalog.items():
+                if not entry.get("trigger_ddls"):
+                    out.setdefault(name, "triggers_missing")
             # A guard left by an interrupted MySQL swap fails every write to
             # its table: repair_view() completes the swap.
             for name, entry in catalog.items():

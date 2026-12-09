@@ -39,7 +39,7 @@ Registering a view `customer_sales` creates:
 | --- | --- | --- |
 | Reader view | `customer_sales` | What applications query. Materialized views retain their declared logical SQL name. Writes to it are rejected (SQLite: `__matview_trg_customer_sales__ro_ins` / `_ro_upd` / `_ro_del` triggers; PostgreSQL: a `__matview_trg_customer_sales__readonly` trigger; MySQL/MariaDB: the view is not updatable). |
 | Backing table | `__matview_store_customer_sales` | Stores the materialized rows. |
-| Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (MySQL/MariaDB: shared by every view of the table, `__matview_trgs_<table>_ai` / `_ad` / `_au`, plus `_bi` / `_bd` / `_bu` for views that lock rows first; see [MySQL/MariaDB shared triggers](#mysqlmariadb-shared-triggers); PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
+| Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (MySQL/MariaDB: shared by every view of the table, `__matview_<hash>_trgs_<table>_ai` / `_ad` / `_au`, plus `_bi` / `_bd` / `_bu` for views that lock rows first; see [MySQL/MariaDB shared triggers](#mysqlmariadb-shared-triggers); PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
 | Auxiliary tables and indexes | `__matview_...` | Reference counts and lookups needed by some query shapes. |
 | Catalog | `__matview_catalog` | Registered definitions, generated object names and backfill state. |
 
@@ -1501,9 +1501,9 @@ table (measured on MySQL 8.4, one `UPDATE`: 20 float views 1.29 GiB; MariaDB
 11.8: 0.62 GiB resident; every pooled connection keeps its own copy).
 
 So the triggers are shared: a table has at most one trigger per timing and
-event and catalog (`<prefix>trgs_<table>_ai` / `_ad` / `_au`, and `_bi` / `_bd` /
-`_bu` when a view locks rows before the write; `matview_trgs_...` for the empty
-prefix), whose body runs each registered view's block, views in the order of
+event and catalog (`<prefix><hash>_trgs_<table>_ai` / `_ad` / `_au`, and `_bi` /
+`_bd` / `_bu` when a view locks rows before the write; `<hash>`: 4 hex digits of
+the catalog table's name, `matview_<hash>_trgs_...` for the empty prefix), whose body runs each registered view's block, views in the order of
 their names. Parsed memory is then linear in the views on a table (MySQL 8.4,
 same `UPDATE`: 20 views 78 MiB, 40 views 154 MiB). Registering or dropping a
 view rebuilds the shared triggers of its tables from the catalog, under a lock

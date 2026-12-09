@@ -33,7 +33,8 @@ has no such statement, so the swap fails closed: a guard trigger
 (`guard_trigger_name`), a ``BEFORE`` trigger that fires first and raises
 SQLSTATE 45000, is created, then the old trigger is dropped, the new one
 created and the guard dropped. Each statement takes the exclusive metadata lock
-on the table, which waits for the transactions that write it, so a write sees
+on the table, which waits for every open transaction that used the table
+(readers of the table included) and holds back new ones meanwhile, so a write sees
 the old trigger, the guard or the new trigger, never none: a write during the
 swap fails (and can be retried) instead of running unmaintained, and a swap
 interrupted by a lost connection leaves the guard, failing every write until
@@ -154,7 +155,10 @@ def trigger_namespace(catalog_table: str) -> str:
     if not catalog_table.endswith(_CATALOG_SUFFIX):
         raise ValueError(f"not a matview catalog table name: {catalog_table!r}")
     stem = catalog_table[: -len(_CATALOG_SUFFIX)]
-    return stem if stem == stem.lower() else f"{_case_proof(stem)}_"
+    # The catalog's hash makes the split between prefix and table unambiguous
+    # (``x_`` + ``y_trgs_z`` vs ``x_trgs_y_`` + ``z``).
+    tag = hashlib.sha1(catalog_table.encode()).hexdigest()[:4]
+    return f"{stem.lower() if stem == stem.lower() else _case_proof(stem) + '_'}{tag}_"
 
 
 def shared_trigger_name(catalog_table: str, trigger: RowTrigger) -> str:
@@ -332,6 +336,10 @@ def _guard_ddl(guard: str, target: SharedTrigger, live: Sequence[_Live]) -> str:
 
 
 def _errno(exc: BaseException) -> Any:
+    """The server error number (MariaDB Connector/Python: ``errno``; PyMySQL, mysqlclient: ``args[0]``)."""
+    errno = getattr(exc, "errno", None)
+    if isinstance(errno, int):
+        return errno
     return getattr(exc, "args", (None,))[0] if getattr(exc, "args", None) else None
 
 
@@ -410,10 +418,16 @@ def _sync_one(
         _drop(cur, name)
     try:
         cur.execute(target.ddl(precedes))
-    except Exception:
-        # The guard stays (writes fail) unless the old trigger is back.
+    except Exception as exc:
+        if _errno(exc) == _NO_SUCH_TABLE:
+            # The table is gone (renamed with a stale guard on it): nothing to install or guard.
+            _drop(cur, guard)
+            return
+        # The guard stays (writes fail) unless the old trigger is back. The trigger
+        # list is read again: a PRECEDES target (another catalog's) may be gone.
         if old_body is not None:
-            cur.execute(_trigger_ddl(name, target.timing, target.event, target.table, old_body, precedes=precedes))
+            again = _precedes(_live_triggers(cur, execute, target.table), target, own)
+            cur.execute(_trigger_ddl(name, target.timing, target.event, target.table, old_body, precedes=again))
             _drop(cur, guard)
         raise
     _drop(cur, guard)
