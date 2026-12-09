@@ -369,7 +369,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_expr_storage_type_or_none_base', 'str'): (10, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._is_case_over_int_literals.small_int', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._key_col_collate_suffix', 'str'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._key_collation_fallback_reason', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._mysql_inject_big_result_if_needed', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._reads_recursive_cte', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._reads_setop_cte_or_derived', 're'): (1, SQL, ''),

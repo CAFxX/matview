@@ -289,6 +289,25 @@ mysql with ignore_limitations: algebraic_delta EngineLimitationWarning
 
 ## Transactions and drivers
 
+Registration on PostgreSQL, MySQL and MariaDB stores every output column with
+the type and collation the server gives the original view. The server binds the
+definition on a second connection that matview owns, opened with the
+parameters of the caller's connection: psycopg2 and PyMySQL are read back
+automatically. A raw psycopg3, mysqlclient or mysql-connector connection (or
+any other driver) cannot be read back: pass
+`MaterializedViewManager(conn, bind_connect=<callable returning a new
+connection to the same database>)`, else registration is refused with that
+remedy. The session settings that change what the original view computes
+(PostgreSQL `search_path`, `TimeZone`, ...; MySQL/MariaDB `sql_mode`,
+collations, `div_precision_increment`, the default database) are read from the
+registering connection while it is idle and are frozen into the stored types at
+registration: a later change of a setting does not retype the stored columns,
+re-register the view to adopt it. PostgreSQL binds with a plain view in a
+transaction that is rolled back (it needs `CREATE` on the first schema of the
+`search_path`, not `TEMP`); MySQL/MariaDB with a short-lived view (`CREATE VIEW`
+and `DROP` on the database). `generate_materialized_view` given such a
+connection binds the same way, whatever the connection's autocommit mode.
+
 Lifecycle operations own their transaction or refuse. Construction (catalog
 initialization), `register_view`, `sync_views`, `drop_view`,
 `apply_schema_ddl`, `repair_view` and `backfill_incrementally` execute DDL and

@@ -125,14 +125,12 @@ follow).
 - Stored column types. Registration on PostgreSQL, MySQL and MariaDB stores
   every output column with the type and collation the server itself gives the
   view (it binds the definition on a second, matview-owned connection: a
-  temporary view on PostgreSQL, a short-lived view on MySQL/MariaDB, which
-  needs `CREATE VIEW` and `DROP` on the database), and checks the created
-  columns against them before anything is registered. The owned connection
-  reuses the caller's parameters (psycopg2, PyMySQL); with another driver pass
-  `MaterializedViewManager(conn, bind_connect=<callable returning a new
-  connection>)`. A view the server cannot bind this way (pseudo-type columns,
-  names that resolve only to the caller's temporary tables, missing
-  privileges) is refused with the reason and a remedy. SQLite and offline
+  view in a rolled-back transaction on PostgreSQL, a short-lived view on
+  MySQL/MariaDB, which needs `CREATE VIEW` and `DROP` on the database), and
+  checks the created columns against them before anything is registered. A
+  view the server cannot bind this way (pseudo-type columns, names that
+  resolve only to the caller's temporary tables, missing privileges) is
+  refused with the reason and a remedy. SQLite and offline
   generation from schema text type the columns from the declared base-table
   types.
 - Order-sensitive aggregates the planner already recognizes (`GROUP_CONCAT`,

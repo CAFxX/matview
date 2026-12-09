@@ -39,6 +39,7 @@ from sqlglot import exp as E
 
 from .engines import Dialect, _sqlglot_dialect
 from .logical_ir import ColumnDef
+from .sql_type_text import type_head_word
 
 # Resolves a column reference to its declared column, or None when it is not a
 # base-table column (derived-table/CTE column, unknown name, ambiguous name).
@@ -189,6 +190,46 @@ def mysql_column_is_character(col: ColumnDef) -> bool:
     if not _MYSQL_CHAR_TYPE_RE.match(dt):
         return False
     return not _MYSQL_BINARY_CHARSET_RE.search(dt.upper().split("COLLATE")[0])
+
+
+_MYSQL_BINARY_STRING_TYPES = frozenset({"BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB"})
+_MYSQL_CHARACTER_TYPE_HEADS = frozenset(
+    {"NATIONAL", "CHAR", "NCHAR", "VARCHAR", "NVARCHAR", "CHARACTER", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"}
+)
+
+
+def mysql_column_is_binary_string(col: ColumnDef) -> bool:
+    """True when the column holds a binary string: BINARY/VARBINARY/BLOB, or a
+    character type declared ``CHARACTER SET binary``."""
+    head = type_head_word(col.data_type or "", Dialect.MYSQL)
+    if head in _MYSQL_BINARY_STRING_TYPES:
+        return True
+    return head in _MYSQL_CHARACTER_TYPE_HEADS and not mysql_column_is_character(col)
+
+
+def mysql_binary_string_source(node: E.Expr, resolve: ColumnResolver) -> Optional[ColumnDef]:
+    """The binary string column whose bytes the key expression ``node`` carries
+    (the column itself, or one passed through the functions that return their
+    operand's bytes: ``SUBSTRING``, ``CONCAT``, ``COALESCE``, ...), else None.
+    ``HEX(k)`` and ``LENGTH(k)`` do not carry the bytes: they are text and numbers."""
+    if isinstance(node, E.Column):
+        col = resolve(node)
+        return col if col is not None and mysql_column_is_binary_string(col) else None
+    if isinstance(node, E.If):
+        children = [node.args.get("true"), node.args.get("false")]
+    elif isinstance(node, E.Case):
+        children = [i.args.get("true") for i in node.args.get("ifs") or []] + [node.args.get("default")]
+    elif isinstance(node, _TEXT_PROPAGATING):
+        children = list(_child_expressions(node))
+    elif isinstance(node, E.Func) and (str(node.name or "") if isinstance(node, E.Anonymous) else node.sql_name()).upper() in _TEXT_PROPAGATING_NAMES:
+        children = list(node.expressions)
+    else:
+        return None
+    for child in children:
+        found = mysql_binary_string_source(child, resolve) if child is not None else None
+        if found is not None:
+            return found
+    return None
 
 
 def classify_mysql_key(sql: str, resolve: ColumnResolver, dialect: Dialect = Dialect.MYSQL) -> KeyClass:

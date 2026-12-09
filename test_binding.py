@@ -39,6 +39,7 @@ import unittest
 import uuid
 import warnings
 from collections import Counter
+from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 from unittest import mock
 from urllib.parse import urlparse
@@ -46,7 +47,7 @@ from urllib.parse import urlparse
 from sqlglot.dialects.dialect import Dialect as SqlglotDialect
 from sqlglot import TokenType
 
-from matview import binding
+from matview import MaterializedViewManager, binding
 from matview.binding import BindFailure, BoundView, CannotBind, RegistrationSession
 from matview.binding import _mysql as binding_mysql
 from matview.dialects.base import DialectBaseMixin
@@ -921,13 +922,15 @@ class PostgresHygieneTests(unittest.TestCase):
         killer.close()
         self.assertEqual(h.leftovers(), [])
 
-    def test_role_without_temp_privilege_cannot_bind(self) -> None:
+    def test_role_without_temp_privilege_binds_and_leaves_nothing(self) -> None:
         h = self.h
         admin = h.connect()
         admin.autocommit = True
         role = f"m1r_{uuid.uuid4().hex[:8]}"
+        schema = f"m1s_{uuid.uuid4().hex[:8]}"
         db = str(h.run(admin, "SELECT current_database()")[0][0])
         h.run(admin, f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+        h.run(admin, f"CREATE SCHEMA {schema} AUTHORIZATION {role}")
         h.run(admin, f"REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC")
         h.run(admin, f"GRANT SELECT ON m1_ta TO {role}")
         h.run(admin, f"GRANT USAGE ON SCHEMA public TO {role}")
@@ -936,11 +939,37 @@ class PostgresHygieneTests(unittest.TestCase):
 
             parsed = urlparse(h.dsn)
             dsn = parsed._replace(netloc=f"{role}:pw@{parsed.hostname}:{parsed.port or 5432}").geturl()
-            c = psycopg2.connect(dsn)
+
+            def connect(path: str):
+                return psycopg2.connect(dsn, options=f"-c search_path={path}")
+
+            # A schema the role can create in: bound without TEMP, nothing left.
+            c = connect(f"{schema},public")
             s = binding.capture_session(c)
             c.close()
             assert isinstance(s, RegistrationSession), s
-            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: psycopg2.connect(dsn))
+            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect(f"{schema},public"))
+            assert isinstance(b, BoundView), b
+            self.assertEqual([o.name for o in b.outputs], ["id"])
+            self.assertEqual(h.run(admin, f"SELECT count(*) FROM pg_class WHERE relnamespace = '{schema}'::regnamespace")[0][0], 0)
+            # Registration itself (the manager binds on the same terms) needs no TEMP either.
+            h.run(admin, f"CREATE TABLE {schema}.m1_nt (id INT PRIMARY KEY, g INT, n NUMERIC(10,2))")
+            h.run(admin, f"ALTER TABLE {schema}.m1_nt OWNER TO {role}")
+            h.run(admin, f"INSERT INTO {schema}.m1_nt VALUES (1, 1, 1.5), (2, 1, 2.25)")
+            c = connect(f"{schema},public")
+            try:
+                c.autocommit = True
+                MaterializedViewManager(c, dialect="postgres").register_view(
+                    "CREATE VIEW m1_nt_v AS SELECT g, SUM(n) AS s FROM m1_nt GROUP BY g")
+                self.assertEqual(h.run(c, "SELECT g, s FROM m1_nt_v"), [(1, Decimal("3.75"))])
+            finally:
+                c.close()
+            # No schema it can create in: an explicit privilege refusal.
+            c = connect("public")
+            s = binding.capture_session(c)
+            c.close()
+            assert isinstance(s, RegistrationSession), s
+            b = binding.bind_view(s, "SELECT id FROM m1_ta", lambda: connect("public"))
             assert isinstance(b, CannotBind), b
             self.assertEqual(b.reason, BindFailure.PRIVILEGE, b.detail)
         finally:
@@ -1286,6 +1315,26 @@ def _affinity(declared: str) -> str:
     if "REAL" in t or "FLOA" in t or "DOUB" in t:
         return "REAL"
     return "NUMERIC"
+
+
+class GenerateOnDefaultConnectionTests(unittest.TestCase):
+    """``generate_materialized_view`` on a connection in its driver's default
+    mode (psycopg2 and PyMySQL are not in autocommit): the schema read opens a
+    driver transaction, which must not make the bind session unreadable."""
+
+    def test_default_mode_connection_binds(self) -> None:
+        for h in HARNESSES:
+            if h.engine == "sqlite":
+                continue
+            with self.subTest(engine=h.label):
+                conn = h.caller()
+                try:
+                    plan = generate_materialized_view(
+                        conn, "CREATE VIEW m1_dflt AS SELECT g, COUNT(*) AS n, SUM(amount) AS s FROM m1_ta GROUP BY g",
+                        ignore_limitations=True)
+                finally:
+                    h.release(conn)
+                self.assertEqual([n for n, _ in plan.view_spec.native_result_types], ["g", "n", "s"])
 
 
 class BindObjectNameTests(unittest.TestCase):

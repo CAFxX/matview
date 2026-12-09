@@ -6119,8 +6119,17 @@ class DialectBaseMixin(MixinHost):
                         key_node = parse_sql_ast(expr, dialect=self.dialect)
                     except sqlglot.errors.SqlglotError:
                         key_node = None
+                    binary_col = (
+                        key_collation.mysql_binary_string_source(key_node, res_proper) if key_node is not None else None
+                    )
+                    if binary_col is not None:
+                        return (
+                            f"{label}: it carries the bytes of the binary string column {binary_col.name} "
+                            f"({(binary_col.data_type or '').strip()}), and the key text cannot hold bytes that are "
+                            "not valid text (distinct values would share one key)"
+                        )
                     key_col = res_proper(key_node) if isinstance(key_node, sqlglot_exp.Column) else None
-                    if key_col is not None and re.match(r"\s*(?:MEDIUM|LONG)(?:TEXT|BLOB)\b", key_col.data_type or "", re.I):
+                    if key_col is not None and type_head_word(key_col.data_type or "", Dialect.MYSQL) in ("MEDIUMTEXT", "LONGTEXT"):
                         return (
                             f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
                             "(error 1170), and the group key is stored in an indexed backing column"
