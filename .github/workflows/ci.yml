@@ -396,6 +396,9 @@ jobs:
       - name: Test guarded materialized-view drop (API and CLI)
         run: python3 test_drop_view.py
 
+      - name: Test MySQL/MariaDB shared trigger naming, parsing and drift (pure; native tests skip)
+        run: python3 test_mysql_shared_triggers.py
+
       - name: Verify CI matrix definitions and engine verification
         run: python3 test_p2_ci_matrix_verification.py
 
@@ -805,10 +808,13 @@ jobs:
 
       # Same layout as the postgres job: every task gets its own database.
       # Server memory is bounded by the native suites installing at most 16
-      # views per base table (MySQL/MariaDB per-statement trigger memory grows
-      # with the square of the views on a table; TODO.md "Share Float-Recompute
-      # Triggers Per Table on MySQL/MariaDB") and by the allocator settings of
-      # the server start above. Measured on MySQL 8.4 with this pool: 9 GiB
+      # views per base table through offline scripts (per-view triggers: parsed
+      # trigger memory grows with the square of the views on a table; the
+      # manager's shared triggers avoid it, GUIDE.md "MySQL/MariaDB shared
+      # triggers") and by the allocator settings of the server start above
+      # (kept as headroom; TODO.md "Re-measure the MySQL-Family CI Allocator
+      # Settings"). Measured on MySQL 8.4 with this pool before the triggers
+      # were shared: 9 GiB
       # peak, of which up to 7 GiB in use; with default glibc arenas the server
       # is OOM-killed. A kill shows in the failure step below.
       # Wall time per pool task from earlier runs: the pool starts the longest
@@ -869,6 +875,7 @@ jobs:
             --task "python3 test_registration_replacement.py" \
             --task "python3 test_registration_lifecycle.py" \
             --task "python3 test_registration_concurrent_writers.py" \
+            --task "python3 test_mysql_shared_triggers.py" \
             --task "python3 test_bulk_changes_safety.py" \
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
@@ -984,10 +991,13 @@ jobs:
 
       # Same layout as the postgres job: every task gets its own database.
       # Server memory is bounded by the native suites installing at most 16
-      # views per base table (MySQL/MariaDB per-statement trigger memory grows
-      # with the square of the views on a table; TODO.md "Share Float-Recompute
-      # Triggers Per Table on MySQL/MariaDB") and by the allocator settings of
-      # the server start above. Measured on MySQL 8.4 with this pool: 9 GiB
+      # views per base table through offline scripts (per-view triggers: parsed
+      # trigger memory grows with the square of the views on a table; the
+      # manager's shared triggers avoid it, GUIDE.md "MySQL/MariaDB shared
+      # triggers") and by the allocator settings of the server start above
+      # (kept as headroom; TODO.md "Re-measure the MySQL-Family CI Allocator
+      # Settings"). Measured on MySQL 8.4 with this pool before the triggers
+      # were shared: 9 GiB
       # peak, of which up to 7 GiB in use; with default glibc arenas the server
       # is OOM-killed. A kill shows in the failure step below.
       # Wall time per pool task from earlier runs: the pool starts the longest
@@ -1046,6 +1056,7 @@ jobs:
             --task "python3 test_registration_replacement.py" \
             --task "python3 test_registration_lifecycle.py" \
             --task "python3 test_registration_concurrent_writers.py" \
+            --task "python3 test_mysql_shared_triggers.py" \
             --task "python3 test_bulk_changes_safety.py" \
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \

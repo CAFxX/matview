@@ -2389,6 +2389,9 @@ class TranspiledConnectionAdapter:
         self._pg_functions: Dict[str, str] = {}
         self._pg_fn_triggers: Dict[str, List[str]] = {}
         self._mysql_procs: Dict[str, str] = {}
+        # Shared maintenance triggers (matview.mysql_shared_triggers): lower-cased name ->
+        # (CREATE TRIGGER text as the manager sent it, its SQLite triggers, one per view block).
+        self._mysql_shared_triggers: Dict[str, Tuple[str, List[str]]] = {}
         self._table_pks: Dict[str, List[str]] = {}
         self._skip_triggers: int = 0
         self._reset_sqlite()
@@ -2406,6 +2409,7 @@ class TranspiledConnectionAdapter:
         self._pg_functions.clear()
         self._pg_fn_triggers.clear()
         self._mysql_procs.clear()
+        self._mysql_shared_triggers.clear()
         self._table_pks.clear()
         self._skip_triggers = 0
 
@@ -2657,6 +2661,79 @@ class TranspiledConnectionAdapter:
             if self.dialect == Dialect.POSTGRES and rc < batch_size:
                 break
 
+    _SHARED_TRIGGER_HEADER = re.compile(
+        r"CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER\s+`?(\w*trgs_\w+?)`?\s+(BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\s+ON\s+(\S+)\s+"
+        r"FOR\s+EACH\s+ROW\s*(?:PRECEDES\s+\S+\s*)?\n(BEGIN\n.*\nEND);?\s*$",
+        flags=re.I | re.S,
+    )
+
+    def _drop_mysql_shared_trigger(self, name: str) -> None:
+        _, parts = self._mysql_shared_triggers.pop(name.lower(), ("", []))
+        for part in parts:
+            self._sq_conn.execute(f"DROP TRIGGER IF EXISTS {part};")  # type: ignore[union-attr]
+
+    def _execute_mysql_shared_trigger_sql(
+        self, s: str, s_up: str, params: Any
+    ) -> Optional[Tuple[List[Tuple[Any, ...]], int]]:
+        """The emulation of the manager's shared per-table maintenance triggers.
+
+        A shared trigger runs one ``BEGIN ... END`` block per view; SQLite has no
+        nested blocks, so each block becomes its own SQLite trigger (exactly the
+        per-view trigger text the emulation ran before), all dropped and
+        recreated together. The named locks are one emulated session's.
+        """
+        if s_up.startswith("SELECT GET_LOCK(CONCAT('__MATVIEW_TRG:'") or s_up.startswith("SELECT GET_LOCK(CONCAT('__MATVIEW_DROP:'"):
+            return [(1,)], 1
+        if s_up.startswith("DO RELEASE_LOCK(CONCAT('__MATVIEW_TRG:'") or s_up.startswith("DO RELEASE_LOCK(CONCAT('__MATVIEW_DROP:'"):
+            return [], 0
+        if s_up in ("LOCK TABLES", "UNLOCK TABLES") or s_up.startswith("LOCK TABLES "):
+            return [], 0
+        m_drop = re.match(r"DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?`?(\w+)`?\s*;?$", s, flags=re.I)
+        if m_drop and m_drop.group(1).lower() in self._mysql_shared_triggers:
+            self._drop_mysql_shared_trigger(m_drop.group(1))
+            return [], 0
+        m_show = re.match(r"SHOW\s+CREATE\s+TRIGGER\s+`?(\w+)`?\s*;?$", s, flags=re.I)
+        if m_show:
+            entry = self._mysql_shared_triggers.get(m_show.group(1).lower())
+            return ([(m_show.group(1), "", entry[0])], 1) if entry else ([], 0)
+        if "INFORMATION_SCHEMA.TRIGGERS" in s_up and "ORDER BY ACTION_TIMING" in s_up:
+            # (name, timing, event) of the shared triggers on the table the lookup names.
+            table = str((params or [""])[-1]).strip("`").lower()
+            rows = []
+            for name, (ddl, _) in self._mysql_shared_triggers.items():
+                m = self._SHARED_TRIGGER_HEADER.match(ddl)
+                assert m is not None, ddl
+                if m.group(4).strip("`").lower() == table:
+                    rows.append((m.group(1), m.group(2).upper(), m.group(3).upper()))
+            return rows, len(rows)
+        if s_up.startswith("SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS"):
+            names = [(n,) for n in self._mysql_shared_triggers]
+            return names, len(names)
+        m_create = self._SHARED_TRIGGER_HEADER.match(s) if s_up.startswith(("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER")) else None
+        if m_create is None:
+            return None
+        name, timing, event, table, body = m_create.groups()
+        inner = body[len("BEGIN\n") : -len("\nEND")]
+        blocks: List[str] = []
+        current: List[str] = []
+        for line in inner.split("\n"):
+            if line == "BEGIN":
+                assert not current, "nested block start inside a shared trigger body"
+            if line == "BEGIN" or current:
+                current.append(line)
+            if line == "END;":
+                blocks.append("\n".join(current)[: -len(";")])
+                current = []
+        assert not current and ";\n".join(blocks) + ";" == inner, "a shared trigger body must be its views' blocks, each ending in END;"
+        self._drop_mysql_shared_trigger(name)
+        parts = []
+        for i, block in enumerate(blocks):
+            part = f"{name.replace('trgs_', 'trgp_')}__{i}"  # not a shared name: no recursion
+            self._execute_sql(f"CREATE TRIGGER {part} {timing} {event} ON {table} FOR EACH ROW\n{block}")
+            parts.append(part)
+        self._mysql_shared_triggers[name.lower()] = (s, parts)
+        return [], 0
+
     def _execute_sql(self, sql: str, params: Any = None) -> Tuple[List[Tuple[Any, ...]], int]:
         assert self._sq_conn is not None
         s = sql.strip()
@@ -2739,10 +2816,14 @@ class TranspiledConnectionAdapter:
             ).fetchall()
             out_v = [("main", r[0], r[1]) for r in rows_v]
             return out_v, len(out_v)
+        if self.dialect == Dialect.MYSQL:
+            shared_result = self._execute_mysql_shared_trigger_sql(s, s_up, params)
+            if shared_result is not None:
+                return shared_result
         if "INFORMATION_SCHEMA.TRIGGERS" in s_up and "ORDER BY ACTION_ORDER" in s_up:
             # Registration's "existing triggers of this table and event"
             # lookup (PRECEDES placement): the emulation keeps no trigger
-            # order, so report none.
+            # order, so report none (the shared triggers: see above).
             return [], 0
         if "INFORMATION_SCHEMA.PARTITIONS" in s_up:
             return [], 0
@@ -3303,7 +3384,10 @@ def _install_emulated_drop_plan() -> None:
             return real_plan(self, cur, resolved, entry, catalog, check_dependents)
         d = self.dialect
         steps = [DropObject("view", resolved, build_drop_sql("VIEW", resolved, dialect=d, allow_qualified=False))]
-        if d != Dialect.POSTGRES:
+        if d == Dialect.MYSQL:
+            # Shared per-table triggers: rebuilt without this view's block, as natively.
+            steps += [DropObject("shared trigger", t, "") for t in entry["trigger_names"]]
+        elif d != Dialect.POSTGRES:
             steps += [
                 DropObject("trigger", t, build_drop_sql("TRIGGER", t, dialect=d, allow_qualified=False))
                 for t in entry["trigger_names"]
@@ -3684,8 +3768,9 @@ def _is_expected_fuzz_refusal(
 
 
 # Views installed together on one live MySQL/MariaDB database (run_batch and
-# the 50-view battery): per-statement trigger memory grows with the square of
-# the views on a table there (see the comment in _open_backend_session).
+# the 50-view battery): their offline scripts' per-view triggers make
+# per-statement trigger memory grow with the square of the views on a table
+# (see the comment in _run_unified_50_view_battery).
 _MYSQL_VIEWS_PER_TABLE = 16
 
 
@@ -3709,14 +3794,17 @@ def _run_unified_50_view_battery(
     """
     schema, view_specs = _get_live_engine_50_view_battery(dialect)
     if views is None and dialect == Dialect.MYSQL and reset_sql:
-        # MySQL and MariaDB hold every trigger of a table parsed once per open
-        # TABLE instance, and a statement opens one instance per trigger that
-        # reads the table, so all 50 views on `orders` cost O(50^2) parsed
-        # trigger bodies per DML statement (MariaDB 11.8: 0.1 GB -> 5.6 GB RSS,
-        # which got the server OOM-killed later in the 7 GB CI job). Every view
-        # still sees every DML step, on a fresh schema per chunk; the product
-        # limit is tracked in TODO.md ("Share Float-Recompute Triggers Per
-        # Table on MySQL/MariaDB").
+        # The battery installs each view's offline script, whose triggers are
+        # per view (the manager shares them per table, see
+        # matview/mysql_shared_triggers.py). MySQL and MariaDB hold every
+        # trigger of a table parsed once per open TABLE instance, and a
+        # statement opens one instance per trigger that reads the table, so
+        # all 50 views on `orders` cost O(50^2) parsed trigger bodies per DML
+        # statement (MariaDB 11.8: 0.1 GB -> 5.6 GB RSS, which got the server
+        # OOM-killed later in the 7 GB CI job; measured on this suite 2 after
+        # the sharing, MySQL 8.4 peak 1.9 / 3.7 / 6.3 GiB at 16 / 25 / 34 views
+        # per database, identical to before). Every view still sees every DML
+        # step, on a fresh schema per chunk.
         totals = (0, 0)
         for start in range(0, len(view_specs), _MYSQL_VIEWS_PER_TABLE):
             v_cnt, c_cnt = _run_unified_50_view_battery(
@@ -3975,19 +4063,8 @@ class MVTestRunner:
                     "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci; "
                     "SET SESSION collation_connection = @@collation_database;"
                 )
-                # 16 views per database at a time: MySQL parses every trigger of
-                # a table once per table instance a statement opens, and each
-                # trigger that reads the source table (the recompute of the
-                # battery's opted-in float aggregates, and MIN/MAX/VAR) opens
-                # another instance, so trigger memory grows with (views on the
-                # table)^2 (measured, MySQL 8.4, sp_head retained by one session
-                # after one UPDATE over 10 / 20 float SUM views: 106.7 / 405.0
-                # MiB vs 4.6 / 9.3 for exact sums; the full suite at 50 views per
-                # database exceeded 10 GiB server memory). See TODO.md "Share
-                # Float-Recompute Triggers Per Table on MySQL/MariaDB". MariaDB's
-                # parsed triggers are larger: at 25 views Suite 1 alone took a
-                # MariaDB 11.8 server from 0.1 to 3.0 GiB RSS, and the job's
-                # retained memory then reached the runner's 7 GiB (OOM kill).
+                # 16 views per database at a time: the battery installs offline
+                # scripts with per-view triggers (see _run_unified_50_view_battery).
                 return (
                     my_conn,
                     my_conn.cursor(),

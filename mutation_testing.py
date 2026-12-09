@@ -66,6 +66,34 @@ class Mutant:
 
 MUTANTS = (
     Mutant(
+        name="shared-triggers-run-views-in-catalog-order-not-name-order",
+        source_path="matview/mysql_shared_triggers.py",
+        original="    for view in sorted(catalog):\n        if view == exclude:",
+        replacement="    for view in catalog:\n        if view == exclude:",
+        target_test="test_mysql_shared_triggers.DesiredTriggersPropertyTests.test_every_block_runs_once_in_view_name_order_whatever_the_catalog_order",
+    ),
+    Mutant(
+        name="shared-triggers-keep-the-excluded-view-block",
+        source_path="matview/mysql_shared_triggers.py",
+        original="        if view == exclude:\n            continue",
+        replacement="        if view == exclude and False:\n            continue",
+        target_test="test_mysql_shared_triggers.DesiredTriggersPropertyTests.test_every_block_runs_once_in_view_name_order_whatever_the_catalog_order",
+    ),
+    Mutant(
+        name="shared-trigger-name-ignores-the-case-of-the-table",
+        source_path="matview/mysql_shared_triggers.py",
+        original="stem = written.lower() if written == written.lower() else",
+        replacement="stem = written.lower() if True else",
+        target_test="test_mysql_shared_triggers.SharedNameTests.test_names_stay_distinct_and_bounded_for_awkward_tables",
+    ),
+    Mutant(
+        name="shared-triggers-miss-a-block-lost-from-a-live-trigger",
+        source_path="matview/mysql_shared_triggers.py",
+        original='            if rt.body not in live_bodies.get(name.lower(), ""):',
+        replacement='            if name.lower() not in live_bodies:',
+        target_test="test_mysql_shared_triggers.DesiredTriggersPropertyTests.test_missing_views_sees_a_lost_block_and_a_lost_trigger",
+    ),
+    Mutant(
         name="comparison-class-takes-a-digit-string-rounding-scale-as-an-integer",
         source_path="matview/dialects/comparison_class.py",
         original="and not scale.is_string and scale.name.isdigit() and int(scale.name) < 2**63",

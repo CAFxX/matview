@@ -195,6 +195,31 @@ def _raw_select_tokens(sql: str, dialect: Dialect) -> Tuple[Any, ...]:
         return ()
 
 
+def bounded_identifier(prefix: str, stem: str, suffix: str = "", max_len: int = 62) -> str:
+    """``prefix + stem + suffix`` as an identifier of at most ``max_len`` characters.
+
+    A stem that is not plain ASCII is sanitized; it and a stem that does not fit are hashed, so
+    distinct stems never collide."""
+    needs_sanitize = not stem or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
+    safe_stem = _ascii_ident_runs(stem).strip("_").lower() if needs_sanitize else stem
+    if needs_sanitize and not safe_stem:
+        safe_stem = "v"
+    full = f"{prefix}{safe_stem}{suffix}"
+    if not needs_sanitize and len(full) <= max_len:
+        return full
+    # Hash the raw `stem` so sanitized identifiers (e.g. "sales summary" vs
+    # "sales_summary" vs "Sales Summary") and truncated names never collide.
+    h = hashlib.sha1(stem.encode("utf-8")).hexdigest()[:8]
+    avail = max_len - len(prefix) - len(suffix) - 9
+    if avail >= 1:
+        return f"{prefix}{safe_stem[:avail]}_{h}{suffix}"
+    if len(prefix) + 8 + len(suffix) <= max_len:
+        return f"{prefix}{h}{suffix}"
+    full_h = hashlib.sha1(f"{prefix}{stem}{suffix}".encode("utf-8")).hexdigest()[:8]
+    p_avail = max(1, max_len - len(suffix) - 9)
+    return f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
+
+
 class DialectBaseMixin(MixinHost):
     _PG_PSEUDOTYPE_BASE_NAMES: FrozenSet[str] = frozenset(
         {
@@ -258,24 +283,7 @@ class DialectBaseMixin(MixinHost):
         return name.upper() in cls._PG_PSEUDOTYPE_BASE_NAMES
 
     def _bounded_ident(self, prefix: str, stem: str, suffix: str = "", max_len: int = 62) -> str:
-        needs_sanitize = not stem or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
-        safe_stem = _ascii_ident_runs(stem).strip("_").lower() if needs_sanitize else stem
-        if needs_sanitize and not safe_stem:
-            safe_stem = "v"
-        full = f"{prefix}{safe_stem}{suffix}"
-        if not needs_sanitize and len(full) <= max_len:
-            return full
-        # Hash the raw `stem` so sanitized identifiers (e.g. "sales summary" vs
-        # "sales_summary" vs "Sales Summary") and truncated names never collide.
-        h = hashlib.sha1(stem.encode("utf-8")).hexdigest()[:8]
-        avail = max_len - len(prefix) - len(suffix) - 9
-        if avail >= 1:
-            return f"{prefix}{safe_stem[:avail]}_{h}{suffix}"
-        if len(prefix) + 8 + len(suffix) <= max_len:
-            return f"{prefix}{h}{suffix}"
-        full_h = hashlib.sha1(f"{prefix}{stem}{suffix}".encode("utf-8")).hexdigest()[:8]
-        p_avail = max(1, max_len - len(suffix) - 9)
-        return f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
+        return bounded_identifier(prefix, stem, suffix, max_len)
 
     def _backing_table_name(self) -> str:
         p = self.object_prefix if self.object_prefix else "__matview_"

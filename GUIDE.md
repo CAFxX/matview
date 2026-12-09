@@ -39,7 +39,7 @@ Registering a view `customer_sales` creates:
 | --- | --- | --- |
 | Reader view | `customer_sales` | What applications query. Materialized views retain their declared logical SQL name. Writes to it are rejected (SQLite: `__matview_trg_customer_sales__ro_ins` / `_ro_upd` / `_ro_del` triggers; PostgreSQL: a `__matview_trg_customer_sales__readonly` trigger; MySQL/MariaDB: the view is not updatable). |
 | Backing table | `__matview_store_customer_sales` | Stores the materialized rows. |
-| Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
+| Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (MySQL/MariaDB: shared by every view of the table, `__matview_trgs_<table>_ai` / `_ad` / `_au`, plus `_bi` / `_bd` / `_bu` for views that lock rows first; see [MySQL/MariaDB shared triggers](#mysqlmariadb-shared-triggers); PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
 | Auxiliary tables and indexes | `__matview_...` | Reference counts and lookups needed by some query shapes. |
 | Catalog | `__matview_catalog` | Registered definitions, generated object names and backfill state. |
 
@@ -1488,6 +1488,40 @@ observe depends on the engine:
   [Bulk changes](docs/internal-api.md#bulk-changes)); for large initial
   populations see [Initial population and backfill](#initial-population-and-backfill).
 
+### MySQL/MariaDB shared triggers
+
+MySQL and MariaDB maintain every view with row-level triggers, and a trigger
+that reads the source table (every recompute, group-scoped and full-refresh
+body) makes the statement open one more instance of that table, each parsed
+with all the table's triggers. With one set of triggers per view, the parsed
+trigger memory a session holds therefore grew with the square of the views on a
+table (measured on MySQL 8.4, one `UPDATE`: 20 float views 1.29 GiB; MariaDB
+11.8: 0.62 GiB resident; every pooled connection keeps its own copy).
+
+So the triggers are shared: a table has at most one trigger per timing and
+event (`__matview_trgs_<table>_ai` / `_ad` / `_au`, and `_bi` / `_bd` / `_bu`
+when a view locks rows before the write), whose body runs each registered view's
+block, views in the order of their names. Parsed memory is then linear in the
+views on a table (MySQL 8.4, same `UPDATE`: 20 views 78 MiB, 40 views 154 MiB).
+Registering or dropping a view rebuilds the shared triggers of its tables from
+the catalog, under a lock that serializes rebuilds. The swap leaves no window in
+which a write is unmaintained:
+
+- MariaDB replaces a trigger atomically (`CREATE OR REPLACE TRIGGER`).
+- MySQL has no such statement, so the table is held with `LOCK TABLES ... WRITE`
+  while its old triggers are dropped and the new ones created (writers wait for
+  milliseconds; the old trigger is restored if the server rejects the new one).
+  This needs the `LOCK TABLES` privilege, only when a trigger that already runs
+  views is replaced (the first view on a table creates plain triggers).
+
+`check_schema_drift()` reports `triggers_missing` for every view whose block is
+absent from its shared trigger (dropped, or rebuilt without it out of band);
+as for any view on MySQL/MariaDB, restore it with `drop_view()` and
+`register_view()`. The standalone script of one view
+(`generate`, `--diff` of an unregistered view) still shows per-view triggers
+that are valid on their own; apply scripts of several views on one table
+through `register` instead, which shares them.
+
 ### PostgreSQL maintenance
 
 PostgreSQL (11 or later) maintains every view with statement-level triggers and
@@ -1751,15 +1785,7 @@ views, each key value is mapped to a canonical text by a per-view function
     measured 56/600 grouped and 216/600 global). Without a group-key index
     the single-write case deadlocked 122 (MySQL 9.7) and 34 (MariaDB 10.11)
     of 600.
-  - Memory: every trigger that reads the source table makes a statement open
-    another instance of that table, and the server parses all of the table's
-    triggers for each instance, so parsed trigger memory per session grows
-    with the square of the number of opted-in views on one table. MySQL 8.4,
-    `SUM(x + i) ... GROUP BY g` views on one table, one `UPDATE`, retained
-    per session: 10 views 106.7 MiB (exact-typed views: 4.6), 20 views
-    405.0 MiB (exact: 9.3); every pooled connection keeps its own copy. Keep
-    such views per source table to a handful
-    ([Share Float-Recompute Triggers Per Table on MySQL/MariaDB](TODO.md)).
+  - Memory: see [MySQL/MariaDB shared triggers](#mysqlmariadb-shared-triggers).
 - The differential tests compare every column exactly (including `VAR_*`/
   `STDDEV_*` on SQLite, which are compared bit-for-bit against the exact
   rational reference with zero tolerance; on libSQL, which cannot register a

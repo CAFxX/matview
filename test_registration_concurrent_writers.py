@@ -204,7 +204,7 @@ def _not_create(sql: str) -> bool:
 
 
 def _nth_create_trigger(sql: str, _seen: List[str]) -> bool:
-    return bool(re.match(r"\s*CREATE\s+(?:DEFINER\s*=\s*\S+\s+)?TRIGGER\b", sql, re.IGNORECASE))
+    return bool(re.match(r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?TRIGGER\b", sql, re.IGNORECASE))
 
 
 # ---------------------------------------------------------------------------

@@ -58,9 +58,10 @@ class UnsafeDropError(RuntimeError):
 class DropObject(NamedTuple):
     """One step of ``drop_view()``: the object it drops and the exact statement.
 
-    ``kind`` is ``view``, ``trigger``, ``function``, ``table`` or
+    ``kind`` is ``view``, ``trigger``, ``shared trigger``, ``function``, ``table`` or
     ``catalog entry``; ``sql`` is empty for the catalog entry (a
-    parameterized ``DELETE`` of the view's row).
+    parameterized ``DELETE`` of the view's row) and for a shared trigger (MySQL/MariaDB:
+    one trigger runs the blocks of several views; it is rebuilt without this view's).
     """
 
     kind: str
@@ -301,6 +302,9 @@ def plan_sqlite(cur: Any, view: str, entry: Dict[str, Any], rules: NameRules) ->
 
 
 def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[str, Any], rules: NameRules) -> DropPlan:
+    """The maintenance triggers are shared per table (``mysql_shared_triggers``): one step per shared
+    trigger the view takes part in, which rebuilds it without the view's block (and removes it when
+    no other view runs in it)."""
     execute(cur, bound_sql("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ", Slot.NEXT), (schema,))
     by_name = {rules.stored(str(n)): (str(n), "view" if str(t).upper() == "VIEW" else "table") for n, t in cur.fetchall()}
     relations: List[str] = []
@@ -324,7 +328,7 @@ def plan_mysql(cur: Any, execute: Execute, schema: str, view: str, entry: Dict[s
     steps: List[DropObject] = []
     if relations and rules.same(relations[0], view):
         steps.append(DropObject("view", relations[0], _drop_sql("VIEW", relations[0], Dialect.MYSQL, schema)))
-    steps += [DropObject("trigger", t, _drop_sql("TRIGGER", t, Dialect.MYSQL, schema)) for t in triggers]
+    steps += [DropObject("shared trigger", t, "") for t in triggers]
     steps += [
         DropObject("table", r, _drop_sql("TABLE", r, Dialect.MYSQL, schema)) for r in relations if not rules.same(r, view)
     ]

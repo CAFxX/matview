@@ -440,6 +440,11 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
                     if "CREATE ALGORITHM" in sql:
                         sql = sql.replace("ALGORITHM = TEMPTABLE ", "")
                     sql = sql.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
+                    # The named locks and the trigger listing of the shared-trigger rebuild have no SQLite spelling.
+                    if "GET_LOCK(" in sql or "RELEASE_LOCK(" in sql:
+                        return self._real_cursor.execute("SELECT 1")
+                    if "information_schema.TRIGGERS" in sql:
+                        return self._real_cursor.execute("SELECT NULL, NULL, NULL WHERE 0")
                     if a:  # the pending catalog row (committed first on MySQL): pyformat -> qmark
                         sql = sql.replace("%s", "?")
                     return self._real_cursor.execute(sql, *a, **kw)

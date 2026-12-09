@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 import warnings
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -69,7 +69,7 @@ from .logical_ir import (
     ViewIndexSpec,
     ViewSpec,
 )
-from . import view_drop
+from . import mysql_shared_triggers, view_drop
 from .view_drop import DropObject, UnsafeDropError
 from .sql_frontend import (
     _extract_created_object,
@@ -201,7 +201,10 @@ from .sql_frontend import (
 #     full refresh of the original query; SQLite multi-argument scalar min/max
 #     are classified by arity (never as aggregates) across parsing, compound
 #     decomposition, and integer proofs.
-MATVIEW_GENERATOR_VERSION = "39"
+# 40: MySQL/MariaDB maintenance triggers are shared per (table, timing, event):
+#     one trigger runs every view's block (parsed trigger memory is linear in
+#     the views on a table, not quadratic).
+MATVIEW_GENERATOR_VERSION = "40"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -1757,15 +1760,33 @@ class MaterializedViewManager:
                 "another drop of a materialized view in this database holds the drop lock; "
                 "nothing was changed, retry later"
             )
+        # A drop rebuilds shared triggers, then removes the view's tables and
+        # catalog row: a rebuild by another session in between would install
+        # the view's block again and leave it without its tables. The drop
+        # lock is always taken first, so the two never wait for each other in
+        # a cycle.
+        try:
+            self._acquire_trigger_lock(cur)
+        except BaseException:
+            self._execute_param(cur, bound_sql("DO RELEASE_LOCK(", self._MYSQL_DROP_LOCK, ")"), (self.catalog_table,))
+            raise
         return True
 
     def _release_drop_lock(self, cur: Any) -> None:
-        self._execute_param(cur, bound_sql("DO RELEASE_LOCK(", self._MYSQL_DROP_LOCK, ")"), (self.catalog_table,))
+        try:
+            self._release_trigger_lock(cur)
+        finally:
+            self._execute_param(cur, bound_sql("DO RELEASE_LOCK(", self._MYSQL_DROP_LOCK, ")"), (self.catalog_table,))
 
     @staticmethod
-    def _recorded_object_names(view_name: str, entry: Dict[str, Any], rules: view_drop.NameRules) -> Set[str]:
-        """The objects a catalog entry records, as the engine itself compares their names."""
-        names = {view_name, entry["backing_table"], *entry["aux_tables"], *entry["trigger_names"]}
+    def _recorded_object_names(
+        view_name: str, entry: Dict[str, Any], rules: view_drop.NameRules, *, triggers: bool = True
+    ) -> Set[str]:
+        """The objects a catalog entry records, as the engine itself compares their names.
+
+        ``triggers`` False leaves out the maintenance triggers (MySQL/MariaDB
+        views share them: see ``mysql_shared_triggers``)."""
+        names = {view_name, entry["backing_table"], *entry["aux_tables"], *(entry["trigger_names"] if triggers else ())}
         names.update(str(fn).split("(", 1)[0] for fn in entry["function_names"])
         return {rules.stored(str(n)) for n in names if n}
 
@@ -1801,11 +1822,12 @@ class MaterializedViewManager:
         # Shared objects: the same object under the engine's own name
         # resolution (PostgreSQL: exact; SQLite: case-insensitive; MySQL/MariaDB:
         # per lower_case_table_names), never merely similar-looking names.
-        own = self._recorded_object_names(view, entry, rules)
+        shareable_triggers = self.dialect != Dialect.MYSQL
+        own = self._recorded_object_names(view, entry, rules, triggers=shareable_triggers)
         for other_name, other in catalog.items():
             if other_name == view:
                 continue
-            shared = own & self._recorded_object_names(other_name, other, rules)
+            shared = own & self._recorded_object_names(other_name, other, rules, triggers=shareable_triggers)
             if shared:
                 raise UnsafeDropError(
                     f"Refusing to drop materialized view '{resolved_name}': the catalog records "
@@ -1837,6 +1859,10 @@ class MaterializedViewManager:
 
     def _execute_drop_steps(self, cur: Any, resolved_name: str, steps: Sequence[DropObject]) -> None:
         for step in steps:
+            if step.kind == "shared trigger":
+                # Other views still run in it: rebuilt without this one.
+                self._mysql_sync_shared_triggers(resolved_name, include=False, only=[step.name])
+                continue
             if step.kind != "catalog entry":
                 try:
                     cur.execute(step.sql)
@@ -3176,6 +3202,7 @@ class MaterializedViewManager:
         with self._cursor() as cur:
             created_objects: List[Tuple[str, str]] = []
             catalog_inserted = False
+            trigger_lock_held = False
             # MySQL/MariaDB: every DDL statement commits, so the registration
             # cannot be one transaction. Its catalog row is committed first,
             # as pending (NULL, NULL, backfill_active=1): an interrupted
@@ -3225,7 +3252,7 @@ class MaterializedViewManager:
                         sig,
                         plan.backing_table_name,
                         json.dumps(plan.auxiliary_table_names),
-                        json.dumps(plan.trigger_names),
+                        json.dumps(self._installed_trigger_names(plan.trigger_names, plan.trigger_ddls)),
                         json.dumps(plan.function_names),
                         json.dumps(plan.trigger_ddls),
                         init_cursor,
@@ -3237,6 +3264,13 @@ class MaterializedViewManager:
 
                 if existing and atomic_replacement:
                     self._drop_registered_objects(cur, plan.view_name, existing)
+                if self.dialect == Dialect.MYSQL:
+                    # From the committed catalog row until this view's tables
+                    # and triggers exist, another session's rebuild of the
+                    # shared triggers would install the block of a view
+                    # without tables, and every write would fail.
+                    self._acquire_trigger_lock(cur)
+                    trigger_lock_held = True
                 if mysql_pending_first:
                     self._execute_param(cur, catalog_insert_sql, _make_catalog_params(None))
                     catalog_inserted = True
@@ -3247,11 +3281,18 @@ class MaterializedViewManager:
                     if obj:
                         created_objects.append(obj)
 
-                for stmt in plan.trigger_ddls:
-                    obj = _extract_created_object(stmt)
-                    cur.execute(self._mysql_maintenance_trigger_first(cur, stmt, plan.trigger_names))
-                    if obj:
-                        created_objects.append(obj)
+                if self.dialect == Dialect.MYSQL:
+                    # The catalog row is committed (above): the shared triggers
+                    # are rebuilt from it, this view's blocks included.
+                    self._mysql_sync_shared_triggers(plan.view_name, include=True)
+                    self._release_trigger_lock(cur)
+                    trigger_lock_held = False
+                else:
+                    for stmt in plan.trigger_ddls:
+                        obj = _extract_created_object(stmt)
+                        cur.execute(stmt)
+                        if obj:
+                            created_objects.append(obj)
 
                 if not catalog_inserted:
                     # On PostgreSQL, snapshot the source tables' partition trees
@@ -3328,7 +3369,24 @@ class MaterializedViewManager:
                     if still_owned_by_us:
                         # Objects first, the catalog row last: if this cleanup
                         # is interrupted too, the row still records them.
-                        for kind, name in reversed(created_objects):
+                        # The trigger lock is held until the objects are gone, so no
+                        # other session's rebuild puts this view's block back
+                        # between the rebuild below and the drops.
+                        triggers_rebuilt = False
+                        try:
+                            if not trigger_lock_held:
+                                self._acquire_trigger_lock(cur)
+                                trigger_lock_held = True
+                            if catalog_inserted:
+                                self._mysql_sync_shared_triggers(plan.view_name, include=False)
+                            triggers_rebuilt = True
+                        except Exception:
+                            # A shared trigger may still run this view's
+                            # block: keep its tables and catalog row (a drop
+                            # or the drift check finds them) rather than fail
+                            # every write on the base tables.
+                            pass
+                        for kind, name in reversed(created_objects if triggers_rebuilt else ()):
                             try:
                                 if kind == "trigger":
                                     cur.execute(build_drop_sql("TRIGGER", name, dialect=self.dialect, allow_qualified=False))
@@ -3338,7 +3396,7 @@ class MaterializedViewManager:
                                     cur.execute(build_drop_sql("TABLE", name, dialect=self.dialect, allow_qualified=False))
                             except Exception:
                                 pass
-                        if catalog_inserted:
+                        if catalog_inserted and triggers_rebuilt:
                             try:
                                 self._execute_param(
                                     cur,
@@ -3352,6 +3410,8 @@ class MaterializedViewManager:
                             except Exception:
                                 pass
                         self._commit()
+                if trigger_lock_held:
+                    self._release_trigger_lock(cur)
                 raise
         return plan
 
@@ -3918,13 +3978,23 @@ class MaterializedViewManager:
             return {}
         with self._cursor() as cur:
             rows = self._catalog_select(cur, sql)
-        if rows is None:
-            return {}
-        live = {str(r[0]).lower() for r in rows if r[0]}
+            if rows is None:
+                return {}
+            live = {str(r[0]).lower() for r in rows if r[0]}
+            live_bodies: Dict[str, str] = {}
+            if self.dialect == Dialect.MYSQL:
+                # A shared trigger must still run every view's block.
+                recorded = {str(t) for entry in catalog.values() for t in entry.get("trigger_names") or []}
+                live_bodies = mysql_shared_triggers.original_bodies(cur, [t for t in recorded if t.lower() in live])
         out = {
             name: "triggers_missing" for name, entry in catalog.items()
             if any(str(t).lower() not in live for t in entry.get("trigger_names") or [])
         }
+        if self.dialect == Dialect.MYSQL:
+            # A shared trigger that exists but lost a view's block (an
+            # interrupted rebuild, an edit out of band) leaves the view unmaintained.
+            for name in mysql_shared_triggers.missing_views(self.object_prefix, catalog, live_bodies):
+                out.setdefault(name, "triggers_missing")
         if self.dialect == Dialect.SQLITE:
             for name, status in self._sqlite_trigger_order_drift(catalog).items():
                 out.setdefault(name, status)
@@ -4037,41 +4107,81 @@ class MaterializedViewManager:
                     break
         return out
 
-    _MYSQL_IDENT_PAT = r"(?:`(?:``|[^`])+`|[A-Za-z0-9_$]+)"
-    _MYSQL_AFTER_TRIGGER_RE = re.compile(
-        r"^\s*CREATE\s+TRIGGER\s+(" + _MYSQL_IDENT_PAT + r")\s+AFTER\s+(INSERT|UPDATE|DELETE)\s+ON\s+(" + _MYSQL_IDENT_PAT + r")\s+FOR\s+EACH\s+ROW\b",
-        flags=re.IGNORECASE,
-    )
+    # Rebuilds of shared maintenance triggers (see ``mysql_shared_triggers``) are
+    # serialized per catalog by a named lock, which survives the DDL commits.
+    _MYSQL_TRIGGER_LOCK = bound_sql("CONCAT('__matview_trg:', LEFT(CONCAT(DATABASE(), '.', ", Slot.NEXT, "), 50))")
 
-    def _mysql_maintenance_trigger_first(self, cur: Any, stmt: str, own_names: Sequence[str]) -> str:
-        """MySQL/MariaDB fire the triggers of one table, event and timing in
-        ``ACTION_ORDER`` (creation order unless ``FOLLOWS``/``PRECEDES``).
-        A maintenance ``AFTER`` trigger must run before any existing user
-        trigger: one that writes another source of a join view first makes
-        the view count that change twice. Place it before the first existing
-        trigger with ``PRECEDES`` (user triggers created later run after it
-        unless they ask to precede it, which the drift check reports)."""
+    def _installed_trigger_names(self, trigger_names: Sequence[str], trigger_ddls: Sequence[str]) -> List[str]:
+        """The names of the triggers a plan's or entry's trigger DDLs install.
+
+        MySQL/MariaDB install one shared trigger per (table, timing, event),
+        named by `mysql_shared_triggers.shared_trigger_name`, instead of the
+        per-view triggers the DDLs name (those make up the standalone script);
+        elsewhere the DDLs' own names.
+        """
         if self.dialect != Dialect.MYSQL:
-            return stmt
-        m = self._MYSQL_AFTER_TRIGGER_RE.match(stmt)
-        if not m:
-            return stmt
-        table = _strip_outer_ident_quotes(m.group(3))
-        own = {str(n).lower() for n in own_names}
+            return list(trigger_names)
+        return mysql_shared_triggers.shared_trigger_names(self.object_prefix, {"trigger_ddls": trigger_ddls})
+
+    def _pending_trigger_ddls(self, plan: MaterializedViewPlan, catalog: Mapping[str, Mapping[str, Any]]) -> List[str]:
+        """The trigger DDLs registering ``plan`` would run (MySQL/MariaDB: the shared triggers)."""
+        if self.dialect != Dialect.MYSQL:
+            return list(plan.trigger_ddls)
+        return mysql_shared_triggers.pending_ddls(self.object_prefix, catalog, plan.view_name, plan.trigger_ddls)
+
+    def _acquire_trigger_lock(self, cur: Any) -> None:
+        """Take the catalog's trigger lock (re-entrant per session: every acquire is released once)."""
         self._execute_param(
             cur,
-            bound_sql(
-                "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE() "
-                "AND event_object_table = ", Slot.NEXT, " AND event_manipulation = ", Slot.NEXT, " AND action_timing = 'AFTER' "
-                "ORDER BY action_order"
-            ),
-            (table, m.group(2).upper()),
+            bound_sql("SELECT GET_LOCK(", self._MYSQL_TRIGGER_LOCK, ", @@SESSION.lock_wait_timeout)"),
+            (self.catalog_table,),
         )
-        first = next((str(r[0]) for r in cur.fetchall() or [] if str(r[0]).lower() not in own), None)
-        if first is None:
-            return stmt
-        q = "`" + first.replace("`", "``") + "`"
-        return stmt[: m.end()] + f" PRECEDES {q}" + stmt[m.end():]
+        row = cur.fetchone()
+        if not row or row[0] != 1:
+            raise RuntimeError(
+                "another change of maintenance triggers in this database holds the trigger lock; "
+                "nothing was changed, retry later"
+            )
+
+    def _release_trigger_lock(self, cur: Any) -> None:
+        self._execute_param(cur, bound_sql("DO RELEASE_LOCK(", self._MYSQL_TRIGGER_LOCK, ")"), (self.catalog_table,))
+
+    def _mysql_sync_shared_triggers(
+        self, view_name: str, include: bool, only: Optional[Collection[str]] = None
+    ) -> None:
+        """Rebuild the shared triggers ``view_name`` takes part in from the catalog.
+
+        ``include`` False rebuilds them without the view, whose catalog entry
+        must still exist (drop: before it is deleted); ``only`` limits the
+        rebuild to the named shared triggers. Takes the trigger lock itself;
+        a caller that must keep other sessions' rebuilds from interleaving
+        with its own steps (registration, drop, cleanup) holds it around them.
+        Idempotent: a rebuild interrupted by a lost connection is finished by
+        the next one (the writes in between are not maintained: the drift
+        check reports it).
+        """
+        with self._cursor() as cur:
+            self._acquire_trigger_lock(cur)
+            try:
+                # Commit first: a read that follows opens a fresh snapshot that
+                # sees every registration committed before the lock was won.
+                self._commit()
+                catalog = self._read_catalog(required=True)
+                self._commit()
+                if view_name not in catalog:
+                    raise RuntimeError(f"materialized view {view_name!r} is not in the catalog {self.catalog_table}")
+                mysql_shared_triggers.sync_view_triggers(
+                    cur,
+                    self._execute_param,
+                    object_prefix=self.object_prefix,
+                    catalog=catalog,
+                    view=view_name,
+                    include=include,
+                    mariadb=self.subdialect == EngineSubdialect.MARIADB,
+                    only=only,
+                )
+            finally:
+                self._release_trigger_lock(cur)
 
     # A write to a table in a procedural body (PL/pgSQL, MySQL trigger body).
     _BODY_WRITE_RE = re.compile(
@@ -5709,6 +5819,7 @@ class MaterializedViewManager:
             v_name = plan.view_name
             desired_names.add(v_name)
             sig = self._compute_signature(plan, schemas)
+            plan_trigger_names = self._installed_trigger_names(plan.trigger_names, plan.trigger_ddls)
 
             resolved_cat_name = self._resolve_catalog_name(v_name, catalog)
             existing = catalog.get(resolved_cat_name)
@@ -5719,7 +5830,7 @@ class MaterializedViewManager:
                     "auxiliary_tables": [{"name": a, "action": "CREATE"} for a in plan.auxiliary_table_names],
                     "reader_view": {"name": plan.view_name, "action": "CREATE"},
                     "triggers": {
-                        "to_create": list(plan.trigger_names),
+                        "to_create": list(plan_trigger_names),
                         "to_drop": [],
                         "unchanged": [],
                     },
@@ -5738,7 +5849,7 @@ class MaterializedViewManager:
                     signature_hash=sig,
                     current_signature_hash=None,
                     diagnostics=plan.diagnostics,
-                    pending_ddls=[*plan.create_structure_statements(), *plan.trigger_ddls],
+                    pending_ddls=[*plan.create_structure_statements(), *self._pending_trigger_ddls(plan, catalog)],
                     pending_changes=pending_changes,
                     summary=f"View '{v_name}' is not registered; pending creation.",
                     plan=plan,
@@ -5749,7 +5860,7 @@ class MaterializedViewManager:
                 cat_backing = existing.get("backing_table", "")
                 cat_trigs = set(existing.get("trigger_names", []))
                 cat_trigs_lower = {t.lower() for t in cat_trigs}
-                plan_trigs_lower = {t.lower() for t in plan.trigger_names}
+                plan_trigs_lower = {t.lower() for t in plan_trigger_names}
 
                 backing_exists = (
                     True if live_tables is None else (cat_backing.lower() in live_tables)
@@ -5784,7 +5895,7 @@ class MaterializedViewManager:
                         "triggers": {
                             "to_create": [],
                             "to_drop": [],
-                            "unchanged": list(plan.trigger_names),
+                            "unchanged": list(plan_trigger_names),
                         },
                         "indexes": {
                             "to_create": [],
@@ -5827,7 +5938,7 @@ class MaterializedViewManager:
                     live_trigs_for_cmp = live_triggers if live_triggers is not None else cat_trigs_lower
                     to_create_trigs = [
                         t
-                        for t in plan.trigger_names
+                        for t in plan_trigger_names
                         if needs_replace or t.lower() not in cat_trigs_lower or t.lower() not in live_trigs_for_cmp
                     ]
                     to_drop_trigs = (
@@ -5841,7 +5952,7 @@ class MaterializedViewManager:
                         if needs_replace
                         else [
                             t
-                            for t in plan.trigger_names
+                            for t in plan_trigger_names
                             if t.lower() in cat_trigs_lower and t.lower() not in to_create_lower
                         ]
                     )
@@ -5873,7 +5984,11 @@ class MaterializedViewManager:
                         },
                     }
                     if needs_replace:
-                        pending_ddls = [*plan.drop_statements(), *plan.create_structure_statements(), *plan.trigger_ddls]
+                        pending_ddls = [
+                            *plan.drop_statements(),
+                            *plan.create_structure_statements(),
+                            *self._pending_trigger_ddls(plan, catalog),
+                        ]
                         if pg_drift_needs_replace and not (
                             query_sql_changed
                             or strategy_changed
@@ -5970,8 +6085,16 @@ class MaterializedViewManager:
                 if cat_name not in desired_names:
                     drop_ddls: List[str] = []
                     if self.dialect != Dialect.POSTGRES:
+                        # MySQL/MariaDB triggers are shared: only one no other view runs in goes.
+                        others = {
+                            str(t).lower()
+                            for other, e in catalog.items()
+                            if other != cat_name and self.dialect == Dialect.MYSQL
+                            for t in e.get("trigger_names", [])
+                        }
                         for t_name in cat_entry.get("trigger_names", []):
-                            drop_ddls.append(build_drop_sql("TRIGGER", t_name, dialect=self.dialect, allow_qualified=False))
+                            if t_name.lower() not in others:
+                                drop_ddls.append(build_drop_sql("TRIGGER", t_name, dialect=self.dialect, allow_qualified=False))
                     for fn_name in cat_entry.get("function_names", []):
                         drop_ddls.append(f"DROP FUNCTION IF EXISTS {fn_name if '(' in fn_name else fn_name + '()'} CASCADE;")
                     drop_ddls.append(build_drop_sql("VIEW", cat_name, dialect=self.dialect, allow_qualified=False))

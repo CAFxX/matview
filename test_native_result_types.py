@@ -1081,9 +1081,9 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
 
 
 class NativeResultTypeTests(unittest.TestCase):
-    # Views registered on one base table at a time: per-statement trigger
-    # memory grows quadratically with the views on a table on MySQL/MariaDB
-    # (see test_native_statistical_aggregates._VIEWS_PER_TABLE).
+    # Views registered on one base table at a time: every DML step fires every
+    # view's maintenance, so chunks on fresh tables keep the run short (see
+    # test_native_statistical_aggregates._VIEWS_PER_TABLE).
     VIEWS_PER_TABLE = 16
 
     def _run(self, engine: Dialect, dsn: str, chunk: slice) -> List[str]:

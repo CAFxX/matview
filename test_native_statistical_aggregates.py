@@ -467,17 +467,12 @@ _DML = [
 ]
 
 
-# Views registered on one base table at a time. MySQL and MariaDB parse and
-# keep every trigger of a table once per open TABLE instance, and a statement
-# opens one instance of the base table per trigger that reads it (each
-# trigger is its own stored program, with its own prelocked tables). With V
-# views on one table a single DML statement therefore holds about
-# (triggers) x (instances) = O(V^2) parsed trigger bodies: 5/10/20 DOUBLE
-# views here cost +42/+172/+694 MB on MariaDB 11.8 for one UPDATE, and all
-# ~45 views on one table took the server to 2.3 GB RSS, enough (with the rest
-# of the job) to get it OOM-killed on a 7 GB CI runner. Chunks keep every view
-# and DML step, each on a fresh table; the product limit is tracked in TODO.md
-# ("Share Float-Recompute Triggers Per Table on MySQL/MariaDB").
+# Views registered on one base table at a time. Every DML step fires every
+# view's maintenance, so one table with all ~45 views makes the module 3.4x
+# slower than chunks of 16 on fresh tables (MySQL 8.4: 658 s vs 195 s, server
+# peak 1.5 GiB either way, measured after the manager shared its triggers per
+# table: the memory growth that used to force the chunks is gone). Chunks keep
+# every view and DML step, each on a fresh table.
 _VIEWS_PER_TABLE = 16
 
 
