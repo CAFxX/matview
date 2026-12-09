@@ -1971,7 +1971,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                     if use_nnd:
                         rk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_rk{j}" for j in range(len(value_cols)))
                         rk_match = " AND ".join(
-                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_rk.__mv_rk{j}', value_cols[j])}")
+                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_rk.__mv_rk{j}', value_cols[j], stored_col=qc)}")
                             for j, qc in enumerate(q_vals)
                         )
                         stmts.append(

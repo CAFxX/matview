@@ -2811,7 +2811,10 @@ class Tier1SingleMixin(MixinHost):
         val_expr = f"SQRT({clamped_var})" if is_stddev else clamped_var
         return f"(CASE WHEN {new_cnt} < {min_n} THEN NULL ELSE {val_expr} END)"
 
-    def _group_match_predicate_tier1(self, target_table: str, record_prefix: str) -> str:
+    def _group_match_predicate_tier1(self, target_table: str, record_prefix: str, *, aux: bool = False) -> str:
+        """Match ``target_table``'s group key columns with ``record_prefix``'s
+        group expressions. ``aux``: an auxiliary table, whose key columns keep
+        the model's types (the backing table's take the bound ones)."""
         grp_exprs = self._effective_group_by_exprs
         if not grp_exprs:
             return f"{target_table}.__mv_global_id = 1"
@@ -2821,7 +2824,9 @@ class Tier1SingleMixin(MixinHost):
                 self._pg_nnd_key_eq(
                     f"{target_table}.{self._q(self._group_col_alias(g))}",
                     self._pg_cast_if_array_expr(
-                        self._rewrite_expr_for_record(g, record_prefix), g, stored_col=self._group_col_alias(g)
+                        self._rewrite_expr_for_record(g, record_prefix),
+                        g,
+                        stored_col=None if aux else self._group_col_alias(g),
                     ),
                 )
                 for g in grp_exprs
@@ -2837,7 +2842,7 @@ class Tier1SingleMixin(MixinHost):
         return " AND ".join(preds)
 
     def _distinct_match_predicate(self, aux_tbl: str, val_expr: str, record_prefix: str) -> str:
-        grp_pred = self._group_match_predicate_tier1(aux_tbl, record_prefix)
+        grp_pred = self._group_match_predicate_tier1(aux_tbl, record_prefix, aux=True)
         return f"{grp_pred} AND {aux_tbl}.{self._q('__val')} = ({val_expr})"
 
     def _build_plus_delta_statements(

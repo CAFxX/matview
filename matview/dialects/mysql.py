@@ -752,7 +752,7 @@ class MySQLDialectMixin(MixinHost):
                 )
                 if position is not None and position < len(self.raw_view.select_items):
                     alias = self.raw_view.select_items[position].alias
-                    reader = self._read_as_bound_type(alias, f"ROUND({alias},{scale})")
+                    reader = self._read_as_bound_type(alias, f"ROUND({alias},{scale})", rounded=True)
                     if compact(f"{reader}AS{alias}") in reader_compact:
                         fixed_aliases.add(alias.lower())
                         continue

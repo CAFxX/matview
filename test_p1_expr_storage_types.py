@@ -244,7 +244,8 @@ class TestPgPolymorphicAggregateArgumentTypes(unittest.TestCase):
             native_result_types=(("p", "decimal(20,4)"),),
         )
         plan = generate_materialized_view(schemas, spec, dialect=Dialect.MYSQL, ignore_limitations=True)
-        self.assertIn("p DECIMAL(20,4)", plan.backing_table_ddl)
+        # The bound type is stored verbatim (the catalog's own spelling).
+        self.assertIn("p decimal(20,4)", plan.backing_table_ddl)
 
 class TestTypeTextTokenClassification(unittest.TestCase):
     """Type text is classified by the dialect tokenizer (no regexes): words inside

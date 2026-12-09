@@ -464,6 +464,10 @@ _DML = [
     ("delete to singleton", "DELETE FROM {t} WHERE id = 10"),
     ("delete whole group", "DELETE FROM {t} WHERE g = 5"),
     ("insert new group", "INSERT INTO {t} (id, g, x) VALUES (14, 6, 6)"),
+    # A variance of about 1e16 (every argument type here fits it): MariaDB
+    # types the result DOUBLE(M,D), and a reader cast to that type must not
+    # cap it (M is sized from the argument's range).
+    ("insert large magnitudes", "INSERT INTO {t} (id, g, x) VALUES (15, 7, 99999999), (16, 7, -99999999)"),
 ]
 
 
