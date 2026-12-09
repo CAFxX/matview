@@ -957,10 +957,6 @@ class LogicalIR:
         if self.uall_orig_item_map is not None:
             object.__setattr__(self, "uall_orig_item_map", _deep_freeze(self.uall_orig_item_map))
 
-    @property
-    def compound_reader_exprs_dict(self) -> Dict[str, str]:
-        return dict(self.compound_reader_exprs)
-
     def with_updates(self, **changes: Any) -> "LogicalIR":
         return replace(self, **changes)
 

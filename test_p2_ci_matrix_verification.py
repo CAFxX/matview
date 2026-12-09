@@ -14,8 +14,8 @@ import re
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
-from unittest.mock import MagicMock, patch
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -26,8 +26,6 @@ from verify_engine_matrix import (
     _mysql_version_pair,
     check_mysql_version,
     check_postgres_version,
-    verify_mysql,
-    verify_postgres,
 )
 
 

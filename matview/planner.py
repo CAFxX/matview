@@ -204,9 +204,6 @@ def _mixes_outer_and_subquery_aggregates(sql_text: str, dialect: Dialect) -> boo
 class PlannerMixin(MixinHost):
     """Planner methods for view unwrapping, decomposition, validation, strategy selection, and indexing."""
 
-    def _enforce_or_warn(self) -> None:
-        self._enforce_limitations()
-
     def _detect_limitations(self) -> List[TransparencyLimitation]:
         lims: List[TransparencyLimitation] = []
         ref_tables = list(self.view.referenced_tables)
@@ -1306,16 +1303,6 @@ class PlannerMixin(MixinHost):
                     f"{it.raw_expr[:70]}: stored as {actual or '?'} but its declared column types give {expected or '?'}"
                 )
         return problems
-
-    @staticmethod
-    def _float_projection_ancestor(node: Any) -> bool:
-        """True when the node lies inside a projection item of some SELECT."""
-        child, parent = node, node.parent
-        while parent is not None:
-            if isinstance(parent, sqlglot_exp.Select) and child.arg_key == "expressions":
-                return True
-            child, parent = parent, parent.parent
-        return False
 
     def _refuse_conflicting_float_columns(self) -> None:
         """A column that several joined sources define with different types
@@ -3335,10 +3322,6 @@ class PlannerMixin(MixinHost):
             return MaintenanceStrategy.GROUP_SCOPED_DELTA, "window_partition"
 
         return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
-
-    def _choose_strategy(self) -> MaintenanceStrategy:
-        strategy, _ = self._select_strategy_and_mode()
-        return strategy
 
     def _validate_schema_and_view(self) -> None:
         v = self.view
