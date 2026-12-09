@@ -302,10 +302,11 @@ remedy. The session settings that change what the original view computes
 collations, `div_precision_increment`, the default database) are read from the
 registering connection while it is idle and are frozen into the stored types at
 registration: a later change of a setting does not retype the stored columns,
-re-register the view to adopt it. PostgreSQL binds with a plain view in a
-transaction that is rolled back (it needs `CREATE` on the first schema of the
-`search_path`, not `TEMP`); MySQL/MariaDB with a short-lived view (`CREATE VIEW`
-and `DROP` on the database). `generate_materialized_view` given such a
+re-register the view to adopt it. PostgreSQL binds with a view in a
+transaction that is rolled back (a TEMP view; a plain view where the role lacks
+`TEMP` on the database, which needs `CREATE` on the first schema of the
+`search_path`); MySQL/MariaDB with a short-lived view (`CREATE VIEW` and `DROP`
+on the database). `generate_materialized_view` given such a
 connection binds the same way, whatever the connection's autocommit mode.
 
 Lifecycle operations own their transaction or refuse. Construction (catalog
