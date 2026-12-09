@@ -149,7 +149,10 @@ class _DropContract:
 
     def recorded_names(self, view: str) -> Set[str]:
         entry = self.catalog[view]
-        names = {view, entry["backing_table"], *entry["aux_tables"], *entry["trigger_names"]}
+        # MySQL/MariaDB maintenance triggers are shared per table: one that
+        # another view still runs in is rebuilt without this view, not dropped.
+        others = {t for name, e in self.catalog.items() if name != view for t in e["trigger_names"]}
+        names = {view, entry["backing_table"], *entry["aux_tables"], *(set(entry["trigger_names"]) - others)}
         names.update(fn.split("(", 1)[0].rsplit(".", 1)[-1] for fn in entry["function_names"])
         return {n.lower() for n in names}
 
@@ -305,11 +308,17 @@ class _DropContract:
         mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
         planned = mgr.planned_drop("v_dist")
         assert planned is not None
-        triggers = [step.name for step in planned if step.kind == "trigger"]
+        triggers = [step.name for step in planned if step.kind in ("trigger", "shared trigger")]
         self.assertGreater(len(triggers), 1)
         with reordered():
             self.assertEqual(mgr.planned_drop("v_dist"), planned)
-        self.q(f"DROP TRIGGER {triggers[0]}")
+        if any(step.kind == "shared trigger" for step in planned):
+            # MySQL/MariaDB take the shared trigger steps from the catalog (a drop rebuilds them
+            # whatever is installed): the real change is to one of the view's tables.
+            table = next(step.name for step in planned if step.kind == "table")
+            self.q(f"DROP TABLE {table}")
+        else:
+            self.q(f"DROP TRIGGER {triggers[0]}")
         s0 = self.snapshot()
         with reordered(), self.assertRaisesRegex(UnsafeDropError, "changed since they were reviewed"):
             mgr.drop_view("v_dist", expected_objects=planned)

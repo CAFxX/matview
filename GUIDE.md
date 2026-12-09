@@ -39,7 +39,7 @@ Registering a view `customer_sales` creates:
 | --- | --- | --- |
 | Reader view | `customer_sales` | What applications query. Materialized views retain their declared logical SQL name. Writes to it are rejected (SQLite: `__matview_trg_customer_sales__ro_ins` / `_ro_upd` / `_ro_del` triggers; PostgreSQL: a `__matview_trg_customer_sales__readonly` trigger; MySQL/MariaDB: the view is not updatable). |
 | Backing table | `__matview_store_customer_sales` | Stores the materialized rows. |
-| Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
+| Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (MySQL/MariaDB: shared by every view of the table, `__matview_<hash>_trgs_<table>_ai` / `_ad` / `_au`, plus `_bi` / `_bd` / `_bu` for views that lock rows first; see [MySQL/MariaDB shared triggers](#mysqlmariadb-shared-triggers); PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
 | Auxiliary tables and indexes | `__matview_...` | Reference counts and lookups needed by some query shapes. |
 | Catalog | `__matview_catalog` | Registered definitions, generated object names and backfill state. |
 
@@ -366,7 +366,7 @@ hold several `CREATE VIEW` statements, and `CREATE INDEX` statements on a view
   The drift statuses are `ok`, `drifted` (a base table or the definition
   changed), `invalid` (the stored definition no longer compiles, or the source
   is unsupported), `backfill_incomplete`, `triggers_missing`,
-  `triggers_disabled`, `triggers_modified`, `triggers_out_of_order`,
+  `triggers_swap_interrupted` (MySQL), `triggers_disabled`, `triggers_modified`, `triggers_out_of_order`,
   `triggers_orphaned` and `partitions_changed`; the trigger and partition
   statuses are detected per engine, see [Replacement, schema changes and
   repair](#replacement-schema-changes-and-repair).
@@ -1136,6 +1136,8 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   rebuild is refused (exit code 3) because it cannot be atomic.
 - `--check-drift` compares each registered view with the live schema: `ok`,
   `drifted`, `invalid`, `backfill_incomplete`, or `triggers_missing`,
+  `triggers_swap_interrupted` (MySQL: an interrupted swap of a shared trigger
+  left the guard that fails every write; `--repair` completes it),
   `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE TRIGGER`),
   `triggers_modified` (PostgreSQL maintenance/helper function body,
   `search_path`, or trigger definition altered out of band),
@@ -1488,6 +1490,61 @@ observe depends on the engine:
   [Bulk changes](docs/internal-api.md#bulk-changes)); for large initial
   populations see [Initial population and backfill](#initial-population-and-backfill).
 
+### MySQL/MariaDB shared triggers
+
+MySQL and MariaDB maintain every view with row-level triggers, and a trigger
+that reads the source table (every recompute, group-scoped and full-refresh
+body) makes the statement open one more instance of that table, each parsed
+with all the table's triggers. With one set of triggers per view, the parsed
+trigger memory a session holds therefore grew with the square of the views on a
+table (measured on MySQL 8.4, one `UPDATE`: 20 float views 1.29 GiB; MariaDB
+11.8: 0.62 GiB resident; every pooled connection keeps its own copy).
+
+So the triggers are shared: a table has at most one trigger per timing and
+event and catalog (`<prefix><hash>_trgs_<table>_ai` / `_ad` / `_au`, and `_bi` /
+`_bd` / `_bu` when a view locks rows before the write; `<hash>`: 4 hex digits of
+the catalog table's name, `matview_<hash>_trgs_...` for the empty prefix), whose body runs each registered view's block, views in the order of
+their names. Parsed memory is then linear in the views on a table (MySQL 8.4,
+same `UPDATE`: 20 views 78 MiB, 40 views 154 MiB). Registering or dropping a
+view rebuilds the shared triggers of its tables from the catalog, under a lock
+that serializes rebuilds. The swap leaves no window in which a write is
+unmaintained:
+
+- MariaDB replaces a trigger atomically (`CREATE OR REPLACE TRIGGER`).
+- MySQL has no such statement, so the swap fails closed: a guard trigger
+  (`<trigger>_g`) that rejects every write to the table with SQLSTATE 45000
+  (the failed statement is rolled back with everything its triggers did) is
+  created first, then the old trigger is dropped, the new one created and
+  the guard dropped. A write that runs during the swap (milliseconds) fails
+  and can be retried; it never runs unmaintained. No table is locked, so an
+  open read of a materialized view does not delay the swap. If the client dies
+  mid-swap the guard stays: writes to the table fail until `repair_view()`
+  (or the next registration or drop on the table) completes the swap, and
+  `check_schema_drift()` reports the views as `triggers_swap_interrupted`.
+  The old trigger is restored if the server rejects the new one.
+
+A trigger keeps the `sql_mode`, client character set and collations of the
+session that created it, and its body runs with its definer's privileges. A
+rebuild re-creates every view's block, so it never takes them from the session
+that happens to run it: every shared trigger is installed under the server's
+default `sql_mode`, client character set utf8mb4 and the database collation
+as connection collation (the session's own settings are restored after), and
+read back to check it. A registration or drop that would rebuild a shared
+trigger created by another account fails before changing anything: run it as
+that account. A client whose character set is not utf8mb4 cannot install a
+view whose trigger text is not ASCII (connect with `charset=utf8mb4`). With
+`lower_case_table_names` 1 or 2, prefixes that differ only in case name one
+catalog and share its triggers and locks.
+
+`check_schema_drift()` reports `triggers_missing` for every view whose block is
+absent from its shared trigger (dropped, or rebuilt without it out of band),
+and `triggers_modified` when the trigger was re-created out of band under
+other session attributes; as for any view on MySQL/MariaDB, restore it with
+`drop_view()` and `register_view()`. The standalone script of one view
+(`generate`, `--diff` of an unregistered view) still shows per-view triggers
+that are valid on their own; apply scripts of several views on one table
+through `register` instead, which shares them.
+
 ### PostgreSQL maintenance
 
 PostgreSQL (11 or later) maintains every view with statement-level triggers and
@@ -1751,15 +1808,7 @@ views, each key value is mapped to a canonical text by a per-view function
     measured 56/600 grouped and 216/600 global). Without a group-key index
     the single-write case deadlocked 122 (MySQL 9.7) and 34 (MariaDB 10.11)
     of 600.
-  - Memory: every trigger that reads the source table makes a statement open
-    another instance of that table, and the server parses all of the table's
-    triggers for each instance, so parsed trigger memory per session grows
-    with the square of the number of opted-in views on one table. MySQL 8.4,
-    `SUM(x + i) ... GROUP BY g` views on one table, one `UPDATE`, retained
-    per session: 10 views 106.7 MiB (exact-typed views: 4.6), 20 views
-    405.0 MiB (exact: 9.3); every pooled connection keeps its own copy. Keep
-    such views per source table to a handful
-    ([Share Float-Recompute Triggers Per Table on MySQL/MariaDB](TODO.md)).
+  - Memory: see [MySQL/MariaDB shared triggers](#mysqlmariadb-shared-triggers).
 - The differential tests compare every column exactly (including `VAR_*`/
   `STDDEV_*` on SQLite, which are compared bit-for-bit against the exact
   rational reference with zero tolerance; on libSQL, which cannot register a

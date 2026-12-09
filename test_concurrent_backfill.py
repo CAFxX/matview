@@ -74,6 +74,19 @@ def _is_transient_lock_error(engine: Dialect, exc: BaseException) -> bool:
     return False
 
 
+# A write during the MySQL swap of a shared maintenance trigger fails on its
+# guard (SIGNAL, ER_SIGNAL_EXCEPTION 1644; matview/mysql_shared_triggers.py)
+# and is meant to be retried: at most this many times per write.
+_TRIGGER_SWAP_RETRIES = 400
+
+
+def _is_trigger_swap_error(exc: BaseException) -> bool:
+    code = getattr(exc, "errno", None)
+    if code is None and getattr(exc, "args", None):
+        code = exc.args[0]
+    return code == 1644 and "trigger swap" in str(exc)
+
+
 class IndependentSessionBackfillTests(unittest.TestCase):
     def test_sqlite_sum_is_refused_by_default_without_opt_in(self) -> None:
         # The default these tests opt out of (see _float_opt_in): compile only.
@@ -8462,7 +8475,8 @@ class TestMySqlChunkedBackfillConcurrency(unittest.TestCase):
                     while not stop.is_set():
                         succeeded = False
                         last_exc: BaseException | None = None
-                        for _ in range(40):
+                        attempts = swaps = 0
+                        while attempts < 40:
                             try:
                                 r = rng.random()
                                 if r < 0.22:
@@ -8513,7 +8527,14 @@ class TestMySqlChunkedBackfillConcurrency(unittest.TestCase):
                             except Exception as exc:
                                 last_exc = exc
                                 wc.rollback()
+                                if _is_trigger_swap_error(exc) and swaps < _TRIGGER_SWAP_RETRIES:
+                                    # The registration of v5 swaps the shared MySQL triggers:
+                                    # a write meanwhile fails on the guard (by design) and is retried.
+                                    swaps += 1
+                                    time.sleep(0.005)
+                                    continue
                                 if _is_transient_lock_error(Dialect.MYSQL, exc):
+                                    attempts += 1
                                     time.sleep(0.002)
                                     continue
                                 raise

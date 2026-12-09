@@ -449,7 +449,9 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   does not use.
 - `check_schema_drift()` (`--check-drift`) compares each registered view with
   the live schema: `ok`, `drifted`, `invalid`, `backfill_incomplete`, or
-  `triggers_missing`, `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE
+  `triggers_missing`, `triggers_swap_interrupted` (MySQL: an interrupted swap
+  of a shared trigger left the guard that fails every write; `repair_view()`
+  completes it), `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE
   TRIGGER`), `triggers_modified` (PostgreSQL maintenance/helper function body,
   `search_path`, or trigger definition altered out of band),
   `triggers_out_of_order` (SQLite: a user trigger created after registration
