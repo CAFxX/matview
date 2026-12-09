@@ -6141,7 +6141,7 @@ class DialectBaseMixin(MixinHost):
                                 f"({(binary_col.data_type or '').strip()}), and the key text cannot hold bytes that are "
                                 "not valid text (distinct values would share one key)"
                             )
-                        if key_type in ("MEDIUMTEXT", "LONGTEXT"):
+                        if key_col is not None and key_type in ("MEDIUMTEXT", "LONGTEXT"):
                             return (
                                 f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
                                 "(error 1170), and the group key is stored in an indexed backing column"
