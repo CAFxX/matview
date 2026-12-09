@@ -6794,14 +6794,20 @@ class DialectBaseMixin(MixinHost):
         values, whose ``IS NULL`` is also true when every field is NULL."""
         return f"(({lhs} = {rhs} OR ({lhs} IS NULL AND {rhs} IS NULL)) AND {lhs} IS NOT DISTINCT FROM {rhs})"
 
-    def _pg_cast_if_array_expr(self, expr: str, ref_expr_or_col: Optional[str]) -> str:
+    def _pg_cast_if_array_expr(
+        self, expr: str, ref_expr_or_col: Optional[str], stored_col: Optional[str] = None
+    ) -> str:
         """Cast ``expr`` to its unwrapped PostgreSQL base array type (e.g.
         ``text[]``) when ``ref_expr_or_col`` resolves to an array column whose
         backing column was unwrapped from a domain array (``ci_dom[]`` ->
         ``text[] COLLATE ...``). Comparisons against the backing column then
         match without ``operator does not exist: text[] = ci_dom[]`` while
-        inheriting the backing column's collation."""
+        inheriting the backing column's collation. A backing column
+        ``stored_col`` that stores an output column with the engine's bound
+        type (the domain array itself) is compared uncast."""
         if self.dialect != Dialect.POSTGRES or not ref_expr_or_col:
+            return expr
+        if stored_col is not None and self._bound_output_type(_unquote_ident(stored_col, dialect=self.dialect)):
             return expr
         c_def = self._lookup_col_def(ref_expr_or_col)
         if c_def is None and self._is_simple_col_ref(ref_expr_or_col):

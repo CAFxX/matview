@@ -1367,7 +1367,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 if use_nnd:
                     dk_sel = ", ".join(f"{e} AS __mv_dk{i}" for i, e in enumerate(pk_exprs))
                     dk_match = " AND ".join(
-                        self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                        self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{i}', grp_exprs[i] if i < len(grp_exprs) else c, stored_col=c)}")
                         for i, c in enumerate(q_pk_cols)
                     )
                     stmts.append(
@@ -1386,7 +1386,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             if use_nnd:
                 dk_sel = ", ".join(f"{e} AS __mv_dk{i}" for i, e in enumerate(pk_exprs))
                 dk_match = " AND ".join(
-                    self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                    self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{i}', grp_exprs[i] if i < len(grp_exprs) else c, stored_col=c)}")
                     for i, c in enumerate(q_pk_cols)
                 )
                 stmts.append(
@@ -1439,7 +1439,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 if use_nnd:
                     zk_sel = ", ".join(f"{e} AS __mv_zk{i}" for i, e in enumerate(pk_exprs))
                     zk_match = " AND ".join(
-                        self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_zk.__mv_zk{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                        self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_zk.__mv_zk{i}', grp_exprs[i] if i < len(grp_exprs) else c, stored_col=c)}")
                         for i, c in enumerate(q_pk_cols)
                     )
                     stmts.append(
@@ -1606,7 +1606,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             r_sel = ", ".join(key_cols + rec_cols)
             match = (
                 " AND ".join(
-                    self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{i}', grp_exprs[i] if i < len(grp_exprs) else c)}")
+                    self._pg_nnd_key_eq(f"{mv}.{c}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{i}', grp_exprs[i] if i < len(grp_exprs) else c, stored_col=c)}")
                     for i, c in enumerate(q_pk_cols)
                 )
                 if use_nnd
@@ -1928,7 +1928,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             if use_nnd:
                 dk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_dk{j}" for j in range(len(value_cols)))
                 dk_match = " AND ".join(
-                    self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{j}', value_cols[j])}")
+                    self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_dk.__mv_dk{j}', value_cols[j], stored_col=qc)}")
                     for j, qc in enumerate(q_vals)
                 )
                 stmts.append(
@@ -2009,7 +2009,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                         rk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_key{j}" for j in range(len(value_cols)))
                         rk_grp = ", ".join(f"__mv_p.__mv_c{j}" for j in range(len(value_cols)))
                         rk_match = " AND ".join(
-                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{j}', value_cols[j])}")
+                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{j}', value_cols[j], stored_col=qc)}")
                             for j, qc in enumerate(q_vals)
                         )
                         stmts.append(
@@ -2049,7 +2049,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                         rk_sel = ", ".join(f"__mv_p.__mv_c{j} AS __mv_key{j}" for j in range(len(value_cols)))
                         rk_grp = ", ".join(f"__mv_p.__mv_c{j}" for j in range(len(value_cols)))
                         rk_match = " AND ".join(
-                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{j}', value_cols[j])}")
+                            self._pg_nnd_key_eq(f"{mv_table}.{qc}", f"{self._pg_cast_if_array_expr(f'__mv_r.__mv_key{j}', value_cols[j], stored_col=qc)}")
                             for j, qc in enumerate(q_vals)
                         )
                         stmts.append(

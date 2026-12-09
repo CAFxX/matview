@@ -4147,7 +4147,6 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
                 f"SELECT id, ROW(v, g) AS r FROM {t}",
                 f"SELECT id, (v, g) AS r FROM {t}",
                 f"SELECT id, ARRAY[ROW(v, g)] AS r FROM {t}",
-                f"SELECT g, MIN(ROW(v, g)) AS r FROM {t} GROUP BY g",
                 f"SELECT id, {fn_rec}(id) AS r FROM {t}",
                 f"SELECT id, COALESCE({fn_rec}(id), NULL) AS r FROM {t}",
                 f"WITH c AS (SELECT id, {fn_rec}(id) AS r FROM {t}) SELECT id, r FROM c",
@@ -4156,9 +4155,19 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
                 f"WITH c AS (SELECT id, {fn_void}(id) AS r FROM {t}) SELECT id, r FROM c",
                 f"SELECT id, pg_catalog.void_in('') AS r FROM {t}",
             ]
-            # MIN(composite) -> record was added in PostgreSQL 18.
+            # MIN(record) and MIN(composite) -> record were added in PostgreSQL
+            # 18; before, the engine itself rejects the view.
+            min_record = [f"SELECT g, MIN(ROW(v, g)) AS r FROM {t} GROUP BY g",
+                          f"SELECT g, MIN(ROW(v, g)::{pair_t}) AS r FROM {t} GROUP BY g"]
             if pg_ver >= 180000:
-                bad_sels.append(f"SELECT g, MIN(ROW(v, g)::{pair_t}) AS r FROM {t} GROUP BY g")
+                bad_sels.extend(min_record)
+            else:
+                for idx, bad_sel in enumerate(min_record):
+                    with self.subTest(rejected_by_engine=bad_sel):
+                        with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                            mgr.register_view(f"CREATE VIEW mv_old_{idx}_{tag} AS {bad_sel};")
+                        conn.rollback()
+                        self.assertIn("function min(", str(ctx.exception).lower())
             for idx, bad_sel in enumerate(bad_sels):
                 with self.subTest(refused_native=bad_sel):
                     with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
