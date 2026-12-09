@@ -6291,33 +6291,38 @@ def generate_materialized_view(
         and not (isinstance(view_sql_or_spec, ViewSpec) and view_sql_or_spec.native_result_types)
         else None
     )
-    resolved_ev = _resolve_dialect_and_engine_version(schema_sql_or_dict, dialect, engine_version)
-    eff_dialect = resolved_ev.dialect
+    # matview's own reads (version probe, schema introspection) open a driver
+    # transaction on a connection that is not in autocommit: end it again, so
+    # an idle caller connection can be used for the next call (a transaction
+    # of the caller's own is never ended).
+    with binding.restoring_idle_caller(schema_sql_or_dict):
+        resolved_ev = _resolve_dialect_and_engine_version(schema_sql_or_dict, dialect, engine_version)
+        eff_dialect = resolved_ev.dialect
 
-    eff_plain_views: Optional[Mapping[str, str]] = plain_views
-    eff_current_schema: Optional[str] = current_schema
-    if isinstance(schema_sql_or_dict, str):
-        schemas = parse_table_schema(schema_sql_or_dict, dialect=eff_dialect)
-        if eff_dialect == Dialect.POSTGRES:
-            schemas, resolved_ev = _apply_pg_offline_nondet_metadata(
-                schema_sql_or_dict, schemas, resolved_ev
-            )
-        if eff_plain_views is None:
-            eff_plain_views = parse_plain_views(schema_sql_or_dict, dialect=eff_dialect)
-    elif hasattr(schema_sql_or_dict, "cursor") or isinstance(schema_sql_or_dict, sqlite3.Connection):
-        schemas = introspect_database_schemas(
-            schema_sql_or_dict,
-            dialect=eff_dialect,
-            object_prefix=object_prefix,
-        )
-        if eff_plain_views is None:
-            eff_plain_views, eff_current_schema = introspect_plain_views(
+        eff_plain_views: Optional[Mapping[str, str]] = plain_views
+        eff_current_schema: Optional[str] = current_schema
+        if isinstance(schema_sql_or_dict, str):
+            schemas = parse_table_schema(schema_sql_or_dict, dialect=eff_dialect)
+            if eff_dialect == Dialect.POSTGRES:
+                schemas, resolved_ev = _apply_pg_offline_nondet_metadata(
+                    schema_sql_or_dict, schemas, resolved_ev
+                )
+            if eff_plain_views is None:
+                eff_plain_views = parse_plain_views(schema_sql_or_dict, dialect=eff_dialect)
+        elif hasattr(schema_sql_or_dict, "cursor") or isinstance(schema_sql_or_dict, sqlite3.Connection):
+            schemas = introspect_database_schemas(
                 schema_sql_or_dict,
                 dialect=eff_dialect,
                 object_prefix=object_prefix,
             )
-    else:
-        schemas = dict(schema_sql_or_dict)
+            if eff_plain_views is None:
+                eff_plain_views, eff_current_schema = introspect_plain_views(
+                    schema_sql_or_dict,
+                    dialect=eff_dialect,
+                    object_prefix=object_prefix,
+                )
+        else:
+            schemas = dict(schema_sql_or_dict)
 
     known_tables = {k.lower() for k in schemas}
     if isinstance(view_sql_or_spec, str) or (eff_plain_views and not view_sql_or_spec.referenced_plain_views):

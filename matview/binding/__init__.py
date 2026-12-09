@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Any, Callable, FrozenSet, Optional, Tuple, Union
+from typing import Any, Callable, ContextManager, FrozenSet, Optional, Tuple, Union
 
 __all__ = [
     "BindFailure",
@@ -62,6 +62,7 @@ __all__ = [
     "driver_family",
     "owned_connector",
     "relation_outputs",
+    "restoring_idle_caller",
 ]
 
 # A MySQL/MariaDB bind view older than this is a leftover of a crashed client
@@ -333,6 +334,15 @@ def driver_family(conn: Any) -> Optional[str]:
     from matview.binding import _common
 
     return _common.driver_family(conn)
+
+
+def restoring_idle_caller(conn: Any) -> ContextManager[None]:
+    """Context for matview's own reads on the caller's ``conn``: an idle
+    connection is idle again on exit, one with a transaction of the caller's
+    own is left untouched."""
+    from matview.binding import _common
+
+    return _common.restoring_idle_caller(conn)
 
 
 def owned_connector(conn: Any) -> Optional[Connector]:

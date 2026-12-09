@@ -3,8 +3,9 @@ delimiting (sqlglot tokenizer, never regex), owned-connection hygiene."""
 
 from __future__ import annotations
 
+import contextlib
 import secrets
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Callable, Dict, Iterator, Optional, Union
 
 from sqlglot.dialects.dialect import Dialect as SqlglotDialect
 from sqlglot import TokenType
@@ -90,6 +91,23 @@ def end_caller_read(conn: Any) -> None:
     driver began for the read, restoring the idle state."""
     if dbapi_transaction_state(conn):
         conn.rollback()
+
+
+@contextlib.contextmanager
+def restoring_idle_caller(conn: Any) -> Iterator[None]:
+    """Run matview's own reads on ``conn`` and leave it as found. A connection
+    idle on entry is idle on exit: the transaction a non-autocommit driver
+    began for the reads is ended, also when they fail. A connection with an
+    open (or unreported) transaction is the caller's own and is never ended."""
+    was_idle = dbapi_transaction_state(conn) is False
+    try:
+        yield
+    finally:
+        if was_idle:
+            try:
+                end_caller_read(conn)
+            except Exception:  # a broken caller connection stays broken; nothing of ours is in it
+                pass
 
 
 def single_statement_body(text: str, engine: str) -> Union[str, CannotBind]:
