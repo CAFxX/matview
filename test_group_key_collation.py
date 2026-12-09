@@ -763,6 +763,9 @@ class TestPlanOffline(unittest.TestCase):
             "SELECT LENGTH(k) AS n, COUNT(*) AS c FROM t GROUP BY LENGTH(k)",
             "SELECT g, COUNT(*) AS c FROM t GROUP BY g",
         )
+        # BIT(n) below 8 bits is a single valid (control) character: not a binary string.
+        plan = self._plan("mysql:8.4", "CREATE TABLE t (id INT PRIMARY KEY, g INT, k BIT(4));", "SELECT k, COUNT(*) AS c FROM t GROUP BY k")
+        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
         # The value table of a DISTINCT aggregate indexes the value whole: bytes are fine, a LOB is not.
         distinct_arg = "SELECT g, COUNT(DISTINCT k) AS c FROM t GROUP BY g"
         for engine in ("mysql:8.4", "mariadb:11.8"):

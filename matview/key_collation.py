@@ -39,7 +39,7 @@ from sqlglot import exp as E
 
 from .engines import Dialect, _sqlglot_dialect
 from .logical_ir import ColumnDef
-from .sql_type_text import type_head_word
+from .sql_type_text import parse_type_text, type_head_word
 
 # Resolves a column reference to its declared column, or None when it is not a
 # base-table column (derived-table/CTE column, unknown name, ambiguous name).
@@ -201,7 +201,11 @@ def mysql_column_is_binary_string(col: ColumnDef) -> bool:
     """True when the column holds bytes that need not be valid text: BINARY,
     VARBINARY, BLOB or BIT. (A character type declared ``CHARACTER SET binary``
     is a VARBINARY once created, which is how the server catalog lists it.)"""
-    return type_head_word(col.data_type or "", Dialect.MYSQL) in _MYSQL_BINARY_STRING_TYPES
+    head = type_head_word(col.data_type or "", Dialect.MYSQL)
+    if head == "BIT":  # BIT(n) holds ceil(n/8) bytes; below 8 bits the byte is a valid (control) character
+        parsed = parse_type_text(col.data_type or "", Dialect.MYSQL)
+        return (parsed.param_int(0) or 1) >= 8 if parsed is not None else True
+    return head in _MYSQL_BINARY_STRING_TYPES
 
 
 def _mysql_cast_to_binary(node: E.Expr) -> bool:
