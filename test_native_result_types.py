@@ -4680,6 +4680,147 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertRegex(ddl_tt, r"\bext_d NUMERIC\b")
         self.assertRegex(ddl_tt, r"\bdp_d DOUBLE PRECISION\b")
 
+    def test_postgres_guc_output_allowlist_refused_offline(self) -> None:
+        """SEM-F1 / SEM-D1: PostgreSQL output formatting uses an explicit
+        allowlist of GUC-independent scalar types so float/real/bytea/xml/
+        geometric/unknown/custom types and whole-row refs containing them are
+        refused whenever formatted as text or JSON."""
+        schema = (
+            "CREATE TABLE t ("
+            "  id INT PRIMARY KEY, g INT, v INT, n NUMERIC(10, 2), "
+            "  f DOUBLE PRECISION, r REAL, b BYTEA, x XML, pt POINT, "
+            "  m MONEY, d DATE, d_rng DATERANGE, ts_no TIMESTAMP, ts TIMESTAMPTZ, s TEXT, "
+            "  u_uuid UUID, ip INET, mac MACADDR, jb JSONB, "
+            "  f_arr DOUBLE PRECISION[], b_arr BYTEA[], u_custom MY_CUSTOM_TYPE"
+            ");"
+            "CREATE TABLE t_safe ("
+            "  id INT PRIMARY KEY, v INT, n NUMERIC(10, 2), s TEXT, u_uuid UUID, ip INET, jb JSONB"
+            ");"
+            "CREATE TABLE t_date ("
+            "  id INT PRIMARY KEY, d DATE, s TEXT"
+            ");"
+        )
+        refused = (
+            # FLOAT / REAL text & JSON formatting (extra_float_digits)
+            ("extra_float_digits", "SELECT id, f::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, r::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, CAST(f AS VARCHAR(40)) AS e FROM t"),
+            ("extra_float_digits", "SELECT id, text(f) AS e FROM t"),
+            ("extra_float_digits", "SELECT id, f_arr::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, f_arr::text[] AS e FROM t"),
+            ("extra_float_digits", "SELECT id, ROW(id, f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, (f + v)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, (v / f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, (-f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, ABS(f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, COALESCE(v, f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, CASE WHEN g = 1 THEN v ELSE f END::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, SQRT(v)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, SIN(v)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, DATE_PART('day', d)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT g, AVG(f)::text AS e FROM t GROUP BY g"),
+            ("extra_float_digits", "SELECT g, SUM(f)::text AS e FROM t GROUP BY g"),
+            ("session", "SELECT id, f || '!' AS e FROM t"),
+            ("session", "SELECT id, CONCAT(f, '') AS e FROM t"),
+            ("session", "SELECT id, CONCAT_WS(',', id, r) AS e FROM t"),
+            ("session", "SELECT id, FORMAT('%s', f) AS e FROM t"),
+            ("session", "SELECT id, QUOTE_LITERAL(f) AS e FROM t"),
+            ("session", "SELECT id, ARRAY_TO_STRING(f_arr, ',') AS e FROM t"),
+            ("session", "SELECT id, TO_JSON(f) AS e FROM t"),
+            ("session", "SELECT id, TO_JSONB(r) AS e FROM t"),
+            ("session", "SELECT id, JSONB_BUILD_OBJECT('f', f) AS e FROM t"),
+            ("session", "SELECT id, JSONB_BUILD_ARRAY(f) AS e FROM t"),
+            ("session", "SELECT g, JSON_AGG(f ORDER BY id) AS e FROM t GROUP BY g"),
+            ("lc_monetary", "SELECT id, f::money AS e FROM t"),
+            ("lc_monetary", "SELECT id, m::double precision AS e FROM t"),
+            # BYTEA text & JSON formatting (bytea_output)
+            ("bytea_output", "SELECT id, b::text AS e FROM t"),
+            ("bytea_output", "SELECT id, CAST(b AS VARCHAR) AS e FROM t"),
+            ("bytea_output", "SELECT id, text(b) AS e FROM t"),
+            ("bytea_output", "SELECT id, b_arr::text AS e FROM t"),
+            ("bytea_output", "SELECT id, ROW(id, b)::text AS e FROM t"),
+            ("bytea_output", "SELECT id, (b || b)::text AS e FROM t"),
+            ("bytea_output", "SELECT id, DECODE('deadbeef', 'hex')::text AS e FROM t"),
+            ("bytea_output", "SELECT id, SUBSTRING(b, 1, 2)::text AS e FROM t"),
+            ("bytea_output", "SELECT g, STRING_AGG(b, '\\x2c'::bytea ORDER BY id)::text AS e FROM t GROUP BY g"),
+            ("session", "SELECT id, b || s AS e FROM t"),
+            ("session", "SELECT id, CONCAT(b, '') AS e FROM t"),
+            ("session", "SELECT id, FORMAT('%s', b) AS e FROM t"),
+            ("session", "SELECT id, QUOTE_LITERAL(b) AS e FROM t"),
+            ("session", "SELECT id, ARRAY_TO_STRING(b_arr, ',') AS e FROM t"),
+            ("session", "SELECT id, TO_JSON(b) AS e FROM t"),
+            ("session", "SELECT id, TO_JSONB(b) AS e FROM t"),
+            ("session", "SELECT id, JSONB_BUILD_OBJECT('b', b) AS e FROM t"),
+            # XML text & JSON formatting (xmloption)
+            ("xmloption", "SELECT id, x::text AS e FROM t"),
+            ("session", "SELECT id, CONCAT(x, '') AS e FROM t"),
+            ("session", "SELECT id, FORMAT('%s', x) AS e FROM t"),
+            ("session", "SELECT id, TO_JSON(x) AS e FROM t"),
+            ("session", "SELECT id, TO_JSONB(x) AS e FROM t"),
+            # Geometric types (extra_float_digits)
+            ("extra_float_digits", "SELECT id, pt::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, POINT(1, 2)::text AS e FROM t"),
+            ("session", "SELECT id, TO_JSON(pt) AS e FROM t"),
+            ("session", "SELECT id, TO_JSONB(pt) AS e FROM t"),
+            # Unknown/custom types (allowlist fail-closed)
+            ("session", "SELECT id, u_custom::text AS e FROM t"),
+            ("session", "SELECT id, TO_JSON(u_custom) AS e FROM t"),
+            # Dedicated AST nodes, pg_catalog.*, JSON keys/ranges, XML constructors,
+            # array widening, VARIADIC, DATE_PART whitespace / CTE ordering
+            ("extra_float_digits", "SELECT id, SINH(v)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, ROUND(v)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, CUME_DIST() OVER (ORDER BY id)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, pg_catalog.sqrt(v)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, DATE_PART ('day', d)::text AS e FROM t"),
+            ("extra_float_digits", "WITH c AS (SELECT id, EXTRACT(DAY FROM d) AS x, d FROM t) SELECT id, DATE_PART('day', d)::text AS e, x FROM c"),
+            ("bytea_output", "SELECT id, SHA256(b)::text AS e FROM t"),
+            ("bytea_output", "SELECT id, OVERLAY(b PLACING b FROM 1)::text AS e FROM t"),
+            ("bytea_output", "SELECT id, CONVERT(b, 'LATIN1', 'UTF8')::text AS e FROM t"),
+            ("xmlelement", "SELECT id, XMLELEMENT(NAME a, f)::xml AS e FROM t"),
+            ("session", "SELECT id, JSON_OBJECT(f: 1)::json AS e FROM t"),
+            ("session", "SELECT id, JSONB_BUILD_OBJECT(d, 1)::jsonb AS e FROM t"),
+            ("session", "SELECT g, JSONB_OBJECT_AGG(d, 1)::jsonb AS e FROM t GROUP BY g"),
+            ("session", "SELECT id, TO_JSONB(d_rng)::jsonb AS e FROM t"),
+            ("extra_float_digits", "SELECT id, COALESCE('1.5', f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, (ARRAY[1] || f)::text AS e FROM t"),
+            ("extra_float_digits", "SELECT id, ARRAY_APPEND(ARRAY[1], f)::text AS e FROM t"),
+            ("session", "SELECT id, CONCAT(VARIADIC f_arr) AS e FROM t"),
+            # Propagation across WHERE / GROUP BY / CTE / subquery
+            ("extra_float_digits", "SELECT id FROM t WHERE f::text = '0.5'"),
+            ("bytea_output", "SELECT id FROM t WHERE b::text = '\\xdeadbeef'"),
+            ("extra_float_digits", "SELECT f::text AS k, COUNT(*) AS c FROM t GROUP BY f::text"),
+            ("extra_float_digits", "WITH c AS (SELECT id, f FROM t) SELECT id, c.f::text AS e FROM c"),
+            ("bytea_output", "SELECT sub.b::text AS e FROM (SELECT id, b FROM t) AS sub"),
+        )
+        for expected_kw, sel in refused:
+            with self.subTest(refused=sel):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                        generate_materialized_view(schema, f"CREATE VIEW v AS {sel};", dialect="postgres:18")
+                self.assertIn(expected_kw, str(ctx.exception).lower())
+
+        # Positive controls: direct projection and GUC-independent allowlisted types stay allowed.
+        allowed = (
+            "SELECT id, f, r, b, pt, x FROM t",
+            "SELECT id, b || b AS b_cat, b || '\\x01' AS b_cat_lit FROM t",
+            "SELECT id, ENCODE(b, 'hex') AS b_hex, ENCODE(b, 'base64') AS b_b64 FROM t",
+            "SELECT id, TO_JSONB(ENCODE(b, 'hex'))::jsonb AS jb_hex FROM t",
+            "SELECT id, CAST(f AS NUMERIC)::text AS num_txt FROM t",
+            "SELECT id, v::text AS v_txt, n::text AS n_txt, u_uuid::text AS u_txt, ip::text AS ip_txt, mac::text AS mac_txt, jb::text AS jb_txt FROM t",
+            "SELECT id, EXTRACT(DAY FROM d)::text AS ext_txt FROM t",
+            "WITH c AS (SELECT id, DATE_PART('day', d) AS x, d FROM t) SELECT id, EXTRACT(DAY FROM d)::text AS e, x FROM c",
+            "SELECT id, SQRT(n)::text AS sq_num_txt, POWER(n, 2)::text AS pw_txt, LOG(2, n)::text AS lg_txt, LOG10(n)::text AS lg10_txt FROM t",
+            "SELECT id, PG_TYPEOF(v)::text AS tp FROM t",
+            "SELECT id, TO_JSONB(id)::jsonb AS j1, TO_JSONB(n)::jsonb AS j2, TO_JSONB(d)::jsonb AS j3, TO_JSONB(ts_no)::jsonb AS j4, TO_JSONB(s)::jsonb AS j5 FROM t",
+        )
+        for sel in allowed:
+            with self.subTest(allowed=sel):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    plan = generate_materialized_view(schema, f"CREATE VIEW v AS {sel};", dialect="postgres:18")
+                self.assertTrue(plan.backing_table_ddl)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

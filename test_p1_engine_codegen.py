@@ -2393,7 +2393,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
             ),
             (
                 "mv_minmax",
-                "CREATE VIEW mv_minmax AS SELECT a, MIN(ROW(a, v)::pair_t)::TEXT AS m FROM cp1 GROUP BY a;",
+                "CREATE VIEW mv_minmax AS SELECT a, MIN(ROW(a, v)::pair_t) AS m FROM cp1 GROUP BY a;",
                 ("CAST(ROW(a, v) AS pair_t)", ", false, true)"),
             ),
         ]

@@ -862,7 +862,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             v_const = parse_view_definition(
                 "CREATE VIEW pg_bag_const_mv AS "
                 "SELECT 5 AS k, 'hello' AS tag, NULL::TEXT AS nlit, TRUE AS flg, 1.5 AS decv, "
-                "n::text AS ns, f::text AS fs, msg FROM pg_bag_num;"
+                "n::text AS ns, f AS fs, msg FROM pg_bag_num;"
             )
             comp_const = IncrementalViewCompiler(num_schemas, v_const, dialect=Dialect.POSTGRES)
             plan_const = comp_const._finalize_plan_backfill(comp_const._compile_tier1_zset_projection())
@@ -883,13 +883,13 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             mv_const = sorted(cur.fetchall(), key=repr)
             cur.execute(
                 "SELECT 5 AS k, 'hello' AS tag, NULL::TEXT AS nlit, TRUE AS flg, 1.5 AS decv, "
-                "n::text AS ns, f::text AS fs, msg FROM pg_bag_num;"
+                "n::text AS ns, f AS fs, msg FROM pg_bag_num;"
             )
             live_const = sorted(cur.fetchall(), key=repr)
             self.assertEqual(mv_const, live_const)
             with self.assertRaises(Exception):
                 cur.execute(
-                    "INSERT INTO pg_bag_const_mv VALUES (5, 'hello', NULL, TRUE, 1.5, '1', '0', 'x');"
+                    "INSERT INTO pg_bag_const_mv VALUES (5, 'hello', NULL, TRUE, 1.5, '1', 0.0, 'x');"
                 )
 
             # Literal-dot reader view name + INSTEAD OF trigger execute cleanly on PostgreSQL.
@@ -911,7 +911,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             self.assertEqual(cur.fetchone()[0], 3)
             with self.assertRaises(Exception):
                 cur.execute(
-                    'INSERT INTO "mv_bag_sch.pg_bag_sq_v" VALUES (5, \'hello\', NULL, TRUE, 1.5, \'1\', \'0\', \'x\');'
+                    'INSERT INTO "mv_bag_sch.pg_bag_sq_v" VALUES (5, \'hello\', NULL, TRUE, 1.5, \'1\', 0.0, \'x\');'
                 )
         finally:
             cur.execute('DROP VIEW IF EXISTS "mv_bag_sch.pg_bag_sq_v" CASCADE;')

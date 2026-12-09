@@ -1383,7 +1383,7 @@ class OfflineRoutingTests(unittest.TestCase):
         self.assertRegex(p_aa_o.backing_table_ddl, r"\barray_agg\s+INT\[\](?:\s|,|$)")
         self.assertIn("AS __mv_init (g, array_agg)", p_aa_o.initial_populate_sqls[0])
 
-        p_dup = self._plan("postgres", "SELECT g, json_agg(v ORDER BY id), json_agg(x ORDER BY id) FROM t GROUP BY g")
+        p_dup = self._plan("postgres", "SELECT g, json_agg(v ORDER BY id), json_agg(h ORDER BY id) FROM t GROUP BY g")
         self.assertEqual(tuple(p_dup.user_columns), tuple(["g", "json_agg", "col_2"]))
         # Duplicate unaliased aggregates that also set source_col (SUM) deduplicate too.
         p_dup_sum = self._plan("postgres", "SELECT g, SUM(v), SUM(h) FROM t GROUP BY g ORDER BY g")
@@ -1394,7 +1394,7 @@ class OfflineRoutingTests(unittest.TestCase):
         self.assertEqual(tuple(p_col_later.user_columns), tuple(["g", "col_1", "json_agg"]))
         p_col_k = self._plan(
             "postgres",
-            "SELECT g, json_agg(v ORDER BY id), json_agg(x ORDER BY id), g AS col_2 FROM t GROUP BY g",
+            "SELECT g, json_agg(v ORDER BY id), json_agg(h ORDER BY id), g AS col_2 FROM t GROUP BY g",
         )
         self.assertEqual(tuple(p_col_k.user_columns), tuple(["g", "json_agg", "col_3", "col_2"]))
 
