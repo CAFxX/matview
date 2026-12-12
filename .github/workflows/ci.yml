@@ -590,6 +590,9 @@ jobs:
         # 4 vCPU runner is CPU-saturated by it and took up to 16.6 minutes.
         part: ["suites", "modules"]
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Start PostgreSQL ${{ matrix.pg-version }} with prepared transactions enabled
         env:
           POSTGRES_IMAGE: postgres:${{ matrix.pg-version }}
@@ -612,9 +615,6 @@ jobs:
           done
           docker logs postgres-srv
           exit 1
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5

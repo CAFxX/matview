@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parent.parent
 HELPER = ROOT / "scripts" / "docker_pull_retry.sh"
 
@@ -62,17 +64,56 @@ class HelperTest(unittest.TestCase):
         self.assertIn('DOCKER_PULL_RETRY_DELAYS-"5 15 45"', HELPER.read_text())
 
 
+def pull_site_problems(workflow: dict) -> "tuple[int, list[str]]":
+    """Return (call sites, problems) for one parsed workflow.
+
+    A call site is a docker_pull_retry call in a `run:` step. It must source the
+    helper in the same step, and an actions/checkout step must precede it in the
+    same job: scripts/docker_pull_retry.sh only exists once the repository is
+    checked out. Raw `docker pull` lines are problems too.
+    """
+    sites, problems = 0, []
+    for job_id, job in workflow["jobs"].items():
+        checked_out = False
+        for step in job.get("steps", []):
+            checked_out = checked_out or str(step.get("uses", "")).startswith("actions/checkout@")
+            lines = [ln.strip() for ln in str(step.get("run", "")).splitlines()]
+            where = f"{job_id}: step {step.get('name', '?')!r}"
+            if any(re.match(r"docker\s+pull\b", ln) for ln in lines):
+                problems.append(f"{where}: raw docker pull")
+            if not any(ln.startswith("docker_pull_retry ") for ln in lines):
+                continue
+            sites += sum(ln.startswith("docker_pull_retry ") for ln in lines)
+            if ". scripts/docker_pull_retry.sh" not in lines:
+                problems.append(f"{where}: helper not sourced")
+            if not checked_out:
+                problems.append(f"{where}: runs before actions/checkout, so the helper file is missing")
+    return sites, problems
+
+
 class WorkflowsTest(unittest.TestCase):
-    def test_every_pull_goes_through_the_helper(self) -> None:
-        pulls = 0
+    def test_every_pull_goes_through_the_helper_after_checkout(self) -> None:
+        total = 0
         for wf in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
-            text = wf.read_text()
-            self.assertIsNone(re.search(r"^\s*(?!#).*\bdocker\s+pull\b", text, re.M), f"{wf.name}: raw docker pull")
-            for m in re.finditer(r"^( *)docker_pull_retry ", text, re.M):
-                pulls += 1
-                before = text[: m.start()].rsplit("run: |", 1)[-1]
-                self.assertIn(". scripts/docker_pull_retry.sh", before, f"{wf.name}: helper not sourced")
-        self.assertGreaterEqual(pulls, 8)
+            sites, problems = pull_site_problems(yaml.safe_load(wf.read_text()))
+            self.assertEqual(problems, [], wf.name)
+            total += sites
+        self.assertGreaterEqual(total, 8)
+
+    def test_checker_rejects_bad_call_sites(self) -> None:
+        pull = {"name": "pull", "run": '. scripts/docker_pull_retry.sh\ndocker_pull_retry "$IMG"\n'}
+        checkout = {"uses": "actions/checkout@v4"}
+
+        def wf(*steps: dict) -> dict:
+            return {"jobs": {"j": {"steps": list(steps)}}}
+
+        self.assertEqual(pull_site_problems(wf(checkout, pull)), (1, []))
+        self.assertIn("before actions/checkout", pull_site_problems(wf(pull, checkout))[1][0])
+        self.assertIn("not sourced", pull_site_problems(wf(checkout, {"run": "docker_pull_retry x"}))[1][0])
+        self.assertIn("raw docker pull", pull_site_problems(wf(checkout, {"run": "docker pull x"}))[1][0])
+        # a checkout in another job does not count
+        other = {"jobs": {"a": {"steps": [checkout]}, "b": {"steps": [pull]}}}
+        self.assertEqual(len(pull_site_problems(other)[1]), 1)
 
 
 if __name__ == "__main__":

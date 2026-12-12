@@ -100,10 +100,12 @@ def postgres_job_with_services(workflow: str) -> str:
     job_at = workflow.index("\n  postgres:\n")
     steps_hdr = "    steps:\n"
     steps_at = workflow.index(steps_hdr, job_at)
-    start_at = workflow.index("      - name: Start PostgreSQL", steps_at)
-    checkout_at = workflow.index("      - name: Checkout repository", start_at)
+    checkout_at = workflow.index("      - name: Checkout repository", steps_at)
+    start_at = workflow.index("      - name: Start PostgreSQL", checkout_at)
+    after_start_at = workflow.index("      - name:", start_at + 1)
     assert "services:" not in workflow[job_at:steps_at]
-    return workflow[:steps_at] + _PG_SERVICE_BLOCK + steps_hdr + workflow[checkout_at:]
+    # Drop the explicit `docker run` start step; the checkout step stays first.
+    return workflow[:steps_at] + _PG_SERVICE_BLOCK + steps_hdr + workflow[checkout_at:start_at] + workflow[after_start_at:]
 
 
 def make_repo(tmp: Path, *, extra_change: str = "matview_sync.py", postgres_services: bool = False) -> Path:
