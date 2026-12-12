@@ -231,7 +231,8 @@ jobs:
           IMAGE: ${{ matrix.image }}
           LABEL: ${{ matrix.name }}
         run: |
-          docker pull "$IMAGE"
+          . scripts/docker_pull_retry.sh
+          docker_pull_retry "$IMAGE"
           if [ "$KIND" = "postgres" ]; then
             docker run -d --name pg-srv \
               -e POSTGRES_USER=postgres \
@@ -343,7 +344,8 @@ jobs:
           KIND: ${{ matrix.kind }}
           IMAGE: ${{ matrix.image }}
         run: |
-          docker pull "$IMAGE"
+          . scripts/docker_pull_retry.sh
+          docker_pull_retry "$IMAGE"
           if [ "$KIND" = "postgres" ]; then
             docker run -d --name db-srv \
               -e POSTGRES_USER=postgres \
@@ -508,7 +510,8 @@ jobs:
           MYSQL_IMAGE: ${{ matrix.mysql-image }}
         run: |
           if [ "$BACKEND" = "postgres" ]; then
-            docker pull "$PG_IMAGE"
+            . scripts/docker_pull_retry.sh
+            docker_pull_retry "$PG_IMAGE"
             docker run -d --name fuzz-srv \
               -e POSTGRES_USER=postgres \
               -e POSTGRES_PASSWORD=password \
@@ -522,7 +525,8 @@ jobs:
               sleep 2
             done
           else
-            docker pull "$MYSQL_IMAGE"
+            . scripts/docker_pull_retry.sh
+            docker_pull_retry "$MYSQL_IMAGE"
             docker run -d --name fuzz-srv \
               -e MYSQL_ROOT_PASSWORD=password \
               -e MARIADB_ROOT_PASSWORD=password \
