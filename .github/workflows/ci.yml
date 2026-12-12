@@ -403,6 +403,9 @@ jobs:
       - name: Test the local presubmit gate derived from this workflow
         run: python3 scripts/test_presubmit.py
 
+      - name: Test the docker pull retry helper and its use by every workflow
+        run: python3 scripts/test_docker_pull_retry.py
+
   # Curated mutation sensitivity, per Python end like the `sqlite` job. A job of
   # its own because the two together do not fit one 4 vCPU runner within the
   # 15-minute budget (both are CPU-bound).
@@ -591,7 +594,8 @@ jobs:
         env:
           POSTGRES_IMAGE: postgres:${{ matrix.pg-version }}
         run: |
-          docker pull "$POSTGRES_IMAGE"
+          . scripts/docker_pull_retry.sh
+          docker_pull_retry "$POSTGRES_IMAGE"
           docker run -d --name postgres-srv \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=password \
@@ -756,7 +760,8 @@ jobs:
         env:
           MYSQL_IMAGE: mysql:${{ matrix.mysql-version }}
         run: |
-          docker pull "$MYSQL_IMAGE"
+          . scripts/docker_pull_retry.sh
+          docker_pull_retry "$MYSQL_IMAGE"
           # glibc malloc keeps freed memory in up to 8 arenas per core; parsed
           # trigger bodies (GiBs per trigger-heavy statement, freed with their
           # tables) then accumulate as resident memory until the kernel kills the
@@ -932,7 +937,8 @@ jobs:
         env:
           MYSQL_IMAGE: mariadb:${{ matrix.mariadb-version }}
         run: |
-          docker pull "$MYSQL_IMAGE"
+          . scripts/docker_pull_retry.sh
+          docker_pull_retry "$MYSQL_IMAGE"
           # jemalloc (shipped in the MariaDB images) returns freed memory to the
           # OS; with glibc malloc the server keeps the peak of every trigger-heavy
           # statement and three parallel tasks reached 4.9+ GiB on MariaDB 11.8
