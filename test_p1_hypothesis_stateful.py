@@ -729,15 +729,25 @@ class TestHypothesisAutomaticShrinking(unittest.TestCase):
         self.assertIn("Injected fault", str(ctx.exception))
         history = ShrinkCountSumFaultMachine.execution_history
         self.assertTrue(len(history) >= 2, "Hypothesis must have executed multiple shrinking steps")
-        initial_steps = len(history[0])
         final_steps = len(history[-1])
 
-        # Initial random sequence took many steps to hit the fault; final shrunk sequence is <= 3
-        self.assertGreaterEqual(initial_steps, 5, f"Initial sequence should have >= 5 steps, got {initial_steps}")
-        self.assertLessEqual(final_steps, 3, f"Final shrunk sequence must be <= 3 steps, got {final_steps}: {history[-1]}")
-        # Verify the shrunk sequence is minimal: exactly 2 inserts of category 'FAULT'
-        fault_inserts = [step for step in history[-1] if step[0] == "insert" and step[2] == "FAULT"]
-        self.assertEqual(len(fault_inserts), 2, f"Minimal counterexample requires exactly 2 inserts, got {history[-1]}")
+        # Which failing sequence Hypothesis happens to hit first depends on its
+        # generation heuristics, which change between releases (6.173 hits the
+        # fault after 3 steps, 6.170 after 8), so the test must not assume how long
+        # the first one is. What is release-independent: the reported
+        # counterexample is the smallest failing sequence seen, it is strictly
+        # smaller than the largest one the run produced (shrinking visibly reduced
+        # a larger example) and it is the true minimum.
+        self.assertEqual(final_steps, min(len(h) for h in history), "The reported counterexample must be the smallest failing sequence seen")
+        self.assertLess(final_steps, max(len(h) for h in history), "Shrinking must have reduced a larger failing sequence")
+        # Minimal: exactly two inserts of category 'FAULT' and nothing else (the
+        # fault needs count >= 2 and sum >= 50, and no single step can supply both).
+        self.assertEqual(
+            [step[:3] for step in history[-1]],
+            [("insert", 1, "FAULT"), ("insert", 2, "FAULT")],
+            f"Minimal counterexample is exactly 2 FAULT inserts, got {history[-1]}",
+        )
+        self.assertGreaterEqual(history[-1][0][3] + history[-1][1][3], 50)
 
     def test_insert_update_failure_shrinks_to_minimal_two_step_sequence(self) -> None:
         ShrinkInsertUpdateFaultMachine.execution_history.clear()
@@ -761,6 +771,9 @@ class TestHypothesisAutomaticShrinking(unittest.TestCase):
         self.assertTrue(len(history) >= 2, "Hypothesis must have executed shrinking steps")
         final_steps = len(history[-1])
 
+        # As above: no assumption about how long the first failing sequence is.
+        self.assertEqual(final_steps, min(len(h) for h in history), "The reported counterexample must be the smallest failing sequence seen")
+        self.assertLess(final_steps, max(len(h) for h in history), "Shrinking must have reduced a larger failing sequence")
         # Exactly 2 steps: 1 insert and 1 update
         self.assertEqual(final_steps, 2, f"Final sequence must be shrunk to exactly 2 steps, got {final_steps}: {history[-1]}")
         step_types = [step[0] for step in history[-1]]
