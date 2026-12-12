@@ -461,6 +461,107 @@ class EngineDependencyTests(unittest.TestCase):
                     "INSERT INTO m3_b VALUES (3, 1, 7)",
                 )
 
+    def test_text_reading_does_not_take_a_table_function_for_a_relation(self) -> None:
+        """MySQL/MariaDB canonical text: JSON_TABLE(...) AS j is rows of its
+        own, not a relation named ``j``; only its argument's columns are read."""
+        from matview.binding import _text_deps
+
+        text = (
+            "select `p`.`t`.`id` AS `id`,`j`.`v` AS `v` from `p`.`t` join "
+            "JSON_TABLE(`p`.`t`.`doc`, '$[*]' COLUMNS (`v` INT PATH '$')) `j`"
+        )
+        found = _text_deps.qualified_reads(text, "mysql", "p")
+        assert found is not None
+        self.assertEqual(found.relations, frozenset({("p", "t")}))
+        self.assertEqual(
+            found.reads, frozenset({("p", "t", "id"), ("p", "t", "doc")})
+        )
+        self.assertTrue(found.complete)
+
+    def test_table_functions_are_not_relations(self) -> None:
+        """A view over a table function (JSON_TABLE, json_each, unnest,
+        generate_series) is maintained as before the engine reported its
+        dependencies: triggers on the base table only, no dependency
+        fallback, exact through every write."""
+        cases = {
+            "mysql": (
+                "SELECT t.id, j.v FROM m3_t t JOIN JSON_TABLE(t.doc, '$[*]' COLUMNS (v INT PATH '$')) AS j",
+                "SELECT t.id, SUM(j.v) AS s, COUNT(*) AS n FROM m3_t t "
+                "JOIN JSON_TABLE(t.doc, '$[*]' COLUMNS (v INT PATH '$')) AS j GROUP BY t.id",
+                "SELECT t.id, j.v FROM m3_t t LEFT JOIN JSON_TABLE(t.doc, '$[*]' COLUMNS (v INT PATH '$')) AS j ON TRUE",
+            ),
+            "sqlite": (
+                "SELECT t.id, j.value AS v FROM m3_t t, json_each(t.doc) AS j",
+                "SELECT t.id, j.value AS v FROM m3_t t LEFT JOIN json_each(t.doc) AS j",
+            ),
+            "postgres": (
+                "SELECT t.id, g.n FROM m3_t t CROSS JOIN LATERAL generate_series(1, t.k) AS g(n)",
+                "SELECT t.id, u.v FROM m3_t t, unnest(t.arr) AS u(v)",
+                "SELECT t.id, SUM(u.v) AS s, COUNT(*) AS n FROM m3_t t, unnest(t.arr) AS u(v) GROUP BY t.id",
+            ),
+        }
+        tables = {
+            "mysql": "CREATE TABLE m3_t (id INT PRIMARY KEY, doc JSON)",
+            "sqlite": "CREATE TABLE m3_t (id INT PRIMARY KEY, doc TEXT)",
+            "postgres": "CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, arr INT[], doc TEXT)",
+        }
+        rows = {
+            "mysql": ("(1, '[1, 2]'), (2, '[3]'), (3, '[]')", "(4, '[5, 6, 7]')", "doc = '[9]'"),
+            "sqlite": ("(1, '[1, 2]'), (2, '[3]'), (3, '[]')", "(4, '[5, 6, 7]')", "doc = '[9]'"),
+            "postgres": (
+                "(1, 2, ARRAY[1, 2], ''), (2, 1, ARRAY[3], ''), (3, 0, ARRAY[]::int[], '')",
+                "(4, 3, ARRAY[5, 6, 7], '')",
+                "k = 4, arr = ARRAY[9]",
+            ),
+        }
+        for e in ENGINES:
+            family = "mysql" if e.engine == "mariadb" else e.engine
+            initial, added, changed = rows[family]
+            for select in cases[family]:
+                with self.subTest(engine=e.label, select=select):
+                    s = self.scenario(
+                        e,
+                        [tables[family], f"INSERT INTO m3_t VALUES {initial}"],
+                        select,
+                        ["DROP TABLE IF EXISTS m3_t"],
+                    )
+                    s.register()
+                    self.assertNotIn(DEPENDENCY_CODE, s.codes())
+                    s.assert_exact("registration")
+                    self.assert_watched(s, "m3_t")
+                    s.write(
+                        f"INSERT INTO m3_t VALUES {added}",
+                        f"UPDATE m3_t SET {changed} WHERE id = 1",
+                        "DELETE FROM m3_t WHERE id = 2",
+                    )
+
+    def test_a_system_versioned_table_is_a_base_table(self) -> None:
+        """MariaDB lists a system-versioned table as ``SYSTEM VERSIONED``, not
+        ``BASE TABLE``: its triggers are still the engine's dependencies, so
+        no dependency fallback."""
+        for e in ENGINES:
+            if e.engine != "mariadb":
+                continue
+            with self.subTest(engine=e.label):
+                s = self.scenario(
+                    e,
+                    [
+                        "CREATE TABLE m3_sv (id INT PRIMARY KEY, g INT) WITH SYSTEM VERSIONING",
+                        "INSERT INTO m3_sv VALUES (1, 1), (2, 2)",
+                    ],
+                    "SELECT g, COUNT(*) AS n FROM m3_sv GROUP BY g",
+                    ["DROP TABLE IF EXISTS m3_sv"],
+                )
+                s.register()
+                self.assertNotIn(DEPENDENCY_CODE, s.codes())
+                s.assert_exact("registration")
+                self.assert_watched(s, "m3_sv")
+                s.write(
+                    "INSERT INTO m3_sv VALUES (3, 1)",
+                    "UPDATE m3_sv SET g = 2 WHERE id = 1",
+                    "DELETE FROM m3_sv WHERE id = 2",
+                )
+
     def test_installed_triggers_must_equal_the_engine_dependencies(self) -> None:
         """The postcondition: a trigger set that differs from the engine's
         dependencies fails the registration, and nothing is registered."""

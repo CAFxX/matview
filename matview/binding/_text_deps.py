@@ -16,7 +16,7 @@ the stored-function calls of MariaDB's canonical text.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import FrozenSet, List, Optional, Set, Tuple
+from typing import FrozenSet, List, Optional, Set, Tuple, TypeGuard
 
 import sqlglot
 from sqlglot import exp
@@ -47,6 +47,13 @@ def _lookup(scope: Optional[Scope], qualifier: str) -> Optional[object]:
     return None
 
 
+def _is_relation(source: object) -> TypeGuard[exp.Table]:
+    """Whether a scope source is a named relation: a table function
+    (``JSON_TABLE``, a ``generate_series``) is a ``Table`` whose name is a call,
+    and produces rows without reading any relation of its own."""
+    return isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
+
+
 def _table_key(table: exp.Table, default_schema: str) -> Tuple[str, str]:
     return (table.db or default_schema, table.name)
 
@@ -66,7 +73,7 @@ def qualified_reads(canonical: str, dialect: str, default_schema: str) -> Option
     complete = True
     for scope in root.traverse():
         for source in scope.sources.values():
-            if isinstance(source, exp.Table):
+            if isinstance(source, exp.Table) and _is_relation(source):
                 relations.add(_table_key(source, default_schema))
         # Output names (a set operation's come from its first branch): an
         # unqualified ORDER BY / HAVING reference to one is not a read.
@@ -77,7 +84,7 @@ def qualified_reads(canonical: str, dialect: str, default_schema: str) -> Option
             name = column.name
             qualifier = column.table
             if not qualifier:
-                tables = [s for s in scope.sources.values() if isinstance(s, exp.Table)]
+                tables = [s for s in scope.sources.values() if _is_relation(s)]
                 if name.lower() in projections:
                     continue  # an output alias (ORDER BY / HAVING)
                 if len(scope.sources) == 1 and len(tables) == 1:
@@ -91,8 +98,10 @@ def qualified_reads(canonical: str, dialect: str, default_schema: str) -> Option
             # three-part name is looked up as an alias first.
             source = _lookup(scope, qualifier)
             if isinstance(source, exp.Table):
-                key = _table_key(source, default_schema)
-                reads.add((key[0], key[1], name))
+                # A table function's own column is no read (its arguments' columns are in scope.columns).
+                if _is_relation(source):
+                    key = _table_key(source, default_schema)
+                    reads.add((key[0], key[1], name))
             elif source is None and column.args.get("db") is not None:
                 reads.add((column.db, qualifier, name))
             elif source is None:
