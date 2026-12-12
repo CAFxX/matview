@@ -10,6 +10,12 @@ tables the program opens (``EXPLAIN`` ``OpenRead``) for a relation read with no
 column. The authorizer does not report USING/NATURAL join columns; those are
 over-approximated from the tokens (``_text_deps.join_column_names``).
 
+The private database is opened with the caller's own driver module
+(``_common.owned_connector``): the same SQLite library, so the bind is the
+caller's (a library of another version is ``CONNECTION_MISMATCH``). A driver
+without an authorizer (libSQL) reports the tables the prepared program opens,
+not columns or function calls, and cannot be given function stubs.
+
 Application-defined functions and collations of the caller are replayed as
 stubs with the caller's name, kind (scalar, aggregate, window), arity and
 determinism: binding prepares the view, it never calls them. A stub
@@ -51,6 +57,10 @@ _SESSION_ERRORS = ("no such collation", "no such module", "unknown database")
 
 _CAVEAT_APPLICATION_FUNCTIONS = (
     "application-defined functions are called: a table one reads through a connection of its own is not reported"
+)
+_CAVEAT_NO_AUTHORIZER = (
+    "the driver has no authorizer: the tables the view reads are those its prepared program opens, and every column "
+    "of them is counted as read"
 )
 _CAVEAT_JOIN_COLUMNS = (
     "SQLite does not report the columns of USING/NATURAL join conditions: every same-named column of the joined "
@@ -211,9 +221,40 @@ class _StubAggregate:
     def finalize(self) -> None:
         return None
 
+    final = finalize  # APSW's name
+
 
 def _stub(*args: Any) -> None:
     return None
+
+
+def _apsw_stub_aggregate() -> Tuple[None, Any, Any]:
+    return None, _stub, _stub
+
+
+def _can_create_functions(conn: Any) -> bool:
+    return hasattr(conn, "create_function") or hasattr(conn, "create_scalar_function")
+
+
+def _create_scalar(conn: Any, name: str, nargs: int, deterministic: bool) -> None:
+    if hasattr(conn, "create_scalar_function"):  # APSW
+        conn.create_scalar_function(name, _stub, nargs, deterministic=deterministic)
+    else:
+        conn.create_function(name, nargs, _stub, deterministic=deterministic)
+
+
+def _create_aggregate(conn: Any, name: str, nargs: int) -> None:
+    if hasattr(conn, "create_aggregate_function"):  # APSW
+        conn.create_aggregate_function(name, _apsw_stub_aggregate, nargs)
+    else:
+        conn.create_aggregate(name, nargs, _StubAggregate)
+
+
+def _create_window(conn: Any, name: str, nargs: int) -> None:
+    if hasattr(conn, "create_scalar_function"):  # APSW
+        conn.create_window_function(name, _StubAggregate, nargs)
+    else:
+        conn.create_window_function(name, nargs, _StubAggregate)
 
 
 _MAX_STUBBED_FUNCTIONS = 64
@@ -231,14 +272,16 @@ def _stub_missing_function(conn: Any, error: str, stubbed: Set[str]) -> bool:
     that also works as a window function where the engine reports it must be
     one. Only the tables and columns the view reads are taken from such a
     bind, never what the stub returns."""
+    if not _can_create_functions(conn):
+        return False
     if error.startswith(_NO_SUCH_FUNCTION):
         name = error[len(_NO_SUCH_FUNCTION):].strip()
-        conn.create_function(name, -1, _stub)
+        _create_scalar(conn, name, -1, False)
     elif error.endswith(_NOT_A_WINDOW_FUNCTION) or error.startswith(_FILTER_ON_SCALAR):
         name = error.removeprefix(_FILTER_ON_SCALAR).removesuffix(_NOT_A_WINDOW_FUNCTION).removesuffix("()")
         if name.lower() not in stubbed:
             return False
-        conn.create_window_function(name, -1, _StubAggregate)
+        _create_window(conn, name, -1)
     else:
         return False
     stubbed.add(name.lower())
@@ -273,11 +316,11 @@ def _stub_application_state(conn: Any, session: RegistrationSession) -> Dict[str
             continue
         have.add((name, nargs))
         if kind == "w":
-            conn.create_window_function(name, nargs, _StubAggregate)
+            _create_window(conn, name, nargs)
         elif kind == "a":
-            conn.create_aggregate(name, nargs, _StubAggregate)
+            _create_aggregate(conn, name, nargs)
         else:
-            conn.create_function(name, nargs, _stub, deterministic=bool(flags & _SQLITE_DETERMINISTIC))
+            _create_scalar(conn, name, nargs, bool(flags & _SQLITE_DETERMINISTIC))
     present = {str(r[1]).lower() for r in _rows(conn, "PRAGMA collation_list")}
     tags: Dict[str, str] = {}
     for index, collation in enumerate(sorted(session.collations)):
@@ -288,7 +331,12 @@ def _stub_application_state(conn: Any, session: RegistrationSession) -> Dict[str
     return tags
 
 
-def _authorized_reads(conn: Any, name: str) -> Tuple[List[Tuple[Any, ...]], List[str]]:
+def _authorized_reads(conn: Any, name: str) -> Optional[Tuple[List[Tuple[Any, ...]], List[str]]]:
+    """The reads and function calls the authorizer reports while ``name`` is
+    prepared; None for a driver that has no authorizer (libSQL's)."""
+    setter = getattr(conn, "set_authorizer", None) or getattr(conn, "setauthorizer", None)
+    if setter is None:
+        return None
     reads: List[Tuple[Any, ...]] = []
     calls: List[str] = []
 
@@ -299,7 +347,6 @@ def _authorized_reads(conn: Any, name: str) -> Tuple[List[Tuple[Any, ...]], List
             calls.append(str(arg2))
         return _SQLITE_OK
 
-    setter = getattr(conn, "set_authorizer", None) or getattr(conn, "setauthorizer")
     setter(authorizer)
     try:
         _rows(conn, f"SELECT * FROM temp.{_quote(name)}")
@@ -324,7 +371,8 @@ def _read_back(
 ) -> Union[BoundView, CannotBind]:
     kinds = {str(r[0]).lower(): (str(r[0]), str(r[1]), r[2]) for r in _rows(
         conn, "SELECT name, type, sql FROM main.sqlite_schema WHERE type IN ('table', 'view')")}
-    raw_reads, calls = _authorized_reads(conn, name)
+    authorized = _authorized_reads(conn, name)
+    raw_reads, calls = authorized if authorized is not None else ([], [])
     temporary = sorted({str(t) for t, _, db in raw_reads if db == "temp" and t is not None and str(t) != name})
     if not temporary and any(
         str(row[1]) == "OpenRead" and row[4] == 1 for row in _rows(conn, f"EXPLAIN SELECT * FROM temp.{_quote(name)}")
@@ -371,6 +419,8 @@ def _read_back(
     caveats: Tuple[str, ...] = (
         (_CAVEAT_APPLICATION_FUNCTIONS,) if any(c.lower() in application for c in calls) else ()
     )
+    if authorized is None:
+        caveats = caveats + (_CAVEAT_NO_AUTHORIZER,)
     complete = True
     for text in texts:
         joins = _text_deps.join_column_names(text, "sqlite")
@@ -395,7 +445,7 @@ def _read_back(
         relations=tuple(sorted(relations)),
         relations_complete=True,
         base_reads=reads,
-        column_reads_complete=complete,
+        column_reads_complete=complete and authorized is not None,
         functions=_functions(conn, calls),
         settings=(),
         caveats=caveats,

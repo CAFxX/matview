@@ -4,7 +4,9 @@ delimiting (sqlglot tokenizer, never regex), owned-connection hygiene."""
 from __future__ import annotations
 
 import contextlib
+import importlib
 import secrets
+import sys
 from typing import Any, Callable, Dict, Iterator, Optional, Union
 
 from sqlglot.dialects.dialect import Dialect as SqlglotDialect
@@ -23,25 +25,64 @@ def _innermost(conn: Any) -> Any:
     return dbapi_connection_layers(conn)[-1]
 
 
+_SQLITE_PACKAGES = ("sqlite3", "_sqlite3", "apsw", "pysqlite3", "sqlcipher3", "sqlean", "libsql", "libsql_experimental")
+# libSQL's connection class reports the module ``builtins``: recognised by being an instance of its package's class.
+_BUILTIN_CLASS_PACKAGES = ("libsql_experimental", "libsql")
+
+
+def _sqlite_package(raw: Any) -> Optional[Any]:
+    """The imported SQLite driver module of the physical connection ``raw``, None when it is not one."""
+    package = type(raw).__module__.split(".")[0]
+    if package == "_sqlite3":
+        package = "sqlite3"
+    if package in _SQLITE_PACKAGES:
+        return importlib.import_module(package)
+    for name in _BUILTIN_CLASS_PACKAGES:
+        klass = getattr(sys.modules.get(name), "Connection", None)
+        if isinstance(klass, type) and isinstance(raw, klass):
+            return sys.modules[name]
+    return None
+
+
 def driver_family(conn: Any) -> Optional[str]:
     """``postgres``, ``mysql`` (MySQL or MariaDB) or ``sqlite`` from the DB-API
     driver of ``conn`` (through SQLAlchemy proxies), None when unrecognised."""
-    module = type(_innermost(conn)).__module__.split(".")[0]
+    raw = _innermost(conn)
+    module = type(raw).__module__.split(".")[0]
     if module in ("psycopg2", "psycopg"):
         return "postgres"
     if module in ("pymysql", "MySQLdb", "mysql", "mariadb"):
         return "mysql"
-    if module in ("sqlite3", "_sqlite3", "apsw", "pysqlite3", "sqlcipher3", "libsql", "libsql_experimental"):
+    if _sqlite_package(raw) is not None:
         return "sqlite"
     return None
+
+
+def _sqlite_private_connector(package: Any) -> Callable[[], Any]:
+    """Opens a private in-memory database with the driver ``package`` itself: the
+    caller's own SQLite library, so the binder's parse and bind are the caller's."""
+    if package.__name__ == "apsw":
+        return lambda: package.Connection(":memory:")
+
+    def connect() -> Any:
+        try:
+            return package.connect(":memory:", isolation_level=None)
+        except TypeError:  # a driver without the keyword is in autocommit mode already
+            return package.connect(":memory:")
+
+    return connect
 
 
 def owned_connector(conn: Any) -> Optional[Callable[[], Any]]:
     """A callable that opens a new connection with the parameters of ``conn``
     (through SQLAlchemy proxies), or None for a driver whose parameters cannot
-    be read back. SQLite needs none: the binder uses a private database."""
+    be read back. SQLite: a private in-memory database of the caller's own
+    driver."""
     raw = _innermost(conn)
     module = type(raw).__module__.split(".")[0]
+    package = _sqlite_package(raw)
+    if package is not None:
+        return _sqlite_private_connector(package)
     if module == "psycopg2":
         import psycopg2
 

@@ -2027,7 +2027,10 @@ class _CompatCursorAdapter:
 
 
 class _CompatConnectionAdapter:
-    def __init__(self, cursor_factory, close_fn, commit_fn=None, rollback_fn=None, in_tx_fn=None):
+    def __init__(self, cursor_factory, close_fn, commit_fn=None, rollback_fn=None, in_tx_fn=None, driver_connection=None):
+        # The physical driver connection behind the adapter (as SQLAlchemy's pool proxies expose
+        # theirs): the binder opens its private database with the same driver and SQLite library.
+        self.driver_connection = driver_connection
         self._cursor_factory = cursor_factory
         self._close_fn = close_fn
         self._commit_fn = commit_fn
@@ -2107,6 +2110,7 @@ def _open_sqlite_compat_connection(engine_spec: str, db_path: str) -> _CompatCon
             commit_fn=lambda: raw_conn.cursor().execute("COMMIT;") if getattr(raw_conn, "in_transaction", False) else None,
             rollback_fn=lambda: raw_conn.cursor().execute("ROLLBACK;") if getattr(raw_conn, "in_transaction", False) else None,
             in_tx_fn=lambda: getattr(raw_conn, "in_transaction", False),
+            driver_connection=raw_conn,
         )
 
     elif eng == "sqlcipher":
@@ -2144,6 +2148,7 @@ def _open_sqlite_compat_connection(engine_spec: str, db_path: str) -> _CompatCon
             commit_fn=lambda: raw_conn.execute("COMMIT;") if getattr(raw_conn, "in_transaction", False) else (raw_conn.commit() if hasattr(raw_conn, "commit") else None),
             rollback_fn=lambda: raw_conn.execute("ROLLBACK;") if getattr(raw_conn, "in_transaction", False) else (raw_conn.rollback() if hasattr(raw_conn, "rollback") else None),
             in_tx_fn=lambda: getattr(raw_conn, "in_transaction", False),
+            driver_connection=raw_conn,
         )
 
     elif eng == "sqlean":
@@ -2177,6 +2182,7 @@ def _open_sqlite_compat_connection(engine_spec: str, db_path: str) -> _CompatCon
             commit_fn=lambda: raw_conn.execute("COMMIT;") if getattr(raw_conn, "in_transaction", False) else (raw_conn.commit() if hasattr(raw_conn, "commit") else None),
             rollback_fn=lambda: raw_conn.execute("ROLLBACK;") if getattr(raw_conn, "in_transaction", False) else (raw_conn.rollback() if hasattr(raw_conn, "rollback") else None),
             in_tx_fn=lambda: getattr(raw_conn, "in_transaction", False),
+            driver_connection=raw_conn,
         )
         # Native detection on the real sqlean connection (module + PRAGMA
         # function_list); the adapter itself is not a sqlean object. Its
@@ -2290,6 +2296,7 @@ def _open_sqlite_compat_connection(engine_spec: str, db_path: str) -> _CompatCon
             commit_fn=lambda: _libsql_exec("COMMIT;") if tx_state["in_tx"] else (raw_conn.commit() if hasattr(raw_conn, "commit") else None),
             rollback_fn=lambda: _libsql_exec("ROLLBACK;") if tx_state["in_tx"] else (raw_conn.rollback() if hasattr(raw_conn, "rollback") else None),
             in_tx_fn=lambda: tx_state["in_tx"],
+            driver_connection=raw_conn,
         )
 
     elif eng == "sqlite3":
@@ -3357,6 +3364,15 @@ def _engine_has_no_variance_aggregate(dialect: Dialect) -> bool:
     return dialect == Dialect.SQLITE and _sqlite_compat_engine() == "libsql"
 
 
+def _libsql_engine_lacks_function(dialect: Dialect, refusal: BaseException) -> bool:
+    """Whether ``refusal`` is the binder's: libSQL, which cannot be given a stub function, has no
+    function the view calls."""
+    return (
+        _engine_has_no_variance_aggregate(dialect)
+        and "cannot bind (rejected): no such function: " in str(refusal)
+    )
+
+
 class NoLiveView:
     """Named differential exclusion: the view has no live view on this engine,
     so there is nothing to compare its contents with."""
@@ -3383,7 +3399,7 @@ def _live_reference_select(plan: Any, raw_select_sql: str, dialect: Dialect) -> 
     differential by name (NoLiveView, NO_LIVE_STATISTICAL_AGGREGATE); its
     maintenance is tested against exact (Fraction) references in
     test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests.
-    (On sqlean such views are refused at registration; see run_batch.)"""
+    (On sqlean, and on libSQL when the engine binds the view (a function it lacks cannot be stubbed), such views are refused at registration; see run_batch.)"""
     if _engine_has_no_variance_aggregate(dialect) and _STATISTICAL_CALL_RE.search(raw_select_sql):
         return NoLiveView(plan.view_name, NO_LIVE_STATISTICAL_AGGREGATE)
     return _rewrite_live_reference_select_for_dialect(raw_select_sql, dialect)
@@ -3902,7 +3918,7 @@ class MVTestRunner:
         self.total_assertions: int = 0
         self.supported_plans: int = 0
         self.limitation_override_plans: int = 0
-        self.sqlean_statistics_refusals: int = 0
+        self.statistics_refusals: int = 0
         self.pg_dsn: Optional[str] = os.environ.get("POSTGRES_DSN")
         self.mysql_dsn: Optional[str] = os.environ.get("MYSQL_DSN")
         self.sqlite_compat_engine: Optional[str] = os.environ.get("SQLITE_COMPAT_ENGINE")
@@ -4117,13 +4133,20 @@ class MVTestRunner:
                             **({"sqlite_strict_backing": True} if sqlite_strict_backing else {}),
                         )
                     except UnsupportedMaterializedViewError as refusal:
-                        if not (engine_version.sqlite_nonstandard_statistics and _STATISTICAL_CALL_RE.search(eff_v_ddl)):
+                        sqlean_statistics = engine_version.sqlite_nonstandard_statistics and bool(
+                            _STATISTICAL_CALL_RE.search(eff_v_ddl)
+                        )
+                        if not (sqlean_statistics or _libsql_engine_lacks_function(eff_dialect, refusal)):
                             raise
-                        # The connection's own VAR_*/STDDEV_* (sqlean's stats) differ from
-                        # the exact definition: refused explicitly, and not bypassable
-                        # by the global override.
-                        self.sqlean_statistics_refusals += 1
-                        assert "this SQLite connection defines" in str(refusal), refusal
+                        # sqlean: the connection's own VAR_*/STDDEV_* (its stats) differ from
+                        # the exact definition. libSQL: a function it lacks (the statistical,
+                        # bitwise and boolean aggregates the other SQLite engines get as test
+                        # UDFs) cannot be given a stub, so the engine cannot bind the view (nor
+                        # create it as a live view). Refused explicitly, and not bypassable by
+                        # the global override.
+                        self.statistics_refusals += 1
+                        if sqlean_statistics:
+                            assert "this SQLite connection defines" in str(refusal), refusal
                         try:
                             generate_materialized_view(
                                 schema_source, eff_v_ddl, dialect=eff_dialect,
@@ -4133,8 +4156,8 @@ class MVTestRunner:
                         except UnsupportedMaterializedViewError:
                             pass
                         else:
-                            raise AssertionError(f"ignore_limitations bypassed the sqlean statistics refusal of {v_name}")
-                        print(f"  [REFUSED] {v_name} [{engine_label}]: sqlean statistics functions")
+                            raise AssertionError(f"ignore_limitations bypassed the refusal of {v_name}")
+                        print(f"  [REFUSED] {v_name} [{engine_label}]: function the engine lacks")
                         continue
                     if used_override:
                         batch_overrides += 1
@@ -6092,7 +6115,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 )
         # Views refused by name (sqlean's own statistics) are generated and
         # checked for the refusal, but not installed.
-        self.assertGreaterEqual(local_runner.total_views + local_runner.sqlean_statistics_refusals, 72)
+        self.assertGreaterEqual(local_runner.total_views + local_runner.statistics_refusals, 72)
 
     @engine_independent
     def test_10_fuzz_regression_corpus_invariants(self) -> None:

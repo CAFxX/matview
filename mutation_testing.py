@@ -1879,6 +1879,23 @@ MUTANTS = (
             "test_installed_triggers_must_equal_the_engine_dependencies"
         ),
     ),
+    Mutant(
+        name="text-deps-table-function-taken-for-a-relation",
+        source_path="matview/binding/_text_deps.py",
+        original="    return isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)",
+        replacement="    return isinstance(source, exp.Table)",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_text_reading_does_not_take_a_table_function_for_a_relation"
+        ),
+    ),
+    Mutant(
+        name="sqlite-private-database-opened-with-another-library",
+        source_path="matview/binding/_common.py",
+        original="    if package is not None:\n        return _sqlite_private_connector(package)",
+        replacement="    if package is not None:\n        return None",
+        target_test="test_binding.SQLiteDriverLibraryTests.test_private_database_is_opened_with_the_callers_driver",
+    ),
 )
 
 

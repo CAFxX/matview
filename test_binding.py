@@ -1477,6 +1477,74 @@ class BindObjectNameTests(unittest.TestCase):
                 self.assertIs(owned.ctx, caller.ctx)
 
 
+class SQLiteDriverLibraryTests(unittest.TestCase):
+    """The binder's private database runs on the caller's own SQLite library
+    (its driver module), so the version check passes whatever driver the
+    caller uses; a driver without an authorizer reports tables, not columns."""
+
+    SCHEMA = ("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)", "CREATE VIEW vt AS SELECT a, b FROM t")
+
+    @staticmethod
+    def _version_pinned_driver() -> Any:
+        """A ``pysqlite3``-named stand-in over sqlite3 whose library reports another version."""
+        import types
+
+        class Connection(sqlite3.Connection):
+            pass
+
+        Connection.__module__ = "pysqlite3.dbapi2"
+
+        def connect(database: str, isolation_level: Optional[str] = None) -> Any:
+            conn = sqlite3.connect(database, isolation_level=isolation_level, factory=Connection)
+            conn.create_function("sqlite_version", 0, lambda: "9.9.9")
+            return conn
+
+        module = types.ModuleType("pysqlite3")
+        setattr(module, "connect", connect)
+        return module
+
+    def _bind(self, raw: Any, select: str = "SELECT a, b FROM vt") -> Any:
+        for stmt in self.SCHEMA:
+            raw.cursor().execute(stmt)
+        session = binding.capture_session(raw)
+        assert isinstance(session, RegistrationSession), session
+        return binding.bind_view(session, select, binding.owned_connector(raw))
+
+    def test_private_database_is_opened_with_the_callers_driver(self) -> None:
+        module = self._version_pinned_driver()
+        with mock.patch.dict(sys.modules, {"pysqlite3": module}):
+            raw = getattr(module, "connect")(":memory:", isolation_level=None)
+            bound = self._bind(raw)
+            # The default (stdlib) private database runs another library: refused, never bound.
+            session = binding.capture_session(raw)
+            assert isinstance(session, RegistrationSession)
+            stdlib = binding.bind_view(session, "SELECT a, b FROM vt")
+        self.assertIsInstance(stdlib, CannotBind)
+        self.assertEqual(cast(CannotBind, stdlib).reason, BindFailure.CONNECTION_MISMATCH)
+        self.assertIsInstance(bound, BoundView, bound)
+        self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("main", "t")}))
+
+    def test_installed_drivers_bind_on_their_own_library(self) -> None:
+        import importlib
+
+        bound_by: Dict[str, Any] = {}
+        for name in ("apsw", "sqlcipher3", "libsql_experimental", "sqlean"):
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
+            raw = module.Connection(":memory:") if name == "apsw" else module.connect(":memory:", isolation_level=None)
+            try:
+                bound_by[name] = self._bind(raw)
+            finally:
+                raw.close()
+        for name, bound in bound_by.items():
+            with self.subTest(driver=name):
+                self.assertIsInstance(bound, BoundView, bound)
+                self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("main", "t")}))
+                self.assertEqual(cast(BoundView, bound).output_names, ("a", "b"))
+
+
 class ShadowComparisonTests(unittest.TestCase):
     def test_shadow_comparison_with_the_python_model(self) -> None:
         report: Dict[str, Any] = {}

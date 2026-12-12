@@ -388,8 +388,10 @@ def restoring_idle_caller(conn: Any) -> ContextManager[None]:
 
 def owned_connector(conn: Any) -> Optional[Connector]:
     """A ``connect`` for ``bind_view`` that opens connections with the
-    parameters of ``conn`` (psycopg2, PyMySQL), or None where they
-    cannot be read back. SQLite needs none."""
+    parameters of ``conn`` (psycopg2, PyMySQL), or None where they cannot be
+    read back. SQLite: a private in-memory database opened with the driver
+    module of ``conn`` (sqlite3, APSW, SQLCipher, sqlean, libSQL), so that the
+    binder runs on the caller's own SQLite library."""
     from matview.binding import _common
 
     return _common.owned_connector(conn)
@@ -436,7 +438,7 @@ def resolve_relations(
             else:
                 cur.execute("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES "
                             "WHERE TABLE_SCHEMA = COALESCE(%s, DATABASE()) AND TABLE_NAME = %s "
-                            "AND TABLE_TYPE = 'BASE TABLE'", (table.db or None, table.name))
+                            "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')", (table.db or None, table.name))
                 found = [(str(r[0]), str(r[1])) for r in cur.fetchall()]
             out.append(found[0] if len(found) == 1 else None)
         return tuple(out)
