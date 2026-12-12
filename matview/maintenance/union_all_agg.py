@@ -684,6 +684,7 @@ class Tier1UnionAllAggMixin(MixinHost):
                     select_items=tuple(mapped_work_items),
                     where_clause=orig_view.where_clause,
                     group_by_cols=mapped_grps,
+                    engine_read_columns=orig_view.engine_read_columns,
                 )
                 branch_ctx = self.with_ir(
                     primary_schema=ts,

@@ -565,7 +565,7 @@ class PlannerMixin(MixinHost):
     def _bound_output_is_exact(self, site: Any, root: Any) -> bool:
         """For the output column that ``site`` is the whole expression of, in
         the outermost SELECT: whether the engine's bound type
-        (MaterializedViewManager._with_bound_types) is an exact numeric type.
+        (MaterializedViewManager._with_bound_view) is an exact numeric type.
         False offline and for any other node."""
         if not self.view.native_result_types or not isinstance(root, sqlglot_exp.Select):
             return False
@@ -2023,6 +2023,9 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
+            engine_tables=v.engine_tables,
+            engine_read_columns=v.engine_read_columns,
+            dependency_mismatch=v.dependency_mismatch,
         )
 
     def _try_unwrap_simple_cte_or_derived_view(self, v: ViewSpec, _depth: int = 0) -> ViewSpec:
@@ -2361,6 +2364,9 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
+            engine_tables=v.engine_tables,
+            engine_read_columns=v.engine_read_columns,
+            dependency_mismatch=v.dependency_mismatch,
         )
 
     def _decompose_compound_aggregates_and_having(
@@ -5153,6 +5159,7 @@ class PlannerMixin(MixinHost):
                 )
 
     def _compile_single_plan(self) -> MaterializedViewPlan:
+        emitted_from = len(self.compile_usage.trigger_tables)
         self._refuse_trigger_record_aliases()
         if self.dialect == Dialect.POSTGRES and self.raw_view.raw_select_sql:
             # `SELECT *` / `rel.*` over a CTE or derived table that is itself a set operation: the
@@ -5207,6 +5214,14 @@ class PlannerMixin(MixinHost):
         diags = list(getattr(getattr(self, "_context", None), "strategy_diagnostics", ()) or ())
         if diags:
             plan = replace(plan, strategy_diagnostics=[*plan.strategy_diagnostics, *diags])
+        # The tables the triggers went on, as their DDL names them: checked
+        # against the engine's dependencies (manager._dependency_mismatches).
+        plan = replace(
+            plan,
+            trigger_sources=tuple(
+                dict.fromkeys(self._q_source(t) for t in self.compile_usage.trigger_tables[emitted_from:])
+            ),
+        )
         return self._bind_source_relations(plan)
 
     def _bind_source_relations(self, plan: MaterializedViewPlan) -> MaterializedViewPlan:
@@ -5226,13 +5241,13 @@ class PlannerMixin(MixinHost):
 
     def _maintained_relations(self, plan: MaterializedViewPlan) -> List[str]:
         """The stored tables the plan's code reads or writes: the base tables the
-        view reads (from its AST, CTE references excluded) and the matview's own
-        tables. Only names of known tables: a name that is no table cannot be
-        hidden."""
+        view reads (the engine's dependencies; offline, matview's own reading,
+        known tables only: a name that is no table cannot be hidden) and the
+        matview's own tables."""
+        read: List[str] = [name for _, name, _ in self.view.engine_tables]
         by_lower = {ts.name.lower(): ts.name for ts in self.schemas.values()}
-        read: List[str] = []
-        for sql in (self.raw_view.raw_select_sql, self.view.raw_select_sql):
-            if sql:
+        for sql in () if read else (self.raw_view.raw_select_sql, self.view.raw_select_sql):
+            if sql:  # offline: the tables matview's own reading finds
                 read += [by_lower[n.lower()] for n in view_relations(sql, self.dialect) if n.lower() in by_lower]
         own = [
             plan.backing_table_name,

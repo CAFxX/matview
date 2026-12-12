@@ -251,10 +251,13 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
                 accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
             upd_trig = [d for d in t_plan.trigger_ddls if "AFTER UPDATE" in d][0]
-            self.assertIn("AFTER UPDATE OF id, cat, val, note ON items", upd_trig)
+            # Only the columns the engine reports read: COUNT(*) reads none.
+            self.assertIn("AFTER UPDATE OF cat, val ON items", upd_trig)
             conn.execute("INSERT INTO items VALUES (1, 'a', 10, 'n1'), (2, 'a', -5, 'n2')")
+            conn.execute("UPDATE items SET id = 3, note = 'n3' WHERE id = 1")
             conn.execute("UPDATE items SET val = 20 WHERE id = 2")
-            conn.execute("UPDATE items SET val = 0 WHERE id = 1")
+            self.assertEqual(conn.execute("SELECT cat, cnt, s FROM v_live").fetchall(), [("a", 2, 30)])
+            conn.execute("UPDATE items SET val = 0 WHERE id = 3")
             conn.execute("DELETE FROM items WHERE id = 2")
             self.assertEqual(conn.execute("SELECT cat, cnt, s FROM v_live").fetchall(), [])
         finally:

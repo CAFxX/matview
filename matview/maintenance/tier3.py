@@ -325,7 +325,7 @@ class Tier3Mixin(MixinHost):
         # the DELETE/INSERT run after it (fresh READ COMMITTED snapshot).
         pg_refresh = "\n".join([self._pg_view_lock_stmt(), *refresh_stmts]) if is_pg else None
         pg_lock_tbl = self._pg_view_lock_table() if is_pg else ""
-        for ref_idx, ref_table in enumerate(self.view.referenced_tables):
+        for ref_idx, ref_table in enumerate(self._trigger_sources()):
             pg_bracket = None
             if is_pg:
                 src_bit = (1 << ref_idx) if ref_idx < 60 else ((1 << 60) | (1 << 61))

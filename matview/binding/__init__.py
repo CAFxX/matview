@@ -1,4 +1,4 @@
-"""Engine-native binding of a view definition (roadmap steps M1, M2).
+"""Engine-native binding of a view definition (roadmap steps M1, M2, M3).
 
 The binder has the engine itself create the original view on a connection
 matview owns, reads back what the engine resolved, and leaves nothing behind:
@@ -37,15 +37,19 @@ Registration on PostgreSQL and MySQL/MariaDB stores every output column with
 the bound type and collation (``OutputColumn.column_type``) and checks, before
 it commits, that the installed view reads back with exactly those
 (``relation_outputs``); a view that cannot be bound is refused with
-``CannotBind.remedy``. Relations, reads and functions are still shadowed: tests
-compare them with the Python model (see ``test_binding.py``).
+``CannotBind.remedy``. On every engine the maintenance triggers go on exactly
+``BoundView.base_tables`` (checked after installing them with
+``trigger_relations``) and watch the columns of ``BoundView.read_columns``;
+a view whose relations the engine cannot all report is refused with
+``dependency_remedies``. Functions are still shadowed: tests compare them
+with the Python model (see ``test_binding.py``).
 """
 
 from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Any, Callable, ContextManager, FrozenSet, Optional, Tuple, Union
+from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
 __all__ = [
     "BindFailure",
@@ -59,10 +63,13 @@ __all__ = [
     "STALE_BIND_VIEW_SECONDS",
     "bind_view",
     "capture_session",
+    "dependency_remedies",
     "driver_family",
     "owned_connector",
     "relation_outputs",
+    "resolve_relations",
     "restoring_idle_caller",
+    "trigger_relations",
 ]
 
 # A MySQL/MariaDB bind view older than this is a leftover of a crashed client
@@ -106,7 +113,7 @@ _REMEDIES = {
     BindFailure.READ_ONLY: "register the view on the primary server",
     BindFailure.SESSION_DEPENDENT: (
         "drop the session's temporary tables named like the view's sources, select a default database "
-        "(MySQL/MariaDB), or do not call functions registered on the connection (SQLite)"
+        "(MySQL/MariaDB), or read tables of the main database only (SQLite)"
     ),
     BindFailure.TIMEOUT: "retry when no other session holds locks on the view's tables",
     BindFailure.CATALOG_INCOMPLETE: "grant the registering role read access to the catalog of the view's sources",
@@ -165,9 +172,10 @@ class OutputColumn:
 class RelationRef:
     """A relation the definition reads, directly or through another view.
 
-    ``kind`` is ``table``, ``view``, ``materialized view``, ``foreign table``
-    or ``partitioned table``. ``schema`` is the PostgreSQL schema, the MySQL
-    database, or ``main`` on SQLite."""
+    ``kind`` is ``table``, ``view``, ``materialized view``, ``foreign table``,
+    ``partitioned table`` or ``partition`` (PostgreSQL: a partition, any
+    level, of a partitioned table the definition reads). ``schema`` is the
+    PostgreSQL schema, the MySQL database, or ``main`` on SQLite."""
 
     schema: str
     name: str
@@ -233,9 +241,26 @@ class BoundView:
 
     @property
     def base_tables(self) -> FrozenSet[Tuple[str, str]]:
+        """(schema, name) of every base relation a write to which can change
+        the view, partitions included: the tables its triggers go on."""
         return frozenset((r.schema, r.name) for r in self.relations if r.is_base) | frozenset(
             (r.schema, r.table) for r in self.base_reads
         )
+
+    @property
+    def read_tables(self) -> FrozenSet[Tuple[str, str]]:
+        """``base_tables`` without the partitions: the tables the definition
+        names, itself or through views."""
+        partitions = {(r.schema, r.name) for r in self.relations if r.kind == "partition"}
+        return self.base_tables - partitions
+
+    @property
+    def read_columns(self) -> Optional[FrozenSet[str]]:
+        """Lower-case names of the base-table columns read, over all tables;
+        None when the engine does not report them all (watch every column)."""
+        if not self.column_reads_complete:
+            return None
+        return frozenset(r.column.lower() for r in self.base_reads if r.column is not None)
 
 
 @dataclass(frozen=True)
@@ -263,11 +288,17 @@ class RegistrationSession:
     # the engine cannot list them (MySQL, MariaDB < 11.2).
     temp_relations: Optional[FrozenSet[str]]
     schema_ddl: Tuple[str, ...] = ()
-    # SQLite: names (lower case) of databases attached to the caller, and of
-    # the functions it can call (``PRAGMA function_list``), which tell a
-    # caller-registered function from a misspelt one.
+    # SQLite: the CREATE statements of the caller's temporary tables and
+    # views, replayed as temporary so names resolve as in the caller.
+    temp_schema_ddl: Tuple[str, ...] = ()
+    # SQLite: names (lower case) of databases attached to the caller; its
+    # non-built-in functions as (lower-case name, kind ``s``/``a``/``w``,
+    # arity, flags) and collations (``PRAGMA function_list`` and
+    # ``collation_list``), replayed as stubs where the private database
+    # lacks them.
     attached: FrozenSet[str] = frozenset()
-    functions: FrozenSet[str] = frozenset()
+    functions: FrozenSet[Tuple[str, str, int, int]] = frozenset()
+    collations: FrozenSet[str] = frozenset()
 
 
 BindResult = Union[BoundView, CannotBind]
@@ -288,17 +319,27 @@ def _engine_module(engine: str) -> Any:
     return _sqlite
 
 
-def capture_session(conn: Any) -> Union[RegistrationSession, CannotBind]:
+def capture_session(
+    conn: Any, owned_transaction: bool = False, engine: Optional[str] = None
+) -> Union[RegistrationSession, CannotBind]:
     """Read the registration session's binding settings from ``conn``.
 
     Only reads, and only while ``conn`` is idle; a read that began a driver
     transaction is rolled back, so the connection is left exactly as idle as
-    it was."""
+    it was. ``owned_transaction`` (SQLite only): an open transaction on
+    ``conn`` is the reader's own, so the schema is read inside it.
+    ``engine``: the engine family when the caller knows it (a SQLite
+    connection behind a wrapper the driver check does not recognise)."""
     from matview.binding import _common
 
-    engine = _common.driver_family(conn)
+    engine = engine or _common.driver_family(conn)
     if engine is None:
         return CannotBind(BindFailure.UNSUPPORTED_ENGINE, f"unrecognised DB-API connection {type(conn).__name__}")
+    if engine == "sqlite":
+        from matview.binding import _sqlite
+
+        return _sqlite.capture_session(conn, engine, owned_transaction=owned_transaction)
+    assert not owned_transaction, "only a SQLite schema is read inside a transaction"
     return _engine_module(engine).capture_session(conn, engine)
 
 
@@ -352,6 +393,102 @@ def owned_connector(conn: Any) -> Optional[Connector]:
     from matview.binding import _common
 
     return _common.owned_connector(conn)
+
+
+def dependency_remedies(bound: BoundView) -> Tuple[str, ...]:
+    """What the user can change so that the engine reports every relation
+    ``bound`` reads: one remedy per caveat that makes the relations
+    incomplete."""
+    module = _engine_module(bound.engine)
+    remedies: Dict[str, str] = getattr(module, "REMEDIES", {})
+    return tuple(dict.fromkeys(remedies[c] for c in bound.caveats if c in remedies))
+
+
+def resolve_relations(
+    conn: Any, engine: str, relations: Sequence[str]
+) -> Tuple[Optional[Tuple[str, str]], ...]:
+    """(schema, name) of the table each relation SQL text of ``relations``
+    names, resolved by the engine on ``conn`` (in its current transaction and
+    session) as a DDL statement there would resolve it; None where it names
+    no table. The texts are matview's own (``MaterializedViewPlan.trigger_sources``)."""
+    if not relations:
+        return ()
+    cur = conn.cursor()
+    try:
+        if engine == "postgres":
+            cur.execute(
+                "SELECT n.nspname, c.relname FROM unnest(%s::text[]) WITH ORDINALITY AS x(name, ord) "
+                "LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(x.name) "
+                "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ORDER BY x.ord",
+                (list(relations),),
+            )
+            return tuple(None if s is None else (str(s), str(n)) for s, n in cur.fetchall())
+        from sqlglot import exp
+
+        out: List[Optional[Tuple[str, str]]] = []
+        for text in relations:
+            table = exp.to_table(text, dialect="mysql" if engine in ("mysql", "mariadb") else "sqlite")
+            if engine == "sqlite":
+                # SQLite compares identifiers ASCII-case-insensitively: NOCASE.
+                cur.execute("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE",
+                            (table.name,))
+                found = [("main", str(r[0])) for r in cur.fetchall()]
+            else:
+                cur.execute("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES "
+                            "WHERE TABLE_SCHEMA = COALESCE(%s, DATABASE()) AND TABLE_NAME = %s "
+                            "AND TABLE_TYPE = 'BASE TABLE'", (table.db or None, table.name))
+                found = [(str(r[0]), str(r[1])) for r in cur.fetchall()]
+            out.append(found[0] if len(found) == 1 else None)
+        return tuple(out)
+    finally:
+        cur.close()
+
+
+def trigger_relations(
+    conn: Any,
+    engine: str,
+    trigger_names: Sequence[str],
+    schemas: Sequence[str] = (),
+    function_schema: Optional[str] = None,
+) -> Union[FrozenSet[Tuple[str, str]], CannotBind]:
+    """(schema, table) of every relation carrying a trigger named in
+    ``trigger_names``, read from the engine's trigger catalog on ``conn`` (in
+    its current transaction). PostgreSQL trigger names are unique per table
+    only: a trigger counts when its function is in ``function_schema`` (an
+    unquoted name is folded to lower case); a partition's clone of a
+    partitioned table's trigger has the same name. MySQL/MariaDB trigger
+    names are unique per database only: the current database and ``schemas``
+    are searched."""
+    names = sorted(set(trigger_names))
+    if not names:
+        return frozenset()
+    cur = conn.cursor()
+    try:
+        if engine == "sqlite":
+            marks = ", ".join("?" for _ in names)
+            cur.execute(f"SELECT 'main', tbl_name FROM main.sqlite_schema WHERE type = 'trigger' AND name IN ({marks}) "
+                        f"UNION SELECT 'temp', tbl_name FROM temp.sqlite_schema WHERE type = 'trigger' AND name IN ({marks})",
+                        names + names)
+        elif engine == "postgres":
+            assert function_schema is not None, "PostgreSQL trigger names are unique per table only"
+            cur.execute("SELECT n.nspname, c.relname FROM pg_catalog.pg_trigger t "
+                        "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                        "JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid "
+                        "JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace "
+                        "WHERE NOT t.tgisinternal AND (t.tgname = ANY(%s) OR t.tgname = ANY(%s)) AND pn.nspname = %s",
+                        (names, [n.lower() for n in names], function_schema))
+        elif engine in ("mysql", "mariadb"):
+            searched = sorted(set(schemas))
+            cur.execute("SELECT EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS "
+                        f"WHERE (TRIGGER_SCHEMA = DATABASE() OR TRIGGER_SCHEMA IN ({', '.join(['%s'] * len(searched)) or 'NULL'})) "
+                        f"AND TRIGGER_NAME IN ({', '.join('%s' for _ in names)})",
+                        tuple(searched) + tuple(names))
+        else:
+            return CannotBind(BindFailure.UNSUPPORTED_ENGINE, f"no trigger catalog reader for {engine}")
+        return frozenset((str(schema), str(table)) for schema, table in cur.fetchall())
+    finally:
+        cur.close()
 
 
 def relation_outputs(conn: Any, engine: str, relation: str) -> Union[Tuple[OutputColumn, ...], CannotBind]:

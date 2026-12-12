@@ -2022,6 +2022,9 @@ class _CompatCursorAdapter:
     def fetchone(self):
         return self._last_rows[0] if self._last_rows else None
 
+    def close(self) -> None:
+        self._last_rows = []
+
 
 class _CompatConnectionAdapter:
     def __init__(self, cursor_factory, close_fn, commit_fn=None, rollback_fn=None, in_tx_fn=None):

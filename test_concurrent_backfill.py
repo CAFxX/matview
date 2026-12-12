@@ -3677,90 +3677,35 @@ class PostgresRepairLockTargetsTests(unittest.TestCase):
         )
         self.assertEqual(_postgres_base_table_lock_targets(p_cte), ["a_tbl", "z_tbl"])
 
-        # Quoted reserved keyword, mixed-case, spaces, embedded quotes, schema qualifiers,
-        # shadowed subquery CTE, and table-valued function (not lockable).
-        fake_spec = types.SimpleNamespace(
-            raw_select_sql=(
-                'WITH "Shadow" AS (SELECT 1 AS x) '
-                'SELECT * FROM "Shadow" '
-                'JOIN s2."MixedCase" AS m ON true '
-                'JOIN "order" AS o ON true '
-                'JOIN "my table" AS mt ON true '
-                'JOIN "a""b" AS ab ON true '
-                'JOIN s1.plain AS p ON true '
-                'LEFT JOIN generate_series(1, 3) AS gs ON true '
-                'WHERE EXISTS (SELECT 1 FROM (WITH z AS (SELECT * FROM "order") SELECT * FROM z) sub)'
+        # The engine's dependencies (registration on a server): exact names,
+        # quoted and schema-qualified; a partitioned table stands for its
+        # partitions; sorted by table name, then schema.
+        engine_plan = types.SimpleNamespace(
+            sub_plans=[],
+            view_spec=types.SimpleNamespace(
+                engine_tables=(
+                    ("s2", "MixedCase", "table"),
+                    ("public", "order", "table"),
+                    ("public", 'a"b', "table"),
+                    ("s1", "plain", "partitioned table"),
+                    ("s1", "plain_p1", "partition"),
+                    ("zz", "m_tbl", "table"),
+                    ("aa", "m_tbl", "table"),
+                ),
+                referenced_tables=("ignored_when_the_engine_reports",),
             ),
-            referenced_tables=(),
         )
-        fake_plan = types.SimpleNamespace(sub_plans=[], view_spec=fake_spec)
         self.assertEqual(
-            _postgres_base_table_lock_targets(fake_plan),
-            ['s2."MixedCase"', '"a""b"', '"my table"', '"order"', "s1.plain"],
+            _postgres_base_table_lock_targets(engine_plan),
+            ['"s2"."MixedCase"', '"public"."a""b"', '"aa"."m_tbl"', '"zz"."m_tbl"', '"public"."order"', '"s1"."plain"'],
         )
 
-        # Sort order is invariant to optional schema qualification: public.a_tbl < m_tbl.
-        qual_plan = types.SimpleNamespace(
-            sub_plans=[],
-            view_spec=types.SimpleNamespace(
-                raw_select_sql="SELECT * FROM m_tbl m JOIN public.a_tbl a ON m.id = a.id",
-                referenced_tables=(),
-            ),
-        )
-        self.assertEqual(_postgres_base_table_lock_targets(qual_plan), ["public.a_tbl", "m_tbl"])
-
-        # Non-recursive self-shadowing CTE: inner `t` resolves to base table `t`.
-        self_shadow_plan = types.SimpleNamespace(
-            sub_plans=[],
-            view_spec=types.SimpleNamespace(
-                raw_select_sql="WITH t AS (SELECT * FROM t WHERE v > 0) SELECT * FROM t JOIN u ON t.id = u.id",
-                referenced_tables=(),
-            ),
-        )
-        self.assertEqual(_postgres_base_table_lock_targets(self_shadow_plan), ["t", "u"])
-
-        # Non-recursive forward-referenced CTE: `b` inside `a` resolves to base table `b`.
-        fwd_cte_plan = types.SimpleNamespace(
-            sub_plans=[],
-            view_spec=types.SimpleNamespace(
-                raw_select_sql="WITH a AS (SELECT * FROM b), b AS (SELECT * FROM real_b) SELECT * FROM a",
-                referenced_tables=(),
-            ),
-        )
-        self.assertEqual(_postgres_base_table_lock_targets(fwd_cte_plan), ["b", "real_b"])
-
-        # WITH RECURSIVE: all CTEs in the WITH clause are mutually visible.
-        rec_cte_plan = types.SimpleNamespace(
-            sub_plans=[],
-            view_spec=types.SimpleNamespace(
-                raw_select_sql=(
-                    "WITH RECURSIVE a AS (SELECT * FROM b), "
-                    "b AS (SELECT * FROM base_t UNION ALL SELECT * FROM b) "
-                    "SELECT * FROM a"
-                ),
-                referenced_tables=(),
-            ),
-        )
-        self.assertEqual(_postgres_base_table_lock_targets(rec_cte_plan), ["base_t"])
-
-        # ONLY and LATERAL references.
-        only_lat_plan = types.SimpleNamespace(
-            sub_plans=[],
-            view_spec=types.SimpleNamespace(
-                raw_select_sql=(
-                    "SELECT * FROM ONLY z_tbl, "
-                    "LATERAL (SELECT * FROM a_tbl WHERE a_tbl.z_id = z_tbl.id) s"
-                ),
-                referenced_tables=(),
-            ),
-        )
-        self.assertEqual(_postgres_base_table_lock_targets(only_lat_plan), ["a_tbl", "z_tbl"])
-
-        # Fallback when raw_select_sql fails AST parsing (e.g. ONLY (t)) + custom object_prefix.
+        # Without a server (an emulation): matview's own referenced tables,
+        # matview's own objects (custom object_prefix) excluded.
         fallback_plan = types.SimpleNamespace(
             sub_plans=[],
             view_spec=types.SimpleNamespace(
-                raw_select_sql="SELECT * FROM ONLY (z_tbl)",
+                engine_tables=(),
                 referenced_tables=("public.z_tbl", "a_tbl", "__custom_store"),
             ),
         )
@@ -3772,7 +3717,7 @@ class PostgresRepairLockTargetsTests(unittest.TestCase):
         # Tableless constant query -> nothing to lock.
         const_plan = types.SimpleNamespace(
             sub_plans=[],
-            view_spec=types.SimpleNamespace(raw_select_sql="SELECT 1 AS one", referenced_tables=()),
+            view_spec=types.SimpleNamespace(engine_tables=(), referenced_tables=()),
         )
         self.assertEqual(_postgres_base_table_lock_targets(const_plan), [])
 
@@ -5765,62 +5710,11 @@ class TestMySqlRepairViewLockingOffline(unittest.TestCase):
             ],
         )
 
-    def test_mysql_lock_planner_locks_a_table_that_is_only_a_cte_under_looser_server_rules(self) -> None:
-        """MySQL with lower_case_table_names=0 compares CTE names case-sensitively and never resolves a
-        forward sibling CTE; MariaDB does neither (verified natively: ``WITH Src AS (...) SELECT .. FROM src``
-        reads the physical table on MySQL 8.4 and the CTE on MariaDB 11.8).  A name that is a CTE only under
-        the looser rules but also names a real table must still be locked; a name that certainly is a CTE
-        (exact match, earlier sibling) or has no physical table must not be."""
-        from types import SimpleNamespace
-
-        from matview.manager import _mysql_base_table_lock_stmts
-        from matview_sync import parse_table_schema
-
-        schema = parse_table_schema(
-            "CREATE TABLE src (id INT PRIMARY KEY); CREATE TABLE later (id INT PRIMARY KEY);"
-            "CREATE TABLE base (id INT PRIMARY KEY);",
-            dialect=Dialect.MYSQL,
-        )
-
-        def lock_stmts(select_sql: str) -> List[str]:
-            plan = SimpleNamespace(
-                sub_plans=None, view_spec=SimpleNamespace(raw_select_sql=select_sql, referenced_tables=())
-            )
-            return _mysql_base_table_lock_stmts(plan, schemas=schema)
-
-        def lock(tbl: str) -> str:
-            return f"SELECT COUNT(*) FROM {tbl} FORCE INDEX (PRIMARY) LOCK IN SHARE MODE;"
-
-        # Case-only match with a physical table `src`: locked (the CTE `Src` does not shadow it on MySQL).
-        self.assertEqual(
-            lock_stmts("WITH Src AS (SELECT id FROM base) SELECT id FROM src"),
-            [lock("base"), lock("src")],
-        )
-        # Exact-case reference to the CTE: never locked as a table.
-        self.assertEqual(
-            lock_stmts("WITH Src AS (SELECT id FROM base) SELECT id FROM Src"),
-            [lock("base")],
-        )
-        # Forward sibling under WITH RECURSIVE: MySQL reads the physical table `later`.
-        self.assertEqual(
-            lock_stmts(
-                "WITH RECURSIVE first_cte AS (SELECT id FROM later), later AS (SELECT id FROM base) "
-                "SELECT id FROM first_cte"
-            ),
-            [lock("base"), lock("later")],
-        )
-        # A recursive self-reference and a later sibling's reference to an earlier one are CTEs.
-        self.assertEqual(
-            lock_stmts(
-                "WITH RECURSIVE r AS (SELECT id FROM base UNION ALL SELECT id FROM r), s AS (SELECT id FROM r) "
-                "SELECT id FROM s"
-            ),
-            [lock("base")],
-        )
-
     def test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects(self) -> None:
         """Tables are keyed by their exact (db, name): `other.xt` is not `xt`, and with
-        lower_case_table_names=0 `ca_x` and `CA_x` are two tables.  Internal objects are never locked."""
+        lower_case_table_names=0 `ca_x` and `CA_x` are two tables. The tables are the engine's
+        dependencies (registration on a server); matview's own referenced tables only for a plan
+        compiled without one, whose internal objects are never locked."""
         from types import SimpleNamespace
 
         from matview.logical_ir import ColumnDef, TableSchema
@@ -5835,49 +5729,28 @@ class TestMySqlRepairViewLockingOffline(unittest.TestCase):
 
         schemas = {n: tbl(n) for n in ("xt", "ca_x", "CA_x", "base")}
 
-        def lock_stmts(select_sql: str) -> List[str]:
+        def lock_stmts(*engine_tables: Tuple[str, str], **kw: Any) -> List[str]:
             plan = SimpleNamespace(
-                sub_plans=None, view_spec=SimpleNamespace(raw_select_sql=select_sql, referenced_tables=())
+                sub_plans=None,
+                view_spec=SimpleNamespace(
+                    engine_tables=tuple((db, name, "table") for db, name in engine_tables),
+                    referenced_tables=("ignored_when_the_engine_reports",),
+                ),
             )
-            return _mysql_base_table_lock_stmts(plan, schemas=schemas)
+            return _mysql_base_table_lock_stmts(plan, schemas=schemas, current_db="appdb", **kw)
 
         def lock(ref: str, pk: bool = True) -> str:
             return f"SELECT COUNT(*) FROM {ref}{' FORCE INDEX (PRIMARY)' if pk else ''} LOCK IN SHARE MODE;"
 
-        # Same table name in two databases: both locked; the qualified one gets the generic probe
-        # because the schema metadata describes only the current database.
-        self.assertEqual(
-            lock_stmts("SELECT a.id FROM xt a JOIN other.xt b ON a.id = b.id"),
-            [lock("xt"), lock("other.xt", pk=False)],
-        )
+        # Same table name in two databases: both locked; the other database's one gets the generic
+        # probe because the schema metadata describes only the current database.
+        self.assertEqual(lock_stmts(("appdb", "xt"), ("other", "xt")), [lock("xt"), lock("other.xt", pk=False)])
         # Names differing only in case are different tables on lower_case_table_names=0 servers.
-        self.assertEqual(
-            lock_stmts("SELECT a.id FROM ca_x a JOIN CA_x b ON a.id = b.id"),
-            [lock("CA_x"), lock("ca_x")],
-        )
-        # The same table referenced twice is locked once.
-        self.assertEqual(
-            lock_stmts("SELECT a.id FROM xt a JOIN xt b ON a.id = b.id"),
-            [lock("xt")],
-        )
-        # Internal objects (prefixed storage/aux tables) are never locked.
-        self.assertEqual(
-            lock_stmts("SELECT a.id FROM __matview_store_v a JOIN base b ON a.id = b.id"),
-            [lock("base")],
-        )
-        # A table qualified with the CURRENT database is the very same table as the bare name: one
-        # probe, with the primary-key scan (a generic scan of the smallest secondary index would
-        # not block a writer that touches only non-indexed columns).
-        def lock_stmts_db(select_sql: str, **kw: Any) -> List[str]:
-            plan = SimpleNamespace(
-                sub_plans=None, view_spec=SimpleNamespace(raw_select_sql=select_sql, referenced_tables=())
-            )
-            return _mysql_base_table_lock_stmts(plan, schemas=schemas, current_db="appdb", **kw)
-
-        self.assertEqual(
-            lock_stmts_db("SELECT a.id FROM appdb.xt a JOIN xt b ON a.id = b.id"),
-            [lock("appdb.xt")],
-        )
+        self.assertEqual(lock_stmts(("appdb", "ca_x"), ("appdb", "CA_x")), [lock("CA_x"), lock("ca_x")])
+        # A table of the current database is locked unqualified, with the primary-key scan (a generic
+        # scan of the smallest secondary index would not block a writer that touches only
+        # non-indexed columns).
+        self.assertEqual(lock_stmts(("appdb", "base")), [lock("base")])
         # A table of another database is described by the per-database lookup; unknown keys fall back to
         # the generic probe.
         looked_up: List[Tuple[str, str]] = []
@@ -5887,25 +5760,30 @@ class TestMySqlRepairViewLockingOffline(unittest.TestCase):
             return tbl(name) if db == "other" else None
 
         self.assertEqual(
-            lock_stmts_db(
-                "SELECT a.id FROM xt a JOIN other.xt b ON a.id = b.id JOIN third.zz c ON c.id = a.id",
-                foreign_schema=foreign,
-            ),
+            lock_stmts(("appdb", "xt"), ("other", "xt"), ("third", "zz"), foreign_schema=foreign),
             [lock("xt"), lock("other.xt"), lock("third.zz", pk=False)],
         )
         self.assertEqual(sorted(looked_up), [("other", "xt"), ("third", "zz")])
 
-        # The fallback path (no parsable SELECT) applies the same keying and filter.
+        # Without a server (an emulation): the referenced tables, keyed and filtered alike.
         plan_fb = SimpleNamespace(
             sub_plans=None,
             view_spec=SimpleNamespace(
-                raw_select_sql="",
+                engine_tables=(),
                 referenced_tables=("xt", "other.xt", "__matview_store_v", "`CA_x`", "ca_x"),
             ),
         )
         self.assertEqual(
             _mysql_base_table_lock_stmts(plan_fb, schemas=schemas),
             [lock("CA_x"), lock("ca_x"), lock("xt"), lock("other.xt", pk=False)],
+        )
+        # A table qualified with the CURRENT database is the very same table as the bare name: one
+        # probe, with the primary-key scan.
+        plan_self = SimpleNamespace(
+            sub_plans=None, view_spec=SimpleNamespace(engine_tables=(), referenced_tables=("appdb.xt", "xt"))
+        )
+        self.assertEqual(
+            _mysql_base_table_lock_stmts(plan_self, schemas=schemas, current_db="appdb"), [lock("appdb.xt")]
         )
 
     def test_mysql_minmax_and_bitwise_recompute_subqueries_emit_lock_in_share_mode(self) -> None:

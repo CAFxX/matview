@@ -297,7 +297,7 @@ class ViewSpec:
     # does not model, from the same catalog lookup.
     native_scalar_types: Tuple[Tuple[str, str], ...] = ()
     # (lower-case output column, the engine's type with collation) of every
-    # output column, bound on a live server (manager._with_bound_types);
+    # output column, bound on a live server (manager._with_bound_view);
     # empty offline and on SQLite.
     native_result_types: Tuple[Tuple[str, str], ...] = ()
     # (UPPER function name, why) of calls the engine could not classify as
@@ -312,13 +312,28 @@ class ViewSpec:
     # maintained by full refresh, since such a call returns zero or more rows
     # per input row.
     catalog_set_returning: Tuple[str, ...] = ()
+    # The engine's dependencies (matview.binding), set at registration on a
+    # live connection, empty offline: (schema, name, kind) of every base
+    # table a write to which can change the view, PostgreSQL partitions
+    # included (kind "partition"). The maintenance triggers go on exactly
+    # these tables.
+    engine_tables: Tuple[Tuple[str, str, str], ...] = ()
+    # Lower-case names of the base-table columns the engine reports the view
+    # reads (over all its tables); None: every column (the engine does not
+    # report them all, or offline).
+    engine_read_columns: Optional[Tuple[str, ...]] = None
+    # Why ``referenced_tables`` (matview's own reading of the definition)
+    # are not the engine's tables, None when they are: the view is then
+    # maintained by full refresh, with triggers on ``engine_tables``.
+    dependency_mismatch: Optional[str] = None
 
     def __post_init__(self) -> None:
         for name in (
             "joins", "referenced_tables", "select_items", "group_by_cols",
             "user_indexes", "additional_views", "referenced_plain_views",
             "native_aggregates", "native_scalar_types", "native_result_types",
-            "unclassified_functions", "catalog_set_returning",
+            "unclassified_functions", "catalog_set_returning", "engine_tables",
+            "engine_read_columns",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 
@@ -436,6 +451,10 @@ class MaterializedViewPlan:
     # matview.diagnostics.Diagnostic objects: the maintenance strategy chosen
     # where the fast exact algebraic maintenance does not apply.
     strategy_diagnostics: Sequence[Diagnostic] = ()
+    # The base tables the maintenance triggers go on, as the trigger DDL
+    # names them (relation SQL): compared with the engine's dependencies at
+    # registration (matview.binding).
+    trigger_sources: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -444,7 +463,7 @@ class MaterializedViewPlan:
             "auxiliary_table_names", "trigger_names", "function_names",
             "index_names", "user_indexes", "sub_plans", "full_populate_sqls",
             "incremental_populate_sqls", "recommended_base_indexes",
-            "strategy_diagnostics", "limitations",
+            "strategy_diagnostics", "limitations", "trigger_sources",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
         object.__setattr__(self, "base_index_recommendations", _deep_freeze(self.base_index_recommendations))
@@ -972,6 +991,9 @@ class CompileUsage:
     # PostgreSQL: some statement calls the view's canonical-key-text function
     # (`_pg_key_text_fn`), so the plan creates it.
     pg_key_text_fn: bool = False
+    # The base tables maintenance triggers were emitted on
+    # (`_emit_dialect_triggers_for_table`), in emission order.
+    trigger_tables: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

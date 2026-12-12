@@ -644,12 +644,44 @@ class DialectBaseMixin(MixinHost):
         from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
         return f"(SELECT {', '.join(items)}{from_dual}) AS {alias}"
 
+    def _engine_trigger_sources(self) -> Dict[str, str]:
+        """Key -> relation SQL of each table the engine reports the view names
+        (partitions are covered through their parent), when matview's own
+        reading of the definition names other tables
+        (``ViewSpec.dependency_mismatch``); empty otherwise. A key is
+        ``schema.name``: unique, and used only in generated object names."""
+        if not self.view.dependency_mismatch:
+            return {}
+        quote = "`" if self.dialect == Dialect.MYSQL else '"'
+
+        def q(ident: str) -> str:
+            return quote + ident.replace(quote, quote * 2) + quote
+
+        out: Dict[str, str] = {}
+        for schema, name, kind in self.view.engine_tables:
+            if kind == "partition":
+                continue
+            # SQLite: a trigger's table and the tables its body names are unqualified (main only).
+            out[f"{schema}.{name}"] = q(name) if self.dialect == Dialect.SQLITE else f"{q(schema)}.{q(name)}"
+        return out
+
+    def _trigger_sources(self) -> Tuple[str, ...]:
+        """The tables the maintenance triggers go on: the view's referenced
+        tables, or, when the engine reports others, the engine's (keys of
+        ``_engine_trigger_sources``, which ``_q_source`` resolves)."""
+        engine = self._engine_trigger_sources()
+        return tuple(engine) if engine else tuple(self.view.referenced_tables)
+
     def _q_source(self, table: str) -> str:
         """``table``, a base table the view reads, quoted for relation position
         (``FROM``/``JOIN``): on PostgreSQL schema-qualified with the schema it
         resolved in at registration, so generated code reads the table the view
         read whatever is created later in an earlier schema of the search_path
-        (see `name_binding`)."""
+        (see `name_binding`). A key of ``_engine_trigger_sources`` is the
+        engine's relation."""
+        engine = self._engine_trigger_sources().get(table)
+        if engine is not None:
+            return engine
         ts = self.schemas.get(table) or self._schemas_lower.get(table.lower())
         if self.dialect == Dialect.POSTGRES and ts is not None and ts.db_schema:
             return '"' + ts.db_schema.replace('"', '""') + '".' + self._q(table)
@@ -2161,6 +2193,7 @@ class DialectBaseMixin(MixinHost):
                 select_items=(),
                 native_scalar_types=self.view.native_scalar_types,
                 native_aggregates=self.view.native_aggregates,
+                engine_read_columns=self.view.engine_read_columns,
             )
             return self.with_ir(primary_schema=ts_primary, view=br_view)
 
@@ -7615,16 +7648,16 @@ class DialectBaseMixin(MixinHost):
         return None
 
     def _referenced_columns_for_table(self, table_name: str) -> List[str]:
+        """The columns of ``table_name`` an UPDATE of which can change the
+        view: those named like a column the engine reports read (of any
+        table the view reads: a superset), every column where the engine does
+        not report them all (or offline), and every column of a table read
+        with no column named (its updates are then skipped only when no
+        column changes)."""
         ts = self._schemas_lower.get(table_name.lower())
         if not ts:
             return []
-        try:
-            q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-            if q_ast.find(sqlglot_exp.Star):
-                return list(ts.columns.keys())
-            cols_in_ast = {c.name.lower() for c in q_ast.find_all(sqlglot_exp.Column)}
-            found = [c for c in ts.columns if c.lower() in cols_in_ast]
-            return found if found else list(ts.columns.keys())
-        except Exception:
-            return list(ts.columns.keys())
+        read = self.view.engine_read_columns
+        found = [c for c in ts.columns if read is not None and c.lower() in read]
+        return found if found else list(ts.columns.keys())
 
