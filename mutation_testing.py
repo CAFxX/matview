@@ -1896,6 +1896,40 @@ MUTANTS = (
         replacement="    if package is not None:\n        return None",
         target_test="test_binding.SQLiteDriverLibraryTests.test_private_database_is_opened_with_the_callers_driver",
     ),
+    Mutant(
+        name="sqlite-private-database-accepted-whatever-it-holds",
+        source_path="matview/binding/_sqlite.py",
+        original="        if _main_objects(conn) != session.fresh_objects:",
+        replacement="        if False:",
+        target_test=(
+            "test_binding.SQLiteDriverLibraryTests."
+            "test_a_private_database_with_other_objects_than_a_fresh_one_is_refused"
+        ),
+    ),
+    Mutant(
+        name="sqlite-drivers-own-objects-replayed-into-the-private-database",
+        source_path="matview/binding/_sqlite.py",
+        original="            tuple(stmt for stmt in session.schema_ddl if stmt not in driver_owned)",
+        replacement="            tuple(stmt for stmt in session.schema_ddl)",
+        target_test=(
+            "test_binding.SQLiteDriverLibraryTests."
+            "test_objects_every_fresh_connection_of_the_driver_has_are_not_foreign"
+        ),
+    ),
+    Mutant(
+        name="trigger-catalog-read-passes-a-list-of-parameters",
+        source_path="matview/binding/__init__.py",
+        original="                        tuple(names + names))  # a tuple: libSQL rejects any other sequence",
+        replacement="                        names + names)",
+        target_test="test_binding.TupleOnlyParametersTests.test_catalog_reads_pass_tuples",
+    ),
+    Mutant(
+        name="mariadb-history-read-not-flagged",
+        source_path="matview/binding/_text_deps.py",
+        original="    return any(tok.token_type == TokenType.FOR and nxt.text.upper() == \"SYSTEM_TIME\" for tok, nxt in zip(tokens, tokens[1:]))",
+        replacement="    return False",
+        target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
+    ),
 )
 
 

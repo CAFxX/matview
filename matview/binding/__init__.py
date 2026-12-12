@@ -94,6 +94,7 @@ class BindFailure(str, enum.Enum):
     CATALOG_INCOMPLETE = "catalog_incomplete"  # the engine did not report something required
     UNSTORABLE_TYPE = "unstorable_type"  # an output column has a type no table column can have
     CLEANUP_FAILED = "cleanup_failed"  # the bind object could not be dropped
+    UNSUPPORTED_READ = "unsupported_read"  # the definition reads rows that matview cannot maintain
 
 
 _REMEDIES = {
@@ -119,6 +120,10 @@ _REMEDIES = {
     BindFailure.CATALOG_INCOMPLETE: "grant the registering role read access to the catalog of the view's sources",
     BindFailure.UNSTORABLE_TYPE: "cast the column to a type a table can store",
     BindFailure.CLEANUP_FAILED: "drop the named bind view by hand, then retry",
+    BindFailure.UNSUPPORTED_READ: (
+        "read the table's current rows (drop the FOR SYSTEM_TIME clause); a view over its history cannot be "
+        "maintained by writes to the table"
+    ),
 }
 
 
@@ -297,6 +302,10 @@ class RegistrationSession:
     # ``collation_list``), replayed as stubs where the private database
     # lacks them.
     attached: FrozenSet[str] = frozenset()
+    # SQLite: (type, name, sql) of the objects a new private database of the
+    # caller's driver already has. The bind accepts exactly these and does
+    # not replay them (the caller's schema has them too).
+    fresh_objects: FrozenSet[Tuple[str, str, Optional[str]]] = frozenset()
     functions: FrozenSet[Tuple[str, str, int, int]] = frozenset()
     collations: FrozenSet[str] = frozenset()
 
@@ -470,7 +479,7 @@ def trigger_relations(
             marks = ", ".join("?" for _ in names)
             cur.execute(f"SELECT 'main', tbl_name FROM main.sqlite_schema WHERE type = 'trigger' AND name IN ({marks}) "
                         f"UNION SELECT 'temp', tbl_name FROM temp.sqlite_schema WHERE type = 'trigger' AND name IN ({marks})",
-                        names + names)
+                        tuple(names + names))  # a tuple: libSQL rejects any other sequence
         elif engine == "postgres":
             assert function_schema is not None, "PostgreSQL trigger names are unique per table only"
             cur.execute("SELECT n.nspname, c.relname FROM pg_catalog.pg_trigger t "

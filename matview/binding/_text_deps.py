@@ -171,3 +171,14 @@ def quoted_calls(text: str, dialect: str) -> Optional[Set[Tuple[Optional[str], s
             qualified = i >= 2 and tokens[i - 1].token_type == TokenType.DOT
             calls.add((tokens[i - 2].text if qualified else None, name.text))
     return calls
+
+
+def reads_history(text: str, dialect: str) -> bool:
+    """Whether ``text`` reads a table at a point or range of its history
+    (MariaDB ``FOR SYSTEM_TIME ...``), from tokens: MariaDB prints
+    ``AS OF TIMESTAMP TIMESTAMP'...'``, which sqlglot cannot parse."""
+    try:
+        tokens = SqlglotDialect.get_or_raise(dialect).tokenize(text)
+    except Exception:  # unlexable text: qualified_reads cannot read it either, and reports it incomplete
+        return False
+    return any(tok.token_type == TokenType.FOR and nxt.text.upper() == "SYSTEM_TIME" for tok, nxt in zip(tokens, tokens[1:]))
