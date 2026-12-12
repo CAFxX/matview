@@ -460,6 +460,10 @@ def _walk(
         if depth > _MAX_VIEW_DEPTH:
             complete = relations_complete = False
             continue
+        if _text_deps.reads_history(text, "mysql"):
+            return CannotBind(BindFailure.UNSUPPORTED_READ,
+                              "the view reads a system-versioned table's history (FOR SYSTEM_TIME): its rows are not "
+                              "the table's current rows, and an UPDATE or DELETE adds history the view would show")
         found = _text_deps.qualified_reads(text, "mysql", schema)
         if found is None:
             if session.engine == "mariadb":

@@ -12,7 +12,11 @@ over-approximated from the tokens (``_text_deps.join_column_names``).
 
 The private database is opened with the caller's own driver module
 (``_common.owned_connector``): the same SQLite library, so the bind is the
-caller's (a library of another version is ``CONNECTION_MISMATCH``). A driver
+caller's (a library of another version is ``CONNECTION_MISMATCH``). The
+database must hold exactly the objects a new one of that driver has (sqlean
+with its extensions enabled opens every database with a ``sqlean_define``
+table, which is neither foreign nor replayed), else ``CONNECTION_MISMATCH``:
+the schema is never replayed into a database that is not private. A driver
 without an authorizer (libSQL) reports the tables the prepared program opens,
 not columns or function calls, and cannot be given function stubs.
 
@@ -30,7 +34,7 @@ table it reads through a connection of its own is not reported (caveat).
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from matview.binding import (
     BindFailure,
@@ -77,6 +81,24 @@ def _rows(conn: Any, query: str, params: Tuple[Any, ...] = ()) -> List[Tuple[Any
         cur.close()
 
 
+def _main_objects(conn: Any) -> FrozenSet[Tuple[str, str, Optional[str]]]:
+    """(type, name, sql) of every object in the main database of ``conn``."""
+    return frozenset((str(t), str(n), None if q is None else str(q)) for t, n, q in _rows(
+        conn, "SELECT type, name, sql FROM main.sqlite_schema"))
+
+
+def _fresh_objects(conn: Any) -> FrozenSet[Tuple[str, str, Optional[str]]]:
+    """The objects a new private database opened with the driver of ``conn``
+    already has (sqlean with its extensions enabled opens every database with a
+    ``sqlean_define`` table), read from a database opened just for this."""
+    opener = _common.owned_connector(conn) or private_connector
+    fresh = opener()
+    try:
+        return _main_objects(fresh)
+    finally:
+        _common.close_quietly(fresh)
+
+
 def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -99,6 +121,7 @@ def capture_session(conn: Any, engine: str, owned_transaction: bool = False) -> 
             )
         except Exception:  # a build without PRAGMA function_list: bind stubs each function the view calls
             functions = frozenset()
+        fresh = _fresh_objects(conn)
         collations = frozenset(str(r[1]) for r in _rows(conn, "PRAGMA collation_list")
                                if str(r[1]).lower() not in _BUILTIN_COLLATIONS)
         try:
@@ -128,6 +151,7 @@ def capture_session(conn: Any, engine: str, owned_transaction: bool = False) -> 
         attached=attached,
         functions=functions,
         collations=collations,
+        fresh_objects=fresh,
     )
 
 
@@ -184,11 +208,19 @@ def bind(conn: Any, session: RegistrationSession, body: str) -> Union[BoundView,
                 f"the owned connection runs SQLite {version}, the caller {session.server_version}: pass a connect() "
                 "that uses the caller's SQLite library",
             )
-        if _rows(conn, "SELECT count(*) FROM main.sqlite_schema")[0][0]:
+        # Isolation: the schema is replayed only into a database that has exactly what a new one of the
+        # driver has, so never into a database of the caller's (or anyone's) own.
+        if _main_objects(conn) != session.fresh_objects:
             return CannotBind(BindFailure.CONNECTION_MISMATCH,
-                              "the owned SQLite connection must open an empty private database")
+                              "the owned SQLite connection must open a new private database "
+                              "(one with only the objects a new database of the caller's driver has)")
         tags = _stub_application_state(conn, session)
-        replayed = _replay_schema(conn, session.schema_ddl + tuple(_as_temporary(s) for s in session.temp_schema_ddl))
+        driver_owned = {sql for _type, _name, sql in session.fresh_objects if sql is not None}
+        replayed = _replay_schema(
+            conn,
+            tuple(stmt for stmt in session.schema_ddl if stmt not in driver_owned)
+            + tuple(_as_temporary(s) for s in session.temp_schema_ddl),
+        )
         if replayed is not None:
             return replayed
         name = _common.bind_object_name()

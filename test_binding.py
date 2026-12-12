@@ -1485,8 +1485,10 @@ class SQLiteDriverLibraryTests(unittest.TestCase):
     SCHEMA = ("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)", "CREATE VIEW vt AS SELECT a, b FROM t")
 
     @staticmethod
-    def _version_pinned_driver() -> Any:
-        """A ``pysqlite3``-named stand-in over sqlite3 whose library reports another version."""
+    def _stand_in_driver(version: Optional[str] = None, fresh_ddl: Tuple[str, ...] = ()) -> Any:
+        """A ``pysqlite3``-named stand-in over sqlite3 whose library reports ``version`` when given and
+        whose every new connection starts with the objects ``fresh_ddl`` creates (as sqlean's
+        ``define`` extension does)."""
         import types
 
         class Connection(sqlite3.Connection):
@@ -1496,22 +1498,25 @@ class SQLiteDriverLibraryTests(unittest.TestCase):
 
         def connect(database: str, isolation_level: Optional[str] = None) -> Any:
             conn = sqlite3.connect(database, isolation_level=isolation_level, factory=Connection)
-            conn.create_function("sqlite_version", 0, lambda: "9.9.9")
+            if version is not None:
+                conn.create_function("sqlite_version", 0, lambda: version)
+            for stmt in fresh_ddl:
+                conn.execute(stmt)
             return conn
 
         module = types.ModuleType("pysqlite3")
         setattr(module, "connect", connect)
         return module
 
-    def _bind(self, raw: Any, select: str = "SELECT a, b FROM vt") -> Any:
-        for stmt in self.SCHEMA:
+    def _bind(self, raw: Any, select: str = "SELECT a, b FROM vt", create_schema: bool = True) -> Any:
+        for stmt in self.SCHEMA if create_schema else ():
             raw.cursor().execute(stmt)
         session = binding.capture_session(raw)
         assert isinstance(session, RegistrationSession), session
         return binding.bind_view(session, select, binding.owned_connector(raw))
 
     def test_private_database_is_opened_with_the_callers_driver(self) -> None:
-        module = self._version_pinned_driver()
+        module = self._stand_in_driver(version="9.9.9")
         with mock.patch.dict(sys.modules, {"pysqlite3": module}):
             raw = getattr(module, "connect")(":memory:", isolation_level=None)
             bound = self._bind(raw)
@@ -1521,6 +1526,82 @@ class SQLiteDriverLibraryTests(unittest.TestCase):
             stdlib = binding.bind_view(session, "SELECT a, b FROM vt")
         self.assertIsInstance(stdlib, CannotBind)
         self.assertEqual(cast(CannotBind, stdlib).reason, BindFailure.CONNECTION_MISMATCH)
+        self.assertIsInstance(bound, BoundView, bound)
+        self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("main", "t")}))
+
+    FRESH = ("CREATE TABLE drv_define(name TEXT PRIMARY KEY, body TEXT)", "CREATE VIEW drv_v AS SELECT name FROM drv_define")
+
+    def _caller(self, module: Any) -> Any:
+        raw = getattr(module, "connect")(":memory:", isolation_level=None)
+        for stmt in self.SCHEMA:
+            raw.execute(stmt)
+        return raw
+
+    def test_objects_every_fresh_connection_of_the_driver_has_are_not_foreign(self) -> None:
+        """sqlean with its extensions enabled opens every database with a ``sqlean_define`` table: it
+        is the driver's own, not a foreign object, and is not replayed into the private database."""
+        module = self._stand_in_driver(fresh_ddl=self.FRESH)
+        with mock.patch.dict(sys.modules, {"pysqlite3": module}):
+            raw = self._caller(module)
+            self.assertEqual({r[0] for r in raw.execute("SELECT name FROM sqlite_schema")},
+                             {"drv_define", "sqlite_autoindex_drv_define_1", "drv_v", "t", "vt"})
+            bound = self._bind(raw, create_schema=False)
+            self.assertIsInstance(bound, BoundView, bound)
+            self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("main", "t")}))
+            # A view over the driver's own table binds too: the table is there, once.
+            over_driver = self._bind(raw, "SELECT name FROM drv_v", create_schema=False)
+            self.assertIsInstance(over_driver, BoundView, over_driver)
+            self.assertEqual(cast(BoundView, over_driver).base_tables, frozenset({("main", "drv_define")}))
+
+    def test_a_private_database_with_other_objects_than_a_fresh_one_is_refused(self) -> None:
+        """The isolation guarantee: only what a fresh connection of the driver has is accepted, so the
+        schema is never replayed into a database of the caller's (or anyone's) own."""
+        module = self._stand_in_driver(fresh_ddl=self.FRESH)
+        foreign = (
+            ("an extra table", "CREATE TABLE foreign_t(x)"),
+            ("a trigger", "CREATE TRIGGER foreign_trg AFTER INSERT ON drv_define BEGIN SELECT 1; END"),
+            ("the driver's table redefined", None),
+        )
+        with mock.patch.dict(sys.modules, {"pysqlite3": module}):
+            raw = self._caller(module)
+            session = binding.capture_session(raw)
+            assert isinstance(session, RegistrationSession), session
+            for label, ddl in foreign:
+                def connect(ddl: Optional[str] = ddl) -> Any:
+                    conn = getattr(module, "connect")(":memory:", isolation_level=None)
+                    if ddl is None:
+                        conn.execute("DROP VIEW drv_v")
+                        conn.execute("DROP TABLE drv_define")
+                        conn.execute("CREATE TABLE drv_define(name TEXT PRIMARY KEY, body TEXT, extra)")
+                        conn.execute("CREATE VIEW drv_v AS SELECT name FROM drv_define")
+                    else:
+                        conn.execute(ddl)
+                    return conn
+
+                with self.subTest(label):
+                    refused = binding.bind_view(session, "SELECT a, b FROM vt", connect)
+                    self.assertIsInstance(refused, CannotBind)
+                    self.assertEqual(cast(CannotBind, refused).reason, BindFailure.CONNECTION_MISMATCH)
+        # The stdlib driver: a populated database is refused as before.
+        plain = sqlite3.connect(":memory:", isolation_level=None)
+        plain.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")
+        plain_session = binding.capture_session(plain)
+        assert isinstance(plain_session, RegistrationSession), plain_session
+        refused = binding.bind_view(plain_session, "SELECT a, b FROM t", lambda: plain)
+        self.assertEqual(cast(CannotBind, refused).reason, BindFailure.CONNECTION_MISMATCH)
+
+    def test_sqlean_with_extensions_enabled_binds(self) -> None:
+        try:
+            import sqlean  # type: ignore
+        except ImportError:
+            self.skipTest("sqlean is not installed")
+        sqlean.extensions.enable_all()
+        raw = sqlean.connect(":memory:", isolation_level=None)
+        try:
+            self.assertIn("sqlean_define", {r[0] for r in raw.execute("SELECT name FROM sqlite_schema")})
+            bound = self._bind(raw)
+        finally:
+            raw.close()
         self.assertIsInstance(bound, BoundView, bound)
         self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("main", "t")}))
 
@@ -1543,6 +1624,54 @@ class SQLiteDriverLibraryTests(unittest.TestCase):
                 self.assertIsInstance(bound, BoundView, bound)
                 self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("main", "t")}))
                 self.assertEqual(cast(BoundView, bound).output_names, ("a", "b"))
+
+
+class _TupleOnlyCursor:
+    """A cursor that, like libSQL's, accepts query parameters only as a tuple."""
+
+    def __init__(self, cursor: sqlite3.Cursor) -> None:
+        self._cursor = cursor
+
+    def execute(self, sql: str, parameters: Any = ()) -> "_TupleOnlyCursor":
+        if not isinstance(parameters, tuple):
+            raise TypeError(f"argument 'parameters': {type(parameters).__name__!r} object cannot be converted to 'PyTuple'")
+        self._cursor.execute(sql, parameters)
+        return self
+
+    def fetchall(self) -> List[Tuple[Any, ...]]:
+        return self._cursor.fetchall()
+
+    def close(self) -> None:
+        self._cursor.close()
+
+
+class _TupleOnlyConnection:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def cursor(self) -> _TupleOnlyCursor:
+        return _TupleOnlyCursor(self._conn.cursor())
+
+
+class TupleOnlyParametersTests(unittest.TestCase):
+    """libSQL rejects a list of query parameters with a TypeError: every parameter sequence the
+    binder passes to the driver is a tuple."""
+
+    def test_catalog_reads_pass_tuples(self) -> None:
+        raw = sqlite3.connect(":memory:", isolation_level=None)
+        raw.execute("CREATE TABLE t(a)")
+        raw.execute("CREATE TRIGGER trg_a AFTER INSERT ON t BEGIN SELECT 1; END")
+        raw.execute("CREATE TRIGGER trg_b AFTER DELETE ON t BEGIN SELECT 1; END")
+        conn = _TupleOnlyConnection(raw)
+        try:
+            found = binding.trigger_relations(conn, "sqlite", ["trg_b", "trg_a", "trg_a"])
+            none = binding.trigger_relations(conn, "sqlite", ["trg_none"])
+            resolved = binding.resolve_relations(conn, "sqlite", ["T", "missing"])
+        except TypeError as exc:
+            self.fail(f"the driver rejected the parameters: {exc}")
+        self.assertEqual(found, frozenset({("main", "t")}))
+        self.assertEqual(none, frozenset())
+        self.assertEqual(resolved, (("main", "t"), None))
 
 
 class ShadowComparisonTests(unittest.TestCase):

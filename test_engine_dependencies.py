@@ -562,6 +562,67 @@ class EngineDependencyTests(unittest.TestCase):
                     "DELETE FROM m3_sv WHERE id = 2",
                 )
 
+    def test_text_reading_flags_history_reads(self) -> None:
+        """MariaDB canonical text of a read of a system-versioned table's history (it prints
+        ``TIMESTAMP TIMESTAMP'...'``, which sqlglot cannot parse: tokens decide)."""
+        from matview.binding import _text_deps
+
+        head = "select `p`.`t`.`g` AS `g` from `p`.`t`"
+        for clause, history in (
+            ("", False),
+            (" FOR SYSTEM_TIME ALL", True),
+            (" FOR SYSTEM_TIME AS OF TIMESTAMP TIMESTAMP'2020-01-01 00:00:00'", True),
+            (" FOR SYSTEM_TIME FROM TIMESTAMP TIMESTAMP'2020-01-01 00:00:00' TO TIMESTAMP TIMESTAMP'2021-01-01 00:00:00'", True),
+            (" WHERE `p`.`t`.`g` = 'for system_time'", False),
+        ):
+            with self.subTest(clause=clause):
+                self.assertEqual(_text_deps.reads_history(head + clause, "mysql"), history)
+
+    def test_a_read_of_system_versioned_history_is_refused_with_a_remedy(self) -> None:
+        """MariaDB ``FOR SYSTEM_TIME``: an UPDATE or DELETE of the table adds a row to its history, so
+        a view over the history changes in a way no trigger on the table's current rows maintains
+        (the live view was the oracle: the materialized view diverged after the first UPDATE).
+        The remedy, reading the current rows, registers and stays exact."""
+        for e in ENGINES:
+            if e.engine != "mariadb":
+                continue
+            setup = [
+                "CREATE TABLE m3_sv (id INT PRIMARY KEY, g INT, "
+                "row_start TIMESTAMP(6) GENERATED ALWAYS AS ROW START, row_end TIMESTAMP(6) GENERATED ALWAYS AS ROW END, "
+                "PERIOD FOR SYSTEM_TIME(row_start, row_end)) WITH SYSTEM VERSIONING",
+                "INSERT INTO m3_sv (id, g) VALUES (1, 1), (2, 1)",
+            ]
+            teardown = ["DROP VIEW IF EXISTS m3_pv", "DROP TABLE IF EXISTS m3_sv"]
+            history_reads = (
+                "SELECT id, g FROM m3_sv FOR SYSTEM_TIME ALL",
+                "SELECT g, COUNT(*) AS n FROM m3_sv FOR SYSTEM_TIME ALL GROUP BY g",
+                "SELECT id, g FROM m3_sv FOR SYSTEM_TIME ALL WHERE row_end < '2038-01-01 00:00:00'",
+                "SELECT id, g FROM m3_sv FOR SYSTEM_TIME AS OF TIMESTAMP '2000-01-01 00:00:00'",
+            )
+            for select in history_reads:
+                with self.subTest(engine=e.label, select=select):
+                    s = self.scenario(e, setup, select, teardown)
+                    with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+                        s.register()
+                    message = str(raised.exception)
+                    self.assertIn("FOR SYSTEM_TIME", message)
+                    self.assertIn("Remedy: read the table's current rows", message)
+                    s.commit()
+                    # Nothing of the refused registration is left behind.
+                    self.assertEqual(_rows(s.conn, "SHOW TABLES LIKE 'm3_mv%'"), [])
+            # Through a plain view over the history: the same refusal.
+            s = self.scenario(e, [*setup, "CREATE VIEW m3_pv AS SELECT id, g FROM m3_sv FOR SYSTEM_TIME ALL"],
+                              "SELECT g, COUNT(*) AS n FROM m3_pv GROUP BY g", teardown)
+            with self.assertRaises(UnsupportedMaterializedViewError):
+                s.register()
+            # The remedy.
+            with self.subTest(engine=e.label, select="current rows"):
+                s = self.scenario(e, setup, "SELECT g, COUNT(*) AS n FROM m3_sv GROUP BY g", teardown)
+                s.register()
+                s.assert_exact("registration")
+                s.write("UPDATE m3_sv SET g = 2 WHERE id = 1", "DELETE FROM m3_sv WHERE id = 2",
+                        "INSERT INTO m3_sv (id, g) VALUES (3, 3)")
+
     def test_installed_triggers_must_equal_the_engine_dependencies(self) -> None:
         """The postcondition: a trigger set that differs from the engine's
         dependencies fails the registration, and nothing is registered."""

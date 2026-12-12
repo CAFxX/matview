@@ -793,5 +793,81 @@ class NativeMysqlOwnershipTests(unittest.TestCase):
         )
 
 
+class InstalledSqliteDriverRegistrationTests(unittest.TestCase):
+    """Registration on the raw connection of every installed SQLite driver (stdlib, APSW, SQLCipher,
+    sqlean with its extensions enabled, libSQL): the binder runs on that driver's own library, and the
+    view stays equal to the live view (the oracle, a plain view over the same tables) through
+    INSERT, UPDATE and DELETE. The suites that wrap a driver in an adapter never hand the manager the
+    driver's own connection."""
+
+    SETUP = (
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER, w INTEGER)",
+        "INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, NULL, 40)",
+        "INSERT INTO u VALUES (1, 1, 5), (2, 2, 7)",
+    )
+    SHAPES = (
+        "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g",
+        "SELECT id, v FROM t WHERE v > 15",
+        "SELECT t.g AS g, COUNT(*) AS n, SUM(u.w) AS w FROM t JOIN u ON u.g = t.g GROUP BY t.g",
+        "SELECT g, MIN(v) AS lo, MAX(v) AS hi FROM t GROUP BY g",
+        "SELECT COUNT(*) AS n, SUM(v) AS s FROM t",
+    )
+    DML = (
+        "INSERT INTO t VALUES (5, 2, 50), (6, 3, 60)",
+        "UPDATE t SET v = v + 1, g = 1 WHERE id IN (3, 5)",
+        "UPDATE u SET g = 3, w = 9 WHERE id = 2",
+        "DELETE FROM t WHERE g = 1",
+        "DELETE FROM t",
+    )
+    DRIVERS = ("sqlite3", "apsw", "sqlcipher3", "libsql_experimental", "sqlean")
+
+    @staticmethod
+    def _connect(name: str) -> Any:
+        import importlib
+
+        module = importlib.import_module(name)
+        if name == "sqlean":
+            module.extensions.enable_all()  # every new database then has a sqlean_define table
+        if name == "apsw":
+            return module.Connection(":memory:")
+        return module.connect(":memory:", isolation_level=None)
+
+    @staticmethod
+    def _rows(conn: Any, sql: str) -> List[str]:
+        cur = conn.cursor()
+        try:
+            cur.execute(sql)
+            return sorted(repr(tuple(r)) for r in cur.fetchall())
+        finally:
+            cur.close()
+
+    def test_every_view_shape_is_exact_through_dml_on_each_driver(self) -> None:
+        tested = []
+        for name in self.DRIVERS:
+            try:
+                conn = self._connect(name)
+            except ImportError:
+                continue
+            tested.append(name)
+            self.addCleanup(conn.close)
+            with self.subTest(driver=name):
+                for stmt in self.SETUP:
+                    conn.cursor().execute(stmt)
+                manager = MaterializedViewManager(conn)
+                for i, select in enumerate(self.SHAPES):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        manager.register_view(f"CREATE VIEW mv{i} AS {select}", accept_limitations=SQLITE_ACCEPT)
+                    conn.cursor().execute(f"CREATE VIEW live{i} AS {select}")
+                for stmt in ("", *self.DML):
+                    if stmt:
+                        conn.cursor().execute(stmt)
+                    for i, select in enumerate(self.SHAPES):
+                        self.assertEqual(self._rows(conn, f"SELECT * FROM mv{i}"), self._rows(conn, f"SELECT * FROM live{i}"),
+                                         f"{name}: {select!r} after {stmt or 'registration'!r}")
+        self.assertTrue(tested, "no SQLite driver could be imported")
+
+
 if __name__ == "__main__":
     unittest.main()
