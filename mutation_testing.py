@@ -521,20 +521,20 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="mysql-lock-planner-skips-looser-cte-name-with-physical-table",
+        name="mysql-lock-planner-locks-another-databases-table-unqualified",
         source_path="matview/manager.py",
-        original="                    if _is_postgres_cte_in_scope(tbl_node, mysql_strict=True):\n                        continue",
-        replacement="                    if _is_postgres_cte_in_scope(tbl_node, case_insensitive=True):\n                        continue",
+        original='                db_key = "" if current_db is None or schema == current_db else schema',
+        replacement='                db_key = ""',
         target_test=(
             "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
-            "test_mysql_lock_planner_locks_a_table_that_is_only_a_cte_under_looser_server_rules"
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
         ),
     ),
     Mutant(
         name="mysql-lock-planner-dedup-drops-db-qualifier",
         source_path="matview/manager.py",
-        original='                    key = (db_key, this_part.name)',
-        replacement='                    key = ("", this_part.name)',
+        original="                targets_by_key.setdefault((db_key, name), (name, q_ref))",
+        replacement='                targets_by_key.setdefault(("", name), (name, q_ref))',
         target_test=(
             "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
             "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
@@ -543,8 +543,8 @@ MUTANTS = (
     Mutant(
         name="mysql-lock-planner-dedup-casefolds-table-name",
         source_path="matview/manager.py",
-        original='                    key = (db_key, this_part.name)',
-        replacement='                    key = (db_key, this_part.name.lower())',
+        original="                targets_by_key.setdefault((db_key, name), (name, q_ref))",
+        replacement="                targets_by_key.setdefault((db_key, name.lower()), (name, q_ref))",
         target_test=(
             "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
             "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
@@ -553,8 +553,8 @@ MUTANTS = (
     Mutant(
         name="mysql-lock-planner-locks-internal-objects",
         source_path="matview/manager.py",
-        original='                    if leaf_low.startswith(internal_prefixes):\n                        continue',
-        replacement='                    if False and leaf_low.startswith(internal_prefixes):\n                        continue',
+        original="            if leaf.lower().startswith(internal_prefixes):\n                continue",
+        replacement="            if False and leaf.lower().startswith(internal_prefixes):\n                continue",
         target_test=(
             "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
             "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
@@ -563,8 +563,8 @@ MUTANTS = (
     Mutant(
         name="mysql-lock-planner-self-qualified-table-not-merged",
         source_path="matview/manager.py",
-        original='                    if current_db is not None and db_key == current_db:',
-        replacement='                    if False and current_db is not None and db_key == current_db:',
+        original='            if current_db is not None and db_key == current_db:',
+        replacement='            if False and current_db is not None and db_key == current_db:',
         target_test=(
             "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
             "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
@@ -1847,6 +1847,36 @@ MUTANTS = (
         target_test=(
             "test_generated_code_environment.TestSqliteScalarMinMax."
             "test_multi_arg_scalar_min_max_live_sqlite_matches_view"
+        ),
+    ),
+    Mutant(
+        name="engine-read-column-of-a-join-not-watched",
+        source_path="matview/dialects/base.py",
+        original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",
+        replacement="        found = [c for c in ts.columns if read is not None and c.lower() in read][1:]",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_using_and_natural_join_columns_are_watched"
+        ),
+    ),
+    Mutant(
+        name="reader-view-reads-not-recognised",
+        source_path="matview/manager.py",
+        original="    if not plan.reader_view_ddl:\n        return set()",
+        replacement="    if True:\n        return set()",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_a_table_read_only_when_the_view_is_queried_needs_no_trigger"
+        ),
+    ),
+    Mutant(
+        name="trigger-relations-postcondition-skipped",
+        source_path="matview/manager.py",
+        original="            if missing := expected - installed:",
+        replacement="            if missing := set():",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_installed_triggers_must_equal_the_engine_dependencies"
         ),
     ),
 )

@@ -1317,7 +1317,10 @@ class BackfillWatermarkCodegenTests(unittest.TestCase):
                 guard_expr = m_guard.group(1)
                 self.assertIn(old_tok, guard_expr)
                 self.assertIn(new_tok, guard_expr)
-                self.assertNotIn("OLD.note", guard_expr)
+                # Generated without a server, no engine reports the columns read:
+                # every column is watched (test_engine_dependencies narrows natively).
+                if "note" in ddl:
+                    self.assertIn("OLD.note", guard_expr)
 
     def test_aliased_projection_get_populate_statements_postgres_and_mysql(self) -> None:
         """Aliased projection incremental populate SQL on PostgreSQL and MySQL must

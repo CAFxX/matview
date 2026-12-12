@@ -808,6 +808,7 @@ class DialectEmitMixin(MixinHost):
         the plan from the base tables; it replaces the ``AFTER DELETE`` and
         ``AFTER UPDATE`` bodies of a cascade-parent source (see
         ``_sqlite_fk_cascade_rebuild_supported``) and is required for one."""
+        self.compile_usage.trigger_tables.append(base_t)
         if self.dialect == Dialect.POSTGRES:
             # Statement-level transition-table triggers are the only
             # PostgreSQL mechanism (matview/dialects/pg_statement.py); every

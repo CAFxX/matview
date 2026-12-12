@@ -11,8 +11,11 @@ Output types and collations come from ``information_schema.COLUMNS``; the
 canonical text from ``information_schema.VIEWS``; relations from
 ``VIEW_TABLE_USAGE`` (MySQL 8.0.13+) or the canonical text (MariaDB, which
 lacks it); column reads from the canonical text, which qualifies every column.
-Stored functions (``VIEW_ROUTINE_USAGE``, on MariaDB the canonical text) mark
-the dependencies incomplete: what their bodies read is not listed.
+Stored functions (``VIEW_ROUTINE_USAGE``, on MariaDB the canonical text) that
+may read tables (``SQL_DATA_ACCESS`` ``READS SQL DATA`` or ``MODIFIES SQL
+DATA``, or not listed) mark the relations incomplete: what their bodies read
+is not listed. A function declared ``NO SQL`` or ``CONTAINS SQL`` reads no
+table by its declaration, which the server does not enforce.
 """
 
 from __future__ import annotations
@@ -54,7 +57,15 @@ _TIMEOUT_ERRORS = {1205, 1213, 3024, 1969}
 _SESSION_ERRORS = {1352}
 
 _CLIENT_MULTI_STATEMENTS = 1 << 16
-_CAVEAT_FUNCTIONS = "a stored function is called: relations its body reads are not listed"
+_CAVEAT_FUNCTIONS = "a stored function that may read tables is called: relations its body reads are not listed"
+_CAVEAT_UNRESOLVED = "the canonical text names relations that could not all be resolved"
+REMEDIES = {
+    _CAVEAT_FUNCTIONS: (
+        "declare the function NO SQL or CONTAINS SQL if its body reads no table, or read the tables in the view "
+        "itself (a join or subquery) instead of in the function"
+    ),
+    _CAVEAT_UNRESOLVED: "grant SHOW VIEW and SELECT on the relations the view reads",
+}
 _CAVEAT_TEMP_TABLES = (
     "temporary tables of the registering session are not listed by this engine: one that shadows a dependency "
     "is not detected"
@@ -381,11 +392,13 @@ def _read_back(
     walked = _walk(cur, session, view_name, canonical)
     if isinstance(walked, CannotBind):
         return walked
-    relations, reads, complete, quoted = walked
+    relations, reads, walk_complete, complete, quoted = walked
     views = [(schema, view_name)] + [(r.schema, r.name) for r in relations if r.kind == "view"]
     functions = quoted if session.engine == "mariadb" else _functions(cur, session, views)
-    relations_complete = not functions
-    caveats = leftovers + (() if relations_complete else (_CAVEAT_FUNCTIONS,))
+    gaps = ((() if walk_complete else (_CAVEAT_UNRESOLVED,))
+            + ((_CAVEAT_FUNCTIONS,) if _may_read_tables(cur, functions) else ()))
+    relations_complete = not gaps
+    caveats = leftovers + gaps
     if session.temp_relations is None:
         caveats += (_CAVEAT_TEMP_TABLES,)
     else:
@@ -428,22 +441,24 @@ def _kinds(cur: Any, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
 
 def _walk(
     cur: Any, session: RegistrationSession, view_name: str, canonical: str
-) -> Union[Tuple[Tuple[RelationRef, ...], Tuple[ColumnRead, ...], bool, Tuple[FunctionRef, ...]], CannotBind]:
-    """Relations and base-column reads, following nested views (whose base
-    reads are attributed wholesale, as on PostgreSQL), and on MariaDB the
-    stored functions those texts call."""
+) -> Union[Tuple[Tuple[RelationRef, ...], Tuple[ColumnRead, ...], bool, bool, Tuple[FunctionRef, ...]], CannotBind]:
+    """Relations, base-column reads, whether every relation was resolved and
+    whether every column read was, following nested views (whose base reads
+    are attributed wholesale, as on PostgreSQL), and on MariaDB the stored
+    functions those texts call."""
     assert session.default_schema is not None
     relations: Set[RelationRef] = set()
     reads: Set[ColumnRead] = set()
     calls: Set[FunctionRef] = set()
     complete = True
+    relations_complete = True
     seen: Set[Tuple[str, str]] = {(session.default_schema, view_name)}
     pending: List[Tuple[str, str, int]] = [(session.default_schema, canonical, 0)]
     usage: Set[Tuple[str, str]] = set()
     while pending:
         schema, text, depth = pending.pop()
         if depth > _MAX_VIEW_DEPTH:
-            complete = False
+            complete = relations_complete = False
             continue
         found = _text_deps.qualified_reads(text, "mysql", schema)
         if found is None:
@@ -451,6 +466,7 @@ def _walk(
                 return CannotBind(BindFailure.CATALOG_INCOMPLETE,
                                   "MariaDB reports no view dependencies and the canonical text could not be parsed")
             found = _text_deps.TextReads(relations=frozenset(), reads=frozenset(), complete=False)
+            relations_complete = False
         if session.engine == "mariadb":
             quoted = _text_deps.quoted_calls(text, "mysql")
             if quoted is None:
@@ -461,6 +477,9 @@ def _walk(
         keys = set(found.relations) | {(s, t) for s, t, _ in found.reads}
         kinds = _kinds(cur, keys)
         complete = complete and found.complete and set(kinds) == keys
+        # A relation named in FROM/JOIN that information_schema does not
+        # list (a read qualifier that is an alias only affects the columns).
+        relations_complete = relations_complete and set(found.relations) <= set(kinds)
         if session.engine == "mysql" and depth == 0:
             usage = {(_text(s), _text(t)) for s, t in _rows(
                 cur, "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE "
@@ -487,9 +506,25 @@ def _walk(
     # relation the walk did not reach means the text analysis missed one.
     walked = {(r.schema, r.name) for r in relations}
     if set(_kinds(cur, usage - walked)):
-        complete = False
+        complete = relations_complete = False
     return (tuple(sorted(relations)), tuple(sorted(reads, key=lambda r: (r.schema, r.table, r.column or ""))),
-            complete, tuple(sorted(calls, key=lambda f: (f.schema or "", f.name))))
+            relations_complete, complete, tuple(sorted(calls, key=lambda f: (f.schema or "", f.name))))
+
+
+def _may_read_tables(cur: Any, functions: Tuple[FunctionRef, ...]) -> bool:
+    """Whether any of ``functions`` may read a table by its declared SQL data
+    access; a function information_schema.ROUTINES does not list (a loadable
+    function, or one invisible to the role) may."""
+    if not functions:
+        return False
+    keys = sorted({((f.schema or "").lower(), f.name.lower()) for f in functions})
+    match = " OR ".join("(LOWER(ROUTINE_SCHEMA) = %s AND LOWER(ROUTINE_NAME) = %s)" for _ in keys)
+    declared = {
+        (_text(s).lower(), _text(n).lower()): _text(a).upper()
+        for s, n, a in _rows(cur, "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, SQL_DATA_ACCESS FROM information_schema.ROUTINES "
+                                  f"WHERE ROUTINE_TYPE = 'FUNCTION' AND ({match})", tuple(v for k in keys for v in k))
+    }
+    return any(declared.get(k) not in ("NO SQL", "CONTAINS SQL") for k in keys)
 
 
 def _functions(cur: Any, session: RegistrationSession, views: List[Tuple[str, str]]) -> Tuple[FunctionRef, ...]:

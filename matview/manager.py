@@ -198,7 +198,10 @@ from .sql_frontend import (
 #     full refresh of the original query; SQLite multi-argument scalar min/max
 #     are classified by arity (never as aggregates) across parsing, compound
 #     decomposition, and integer proofs.
-MATVIEW_GENERATOR_VERSION = "39"
+# 40: Maintenance triggers go on the tables the engine reports the view reads
+#     (matview.binding) and watch the columns it reports read; a view whose
+#     tables matview's own reading resolves differently is a full refresh.
+MATVIEW_GENERATOR_VERSION = "40"
 
 
 def _definition_digest(select_sql: str) -> str:
@@ -226,72 +229,6 @@ _REPAIR_GUIDANCE = (
 )
 
 
-def _is_postgres_cte_in_scope(
-    tbl_node: sqlglot_exp.Table,
-    *,
-    case_insensitive: bool = False,
-    mysql_strict: bool = False,
-) -> bool:
-    """Return True if an unqualified table node resolves to an enclosing CTE
-    under PostgreSQL scoping rules (non-recursive WITH CTEs see only earlier
-    CTEs; WITH RECURSIVE CTEs see every CTE in the same WITH clause).
-
-    Pass ``case_insensitive=True`` for MariaDB (and MySQL with
-    ``lower_case_table_names``) where CTE names are compared case-insensitively
-    even when backtick-quoted.  Pass ``mysql_strict=True`` for the strictest MySQL
-    rules instead: names compare exactly (case-sensitive on ``lower_case_table_names=0``
-    servers, quoted or not) and a CTE sees only earlier siblings (plus itself under
-    ``WITH RECURSIVE``), never later ones.
-    """
-    if tbl_node.db or tbl_node.catalog:
-        return False
-    id_node = tbl_node.this
-    if not isinstance(id_node, sqlglot_exp.Identifier):
-        return False
-    def _key(ident: sqlglot_exp.Identifier) -> str:
-        if mysql_strict:
-            return ident.name
-        return ident.name.lower() if (case_insensitive or not ident.quoted) else ident.name
-
-    target = _key(id_node)
-    prev_node: sqlglot_exp.Expr = tbl_node
-    cur_node: Optional[sqlglot_exp.Expr] = tbl_node.parent
-    cte_in_prev_with: Optional[sqlglot_exp.CTE] = None
-    while cur_node is not None:
-        if isinstance(cur_node, sqlglot_exp.With):
-            cte_in_prev_with = prev_node if isinstance(prev_node, sqlglot_exp.CTE) else None
-        with_clause = cur_node.args.get("with_")
-        if isinstance(with_clause, sqlglot_exp.With):
-            ctes = list(with_clause.expressions)
-            if prev_node is with_clause and not bool(with_clause.args.get("recursive")):
-                if cte_in_prev_with is not None and cte_in_prev_with in ctes:
-                    visible = ctes[: ctes.index(cte_in_prev_with)]
-                else:
-                    visible = []
-            elif mysql_strict and cte_in_prev_with is not None and cte_in_prev_with in ctes:
-                # MySQL never resolves a forward sibling, even under WITH RECURSIVE.
-                visible = ctes[: ctes.index(cte_in_prev_with) + 1]
-            else:
-                visible = ctes
-            for cte in visible:
-                alias_node = cte.args.get("alias")
-                if isinstance(alias_node, sqlglot_exp.TableAlias) and isinstance(
-                    alias_node.this, sqlglot_exp.Identifier
-                ):
-                    cte_id = alias_node.this
-                    if _key(cte_id) == target:
-                        return True
-        prev_node = cur_node
-        cur_node = cur_node.parent
-    return False
-
-
-def _postgres_ident_sort_key(part: Any) -> Optional[str]:
-    if isinstance(part, sqlglot_exp.Identifier):
-        return part.name if part.quoted else part.name.lower()
-    return None
-
-
 def _quote_postgres_fallback_table(ref_t: str) -> Tuple[Tuple[str, str, str], str]:
     """Quote a fallback table reference (possibly schema-qualified or containing
     literal dots) for PostgreSQL and return ``((table_key, schema_key, catalog_key), sql_ref)``."""
@@ -313,17 +250,24 @@ def _quote_postgres_fallback_table(ref_t: str) -> Tuple[Tuple[str, str, str], st
     return key, ".".join(quoted_parts)
 
 
+def _pg_quote_exact(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _postgres_base_table_lock_targets(
     plan: Any,
     *,
     object_prefix: str = DEFAULT_OBJECT_PREFIX,
 ) -> List[str]:
     """Return deduplicated, deterministically ordered PostgreSQL LOCK TABLE targets
-    for every base table referenced by ``plan`` (preserving quoting and schema qualifiers).
+    for every base table of ``plan`` (and its sub-plans): the engine's
+    dependencies (``ViewSpec.engine_tables``), schema-qualified; a
+    partitioned table stands for its partitions (LOCK TABLE recurses). A plan
+    compiled without a server (an emulation) locks matview's own
+    ``referenced_tables`` instead.
 
-    Targets are sorted primarily by table name, then schema and catalog, so lock
-    acquisition order is invariant to optional schema qualification (e.g. ``a_tbl``
-    and ``public.a_tbl`` both sort before ``m_tbl``).
+    Targets are sorted primarily by table name, then schema, so lock
+    acquisition order is one total order over all views.
     """
     sub_plans = list(getattr(plan, "sub_plans", None) or ())
     plans = sub_plans if sub_plans else [plan]
@@ -334,55 +278,21 @@ def _postgres_base_table_lock_targets(
         vs = getattr(sp, "view_spec", None)
         if vs is None:
             continue
-        raw_select = getattr(vs, "raw_select_sql", None) or ""
-        found_from_ast = False
-        if raw_select.strip():
-            try:
-                ast_node = parse_sql_ast(raw_select, dialect=Dialect.POSTGRES)
-                if isinstance(ast_node, sqlglot_exp.Create) and isinstance(
-                    ast_node.expression, sqlglot_exp.Expr
-                ):
-                    ast_node = ast_node.expression
-                for tbl_node in ast_node.find_all(sqlglot_exp.Table):
-                    this_part = tbl_node.this
-                    if not isinstance(this_part, sqlglot_exp.Identifier) or not this_part.name:
-                        continue
-                    if _is_postgres_cte_in_scope(tbl_node):
-                        continue
-                    if this_part.name.lower().startswith(internal_prefixes):
-                        continue
-                    db_part = tbl_node.args.get("db")
-                    cat_part = tbl_node.args.get("catalog")
-                    clean_tbl = sqlglot_exp.Table(
-                        this=this_part.copy(),
-                        db=db_part.copy() if isinstance(db_part, sqlglot_exp.Expr) else None,
-                        catalog=cat_part.copy() if isinstance(cat_part, sqlglot_exp.Expr) else None,
-                    )
-                    tbl_key = _postgres_ident_sort_key(this_part)
-                    if tbl_key is None:
-                        continue
-                    key = (
-                        tbl_key,
-                        _postgres_ident_sort_key(db_part) or "",
-                        _postgres_ident_sort_key(cat_part) or "",
-                    )
-                    if key not in targets_by_key:
-                        targets_by_key[key] = clean_tbl.sql(dialect="postgres")
-                    found_from_ast = True
-            except sqlglot.errors.SqlglotError:
-                pass
-
-        if not found_from_ast:
-            for ref_t in getattr(vs, "referenced_tables", ()) or ():
-                ref_s = str(ref_t).strip()
-                if not ref_s:
-                    continue
-                leaf = ref_s.rsplit(".", 1)[-1].strip('"').lower()
-                if leaf.startswith(internal_prefixes):
-                    continue
-                key, sql_ref = _quote_postgres_fallback_table(ref_s)
-                if key not in targets_by_key:
-                    targets_by_key[key] = sql_ref
+        if vs.engine_tables:
+            for schema, name, kind in vs.engine_tables:
+                if kind != "partition":
+                    targets_by_key.setdefault((name, schema, ""), f"{_pg_quote_exact(schema)}.{_pg_quote_exact(name)}")
+            continue
+        for ref_t in getattr(vs, "referenced_tables", ()) or ():
+            ref_s = str(ref_t).strip()
+            if not ref_s:
+                continue
+            leaf = ref_s.rsplit(".", 1)[-1].strip('"').lower()
+            if leaf.startswith(internal_prefixes):
+                continue
+            key, sql_ref = _quote_postgres_fallback_table(ref_s)
+            if key not in targets_by_key:
+                targets_by_key[key] = sql_ref
 
     return [sql_ref for _, sql_ref in sorted(targets_by_key.items())]
 
@@ -396,7 +306,9 @@ def _mysql_base_table_lock_stmts(
     foreign_schema: Optional[Callable[[str, str], Optional[TableSchema]]] = None,
 ) -> List[str]:
     """Return deterministically ordered MySQL/MariaDB InnoDB shared-lock probe
-    statements (`LOCK IN SHARE MODE`) for every base table referenced by ``plan``.
+    statements (`LOCK IN SHARE MODE`) for every base table of ``plan``: the
+    engine's dependencies (``ViewSpec.engine_tables``), or matview's own
+    ``referenced_tables`` for a plan compiled without a server (an emulation).
 
     Under a transaction-local ``REPEATABLE READ`` snapshot, scanning each base
     table's clustered index with ``LOCK IN SHARE MODE`` acquires next-key shared
@@ -414,7 +326,6 @@ def _mysql_base_table_lock_stmts(
     sub_plans = list(getattr(plan, "sub_plans", None) or ())
     plans = sub_plans if sub_plans else [plan]
     internal_prefixes = tuple({p.lower() for p in (object_prefix, DEFAULT_OBJECT_PREFIX, "__mv_") if p})
-    schemas_lower: Dict[str, TableSchema] = {k.lower(): v for k, v in (schemas or {}).items()}
     # Map (db, table) exactly as written -> (leaf_table_name, sql_table_ref).  Never case-fold:
     # with lower_case_table_names=0 `ca_x` and `CA_x` are different tables, and a (db, table)
     # pair must keep its qualifier (`other.xt` is not `xt`).  On case-insensitive servers the
@@ -425,77 +336,38 @@ def _mysql_base_table_lock_stmts(
         vs = getattr(sp, "view_spec", None)
         if vs is None:
             continue
-        raw_select = getattr(vs, "raw_select_sql", None) or ""
-        found_from_ast = False
-        if raw_select.strip():
-            try:
-                ast_node = parse_sql_ast(raw_select, dialect=Dialect.MYSQL)
-                if isinstance(ast_node, sqlglot_exp.Create) and isinstance(
-                    ast_node.expression, sqlglot_exp.Expr
-                ):
-                    ast_node = ast_node.expression
-                for tbl_node in ast_node.find_all(sqlglot_exp.Table):
-                    this_part = tbl_node.this
-                    if not isinstance(this_part, sqlglot_exp.Identifier) or not this_part.name:
-                        continue
-                    leaf_low = this_part.name.lower()
-                    # Skip a name only when it certainly is a CTE.  Servers differ (MySQL with
-                    # lower_case_table_names=0 compares CTE names case-sensitively and never
-                    # resolves forward siblings; MariaDB does neither), so a name that is a CTE
-                    # only under the looser rules but also names a real table is locked anyway
-                    # (an extra shared lock is harmless, a missing one is not).
-                    if _is_postgres_cte_in_scope(tbl_node, mysql_strict=True):
-                        continue
-                    if _is_postgres_cte_in_scope(tbl_node, case_insensitive=True) and (
-                        schemas is None or leaf_low not in schemas_lower
-                    ):
-                        continue
-                    if leaf_low.startswith(internal_prefixes):
-                        continue
-                    db_part = tbl_node.args.get("db")
-                    db_key = (
-                        db_part.name
-                        if isinstance(db_part, sqlglot_exp.Identifier) and db_part.name
-                        else ""
-                    )
-                    if current_db is not None and db_key == current_db:
-                        db_key = ""  # self-qualified: the very same table as the bare name
-                    clean_tbl = sqlglot_exp.Table(
-                        this=this_part.copy(),
-                        db=db_part.copy() if isinstance(db_part, sqlglot_exp.Expr) else None,
-                    )
-                    key = (db_key, this_part.name)
-                    if key not in targets_by_key:
-                        targets_by_key[key] = (this_part.name, clean_tbl.sql(dialect="mysql"))
-                    found_from_ast = True
-            except sqlglot.errors.SqlglotError:
-                pass
-
-        if not found_from_ast:
-            for ref_t in getattr(vs, "referenced_tables", ()) or ():
-                ref_s = str(ref_t).strip()
-                if not ref_s:
+        if vs.engine_tables:
+            for schema, name, _kind in vs.engine_tables:  # MySQL/MariaDB partitions are not tables
+                db_key = "" if current_db is None or schema == current_db else schema
+                q_ref = quote_sql_identifier(name, Dialect.MYSQL, allow_qualified=False)
+                if db_key:
+                    q_ref = f"{quote_sql_identifier(schema, Dialect.MYSQL, allow_qualified=False)}.{q_ref}"
+                targets_by_key.setdefault((db_key, name), (name, q_ref))
+            continue
+        for ref_t in getattr(vs, "referenced_tables", ()) or ():
+            ref_s = str(ref_t).strip()
+            if not ref_s:
+                continue
+            parts: List[str] = []
+            for raw_p in ref_s.split("."):
+                sp_p = raw_p.strip()
+                if not sp_p:
                     continue
-                parts: List[str] = []
-                for raw_p in ref_s.split("."):
-                    sp_p = raw_p.strip()
-                    if not sp_p:
-                        continue
-                    if len(sp_p) >= 2 and sp_p[0] == "`" and sp_p[-1] == "`":
-                        sp_p = sp_p[1:-1].replace("``", "`")
-                    parts.append(sp_p)
-                if not parts:
-                    continue
-                leaf = parts[-1]
-                if leaf.lower().startswith(internal_prefixes):
-                    continue
-                db_key = parts[-2] if len(parts) >= 2 else ""
-                if current_db is not None and db_key == current_db:
-                    db_key = ""
-                q_ref = ".".join(quote_sql_identifier(p, Dialect.MYSQL) for p in parts)
-                key = (db_key, leaf)
-                if key not in targets_by_key:
-                    targets_by_key[key] = (leaf, q_ref)
+                if len(sp_p) >= 2 and sp_p[0] == "`" and sp_p[-1] == "`":
+                    sp_p = sp_p[1:-1].replace("``", "`")
+                parts.append(sp_p)
+            if not parts:
+                continue
+            leaf = parts[-1]
+            if leaf.lower().startswith(internal_prefixes):
+                continue
+            db_key = parts[-2] if len(parts) >= 2 else ""
+            if current_db is not None and db_key == current_db:
+                db_key = ""
+            q_ref = ".".join(quote_sql_identifier(p, Dialect.MYSQL) for p in parts)
+            key = (db_key, leaf)
+            if key not in targets_by_key:
+                targets_by_key[key] = (leaf, q_ref)
 
     stmts: List[str] = []
     for (db_key, _), (leaf_name, q_tbl) in sorted(targets_by_key.items()):
@@ -1578,6 +1450,12 @@ class MaterializedViewManager:
         h.update(_strip_sql_comments(plan.view_spec.raw_select_sql).encode("utf-8"))
         for pv_name, pv_def in sorted(plan.view_spec.referenced_plain_views, key=lambda kv: kv[0].lower()):
             h.update(f"pv:{pv_name.lower()}:{pv_def}".encode("utf-8"))
+        # The tables the engine reports the view reads (through views too):
+        # a redefined nested view or a dropped/added dependency is drift.
+        # Partitions are not: a partition tree change is reported on its own.
+        for schema, name, kind in plan.view_spec.engine_tables:
+            if kind != "partition":
+                h.update(f"dep:{schema}.{name}:{kind}".encode("utf-8"))
         h.update(f"prefix:{plan.object_prefix}".encode("utf-8"))
         for idx_ddl in plan.index_ddls:
             h.update(f"idx:{idx_ddl}".encode("utf-8"))
@@ -2940,23 +2818,30 @@ class MaterializedViewManager:
             if self.dialect == Dialect.POSTGRES
             else self.engine_version
         )
-        plan = generate_materialized_view(
-            schemas,
-            view,
-            dialect=self.dialect,
-            ignore_limitations=ignore,
-            accept_limitations=accept,
-            silence_diagnostics=getattr(self, "silence_diagnostics", ()),
-            object_prefix=self.object_prefix,
-            strict=strict,
-            engine_version=eff_ev,
-            watermark_catalog_table=watermark_catalog_table,
-            pg_fillfactor=getattr(self, "pg_fillfactor", 80),
-            sqlite_strict_backing=getattr(self, "sqlite_strict_backing", False),
-            sqlite_without_rowid=getattr(self, "sqlite_without_rowid", True),
-            repair_fence_catalog_table=self.catalog_table if self.dialect == Dialect.POSTGRES else None,
-            plain_views=plain_views,
-            current_schema=current_schema,
+        def compile_spec(spec: Any) -> MaterializedViewPlan:
+            return generate_materialized_view(
+                schemas,
+                spec,
+                dialect=self.dialect,
+                ignore_limitations=ignore,
+                accept_limitations=accept,
+                silence_diagnostics=getattr(self, "silence_diagnostics", ()),
+                object_prefix=self.object_prefix,
+                strict=strict,
+                engine_version=eff_ev,
+                watermark_catalog_table=watermark_catalog_table,
+                pg_fillfactor=getattr(self, "pg_fillfactor", 80),
+                sqlite_strict_backing=getattr(self, "sqlite_strict_backing", False),
+                sqlite_without_rowid=getattr(self, "sqlite_without_rowid", True),
+                repair_fence_catalog_table=self.catalog_table if self.dialect == Dialect.POSTGRES else None,
+                plain_views=plain_views,
+                current_schema=current_schema,
+            )
+
+        plan = (
+            _compile_on_engine_dependencies(compile_spec, view, self.conn, self.subdialect.value)
+            if isinstance(view, ViewSpec) and view.engine_tables
+            else compile_spec(view)
         )
         if self.dialect == Dialect.POSTGRES:
             # Every path that installs, replaces, repairs or re-validates a view
@@ -2966,7 +2851,11 @@ class MaterializedViewManager:
             # either (the subscription would also write derived rows).
             self._refuse_subscription_targets(
                 plan.view_name,
-                [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names],
+                [
+                    *_postgres_base_table_lock_targets(plan, object_prefix=self.object_prefix),
+                    plan.backing_table_name,
+                    *plan.auxiliary_table_names,
+                ],
             )
         self._refuse_unresolvable_qualified_sources(plan)
         return plan
@@ -3011,14 +2900,14 @@ class MaterializedViewManager:
             and not unclassified_calls(spec, self.dialect)
             and not set_returning_functions(spec, self.dialect)
         ):
-            return spec if spec.unclassified_functions else view
+            return self._with_bound_view(spec)
         is_mariadb = self.subdialect == EngineSubdialect.MARIADB
         spec = apply_catalog_classification(
             spec,
             self.dialect,
             lambda calls: classify_native_functions(self.conn, self.dialect, is_mariadb, calls),
         )
-        return self._with_bound_types(spec)
+        return self._with_bound_view(spec)
 
     def _with_catalog_set_returning(self, spec: ViewSpec) -> ViewSpec:
         """Record the calls of ``spec`` (and its additional views) that
@@ -3029,14 +2918,66 @@ class MaterializedViewManager:
         found = catalog_set_returning_functions(self.conn, spec)
         return replace(spec, catalog_set_returning=found) if found else spec
 
-    def _with_bound_types(self, spec: ViewSpec) -> ViewSpec:
-        """``spec`` with the engine's bound output types (see _with_bound_types)."""
-        if self.dialect == Dialect.SQLITE or self._emulated_server:
+    def _with_bound_view(self, spec: ViewSpec) -> ViewSpec:
+        """``spec`` with what the engine binds (see _with_bound_view). SQLite
+        reads its schema afresh (the private bind database replays it); the
+        connection's transaction, if any, is the manager's own."""
+        if self._emulated_server:
             return spec
-        session = self._bind_session or binding.CannotBind(
-            binding.BindFailure.CALLER_BUSY, "the connection was never idle while this manager used it"
-        )
-        return _with_bound_types(spec, session, self._bind_connect, self.subdialect)
+        session: binding.RegistrationSession | binding.CannotBind
+        if self.dialect == Dialect.SQLITE:
+            session = binding.capture_session(self.conn, owned_transaction=True, engine="sqlite")
+        else:
+            session = self._bind_session or binding.CannotBind(
+                binding.BindFailure.CALLER_BUSY, "the connection was never idle while this manager used it"
+            )
+        return _with_bound_view(spec, session, self._bind_connect, self.subdialect)
+
+    def _trigger_relation_mismatch(self, plan: MaterializedViewPlan) -> Optional[str]:
+        """How the tables carrying ``plan``'s maintenance triggers, read from
+        the engine's trigger catalog, differ from the engine's dependencies of
+        the view: ``triggers_missing`` (a dependency has none),
+        ``triggers_orphaned`` (another table has one) or None (equal). Plans
+        compiled without a live server (an emulation) are not checked."""
+        for p in plan.sub_plans or (plan,):
+            expected = {(schema, name) for schema, name, _ in p.view_spec.engine_tables}
+            if not expected:
+                continue
+            function_schema = None
+            if self.dialect == Dialect.POSTGRES:
+                with self._cursor() as cur:
+                    function_schema = self._pg_resolve_catalog_schema_meta(cur)[1]
+            found = binding.trigger_relations(
+                self.conn, self.subdialect.value, p.trigger_names, sorted({s for s, _ in expected}), function_schema
+            )
+            if isinstance(found, binding.CannotBind):
+                raise UnsupportedMaterializedViewError(f"View {p.view_name!r}: the trigger catalog {found}")
+            own = {n.lower() for n in (p.view_name, p.db_view_name, p.backing_table_name, *p.auxiliary_table_names) if n}
+            installed = {t for t in found if t[1].lower() not in own}
+            if missing := expected - installed:
+                # Tables only the reader view reads (when queried) need none; a
+                # partition only when every partitioned table is such a table.
+                read_time = _read_time_relations(p, self.conn, self.subdialect.value, self.dialect)
+                partitioned = {(s, n) for s, n, k in p.view_spec.engine_tables if k == "partitioned table"}
+                partitions = {(s, n) for s, n, k in p.view_spec.engine_tables if k == "partition"}
+                if missing - read_time - (partitions if partitioned <= read_time else set()):
+                    return "triggers_missing"
+            if installed - expected:
+                return "triggers_orphaned"
+        return None
+
+    def _check_trigger_relations(self, plan: MaterializedViewPlan) -> None:
+        """Postcondition of installing ``plan``: its maintenance triggers are
+        on exactly the tables the engine reports the view depends on. A
+        difference is a matview defect: the registration fails (and is rolled
+        back) instead of missing writes."""
+        mismatch = self._trigger_relation_mismatch(plan)
+        if mismatch is not None:
+            raise UnsupportedMaterializedViewError(
+                f"View {plan.view_name!r}: the maintenance triggers matview installed do not match the tables the "
+                f"engine reports the view reads ({mismatch.replace('_', ' ')}); nothing was registered. This is a "
+                f"matview defect: please report it."
+            )
 
     def _check_stored_types(self, plan: MaterializedViewPlan) -> None:
         """Postcondition of installing ``plan``: the materialized view, as
@@ -3163,7 +3104,6 @@ class MaterializedViewManager:
             # _lock_catalog_for_change).
             self._lock_catalog_for_change()
         catalog = self.get_catalog()
-        self._refuse_mysql_temporary_shadows(v_spec.referenced_tables)
         if compiled_plan is not None:
             plan = compiled_plan
         else:
@@ -3175,6 +3115,7 @@ class MaterializedViewManager:
                 strict=effective_strict,
                 watermark_catalog_table=self.catalog_table if (incremental_backfill or not populate) else None,
             )
+        self._refuse_mysql_temporary_shadows(_base_table_names(plan))
         sig = self._compute_signature(plan, schemas)
 
         existing = catalog.get(plan.view_name)
@@ -3293,6 +3234,7 @@ class MaterializedViewManager:
                     cur.execute(self._mysql_maintenance_trigger_first(cur, stmt, plan.trigger_names))
                     if obj:
                         created_objects.append(obj)
+                self._check_trigger_relations(plan)
 
                 if not catalog_inserted:
                     # On PostgreSQL, snapshot the source tables' partition trees
@@ -4652,6 +4594,9 @@ class MaterializedViewManager:
                     report[v_name] = "drifted"
                 elif v_name in trigger_drift:
                     report[v_name] = trigger_drift[v_name]
+                elif (relation_drift := self._trigger_relation_mismatch(plan)) is not None:
+                    # The installed triggers are not on the engine's dependencies.
+                    report[v_name] = relation_drift
                 elif self._is_backfill_incomplete(entry):
                     report[v_name] = "backfill_incomplete"
                 else:
@@ -4747,7 +4692,7 @@ class MaterializedViewManager:
             v_name = entry["view_name"]
             plan = self._stored_plan(schemas, entry, plain_views=plain_views, current_schema=cur_schema)
             self._refuse_mysql_temporary_shadows(
-                [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names]
+                [*_base_table_names(plan), plan.backing_table_name, *plan.auxiliary_table_names]
             )
             sig = self._compute_signature(plan, schemas)
             extra_ddls = (
@@ -5205,7 +5150,7 @@ class MaterializedViewManager:
                 exclude_views=target_names_excl,
             )
             self._refuse_mysql_temporary_shadows(
-                [*plan.view_spec.referenced_tables, plan.backing_table_name, *plan.auxiliary_table_names]
+                [*_base_table_names(plan), plan.backing_table_name, *plan.auxiliary_table_names]
             )
             self._execute_param(
                 cur,
@@ -6211,18 +6156,22 @@ def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialec
             return target.sql(dialect=sg)
     raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
 
-def _with_bound_types(
+def _with_bound_view(
     spec: ViewSpec,
     session: binding.RegistrationSession | binding.CannotBind,
     connect: Optional[Callable[[], Any]],
     engine: EngineSubdialect,
 ) -> ViewSpec:
-    """Attach the engine's type (with collation) of every output column of a
-    PostgreSQL/MySQL/MariaDB view, bound from its own definition
-    (matview.binding), as ``native_result_types`` in select-item order: the
-    stored columns take exactly these types. A view that cannot be bound is
-    refused with the binder's reason and remedy, never typed by a guess."""
-    additional = tuple(_with_bound_types(a, session, connect, engine) for a in spec.additional_views)
+    """Bind ``spec`` (and its additional views) on the engine
+    (matview.binding) and attach what it reports: every base table a write
+    to which can change the view and the columns read (``engine_tables``,
+    ``engine_read_columns``: the triggers go on exactly these tables), and on
+    PostgreSQL/MySQL/MariaDB the type (with collation) of every output column
+    (``native_result_types``, in select-item order: the stored columns take
+    exactly these types). A view that cannot be bound, or whose relations the
+    engine cannot all report, is refused with the reason and a remedy, never
+    maintained by a guess."""
+    additional = tuple(_with_bound_view(a, session, connect, engine) for a in spec.additional_views)
     if additional != spec.additional_views:
         spec = replace(spec, additional_views=additional)
     bound = (
@@ -6232,9 +6181,26 @@ def _with_bound_types(
     )
     if isinstance(bound, binding.CannotBind):
         raise UnsupportedMaterializedViewError(
-            f"View {spec.view_name!r}: the engine's result types are needed to store it, and the view {bound}. "
-            f"Remedy: {bound.remedy}."
+            f"View {spec.view_name!r}: the engine must bind it to report its result types and the tables it reads, "
+            f"and the view {bound}. Remedy: {bound.remedy}."
         )
+    if not bound.relations_complete:
+        remedies = binding.dependency_remedies(bound)
+        assert remedies, f"no remedy for the incomplete relations of {bound.caveats}"
+        raise UnsupportedMaterializedViewError(
+            f"View {spec.view_name!r}: the engine cannot report every table the view reads "
+            f"({'; '.join(bound.caveats)}), so matview cannot tell which writes change it. "
+            f"Remedy: {'; or '.join(remedies)}."
+        )
+    relations = {(r.schema, r.name): r.kind for r in bound.relations if r.is_base}
+    read = bound.read_columns
+    spec = replace(
+        spec,
+        engine_tables=tuple(sorted((s, n, relations.get((s, n), "table")) for s, n in bound.base_tables)),
+        engine_read_columns=None if read is None else tuple(sorted(read)),
+    )
+    if engine == EngineSubdialect.SQLITE:
+        return spec  # typed by the Python model (TODO.md, M2 remainder)
     # Keyed by matview's column names, matched by position; a definition with
     # a * (expanded by matview later) by the engine's own names, which the
     # expanded columns take. Either way registration checks every stored type.
@@ -6250,6 +6216,85 @@ def _with_bound_types(
     return replace(
         spec, native_result_types=tuple((n, o.column_type(engine.value)) for n, o in zip(names, bound.outputs))
     )
+
+
+def _base_table_names(plan: MaterializedViewPlan) -> List[str]:
+    """The names of the base tables ``plan``'s view reads: the engine's
+    dependencies, or matview's own reading when no engine bound it."""
+    vs = plan.view_spec
+    return [n for _, n, kind in vs.engine_tables if kind != "partition"] or list(vs.referenced_tables)
+
+
+def _read_time_relations(plan: MaterializedViewPlan, conn: Any, engine: str, dialect: Dialect) -> Set[Tuple[str, str]]:
+    """The base tables ``plan``'s reader view reads when the materialized
+    view is queried (a HAVING subquery kept there, say): a write to one needs
+    no trigger. The tables its DDL names, resolved by the engine on ``conn``;
+    a name that is a CTE anywhere in it, or matview's own object, is left
+    out, so the set never holds a table the reader does not read."""
+    if not plan.reader_view_ddl:
+        return set()
+    try:
+        tree = sqlglot.parse_one(plan.reader_view_ddl, read=_sqlglot_dialect(dialect))
+    except sqlglot.errors.SqlglotError:
+        return set()
+    ctes = {c.alias_or_name.lower() for c in tree.find_all(sqlglot_exp.CTE)}
+    own = {n.lower() for n in (plan.backing_table_name, *plan.auxiliary_table_names) if n}
+    names = {
+        sqlglot_exp.Table(this=t.this.copy(), db=t.args.get("db"), catalog=t.args.get("catalog")).sql(
+            dialect=_sqlglot_dialect(dialect)
+        )
+        for t in tree.find_all(sqlglot_exp.Table)
+        if t.name and t.name.lower() not in ctes and t.name.lower() not in own and t is not tree.this
+    }
+    return {r for r in binding.resolve_relations(conn, engine, sorted(names)) if r is not None}
+
+
+def _dependency_mismatches(plan: MaterializedViewPlan, conn: Any, engine: str, dialect: Dialect) -> Dict[str, str]:
+    """View name -> why the tables ``plan``'s triggers would go on (its own
+    trigger DDL names, resolved by the engine on ``conn``) are not the tables
+    the engine reports the view reads (less those its reader view reads when
+    queried), for each (sub-)plan where they are not."""
+    out: Dict[str, str] = {}
+    for p in plan.sub_plans or (plan,):
+        vs = p.view_spec
+        expected = {(s, n) for s, n, kind in vs.engine_tables if kind != "partition"}
+        if not expected or vs.dependency_mismatch:
+            continue
+        resolved = binding.resolve_relations(conn, engine, p.trigger_sources)
+        missing = expected - {r for r in resolved if r is not None}
+        if (
+            None in resolved
+            or not set(resolved) <= expected
+            or (missing and not missing <= _read_time_relations(p, conn, engine, dialect))
+        ):
+            out[vs.view_name] = (
+                f"the engine reports that the view reads {', '.join(f'{s}.{n}' for s, n in sorted(expected))}, "
+                f"while matview's own reading of the definition finds {', '.join(p.trigger_sources) or 'no table'}"
+            )
+    return out
+
+
+def _with_dependency_mismatches(spec: ViewSpec, mismatches: Mapping[str, str]) -> ViewSpec:
+    return replace(
+        spec,
+        additional_views=tuple(_with_dependency_mismatches(a, mismatches) for a in spec.additional_views),
+        dependency_mismatch=mismatches.get(spec.view_name, spec.dependency_mismatch),
+    )
+
+
+def _compile_on_engine_dependencies(
+    compile_spec: Callable[[ViewSpec], MaterializedViewPlan], spec: ViewSpec, conn: Any, engine: str
+) -> MaterializedViewPlan:
+    """Compile ``spec``; where its triggers would not go on exactly the tables
+    the engine reports (``ViewSpec.engine_tables``), compile it again with the
+    dependency fallback: full refresh, with triggers on the engine's tables."""
+    plan = compile_spec(spec)
+    mismatches = _dependency_mismatches(plan, conn, engine, plan.dialect)
+    if not mismatches:
+        return plan
+    plan = compile_spec(_with_dependency_mismatches(spec, mismatches))
+    assert not _dependency_mismatches(plan, conn, engine, plan.dialect), "the dependency fallback installs on other tables"
+    return plan
 
 
 def generate_materialized_view(
@@ -6287,8 +6332,8 @@ def generate_materialized_view(
     # in autocommit, and a session is read only from an idle connection.
     bind_session = (
         _registration_bind_session(schema_sql_or_dict)
-        if binding.driver_family(schema_sql_or_dict) in ("postgres", "mysql")
-        and not (isinstance(view_sql_or_spec, ViewSpec) and view_sql_or_spec.native_result_types)
+        if binding.driver_family(schema_sql_or_dict) is not None
+        and not (isinstance(view_sql_or_spec, ViewSpec) and view_sql_or_spec.engine_tables)
         else None
     )
     # matview's own reads (version probe, schema introspection) open a driver
@@ -6369,19 +6414,31 @@ def generate_materialized_view(
         )
     else:
         view_spec = view_sql_or_spec
+    if isinstance(view_sql_or_spec, ViewSpec) and view_spec is not view_sql_or_spec:
+        # What the engine bound for this definition (see _with_bound_view).
+        view_spec = replace(
+            view_spec,
+            engine_tables=view_sql_or_spec.engine_tables,
+            engine_read_columns=view_sql_or_spec.engine_read_columns,
+            dependency_mismatch=view_sql_or_spec.dependency_mismatch,
+        )
 
-    if bind_session is not None and eff_dialect != Dialect.SQLITE and not view_spec.native_result_types:
-        view_spec = _with_bound_types(
+    live = bind_session is not None and (eff_dialect == Dialect.SQLITE) == (
+        binding.driver_family(schema_sql_or_dict) == "sqlite"
+    )
+    if live and not view_spec.engine_tables:
+        assert bind_session is not None
+        view_spec = _with_bound_view(
             view_spec,
             bind_session,
             binding.owned_connector(schema_sql_or_dict),
             resolved_ev.subdialect,
         )
 
-    try:
-        compiler = IncrementalViewCompiler(
+    def compile_spec(spec: ViewSpec) -> MaterializedViewPlan:
+        return IncrementalViewCompiler(
             schemas=schemas,
-            view_spec=view_spec,
+            view_spec=spec,
             dialect=eff_dialect,
             ignore_limitations=ignore_limitations,
             accept_limitations=accept_limitations,
@@ -6396,8 +6453,15 @@ def generate_materialized_view(
             sqlite_strict_backing=sqlite_strict_backing,
             sqlite_without_rowid=sqlite_without_rowid,
             repair_fence_catalog_table=repair_fence_catalog_table,
-        )
-        return compiler.compile()
+        ).compile()
+
+    try:
+        if not live:
+            return compile_spec(view_spec)
+        with binding.restoring_idle_caller(schema_sql_or_dict):
+            return _compile_on_engine_dependencies(
+                compile_spec, view_spec, schema_sql_or_dict, resolved_ev.subdialect.value
+            )
     except RecursionError as exc:
         # Name-based column resolution that never terminates (for example a
         # derived-table alias equal to an inner table alias): refuse clearly.

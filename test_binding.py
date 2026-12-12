@@ -691,16 +691,59 @@ class BinderContractTests(unittest.TestCase):
                 assert isinstance(b, CannotBind), b
                 self.assertEqual(b.reason, BindFailure.CONNECTION_MISMATCH)
 
-    def test_sqlite_application_functions_are_session_dependent(self) -> None:
+    def test_sqlite_functions_the_private_database_lacks_are_stubbed(self) -> None:
+        """Application functions of the caller (and functions it does not
+        list at all: matview's own VAR_POP and the like) are stubbed in the
+        private database, so the engine still reports what the view reads;
+        a misused function is still the engine's error."""
         c = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(c.close)
         c.create_function("m1_app_fn", 1, lambda x: x)
-        c.execute("CREATE TABLE t (x INT)")
+        c.create_aggregate("m1_app_agg", 1, _CountAggregate)
+        c.execute("CREATE TABLE t (x INT, y INT, z INT)")
         s = binding.capture_session(c)
         assert isinstance(s, RegistrationSession), s
-        b = binding.bind_view(s, "SELECT m1_app_fn(x) FROM t")
-        assert isinstance(b, CannotBind), b
-        self.assertEqual(b.reason, BindFailure.SESSION_DEPENDENT)
-        self.assertIsInstance(binding.bind_view(s, "SELECT x FROM t"), BoundView)
+        for select, read in (
+            ("SELECT m1_app_fn(x) FROM t", {"x"}),
+            ("SELECT m1_app_agg(y) FROM t", {"y"}),
+            ("SELECT x, var_pop(y) FROM t GROUP BY x", {"x", "y"}),
+            ("SELECT var_samp(y) FILTER (WHERE z > 0) FROM t", {"y", "z"}),
+            ("SELECT stddev_pop(y) OVER (PARTITION BY x) FROM t", {"x", "y"}),
+        ):
+            with self.subTest(select=select):
+                b = binding.bind_view(s, select)
+                assert isinstance(b, BoundView), b
+                self.assertTrue(b.relations_complete)
+                self.assertEqual(b.base_tables, frozenset({("main", "t")}))
+                self.assertEqual(b.read_columns, frozenset(read))
+                self.assertTrue(any("application-defined functions" in c for c in b.caveats), b.caveats)
+        plain = binding.bind_view(s, "SELECT x FROM t")
+        assert isinstance(plain, BoundView), plain
+        self.assertEqual(plain.caveats, ())
+        misused = binding.bind_view(s, "SELECT m1_app_fn(x) OVER () FROM t")
+        assert isinstance(misused, CannotBind), misused
+        self.assertEqual(misused.reason, BindFailure.REJECTED)
+
+    def test_sqlite_temporary_objects_resolve_as_in_the_caller(self) -> None:
+        """The caller's temporary objects are replayed: a name the caller
+        resolves to one is session-dependent, the main object it shadows
+        (qualified) is not."""
+        c = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(c.close)
+        c.execute("CREATE TABLE t (x INT)")
+        c.execute("CREATE VIEW tv AS SELECT x FROM t")
+        c.execute("CREATE TEMP VIEW tv AS SELECT x * 10 AS x FROM t")
+        c.execute("CREATE TEMP TABLE tt (y INT)")
+        s = binding.capture_session(c)
+        assert isinstance(s, RegistrationSession), s
+        for select in ("SELECT x FROM tv", "SELECT count(*) FROM tt", "SELECT x FROM t WHERE x IN (SELECT y FROM tt)"):
+            with self.subTest(select=select):
+                b = binding.bind_view(s, select)
+                assert isinstance(b, CannotBind), b
+                self.assertEqual(b.reason, BindFailure.SESSION_DEPENDENT)
+        qualified = binding.bind_view(s, "SELECT x FROM main.tv")
+        assert isinstance(qualified, BoundView), qualified
+        self.assertEqual(qualified.base_tables, frozenset({("main", "t")}))
 
     def test_concurrent_binds_are_independent_and_leave_nothing(self) -> None:
         for h in HARNESSES:
@@ -722,6 +765,17 @@ class BinderContractTests(unittest.TestCase):
                 self.assertTrue(all(isinstance(r, BoundView) for r in results), results)
                 self.assertEqual(len({r.outputs for r in results}), 1)
                 self.assertEqual(h.leftovers(), [])
+
+
+class _CountAggregate:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def step(self, value: Any) -> None:
+        self.n += 1
+
+    def finalize(self) -> int:
+        return self.n
 
 
 class SQLiteCollationTests(unittest.TestCase):
@@ -1544,18 +1598,9 @@ def _stored_and_native_types(h: Harness, select: str) -> Tuple[List[str], List[s
 
 class KnownModelDefects(unittest.TestCase):
     """Minimized real defects of the current model, found by the shadow
-    comparison and confirmed against the live view (TODO.md, "M1 findings")."""
-
-    def test_sqlite_using_join_column_update_is_missed(self) -> None:
-        for spelling in ("JOIN b USING (g)", "NATURAL JOIN b"):
-            with self.subTest(spelling=spelling):
-                mv, live = _mv_vs_live(
-                    HARNESSES[0], ("a", "b"),
-                    ["CREATE TABLE a (id INT PRIMARY KEY, g INT)",
-                     "CREATE TABLE b (id INT PRIMARY KEY, g INT, qty INT)",
-                     "INSERT INTO a VALUES (1, 1)", "INSERT INTO b VALUES (1, 1, 10)"],
-                    f"SELECT b.qty FROM a {spelling}", ["UPDATE b SET g = 2"])
-                self.assertEqual((mv[1], live[1]), ([(10,)], []))
+    comparison and confirmed against the live view (TODO.md, "M1 findings").
+    The USING/NATURAL and CTE-shadowing defects, fixed by M3, are regression
+    tests in test_engine_dependencies.py."""
 
     def test_sqlite_group_key_loses_the_live_views_affinity(self) -> None:
         mv, live = _mv_vs_live(
@@ -1569,20 +1614,6 @@ class KnownModelDefects(unittest.TestCase):
             HARNESSES[0], ("b",), ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],
             "SELECT a_id, COUNT(*) FROM b GROUP BY a_id", [])
         self.assertEqual((mv[0], live[0]), (["a_id", "col_1"], ["a_id", "COUNT(*)"]))
-
-    @unittest.skipUnless(os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"), "needs a server engine")
-    def test_cte_named_like_its_base_table_misses_base_writes(self) -> None:
-        for h in _native("postgres", "mysql", "mariadb"):
-            with self.subTest(engine=h.label):
-                mv, live = _mv_vs_live(
-                    h, ("m1kd_a", "m1kd_b"),
-                    ["CREATE TABLE m1kd_a (id INT PRIMARY KEY, g INT)",
-                     "CREATE TABLE m1kd_b (id INT PRIMARY KEY, a_id INT)",
-                     "INSERT INTO m1kd_a VALUES (1, 1)", "INSERT INTO m1kd_b VALUES (1, 1)"],
-                    "WITH m1kd_a AS (SELECT * FROM m1kd_a) SELECT t.id, j.g FROM m1kd_b t "
-                    "JOIN m1kd_a j ON t.a_id = j.id",
-                    ["UPDATE m1kd_a SET g = 42"])
-                self.assertEqual((mv[1], live[1]), ([(1, 1)], [(1, 42)]))
 
     @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
     def test_postgres_cast_keeps_its_type_modifier(self) -> None:

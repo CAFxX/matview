@@ -6,7 +6,10 @@ from ``pg_attribute``.
 
 ``pg_depend`` does not tell a whole-row reference from naming the relation, and
 lists neither inheritance children nor what a function body reads: those mark
-the dependencies incomplete."""
+the dependencies incomplete (an IMMUTABLE function reads no table by its
+declaration, which the server does not enforce). The partitions of a
+partitioned table, all levels, are read from ``pg_inherits`` and listed as
+relations of kind ``partition``: a write to a partition changes the view."""
 
 from __future__ import annotations
 
@@ -54,14 +57,26 @@ _RELKIND = {
 
 _VOLATILITY = {"i": "immutable", "s": "stable", "v": "volatile"}
 
-_CAVEAT_WHOLE_ROW = "a whole-row reference: which columns it reads is not reported"
-_CAVEAT_INHERITANCE = "a table with inheritance children is read: the children are not listed"
-_CAVEAT_FUNCTIONS = "a user function is called: relations its body reads are not listed"
-_PSEUDO_TYPE_REMEDY = "cast the expression to a named composite type or to TEXT"
-
 # Nested views are followed at most this deep (PostgreSQL itself has no limit;
 # a deeper chain is reported as incomplete rather than walked without bound).
 _MAX_VIEW_DEPTH = 64
+
+_CAVEAT_WHOLE_ROW = "a whole-row reference: which columns it reads is not reported"
+_CAVEAT_INHERITANCE = "a table with inheritance children is read: the children are not listed"
+_CAVEAT_FUNCTIONS = "a user function that is not IMMUTABLE is called: relations its body reads are not listed"
+_CAVEAT_DEPTH = f"views are nested more than {_MAX_VIEW_DEPTH} deep"
+REMEDIES = {
+    _CAVEAT_INHERITANCE: (
+        "use declarative partitioning (CREATE TABLE ... PARTITION BY, then PARTITION OF) instead of INHERITS"
+    ),
+    _CAVEAT_FUNCTIONS: (
+        "declare the function IMMUTABLE if its result depends on its arguments only, or read the tables in the "
+        "view itself (a join or subquery) instead of in the function"
+    ),
+    _CAVEAT_DEPTH: "read the tables through fewer nested views",
+}
+_PSEUDO_TYPE_REMEDY = "cast the expression to a named composite type or to TEXT"
+
 
 _LOCK_TIMEOUT = "10s"
 _STATEMENT_TIMEOUT = "60s"
@@ -293,11 +308,12 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
     # Why the relations (True) or only their columns (False) are incomplete.
     gaps: Dict[str, bool] = {}
     seen: Set[int] = {view_oid}
+    partitioned: Set[int] = set()
     pending: List[Tuple[int, int]] = [(view_oid, 0)]
     while pending:
         oid, depth = pending.pop()
         if depth > _MAX_VIEW_DEPTH:
-            gaps[f"views are nested more than {_MAX_VIEW_DEPTH} deep"] = True
+            gaps[_CAVEAT_DEPTH] = True
             continue
         by_relation: Dict[int, Tuple[RelationRef, Set[Optional[str]]]] = {}
         for is_rel, ref, sub, nsp, rel, kind, att, fnsp, fname, fvol, fset, whole_row, children in _rows(
@@ -309,7 +325,7 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
                 if fname is not None:
                     functions.add(FunctionRef(schema=str(fnsp), name=str(fname),
                                               volatility=_VOLATILITY.get(str(fvol)), returns_set=bool(fset)))
-                    if str(fnsp) != "pg_catalog":
+                    if str(fnsp) != "pg_catalog" and str(fvol) != "i":
                         gaps[_CAVEAT_FUNCTIONS] = True
                 continue
             if kind is None or str(kind) not in _RELKIND:
@@ -321,6 +337,8 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
             entry[1].add(None if int(sub) == 0 or att is None else str(att))
         for ref, (relation, columns) in by_relation.items():
             relations.add(relation)
+            if relation.kind == "partitioned table":
+                partitioned.add(ref)
             if relation.kind == "view":
                 if ref not in seen:
                     seen.add(ref)
@@ -329,6 +347,7 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
             named = {c for c in columns if c is not None}
             for column in named or {None}:
                 reads.add(ColumnRead(schema=relation.schema, table=relation.name, column=column))
+    relations |= _partitions(cur, partitioned)
     return _Dependencies(
         relations=tuple(sorted(relations)),
         reads=tuple(sorted(reads, key=_read_key)),
@@ -337,6 +356,24 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
         columns_complete=not gaps,
         caveats=tuple(sorted(gaps)),
     )
+
+
+_PARTITIONS_SQL = (
+    "WITH RECURSIVE tree(relid) AS ("
+    "SELECT inhrelid FROM pg_inherits WHERE inhparent = ANY(%s) "
+    "UNION SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.relid) "
+    "SELECT n.nspname, c.relname FROM tree JOIN pg_class c ON c.oid = tree.relid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace"
+)
+
+
+def _partitions(cur: Any, parents: Set[int]) -> Set[RelationRef]:
+    """Every partition, all levels, of the partitioned tables ``parents``
+    (UNION ends the recursion: the partition tree has no cycle)."""
+    if not parents:
+        return set()
+    return {RelationRef(schema=str(nsp), name=str(rel), kind="partition")
+            for nsp, rel in _rows(cur, _PARTITIONS_SQL, (sorted(parents),))}
 
 
 def _read_key(read: ColumnRead) -> Tuple[str, str, str]:

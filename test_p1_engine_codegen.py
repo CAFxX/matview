@@ -3986,9 +3986,13 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                 v_sql,
             )
 
-        # Without COUNT(*)/*, an UPDATE leaving the read columns unchanged is skipped.
+        # Without COUNT(*)/*, an UPDATE leaving the read columns unchanged is
+        # skipped. The engine reports those columns: generated from a connection.
+        live = sqlite3.connect(":memory:")
+        self.addCleanup(live.close)
+        live.executescript(ddl)
         p_cols = generate_materialized_view(
-            schemas,
+            live,
             "CREATE VIEW v_cols AS SELECT d.name, SUM(t.v) AS s FROM t JOIN d ON t.g = d.g GROUP BY d.name;",
             dialect=Dialect.SQLITE,
             accept_limitations=SQLITE_FLOAT_OPT_IN,

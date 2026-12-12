@@ -72,7 +72,8 @@ generation or `--apply` run prints it on stderr as a Python
 `OPAQUE_AGGREGATE_FULL_REFRESH` and `GROUPING_SETS_FULL_REFRESH` (the other
 fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`,
 `COLLATION_KEY_FALLBACK`, `UNCLASSIFIED_FUNCTION_FULL_REFRESH`,
-`SET_RETURNING_FULL_REFRESH` and `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`, described below and in the sections that
+`SET_RETURNING_FULL_REFRESH`, `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH` and
+`DEPENDENCY_MISMATCH_FULL_REFRESH`, described below and in the sections that
 follow).
 
 - A group-scoped recompute is exact only when the aggregate's result is a
@@ -133,6 +134,22 @@ follow).
   refused with the reason and a remedy. SQLite and offline
   generation from schema text type the columns from the declared base-table
   types.
+- Watched tables and columns. Registration (SQLite included) asks the engine
+  which base tables the view reads, through plain views, PostgreSQL partitions
+  included, and which of their columns: the maintenance triggers go on exactly
+  those tables, and an `UPDATE` that changes none of the columns read is
+  skipped. A view whose own reading by matview finds other tables (a CTE or
+  derived table named like a table) gets the always-exact full refresh,
+  announced as `DEPENDENCY_MISMATCH_FULL_REFRESH`; give every CTE and derived
+  table a name no table has to keep incremental maintenance. A view the
+  engine cannot fully account for (a PostgreSQL inheritance child, a
+  PostgreSQL function that is not `IMMUTABLE` or a MySQL/MariaDB stored
+  function that may read tables, relations it cannot resolve) is refused with
+  a remedy, as is a SQLite view that reads the registering connection's
+  temporary objects. `check_schema_drift` reports a view whose triggers no
+  longer cover those tables (an attached partition, say) as `triggers_missing`
+  or `triggers_orphaned`; `repair_view` reinstalls them. Offline generation
+  watches every column of matview's own table list.
 - Order-sensitive aggregates the planner already recognizes (`GROUP_CONCAT`,
   `STRING_AGG`, `ARRAY_AGG`, `json_group_*`) keep the group-scoped recompute
   when the call has an `ORDER BY` that is a total order of the input rows (it

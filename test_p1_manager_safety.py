@@ -26,6 +26,7 @@ from typing import Any, List, Optional, Set, Tuple
 from unittest.mock import MagicMock
 
 from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN
+from matview.engines import UnsupportedMaterializedViewError
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     DEFAULT_OBJECT_PREFIX,
@@ -1444,8 +1445,7 @@ class TestPlainViewAsSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nesting/expansion limit"):
             inline_plain_views("SELECT * FROM v0", deep_chain, dialect=Dialect.SQLITE, known_tables={"t"})
 
-        # 3. CTE shadowing: CTE of the same name shadows plain view; non-recursive CTE body
-        #    can read the plain view of the same name while the outer query reads the CTE.
+        # 3. CTE shadowing: CTE of the same name shadows plain view.
         conn = sqlite3.connect(":memory:")
         try:
             conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, v INTEGER NOT NULL);")
@@ -1459,10 +1459,12 @@ class TestPlainViewAsSource(unittest.TestCase):
             )
             self.assertEqual(conn.execute("SELECT g, s FROM mv_shadow").fetchall(), [("B", 20)])
 
-            mgr.register_view(
-                "CREATE VIEW mv_self_cte AS WITH pv AS (SELECT g, v * 10 AS v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g;"
-            )
-            self.assertEqual(conn.execute("SELECT g, s FROM mv_self_cte").fetchall(), [("A", 100)])
+            # SQLite itself rejects a non-recursive CTE that reads its own name
+            # ("circular reference"): there is no live view to equal, so it is refused.
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "circular reference: pv"):
+                mgr.register_view(
+                    "CREATE VIEW mv_self_cte AS WITH pv AS (SELECT g, v * 10 AS v FROM pv) SELECT g, SUM(v) AS s FROM pv GROUP BY g;"
+                )
 
             # 4. Referencing another registered materialized view (directly or via a plain view) is refused.
             with self.assertRaisesRegex(ValueError, "does not reference any known base tables"):
@@ -1655,10 +1657,13 @@ class TestPlainViewAsSource(unittest.TestCase):
                 ("mv_cte_s", "SELECT g, sv FROM pv_cte_s", "SELECT g, sv FROM pv_cte_s ORDER BY g"),
                 ("mv_paren_j", "SELECT a.g, SUM(a.v + b.v2) AS s FROM (pv_p1 a JOIN pv_p2 b ON b.id = a.id) GROUP BY a.g", "SELECT a.g, SUM(a.v + b.v2) FROM (pv_p1 a JOIN pv_p2 b ON b.id = a.id) GROUP BY a.g ORDER BY a.g"),
                 ("mv_main_qual", "SELECT main.pv_p1.g, SUM(main.pv_p1.v) AS s FROM main.pv_p1 GROUP BY main.pv_p1.g", "SELECT main.pv_p1.g, SUM(main.pv_p1.v) FROM main.pv_p1 GROUP BY main.pv_p1.g ORDER BY 1"),
-                ("mv_temp_shadow", "SELECT g, SUM(v) AS s FROM tv GROUP BY g", "SELECT g, SUM(v) FROM tv GROUP BY g ORDER BY g"),
                 ("mv_main_tv", "SELECT g, SUM(v) AS s FROM main.tv GROUP BY g", "SELECT g, SUM(v) FROM main.tv GROUP BY g ORDER BY g"),
                 ("mv_switch", "SELECT g, SUM(v) AS s FROM pv_switch GROUP BY g", "SELECT g, SUM(v) FROM pv_switch GROUP BY g ORDER BY g"),
             ]
+            # The TEMP view `tv` shadows the main one in this connection only, so the
+            # view's meaning depends on the session: refused, with the remedy.
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "temporary objects of the registering connection \\(tv\\).*Remedy: "):
+                mgr.register_view("CREATE VIEW mv_temp_shadow AS SELECT g, SUM(v) AS s FROM tv GROUP BY g;")
             plans = {}
             for vn, sel, _ in views:
                 plans[vn] = mgr.register_view(f"CREATE VIEW {vn} AS {sel};")

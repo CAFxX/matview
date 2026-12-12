@@ -60,6 +60,7 @@ OPAQUE_AGGREGATE_FULL_REFRESH = "OPAQUE_AGGREGATE_FULL_REFRESH"
 GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
 SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
+DEPENDENCY_MISMATCH_FULL_REFRESH = "DEPENDENCY_MISMATCH_FULL_REFRESH"
 # The incremental alternative the SET_RETURNING_FULL_REFRESH remedy names; the tests register it.
 SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
@@ -542,6 +543,19 @@ class ExactAggregateRoutingMixin(MixinHost):
     # -------------------------------------------------------------- routing
     def _exact_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
         """The full-refresh fallback this view needs for an exact result, if any."""
+        if self.view.dependency_mismatch:
+            return ExactRoutingFallback(
+                DEPENDENCY_MISMATCH_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                f"{self.view.dependency_mismatch}; the incremental rules are derived from matview's own reading "
+                "of the definition, so only re-running the original query on every write to the tables the "
+                "engine reports is exact.",
+                FULL_REFRESH_COST,
+                "no change is needed for an exact result; to enable incremental maintenance, give every CTE "
+                "and derived table a name that no table has, and spell every table name as it is declared "
+                "(case and quotes included).",
+                (),
+            )
         if self._view_has_grouping_sets():
             return ExactRoutingFallback(
                 GROUPING_SETS_FULL_REFRESH,
@@ -963,7 +977,7 @@ class ExactAggregateRoutingMixin(MixinHost):
 
     def _bound_output_type(self, column: str) -> Optional[str]:
         """The engine's bound type of the view's output column ``column``
-        (MaterializedViewManager._with_bound_types), verbatim: its spelling is
+        (MaterializedViewManager._with_bound_view), verbatim: its spelling is
         valid DDL and keeps modifiers, UNSIGNED and the collation. None for a
         name that is not an output column, and offline."""
         return dict(self.view.native_result_types).get(column.lower())

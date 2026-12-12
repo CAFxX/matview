@@ -376,6 +376,17 @@ def test_sources_hidden_from_statement_triggers_are_refused(make_env, shape: str
     env = make_env(views=[], schema_sql=schema, seed=False)
     import psycopg2
 
+    from matview.engines import UnsupportedMaterializedViewError
+
+    if shape == "inherits_parent":
+        # The engine does not list inheritance children as dependencies:
+        # refused before anything is installed, with the remedy.
+        with pytest.raises(UnsupportedMaterializedViewError, match="inheritance children.*declarative partitioning"):
+            env.manager.register_view(f"CREATE VIEW v_refused AS SELECT g, COUNT(*) AS c FROM {source} GROUP BY g;")
+        env.rollback()
+        assert env.manager.get_catalog() == {}
+        env.commit()
+        return
     with pytest.raises(psycopg2.Error) as excinfo:
         env.manager.register_view(f"CREATE VIEW v_refused AS SELECT g, COUNT(*) AS c FROM {source} GROUP BY g;")
     env.rollback()
