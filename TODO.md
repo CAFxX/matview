@@ -111,7 +111,6 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 - [ ] **PostgreSQL `SUM` over a numeric column of an inlined plain `DISTINCT ON` view is refused as floating point** (also on `master`; reported by the review of PR 406).
 - [ ] **SQLite `rowid` in `WHERE`: the view registers, then every INSERT into the source fails** (also on `master`; reported by the review of PR 410).
 - [ ] **MySQL `CHAR(65)` and `FIELD()` are stored as text** (also on `master`; reported by the review of PR 410).
-- [ ] **MySQL `VALUES(g)` in a view: it registers, then every INSERT fails** (also on `master`; reported by the review of PR 410).
 - [ ] **A join with a `(VALUES ..)` item** (reported by the review of PR 388 as divergent, predates it; the simple PG 18 inner and left join shapes tried while fixing PR 388 matched): reproduce per engine, then fix or refuse.
 - [ ] **MySQL `_utf8mb4'..'` column fails registration** (also on `master`; MySQL 8.4 reproduced with `_utf8mb4'/* y */'`: raw `DataError` 1265).
 - [ ] **A `ViewSpec` parsed under another dialect and compiled for MySQL drops `/*! .. */` silently** (internal API; reported by the review of PR 400).
