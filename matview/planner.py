@@ -3385,6 +3385,8 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             self._enforce_pg_no_whole_row_or_system_columns()
             self._enforce_pg_no_stable_or_session_dependent_exprs()
+        elif self.dialect == Dialect.MYSQL:
+            self._enforce_mysql_no_values_function()
 
         if (
             len(v.joins) == 1
@@ -3429,6 +3431,36 @@ class PlannerMixin(MixinHost):
                         )
 
         self._validate_user_indexes()
+
+    def _enforce_mysql_no_values_function(self) -> None:
+        """Refuse MySQL ``VALUES(col)`` (and MariaDB ``VALUE(col)``) function calls in views.
+
+        ``VALUES(col)`` / ``VALUE(col)`` is only meaningful inside
+        ``INSERT ... ON DUPLICATE KEY UPDATE``; in a view ``SELECT`` it evaluates
+        to ``NULL``, and inside maintenance triggers ``VALUES(NEW.col)`` fails
+        every base-table write with MySQL error 1054
+        (``Unknown column '' in 'VALUES() function'``).
+        """
+        try:
+            root = parse_sql_ast(self.view.raw_select_sql, dialect=Dialect.MYSQL)
+        except sqlglot.errors.SqlglotError:
+            return
+        disallowed = (
+            frozenset({"VALUES", "VALUE"})
+            if self.subdialect == EngineSubdialect.MARIADB
+            else frozenset({"VALUES"})
+        )
+        for node in root.find_all(sqlglot_exp.Anonymous):
+            if isinstance(node.parent, sqlglot_exp.Dot) and node.parent.expression is node:
+                continue
+            fn_name = str(node.name).upper()
+            if fn_name in disallowed:
+                raise UnsupportedMaterializedViewError(
+                    f"View '{self.logical_view_name}' calls {node.sql(dialect='mysql')!r}, "
+                    f"which is only valid inside INSERT ... ON DUPLICATE KEY UPDATE and fails "
+                    f"inside MySQL/MariaDB maintenance triggers. "
+                    f"Replace {fn_name}(...) with NULL (its value in a SELECT) or reference the column directly."
+                )
 
     def _exposed_view_columns(self) -> List[str]:
         if len(self.view.select_items) == 1 and self.view.select_items[0].raw_expr.strip() == "*":
