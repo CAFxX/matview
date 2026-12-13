@@ -172,12 +172,8 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 
 Semantics
 
-- [ ] **MySQL `drop_view()` dependency analysis is unreliable** (found reviewing PR 388, predates it; MySQL 9.7 unless stated; its own PR, with review):
-  - One trigger anywhere on the server whose body names a table containing a backtick makes every `drop_view()` refuse (8.4 and 9.7: `information_schema` garbles the doubled backtick; MariaDB 11.8 does not). This is why the MySQL CI job runs `test_generated_code_environment.py` serially.
-  - A garbled body that still tokenizes hides names: a user trigger `SELECT .. FROM <backtick table> AS x, mv, <backtick table> AS y` does not stop `DROP` of `mv`.
-  - A string such as `"\""` is read without its backslash escape and swallows the names after it (analyzer reproduced offline; end to end by review).
-  - A user without the `TRIGGER` privilege on another database does not see its triggers, so they do not stop the drop (reported by review).
-  - Fix: analyze `SHOW CREATE TRIGGER` text tokenized under the trigger's `sql_mode`, and refuse on any doubt (unreadable, hidden, or not enumerable); check views, routines and events for the same.
+- [ ] **MySQL/MariaDB `drop_view()` dependency tokenizer edge cases** (pre-existing): MariaDB `/*M!...*/` executable comments are not scanned by `view_drop._mysql_mentions`, and `1--1` (no whitespace after `--`) is read as a line comment instead of subtraction.
+- [ ] **MySQL CI still runs `test_generated_code_environment.py` serially** (`.github/workflows/ci.yml`): the reason (its backtick table made `drop_view()` refuse elsewhere) is fixed; move it back into the parallel tasks and measure.
 - [ ] **MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`** (SEM-F6; MySQL 8.4, MariaDB 11.8): projections, keys and WHERE diverge silently. Fix: refuse as session-dependent with a remedy, or apply the function in the reader view.
   - Repro (MySQL 8.4.13; from the removed event-counting example, git history at 019ca745): `viewed_at TIMESTAMP(6)`, an hourly view with `CAST(DATE_FORMAT(viewed_at, '%Y-%m-%d %H:00:00') AS DATETIME)`, one event `2024-03-01 10:30:00` written under `time_zone = '+00:00'`: the view and the live view both show bucket `10:00:00`; read under `time_zone = '+05:00'` the live view shows `15:00:00` and the view still `10:00:00`.
 - [ ] **Drift reports ok after table swaps and partition maintenance** (SEM-F9, CON-F13; MySQL 8.4, MariaDB 11.8): RENAME swaps leave triggers on the old table; TRUNCATE, DROP and EXCHANGE PARTITION desync silently (EXCHANGE not concluded on MariaDB). Fix: compare each trigger's event table, timing and body and the partition or table identity with the catalog; explicit refused-by-default limitation for partitioned sources; swap tests on all engines.
