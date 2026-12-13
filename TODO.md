@@ -141,7 +141,7 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 - [ ] **`CREATE VIEW mv (a, b) AS ...` fails with a raw `ValueError` "missing view name"** (also on `master`; reported by the review of PR 406).
 - [ ] **PostgreSQL `SUM` over a numeric column of an inlined plain `DISTINCT ON` view is refused as floating point** (also on `master`; reported by the review of PR 406).
 - [ ] **P0: SQLite grouped views with non-grouped expressions (`a + b`, `max(a, b)`) are accepted and diverge**, and `sum(v) + a` registers but cannot be read (also on `master`; reported by the review of PR 407).
-- [ ] **SQLite `rowid` in `WHERE`: the view registers, then every INSERT into the source fails** (also on `master`; reported by the review of PR 410).
+- [x] **SQLite `rowid` in `WHERE`: the view registers, then every INSERT into the source fails** (also on `master`; reported by the review of PR 410): `_enforce_sqlite_no_implicit_rowid` in `matview/planner.py` now refuses unqualified SQLite implicit `rowid`/`_rowid_`/`oid` references with `UnsupportedMaterializedViewError` and a table-qualification / explicit `INTEGER PRIMARY KEY` remedy, while keeping qualified forms (`t.rowid = u.id`, `WHERE t.rowid > 1`), declared columns, and aliases working. Verified live on SQLite and with 2 curated mutants (`TestSqliteImplicitRowid`).
 - [ ] **P0: SQLite `IN (subquery)` projected in a `UNION ALL` arm is not maintained** (also on `master`; reported by the review of PR 410).
 - [ ] **MySQL `CHAR(65)` and `FIELD()` are stored as text** (also on `master`; reported by the review of PR 410).
 - [ ] **MySQL `VALUES(g)` in a view: it registers, then every INSERT fails** (also on `master`; reported by the review of PR 410).

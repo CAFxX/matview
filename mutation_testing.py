@@ -1850,6 +1850,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-implicit-rowid-check-skipped",
+        source_path="matview/planner.py",
+        original="        elif self.dialect == Dialect.SQLITE:\n            self._enforce_sqlite_no_implicit_rowid()",
+        replacement="        elif False and self.dialect == Dialect.SQLITE:\n            self._enforce_sqlite_no_implicit_rowid()",
+        target_test=(
+            "test_generated_code_environment.TestSqliteImplicitRowid."
+            "test_refuses_implicit_rowid_and_allows_declared_columns_and_remedy"
+        ),
+    ),
+    Mutant(
+        name="sqlite-implicit-rowid-misses-oid-alias",
+        source_path="matview/planner.py",
+        original="        rowid_names = frozenset({\"rowid\", \"_rowid_\", \"oid\"})",
+        replacement="        rowid_names = frozenset({\"rowid\", \"_rowid_\"})",
+        target_test=(
+            "test_generated_code_environment.TestSqliteImplicitRowid."
+            "test_refuses_implicit_rowid_and_allows_declared_columns_and_remedy"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

@@ -2396,3 +2396,84 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestSqliteImplicitRowid(unittest.TestCase):
+    """SQLite views must refuse implicit rowid/_rowid_/oid aliases while allowing declared columns and aliases."""
+
+    def test_refuses_implicit_rowid_and_allows_declared_columns_and_remedy(self) -> None:
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE t (k TEXT PRIMARY KEY, g INTEGER, v INTEGER) STRICT;
+                CREATE TABLE t_id (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT;
+                CREATE TABLE t_explicit (rowid INTEGER PRIMARY KEY, oid TEXT, g INTEGER, v INTEGER) STRICT;
+                CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER) STRICT;
+                INSERT INTO t VALUES ('a', 1, 10), ('b', 1, 20), ('c', 2, 30);
+                INSERT INTO t_id VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+                INSERT INTO t_explicit VALUES (1, 'x', 1, 10), (2, 'y', 1, 20), (3, 'z', 2, 30);
+                INSERT INTO u VALUES (1, 1), (2, 2);
+                """
+            )
+            mgr = MaterializedViewManager(conn, Dialect.SQLITE)
+
+            refused = [
+                ("mv_where_rowid", "SELECT g, SUM(v) AS s FROM t WHERE rowid > 1 GROUP BY g"),
+                ("mv_where__rowid_", "SELECT g, SUM(v) AS s FROM t WHERE _rowid_ > 1 GROUP BY g"),
+                ("mv_where_oid", "SELECT g, SUM(v) AS s FROM t WHERE oid > 1 GROUP BY g"),
+                ("mv_proj_where_rowid", "SELECT k, g FROM t WHERE rowid > 1"),
+                ("mv_select_rowid", "SELECT rowid AS rid, g FROM t"),
+                ("mv_where_rowid_on_id_tbl", "SELECT g, SUM(v) AS s FROM t_id WHERE rowid > 1 GROUP BY g"),
+                ("mv_cte_rowid", "WITH c AS (SELECT g, v FROM t WHERE rowid > 1) SELECT g, SUM(v) AS s FROM c GROUP BY g"),
+                ("mv_union_rowid", "SELECT k, g FROM t WHERE rowid > 1 UNION ALL SELECT k, g FROM t WHERE g = 2"),
+            ]
+            for vname, body in refused:
+                with self.subTest(phase="refused", view=vname):
+                    with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                        mgr.register_view(f"CREATE VIEW {vname} AS {body};")
+                    self.assertIn("INTEGER PRIMARY KEY", str(ctx.exception))
+
+            allowed = [
+                ("ok_remedy_id", "SELECT g, SUM(v) AS s FROM t_id WHERE id > 1 GROUP BY g"),
+                ("ok_qual_join_on_rowid", "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.rowid = u.id GROUP BY t.g"),
+                ("ok_qual_join_where_rowid", "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g = u.g WHERE t.rowid > 1 GROUP BY t.g"),
+                ("ok_qual_single_where_rowid", "SELECT t.g, SUM(t.v) AS s FROM t WHERE t.rowid > 1 GROUP BY t.g"),
+                ("ok_qual_subq_rowid", "SELECT u.g FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.g = u.g AND t.rowid > 1)"),
+                ("ok_declared_rowid", "SELECT g, SUM(v) AS s FROM t_explicit WHERE rowid > 1 GROUP BY g"),
+                ("ok_declared_oid", "SELECT oid, g FROM t_explicit WHERE oid <> 'x'"),
+                ("ok_alias_oid_order", "SELECT id AS oid, g FROM t_id ORDER BY oid"),
+                ("ok_cte_alias_rowid", "WITH c AS (SELECT id AS rowid, g, v FROM t_id) SELECT g, SUM(v) AS s FROM c WHERE rowid > 1 GROUP BY g"),
+                ("ok_subq_alias_rowid", "SELECT sub.rowid, sub.g FROM (SELECT id AS rowid, g FROM t_id) AS sub WHERE sub.rowid > 1"),
+            ]
+            for vname, body in allowed:
+                with self.subTest(phase="initial", view=vname):
+                    mgr.register_view(f"CREATE VIEW {vname} AS {body};")
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+
+            for stmt in (
+                "INSERT INTO t VALUES ('d', 2, 40);",
+                "UPDATE t SET v = 25 WHERE k = 'b';",
+                "DELETE FROM t WHERE k = 'a';",
+                "INSERT INTO u VALUES (4, 2);",
+                "INSERT INTO t_id VALUES (4, 1, 40);",
+                "UPDATE t_id SET v = 25 WHERE id = 2;",
+                "DELETE FROM t_id WHERE id = 3;",
+                "INSERT INTO t_explicit VALUES (4, 'w', 2, 50);",
+                "UPDATE t_explicit SET oid = 'x' WHERE rowid = 2;",
+                "DELETE FROM t_explicit WHERE rowid = 1;",
+            ):
+                conn.execute(stmt)
+                conn.commit()
+
+            for vname, body in allowed:
+                with self.subTest(phase="after_dml", view=vname):
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+        finally:
+            conn.close()

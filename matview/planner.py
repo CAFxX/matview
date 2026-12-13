@@ -3385,6 +3385,8 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             self._enforce_pg_no_whole_row_or_system_columns()
             self._enforce_pg_no_stable_or_session_dependent_exprs()
+        elif self.dialect == Dialect.SQLITE:
+            self._enforce_sqlite_no_implicit_rowid()
 
         if (
             len(v.joins) == 1
@@ -3429,6 +3431,42 @@ class PlannerMixin(MixinHost):
                         )
 
         self._validate_user_indexes()
+
+    def _enforce_sqlite_no_implicit_rowid(self) -> None:
+        """Refuse unqualified SQLite implicit ``rowid`` / ``_rowid_`` / ``oid`` references.
+
+        Unqualified implicit rowid aliases are not declared table columns, so
+        trigger rewriting leaves them bare (failing writes with
+        ``OperationalError: no such column``). Table-qualified references
+        (e.g. ``t.rowid``) and explicitly declared columns or aliases with
+        those names are allowed.
+        """
+        rowid_names = frozenset({"rowid", "_rowid_", "oid"})
+        declared: Set[str] = {
+            c.lower()
+            for t in self.view.referenced_tables
+            for ts in (self._schemas_lower.get(t.lower()),)
+            if ts is not None
+            for c in ts.columns
+        }
+        try:
+            root = parse_sql_ast(self.view.raw_select_sql, dialect=Dialect.SQLITE)
+        except sqlglot.errors.SqlglotError:
+            return
+        aliased: Set[str] = {
+            a.alias.lower() for a in root.find_all(sqlglot_exp.Alias) if a.alias
+        }
+        for col in root.find_all(sqlglot_exp.Column):
+            if col.table:
+                continue
+            cname = col.name.lower()
+            if cname in rowid_names and cname not in declared and cname not in aliased:
+                raise UnsupportedMaterializedViewError(
+                    f"View '{self.logical_view_name}' references unqualified SQLite implicit rowid "
+                    f"alias {col.sql(dialect='sqlite')!r}, which fails inside maintenance triggers. "
+                    f"Qualify it with its table name or declare an explicit INTEGER PRIMARY KEY "
+                    f"column (for example, id INTEGER PRIMARY KEY) and reference that column instead."
+                )
 
     def _exposed_view_columns(self) -> List[str]:
         if len(self.view.select_items) == 1 and self.view.select_items[0].raw_expr.strip() == "*":
