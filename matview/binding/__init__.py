@@ -236,6 +236,8 @@ class BoundView:
     # Assumptions the engine could not verify for this bind (for example MySQL
     # temporary tables of the caller's session, which no catalog lists).
     caveats: Tuple[str, ...] = ()
+    # PostgreSQL GUC-dependent text/JSON/XML output formatting refusal, if any.
+    guc_output_error: Optional[str] = None
 
     def __post_init__(self) -> None:
         assert self.relations_complete or not self.column_reads_complete, "columns of unlisted relations are unknown"

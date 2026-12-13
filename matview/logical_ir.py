@@ -326,6 +326,10 @@ class ViewSpec:
     # are not the engine's tables, None when they are: the view is then
     # maintained by full refresh, with triggers on ``engine_tables``.
     dependency_mismatch: Optional[str] = None
+    # PostgreSQL GUC-dependent text/JSON/XML output formatting refusal from
+    # matview.binding, if any (raised after planner checks so stable/volatile
+    # and whole-row refusals keep their established priority).
+    bound_guc_output_error: Optional[str] = None
 
     def __post_init__(self) -> None:
         for name in (
