@@ -1930,6 +1930,36 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="mysql-partitioned-source-not-refused",
+        source_path="matview/planner.py",
+        original="                if ts and ts.is_partitioned:\n                    lims.append(",
+        replacement="                if False and ts and ts.is_partitioned:\n                    lims.append(",
+        target_test=(
+            "test_p1_manager_safety.TestDriftSwapsAndPartitions."
+            "test_mysql_partitioned_source_refused_by_default_and_accepted_with_warning"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-drift-ignores-ddl-tokens",
+        source_path="matview/manager.py",
+        original='                    if live_tokens != exp_tokens:\n                        out[name] = "triggers_modified"\n                        break',
+        replacement='                    if False and live_tokens != exp_tokens:\n                        out[name] = "triggers_modified"\n                        break',
+        target_test=(
+            "test_p1_manager_safety.TestDriftSwapsAndPartitions."
+            "test_sqlite_table_swap_and_trigger_tamper_drift_and_repair"
+        ),
+    ),
+    Mutant(
+        name="repair-view-ignores-trigger-relation-mismatch",
+        source_path="matview/manager.py",
+        original="            ) or (self._trigger_relation_mismatch(plan) is not None)",
+        replacement="            ) or (False and self._trigger_relation_mismatch(plan) is not None)",
+        target_test=(
+            "test_p1_manager_safety.TestDriftSwapsAndPartitions."
+            "test_sqlite_table_swap_and_trigger_tamper_drift_and_repair"
+        ),
+    ),
 )
 
 
