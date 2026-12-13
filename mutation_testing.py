@@ -1850,6 +1850,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-ungrouped-expr-check-skipped",
+        source_path="matview/planner_exact_routing.py",
+        original="        sqlite_ungrouped = self._sqlite_non_grouped_columns()\n        if sqlite_ungrouped:",
+        replacement="        sqlite_ungrouped = self._sqlite_non_grouped_columns()\n        if False and sqlite_ungrouped:",
+        target_test=(
+            "test_generated_code_environment.TestSqliteUngroupedExpressions."
+            "test_ungrouped_expressions_fall_back_to_exact_full_refresh_and_pk_group_stays_incremental"
+        ),
+    ),
+    Mutant(
+        name="sqlite-ungrouped-scalar-minmax-treated-as-agg",
+        source_path="matview/planner_exact_routing.py",
+        original="            return is_aggregate_call(node, extra_aggs, \"sqlite\")",
+        replacement="            return isinstance(node, (sqlglot_exp.AggFunc, sqlglot_exp.Greatest, sqlglot_exp.Least)) or is_aggregate_call(node, extra_aggs, \"sqlite\")",
+        target_test=(
+            "test_generated_code_environment.TestSqliteUngroupedExpressions."
+            "test_ungrouped_expressions_fall_back_to_exact_full_refresh_and_pk_group_stays_incremental"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

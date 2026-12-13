@@ -2396,3 +2396,124 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestSqliteUngroupedExpressions(unittest.TestCase):
+    """SQLite grouped views referencing non-grouped columns outside aggregates
+    (or HAVING/ORDER BY identifiers matching a base-table column) fall back to
+    exact full refresh with diagnostic SQLITE_UNGROUPED_COLUMN_FULL_REFRESH,
+    while properly grouped views and primary-key-grouped views stay incremental."""
+
+    def test_ungrouped_expressions_fall_back_to_exact_full_refresh_and_pk_group_stays_incremental(self) -> None:
+        import sqlite3
+        from matview.engines import MaintenanceStrategy
+        from matview.planner_exact_routing import SQLITE_UNGROUPED_COLUMN_FULL_REFRESH
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, a INTEGER, b INTEGER, v INTEGER) STRICT;
+                CREATE TABLE u (id INTEGER PRIMARY KEY, t_id INTEGER, w INTEGER) STRICT;
+                INSERT INTO t VALUES
+                    (1, 1, 2, 5, 10),
+                    (2, 1, 1, 3, 20),
+                    (3, 2, 4, 9, 30),
+                    (4, 2, 5, 6, 40);
+                INSERT INTO u VALUES (1, 1, 5), (2, 2, 8), (3, 3, 12);
+                """
+            )
+            mgr = MaterializedViewManager(conn, Dialect.SQLITE)
+
+            fallback_views = [
+                ("mv_ab", "SELECT g, a + b AS ab FROM t GROUP BY g"),
+                ("mv_max2", "SELECT g, max(a, b) AS m FROM t GROUP BY g"),
+                ("mv_min2", "SELECT g, min(a, b) AS m FROM t GROUP BY g"),
+                ("mv_sum_plus_a", "SELECT g, SUM(v) + a AS sa FROM t GROUP BY g"),
+                ("mv_bare_no_agg", "SELECT g, a FROM t GROUP BY g"),
+                ("mv_global_agg_expr", "SELECT a + b AS ab, SUM(v) AS s FROM t"),
+                ("mv_having_ungrouped", "SELECT g, SUM(v) AS s FROM t GROUP BY g HAVING a > 0"),
+                ("mv_having_alias_shadow", "SELECT g, SUM(v) AS a FROM t GROUP BY g HAVING a > 3"),
+                ("mv_order_ungrouped", "SELECT g, SUM(v) AS s FROM t GROUP BY g ORDER BY a"),
+                ("mv_window_ungrouped", "SELECT g, SUM(v) OVER (PARTITION BY a) AS w FROM t GROUP BY g"),
+                ("mv_join_ungrouped", "SELECT t.g, t.a + u.w AS aw, SUM(t.v) AS s FROM t JOIN u ON t.id = u.t_id GROUP BY t.g"),
+                ("mv_cte_ungrouped", "WITH c AS (SELECT g, a + b AS ab FROM t GROUP BY g) SELECT g, ab FROM c"),
+                ("mv_union_ungrouped", "SELECT g, a + b AS ab FROM t GROUP BY g UNION ALL SELECT g, a + b AS ab FROM t GROUP BY g"),
+                ("mv_star_grouped", "SELECT * FROM t GROUP BY g"),
+                ("mv_corr_ungrouped", "SELECT t.g, (SELECT COUNT(*) FROM u WHERE u.w = t.a) AS c FROM t GROUP BY t.g"),
+            ]
+            for vname, body in fallback_views:
+                with self.subTest(phase="fallback_register", view=vname):
+                    plan = mgr.register_view(f"CREATE VIEW {vname} AS {body};")
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC, vname)
+                    matching = [d for d in plan.strategy_diagnostics if d.code == SQLITE_UNGROUPED_COLUMN_FULL_REFRESH]
+                    self.assertTrue(matching, (vname, [d.code for d in plan.strategy_diagnostics]))
+                    self.assertIn(
+                        "exact result required: falling back to strategy full refresh",
+                        matching[0].message,
+                    )
+                    self.assertIn(
+                        "SQLite evaluates a non-grouped column on an arbitrary row of the group",
+                        matching[0].message,
+                    )
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+
+            incremental_views = [
+                ("ok_pk_group", "SELECT id, a + b AS ab, SUM(v) AS s FROM t GROUP BY id"),
+                ("ok_remedy_groupby", "SELECT g, a + b AS ab, max(a, b) AS m, SUM(v) + a AS sa FROM t GROUP BY g, a, b"),
+                ("ok_remedy_agg", "SELECT g, MIN(a) + MAX(b) AS ab, MAX(a) AS ma, SUM(v) + MIN(a) AS sa FROM t GROUP BY g"),
+                ("ok_expr_group", "SELECT (g + 1) * 2 AS x, SUM(v) AS s FROM t GROUP BY g + 1"),
+                ("ok_pos_group", "SELECT g + 1 AS k, SUM(v) AS s FROM t GROUP BY 1"),
+                ("ok_alias_group", "SELECT g + 1 AS k, SUM(v) AS s FROM t GROUP BY k"),
+                ("ok_sum_plus_g", "SELECT g, SUM(v) + g AS sg FROM t GROUP BY g"),
+                ("ok_scalar_max_g", "SELECT g, max(g, 0) AS mg, SUM(v) AS s FROM t GROUP BY g"),
+                ("ok_filter_agg", "SELECT g, SUM(v) FILTER (WHERE a > 2) AS sf FROM t GROUP BY g"),
+                ("ok_having_order_alias", "SELECT g, SUM(v) AS s FROM t GROUP BY g HAVING s > 0 ORDER BY s DESC"),
+                ("ok_count_agg", "SELECT g, COUNT(v) AS cv, GROUP_CONCAT(a, ',') AS gc FROM t GROUP BY g"),
+                ("ok_join_grouped", "SELECT t.g, SUM(t.v) + t.g AS sg, COUNT(u.id) AS n FROM t JOIN u ON t.id = u.t_id GROUP BY t.g"),
+                ("ok_corr_grouped", "SELECT t.g, (SELECT COUNT(*) FROM u WHERE u.t_id = t.g) AS c FROM t GROUP BY t.g"),
+            ]
+            for vname, body in incremental_views:
+                with self.subTest(phase="incremental_register", view=vname):
+                    plan = mgr.register_view(f"CREATE VIEW {vname} AS {body};")
+                    self.assertFalse(
+                        any(d.code == SQLITE_UNGROUPED_COLUMN_FULL_REFRESH for d in plan.strategy_diagnostics),
+                        (vname, [d.code for d in plan.strategy_diagnostics]),
+                    )
+                    if vname == "ok_pk_group":
+                        self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+
+            all_views = fallback_views + incremental_views
+            for stmt in (
+                "INSERT INTO t VALUES (5, 1, 9, 1, 50), (6, 3, 2, 8, 60);",
+                "UPDATE t SET a = 10, b = 12, v = 25 WHERE id = 2;",
+                "DELETE FROM t WHERE id = 1;",
+                "INSERT INTO u VALUES (4, 1, 99);",
+                "DELETE FROM u WHERE id = 2;",
+            ):
+                conn.execute(stmt)
+                conn.commit()
+                for vname, body in all_views:
+                    with self.subTest(phase="after_dml", stmt=stmt[:30], view=vname):
+                        got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                        want = conn.execute(body).fetchall()
+                        self.assertEqual(_bag(got), _bag(want), (vname, stmt, got, want))
+
+            # Rollback must preserve exact parity across all fallback and incremental views.
+            conn.execute("BEGIN")
+            conn.execute("UPDATE t SET a = 99, v = 999 WHERE id = 3;")
+            conn.execute("DELETE FROM t WHERE id = 4;")
+            conn.execute("INSERT INTO u VALUES (5, 3, 77);")
+            conn.rollback()
+            for vname, body in all_views:
+                with self.subTest(phase="after_rollback", view=vname):
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(body).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+        finally:
+            conn.close()

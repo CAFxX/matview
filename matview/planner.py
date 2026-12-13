@@ -2503,6 +2503,57 @@ class PlannerMixin(MixinHost):
             if _has_subquery_aggregate(text, self.dialect)
         }
 
+        # Map table-qualified projected group columns (e.g. t.g -> "g") so
+        # compound aggregate reader expressions and HAVING clauses resolve
+        # against the stored MV table's column names.
+        qual_group_map: Dict[Tuple[str, str], str] = {}
+        projected_non_agg_aliases: Set[str] = set()
+        for g_it in v.select_items:
+            if g_it.is_aggregate:
+                continue
+            projected_non_agg_aliases.add(g_it.alias.lower())
+            try:
+                g_node = parse_sql_ast(g_it.raw_expr, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                continue
+            if isinstance(g_node, sqlglot_exp.Column) and g_node.name and g_node.table and not g_node.args.get("db"):
+                qual_group_map[(g_node.table.lower(), g_node.name.lower())] = self._q(g_it.alias)
+
+        def _strip_qual_group_refs(sql_text: str) -> str:
+            if not qual_group_map:
+                return sql_text
+            try:
+                toks = _tokenize_sql(sql_text, read=sg_d)
+            except sqlglot.errors.SqlglotError:
+                return sql_text
+            if not toks:
+                return sql_text
+            parts: List[str] = []
+            cur = 0
+            idx = 0
+            while idx < len(toks):
+                if (
+                    idx + 2 < len(toks)
+                    and _is_word_or_ident_token(toks[idx])
+                    and toks[idx + 1].token_type == SQLGlotTokenType.DOT
+                    and _is_word_or_ident_token(toks[idx + 2])
+                ):
+                    pair_k = (toks[idx].text.lower(), toks[idx + 2].text.lower())
+                    repl_al = qual_group_map.get(pair_k)
+                    if repl_al is not None:
+                        if toks[idx].start > cur:
+                            parts.append(sql_text[cur : toks[idx].start])
+                        parts.append(repl_al)
+                        cur = toks[idx + 2].end + 1
+                        idx += 3
+                        continue
+                idx += 1
+            if cur == 0:
+                return sql_text
+            if cur < len(sql_text):
+                parts.append(sql_text[cur:])
+            return "".join(parts)
+
         all_ok = True
         for it in v.select_items:
             if (it.is_aggregate and it.raw_expr in subquery_agg_texts) or (
@@ -2545,6 +2596,17 @@ class PlannerMixin(MixinHost):
                     reader_exprs[it.alias] = it.alias
             else:
                 rewritten_e, ok = _extract_agg_calls_from_expr(it.raw_expr)
+                if ok:
+                    rewritten_e = _strip_qual_group_refs(rewritten_e)
+                    stored_aliases = projected_non_agg_aliases | {w.alias.lower() for w in work_items}
+                    try:
+                        rewritten_ast = parse_sql_ast(rewritten_e, dialect=self.dialect)
+                        for col_ref in rewritten_ast.find_all(sqlglot_exp.Column):
+                            if col_ref.table or col_ref.name.lower() not in stored_aliases:
+                                ok = False
+                                break
+                    except sqlglot.errors.SqlglotError:
+                        ok = False
                 if not ok:
                     all_ok = False
                     work_items.append(it)
@@ -2560,47 +2622,7 @@ class PlannerMixin(MixinHost):
                 else _extract_agg_calls_from_expr(v.having_clause)
             )
             if ok_h:
-                # Also strip table qualifiers on group columns in HAVING if they match group aliases
-                qual_group_map: Dict[Tuple[str, str], str] = {}
-                for g_it in v.select_items:
-                    if g_it.is_aggregate:
-                        continue
-                    try:
-                        g_node = parse_sql_ast(g_it.raw_expr, dialect=self.dialect)
-                    except sqlglot.errors.SqlglotError:
-                        continue
-                    if isinstance(g_node, sqlglot_exp.Column) and g_node.name and g_node.table and not g_node.args.get("db"):
-                        qual_group_map[(g_node.table.lower(), g_node.name.lower())] = self._q(g_it.alias)
-                if qual_group_map:
-                    try:
-                        rh_toks = _tokenize_sql(rh, read=sg_d)
-                    except sqlglot.errors.SqlglotError:
-                        rh_toks = []
-                    if rh_toks:
-                        rh_parts: List[str] = []
-                        rh_cur = 0
-                        rh_i = 0
-                        while rh_i < len(rh_toks):
-                            if (
-                                rh_i + 2 < len(rh_toks)
-                                and _is_word_or_ident_token(rh_toks[rh_i])
-                                and rh_toks[rh_i + 1].token_type == SQLGlotTokenType.DOT
-                                and _is_word_or_ident_token(rh_toks[rh_i + 2])
-                            ):
-                                pair_k = (rh_toks[rh_i].text.lower(), rh_toks[rh_i + 2].text.lower())
-                                repl_al = qual_group_map.get(pair_k)
-                                if repl_al is not None:
-                                    if rh_toks[rh_i].start > rh_cur:
-                                        rh_parts.append(rh[rh_cur : rh_toks[rh_i].start])
-                                    rh_parts.append(repl_al)
-                                    rh_cur = rh_toks[rh_i + 2].end + 1
-                                    rh_i += 3
-                                    continue
-                            rh_i += 1
-                        if rh_cur < len(rh):
-                            rh_parts.append(rh[rh_cur:])
-                        rh = "".join(rh_parts)
-                rewritten_having = rh
+                rewritten_having = _strip_qual_group_refs(rh)
             else:
                 all_ok = False
                 rewritten_having = v.having_clause

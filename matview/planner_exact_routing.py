@@ -20,7 +20,7 @@ Each fallback is announced through ``matview.diagnostics``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -32,6 +32,7 @@ from .aggregate_semantics import (
     aggregate_calls,
     known_aggregate_names,
     aggregate_order_keys,
+    is_aggregate_call,
     is_order_sensitive,
     call_name,
     has_grouping_sets,
@@ -61,6 +62,7 @@ GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
 SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
 DEPENDENCY_MISMATCH_FULL_REFRESH = "DEPENDENCY_MISMATCH_FULL_REFRESH"
+SQLITE_UNGROUPED_COLUMN_FULL_REFRESH = "SQLITE_UNGROUPED_COLUMN_FULL_REFRESH"
 # The incremental alternative the SET_RETURNING_FULL_REFRESH remedy names; the tests register it.
 SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
@@ -599,6 +601,20 @@ class ExactAggregateRoutingMixin(MixinHost):
                 f"aggregate over a join with it ({SET_RETURNING_REMEDY_SQL}).",
                 tuple(set_returning),
             )
+        sqlite_ungrouped = self._sqlite_non_grouped_columns()
+        if sqlite_ungrouped:
+            return ExactRoutingFallback(
+                SQLITE_UNGROUPED_COLUMN_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                f"SQLite evaluates a non-grouped column on an arbitrary row of the group "
+                f"({', '.join(sqlite_ungrouped)}), which depends on the query's scan order "
+                f"and cannot be reproduced by an incremental group recompute.",
+                FULL_REFRESH_COST,
+                "no change is needed for an exact result; to enable incremental maintenance, "
+                "add the non-grouped column(s) to GROUP BY or wrap them in an aggregate function "
+                "(for example, MIN(...) or MAX(...)).",
+                tuple(sqlite_ungrouped),
+            )
         if self.view.has_cte or self.view.has_compound_set_op:
             return None  # these shapes are full-refresh already
         unordered = self._unordered_order_sensitive_aggregates()
@@ -652,6 +668,228 @@ class ExactAggregateRoutingMixin(MixinHost):
                 tuple(it.raw_expr for it in opaque),
             )
         return None
+
+    def _sqlite_non_grouped_columns(self) -> List[str]:
+        """Columns outside aggregates in a SQLite grouped/aggregate SELECT that
+        are not literally GROUP BY expressions/columns, or HAVING/ORDER BY
+        identifiers that match a base-table column name (which SQLite resolves
+        to the base-table column rather than a SELECT alias).
+
+        Intentionally over-approximates rather than imitating SQLite's name
+        resolution: a false positive only routes to exact full refresh.
+        Single-SELECT views grouped by every source's primary key stay on the
+        incremental path unless HAVING/ORDER BY shadows a base-table column.
+        """
+        if self.dialect != Dialect.SQLITE:
+            return []
+        root = self._exact_routing_select_ast()
+        if root is None:
+            return []
+
+        extra_aggs = self._native_aggregate_names() | _ALGEBRAIC_AGGREGATE_NAMES
+        base_cols: Set[str] = set()
+        ref_tables = [t.lower() for t in self.view.referenced_tables] or list(self._schemas_lower.keys())
+        for tname in ref_tables:
+            ts = self._schemas_lower.get(tname)
+            if ts is not None:
+                base_cols.update(c.lower() for c in ts.columns)
+
+        def _is_agg(node: sqlglot_exp.Expr) -> bool:
+            if isinstance(node, sqlglot_exp.Window):
+                return False
+            if isinstance(node, (sqlglot_exp.Filter, sqlglot_exp.WithinGroup)) and node.this is not None:
+                return _is_agg(node.this)
+            return is_aggregate_call(node, extra_aggs, "sqlite")
+
+        def _has_direct_agg(node: sqlglot_exp.Expr) -> bool:
+            if _is_agg(node):
+                return True
+            if isinstance(node, (sqlglot_exp.Subquery, sqlglot_exp.Select, sqlglot_exp.Window)):
+                return False
+            for v in node.args.values():
+                if isinstance(v, sqlglot_exp.Expr):
+                    if _has_direct_agg(v):
+                        return True
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, sqlglot_exp.Expr) and _has_direct_agg(item):
+                            return True
+            return False
+
+        def _unwrap_parens(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            cur = node
+            while isinstance(cur, sqlglot_exp.Paren) and cur.this is not None:
+                cur = cur.this
+            return cur
+
+        bad: List[str] = []
+        seen_bad: Set[str] = set()
+
+        def _record(label: str) -> None:
+            k = label.lower()
+            if k not in seen_bad:
+                seen_bad.add(k)
+                bad.append(label)
+
+        top_selects: List[sqlglot_exp.Select] = []
+        if isinstance(root, sqlglot_exp.Select):
+            top_selects.append(root)
+            with_node = root.args.get("with_")
+            if isinstance(with_node, sqlglot_exp.With):
+                for cte in with_node.expressions:
+                    top_selects.extend(cte.find_all(sqlglot_exp.Select))
+        else:
+            top_selects = list(root.find_all(sqlglot_exp.Select))
+
+        for sel in top_selects:
+            group_node = sel.args.get("group")
+            having_node = sel.args.get("having")
+            has_group = isinstance(group_node, sqlglot_exp.Group) and bool(group_node.expressions)
+            has_having = isinstance(having_node, sqlglot_exp.Having) and having_node.this is not None
+            has_agg = any(
+                _has_direct_agg(e.this if isinstance(e, sqlglot_exp.Alias) and e.this is not None else e)
+                for e in sel.expressions
+            )
+            if not (has_group or has_having or has_agg):
+                continue
+
+            # Map SELECT aliases to their underlying expressions.
+            alias_to_expr: Dict[str, sqlglot_exp.Expr] = {}
+            for e in sel.expressions:
+                if isinstance(e, sqlglot_exp.Alias) and e.alias and e.this is not None:
+                    alias_to_expr[e.alias.lower()] = _unwrap_parens(e.this)
+
+            # Collect literal GROUP BY expressions and column keys.
+            group_exprs: List[sqlglot_exp.Expr] = []
+            grouped_expr_sql: Set[str] = set()
+            grouped_cols: Set[str] = set()
+            grouped_qual_cols: Set[Tuple[str, str]] = set()
+            if isinstance(group_node, sqlglot_exp.Group):
+                for ge in group_node.expressions:
+                    g = _unwrap_parens(ge)
+                    if isinstance(g, sqlglot_exp.Literal) and g.is_int:
+                        try:
+                            pos = int(g.this)
+                        except (TypeError, ValueError):
+                            pos = 0
+                        if 1 <= pos <= len(sel.expressions):
+                            proj = sel.expressions[pos - 1]
+                            g = _unwrap_parens(proj.this if isinstance(proj, sqlglot_exp.Alias) and proj.this is not None else proj)
+                    elif isinstance(g, sqlglot_exp.Column) and not g.table and g.name.lower() in alias_to_expr:
+                        grouped_cols.add(g.name.lower())
+                        g = alias_to_expr[g.name.lower()]
+                    group_exprs.append(g)
+                    grouped_expr_sql.add(g.sql(dialect="sqlite").lower())
+                    g_col = _unwrap_parens(g.this) if isinstance(g, sqlglot_exp.Collate) and g.this is not None else g
+                    if isinstance(g_col, sqlglot_exp.Column) and g_col.name:
+                        cname = g_col.name.lower()
+                        if g_col.table:
+                            grouped_qual_cols.add((g_col.table.lower(), cname))
+                            grouped_cols.add(cname)
+                        else:
+                            grouped_cols.add(cname)
+
+            def _is_grouped_col(col: sqlglot_exp.Column) -> bool:
+                cname = col.name.lower()
+                if col.table:
+                    return (col.table.lower(), cname) in grouped_qual_cols or cname in grouped_cols
+                return cname in grouped_cols
+
+            # Check HAVING / ORDER BY for any identifier matching a base-table column
+            # (or any non-grouped column outside an aggregate).
+            def _walk_post_group(node: sqlglot_exp.Expr) -> None:
+                n = _unwrap_parens(node)
+                if _is_agg(n):
+                    return
+                if isinstance(n, sqlglot_exp.Column):
+                    cname = n.name.lower()
+                    if not n.table and cname in alias_to_expr:
+                        # SQLite resolves an unqualified HAVING/ORDER BY identifier
+                        # against base-table columns before SELECT aliases.
+                        if cname in base_cols:
+                            _record(n.sql(dialect="sqlite"))
+                        return
+                    if not _is_grouped_col(n):
+                        _record(n.sql(dialect="sqlite"))
+                    return
+                if has_group and n.sql(dialect="sqlite").lower() in grouped_expr_sql:
+                    return
+                for v in n.args.values():
+                    if isinstance(v, sqlglot_exp.Expr):
+                        _walk_post_group(v)
+                    elif isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, sqlglot_exp.Expr):
+                                _walk_post_group(item)
+
+            if isinstance(having_node, sqlglot_exp.Having) and having_node.this is not None:
+                _walk_post_group(having_node.this)
+            order_node = sel.args.get("order")
+            if isinstance(order_node, sqlglot_exp.Order):
+                for ordered in order_node.expressions:
+                    target = ordered.this if isinstance(ordered, sqlglot_exp.Ordered) and ordered.this is not None else ordered
+                    if isinstance(target, sqlglot_exp.Literal) and target.is_int:
+                        continue
+                    _walk_post_group(target)
+
+            # Keep GROUP BY on the primary key on the incremental path (unless
+            # HAVING/ORDER BY already flagged a base-table column shadow).
+            if (
+                not bad
+                and sel is root
+                and not self.view.has_cte
+                and not self.view.has_compound_set_op
+                and group_exprs
+                and self._order_keys_cover_every_primary_key(group_exprs)
+            ):
+                continue
+
+            # Walk SELECT expressions (and correlated subqueries inside them).
+            def _walk_select_expr(node: sqlglot_exp.Expr) -> None:
+                n = _unwrap_parens(node)
+                if _is_agg(n):
+                    return
+                if has_group and n.sql(dialect="sqlite").lower() in grouped_expr_sql:
+                    return
+                if isinstance(n, sqlglot_exp.Star):
+                    parent_col = n.parent if isinstance(n.parent, sqlglot_exp.Column) else None
+                    qual = parent_col.table if parent_col is not None and parent_col.table else ""
+                    _record(f"{qual}.*" if qual else "*")
+                    return
+                if isinstance(n, (sqlglot_exp.Subquery, sqlglot_exp.Select)):
+                    inner_tables: Set[str] = set()
+                    for inner_s in n.find_all(sqlglot_exp.Select):
+                        fc = inner_s.args.get("from_")
+                        if isinstance(fc, sqlglot_exp.From) and isinstance(fc.this, sqlglot_exp.Table):
+                            inner_tables.add((fc.this.alias or fc.this.name or "").lower())
+                        for j in inner_s.args.get("joins") or ():
+                            if isinstance(j, sqlglot_exp.Join) and isinstance(j.this, sqlglot_exp.Table):
+                                inner_tables.add((j.this.alias or j.this.name or "").lower())
+                    for sub_col in n.find_all(sqlglot_exp.Column):
+                        if sub_col.table and sub_col.table.lower() not in inner_tables:
+                            if not _is_grouped_col(sub_col):
+                                _record(sub_col.sql(dialect="sqlite"))
+                    return
+                if isinstance(n, sqlglot_exp.Column):
+                    if isinstance(n.this, sqlglot_exp.Star):
+                        _walk_select_expr(n.this)
+                        return
+                    if not _is_grouped_col(n):
+                        _record(n.sql(dialect="sqlite"))
+                    return
+                for v in n.args.values():
+                    if isinstance(v, sqlglot_exp.Expr):
+                        _walk_select_expr(v)
+                    elif isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, sqlglot_exp.Expr):
+                                _walk_select_expr(item)
+
+            for e in sel.expressions:
+                inner_e = e.this if isinstance(e, sqlglot_exp.Alias) and e.this is not None else e
+                _walk_select_expr(inner_e)
+
+        return bad
 
     def _unclassified_functions(self) -> List[Tuple[str, str]]:
         """(name, why) of function calls nobody classified as aggregate or
