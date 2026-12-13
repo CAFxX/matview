@@ -3720,6 +3720,21 @@ def inline_plain_views(
 
     cur_schema_low = current_schema.lower() if current_schema else None
 
+    pg_source_schemas: Dict[str, str] = {}
+    if dialect == Dialect.POSTGRES:
+        from .name_binding import _refuse_shadowed_qualified_columns
+
+        if cur_schema_low:
+            for t_key in known_low:
+                pg_source_schemas[t_key] = cur_schema_low
+            for pv_key in pv_map:
+                if "." in pv_key:
+                    pv_sc, pv_nm = pv_key.split(".", 1)
+                    pg_source_schemas.setdefault(pv_nm, pv_sc)
+                else:
+                    pg_source_schemas.setdefault(pv_key, cur_schema_low)
+        _refuse_shadowed_qualified_columns(root_ast, select_sql, pg_source_schemas)
+
     def _needs_ident_quote(name: str) -> bool:
         # `name` is a raw (unquoted) identifier: anything but a bare ASCII word,
         # including dots and quote characters, is part of the name.
@@ -3862,6 +3877,10 @@ def inline_plain_views(
             body = ast
         if not isinstance(body, (sqlglot_exp.Select, sqlglot_exp.SetOperation)):
             raise ValueError(f"Plain SQL view {view_name!r} does not have a SELECT body: {def_sql!r}")
+        if dialect == Dialect.POSTGRES:
+            from .name_binding import _refuse_shadowed_qualified_columns
+
+            _refuse_shadowed_qualified_columns(body, cleaned, pg_source_schemas)
         _strip_current_schema_qualifiers(body)
         return body, view_cols
 
