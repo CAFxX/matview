@@ -1930,6 +1930,26 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="parse-sql-ast-skips-select-reparse",
+        source_path="matview/sql_frontend.py",
+        original="        if isinstance(ast, sqlglot_exp.Command):\n            try:",
+        replacement="        if False and isinstance(ast, sqlglot_exp.Command):\n            try:",
+        target_test=(
+            "test_generated_code_environment.TestUnparsedCommandRefusal."
+            "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-allows-unparsed-command",
+        source_path="matview/sql_frontend.py",
+        original="        if cmd is not None:\n            raise UnsupportedMaterializedViewError(",
+        replacement="        if False and cmd is not None:\n            raise UnsupportedMaterializedViewError(",
+        target_test=(
+            "test_generated_code_environment.TestUnparsedCommandRefusal."
+            "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
+        ),
+    ),
 )
 
 
