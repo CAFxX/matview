@@ -1930,6 +1930,16 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="mysql-timestamp-session-tz-not-refused",
+        source_path="matview/nondeterminism.py",
+        original="    if dialect == Dialect.MYSQL:\n        return _mysql_timestamp_session_use(root, schemas or {})",
+        replacement="    if dialect == Dialect.MYSQL:\n        return None",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_mysql_timestamp_session_time_zone_conversions_refused_offline"
+        ),
+    ),
 )
 
 

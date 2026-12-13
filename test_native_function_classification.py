@@ -1360,6 +1360,92 @@ class MysqlTests(unittest.TestCase):
         finally:
             cur.execute("SET time_zone = DEFAULT")
 
+    def test_mysql_timestamp_session_time_zone_refusal_and_remedies(self) -> None:
+        """Formatting, casting, or literal/DATETIME-comparing a MySQL/MariaDB TIMESTAMP column
+        depends on @@session.time_zone and is refused; the named UNIX_TIMESTAMP(ts) remedies and
+        direct UTC-epoch TIMESTAMP uses register and match across differing writer/reader zones."""
+        cur = self.conn.cursor()
+        cur.execute(
+            "CREATE TABLE ts_ev (id INT PRIMARY KEY, g INT, at DATETIME, "
+            "ts TIMESTAMP NULL, ts2 TIMESTAMP NULL)"
+        )
+        cur.execute("SET time_zone = '+00:00'")
+        first, second = self._FALL_BACK
+        cur.execute(
+            f"INSERT INTO ts_ev VALUES "
+            f"(1, 1, '{first}', '{first}', '{first}'), "
+            f"(2, 1, '{second}', '{second}', '{first}')"
+        )
+        self.conn.commit()
+        try:
+            cur.execute("SET time_zone = 'Europe/Berlin'")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager = MaterializedViewManager(self.conn)
+                for bad_sql in (
+                    "SELECT id, ts FROM ts_ev",
+                    "SELECT id, DATE(ts) AS d FROM ts_ev",
+                    "SELECT id, WEEKDAY(ts) AS w FROM ts_ev",
+                    "SELECT id, CAST(ts AS CHAR) AS s FROM ts_ev",
+                    "SELECT id, ts FROM ts_ev WHERE ts > '2024-10-27 01:30:00'",
+                    "SELECT id, ts FROM ts_ev WHERE ts = at",
+                    "SELECT id, ts FROM ts_ev WHERE ts = ts2",
+                    "SELECT g, MAX(ts) AS m FROM ts_ev GROUP BY g",
+                    "SELECT g, MIN(ts) AS m FROM ts_ev GROUP BY g",
+                    "SELECT ts, COUNT(*) AS n FROM ts_ev GROUP BY ts",
+                    "SELECT g, COUNT(DISTINCT ts) AS n FROM ts_ev GROUP BY g",
+                    "SELECT DISTINCT ts FROM ts_ev",
+                    "SELECT g, DATE(MIN(ts)) AS d FROM ts_ev GROUP BY g",
+                    "SELECT g, MIN(ts) AS m FROM ts_ev GROUP BY g HAVING MIN(ts) > '2024-10-27 01:30:00'",
+                ):
+                    with self.assertRaises(EngineLimitationError, msg=bad_sql) as refused:
+                        manager.register_view(f"CREATE VIEW bad_ts_mv AS {bad_sql}")
+                    self.assertIn("NONDETERMINISTIC_EXPR", [lim.code for lim in refused.exception.limitations], bad_sql)
+                    self.assertIn("UNIX_TIMESTAMP(ts)", str(refused.exception), bad_sql)
+                    self.conn.rollback()
+
+                safe_views = (
+                    "SELECT id, UNIX_TIMESTAMP(ts) AS ep FROM ts_ev",
+                    "SELECT id, DATE(DATE_ADD('1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP(ts) SECOND)) AS d FROM ts_ev",
+                    "SELECT id FROM ts_ev WHERE UNIX_TIMESTAMP(ts) > 1729990800",
+                    "SELECT id FROM ts_ev WHERE ts IS NOT NULL AND UNIX_TIMESTAMP(ts) = UNIX_TIMESTAMP(ts2)",
+                    "SELECT g, MIN(UNIX_TIMESTAMP(ts)) AS lo, MAX(UNIX_TIMESTAMP(ts)) AS hi, COUNT(ts) AS n, COUNT(DISTINCT UNIX_TIMESTAMP(ts)) AS dn FROM ts_ev GROUP BY g",
+                    "SELECT UNIX_TIMESTAMP(ts) AS ep, COUNT(*) AS n FROM ts_ev GROUP BY UNIX_TIMESTAMP(ts)",
+                    "SELECT DISTINCT UNIX_TIMESTAMP(ts) AS ep FROM ts_ev",
+                )
+                manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                for i, sql in enumerate(safe_views):
+                    plan = manager.register_view(f"CREATE VIEW ok_ts_mv{i} AS {sql}")
+                    self.assertNotIn("NONDETERMINISTIC_EXPR", [lim.code for lim in plan.limitations], sql)
+            self.conn.commit()
+
+            def compare(context: str) -> None:
+                for zone in ("Europe/Berlin", "+00:00", "-07:00"):
+                    cur.execute(f"SET time_zone = '{zone}'")
+                    for i, sql in enumerate(safe_views):
+                        cur.execute(f"SELECT * FROM ok_ts_mv{i}")
+                        stored = sorted(map(repr, cur.fetchall()))
+                        cur.execute(sql)
+                        self.assertEqual(stored, sorted(map(repr, cur.fetchall())), f"{sql}\n{zone} after {context}")
+                    self.conn.commit()
+
+            compare("population")
+            writer = self._second_session()
+            try:
+                wc = writer.cursor()
+                for zone, stmt in (
+                    ("+00:00", "INSERT INTO ts_ev VALUES (3, 2, '2024-10-27 23:30:00', '2024-10-27 23:30:00', '2024-10-27 23:30:00')"),
+                    ("Europe/Berlin", "UPDATE ts_ev SET g = 2 WHERE id = 2"),
+                    ("-07:00", "DELETE FROM ts_ev WHERE id = 1"),
+                ):
+                    wc.execute(f"SET time_zone = '{zone}'")
+                    wc.execute(stmt)
+                    compare(f"{stmt} written in {zone}")
+            finally:
+                writer.close()
+        finally:
+            cur.execute("SET time_zone = DEFAULT")
+
     def _restricted_user(self) -> None:
         """A user with only GRANT ALL ON <db>.* cannot read the server-wide
         function catalogs (MySQL performance_schema.user_defined_functions,
@@ -1483,6 +1569,67 @@ class OfflineTests(unittest.TestCase):
             with self.subTest(sql=sql):
                 found = first_nondeterministic_use(sql, Dialect.MYSQL, schemas)
                 self.assertEqual(found is None, sql in taken, found)
+
+    def test_mysql_timestamp_session_time_zone_conversions_refused_offline(self) -> None:
+        from matview.nondeterminism import Kind
+
+        schemas = parse_table_schema(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, ts TIMESTAMP, t6 TIMESTAMP(6) NULL, dt DATETIME)",
+            dialect=Dialect.MYSQL,
+        )
+        taken = (
+            "SELECT g, COUNT(ts) FROM t GROUP BY g",
+            "SELECT id FROM t WHERE ts IS NOT NULL",
+            "SELECT id, UNIX_TIMESTAMP(ts) FROM t",
+            "SELECT UNIX_TIMESTAMP(ts) AS ep, COUNT(*) FROM t GROUP BY UNIX_TIMESTAMP(ts)",
+            "SELECT g, MIN(UNIX_TIMESTAMP(ts)), MAX(UNIX_TIMESTAMP(ts)), COUNT(DISTINCT UNIX_TIMESTAMP(ts)) FROM t GROUP BY g",
+            "SELECT DISTINCT UNIX_TIMESTAMP(ts) FROM t",
+            "SELECT id, DATE(DATE_ADD('1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP(ts) SECOND)) FROM t",
+            "SELECT id, DATE(dt) FROM t",
+            "SELECT id FROM t WHERE dt > '2024-01-01 00:00:00'",
+            "SELECT TIMESTAMP '2024-01-01 00:00:00' FROM t",
+        )
+        refused = (
+            "SELECT id, ts FROM t",
+            "SELECT DATE(ts) FROM t",
+            "SELECT WEEKDAY(ts) FROM t",
+            "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H') FROM t",
+            "SELECT HOUR(ts) FROM t",
+            "SELECT YEAR(ts) FROM t",
+            "SELECT EXTRACT(HOUR FROM ts) FROM t",
+            "SELECT CAST(ts AS CHAR) FROM t",
+            "SELECT CAST(ts AS DATETIME) FROM t",
+            "SELECT CAST(ts AS SIGNED) FROM t",
+            "SELECT CONCAT(ts, '') FROM t",
+            "SELECT ts + 0 FROM t",
+            "SELECT COALESCE(ts, '2024-01-01 00:00:00') FROM t",
+            "SELECT CASE WHEN id > 0 THEN ts ELSE '2024-01-01 00:00:00' END FROM t",
+            "SELECT id FROM t WHERE ts > '2024-01-01 00:00:00'",
+            "SELECT id FROM t WHERE ts = dt",
+            "SELECT id FROM t WHERE ts = t6",
+            "SELECT id FROM t WHERE ts BETWEEN '2024-01-01 00:00:00' AND '2024-12-31 00:00:00'",
+            "SELECT ts, COUNT(*) FROM t GROUP BY ts",
+            "SELECT g, MAX(ts) FROM t GROUP BY g",
+            "SELECT g, MIN(ts) FROM t GROUP BY g",
+            "SELECT g, COUNT(DISTINCT ts) FROM t GROUP BY g",
+            "SELECT DISTINCT ts FROM t",
+            "SELECT id, DATE(MIN(ts)) FROM t GROUP BY id",
+            "SELECT id, MIN(ts) FROM t GROUP BY id HAVING MIN(ts) > '2024-01-01 00:00:00'",
+            "SELECT DATE(d.ts) FROM (SELECT ts FROM t) AS d",
+            "SELECT ts FROM t UNION ALL SELECT dt FROM t",
+            "SELECT CAST(dt AS TIMESTAMP) FROM t",
+        )
+        for sql in taken:
+            with self.subTest(taken=sql):
+                self.assertIsNone(first_nondeterministic_use(sql, Dialect.MYSQL, schemas))
+        for sql in refused:
+            with self.subTest(refused=sql):
+                found = first_nondeterministic_use(sql, Dialect.MYSQL, schemas)
+                self.assertIsNotNone(found, sql)
+                assert found is not None
+                self.assertEqual(found.kind, Kind.SESSION_SETTING, found)
+                self.assertEqual(found.name, "TIMESTAMP", found)
+                self.assertIn("UNIX_TIMESTAMP(ts)", found.mitigation)
 
     def test_builtin_aggregate_names_are_scoped_by_engine(self) -> None:
         from matview.aggregate_semantics import known_aggregate_names

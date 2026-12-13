@@ -54,6 +54,15 @@ _SESSION_SETTING_REMEDIES = {
         ("FROM_UNIXTIME", "UNIXTOTIME"),
         "write CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL c SECOND) AS DATETIME) instead of FROM_UNIXTIME(c), or ",
     ),
+    "TIMESTAMP": (
+        "MySQL/MariaDB TIMESTAMP values depend on @@session.time_zone when formatted, cast, passed to "
+        "date/time/string functions, or compared/ordered/grouped (including GROUP BY, DISTINCT, MIN/MAX, "
+        "COUNT(DISTINCT), ts < ts2, joins, UNION ALL, and COALESCE, which can diverge across DST fall-back "
+        "under named time zones such as Europe/Rome): use UNIX_TIMESTAMP(ts) for the stored UTC epoch "
+        "(e.g. MIN(UNIX_TIMESTAMP(ts)), GROUP BY UNIX_TIMESTAMP(ts), UNIX_TIMESTAMP(ts) > 1704067200, or "
+        "DATE(DATE_ADD('1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP(ts) SECOND))), or store a UTC DATETIME "
+        "column, or "
+    ),
 }
 
 
@@ -281,8 +290,73 @@ def first_nondeterministic_use(
                 continue
             if kind is not None:
                 return _use(node, name, kind, dialect)
+    if dialect == Dialect.MYSQL:
+        return _mysql_timestamp_session_use(root, schemas or {})
     if dialect == Dialect.SQLITE:
         return _SqliteClockAnalysis(root, schemas or {}).first_use()
+    return None
+
+
+def _is_mysql_timestamp_col(node: sqlglot_exp.Expr, resolver: ScopeResolver) -> bool:
+    col = node.unnest()
+    if not isinstance(col, sqlglot_exp.Column) or col.args.get("db"):
+        return False
+    found = resolver.resolve(col)
+    if not found.ok or found.column is None:
+        return False
+    return norm_type(found.column.data_type).partition("(")[0].strip() == "TIMESTAMP"
+
+
+def _mysql_timestamp_session_use(
+    root: sqlglot_exp.Expr, schemas: Mapping[str, Any]
+) -> Optional[NondeterministicUse]:
+    """Detect MySQL/MariaDB expressions that depend on @@session.time_zone via a TIMESTAMP value.
+
+    In MySQL/MariaDB, even projecting a TIMESTAMP column into a backing table
+    round-trips through ``@@session.time_zone`` and collapses DST fall-back hours.
+    Only operations that read the stored UTC epoch or test nullability directly
+    (``UNIX_TIMESTAMP(ts)`` of a direct base-table column, non-DISTINCT ``COUNT(ts)``,
+    and ``IS [NOT] NULL``) stay independent of ``@@session.time_zone``. Everything
+    else — direct projection, casts, date/time/string functions, arithmetic,
+    COALESCE/CASE, comparisons, joins, GROUP BY, DISTINCT, ORDER BY, MIN/MAX,
+    and COUNT(DISTINCT) — is refused.
+    """
+    has_ts_col = any(
+        norm_type(col.data_type).partition("(")[0].strip() == "TIMESTAMP"
+        for ts in schemas.values()
+        for col in ts.columns.values()
+    )
+    resolver = ScopeResolver(root, schemas) if has_ts_col else None
+    for node in root.walk():
+        if isinstance(node, (sqlglot_exp.Cast, sqlglot_exp.TryCast)):
+            to = node.args.get("to")
+            if isinstance(to, sqlglot_exp.DataType) and to.this == sqlglot_exp.DataType.Type.TIMESTAMPTZ:
+                # `TIMESTAMP '2024-01-01 00:00:00'` parses as Cast(Literal, TIMESTAMPTZ) in sqlglot,
+                # but in MySQL/MariaDB it is a DATETIME literal independent of @@session.time_zone.
+                if not isinstance(node.this, sqlglot_exp.Literal):
+                    return _use(node, "TIMESTAMP", Kind.SESSION_SETTING, Dialect.MYSQL)
+        if resolver is None or not isinstance(node, sqlglot_exp.Column):
+            continue
+        if not _is_mysql_timestamp_col(node, resolver):
+            continue
+        cur: sqlglot_exp.Expr = node
+        while isinstance(cur.parent, (sqlglot_exp.Paren, sqlglot_exp.Alias)):
+            cur = cur.parent
+        parent = cur.parent
+        if parent is None:
+            continue
+        if isinstance(parent, sqlglot_exp.Count):
+            continue
+        if (
+            cur.unnest() is node
+            and isinstance(parent, sqlglot_exp.Anonymous)
+            and str(parent.name).upper() == "UNIX_TIMESTAMP"
+            and _is_stored_epoch(parent, root, schemas)
+        ):
+            continue
+        if isinstance(parent, sqlglot_exp.Is) and isinstance(parent.expression, sqlglot_exp.Null):
+            continue
+        return _use(parent, "TIMESTAMP", Kind.SESSION_SETTING, Dialect.MYSQL)
     return None
 
 
