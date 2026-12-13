@@ -7396,11 +7396,21 @@ class DialectBaseMixin(MixinHost):
         base_t = self.view.base_table
         base_alias = self.view.joins[0].alias if self.view.joins else base_t
         quals_lower = {q.lower() for q in (base_t, base_alias) if q}
+        col_names_exact = (
+            set(self.primary_schema.columns)
+            if self.primary_schema
+            else set()
+        )
         col_names_lower = (
             {c.lower(): c for c in self.primary_schema.columns}
             if self.primary_schema
             else {}
         )
+
+        def _quote_pg_col(name: str) -> str:
+            if self.dialect == Dialect.POSTGRES and (name != name.strip() or name != name.lower()):
+                return '"' + name.replace('"', '""') + '"'
+            return self._q(name)
         try:
             toks = _tokenize_sql(expr, read=_sqlglot_dialect(self.dialect))
         except Exception:
@@ -7469,16 +7479,16 @@ class DialectBaseMixin(MixinHost):
                 )
             ):
                 t_unq = toks[i + 2].text.lower()
-                c_unq = toks[i + 4].text.lower()
-                actual_c = col_names_lower[c_unq] if c_unq in col_names_lower else toks[i + 4].text
+                c_tok = toks[i + 4]
+                c_unq = c_tok.text.lower()
+                if c_tok.token_type == SQLGlotTokenType.IDENTIFIER and c_tok.text in col_names_exact:
+                    actual_c = c_tok.text
+                else:
+                    actual_c = col_names_lower[c_unq] if c_unq in col_names_lower else c_tok.text
                 if t_unq in quals_lower:
                     if tk.start > cursor:
                         out.append(expr[cursor:tk.start])
-                    q_actual = (
-                        '"' + actual_c.replace('"', '""') + '"'
-                        if self.dialect == Dialect.POSTGRES and actual_c != actual_c.strip()
-                        else self._q(actual_c)
-                    )
+                    q_actual = _quote_pg_col(actual_c)
                     if record_prefix:
                         out.append(f"{record_prefix}.{q_actual}")
                     else:
@@ -7498,16 +7508,16 @@ class DialectBaseMixin(MixinHost):
                 )
             ):
                 q_unq = tk.text.lower()
-                c_unq = toks[i + 2].text.lower()
-                actual_c = col_names_lower[c_unq] if c_unq in col_names_lower else toks[i + 2].text
+                c_tok = toks[i + 2]
+                c_unq = c_tok.text.lower()
+                if c_tok.token_type == SQLGlotTokenType.IDENTIFIER and c_tok.text in col_names_exact:
+                    actual_c = c_tok.text
+                else:
+                    actual_c = col_names_lower[c_unq] if c_unq in col_names_lower else c_tok.text
                 if q_unq in quals_lower:
                     if tk.start > cursor:
                         out.append(expr[cursor:tk.start])
-                    q_actual = (
-                        '"' + actual_c.replace('"', '""') + '"'
-                        if self.dialect == Dialect.POSTGRES and actual_c != actual_c.strip()
-                        else self._q(actual_c)
-                    )
+                    q_actual = _quote_pg_col(actual_c)
                     if record_prefix:
                         out.append(f"{record_prefix}.{q_actual}")
                     else:
@@ -7526,12 +7536,11 @@ class DialectBaseMixin(MixinHost):
                 if not is_after_dot and not is_before_dot and not is_fn_call:
                     w_low = tk.text.lower()
                     if w_low in col_names_lower:
-                        actual_c = col_names_lower[w_low]
-                        q_actual = (
-                            '"' + actual_c.replace('"', '""') + '"'
-                            if self.dialect == Dialect.POSTGRES and actual_c != actual_c.strip()
-                            else self._q(actual_c)
-                        )
+                        if tk.token_type == SQLGlotTokenType.IDENTIFIER and tk.text in col_names_exact:
+                            actual_c = tk.text
+                        else:
+                            actual_c = col_names_lower[w_low]
+                        q_actual = _quote_pg_col(actual_c)
                         if tk.start > cursor:
                             out.append(expr[cursor:tk.start])
                         if record_prefix:
