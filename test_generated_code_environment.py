@@ -2396,3 +2396,75 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestCteMemberScoping(unittest.TestCase):
+    """Non-recursive WITH members must only see earlier CTEs, not later CTEs sharing a base table name."""
+
+    def test_offline_earlier_cte_reading_table_shadowed_by_later_cte_is_tracked(self) -> None:
+        sql = (
+            "WITH a AS (SELECT id, v FROM u), "
+            "u AS (SELECT id, v + 1 AS v FROM t) "
+            "SELECT a.id, a.v + u.v AS s FROM a JOIN u ON a.id = u.id"
+        )
+        for dialect in (Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect.value):
+                schemas = parse_table_schema(
+                    "CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE TABLE u (id INT PRIMARY KEY, v INT);",
+                    dialect=dialect,
+                )
+                plan = generate_materialized_view(
+                    schemas,
+                    f"CREATE VIEW mv_cte_scope AS {sql};",
+                    dialect=dialect,
+                    ignore_limitations=True,
+                )
+                self.assertEqual(set(plan.view_spec.referenced_tables), {"t", "u"})
+                self.assertTrue(
+                    any("_u_" in t.lower() or t.lower().endswith("_u_ai") for t in plan.trigger_names),
+                    plan.trigger_names,
+                )
+
+        # Single-table variant where `u` is the ONLY real base table.
+        pg_u_only = parse_table_schema("CREATE TABLE u (id INT PRIMARY KEY, v INT);", dialect=Dialect.POSTGRES)
+        plan_u = generate_materialized_view(
+            pg_u_only,
+            "CREATE VIEW mv_u_only AS WITH a AS (SELECT id, v FROM u), u AS (SELECT id, v + 1 AS v FROM a) SELECT id, v FROM u;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_u.view_spec.referenced_tables, ("u",))
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    def test_native_pg_earlier_cte_reading_real_table_u_maintained_without_mismatch(self) -> None:
+        pg = _Pg()
+        try:
+            conn = pg.connect(path="mv_env, public")
+            schema = "mv_env"
+            _run(conn, f"CREATE TABLE {schema}.t (id INT PRIMARY KEY, v INT)")
+            _run(conn, f"CREATE TABLE {schema}.u (id INT PRIMARY KEY, v INT)")
+            _run(conn, f"INSERT INTO {schema}.t VALUES (1, 10)")
+            _run(conn, f"INSERT INTO {schema}.u VALUES (1, 100)")
+            conn.commit()
+            mgr = pg.manager(conn)
+            body = (
+                "WITH a AS (SELECT id, v FROM u), "
+                "u AS (SELECT id, v + 1 AS v FROM t) "
+                "SELECT a.id, a.v + u.v AS s FROM a JOIN u ON a.id = u.id"
+            )
+            plan = mgr.register_view(f"CREATE VIEW mv_cte_scope AS {body};")
+            conn.commit()
+            self.assertEqual(set(plan.view_spec.referenced_tables), {"t", "u"})
+            diag_codes = {d.code for d in plan.strategy_diagnostics}
+            self.assertNotIn("DEPENDENCY_MISMATCH_FULL_REFRESH", diag_codes)
+            self.assertEqual(
+                _bag(_run(conn, f"SELECT * FROM {schema}.mv_cte_scope")),
+                _bag(_run(conn, body)),
+            )
+            _run(conn, f"UPDATE {schema}.u SET v = 250 WHERE id = 1")
+            conn.commit()
+            self.assertEqual(
+                _bag(_run(conn, f"SELECT * FROM {schema}.mv_cte_scope")),
+                _bag(_run(conn, body)),
+            )
+        finally:
+            pg.close()

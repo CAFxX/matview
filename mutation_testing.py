@@ -1850,6 +1850,16 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="cte-member-scoping-preseeds-all-top-with-ctes",
+        source_path="matview/sql_frontend.py",
+        original="        _walk_tables(q_ast, frozenset(cte_lower - top_with_ctes))",
+        replacement="        _walk_tables(q_ast, frozenset(cte_lower))",
+        target_test=(
+            "test_generated_code_environment.TestCteMemberScoping."
+            "test_offline_earlier_cte_reading_table_shadowed_by_later_cte_is_tracked"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

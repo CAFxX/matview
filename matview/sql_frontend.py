@@ -3400,7 +3400,8 @@ def _extract_all_referenced_tables(
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
                 was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
-                _add_candidate(node.name, was_quoted=was_q, scope_ctes=scope_ctes)
+                eff_scope = frozenset() if (node.db or node.catalog) else scope_ctes
+                _add_candidate(node.name, was_quoted=was_q, scope_ctes=eff_scope)
                 return
             for val in node.args.values():
                 if isinstance(val, sqlglot_exp.Expr):
@@ -3410,7 +3411,17 @@ def _extract_all_referenced_tables(
                         if isinstance(item, sqlglot_exp.Expr):
                             _walk_tables(item, scope_ctes)
 
-        _walk_tables(q_ast, frozenset(cte_lower))
+        top_with = q_ast.args.get("with_") or q_ast.args.get("with")
+        top_with_ctes = (
+            {
+                cte.alias.lower()
+                for cte in top_with.expressions
+                if isinstance(cte, sqlglot_exp.CTE) and cte.alias
+            }
+            if isinstance(top_with, sqlglot_exp.With)
+            else set()
+        )
+        _walk_tables(q_ast, frozenset(cte_lower - top_with_ctes))
     except sqlglot.errors.SqlglotError:
         pass
 
