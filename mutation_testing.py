@@ -2317,6 +2317,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="mysql-values-fn-check-skipped",
+        source_path="matview/planner.py",
+        original="        elif self.dialect == Dialect.MYSQL:\n            self._enforce_mysql_no_values_function()",
+        replacement="        elif False and self.dialect == Dialect.MYSQL:\n            self._enforce_mysql_no_values_function()",
+        target_test=(
+            "test_generated_code_environment.TestMysqlValuesFunctionRefusal."
+            "test_offline_refuses_values_and_mariadb_value_allows_column_and_remedies"
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-fn-not-refused",
+        source_path="matview/planner.py",
+        original="        disallowed = (\n            frozenset({\"VALUES\", \"VALUE\"})\n            if self.subdialect == EngineSubdialect.MARIADB\n            else frozenset({\"VALUES\"})\n        )",
+        replacement="        disallowed = frozenset({\"VALUES\"})",
+        target_test=(
+            "test_generated_code_environment.TestMysqlValuesFunctionRefusal."
+            "test_offline_refuses_values_and_mariadb_value_allows_column_and_remedies"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",
