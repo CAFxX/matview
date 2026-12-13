@@ -2396,3 +2396,57 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestCreateViewColumnListRefusal(unittest.TestCase):
+    """CREATE VIEW mv (a, b) AS ... must raise UnsupportedMaterializedViewError with a SELECT-alias remedy."""
+
+    def test_refuses_create_view_column_list_across_dialects_and_maintains_remedy(self) -> None:
+        import sqlite3
+
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            schema = parse_table_schema(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);",
+                dialect=dialect,
+            )
+            for sql in (
+                "CREATE VIEW mv (a, b) AS SELECT g, COUNT(*) FROM t GROUP BY g;",
+                "CREATE VIEW mv(a, b) AS SELECT g, v FROM t;",
+            ):
+                with self.subTest(dialect=dialect.value, sql=sql):
+                    with self.assertRaises(ValueError) as ctx:
+                        generate_materialized_view(
+                            schema,
+                            sql,
+                            dialect=dialect,
+                            ignore_limitations=True,
+                        )
+                    self.assertIsInstance(ctx.exception, UnsupportedMaterializedViewError)
+                    msg = str(ctx.exception)
+                    self.assertIn("column list", msg)
+                    self.assertIn("AS a, <expr> AS b", msg)
+                    self.assertNotIn("missing view name", msg)
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT;
+                INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+                """
+            )
+            mgr = MaterializedViewManager(conn, Dialect.SQLITE)
+            with self.assertRaises(ValueError) as ctx:
+                mgr.register_view("CREATE VIEW mv (a, b) AS SELECT g, COUNT(*) FROM t GROUP BY g;")
+            self.assertIsInstance(ctx.exception, UnsupportedMaterializedViewError)
+            self.assertIn("column list", str(ctx.exception))
+
+            remedy_body = "SELECT g AS a, COUNT(*) AS b FROM t GROUP BY g"
+            mgr.register_view(f"CREATE VIEW mv AS {remedy_body};")
+            self.assertEqual(_bag(conn.execute("SELECT * FROM mv").fetchall()), _bag(conn.execute(remedy_body).fetchall()))
+            conn.execute("INSERT INTO t VALUES (4, 2, 40);")
+            conn.execute("DELETE FROM t WHERE id = 1;")
+            conn.commit()
+            self.assertEqual(_bag(conn.execute("SELECT * FROM mv").fetchall()), _bag(conn.execute(remedy_body).fetchall()))
+        finally:
+            conn.close()

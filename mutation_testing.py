@@ -1850,6 +1850,16 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="create-view-column-list-falls-through-to-missing-name",
+        source_path="matview/sql_frontend.py",
+        original="    if isinstance(view_tbl, sqlglot_exp.Schema) and isinstance(view_tbl.this, sqlglot_exp.Table):",
+        replacement="    if False and isinstance(view_tbl, sqlglot_exp.Schema) and isinstance(view_tbl.this, sqlglot_exp.Table):",
+        target_test=(
+            "test_generated_code_environment.TestCreateViewColumnListRefusal."
+            "test_refuses_create_view_column_list_across_dialects_and_maintains_remedy"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

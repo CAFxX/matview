@@ -4055,6 +4055,15 @@ def _parse_single_create_view_stmt(
         raise ValueError(f"Invalid CREATE VIEW syntax: {stmt_sql!r}")
 
     view_tbl = create_ast.this
+    if isinstance(view_tbl, sqlglot_exp.Schema) and isinstance(view_tbl.this, sqlglot_exp.Table):
+        vname = view_tbl.this.name or "<view>"
+        cols = [c.name for c in view_tbl.expressions if c.name]
+        col_hint = ", ".join(f"<expr> AS {c}" for c in cols) if cols else "<expr> AS <col>"
+        raise UnsupportedMaterializedViewError(
+            f"View '{vname}' specifies a view column list ({', '.join(cols)}) in CREATE VIEW, "
+            f"which is not supported. Alias the columns directly in the SELECT list instead "
+            f"(for example, CREATE VIEW {vname} AS SELECT {col_hint} FROM ...)."
+        )
     view_name = view_tbl.name if isinstance(view_tbl, sqlglot_exp.Table) else ""
     if not view_name:
         raise ValueError(f"Invalid CREATE VIEW syntax (missing view name): {stmt_sql!r}")
