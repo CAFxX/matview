@@ -279,6 +279,76 @@ def _refuse_unreadable_unicode_identifiers(sql: str, dialect: Dialect) -> None:
             )
 
 
+_PG_NAMEDATALEN_MAX_BYTES = 63
+
+
+def _refuse_pg_overlong_identifiers(ast: sqlglot_exp.Expr, dialect: Dialect) -> None:
+    """Refuse PostgreSQL identifiers longer than NAMEDATALEN - 1 (63 UTF-8 bytes)
+    only where the Python front end resolves them itself (top-level ``FROM`` /
+    ``JOIN`` relations and referenced ``Column`` names). Output aliases, table
+    aliases, CTE names, and subquery-only tables are left to PostgreSQL."""
+    if dialect != Dialect.POSTGRES:
+        return
+
+    def _check(raw: str, kind: str) -> None:
+        if not raw:
+            return
+        nbytes = len(raw.encode("utf-8"))
+        if nbytes > _PG_NAMEDATALEN_MAX_BYTES:
+            raise UnsupportedMaterializedViewError(
+                f"PostgreSQL {kind} {raw!r} is {nbytes} UTF-8 bytes, exceeding PostgreSQL's "
+                f"{_PG_NAMEDATALEN_MAX_BYTES}-byte identifier limit (PostgreSQL silently truncates "
+                f"longer identifiers, which can misbind sources or columns). Shorten the {kind} "
+                f"to at most {_PG_NAMEDATALEN_MAX_BYTES} UTF-8 bytes."
+            )
+
+    query: Optional[sqlglot_exp.Expr] = ast.expression if isinstance(ast, sqlglot_exp.Create) else ast
+    if query is None:
+        return
+
+    # Collect CTE names so top-level FROM references to a CTE are not treated as base tables.
+    cte_names: Set[str] = set()
+    with_clause = query.args.get("with_")
+    if isinstance(with_clause, sqlglot_exp.With):
+        for cte in with_clause.expressions:
+            if isinstance(cte, sqlglot_exp.CTE) and cte.alias:
+                cte_names.add(cte.alias.lower())
+
+    # Walk only top-level SELECT / set-operation branches (never descending into Subquery).
+    stack: List[sqlglot_exp.Expr] = [query]
+    top_selects: List[sqlglot_exp.Select] = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, sqlglot_exp.Select):
+            top_selects.append(node)
+        elif isinstance(node, sqlglot_exp.SetOperation):
+            if node.this is not None:
+                stack.append(node.this)
+            if node.expression is not None:
+                stack.append(node.expression)
+        elif isinstance(node, sqlglot_exp.Subquery) and node is query:
+            if node.this is not None:
+                stack.append(node.this)
+
+    for sel in top_selects:
+        from_clause = sel.args.get("from_")
+        if isinstance(from_clause, sqlglot_exp.From) and isinstance(from_clause.this, sqlglot_exp.Table):
+            tbl = from_clause.this
+            if (tbl.name or "").lower() not in cte_names:
+                _check(tbl.name or "", "table name")
+                _check(tbl.db or "", "schema name")
+        for j in sel.args.get("joins") or ():
+            if isinstance(j, sqlglot_exp.Join) and isinstance(j.this, sqlglot_exp.Table):
+                tbl = j.this
+                if (tbl.name or "").lower() not in cte_names:
+                    _check(tbl.name or "", "table name")
+                    _check(tbl.db or "", "schema name")
+
+    # Referenced column names (never output aliases, table aliases, or subquery-only table names).
+    for col in query.find_all(sqlglot_exp.Column):
+        _check(col.name or "", "column name")
+
+
 def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:
     """Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that
     sqlglot cannot parse (raising raw ParseError / Command fallback), with an
@@ -3872,6 +3942,7 @@ def inline_plain_views(
             ast = parse_sql_ast(_spell_sqlite_in_relation(cleaned, dialect), dialect=dialect).copy()
         except sqlglot.errors.SqlglotError as exc:
             raise ValueError(f"Unable to parse plain SQL view {view_name!r}: {def_sql!r}") from exc
+        _refuse_pg_overlong_identifiers(ast, dialect)
         view_cols: List[str] = []
         if isinstance(ast, sqlglot_exp.Create) and (ast.kind or "").upper() == "VIEW":
             if _is_materialized_view_create(ast):
@@ -4053,6 +4124,7 @@ def _parse_single_create_view_stmt(
 
     if not isinstance(create_ast, sqlglot_exp.Create) or (create_ast.kind or "").upper() != "VIEW":
         raise ValueError(f"Invalid CREATE VIEW syntax: {stmt_sql!r}")
+    _refuse_pg_overlong_identifiers(create_ast, dialect)
 
     view_tbl = create_ast.this
     view_name = view_tbl.name if isinstance(view_tbl, sqlglot_exp.Table) else ""

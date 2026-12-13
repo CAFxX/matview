@@ -2396,3 +2396,142 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestPgOverlongIdentifierRefusalOffline(unittest.TestCase):
+    """PostgreSQL identifiers exceeding 63 UTF-8 bytes (NAMEDATALEN - 1) are refused
+    with a tested remedy only where the Python front end resolves them itself
+    (top-level FROM/JOIN relations and referenced columns), without over-refusing
+    output aliases, CTE names, or subquery-only tables."""
+
+    def test_pg_overlong_identifiers_refused_and_63_byte_boundary_accepted(self) -> None:
+        from matview import Dialect, UnsupportedMaterializedViewError, generate_materialized_view
+
+        t63 = "t" * 63
+        t64 = "t" * 64
+        c64 = "c" * 64
+        utf66 = "é" * 33  # 66 UTF-8 bytes (> 63)
+        utf62 = "é" * 31  # 62 UTF-8 bytes (<= 63)
+        schema_sql = (
+            f"CREATE TABLE {t63} (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            f"CREATE TABLE base_t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            f'CREATE TABLE "{utf62}" (id INT PRIMARY KEY, v INT NOT NULL);'
+        )
+
+        # Top-level FROM/JOIN >63 bytes, referenced/aggregated column >63 bytes, and >63-byte UTF-8 FROM -> refused.
+        refused_views = [
+            f"CREATE VIEW v_from AS SELECT g, SUM(v) AS s FROM {t64} GROUP BY g;",
+            f"CREATE VIEW v_join AS SELECT base_t.id, base_t.v FROM base_t JOIN {t64} ON {t64}.id = base_t.id;",
+            f"CREATE VIEW v_agg_col AS SELECT g, SUM({c64}) AS s FROM base_t GROUP BY g;",
+            f"CREATE VIEW v_ref_col AS SELECT id, {c64} AS c FROM base_t;",
+            f'CREATE VIEW v_utf AS SELECT id, v FROM "{utf66}";',
+        ]
+        for vsql in refused_views:
+            with self.subTest(vsql=vsql[:60]):
+                with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                    generate_materialized_view(schema_sql, vsql, dialect=Dialect.POSTGRES)
+                self.assertIn("63", str(ctx.exception))
+                self.assertIn("Shorten", str(ctx.exception))
+
+        # Exact 63-byte ASCII, 62-byte UTF-8, long output alias, and long CTE name are accepted.
+        plan_63 = generate_materialized_view(
+            schema_sql,
+            f"CREATE VIEW v_ok63 AS SELECT g, SUM(v) AS s FROM {t63} GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn(t63, {r.lower() for r in plan_63.view_spec.referenced_tables})
+        plan_utf62 = generate_materialized_view(
+            schema_sql,
+            f'CREATE VIEW v_ok_utf AS SELECT id, v FROM "{utf62}";',
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_utf62.view_name, "v_ok_utf")
+        plan_alias = generate_materialized_view(
+            schema_sql,
+            f"CREATE VIEW v_ok_alias AS SELECT g, SUM(v) AS {t64} FROM base_t GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_alias.view_name, "v_ok_alias")
+        plan_cte = generate_materialized_view(
+            schema_sql,
+            f"CREATE VIEW v_ok_cte AS WITH {t64} AS (SELECT g, v FROM base_t) SELECT g, SUM(v) AS s FROM {t64} GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_cte.view_name, "v_ok_cte")
+
+        # SQLite is unaffected by PostgreSQL's 63-byte NAMEDATALEN limit.
+        sq_schema = f"CREATE TABLE {t64} (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;"
+        plan_sq = generate_materialized_view(
+            sq_schema,
+            f"CREATE VIEW v_sq64 AS SELECT g, SUM(v) AS s FROM {t64} GROUP BY g;",
+            dialect=Dialect.SQLITE,
+        )
+        self.assertEqual(plan_sq.view_name, "v_sq64")
+
+
+@needs_pg
+def test_pg_overlong_identifier_refused_and_shortened_remedy_maintains(pg: _Pg) -> None:
+    """Native PostgreSQL 18:
+    - Top-level FROM table >63 bytes and referenced/aggregated column >63 bytes are
+      refused with UnsupportedMaterializedViewError (remedy: 63-byte name works).
+    - Subquery-only table >63 bytes and output alias >63 bytes are NOT over-refused
+      and maintain exact live parity across DML."""
+    from matview import UnsupportedMaterializedViewError
+
+    long70 = "long_pg_identifier_" + ("x" * 51)
+    trunc63 = long70[:63]
+    long_col70 = "long_pg_col_" + ("y" * 58)
+    trunc_col63 = long_col70[:63]
+    _run(
+        pg.admin,
+        f"DROP TABLE IF EXISTS base_t, {trunc63} CASCADE; "
+        f"CREATE TABLE base_t (id INT PRIMARY KEY, g INT NOT NULL, {long_col70} INT NOT NULL); "
+        f"CREATE TABLE {long70} (id INT PRIMARY KEY, g INT NOT NULL); "
+        "INSERT INTO base_t VALUES (1, 1, 10), (2, 2, 20); "
+        f"INSERT INTO {trunc63} VALUES (1, 1);",
+    )
+    conn = pg.connect()
+    # 1. Long FROM table -> refused.
+    with pytest.raises(UnsupportedMaterializedViewError, match="63"):
+        pg.register(conn, "v_long_from_refused", f"SELECT id, g FROM {long70}")
+    conn.rollback()
+
+    # 2. Long referenced/aggregated column -> refused.
+    with pytest.raises(UnsupportedMaterializedViewError, match="63"):
+        pg.register(conn, "v_long_col_refused", f"SELECT g, SUM({long_col70}) AS s FROM base_t GROUP BY g")
+    conn.rollback()
+
+    # 3. Shortened 63-byte FROM table and column -> registers and maintains exact parity.
+    remedy_body = f"SELECT g, SUM({trunc_col63}) AS s FROM base_t GROUP BY g"
+    pg.register(conn, "v_long_remedy", remedy_body)
+    # 4. Long subquery-only table -> NOT over-refused, maintains exact parity on DML to trunc63.
+    subq_body = (
+        f"SELECT g, SUM({trunc_col63}) AS s FROM base_t "
+        f"WHERE EXISTS (SELECT 1 FROM {long70} WHERE {long70}.g = base_t.g) GROUP BY g"
+    )
+    pg.register(conn, "v_long_subq_ok", subq_body)
+    # 5. Long output alias -> NOT over-refused, maintains exact parity.
+    alias_body = f"SELECT g, SUM({trunc_col63}) AS {long70} FROM base_t GROUP BY g"
+    pg.register(conn, "v_long_alias_ok", alias_body)
+    conn.commit()
+
+    for vname, body in (
+        ("v_long_remedy", remedy_body),
+        ("v_long_subq_ok", subq_body),
+        ("v_long_alias_ok", alias_body),
+    ):
+        _assert_live(pg.admin, vname, body)
+
+    for stmt in (
+        f"INSERT INTO {trunc63} VALUES (2, 2)",
+        "INSERT INTO base_t VALUES (3, 2, 30)",
+        f"DELETE FROM {trunc63} WHERE id = 1",
+    ):
+        _run(pg.admin, stmt)
+
+    for vname, body in (
+        ("v_long_remedy", remedy_body),
+        ("v_long_subq_ok", subq_body),
+        ("v_long_alias_ok", alias_body),
+    ):
+        _assert_live(pg.admin, vname, body)
