@@ -1850,6 +1850,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="pg-plain-view-outer-capture-check-skipped",
+        source_path="matview/sql_frontend.py",
+        original="        _refuse_shadowed_qualified_columns(root_ast, select_sql, pg_source_schemas)",
+        replacement="        pass",
+        target_test=(
+            "test_generated_code_environment.TestPgPlainViewAliasCapture."
+            "test_offline_refuses_outer_and_inner_plain_view_capture_allows_aliased_remedy"
+        ),
+    ),
+    Mutant(
+        name="pg-plain-view-inner-capture-check-skipped",
+        source_path="matview/sql_frontend.py",
+        original="            _refuse_shadowed_qualified_columns(body, cleaned, pg_source_schemas)",
+        replacement="            pass",
+        target_test=(
+            "test_generated_code_environment.TestPgPlainViewAliasCapture."
+            "test_offline_refuses_outer_and_inner_plain_view_capture_allows_aliased_remedy"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

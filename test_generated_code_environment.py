@@ -2396,3 +2396,104 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestPgPlainViewAliasCapture(unittest.TestCase):
+    """PostgreSQL plain-view inlining must refuse schema.view.column when shadowed by an inner alias."""
+
+    def test_offline_refuses_outer_and_inner_plain_view_capture_allows_aliased_remedy(self) -> None:
+        from matview.sql_frontend import inline_plain_views
+
+        plain_views = {
+            "pv": "SELECT id, g FROM t",
+            "pv_inner_cap": "SELECT s.t.id, (SELECT count(*) FROM s.u AS t WHERE t.g = s.t.g) AS c FROM s.t",
+        }
+        with self.subTest(case="outer_capture_refused"):
+            with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                inline_plain_views(
+                    "SELECT s.pv.id, (SELECT count(*) FROM s.u AS pv WHERE pv.g = s.pv.g) AS c FROM s.pv",
+                    plain_views,
+                    dialect=Dialect.POSTGRES,
+                    known_tables={"t", "u"},
+                    current_schema="s",
+                )
+            self.assertIn("AS pv_src", str(ctx.exception))
+
+        with self.subTest(case="inner_plain_view_body_capture_refused"):
+            with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                inline_plain_views(
+                    "SELECT id, c FROM s.pv_inner_cap",
+                    plain_views,
+                    dialect=Dialect.POSTGRES,
+                    known_tables={"t", "u"},
+                    current_schema="s",
+                )
+            self.assertIn("AS t_src", str(ctx.exception))
+
+        with self.subTest(case="aliased_remedy_allowed"):
+            inlined, refs = inline_plain_views(
+                "SELECT pv_src.id, (SELECT count(*) FROM s.u AS pv WHERE pv.g = pv_src.g) AS c FROM s.pv AS pv_src",
+                plain_views,
+                dialect=Dialect.POSTGRES,
+                known_tables={"t", "u"},
+                current_schema="s",
+            )
+            self.assertIn("pv_src", inlined)
+            self.assertEqual(len(refs), 1)
+
+        with self.subTest(case="unshadowed_schema_pv_col_allowed"):
+            inlined, refs = inline_plain_views(
+                "SELECT s.pv.id, s.pv.g FROM s.pv",
+                plain_views,
+                dialect=Dialect.POSTGRES,
+                known_tables={"t", "u"},
+                current_schema="s",
+            )
+            self.assertIn("pv.id", inlined)
+            self.assertEqual(len(refs), 1)
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    def test_native_pg_plain_view_alias_capture_refused_and_remedy_matches_live(self) -> None:
+        pg = _Pg()
+        try:
+            conn = pg.connect(path="mv_env, public")
+            schema = "mv_env"
+            _run(conn, f"CREATE TABLE {schema}.pt (id INT PRIMARY KEY, g INT)")
+            _run(conn, f"CREATE TABLE {schema}.pu (id INT PRIMARY KEY, g INT)")
+            _run(conn, f"INSERT INTO {schema}.pt VALUES (1, 10), (2, 20)")
+            _run(conn, f"INSERT INTO {schema}.pu VALUES (1, 10), (2, 10), (3, 99)")
+            _run(conn, f"CREATE VIEW {schema}.pv AS SELECT id, g FROM {schema}.pt")
+            conn.commit()
+            mgr = pg.manager(conn)
+
+            with self.subTest(phase="refused_outer"):
+                with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                    mgr.register_view(
+                        f"CREATE VIEW mv_cap_outer AS "
+                        f"SELECT {schema}.pv.id, "
+                        f"(SELECT count(*) FROM {schema}.pu AS pv WHERE pv.g = {schema}.pv.g) AS c "
+                        f"FROM {schema}.pv;"
+                    )
+                self.assertIn("AS pv_src", str(ctx.exception))
+                conn.rollback()
+
+            remedy_body = (
+                f"SELECT pv_src.id, "
+                f"(SELECT count(*) FROM {schema}.pu AS pv WHERE pv.g = pv_src.g) AS c "
+                f"FROM {schema}.pv AS pv_src"
+            )
+            mgr.register_view(f"CREATE VIEW mv_cap_ok AS {remedy_body};")
+            conn.commit()
+            self.assertEqual(
+                _bag(_run(conn, f"SELECT * FROM {schema}.mv_cap_ok")),
+                _bag(_run(conn, remedy_body)),
+            )
+            _run(conn, f"INSERT INTO {schema}.pu VALUES (4, 20)")
+            _run(conn, f"DELETE FROM {schema}.pu WHERE id = 1")
+            conn.commit()
+            self.assertEqual(
+                _bag(_run(conn, f"SELECT * FROM {schema}.mv_cap_ok")),
+                _bag(_run(conn, remedy_body)),
+            )
+        finally:
+            pg.close()
