@@ -1850,6 +1850,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="pg-numeric-underscores-check-skipped",
+        source_path="matview/sql_frontend.py",
+        original="    that sqlglot cannot parse (or silently misparses as ``1 AS _000``).\"\"\"\n    if dialect != Dialect.POSTGRES:\n        return",
+        replacement="    that sqlglot cannot parse (or silently misparses as ``1 AS _000``).\"\"\"\n    return",
+        target_test=(
+            "test_generated_code_environment.TestPgNumericUnderscoreLiterals."
+            "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
+        ),
+    ),
+    Mutant(
+        name="pg-numeric-underscores-misses-octal",
+        source_path="matview/sql_frontend.py",
+        original="            if (\n                tok.text == \"0\"\n                and len(nxt.text) > 1",
+        replacement="            if False and (\n                tok.text == \"0\"\n                and len(nxt.text) > 1",
+        target_test=(
+            "test_generated_code_environment.TestPgNumericUnderscoreLiterals."
+            "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

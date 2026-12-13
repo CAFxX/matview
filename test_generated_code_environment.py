@@ -2396,3 +2396,87 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestPgNumericUnderscoreLiterals(unittest.TestCase):
+    """PostgreSQL 16+ numeric literals with underscore separators must be refused with a remedy."""
+
+    def test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings(self) -> None:
+        schema = parse_table_schema(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+            dialect=Dialect.POSTGRES,
+        )
+        for label, body, expected_lit, expected_sug in (
+            ("int_underscore", "SELECT id + 1_000 AS x FROM t", "1_000", "1000"),
+            ("bare_int_underscore", "SELECT id, 1_000 FROM t", "1_000", "1000"),
+            ("dec_underscore", "SELECT id + 1_000.2_5 AS x FROM t", "1_000.2_5", "1000.25"),
+            ("exp_underscore", "SELECT id + 1e1_0 AS x FROM t", "1e1_0", "1e10"),
+            ("oct_underscore", "SELECT id + 0o7_7 AS x FROM t", "0o7_7", "decimal form"),
+        ):
+            with self.subTest(phase="refused", case=label):
+                with self.assertRaises(ValueError) as ctx:
+                    generate_materialized_view(
+                        schema,
+                        f"CREATE VIEW mv_{label} AS {body};",
+                        dialect=Dialect.POSTGRES,
+                    )
+                self.assertIsInstance(ctx.exception, UnsupportedMaterializedViewError)
+                msg = str(ctx.exception)
+                self.assertIn(expected_lit, msg)
+                self.assertIn(expected_sug, msg)
+
+        for label, body in (
+            ("space_alias_underscore", "SELECT id, 1 _alias FROM t"),
+            ("string_literal", "SELECT id, '1_000'::text AS s FROM t"),
+            ("hex_underscore_allowed", "SELECT id + 0x1_F AS x FROM t"),
+            ("bin_underscore_allowed", "SELECT id + 0b10_10 AS x FROM t"),
+            ("remedy_decimal", "SELECT id + 1000 AS x FROM t"),
+        ):
+            with self.subTest(phase="allowed", case=label):
+                plan = generate_materialized_view(
+                    schema,
+                    f"CREATE VIEW mv_{label} AS {body};",
+                    dialect=Dialect.POSTGRES,
+                )
+                self.assertEqual(plan.view_name, f"mv_{label}")
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    def test_native_pg_refuses_numeric_underscores_and_maintains_remedy(self) -> None:
+        pg = _Pg()
+        try:
+            conn = pg.connect(path="mv_env, public")
+            schema = "mv_env"
+            _run(conn, f"CREATE TABLE {schema}.tn (id INT PRIMARY KEY, v INT)")
+            _run(conn, f"INSERT INTO {schema}.tn VALUES (1, 10), (2, 20)")
+            conn.commit()
+            mgr = pg.manager(conn)
+
+            for label, body in (
+                ("int_u", f"SELECT id, v + 1_000 AS x FROM {schema}.tn"),
+                ("bare_u", f"SELECT id, 1_000 FROM {schema}.tn"),
+                ("dec_u", f"SELECT id, v + 1_000.2_5 AS x FROM {schema}.tn"),
+                ("oct_u", f"SELECT id, v + 0o7_7 AS x FROM {schema}.tn"),
+            ):
+                with self.subTest(phase="refused", case=label):
+                    with self.assertRaises(ValueError) as ctx:
+                        mgr.register_view(f"CREATE VIEW mv_{label} AS {body};")
+                    self.assertIsInstance(ctx.exception, UnsupportedMaterializedViewError)
+                    self.assertIn("numeric literal", str(ctx.exception))
+                    conn.rollback()
+
+            remedy_body = f"SELECT id, v + 1000 AS x FROM {schema}.tn"
+            mgr.register_view(f"CREATE VIEW mv_num_ok AS {remedy_body};")
+            conn.commit()
+            self.assertEqual(
+                _bag(_run(conn, f"SELECT * FROM {schema}.mv_num_ok")),
+                _bag(_run(conn, remedy_body)),
+            )
+            _run(conn, f"INSERT INTO {schema}.tn VALUES (3, 30)")
+            _run(conn, f"UPDATE {schema}.tn SET v = 15 WHERE id = 1")
+            conn.commit()
+            self.assertEqual(
+                _bag(_run(conn, f"SELECT * FROM {schema}.mv_num_ok")),
+                _bag(_run(conn, remedy_body)),
+            )
+        finally:
+            pg.close()

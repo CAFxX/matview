@@ -279,6 +279,79 @@ def _refuse_unreadable_unicode_identifiers(sql: str, dialect: Dialect) -> None:
             )
 
 
+def _refuse_pg_numeric_underscores(sql: str, dialect: Dialect) -> None:
+    """Refuse PostgreSQL 16+ decimal/exponent/octal numeric literals with
+    underscore separators (e.g. ``1_000``, ``1_000.2_5``, ``1e1_0``, ``0o7_7``)
+    that sqlglot cannot parse (or silently misparses as ``1 AS _000``)."""
+    if dialect != Dialect.POSTGRES:
+        return
+    try:
+        tokens = _tokenize_sql(sql, read=dialect, commands=False)
+    except sqlglot.errors.SqlglotError:
+        return
+    n = len(tokens)
+
+    def _full_numeric_span_end(start_idx: int) -> int:
+        end_pos = tokens[start_idx].end
+        j = start_idx + 1
+        while j < n and tokens[j].start == end_pos + 1:
+            tt = tokens[j].token_type
+            if tt in (SQLGlotTokenType.DOT, SQLGlotTokenType.NUMBER):
+                end_pos = tokens[j].end
+                j += 1
+            elif tt == SQLGlotTokenType.VAR and tokens[j].text.startswith("_"):
+                end_pos = tokens[j].end
+                j += 1
+            elif (
+                tt in (SQLGlotTokenType.PLUS, SQLGlotTokenType.DASH)
+                and j > start_idx
+                and sql[end_pos : end_pos + 1] in ("e", "E")
+            ):
+                end_pos = tokens[j].end
+                j += 1
+            else:
+                break
+        return end_pos
+
+    for i, tok in enumerate(tokens):
+        if tok.token_type == SQLGlotTokenType.NUMBER:
+            lit = sql[tok.start : tok.end + 1]
+            if "_" in lit:
+                full_lit = sql[tok.start : _full_numeric_span_end(i) + 1]
+                suggested = full_lit.replace("_", "")
+                raise UnsupportedMaterializedViewError(
+                    f"PostgreSQL numeric literal {full_lit!r} uses underscore digit separators, "
+                    f"which the SQL parser cannot parse safely across versions. Write the numeric literal "
+                    f"without underscores instead (for example, {suggested})."
+                )
+        if (
+            tok.token_type == SQLGlotTokenType.NUMBER
+            and i + 1 < n
+            and tokens[i + 1].token_type == SQLGlotTokenType.VAR
+            and tokens[i + 1].start == tok.end + 1
+        ):
+            nxt = tokens[i + 1]
+            if nxt.text.startswith("_"):
+                full_lit = sql[tok.start : _full_numeric_span_end(i + 1) + 1]
+                suggested = full_lit.replace("_", "")
+                raise UnsupportedMaterializedViewError(
+                    f"PostgreSQL numeric literal {full_lit!r} uses underscore digit separators, "
+                    f"which the SQL parser cannot parse safely. Write the numeric literal "
+                    f"without underscores instead (for example, {suggested})."
+                )
+            if (
+                tok.text == "0"
+                and len(nxt.text) > 1
+                and nxt.text[0] in ("o", "O")
+                and all(ch in "01234567_" for ch in nxt.text[1:])
+            ):
+                lit = sql[tok.start : nxt.end + 1]
+                raise UnsupportedMaterializedViewError(
+                    f"PostgreSQL octal numeric literal {lit!r} cannot be parsed safely by "
+                    f"the SQL parser. Write the numeric literal in decimal form instead."
+                )
+
+
 def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:
     """Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that
     sqlglot cannot parse (raising raw ParseError / Command fallback), with an
@@ -3555,6 +3628,7 @@ def parse_view_ast(
         _refuse_mysql_executable_comments(view_or_select_sql)
     clean = _strip_sql_comments(view_or_select_sql, dialect=dialect).strip().rstrip(";").strip()
     _refuse_pg_join_using_alias(clean, dialect)
+    _refuse_pg_numeric_underscores(clean, dialect)
     sg_ast = parse_sql_ast(clean, dialect=dialect)
     toks = _tokenize_sql(clean, read=_sqlglot_dialect(dialect))
     if toks and toks[0].token_type == SQLGlotTokenType.CREATE:
@@ -3868,6 +3942,7 @@ def inline_plain_views(
             _refuse_mysql_executable_comments(def_sql)
         cleaned = _strip_sql_comments(def_sql, dialect=dialect).strip().rstrip(";").strip()
         _refuse_pg_join_using_alias(cleaned, dialect)
+        _refuse_pg_numeric_underscores(cleaned, dialect)
         try:
             ast = parse_sql_ast(_spell_sqlite_in_relation(cleaned, dialect), dialect=dialect).copy()
         except sqlglot.errors.SqlglotError as exc:
@@ -4046,6 +4121,7 @@ def _parse_single_create_view_stmt(
         _refuse_mysql_executable_comments(stmt_sql)
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
     _refuse_pg_join_using_alias(clean, dialect)
+    _refuse_pg_numeric_underscores(clean, dialect)
     try:
         create_ast = parse_sql_ast(clean, dialect=dialect)
     except sqlglot.errors.SqlglotError as exc:
@@ -4366,6 +4442,7 @@ def _parse_view_definitions(
             continue
         _refuse_unreadable_unicode_identifiers(item, dialect)
         _refuse_pg_join_using_alias(item, dialect)
+        _refuse_pg_numeric_underscores(item, dialect)
         if dialect == Dialect.MYSQL:
             _refuse_mysql_executable_comments(item)
         clean = _strip_sql_comments(item, dialect=dialect).strip()
