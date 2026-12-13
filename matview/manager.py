@@ -1627,17 +1627,31 @@ class MaterializedViewManager:
                 continue
             try:
                 parsed_parts = json.loads(prow[1])
-                if not isinstance(parsed_parts, dict) or not all(
-                    isinstance(k, str)
-                    and isinstance(v, list)
-                    and all(
-                        isinstance(item, list)
-                        and len(item) == 3
-                        and all(isinstance(elem, str) for elem in item)
-                        for item in v
+                if self.dialect == Dialect.MYSQL:
+                    valid_parts = (
+                        isinstance(parsed_parts, dict)
+                        and isinstance(parsed_parts.get("tables"), dict)
+                        and all(
+                            isinstance(tk, str)
+                            and isinstance(tv, dict)
+                            and isinstance(tv.get("partitions"), list)
+                            and (tv.get("innodb") is None or isinstance(tv.get("innodb"), list))
+                            for tk, tv in parsed_parts["tables"].items()
+                        )
                     )
-                    for k, v in parsed_parts.items()
-                ):
+                else:
+                    valid_parts = isinstance(parsed_parts, dict) and all(
+                        isinstance(k, str)
+                        and isinstance(v, list)
+                        and all(
+                            isinstance(item, list)
+                            and len(item) == 3
+                            and all(isinstance(elem, str) for elem in item)
+                            for item in v
+                        )
+                        for k, v in parsed_parts.items()
+                    )
+                if not valid_parts:
                     partitions_by_view[prow[0]] = None
                     partitions_malformed_by_view[prow[0]] = True
                 else:
@@ -3590,6 +3604,25 @@ class MaterializedViewManager:
                         created_objects.append(obj)
                 self._check_trigger_relations(plan)
 
+                if self.dialect == Dialect.MYSQL and catalog_inserted:
+                    snap_tables = (
+                        [t for _s, t, _k in plan.view_spec.engine_tables]
+                        if plan.view_spec.engine_tables
+                        else list(plan.view_spec.referenced_tables)
+                    )
+                    my_parts_snapshot = self._mysql_snapshot_partitions(cur, snap_tables)
+                    if my_parts_snapshot is not None:
+                        self._execute_param(
+                            cur,
+                            bound_sql(
+                                f"UPDATE {self.catalog_table} SET partitions_json = ",
+                                Slot.NEXT,
+                                " WHERE view_name = ",
+                                Slot.NEXT,
+                            ),
+                            (json.dumps(my_parts_snapshot), plan.view_name),
+                        )
+
                 if not catalog_inserted:
                     # On PostgreSQL, snapshot the source tables' partition trees
                     # AFTER trigger installation (which holds SHARE ROW EXCLUSIVE
@@ -3973,12 +4006,14 @@ class MaterializedViewManager:
 
         return status
 
-    _LIVE_TRIGGER_SQL = {
-        Dialect.SQLITE: "SELECT name FROM sqlite_master WHERE type = 'trigger'",
-        # PostgreSQL: see _pg_trigger_drift (partition-aware).
-        Dialect.POSTGRES: "SELECT tgname FROM pg_catalog.pg_trigger WHERE NOT tgisinternal",
-        Dialect.MYSQL: "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE()",
-    }
+    def _views_missing_triggers(
+        self,
+        catalog: Dict[str, Dict[str, Any]],
+        extra_ddls_by_view: Optional[Mapping[str, Sequence[str]]] = None,
+    ) -> Set[str]:
+        """Registered views whose maintenance triggers or functions are not
+        exactly where and how they must be (see ``_views_trigger_drift``)."""
+        return set(self._views_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view))
 
     def _pg_subscription_targets(self, tables: Iterable[str]) -> List[str]:
         """The given source tables that are logical-replication subscription
@@ -4251,29 +4286,379 @@ class MaterializedViewManager:
             # multi-source bracket: nothing to report.
             return self._pg_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view)
         if self.dialect == Dialect.MYSQL:
+            drift = self._mysql_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view)
             order_drift = self._join_source_order_drift(catalog)
-            presence = self._views_trigger_presence_drift(catalog)
             for v, st in order_drift.items():
-                presence.setdefault(v, st)
-            return presence
-        return self._views_trigger_presence_drift(catalog)
+                drift.setdefault(v, st)
+            return drift
+        if self.dialect == Dialect.SQLITE:
+            return self._sqlite_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view)
+        return {}
 
-    def _views_trigger_presence_drift(self, catalog: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
-        sql = self._LIVE_TRIGGER_SQL.get(self.dialect)
-        if sql is None:
-            return {}
+    @staticmethod
+    def _normalize_trigger_body_tokens(sql: str, dialect: Dialect) -> Tuple[Tuple[str, str], ...]:
+        """Normalize a trigger body into a whitespace/comment-independent token
+        sequence using sqlglot's tokenizer (never regex)."""
+        sg_d = "mysql" if dialect == Dialect.MYSQL else "sqlite"
+        try:
+            toks = list(sqlglot.tokenize(sql, read=sg_d))
+        except sqlglot.errors.SqlglotError:
+            return (("RAW", sql.strip()),)
+        while toks and toks[-1].token_type == SQLGlotTokenType.SEMICOLON:
+            toks.pop()
+        out: List[Tuple[str, str]] = []
+        for tok in toks:
+            tt = tok.token_type
+            if tt == SQLGlotTokenType.STRING:
+                out.append(("STR", tok.text))
+            elif tt == SQLGlotTokenType.NUMBER:
+                out.append(("NUM", tok.text))
+            elif tt in (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER):
+                out.append(("ID", _strip_outer_ident_quotes(tok.text).lower()))
+            else:
+                out.append((str(tt), tok.text.upper()))
+        return tuple(out)
+
+    @classmethod
+    def _parse_trigger_ddl_meta(
+        cls, ddl: str, dialect: Dialect
+    ) -> Optional[Tuple[str, str, str, str, Tuple[Tuple[str, str], ...]]]:
+        """Extract ``(name_low, timing_up, event_up, table_low, body_tokens)``
+        from a SQLite or MySQL/MariaDB ``CREATE TRIGGER`` statement using
+        sqlglot's tokenizer."""
+        sg_d = "mysql" if dialect == Dialect.MYSQL else "sqlite"
+        try:
+            toks = list(sqlglot.tokenize(ddl, read=sg_d))
+        except sqlglot.errors.SqlglotError:
+            return None
+        n = len(toks)
+        i = 0
+
+        def _up(idx: int) -> str:
+            return toks[idx].text.upper() if idx < n else ""
+
+        if i < n and _up(i) == "CREATE":
+            i += 1
+        if i < n and _up(i) in ("TEMP", "TEMPORARY"):
+            i += 1
+        if i >= n or _up(i) != "TRIGGER":
+            return None
+        i += 1
+        if i + 2 < n and _up(i) == "IF" and _up(i + 1) == "NOT" and _up(i + 2) == "EXISTS":
+            i += 3
+        if i >= n:
+            return None
+        # Optional schema.trigger_name
+        trg_name = _strip_outer_ident_quotes(toks[i].text).lower()
+        i += 1
+        if i + 1 < n and toks[i].token_type == SQLGlotTokenType.DOT:
+            trg_name = _strip_outer_ident_quotes(toks[i + 1].text).lower()
+            i += 2
+
+        timing = "BEFORE" if dialect == Dialect.SQLITE else ""
+        if i < n and _up(i) in ("BEFORE", "AFTER"):
+            timing = _up(i)
+            i += 1
+        elif i + 1 < n and _up(i) == "INSTEAD" and _up(i + 1) == "OF":
+            timing = "INSTEAD OF"
+            i += 2
+
+        if i >= n or _up(i) not in ("INSERT", "UPDATE", "DELETE"):
+            return None
+        event = _up(i)
+        i += 1
+        # Optional UPDATE OF col1, col2 ...
+        while i < n and _up(i) != "ON":
+            i += 1
+        if i >= n or _up(i) != "ON":
+            return None
+        i += 1
+        if i >= n:
+            return None
+        tbl_name = _strip_outer_ident_quotes(toks[i].text).lower()
+        i += 1
+        if i + 1 < n and toks[i].token_type == SQLGlotTokenType.DOT:
+            tbl_name = _strip_outer_ident_quotes(toks[i + 1].text).lower()
+            i += 2
+
+        if i + 2 < n and _up(i) == "FOR" and _up(i + 1) == "EACH" and _up(i + 2) == "ROW":
+            i += 3
+        if dialect == Dialect.MYSQL and i + 1 < n and _up(i) in ("FOLLOWS", "PRECEDES"):
+            i += 2
+        if i >= n:
+            return None
+        body_sql = ddl[toks[i].start :]
+        body_tokens = cls._normalize_trigger_body_tokens(body_sql, dialect)
+        return trg_name, timing, event, tbl_name, body_tokens
+
+    def _mysql_read_innodb_tables(
+        self, cur: Any, db_name: str
+    ) -> Optional[List[Tuple[str, int, int]]]:
+        """Read InnoDB internal table/partition identities once per call if the
+        caller has the ``PROCESS`` privilege; returns ``None`` if unreadable."""
+        prefix_low = f"{db_name}/".lower()
+        for tbl_view in ("information_schema.INNODB_TABLES", "information_schema.INNODB_SYS_TABLES"):
+            try:
+                cur.execute(f"SELECT NAME, TABLE_ID, SPACE FROM {tbl_view}")
+                raw_it = cur.fetchall() or []
+                return [
+                    (str(r[0]), int(r[1]), int(r[2]))
+                    for r in raw_it
+                    if r and r[0] and str(r[0]).lower().startswith(prefix_low)
+                ]
+            except Exception:
+                continue
+        return None
+
+    def _mysql_snapshot_partitions(
+        self,
+        cur: Any,
+        table_names: Sequence[str],
+        *,
+        db_name: Optional[str] = None,
+        innodb_rows: Optional[List[Tuple[str, int, int]]] = None,
+        innodb_loaded: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Capture per-source-table partition metadata (``information_schema.PARTITIONS``)
+        and, for partitioned tables when the caller has ``PROCESS`` privilege, InnoDB
+        partition identities (``TABLE_ID``, ``SPACE``) from ``INNODB_TABLES`` (MySQL 8+)
+        or ``INNODB_SYS_TABLES`` (MariaDB).
+
+        ``PARTITIONS`` detects ADD/DROP/REORGANIZE/REMOVE PARTITIONING;
+        ``TABLE_ID``/``SPACE`` additionally detects TRUNCATE PARTITION and
+        EXCHANGE PARTITION (and may also fire after data-preserving rebuilds such
+        as OPTIMIZE/REBUILD PARTITION or ALTER ... ENGINE=InnoDB). Does not detect
+        TRUNCATE TABLE on non-partitioned tables.
+        """
+        tables = sorted({str(t) for t in table_names if t}, key=lambda s: s.lower())
+        if not tables:
+            return {"tables": {}}
+        if db_name is None:
+            try:
+                cur.execute("SELECT DATABASE()")
+                db_row = cur.fetchone()
+                db_name = str(db_row[0]) if db_row and db_row[0] else ""
+            except Exception:
+                return None
+        if not db_name:
+            return None
+
+        snap_tables: Dict[str, Any] = {}
+        warned_no_process = False
+        for t in tables:
+            t_low = t.lower()
+            try:
+                self._execute_param(
+                    cur,
+                    bound_sql(
+                        "SELECT PARTITION_NAME, SUBPARTITION_NAME, PARTITION_ORDINAL_POSITION, "
+                        "PARTITION_METHOD, PARTITION_EXPRESSION, PARTITION_DESCRIPTION "
+                        "FROM information_schema.PARTITIONS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = ",
+                        Slot.NEXT,
+                        " ORDER BY PARTITION_ORDINAL_POSITION, SUBPARTITION_ORDINAL_POSITION",
+                    ),
+                    (t_low,),
+                )
+                p_rows = cur.fetchall() or []
+            except Exception:
+                return None
+            parts_list = [
+                [
+                    None if r[0] is None else str(r[0]),
+                    None if r[1] is None else str(r[1]),
+                    None if r[2] is None else int(r[2]),
+                    None if r[3] is None else str(r[3]),
+                    None if r[4] is None else str(r[4]),
+                    None if r[5] is None else str(r[5]),
+                ]
+                for r in p_rows
+            ]
+            t_innodb: Optional[List[List[Any]]] = None
+            is_partitioned = any(p[0] is not None for p in parts_list)
+            if is_partitioned:
+                if not innodb_loaded:
+                    innodb_rows = self._mysql_read_innodb_tables(cur, db_name)
+                    innodb_loaded = True
+                if innodb_rows is None:
+                    if not warned_no_process:
+                        warned_no_process = True
+                        warnings.warn(
+                            "MySQL/MariaDB caller lacks PROCESS privilege to read "
+                            "information_schema.INNODB_TABLES; TRUNCATE/EXCHANGE PARTITION "
+                            "identity checks require GRANT PROCESS ON *.*.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+                else:
+                    base_exact = f"{db_name}/{t}".lower()
+                    base_part_p = f"{db_name}/{t}#p#".lower()
+                    t_innodb = sorted(
+                        [
+                            [name.lower(), tid, space]
+                            for name, tid, space in innodb_rows
+                            if name.lower() == base_exact or name.lower().startswith(base_part_p)
+                        ],
+                        key=lambda item: item[0],
+                    )
+            snap_tables[t_low] = {"partitions": parts_list, "innodb": t_innodb}
+        return {"tables": snap_tables}
+
+    def _mysql_trigger_drift(
+        self,
+        catalog: Dict[str, Dict[str, Any]],
+        extra_ddls_by_view: Optional[Mapping[str, Sequence[str]]] = None,
+    ) -> Dict[str, str]:
+        """Verify MySQL/MariaDB maintenance triggers' presence, timing, event
+        manipulation, and body against ``trigger_ddls_json``, plus source
+        partition identities against ``partitions_json``."""
         with self._cursor() as cur:
-            rows = self._catalog_select(cur, sql)
+            rows = self._catalog_select(
+                cur,
+                "SELECT trigger_name, action_timing, event_manipulation, "
+                "action_statement FROM information_schema.triggers WHERE trigger_schema = DATABASE()",
+            )
+            if rows is None:
+                return {}
+            live: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...]]] = {}
+            for r in rows:
+                if not r or not r[0]:
+                    continue
+                live[str(r[0]).lower()] = (
+                    str(r[1] or "").upper(),
+                    str(r[2] or "").upper(),
+                    self._normalize_trigger_body_tokens(str(r[3] or ""), Dialect.MYSQL),
+                )
+
+            # Cache DATABASE() and INNODB_TABLES once across all views in the check.
+            cached_db: Optional[str] = None
+            cached_innodb: Optional[List[Tuple[str, int, int]]] = None
+            innodb_loaded = False
+
+            out: Dict[str, str] = {}
+            for name, entry in catalog.items():
+                expected_by_name: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...]]] = {}
+                all_ddls = list(entry.get("trigger_ddls") or [])
+                if extra_ddls_by_view and name in extra_ddls_by_view:
+                    all_ddls.extend(extra_ddls_by_view[name])
+                for ddl in all_ddls:
+                    parsed = self._parse_trigger_ddl_meta(str(ddl), Dialect.MYSQL)
+                    if parsed is not None:
+                        t_n, t_tim, t_ev, _t_tbl, t_body = parsed
+                        expected_by_name[t_n] = (t_tim, t_ev, t_body)
+
+                status: Optional[str] = None
+                for t in entry.get("trigger_names") or []:
+                    t_low = str(t).lower()
+                    live_meta = live.get(t_low)
+                    if live_meta is None:
+                        status = "triggers_missing"
+                        break
+                    exp_meta = expected_by_name.get(t_low)
+                    if exp_meta is not None:
+                        exp_tim, exp_ev, exp_body = exp_meta
+                        live_tim, live_ev, live_body = live_meta
+                        if live_tim != exp_tim or live_ev != exp_ev or live_body != exp_body:
+                            status = "triggers_modified"
+                            break
+                if status is not None:
+                    out[name] = status
+                    continue
+
+                if entry.get("partitions_malformed"):
+                    out[name] = "partitions_changed"
+                    continue
+                rec = entry.get("partitions")
+                if isinstance(rec, str):
+                    try:
+                        rec = json.loads(rec)
+                    except Exception:
+                        out[name] = "partitions_changed"
+                        continue
+                if isinstance(rec, dict) and isinstance(rec.get("tables"), dict) and rec["tables"]:
+                    if cached_db is None:
+                        try:
+                            cur.execute("SELECT DATABASE()")
+                            db_row = cur.fetchone()
+                            cached_db = str(db_row[0]) if db_row and db_row[0] else ""
+                        except Exception:
+                            cached_db = ""
+                    needs_innodb = any(
+                        isinstance(rv, dict) and (
+                            rv.get("innodb") is not None
+                            or any(isinstance(p, list) and p and p[0] is not None for p in (rv.get("partitions") or ()))
+                        )
+                        for rv in rec["tables"].values()
+                    )
+                    if needs_innodb and not innodb_loaded and cached_db:
+                        cached_innodb = self._mysql_read_innodb_tables(cur, cached_db)
+                        innodb_loaded = True
+                    live_snap = self._mysql_snapshot_partitions(
+                        cur,
+                        list(rec["tables"].keys()),
+                        db_name=cached_db,
+                        innodb_rows=cached_innodb,
+                        innodb_loaded=innodb_loaded if needs_innodb else True,
+                    )
+                    if live_snap is None:
+                        out[name] = "partitions_changed"
+                        continue
+                    for t_low, rec_info in rec["tables"].items():
+                        live_info = live_snap["tables"].get(t_low)
+                        if live_info is None or live_info["partitions"] != rec_info.get("partitions"):
+                            out[name] = "partitions_changed"
+                            break
+                        rec_innodb = rec_info.get("innodb")
+                        if rec_innodb is not None and live_info["innodb"] != rec_innodb:
+                            out[name] = "partitions_changed"
+                            break
+            return out
+
+    def _sqlite_trigger_drift(
+        self,
+        catalog: Dict[str, Dict[str, Any]],
+        extra_ddls_by_view: Optional[Mapping[str, Sequence[str]]] = None,
+    ) -> Dict[str, str]:
+        """Verify SQLite maintenance triggers' presence and full normalized DDL
+        (including timing, event, UPDATE OF column list, WHEN, and body) against
+        ``trigger_ddls_json``, plus trigger-order drift."""
+        with self._cursor() as cur:
+            rows = self._catalog_select(
+                cur, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            )
         if rows is None:
             return {}
-        live = {str(r[0]).lower() for r in rows if r[0]}
-        out = {
-            name: "triggers_missing" for name, entry in catalog.items()
-            if any(str(t).lower() not in live for t in entry.get("trigger_names") or [])
+        live: Dict[str, str] = {
+            str(r[0]).lower(): str(r[1] or "")
+            for r in rows
+            if r and r[0]
         }
-        if self.dialect == Dialect.SQLITE:
-            for name, status in self._sqlite_trigger_order_drift(catalog).items():
-                out.setdefault(name, status)
+        out: Dict[str, str] = {}
+        for name, entry in catalog.items():
+            expected_by_name: Dict[str, Tuple[Tuple[str, str], ...]] = {}
+            all_ddls = list(entry.get("trigger_ddls") or [])
+            if extra_ddls_by_view and name in extra_ddls_by_view:
+                all_ddls.extend(extra_ddls_by_view[name])
+            for ddl in all_ddls:
+                parsed = self._parse_trigger_ddl_meta(str(ddl), Dialect.SQLITE)
+                if parsed is not None:
+                    t_n = parsed[0]
+                    expected_by_name[t_n] = self._normalize_trigger_body_tokens(str(ddl), Dialect.SQLITE)
+
+            for t in entry.get("trigger_names") or []:
+                t_low = str(t).lower()
+                live_sql = live.get(t_low)
+                if live_sql is None:
+                    out[name] = "triggers_missing"
+                    break
+                exp_tokens = expected_by_name.get(t_low)
+                if exp_tokens is not None:
+                    live_tokens = self._normalize_trigger_body_tokens(live_sql, Dialect.SQLITE)
+                    if live_tokens != exp_tokens:
+                        out[name] = "triggers_modified"
+                        break
+        for name, status in self._sqlite_trigger_order_drift(catalog).items():
+            out.setdefault(name, status)
         return out
 
     # Header of a SQLite trigger up to its body: timing (BEFORE when omitted)
@@ -5124,11 +5509,17 @@ class MaterializedViewManager:
             drift_catalog = (
                 {target_name: entry} if self.dialect == Dialect.POSTGRES else catalog
             )
-            has_trigger_drift = self._trigger_drift_of(
-                target_name,
-                plan,
-                self._views_trigger_drift(drift_catalog, extra_ddls_by_view=extra_ddls),
-            ) is not None
+            drift_map = self._views_trigger_drift(
+                drift_catalog, extra_ddls_by_view=extra_ddls
+            )
+            drift_status = self._trigger_drift_of(target_name, plan, drift_map)
+            # On MySQL/MariaDB, triggers live on the parent partitioned table
+            # (not per-partition), so partitions_changed only requires an
+            # in-place transactional repopulation + snapshot refresh (avoids
+            # UnsafeReplacementError from non-atomic DDL rebuild).
+            has_trigger_drift = drift_status is not None and not (
+                self.dialect == Dialect.MYSQL and drift_status == "partitions_changed"
+            )
             if rebuild_on_schema_drift and (sig != entry["signature_hash"] or has_trigger_drift):
                 # Rebuilt under exactly the acceptance stored with the view
                 # (never a blanket override of per-code limitations).
@@ -5291,7 +5682,16 @@ class MaterializedViewManager:
                     parts_snapshot = (
                         self._pg_snapshot_partitions(cur, pg_lock_targets)
                         if self.dialect == Dialect.POSTGRES
-                        else None
+                        else (
+                            self._mysql_snapshot_partitions(
+                                cur,
+                                [t for _s, t, _k in plan.view_spec.engine_tables]
+                                if plan.view_spec.engine_tables
+                                else list(plan.view_spec.referenced_tables),
+                            )
+                            if self.dialect == Dialect.MYSQL
+                            else None
+                        )
                     )
                     if parts_snapshot is not None:
                         self._execute_param(
@@ -5601,6 +6001,20 @@ class MaterializedViewManager:
                 self._bulk_maintenance_ddl_drop(cur, entry)
                 for stmt in plan.trigger_ddls:
                     cur.execute(stmt)
+                self._execute_param(
+                    cur,
+                    bound_sql(
+                        f"UPDATE {self.catalog_table} SET trigger_names_json = ", Slot.NEXT, ", "
+                        "function_names_json = ", Slot.NEXT, ", trigger_ddls_json = ", Slot.NEXT, " "
+                        "WHERE view_name = ", Slot.NEXT
+                    ),
+                    (
+                        json.dumps(list(plan.trigger_names)),
+                        json.dumps(list(plan.function_names)),
+                        json.dumps(list(plan.trigger_ddls)),
+                        entry["view_name"],
+                    ),
+                )
 
     def _bulk_shadow_swap(self, cur: Any, plan: MaterializedViewPlan, entry: Dict[str, Any]) -> None:
         shadow_tbl = self._shadow_name(plan.backing_table_name)

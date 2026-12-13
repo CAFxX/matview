@@ -431,7 +431,7 @@ class Env:
             assert set(codes) <= {"MYSQL_NO_TRUNCATE_TRIGGER", *accept_limitations}, (vd.name, codes)
             codes = [c for c in codes if c not in accept_limitations]
         if self.family == "mysql" and ignore_limitations is None:
-            assert codes == ["MYSQL_NO_TRUNCATE_TRIGGER"], (vd.name, codes)
+            assert set(codes) <= {"MYSQL_NO_TRUNCATE_TRIGGER", "MYSQL_PARTITIONED_SOURCE_NO_TRIGGER"} and "MYSQL_NO_TRUNCATE_TRIGGER" in codes, (vd.name, codes)
             assert any(
                 issubclass(w.category, EngineLimitationWarning) and "MYSQL_NO_TRUNCATE_TRIGGER" in str(w.message)
                 for w in caught

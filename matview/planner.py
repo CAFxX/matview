@@ -395,6 +395,26 @@ class PlannerMixin(MixinHost):
             )
             for t_name in ref_tables:
                 ts = self._schemas_lower.get(t_name.lower())
+                if ts and ts.is_partitioned:
+                    lims.append(
+                        TransparencyLimitation(
+                            code="MYSQL_PARTITIONED_SOURCE_NO_TRIGGER",
+                            severity=LimitationSeverity.WARNING,
+                            dialect=self.dialect,
+                            affected_object=ts.name,
+                            description=(
+                                f"Base table '{ts.name}' is partitioned. MySQL/MariaDB partition maintenance "
+                                f"statements (ALTER TABLE ... TRUNCATE PARTITION, DROP PARTITION, EXCHANGE "
+                                f"PARTITION, REORGANIZE PARTITION) bypass AFTER INSERT/UPDATE/DELETE triggers "
+                                f"and silently desync materialized views."
+                            ),
+                            mitigation=(
+                                "Avoid partitioned base tables, or run partition maintenance inside "
+                                "manager.bulk_changes() (or followed by manager.repair_view()) and pass "
+                                "ignore_limitations=True or accept_limitations=['MYSQL_PARTITIONED_SOURCE_NO_TRIGGER']."
+                            ),
+                        )
+                    )
                 if ts and ts.fk_cascade_actions:
                     lims.append(
                         TransparencyLimitation(
