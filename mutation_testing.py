@@ -2878,6 +2878,36 @@ MUTANTS = (
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_named_remedies_register_and_equal_the_live_view"
         ),
     ),
+    Mutant(
+        name="mysql-drop-ignores-sql-mode",
+        source_path="matview/view_drop.py",
+        original="    ansi = \"ANSI_QUOTES\" in modes or \"ANSI\" in modes",
+        replacement="    ansi = False",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-ignores-exec-comments",
+        source_path="matview/view_drop.py",
+        original="        if rules.dialect == Dialect.MYSQL and _depth < 3 and tok.comments:",
+        replacement="        if False and rules.dialect == Dialect.MYSQL and _depth < 3 and tok.comments:",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-skips-global-priv-check",
+        source_path="matview/view_drop.py",
+        original="        if not (has_all or \"TRIGGER\" in global_privs):",
+        replacement="        if False and not (has_all or \"TRIGGER\" in global_privs):",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_dependents_mysql_refuses_missing_global_privileges_offline"
+        ),
+    ),
 )
 
 

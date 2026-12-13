@@ -460,7 +460,10 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   the view is not registered, and raises `UnsafeDropError` when the drop is
   refused; `drop_view(name, expected_objects=planned)` raises `UnsafeDropError`
   if the objects to drop changed since that list was reviewed (the CLI passes
-  the list it printed).
+  the list it printed). On MySQL/MariaDB, `drop_view()` fails closed unless the
+  caller has global visibility privileges (`SHOW VIEW`, `TRIGGER`, `EVENT`, and
+  `SHOW_ROUTINE` or `SELECT` on `*.*`) so that dependents in other databases
+  cannot be hidden by `information_schema`.
 - `apply_schema_ddl(ddl)` runs DDL and re-registers affected views. On
   MySQL/MariaDB it refuses (`UnsafeReplacementError`, naming the views, before
   executing anything) DDL that touches a source table of a registered view;
