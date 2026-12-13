@@ -46,6 +46,8 @@ from .connectivity import (
 from .name_binding import mysql_creates_temporary_table, pg_pinned_search_path
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
+    normalize_object_prefix,
+    pg_ascii_fold,
     Dialect,
     EngineSubdialect,
     EngineVersion,
@@ -670,7 +672,7 @@ class MaterializedViewManager:
         )
         # Diagnostic codes not emitted as warnings (still in plan.strategy_diagnostics).
         self.silence_diagnostics: Tuple[str, ...] = tuple(silence_diagnostics or ())
-        self.object_prefix = object_prefix
+        self.object_prefix = normalize_object_prefix(object_prefix, self.dialect)
         self.strict = strict
         self.pg_fillfactor = pg_fillfactor
         self.sqlite_strict_backing = sqlite_strict_backing
@@ -3672,7 +3674,7 @@ class MaterializedViewManager:
                 "materialize from a table that is not a subscription target."
             )
 
-    _PG_IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+    _PG_IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_\x80-\uffff][A-Za-z0-9_$\x80-\uffff]*)'
     _PG_CREATE_TRIGGER_RE = re.compile(
         r'^\s*CREATE\s+TRIGGER\s+(' + _PG_IDENT_PAT + r')\s+'
         r'(AFTER|BEFORE|INSTEAD\s+OF)\s+'
@@ -3707,7 +3709,7 @@ class MaterializedViewManager:
         s = ident.strip()
         if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
             return s[1:-1].replace('""', '"')
-        return s.lower()
+        return pg_ascii_fold(s)
 
     @classmethod
     def _pg_parse_expected_functions(

@@ -9,6 +9,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tupl
 from .dialects import DialectMixin
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
+    normalize_object_prefix,
     Dialect,
     EngineSubdialect,
     EngineVersion,
@@ -138,6 +139,7 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         cls._refuse_sources_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)
         bound_sources: Tuple[Tuple[str, str], ...] = ()
         if resolved_dialect == Dialect.POSTGRES:
+            object_prefix = normalize_object_prefix(object_prefix, resolved_dialect)
             # Generated code reads each source schema-qualified, as the view read
             # it at registration: a table created later in an earlier schema of
             # the search_path does not replace it (see `name_binding`).

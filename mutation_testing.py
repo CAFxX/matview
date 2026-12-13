@@ -1850,6 +1850,16 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="pg-object-prefix-uppercase-not-folded",
+        source_path="matview/engines.py",
+        original="    if dialect == Dialect.POSTGRES and object_prefix:\n        return pg_ascii_fold(object_prefix)",
+        replacement="    if False and dialect == Dialect.POSTGRES and object_prefix:\n        return pg_ascii_fold(object_prefix)",
+        target_test=(
+            "test_generated_code_environment.TestPgCustomObjectPrefix."
+            "test_offline_pg_object_prefix_folds_uppercase_while_sqlite_preserves_case"
+        ),
+    ),
+    Mutant(
         name="engine-read-column-of-a-join-not-watched",
         source_path="matview/dialects/base.py",
         original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",

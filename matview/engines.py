@@ -14,6 +14,39 @@ from typing import Any, Optional, Sequence, Tuple, Union
 from packaging.version import InvalidVersion, Version
 
 DEFAULT_OBJECT_PREFIX = "__matview_"
+_PG_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def pg_ascii_fold(name: str) -> str:
+    """Fold ASCII uppercase letters to lowercase, matching PostgreSQL's unquoted
+    identifier folding (which leaves non-ASCII uppercase letters such as ``Ä``
+    unchanged)."""
+    return name.translate(_PG_ASCII_LOWER)
+
+
+def normalize_object_prefix(object_prefix: str, dialect: "Dialect") -> str:
+    """Validate and normalize ``object_prefix`` for ``dialect``.
+
+    Refuses non-empty prefixes that cannot begin an unquoted SQL identifier
+    (for example leading digits like ``'1mv_'`` or whitespace/quotes like
+    ``'mv x_'``). On PostgreSQL, folds ASCII uppercase letters via
+    ``pg_ascii_fold`` so generated DDL and catalog/drop lookups stay consistent.
+    """
+    if object_prefix:
+        first = object_prefix[0]
+        if not (first == "_" or first.isalpha()):
+            raise ValueError(
+                f"Invalid object_prefix {object_prefix!r}: must start with a letter or '_' "
+                f"(for example, '__matview_' or 'mv_')."
+            )
+        if any(ch.isspace() or ch in ('"', "'", "`", ";", ".", "(", ")") for ch in object_prefix):
+            raise ValueError(
+                f"Invalid object_prefix {object_prefix!r}: must not contain whitespace, quotes, "
+                f"or SQL punctuation (for example, use 'mv_x_' instead of 'mv x_')."
+            )
+    if dialect == Dialect.POSTGRES and object_prefix:
+        return pg_ascii_fold(object_prefix)
+    return object_prefix
 
 
 class Dialect(str, Enum):

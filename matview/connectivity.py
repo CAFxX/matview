@@ -15,6 +15,7 @@ from sqlalchemy.pool import NullPool as _SANullPool
 
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
+    normalize_object_prefix,
     Dialect,
     EngineSubdialect,
     EngineVersion,
@@ -1531,6 +1532,7 @@ def introspect_database_schemas(
         dialect = dialect.dialect
     elif isinstance(dialect, str):
         dialect = parse_engine_version(dialect).dialect
+    object_prefix = normalize_object_prefix(object_prefix, dialect)
     catalog_table = f"{object_prefix}catalog" if object_prefix else "matview_catalog"
 
     if _can_use_sqlalchemy_inspector(conn):
