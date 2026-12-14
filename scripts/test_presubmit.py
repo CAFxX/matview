@@ -534,7 +534,7 @@ class ContainerRuntimeTests(TmpCase):
         self.assertIsNone(outcome.stamp)
         by = {r.key: r for r in outcome.results}
         native = [k for k in by if k.startswith(("postgres", "mysql"))]
-        self.assertEqual(len(native), 14)
+        self.assertEqual(len(native), 16)
         for k in native:
             self.assertEqual(by[k].status, "incomplete", k)
             self.assertIn("NOT verified", " ".join(by[k].reasons))
@@ -581,24 +581,24 @@ class ContainerRuntimeTests(TmpCase):
         self.assertEqual(by["postgres[pg-version=15,part=suites]"].servers, ["[NATIVE ENGINE VERIFIED] fake server 99.1"] * 1)
         runs = [c[1] for c in runner.calls if c[0] == "run"]
         starts = [a for a in runs if a[:3] == ["podman", "--remote", "run"]]
-        self.assertEqual(len(starts), 4)  # two versions x two parts
+        self.assertEqual(len(starts), 6)  # three versions x two parts
         self.assertIn("postgres:15", starts[0])
         self.assertTrue(any(re.fullmatch(r"127\.0\.0\.1:41\d\d\d:5432", x) for x in starts[0]))
         self.assertIn("POSTGRES_PASSWORD=password", starts[0])
         self.assertTrue(any(a[:3] == ["podman", "--remote", "pull"] for a in runs))
         names = [a[a.index("--name") + 1] for a in starts]
-        self.assertEqual(len(set(names)), 4)
+        self.assertEqual(len(set(names)), 6)
         for n in names:
             self.assertIn(["podman", "--remote", "rm", "-f", "-v", n], runs)
         dsns = {e.get("POSTGRES_DSN") for _, e in runner.scripts() if e.get("POSTGRES_DSN")}
-        self.assertEqual(len(dsns), 4)
+        self.assertEqual(len(dsns), 6)
         for d in dsns:
             self.assertRegex(d, r"^postgresql://postgres:password@127\.0\.0\.1:41\d\d\d/matview_test$")
 
     def test_docker_run_steps_are_rewritten_for_parallel_isolation(self) -> None:
         for job, container, port, dsn_var, cells in (
             ("mysql", "mysql-srv", "3306", "MYSQL_DSN", 4),
-            ("postgres", "postgres-srv", "5432", "POSTGRES_DSN", 4),
+            ("postgres", "postgres-srv", "5432", "POSTGRES_DSN", 6),
         ):
             with self.subTest(job=job):
                 (self.tmp / job).mkdir()
@@ -643,7 +643,7 @@ class StampTests(TmpCase):
         data = json.loads(outcome.stamp.read_text())
         self.assertEqual(data["tree"], git(repo, "rev-parse", "HEAD^{tree}").strip())
         self.assertEqual(data["head"], git(repo, "rev-parse", "HEAD").strip())
-        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 3 + 2 * 2 + 2 * 2 + 3 * 2)
+        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 3 + 3 * 2 + 2 * 2 + 3 * 2)
         self.assertTrue(data["not_covered"])
         self.assertTrue(str(outcome.stamp).startswith(str(repo / ".git")))
         self.assertEqual(git(repo, "status", "--porcelain").strip(), "")

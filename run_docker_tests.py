@@ -41,6 +41,20 @@ ENGINES: List[Dict[str, Any]] = [
         "target_label": "PostgreSQL 18",
     },
     {
+        "id": "postgres19",
+        "name": "PostgreSQL 19",
+        "image": "postgres:19",
+        "type": "postgres",
+        "host_port": 5434,
+        "container_port": 5432,
+        "default_host": "postgres19",
+        "dsn_env_key": "POSTGRES19_DSN",
+        "verify_env": {
+            "EXPECTED_PG_MAJOR": "19",
+        },
+        "target_label": "PostgreSQL 19",
+    },
+    {
         "id": "mysql84",
         "name": "MySQL 8.4",
         "image": "mysql:8.4",
@@ -171,7 +185,7 @@ def main() -> None:
     parser.add_argument(
         "--engine",
         default="all",
-        help="Engine identifier to test (e.g. postgres15, postgres18, mysql84, mysql97, mariadb1011, mariadb118, mariadb123, or 'all', 'sqlite')",
+        help="Engine identifier to test (e.g. postgres15, postgres18, postgres19, mysql84, mysql97, mariadb1011, mariadb118, mariadb123, or 'all', 'sqlite')",
     )
     parser.add_argument(
         "--skip-sqlite",

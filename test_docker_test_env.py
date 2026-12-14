@@ -149,6 +149,7 @@ class DockerComposeValidationTests(unittest.TestCase):
     REQUIRED_SERVICES = {
         "postgres15": "postgres:15",
         "postgres18": "postgres:18",
+        "postgres19": "postgres:19",
         "mysql84": "mysql:8.4",
         "mysql97": "mysql:9.7",
         "mariadb1011": "mariadb:10.11",
@@ -168,7 +169,7 @@ class DockerComposeValidationTests(unittest.TestCase):
     def test_stdlib_parser_works_independently_of_pyyaml(self) -> None:
         parsed = parse_compose_yaml(self.raw_content)
         self.assertIn("services", parsed)
-        self.assertEqual(len(parsed["services"]), 8)
+        self.assertEqual(len(parsed["services"]), 9)
         self.assertEqual(parsed["services"]["postgres15"]["image"], "postgres:15")
         self.assertEqual(parsed["services"]["mysql84"]["environment"]["MYSQL_ROOT_PASSWORD"], "password")
 
@@ -211,7 +212,7 @@ class DockerComposeValidationTests(unittest.TestCase):
         self.assertEqual(port_mappings["mysql84"], 3306, "mysql84 must map default primary port 3306")
 
     def test_postgresql_environment_and_healthchecks(self) -> None:
-        for srv in ("postgres15", "postgres18"):
+        for srv in ("postgres15", "postgres18", "postgres19"):
             service = self.services[srv]
             env = service.get("environment", {})
             self.assertEqual(env.get("POSTGRES_USER"), "postgres")
@@ -291,6 +292,7 @@ class DockerComposeValidationTests(unittest.TestCase):
         expected_dsn_keys = [
             "POSTGRES15_DSN",
             "POSTGRES18_DSN",
+            "POSTGRES19_DSN",
             "MYSQL84_DSN",
             "MYSQL97_DSN",
             "MARIADB1011_DSN",
@@ -364,6 +366,7 @@ class DockerRunnerScriptValidationTests(unittest.TestCase):
         expected_engines = {
             "postgres15",
             "postgres18",
+            "postgres19",
             "mysql84",
             "mysql97",
             "mariadb1011",

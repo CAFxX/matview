@@ -64,7 +64,7 @@ in the `test-runner` service and tears everything down. The runner executes
 each server checks its product and version with `verify_engine_matrix.py`, then
 runs `test_matview_sync.py` and `test_concurrent_backfill.py` against it.
 `run_docker_tests.py --engine <id>` selects one engine (`postgres15`,
-`postgres18`, `mysql84`, `mysql97`, `mariadb1011`, `mariadb118`, `mariadb123`,
+`postgres18`, `postgres19`, `mysql84`, `mysql97`, `mariadb1011`, `mariadb118`, `mariadb123`,
 `sqlite` or `all`), `--skip-sqlite` skips the SQLite part and `--host` connects
 through the host-mapped ports instead of the container hostnames.
 `make docker-up` and `make docker-down` start and remove the database

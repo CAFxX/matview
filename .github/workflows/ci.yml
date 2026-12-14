@@ -19,16 +19,17 @@ name: CI — Multi-Engine Materialized View Tests
 # - SQLite: CPython's bundled sqlite3 plus one current representative of APSW,
 #   SQLCipher, and libSQL. The alternative drivers run on Python 3.12, not across
 #   every Python version.
-# - PostgreSQL: native upstream 15 (oldest supported major) and 18 (newest).
+# - PostgreSQL: native upstream 15 (oldest supported major), 18 and 19 (newest
+#   major). The release watch (ci-deferred.yml) fails when upstream publishes a
+#   newer major than the highest one tested.
 #   PostgreSQL 16–17 and one Percona PostgreSQL 18 build are deferred (nightly).
 #   PostgreSQL 14 is removed: upstream support ends 2026-11-12.
 # - MySQL: upstream 8.4 and 9.7 LTS lines are both required. Innovation 26.10
 #   and Percona Server 8.4/9.7 are deferred (nightly).
 # - MariaDB: 10.11 (oldest selected LTS), 11.8, and 12.3 (newest LTS) are
-#   required. LTS 11.4 and the current rolling release are deferred (nightly).
-#   The rolling row is 13.0 (13.0.2 GA) because 13.1 has no stable Docker tag
-#   yet (only 13.1-rc); move it to 13.1 when 13.1 is GA. 13.0's community
-#   maintenance ends Q4 2026, so it is not a long-term support claim.
+#   required. LTS 11.4 and the current rolling release (13.1) are deferred
+#   (nightly); the rolling row follows the newest GA tag and is not a
+#   long-term support claim.
 # - Vendor/extension images: Percona distributions are deferred as representative
 #   vendor-build checks, not repeated for every upstream major. TimescaleDB,
 #   PostGIS, and pgvector images are excluded from CI until tests actually create
@@ -82,7 +83,8 @@ name: CI — Multi-Engine Materialized View Tests
 # Deferred coverage is implemented in ci-deferred.yml (nightly; the six scale-3
 # fuzz campaigns weekly; a failing scheduled run opens or updates one issue):
 # Python 3.13–3.14; PostgreSQL 16–17 and Percona PostgreSQL 18; MySQL 26.10
-# Innovation; MariaDB 11.4 and 13.0 rolling; Percona MySQL 8.4 and 9.7;
+# Innovation; MariaDB 11.4 and 13.1 rolling (the two newest, with the gate's
+# native modules); Percona MySQL 8.4 and 9.7; the release watch;
 # SQLite3MC and sqlean (sqlean's own VAR_*/STDDEV_* views are refused: see
 # ci-deferred.yml; matview's two sqlean behaviour tests also run in the PR
 # gate's APSW cell); minimum declared Python
@@ -586,7 +588,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg-version: ["15", "18"]
+        pg-version: ["15", "18", "19"]
         # The two halves of one version's work, each on its own runner: one
         # 4 vCPU runner is CPU-saturated by it and took up to 16.6 minutes.
         part: ["suites", "modules"]

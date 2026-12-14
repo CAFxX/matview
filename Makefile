@@ -6,7 +6,7 @@ PYTHON ?= python3
 COMPOSE ?= docker compose
 
 # Database services matching docker-compose.yml
-DB_SERVICES = postgres15 postgres18 mysql84 mysql97 mariadb1011 mariadb118 mariadb123
+DB_SERVICES = postgres15 postgres18 postgres19 mysql84 mysql97 mariadb1011 mariadb118 mariadb123
 
 # Default target runs the complete local SQLite-oriented suite.
 all: test

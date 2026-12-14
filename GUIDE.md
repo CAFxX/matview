@@ -905,6 +905,7 @@ PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fix
 | Turso libSQL | 3.12 | SQLite via `libsql-experimental` |
 | PostgreSQL 15 (suites,modules) | 3.12 | `postgres:15` |
 | PostgreSQL 18 (suites,modules) | 3.12 | `postgres:18` |
+| PostgreSQL 19 (suites,modules) | 3.12 | `postgres:19` |
 | MySQL 8.4 (suites,modules) | 3.12 | `mysql:8.4` |
 | MySQL 9.7 (suites,modules) | 3.12 | `mysql:9.7` |
 | MariaDB 10.11 LTS (suites,modules) | 3.12 | `mariadb:10.11` |
@@ -933,11 +934,13 @@ Deferred compatibility sweep ([`ci-deferred.yml`](.github/workflows/ci-deferred.
 | Percona PostgreSQL 18 / suite part 0-3 | 3.12 | `percona/percona-distribution-postgresql:18` |
 | MySQL 26.10 Innovation / suite part 0-3 | 3.12 | `mysql:26.10` |
 | MariaDB 11.4 LTS / suite part 0-3 | 3.12 | `mariadb:11.4` |
-| MariaDB 13.0 Rolling / suite part 0-3 | 3.12 | `mariadb:13.0` |
+| MariaDB 13.1 Rolling / suite part 0-3 | 3.12 | `mariadb:13.1` |
 | Percona Server for MySQL 8.4 / suite part 0-3 | 3.12 | `percona/percona-server:8.4` |
 | Percona Server for MySQL 9.7 / suite part 0-3 | 3.12 | `percona/percona-server:9.7` |
 | Minimum declared dependencies / PostgreSQL 18 / suite part 0-3 | 3.11 | `postgres:18` |
 | Minimum declared dependencies / MySQL 9.7 / suite part 0-3 | 3.11 | `mysql:9.7` |
+| Native modules / MySQL 26.10 Innovation | 3.12 | `mysql:26.10` |
+| Native modules / MariaDB 13.1 Rolling | 3.12 | `mariadb:13.1` |
 | Scale-3 differential fuzz / SQLite 3 + transpiled PostgreSQL/MySQL / seed shard 0-10 | 3.12 | SQLite bundled with CPython (`sqlite3`) |
 | Scale-3 differential fuzz / APSW SQLite / seed shard 0-10 | 3.12 | SQLite via `apsw` |
 | Scale-3 differential fuzz / PostgreSQL 17 / seed shard 0-10 | 3.12 | `postgres:17` |
@@ -948,7 +951,16 @@ Deferred compatibility sweep ([`ci-deferred.yml`](.github/workflows/ci-deferred.
 
 The SQLite library version in the CPython jobs is whatever the `setup-python`
 build bundles; each job prints it. Which test modules run in which job is
-defined only in the workflow files.
+defined only in the workflow files. The deferred sweep rows run
+`test_matview_sync.py` (every suite); the native test modules of the gate also
+run on the newest MySQL and MariaDB releases (the "Native modules" jobs).
+
+Newer upstream releases are caught automatically: a nightly "release watch"
+job compares the newest GA PostgreSQL, MySQL (Innovation included), MariaDB
+(rolling included) and SQLite releases with the highest version the workflows
+test, and fails when upstream is ahead, unless
+`.github/release-watch-waivers.json` waives that exact version with a reason
+and a date. A failed lookup is only a warning.
 
 ### MariaDB server defects the generated code works around
 
