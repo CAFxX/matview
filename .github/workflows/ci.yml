@@ -669,6 +669,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
             --task "python3 test_engine_dependencies.py" \
+            --task "python3 -m pytest -q -s tests/audit/test_plan_execution.py" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
@@ -855,6 +856,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
             --task "python3 test_engine_dependencies.py" \
+            --task "python3 -m pytest -q -s tests/audit/test_plan_execution.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
@@ -1032,6 +1034,7 @@ jobs:
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
             --task "python3 test_engine_dependencies.py" \
+            --task "python3 -m pytest -q -s tests/audit/test_plan_execution.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
