@@ -639,9 +639,9 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
             "KEY idx_big (g_big)"
             ") ENGINE=InnoDB;"
         )
-        # 1. Matching indexed generated columns on MySQL 8.4/9.7 (including
+        # 1. Matching indexed generated columns on MySQL 8.4/9.7/26.10 (including
         #    MySQL-formatted inner parens / backticks and qualified keys) emit diagnostic + warning.
-        for dialect in ("mysql:8.4", "mysql:9.7"):
+        for dialect in ("mysql:8.4", "mysql:9.7", "mysql:26.10"):
             for view_sql, exp_col, exp_ix in (
                 ("CREATE VIEW v_hit AS SELECT gk.s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY gk.s % 2;", "g_s_mod", "idx_s_mod"),
                 ("CREATE VIEW v_par AS SELECT (gk.s + gk.s) % 3 AS k, COUNT(*) AS c FROM gk GROUP BY (gk.s + gk.s) % 3;", "g_paren", "idx_paren"),
