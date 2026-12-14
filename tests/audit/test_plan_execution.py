@@ -90,9 +90,17 @@ def _load_fixture(connection: Any, dialect: str, suffix: str) -> dict[str, str]:
     replacements = {name: f"{name}_{suffix}" for name in names}
     for statement in sqlglot.parse(SCHEMA, read=dialect):
         if statement is not None:
-            _run(connection, _rename_tables(statement.sql(dialect=dialect), dialect, replacements))
+            _run(
+                connection,
+                _rename_tables(statement.sql(dialect=dialect), dialect, replacements),
+            )
     connection.commit()
     return replacements
+
+
+def _engine_version(connection: Any, engine: str) -> str:
+    query = "SELECT sqlite_version()" if engine == "sqlite" else "SELECT VERSION()"
+    return str(_rows(connection, query)[0])
 
 
 def _explain_sql(engine: str, query: str) -> str:
@@ -189,6 +197,7 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
                 evidence.append(
                     {
                         "engine": engine.label,
+                        "engine_version": _engine_version(connection, engine.engine),
                         "case": case_id,
                         "transitions_exactly_verified": transitions,
                         "generated_plan": generated,
