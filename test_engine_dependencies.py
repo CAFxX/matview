@@ -19,11 +19,11 @@ views over views; schema-qualified and case-sensitive names.
 
 from __future__ import annotations
 
-import os
 import json
-import uuid
+import os
 import sqlite3
 import unittest
+import uuid
 import warnings
 from typing import Any, Callable, FrozenSet, List, Optional, Sequence, Tuple
 from unittest import mock
@@ -367,17 +367,43 @@ class EngineDependencyTests(unittest.TestCase):
             s.commit()
             maintained = _rows(s.conn, "SELECT * FROM m3_mv")
             live = _rows(s.conn, "SELECT * FROM m3_live")
+            version_sql = "SELECT version()" if e.engine == "postgres" else "SELECT VERSION()"
+            cur = s.conn.cursor()
+            cur.execute(version_sql)
+            engine_version = str(cur.fetchone()[0])
+            cur.close()
+            explain_sql = (
+                "EXPLAIN (FORMAT JSON) SELECT * FROM m3_live"
+                if e.engine == "postgres"
+                else "EXPLAIN FORMAT=JSON SELECT * FROM m3_live"
+            )
+            cur = s.conn.cursor()
+            cur.execute(explain_sql)
+            explain = cur.fetchall()
+            cur.close()
             print("MATVIEW_HIDDEN_DEP_AUDIT " + json.dumps({
                 "engine": e.label,
+                "engine_version": engine_version,
                 "outcome": "exact" if maintained == live else "stale_hidden_dependency",
                 "watched_tables": watched,
                 "trigger_sources": list(plan.trigger_sources),
+                "function_declaration": "IMMUTABLE" if e.engine == "postgres" else "DETERMINISTIC CONTAINS SQL",
+                "generated_plan": {
+                    "strategy": str(plan.strategy),
+                    "backing_table_ddl": plan.backing_table_ddl,
+                    "auxiliary_table_ddls": list(plan.auxiliary_table_ddls),
+                    "index_ddls": list(plan.index_ddls),
+                    "reader_view_ddl": plan.reader_view_ddl,
+                    "initial_populate_sqls": list(plan.initial_populate_sqls),
+                    "trigger_ddls": list(plan.trigger_ddls),
+                    "readonly_trigger_ddls": list(plan.readonly_trigger_ddls),
+                },
+                "live_view_explain": explain,
                 "after_hidden_relation_insert": {
                     "materialized": maintained,
                     "live": live,
                 },
-                "function_declaration": "IMMUTABLE" if e.engine == "postgres" else "DETERMINISTIC CONTAINS SQL",
-            }, sort_keys=True))
+            }, sort_keys=True, default=str))
 
     def test_cte_named_like_its_base_table(self) -> None:
         """P0: the model dropped m3_a, shadowed by the CTE, from the trigger
