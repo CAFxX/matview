@@ -9,9 +9,8 @@ documentation consistency.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
@@ -27,7 +26,6 @@ except ImportError:
 # Local imports from the repo under test
 from test_matview_sync import (
     SchemaCoverageTracker,
-    TranspiledConnectionAdapter,
     VariableSchemaDifferentialFuzzer,
 )
 from test_query_ast_fuzzer import SchemaAwareSelectFuzzer

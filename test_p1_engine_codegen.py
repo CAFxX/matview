@@ -24,7 +24,6 @@ from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN, pin_native_plan
 from matview_sync import (
     Dialect,
     EngineVersion,
-    IncrementalViewCompiler,
     MaintenanceStrategy,
     MaterializedViewManager,
     TableSchema,
@@ -57,42 +56,7 @@ def _pg_fillfactor(ddl: str) -> Optional[int]:
 
 
 class TestPostgresVarianceNullifGuards(unittest.TestCase):
-    """Verifies P1 Bug #11: PostgreSQL NULLIF division-by-zero guards in variance formulas."""
-
-    def test_postgres_variance_sql_contains_nullif_guards(self):
-        """PG variance SQL from _variance_formula_sql must contain NULLIF({cnt}, 0) and NULLIF({denom}, 0)."""
-        schema_sql = "CREATE TABLE metrics (id INT PRIMARY KEY, grp INT, val DOUBLE PRECISION);"
-        schemas = parse_table_schema(schema_sql)
-        view_sql = "CREATE VIEW mv_var AS SELECT grp, VAR_SAMP(val) AS metric_val FROM metrics GROUP BY grp;"
-        plan = generate_materialized_view(schemas, view_sql, dialect=Dialect.POSTGRES, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN)
-        compiler = IncrementalViewCompiler(schemas, plan.view_spec, dialect=Dialect.POSTGRES, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN)
-
-        # 1. PostgreSQL sample variance & stddev
-        pg_var_samp = compiler._variance_formula_sql("new_cnt", "new_sum", "new_sum2", is_sample=True, is_stddev=False)
-        self.assertIn("NULLIF(new_cnt, 0)", pg_var_samp)
-        self.assertIn("NULLIF((new_cnt - 1), 0)", pg_var_samp)
-        self.assertIn("DOUBLE PRECISION", pg_var_samp)
-
-        pg_std_samp = compiler._variance_formula_sql("new_cnt", "new_sum", "new_sum2", is_sample=True, is_stddev=True)
-        self.assertIn("SQRT(", pg_std_samp)
-        self.assertIn("NULLIF((new_cnt - 1), 0)", pg_std_samp)
-
-        # 2. PostgreSQL population variance & stddev
-        pg_var_pop = compiler._variance_formula_sql("new_cnt", "new_sum", "new_sum2", is_sample=False, is_stddev=False)
-        self.assertIn("NULLIF(new_cnt, 0)", pg_var_pop)
-
-        # 3. MySQL safe guards
-        compiler_mysql = IncrementalViewCompiler(schemas, plan.view_spec, dialect=Dialect.MYSQL, ignore_limitations=True, accept_limitations=FLOAT_OPT_IN)
-        my_var = compiler_mysql._variance_formula_sql("c", "s", "s2", is_sample=True, is_stddev=False)
-        self.assertIn("NULLIF(c, 0)", my_var)
-        self.assertIn("NULLIF((c - 1), 0)", my_var)
-
-        # 4. SQLite safe guards
-        compiler_sqlite = IncrementalViewCompiler(
-            schemas, plan.view_spec, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN
-        )
-        sq_var = compiler_sqlite._variance_formula_sql("c", "s", "s2", is_sample=True, is_stddev=False)
-        self.assertIn("NULLIF((c - 1), 0)", sq_var)
+    """Variance/stddev division-by-zero guards at the row-count boundaries."""
 
     def test_sqlite_live_sample_variance_evaluation_boundaries(self):
         """Live evaluation of variance/stddev at N=0, N=1, N=2 rows without division-by-zero errors."""

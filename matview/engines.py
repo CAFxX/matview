@@ -788,10 +788,6 @@ _SQL_RESERVED_KEYWORDS = {
     "WINDOW", "WITH", "XOR", "YEAR",
 }
 
-_IDENT_TOKEN_PATTERN = r'(?:"[^"]*(?:""[^"]*)*"|`[^`]*(?:``[^`]*)*`|\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*)'
-_SIMPLE_IDENT_RE = re.compile(
-    rf"^(?:{_IDENT_TOKEN_PATTERN}\.)?{_IDENT_TOKEN_PATTERN}$"
-)
 
 def _sqlglot_dialect(
     dialect: Union[Dialect, EngineSubdialect, EngineVersion, str, None] = Dialect.SQLITE,

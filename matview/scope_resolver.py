@@ -188,7 +188,6 @@ class ScopeResolver:
                 recursive = isinstance(with_node, sqlglot_exp.With) and bool(with_node.args.get("recursive"))
                 self._ctes[cte.alias.lower()] = (cte, recursive)
         self._sources_cache: Dict[int, List[_Source]] = {}
-        self._merged_cache: Dict[int, Set[str]] = {}
         self._active: Set[int] = set()
         self._rec_active: Set[Tuple[int, int]] = set()
 

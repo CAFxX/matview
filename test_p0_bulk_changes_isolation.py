@@ -17,7 +17,6 @@ from unittest.mock import MagicMock, patch
 
 from matview_sync import (
     Dialect,
-    EngineVersion,
     MaterializedViewManager,
     generate_materialized_view,
     parse_engine_version,

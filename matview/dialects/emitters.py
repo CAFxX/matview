@@ -15,31 +15,18 @@ from .._host import MixinHost
 from ..bound_sql import CHUNK_LOWER, CHUNK_UPPER, BoundSQL, bound_sql
 from .templates import SCRIPT_CHUNK_BOUNDS
 from ..engines import (
-    AggFunc,
-    DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineSubdialect,
-    EngineVersion,
     MaintenanceStrategy,
-    _SIMPLE_IDENT_RE,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
-from ..logical_ir import ColumnDef, IncrementalBackfillSpec, JoinSpec, MaterializedViewPlan, SelectItem, TableSchema, ViewSpec
+from ..logical_ir import IncrementalBackfillSpec, MaterializedViewPlan
 from ..sql_frontend import (
     _ast_table_expr,
-    _find_top_level_token,
-    _has_subquery_ast,
-    _split_top_level,
     _tokenize_sql,
     _unquote_ident,
-    _unwrap_outer_parens,
     build_create_view_sql,
-    build_insert_select_sql,
-    build_select_sql,
     parse_sql_ast,
-    quote_sql_identifier,
-    tokenize_sql,
 )
 from .templates import render_procedural_sql
 

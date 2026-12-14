@@ -29,7 +29,7 @@ import time
 import unittest
 import uuid
 import warnings
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List
 from urllib.parse import urlparse
 
 from matview_sync import (

@@ -2,63 +2,41 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-import sqlglot
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot.errors import SqlglotError
 
 from ..bound_sql import CHUNK_LOWER, CHUNK_UPPER, BoundSQL, Slot, bound_sql, sqlite_placeholder
 from ..dialects.templates import SCRIPT_CHUNK_BOUNDS, SCRIPT_SQLITE_FOLDED_UPPER
-from .. import key_collation
 from .._host import MixinHost
 from ..dialects.base import DialectBaseMixin
 from ..dialects.pg_statement import SIGN, PgAggregateSpec, PgDeltaSource, PgStatementBracket
 from ..engines import (
     AggFunc,
     Dialect,
-    EngineSubdialect,
-    MaintenanceStrategy,
-    _SIMPLE_IDENT_RE,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
 from ..logical_ir import (
-    ColumnDef,
     IncrementalBackfillSpec,
-    JoinSpec,
     MaterializedViewPlan,
     SelectItem,
-    TableSchema,
-    ViewIndexSpec,
-    ViewSpec,
 )
 from ..sql_frontend import (
-    _contains_aggregate_call,
-    _extract_set_op_branches_from_ast,
-    _extract_verbatim_cte_or_subquery_sql,
     _find_top_level_token,
     _fresh_internal_prefix,
     _is_simple_column_expr,
     _is_word_or_ident_token,
     _parse_index_col_ast,
-    _parse_single_agg_expr,
     _sanitize_ident,
     _split_top_level,
     _sqlite_type_affinity,
     _strip_outer_ident_quotes,
     _tokenize_sql,
     _unquote_ident,
-    _unwrap_outer_parens,
-    build_create_view_sql,
-    build_insert_select_sql,
-    build_select_sql,
     parse_sql_ast,
-    parse_view_ast,
-    quote_sql_identifier,
 )
 from ..sql_type_text import parse_type_text
 
@@ -2786,30 +2764,6 @@ class Tier1SingleMixin(MixinHost):
             return _rows(agg_sql, key_conds)
 
         return self._pg_null_split_subquery(_sub, nullable_keys) if nullable_keys else _sub([])
-
-    def _variance_formula_sql(
-        self,
-        new_cnt: str,
-        new_sum: str,
-        new_sum2: str,
-        is_sample: bool,
-        is_stddev: bool,
-    ) -> str:
-        denom = f"({new_cnt} - 1)" if is_sample else new_cnt
-        min_n = 2 if is_sample else 1
-        safe_cnt = f"NULLIF({new_cnt}, 0)"
-        safe_denom = f"NULLIF({denom}, 0)"
-        if self.dialect == Dialect.SQLITE:
-            raw_var = f"((1.0 * ({new_sum2})) / {safe_denom})"
-        elif self.dialect == Dialect.POSTGRES:
-            raw_var = (
-                f"(((1.0 * ({new_sum2})::NUMERIC) - ((1.0 * ({new_sum})::NUMERIC) * (1.0 * ({new_sum})::NUMERIC)) / {safe_cnt}) / {safe_denom})::DOUBLE PRECISION"
-            )
-        else:
-            raw_var = f"((1.0 * {new_sum2}) - ((1.0 * {new_sum}) * (1.0 * {new_sum})) / {safe_cnt}) / {safe_denom}"
-        clamped_var = f"(CASE WHEN ({raw_var}) < 0.0 THEN 0.0 ELSE ({raw_var}) END)"
-        val_expr = f"SQRT({clamped_var})" if is_stddev else clamped_var
-        return f"(CASE WHEN {new_cnt} < {min_n} THEN NULL ELSE {val_expr} END)"
 
     def _group_match_predicate_tier1(self, target_table: str, record_prefix: str, *, aux: bool = False) -> str:
         """Match ``target_table``'s group key columns with ``record_prefix``'s

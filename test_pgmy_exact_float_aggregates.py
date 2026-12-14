@@ -68,7 +68,6 @@ from matview_sync import (
     parse_table_schema,
 )
 from matview.diagnostics import (
-    EXACT_LEAD,
     FLOAT_RELAXED_REFRESH,
     FLOAT_PLAN_DEPENDENT_REFUSED,
     DiagnosedRefusal,
@@ -77,7 +76,7 @@ from matview.diagnostics import (
     MatviewDiagnosticWarning,
     Strategy,
 )
-from test_matview_sync import FLOAT_OPT_IN, PG_PINNED_PLAN_SETTINGS, pin_native_plan
+from test_matview_sync import FLOAT_OPT_IN, pin_native_plan
 
 REFRESH_OPT_IN = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
 from test_avg_concurrent_maintenance import (

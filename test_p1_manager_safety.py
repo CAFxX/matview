@@ -19,17 +19,14 @@ Verifies:
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import unittest
 from typing import Any, List, Optional, Set, Tuple
-from unittest.mock import MagicMock
 
 from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN
 from matview.engines import UnsupportedMaterializedViewError
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
-    DEFAULT_OBJECT_PREFIX,
     Dialect,
     MaintenanceStrategy,
     MaterializedViewManager,
@@ -537,7 +534,7 @@ class TestNativeEngineManagerSafety(unittest.TestCase):
             self.skipTest("MYSQL_DSN is not set; skipping live MySQL/MariaDB safety test")
 
         import pymysql
-        from urllib.parse import parse_qs, urlparse
+        from urllib.parse import urlparse
 
         parsed = urlparse(dsn)
         raw_conn = pymysql.connect(

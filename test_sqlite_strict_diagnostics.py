@@ -19,7 +19,7 @@ import json
 import sqlite3
 import unittest
 import warnings
-from typing import Any, Dict, List
+from typing import Any, List
 
 from matview import Dialect, MaterializedViewManager
 from matview.connectivity import introspect_sqlite_schemas

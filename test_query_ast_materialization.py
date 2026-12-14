@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import random
-import re
 import sqlite3
 import unittest
 import urllib.parse
@@ -20,11 +19,9 @@ from sqlglot import exp as sqlglot_exp
 
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
-    DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineLimitationError,
     EngineLimitationWarning,
-    EngineSubdialect,
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
     detect_engine_version,
@@ -34,14 +31,12 @@ from matview_sync import (
 from matview.sql_frontend import _spell_sqlite_in_relation
 from test_matview_sync import (
     DifferentialSQLFuzzer,
-    NumericTolerance,
-    VariableSchemaDifferentialFuzzer,
     _query_column_tolerances,
     _register_sqlite_compat_udfs,
     _rows_equal,
     engine_independent,
 )
-from test_query_ast_fuzzer import GeneratedQuery, SchemaAwareSelectFuzzer
+from test_query_ast_fuzzer import SchemaAwareSelectFuzzer
 
 
 def _dbapi_description_field(column_descriptor: Any, field_name: str, index: int) -> Any:

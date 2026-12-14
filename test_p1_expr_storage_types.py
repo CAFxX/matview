@@ -6,7 +6,6 @@ SQLite, PostgreSQL, and MySQL (CASE, COALESCE, arithmetic, MIN/MAX expressions).
 
 import sqlite3
 import unittest
-from decimal import Decimal
 
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (

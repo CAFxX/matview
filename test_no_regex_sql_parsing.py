@@ -401,7 +401,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/sqlite.py', 'SQLiteDialectMixin._rewrite_sqlite_total_in_sql', 'str'): (1, SQL, ''),
     ('matview/dialects/sqlite.py', 'SQLiteDialectMixin._sqlite_m2_agg_sql', 're'): (8, SQL, ''),
     # matview/engines.py
-    ('matview/engines.py', '<module>', 're'): (1, SQL, ''),
     ('matview/engines.py', '_extract_packaging_and_tuple', 're'): (12, NON_SQL, 'parses engine server version banners (version() output), not SQL'),
     # matview/key_collation.py
     ('matview/key_collation.py', '<module>', 're'): (4, SQL, '2 of the 4 compile MariaDB collation-name patterns (NON_SQL) and share this scope with 2 SQL type-text patterns'),
@@ -711,7 +710,7 @@ class ScanWorkTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 286
+SQL_CEILING = 285
 NON_SQL_CEILING = 20
 
 

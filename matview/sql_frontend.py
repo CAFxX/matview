@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import sqlglot
 import sqlglot.errors
@@ -21,7 +21,6 @@ from .engines import (
     UnsupportedMaterializedViewError,
     _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
-    parse_engine_version,
 )
 from .aggregate_semantics import is_sqlite_scalar_minmax_node, known_aggregate_names
 from .logical_ir import (
@@ -1724,11 +1723,6 @@ def _float_unsigned_modifier_cut(toks: Sequence[Any], heads: Tuple[str, ...]) ->
     return prev.end + 1, modifier.end + 1
 
 
-def _extract_sqlite_raw_declared_types(stmt_sql: str) -> Dict[str, str]:
-    """Extract raw SQLite declared types per column from a CREATE TABLE statement."""
-    return _extract_declared_types_and_sanitized_ddl(stmt_sql, dialect=Dialect.SQLITE)[0]
-
-
 def parse_table_index_def(
     index_sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -2424,22 +2418,6 @@ def parse_table_schema(
                 )
     return schemas
 
-
-_SQL_EXPR_FUNCTIONS = {
-    "COUNT", "SUM", "TOTAL", "AVG", "MIN", "MAX",
-    "GROUP_CONCAT", "STRING_AGG", "JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT", "ARRAY_AGG",
-    "VAR_POP", "VARIANCE", "VAR_SAMP", "STDDEV_POP", "STDDEV", "STD", "STDDEV_SAMP",
-    "BIT_AND", "BIT_OR", "BIT_XOR", "BOOL_AND", "EVERY", "BOOL_OR",
-    "COALESCE", "IFNULL", "NULLIF", "IIF", "IF",
-    "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM", "LENGTH", "CHAR_LENGTH",
-    "SUBSTR", "SUBSTRING", "REPLACE", "INSTR", "PRINTF", "FORMAT", "CONCAT", "CONCAT_WS",
-    "ABS", "ROUND", "CEIL", "CEILING", "FLOOR", "MOD", "POWER", "SQRT", "SIGN",
-    "CAST", "TYPEOF", "QUOTE", "HEX", "ZEROBLOB",
-    "DATE", "TIME", "DATETIME", "JULIANDAY", "STRFTIME", "UNIXEPOCH",
-    "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "LAG", "LEAD",
-    "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "PERCENT_RANK", "CUME_DIST",
-    "JSON", "JSON_ARRAY", "JSON_OBJECT", "JSON_EXTRACT", "JSON_TYPE", "JSON_VALID",
-}
 
 
 _FN_TO_AGG_ENUM: Dict[str, AggFunc] = {

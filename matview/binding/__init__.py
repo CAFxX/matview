@@ -253,13 +253,6 @@ class BoundView:
         )
 
     @property
-    def read_tables(self) -> FrozenSet[Tuple[str, str]]:
-        """``base_tables`` without the partitions: the tables the definition
-        names, itself or through views."""
-        partitions = {(r.schema, r.name) for r in self.relations if r.kind == "partition"}
-        return self.base_tables - partitions
-
-    @property
     def read_columns(self) -> Optional[FrozenSet[str]]:
         """Lower-case names of the base-table columns read, over all tables;
         None when the engine does not report them all (watch every column)."""

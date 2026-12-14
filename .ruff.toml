@@ -4,7 +4,7 @@
 # pyflakes bug classes. Style rules (E/W/I, F401) are NOT enabled: the code
 # base is not formatter-managed, and F401 flags intentional re-exports.
 target-version = "py311"
-extend-exclude = ["fixtures", "reviews"]
+extend-exclude = ["fixtures", "docs/reviews"]
 
 [lint]
 select = [

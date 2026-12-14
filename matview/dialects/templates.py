@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from jinja2 import BaseLoader, DictLoader, Environment, StrictUndefined
+from jinja2 import DictLoader, Environment, StrictUndefined
 
 from ..engines import Dialect
 from ..name_binding import pg_dollar_quote
