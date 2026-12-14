@@ -1,11 +1,11 @@
 """PostgreSQL row-level security on a source table.
 
-A materialized view is one stored result for every reader, and its maintenance
-recomputes (MIN/MAX extremes, group-scoped recomputes, full refreshes) read the
-base rows as the *writer*. With row-level security enabled on a table the view
-reads (directly, through a plain view, or as a partitioned table) the live view
-itself returns different rows to different roles, so no stored result can equal
-it for every reader: registration is refused with a remedy. The oracle of every
+The maintenance recomputes (MIN/MAX extremes, group-scoped recomputes, full
+refreshes) read the base rows as the *writer*. With row-level security enabled
+on a table the view reads (directly, through a plain view, or as a partitioned
+table) a writer that the policies filter recomputes from a subset of the rows,
+while the live view (a plain view applies the policies as its owner) reads them
+all: registration is refused with a remedy. The oracle of every
 test is the original view executed natively, read by the table owner and by a
 writer role.
 

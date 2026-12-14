@@ -240,9 +240,10 @@ def _row_security_detail(relations: Tuple[RelationRef, ...]) -> str:
     return (
         "the definition reads "
         + ", ".join(f"{_quote(r.schema)}.{_quote(r.name)}" for r in relations)
-        + " with row-level security enabled: the live view returns each role only the rows its policies allow, "
-        "while the maintenance statements re-read the base rows as the writing role, so no stored result equals "
-        f"the live view for every reader and writer; statements: {statements}"
+        + " with row-level security enabled: the maintenance statements re-read the base rows as the writing "
+        "role, so a writer that row security filters recomputes groups from a subset of the rows and the stored "
+        "result stops equalling the live view; the statements that remove the cause (they remove the security "
+        f"policy for every role: only run them if that is acceptable) are: {statements}"
     )
 
 

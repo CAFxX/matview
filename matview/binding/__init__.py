@@ -126,8 +126,9 @@ _REMEDIES = {
         "maintained by writes to the table"
     ),
     BindFailure.ROW_LEVEL_SECURITY: (
-        "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above (NO FORCE ROW LEVEL SECURITY "
-        "alone is not enough: a writing role that is not the table owner is still filtered)"
+        "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above, which remove the security "
+        "policy for every role (NO FORCE ROW LEVEL SECURITY alone is not enough: a writing role that is not the "
+        "table owner is still filtered), or do not register views over tables with row-level security"
     ),
 }
 
