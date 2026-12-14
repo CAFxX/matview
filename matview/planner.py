@@ -98,6 +98,7 @@ from .sql_frontend import (
 HAVING_SUBQUERY_AGGREGATE_FALLBACK = "HAVING_SUBQUERY_AGGREGATE_FALLBACK"
 COLLATION_KEY_FALLBACK = "COLLATION_KEY_FALLBACK"
 SQLITE_FK_CASCADE_JOIN_FULL_REFRESH = "SQLITE_FK_CASCADE_JOIN_FULL_REFRESH"
+TIER2_SOURCE_TABLE_FULL_REFRESH = "TIER2_SOURCE_TABLE_FULL_REFRESH"
 
 # SQLite FK referential actions (as recorded in TableSchema.fk_cascade_edges):
 # the parent event that fires each one and the event it applies to the child
@@ -4735,7 +4736,7 @@ class PlannerMixin(MixinHost):
         if not having or strategy != MaintenanceStrategy.GROUP_SCOPED_DELTA or not _has_subquery_aggregate(having, self.dialect):
             # (The HAVING-subquery note describes the group-scoped recompute;
             # a full-refresh plan is announced by the routing diagnostic.)
-            return routed
+            return routed + self._tier2_source_table_full_refresh_diagnostics(strategy)
         cost = (
             "a write to a table the subquery reads recomputes every group of the view; other writes "
             "recompute the touched groups."
@@ -4761,6 +4762,39 @@ class PlannerMixin(MixinHost):
                     "move the scalar-subquery condition out of HAVING (e.g. filter when reading the view).",
                 ),
                 details={"maintenance_strategy": strategy.value},
+            ),
+        )
+
+    def _tier2_source_table_full_refresh_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """Announce any source table in a group-scoped (Tier 2) view whose
+        triggers fell back to full refresh because affected group keys cannot
+        be derived from the changed row alone."""
+        if strategy != MaintenanceStrategy.GROUP_SCOPED_DELTA:
+            return ()
+        full_refresh_tables = tuple(getattr(self, "_tier2_full_refresh_tables", ()))
+        if not full_refresh_tables:
+            return ()
+        tables_csv = ", ".join(full_refresh_tables)
+        return (
+            Diagnostic(
+                code=TIER2_SOURCE_TABLE_FULL_REFRESH,
+                severity=DiagnosticSeverity.INFO,
+                view=self.logical_view_name,
+                strategy=Strategy.FULL_REFRESH,
+                columns=(),
+                expressions=(),
+                message=exact_fallback_message(
+                    Strategy.FULL_REFRESH,
+                    f"writes to {tables_csv} cannot be scoped to the affected group key(s) from the changed row alone.",
+                    f"every write to {tables_csv} recomputes the entire view; writes to other source tables stay group-scoped.",
+                    "correlate the subquery directly to the outer GROUP BY key(s) with an equality predicate "
+                    "(e.g. EXISTS (SELECT 1 FROM t WHERE t.k = outer.k) or outer.k IN (SELECT t.k FROM t), "
+                    "and declare both keys NOT NULL for NOT IN), or rewrite as a join.",
+                ),
+                details={
+                    "maintenance_strategy": strategy.value,
+                    "full_refresh_tables": list(full_refresh_tables),
+                },
             ),
         )
 
