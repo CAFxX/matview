@@ -485,6 +485,10 @@ class GrammarTests(unittest.TestCase):
             ("SELECT id, (SELECT MAX(x) FROM (SELECT unnest(ar) AS x) AS z) FROM t", ("UNNEST",)),
             ("SELECT id FROM t UNION ALL SELECT generate_series(1, 2)", ("GENERATE_SERIES",)),
             ("SELECT a.id FROM t AS a, LATERAL (SELECT unnest(a.ar) AS x) AS l", ("UNNEST",)),
+            # PostgreSQL 19 added these immutable set-returning range functions.
+            ("SELECT id, range_minus_multi(int4range(1, 9), int4range(3, 4)) AS r FROM t", ("RANGE_MINUS_MULTI",)),
+            ("SELECT id, multirange_minus_multi(int4multirange(int4range(1, 9)), int4multirange(int4range(3, 4))) AS r FROM t",
+             ("MULTIRANGE_MINUS_MULTI",)),
         ):
             spec = parse_view_definition(f"CREATE VIEW mv AS {sql}", known_tables={"t"}, dialect=Dialect.POSTGRES)
             self.assertEqual(set_returning_functions(spec, Dialect.POSTGRES), expected, sql)

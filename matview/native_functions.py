@@ -441,7 +441,7 @@ def query_has_unmodelled_call(spec: ViewSpec, dialect: Dialect) -> bool:
 
 
 # ------------------------------------------------------- set-returning calls
-# IMMUTABLE ``pg_catalog`` functions with ``proretset`` on PostgreSQL 15 and 18
+# IMMUTABLE ``pg_catalog`` functions with ``proretset`` on PostgreSQL 15, 18 and 19
 # (the STABLE/VOLATILE ones are refused for that reason by
 # ``enforce_pg_function_volatility``). The engine catalog is authoritative
 # (``catalog_set_returning_functions``); this list serves offline generation,
@@ -450,7 +450,8 @@ PG_SET_RETURNING_BUILTINS = frozenset({
     "generate_series", "generate_subscripts", "json_array_elements", "json_array_elements_text",
     "json_each", "json_each_text", "json_object_keys", "jsonb_array_elements",
     "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_object_keys",
-    "jsonb_path_query", "pg_snapshot_xip", "regexp_matches", "regexp_split_to_table",
+    "jsonb_path_query", "multirange_minus_multi", "pg_snapshot_xip", "range_minus_multi",
+    "regexp_matches", "regexp_split_to_table",
     "string_to_table", "ts_parse", "ts_token_type", "txid_snapshot_xip", "unnest",
 })
 # What sqlglot models a PostgreSQL select-list ``unnest`` / ``generate_series`` as
