@@ -1660,5 +1660,429 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
             eng.dispose()
 
 
+class TestTier2SemiJoinGroupScoping(unittest.TestCase):
+    """P1: Semi-join views (EXISTS / NOT EXISTS / IN / NOT NULL NOT IN) stay
+    O(group) on writes to both the outer table and the subquery table, while
+    unscopable subquery shapes fall back to per-table full refresh and emit
+    TIER2_SOURCE_TABLE_FULL_REFRESH."""
+
+    def test_sqlite_semijoin_group_scoping_o1_and_exact(self) -> None:
+        schema = """
+        CREATE TABLE a (
+            id INTEGER PRIMARY KEY,
+            k INTEGER NOT NULL,
+            v INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_a_k ON a(k);
+        CREATE TABLE b (
+            id INTEGER PRIMARY KEY,
+            k INTEGER NOT NULL,
+            flag INTEGER NOT NULL DEFAULT 1
+        ) STRICT;
+        CREATE INDEX idx_b_k ON b(k);
+        """
+        views = [
+            (
+                "v_sj_exists",
+                "SELECT a.k, COUNT(*) AS cnt, SUM(a.v) AS s FROM a "
+                "WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.flag = 1) GROUP BY a.k",
+            ),
+            (
+                "v_sj_not_exists",
+                "SELECT a.k, COUNT(*) AS cnt, SUM(a.v) AS s FROM a "
+                "WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.flag = 1) GROUP BY a.k",
+            ),
+            (
+                "v_sj_in",
+                "SELECT a.k, COUNT(*) AS cnt, SUM(a.v) AS s FROM a "
+                "WHERE a.k IN (SELECT b.k FROM b WHERE b.flag = 1) GROUP BY a.k",
+            ),
+            (
+                "v_sj_not_in_nn",
+                "SELECT a.k, COUNT(*) AS cnt, SUM(a.v) AS s FROM a "
+                "WHERE a.k NOT IN (SELECT b.k FROM b WHERE b.flag = 1) GROUP BY a.k",
+            ),
+        ]
+        n = 1000
+        for vname, view_sql in views:
+            with self.subTest(view=vname):
+                plan = ms.generate_materialized_view(
+                    schema, f"CREATE VIEW {vname} AS {view_sql};", dialect=ms.Dialect.SQLITE
+                )
+                self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                self.assertEqual(plan.strategy_diagnostics, ())
+                self.assertNotIn(") AS __mv_src", "\n".join(plan.trigger_ddls))
+
+                con = sqlite3.connect(":memory:")
+                try:
+                    con.executescript(schema)
+                    con.executemany(
+                        "INSERT INTO a VALUES (?, ?, ?)",
+                        [(i, i, i * 10) for i in range(1, n + 1)],
+                    )
+                    con.executemany(
+                        "INSERT INTO b VALUES (?, ?, ?)",
+                        [(i, i, 1 if i <= n // 2 else 0) for i in range(1, n + 1)],
+                    )
+                    con.commit()
+                    mgr = ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE)
+                    mgr.sync_views([f"CREATE VIEW {vname} AS {view_sql};"])
+
+                    def _assert_matches(label: str) -> None:
+                        mv_rows = con.execute(f"SELECT * FROM {vname} ORDER BY k").fetchall()
+                        live_rows = con.execute(f"SELECT * FROM ({view_sql}) ORDER BY k").fetchall()
+                        self.assertEqual(mv_rows, live_rows, f"{vname} mismatch after {label}")
+
+                    _assert_matches("initial")
+
+                    # Single-row writes to b and a must stay O(1) (<= 5 changes, not 2*N).
+                    ops = [
+                        ("insert b matching existing group", "INSERT INTO b VALUES (9001, 250, 1)"),
+                        ("insert b enabling new group", "INSERT INTO b VALUES (9002, 750, 1)"),
+                        ("update b flag 1->0", "UPDATE b SET flag = 0 WHERE id = 9002"),
+                        ("update b key", "UPDATE b SET k = 751, flag = 1 WHERE id = 9002"),
+                        ("delete b", "DELETE FROM b WHERE id = 9002"),
+                        ("insert a", "INSERT INTO a VALUES (9001, 250, 5)"),
+                        ("update a", "UPDATE a SET v = 99 WHERE id = 9001"),
+                        ("delete a", "DELETE FROM a WHERE id = 9001"),
+                    ]
+                    for label, stmt in ops:
+                        before = con.total_changes
+                        con.execute(stmt)
+                        delta = con.total_changes - before
+                        con.commit()
+                        self.assertLessEqual(
+                            delta,
+                            6,
+                            f"{vname}: {label} touched {delta} rows (expected O(1) group-scoped, not full refresh)",
+                        )
+                        _assert_matches(label)
+
+                    # Rollback restores exact state.
+                    con.execute("INSERT INTO b VALUES (9003, 752, 1)")
+                    con.rollback()
+                    _assert_matches("rollback")
+                finally:
+                    con.close()
+
+        # Multi-column GROUP BY with EXISTS correlating both keys.
+        mc_schema = """
+        CREATE TABLE a2 (id INTEGER PRIMARY KEY, k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;
+        CREATE INDEX idx_a2_k ON a2(k1, k2);
+        CREATE TABLE b2 (id INTEGER PRIMARY KEY, k1 INTEGER NOT NULL, k2 INTEGER NOT NULL) STRICT;
+        """
+        mc_sql = (
+            "SELECT a2.k1, a2.k2, COUNT(*) AS cnt FROM a2 "
+            "WHERE EXISTS (SELECT 1 FROM b2 WHERE b2.k1 = a2.k1 AND b2.k2 = a2.k2) GROUP BY a2.k1, a2.k2"
+        )
+        mc_plan = ms.generate_materialized_view(
+            mc_schema, f"CREATE VIEW v_mc AS {mc_sql};", dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual(mc_plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        self.assertEqual(mc_plan.strategy_diagnostics, ())
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(mc_schema)
+            con.executemany("INSERT INTO a2 VALUES (?, ?, ?, ?)", [(i, i, i % 5, 1) for i in range(1, 201)])
+            con.executemany("INSERT INTO b2 VALUES (?, ?, ?)", [(i, i, i % 5) for i in range(1, 101)])
+            con.commit()
+            ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views([f"CREATE VIEW v_mc AS {mc_sql};"])
+            before = con.total_changes
+            con.execute("INSERT INTO b2 VALUES (900, 150, 0)")
+            delta = con.total_changes - before
+            con.commit()
+            self.assertLessEqual(delta, 5)
+            self.assertEqual(
+                con.execute("SELECT * FROM v_mc ORDER BY k1, k2").fetchall(),
+                con.execute(f"SELECT * FROM ({mc_sql}) ORDER BY k1, k2").fetchall(),
+            )
+        finally:
+            con.close()
+
+    def test_sqlite_semijoin_unsafe_shapes_fallback_and_announce(self) -> None:
+        # 1) Nullable b.k in NOT IN: inserting NULL into b flips every group to empty.
+        schema_null_b = """
+        CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;
+        CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER) STRICT;
+        """
+        sql_not_in = "SELECT a.k, COUNT(*) AS cnt FROM a WHERE a.k NOT IN (SELECT b.k FROM b) GROUP BY a.k"
+        plan = ms.generate_materialized_view(
+            schema_null_b, f"CREATE VIEW v_nin_nb AS {sql_not_in};", dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        self.assertEqual([d.code for d in plan.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+        self.assertTrue(
+            plan.strategy_diagnostics[0].message.startswith("exact result required: falling back to strategy full refresh")
+        )
+        self.assertEqual(plan.strategy_diagnostics[0].details.get("full_refresh_tables"), ("b",))
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(schema_null_b)
+            con.executemany("INSERT INTO a VALUES (?, ?, ?)", [(1, 1, 10), (2, 2, 20), (3, 3, 30)])
+            con.execute("INSERT INTO b VALUES (1, 1)")
+            con.commit()
+            ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views(
+                [f"CREATE VIEW v_nin_nb AS {sql_not_in};"]
+            )
+            con.execute("INSERT INTO b VALUES (2, NULL)")
+            con.commit()
+            self.assertEqual(
+                con.execute("SELECT * FROM v_nin_nb ORDER BY k").fetchall(),
+                con.execute(f"SELECT * FROM ({sql_not_in}) ORDER BY k").fetchall(),
+            )
+            self.assertEqual(con.execute("SELECT * FROM v_nin_nb").fetchall(), [])
+        finally:
+            con.close()
+
+        # 2) Nullable a.k in NOT IN (even with NOT NULL b.k): emptying b flips a.k IS NULL from FALSE to TRUE.
+        schema_null_a = """
+        CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER NOT NULL) STRICT;
+        CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER NOT NULL) STRICT;
+        """
+        plan_na = ms.generate_materialized_view(
+            schema_null_a, f"CREATE VIEW v_nin_na AS {sql_not_in};", dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual([d.code for d in plan_na.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(schema_null_a)
+            con.executemany("INSERT INTO a VALUES (?, ?, ?)", [(1, None, 10), (2, 2, 20)])
+            con.execute("INSERT INTO b VALUES (1, 1)")
+            con.commit()
+            ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views(
+                [f"CREATE VIEW v_nin_na AS {sql_not_in};"]
+            )
+            con.execute("DELETE FROM b WHERE id = 1")
+            con.commit()
+            self.assertEqual(
+                con.execute("SELECT * FROM v_nin_na ORDER BY k").fetchall(),
+                con.execute(f"SELECT * FROM ({sql_not_in}) ORDER BY k").fetchall(),
+            )
+            self.assertEqual(con.execute("SELECT * FROM v_nin_na ORDER BY k").fetchall(), [(None, 1), (2, 1)])
+        finally:
+            con.close()
+
+        # 3) Uncorrelated scalar subquery, LIMIT subquery, and collation mismatch all fall back and announce.
+        schema_nn = """
+        CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;
+        CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER NOT NULL) STRICT;
+        """
+        for vname, vsql in [
+            (
+                "v_uncorr",
+                "SELECT a.k, COUNT(*) AS cnt FROM a WHERE a.v > (SELECT COALESCE(MAX(b.k), 0) FROM b) GROUP BY a.k",
+            ),
+            (
+                "v_limit",
+                "SELECT a.k, COUNT(*) AS cnt FROM a WHERE a.k IN (SELECT b.k FROM b ORDER BY b.id LIMIT 5) GROUP BY a.k",
+            ),
+        ]:
+            with self.subTest(view=vname):
+                p = ms.generate_materialized_view(
+                    schema_nn, f"CREATE VIEW {vname} AS {vsql};", dialect=ms.Dialect.SQLITE
+                )
+                self.assertEqual([d.code for d in p.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+                self.assertEqual(p.strategy_diagnostics[0].details.get("full_refresh_tables"), ("b",))
+
+        schema_coll = """
+        CREATE TABLE a (id INTEGER PRIMARY KEY, k TEXT NOT NULL COLLATE BINARY) STRICT;
+        CREATE TABLE b (id INTEGER PRIMARY KEY, bk TEXT NOT NULL COLLATE NOCASE) STRICT;
+        """
+        sql_coll = "SELECT a.k, COUNT(*) AS cnt FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.bk = a.k) GROUP BY a.k"
+        p_coll = ms.generate_materialized_view(
+            schema_coll, f"CREATE VIEW v_coll AS {sql_coll};", dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual([d.code for d in p_coll.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(schema_coll)
+            con.execute("INSERT INTO a VALUES (1, 'abc')")
+            con.commit()
+            ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views(
+                [f"CREATE VIEW v_coll AS {sql_coll};"]
+            )
+            con.execute("INSERT INTO b VALUES (1, 'ABC')")
+            con.commit()
+            self.assertEqual(
+                con.execute("SELECT * FROM v_coll ORDER BY k").fetchall(),
+                con.execute(f"SELECT * FROM ({sql_coll}) ORDER BY k").fetchall(),
+            )
+        finally:
+            con.close()
+
+    def test_native_postgres_semijoin_group_scoping(self) -> None:
+        dsn = os.environ.get("POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("POSTGRES_DSN is not set; native PostgreSQL test only")
+        eng = sa.create_engine(_engine_url_for_dialect(dsn, ms.Dialect.POSTGRES))
+        schema_sql = """
+        CREATE TABLE t2_sj_a (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL);
+        CREATE INDEX idx_t2_sj_a_k ON t2_sj_a(k);
+        CREATE TABLE t2_sj_b (id INT PRIMARY KEY, k INT NOT NULL);
+        CREATE INDEX idx_t2_sj_b_k ON t2_sj_b(k);
+        """
+        try:
+            with eng.begin() as conn:
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_a CASCADE")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_b CASCADE")
+                for stmt in schema_sql.strip().split(";"):
+                    if stmt.strip():
+                        conn.exec_driver_sql(stmt)
+                conn.exec_driver_sql("INSERT INTO t2_sj_a SELECT g, g, g * 10 FROM generate_series(1, 400) g")
+                conn.exec_driver_sql("INSERT INTO t2_sj_b SELECT g, g FROM generate_series(1, 200) g")
+
+            cases = [
+                (
+                    "mv_t2_sj_ex",
+                    "SELECT t2_sj_a.k, COUNT(*) AS cnt, SUM(t2_sj_a.v) AS s FROM t2_sj_a "
+                    "WHERE EXISTS (SELECT 1 FROM t2_sj_b WHERE t2_sj_b.k = t2_sj_a.k) GROUP BY t2_sj_a.k",
+                    True,
+                ),
+                (
+                    "mv_t2_sj_in",
+                    "SELECT t2_sj_a.k, COUNT(*) AS cnt, SUM(t2_sj_a.v) AS s FROM t2_sj_a "
+                    "WHERE t2_sj_a.k IN (SELECT t2_sj_b.k FROM t2_sj_b) GROUP BY t2_sj_a.k",
+                    True,
+                ),
+                (
+                    "mv_t2_sj_unc",
+                    "SELECT t2_sj_a.k, COUNT(*) AS cnt, SUM(t2_sj_a.v) AS s FROM t2_sj_a "
+                    "WHERE t2_sj_a.v > (SELECT COALESCE(MAX(t2_sj_b.k), 0) FROM t2_sj_b) GROUP BY t2_sj_a.k",
+                    False,
+                ),
+            ]
+            for vname, vsql, expect_scoped in cases:
+                with self.subTest(view=vname):
+                    try:
+                        with eng.begin() as conn:
+                            mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.POSTGRES)
+                            plan = mgr.register_view(f"CREATE VIEW {vname} AS {vsql};")
+                            self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                            if expect_scoped:
+                                self.assertEqual(plan.strategy_diagnostics, ())
+                            else:
+                                self.assertEqual(
+                                    [d.code for d in plan.strategy_diagnostics],
+                                    ["TIER2_SOURCE_TABLE_FULL_REFRESH"],
+                                )
+                            mv_tbl = plan.backing_table_name
+                        with eng.begin() as conn:
+                            conn.exec_driver_sql("INSERT INTO t2_sj_b VALUES (9001, 250)")
+                            writes = conn.exec_driver_sql(
+                                "SELECT COALESCE(n_tup_ins + n_tup_upd + n_tup_del, 0) "
+                                "FROM pg_stat_xact_user_tables WHERE relname = %s",
+                                (mv_tbl,),
+                            ).scalar()
+                            if expect_scoped:
+                                self.assertLessEqual(writes, 6, f"{vname}: expected O(1) writes, got {writes}")
+                            mv_rows = conn.exec_driver_sql(f"SELECT * FROM {vname} ORDER BY k").fetchall()
+                            live_rows = conn.exec_driver_sql(f"SELECT * FROM ({vsql}) _l ORDER BY k").fetchall()
+                            self.assertEqual(mv_rows, live_rows)
+                        with eng.begin() as conn:
+                            conn.exec_driver_sql("DELETE FROM t2_sj_b WHERE id = 9001")
+                    finally:
+                        with eng.begin() as conn:
+                            ms.MaterializedViewManager(conn, dialect=ms.Dialect.POSTGRES).drop_view(vname)
+        finally:
+            with eng.begin() as conn:
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_a CASCADE")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_b CASCADE")
+            eng.dispose()
+
+    def test_native_mysql_semijoin_group_scoping(self) -> None:
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN is not set; native MySQL/MariaDB test only")
+        eng = sa.create_engine(_engine_url_for_dialect(dsn, ms.Dialect.MYSQL))
+        try:
+            with eng.begin() as conn:
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_a")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_b")
+                conn.exec_driver_sql(
+                    "CREATE TABLE t2_sj_a (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, KEY idx_a_k (k))"
+                )
+                conn.exec_driver_sql(
+                    "CREATE TABLE t2_sj_b (id INT PRIMARY KEY, k INT NOT NULL, KEY idx_b_k (k))"
+                )
+                a_vals = ", ".join(f"({i}, {i}, {i * 10})" for i in range(1, 401))
+                b_vals = ", ".join(f"({i}, {i})" for i in range(1, 201))
+                conn.exec_driver_sql(f"INSERT INTO t2_sj_a VALUES {a_vals}")
+                conn.exec_driver_sql(f"INSERT INTO t2_sj_b VALUES {b_vals}")
+
+            cases = [
+                (
+                    "mv_t2_sj_ex",
+                    "SELECT t2_sj_a.k, COUNT(*) AS cnt, SUM(t2_sj_a.v) AS s FROM t2_sj_a "
+                    "WHERE EXISTS (SELECT 1 FROM t2_sj_b WHERE t2_sj_b.k = t2_sj_a.k) GROUP BY t2_sj_a.k",
+                    True,
+                ),
+                (
+                    "mv_t2_sj_in",
+                    "SELECT t2_sj_a.k, COUNT(*) AS cnt, SUM(t2_sj_a.v) AS s FROM t2_sj_a "
+                    "WHERE t2_sj_a.k IN (SELECT t2_sj_b.k FROM t2_sj_b) GROUP BY t2_sj_a.k",
+                    True,
+                ),
+                (
+                    "mv_t2_sj_unc",
+                    "SELECT t2_sj_a.k, COUNT(*) AS cnt, SUM(t2_sj_a.v) AS s FROM t2_sj_a "
+                    "WHERE t2_sj_a.v > (SELECT COALESCE(MAX(t2_sj_b.k), 0) FROM t2_sj_b) GROUP BY t2_sj_a.k",
+                    False,
+                ),
+            ]
+            for vname, vsql, expect_scoped in cases:
+                with self.subTest(view=vname):
+                    try:
+                        with eng.begin() as conn:
+                            mgr = ms.MaterializedViewManager(
+                                conn, dialect=ms.Dialect.MYSQL, ignore_limitations=True
+                            )
+                            plan = mgr.register_view(f"CREATE VIEW {vname} AS {vsql};")
+                            self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                            if expect_scoped:
+                                self.assertEqual(plan.strategy_diagnostics, ())
+                            else:
+                                self.assertEqual(
+                                    [d.code for d in plan.strategy_diagnostics],
+                                    ["TIER2_SOURCE_TABLE_FULL_REFRESH"],
+                                )
+                        with eng.begin() as conn:
+                            for stmt in (
+                                "INSERT INTO t2_sj_b VALUES (9001, 250)",
+                                "INSERT INTO t2_sj_a VALUES (9001, 250, 7)",
+                            ):
+                                conn.exec_driver_sql("FLUSH STATUS")
+                                conn.exec_driver_sql(stmt)
+                                status = dict(
+                                    conn.exec_driver_sql(
+                                        "SHOW SESSION STATUS WHERE Variable_name IN "
+                                        "('Handler_write', 'Handler_delete', 'Handler_read_rnd_next')"
+                                    ).fetchall()
+                                )
+                                writes = int(status.get("Handler_write", 0)) + int(status.get("Handler_delete", 0))
+                                rnd = int(status.get("Handler_read_rnd_next", 0))
+                                if expect_scoped or "t2_sj_a" in stmt:
+                                    self.assertLessEqual(
+                                        writes, 12, f"{vname} ({stmt}): writes={writes}, rnd={rnd}"
+                                    )
+                                    self.assertLessEqual(
+                                        rnd, 20, f"{vname} ({stmt}): writes={writes}, rnd={rnd}"
+                                    )
+                            mv_rows = conn.exec_driver_sql(f"SELECT * FROM {vname} ORDER BY k").fetchall()
+                            live_rows = conn.exec_driver_sql(f"SELECT * FROM ({vsql}) _l ORDER BY k").fetchall()
+                            self.assertEqual(mv_rows, live_rows)
+                            conn.exec_driver_sql("DELETE FROM t2_sj_b WHERE id = 9001")
+                            conn.exec_driver_sql("DELETE FROM t2_sj_a WHERE id = 9001")
+                    finally:
+                        with eng.begin() as conn:
+                            ms.MaterializedViewManager(
+                                conn, dialect=ms.Dialect.MYSQL, ignore_limitations=True
+                            ).drop_view(vname)
+        finally:
+            with eng.begin() as conn:
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_a")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_b")
+            eng.dispose()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

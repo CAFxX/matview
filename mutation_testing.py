@@ -2214,6 +2214,36 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="tier2-semijoin-scope-disabled",
+        source_path="matview/maintenance/tier2.py",
+        original="        return key_tuples or None",
+        replacement="        return None",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_group_scoping_o1_and_exact"
+        ),
+    ),
+    Mutant(
+        name="tier2-semijoin-not-in-allows-nullable",
+        source_path="matview/maintenance/tier2.py",
+        original="                if not is_pure_positive and not (o_def.not_null and b_col_def.not_null):\n                    return None",
+        replacement="                if False and not is_pure_positive and not (o_def.not_null and b_col_def.not_null):\n                    return None",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
+        name="tier2-source-full-refresh-diagnostic-omitted",
+        source_path="matview/planner.py",
+        original='        full_refresh_tables = tuple(getattr(self, "_tier2_full_refresh_tables", ()))',
+        replacement="        full_refresh_tables = ()",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
         name="mysql-tier3-refresh-drops-locking-read",
         source_path="matview/maintenance/tier3.py",
         original="        refresh_query = self._mysql_apply_locking_read(raw_query)",
