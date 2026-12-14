@@ -959,21 +959,28 @@ class PostgresHygieneTests(unittest.TestCase):
         h = self.h
         session = _session(h)
         killer = h.connect()
+        self.addCleanup(killer.close)
         killer.autocommit = True
+        # A bind of another session (in CI: another test file on another
+        # database of the same server) caught mid-bind, its last statement
+        # reading pg_rewrite. The crash must terminate this test's bind only:
+        # selecting victims by query text once killed such binds and made
+        # check_schema_drift() of a concurrent test report "invalid".
+        bystander = h.connect()
+        self.addCleanup(bystander.close)
+        h.run(bystander, "SELECT count(*) FROM pg_rewrite")
         from matview.binding import _postgres
 
         real = _postgres._dependencies
 
         def crash(cur: Any, oid: int) -> Any:
-            h.run(killer, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                          "WHERE pid <> pg_backend_pid() AND query LIKE '%%pg_rewrite%%' OR "
-                          f"pid = {cur.connection.get_backend_pid()}")
+            h.run(killer, f"SELECT pg_terminate_backend({int(cur.connection.get_backend_pid())})")
             return real(cur, oid)
 
         with mock.patch.object(_postgres, "_dependencies", side_effect=crash):
             b = binding.bind_view(session, "SELECT id FROM m1_ta", h.owned())
         self.assertIsInstance(b, CannotBind)
-        killer.close()
+        self.assertEqual(h.run(bystander, "SELECT 1"), [(1,)])
         self.assertEqual(h.leftovers(), [])
 
     def test_bind_needs_temp_or_a_schema_to_create_in_and_leaves_nothing(self) -> None:
