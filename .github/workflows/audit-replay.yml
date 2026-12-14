@@ -35,6 +35,11 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=30
+          --character-set-server=utf8mb4
+          --collation-server=utf8mb4_unicode_ci
+          --innodb-flush-log-at-trx-commit=0
+          --sync-binlog=0
+          --skip-log-bin
     env:
       MYSQL_DSN: mysql://root:password@127.0.0.1:3306/matview_test
       MATVIEW_EMULATED_BACKENDS: skip
@@ -49,11 +54,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Install dependencies
         run: |
-          python3 -m pip install "uv==0.13.12"
-          python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode -r requirements.txt
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
       - name: Verify native MySQL product and version
         run: python3 verify_engine_matrix.py
       - name: Replay exact prior scale-3 shard-1 campaign
