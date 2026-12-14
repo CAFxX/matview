@@ -1,0 +1,71 @@
+name: SQL quality audit replay
+
+on:
+  push:
+    branches:
+      - audit/sql-quality-weekly-2026-12-14
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sql-quality-audit-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mysql-scale3-replay:
+    name: MySQL ${{ matrix.mysql-version }} scale-3 replay (seed 1337)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql-version: ["8.4", "9.7"]
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql-version }}
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: matview_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      MYSQL_DSN: mysql://root:password@127.0.0.1:3306/matview_test
+      MATVIEW_EMULATED_BACKENDS: skip
+      MATVIEW_FUZZ_TARGET: MySQL scale-3 seed 1337 scenario 1 replay
+      MATVIEW_FUZZ_SCALE: "3"
+      MATVIEW_FUZZ_SEEDS: "1337"
+      MATVIEW_FUZZ_RANDOM_SEEDS: "0"
+      MATVIEW_FUZZ_SCENARIOS: "1"
+      MATVIEW_FUZZ_VIEWS_PER_SCHEMA: "70"
+      MATVIEW_FUZZ_MUTATIONS: "60"
+      EXPECTED_MYSQL_PRODUCT: mysql
+      EXPECTED_MYSQL_VERSION: ${{ matrix.mysql-version }}
+      MATVIEW_CI_REQUESTED_IMAGE: mysql:${{ matrix.mysql-version }}
+      MATVIEW_CI_ACTUAL_IMAGE: mysql:${{ matrix.mysql-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python3 -m pip install "uv==0.13.12"
+          python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode -r requirements.txt
+      - name: Verify native MySQL product and version
+        run: python3 verify_engine_matrix.py
+      - name: Replay prior scale-3 differential failure
+        run: python3 test_matview_sync.py --fuzz
+      - name: Archive deterministic replay manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mysql-${{ matrix.mysql-version }}-scale3-seed-1337
+          path: fuzz-campaign.json
+          if-no-files-found: ignore
