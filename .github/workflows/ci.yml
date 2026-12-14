@@ -842,6 +842,21 @@ jobs:
             --task "python3 test_matview_sync.py --suites 1" \
             --task "python3 test_matview_sync.py --suites 9-11,13,unit"
 
+      # Reproduce the older scale-3 MySQL 8.4 derived/set-operation typing
+      # refusal on the current PR head; this is a targeted audit replay.
+      - name: Replay prior scale-3 differential failure on MySQL 8.4
+        if: matrix.part == 'suites' && matrix.mysql-version == '8.4'
+        env:
+          MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
+          MATVIEW_FUZZ_TARGET: "MySQL 8.4 scale-3 seed 1337 replay"
+          MATVIEW_EMULATED_BACKENDS: skip
+          MATVIEW_FUZZ_SCALE: "3"
+          MATVIEW_FUZZ_SEEDS: "1337"
+          MATVIEW_FUZZ_SCENARIOS: "1"
+          MATVIEW_FUZZ_VIEWS_PER_SCHEMA: "70"
+          MATVIEW_FUZZ_MUTATIONS: "60"
+        run: python3 test_matview_sync.py --fuzz
+
       - name: Run the live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
         if: matrix.part == 'modules'
         env:
