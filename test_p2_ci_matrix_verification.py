@@ -926,9 +926,9 @@ CI_DEFERRED_WEEKLY_CRON = "17 3 * * 0"
 CI_DEFERRED_NIGHTLY_CRON = "17 3 * * 1-6"
 GATE_JOB_TIMEOUT_MAX = 25
 DEFERRED_JOB_TIMEOUT_MAX = {"python-deferred": 30, "compatibility-sweep": 30, "dependency-minimum": 30,
-                            "fuzz-stress": 90}
+                            "newest-engine-modules": 25, "release-watch": 10, "fuzz-stress": 90}
 DEFERRED_REPORTED_JOBS = {"python-deferred", "compatibility-sweep", "dependency-minimum", "fuzz-stress",
-                          "deferred-success"}
+                          "newest-engine-modules", "release-watch", "deferred-success"}
 
 
 def _all_workflows() -> Dict[str, Dict[str, Any]]:
@@ -2430,6 +2430,347 @@ class TestCiParallelRunner(unittest.TestCase):
                          "postgresql://u:p@127.0.0.1:5432/mvw_task03")
         self.assertEqual(self.cp._replace_db("mysql://root:pw@127.0.0.1:3306/matview_test", "mvw_task00"),
                          "mysql://root:pw@127.0.0.1:3306/mvw_task00")
+
+
+def _release_watch() -> Any:
+    """The scripts/release_watch.py module (scripts/ is not a package)."""
+    scripts = str(REPO_ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import release_watch
+    return release_watch
+
+
+class TestReleaseWatch(unittest.TestCase):
+    """scripts/release_watch.py: comparison logic offline, network behind two thin functions."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.rw = _release_watch()
+
+    def test_release_tags_are_ga_series_only(self) -> None:
+        parse = self.rw.parse_release_tag
+        ga = [("19", 1, (19,)), ("19.0", 1, (19,)), ("18.7", 1, (18,)), ("26.10", 2, (26, 10)),
+              ("26.10.0", 2, (26, 10)), ("9.7.4", 2, (9, 7)), ("13.1", 2, (13, 1)), ("3.55.0", 3, (3, 55, 0))]
+        for tag, length, want in ga:
+            with self.subTest(tag=tag):
+                self.assertEqual(parse(tag, length), want)
+        not_ga = ["19beta1", "19rc1", "19.0-beta2", "13.1-rc", "13.1.1-rc", "18-alpine", "18.7-bookworm", "latest",
+                  "innovation", "", "1.2.3.4", "-1", "+1", " 19", "19 ", "1_0", "١٩", "26.", ".10"]
+        for tag in not_ga:
+            with self.subTest(tag=tag):
+                self.assertIsNone(parse(tag, 1))
+        # A tag shorter than a series names a line, not a release: mariadb:13 is not 13.x.
+        self.assertIsNone(parse("13", 2))
+        self.assertIsNone(parse("3.55", 3))
+
+    def test_newest_series_compares_numerically_and_skips_variants(self) -> None:
+        tags = ["latest", "26.9", "26.10", "26.7.0", "26", "9.7.4", "26.12-rc", "27.0-alpine", "8.0.46", "oracle"]
+        self.assertEqual(self.rw.newest_series(tags, 2), (26, 10))
+        self.assertEqual(self.rw.newest_series(["19beta1", "18", "18.7", "17-alpine"], 1), (18,))
+        self.assertIsNone(self.rw.newest_series(["latest", "13-rc"], 1))
+        self.assertIsNone(self.rw.newest_series([], 2))
+        self.assertEqual(self.rw.format_series((26, 10)), "26.10")
+
+    def test_highest_tested_ignores_vendor_builds(self) -> None:
+        self.assertEqual(self.rw.highest_tested(["15", "18", "Percona 19", "16"], 1), (18,))
+        self.assertEqual(self.rw.highest_tested(["8.4", "9.7", "Percona 9.9", "26.10"], 2), (26, 10))
+        self.assertIsNone(self.rw.highest_tested(["Percona 18"], 1))
+
+    def test_sqlite_download_page_newest_release(self) -> None:
+        page = ("<!-- Download product data for scripts to read\n"
+                "PRODUCT,VERSION,RELATIVE-URL,SIZE-IN-BYTES,SHA3-HASH\n"
+                "PRODUCT,3.9.0,2026/sqlite-src-3090000.zip,1,aa\n"
+                "PRODUCT,3.55.0,2026/sqlite-src-3550000.zip,2,bb\n"
+                "PRODUCT,3.55.0,2026/sqlite-doc-3550000.zip,3,cc\n"
+                "PRODUCT,3.100.0-rc1,2026/x.zip,4,dd\n"
+                "NOTPRODUCT,3.99.0,x,5,ee\n"
+                "-->\n")
+        self.assertEqual(self.rw.parse_sqlite_download_page(page), (3, 55, 0))
+        self.assertIsNone(self.rw.parse_sqlite_download_page("<html>no data</html>"))
+
+    def _waiver(self, **over: str) -> Any:
+        fields = {"family": "mysql", "version": "26.12", "reason": "driver lacks support", "date": "2026-12-14"}
+        fields.update(over)
+        return self.rw.Waiver(**fields)
+
+    def test_evaluate_every_status(self) -> None:
+        ev, W = self.rw.evaluate, self._waiver
+        self.assertEqual(ev("mysql", (26, 10), (26, 10), []).status, "ok")
+        self.assertEqual(ev("mysql", (9, 7), (26, 10), []).status, "ok")
+        behind = ev("mysql", (26, 12), (26, 10), [])
+        self.assertTrue(behind.failed)
+        self.assertEqual(behind.status, "behind")
+        waived = ev("mysql", (26, 12), (26, 10), [W()])
+        self.assertEqual((waived.status, waived.failed), ("waived", False))
+        self.assertIn("2026-12-14", waived.detail)
+        self.assertIn("driver lacks support", waived.detail)
+        unknown = ev("mysql", None, (26, 10), [], "Docker Hub lookup failed: boom")
+        self.assertEqual((unknown.status, unknown.failed), ("unknown", False))
+        self.assertIn("boom", unknown.detail)
+
+    def test_a_waiver_covers_only_its_exact_family_and_version(self) -> None:
+        ev, W = self.rw.evaluate, self._waiver
+        for other in (W(version="26.11"), W(family="mariadb"), W(version="26.1")):
+            with self.subTest(waiver=other):
+                self.assertEqual(ev("mysql", (26, 12), (26, 10), [other]).status, "behind")
+        # A still newer release than the waived one fails again.
+        self.assertEqual(ev("mysql", (26, 13), (26, 10), [W()]).status, "behind")
+
+    def test_failure_message_says_family_versions_and_how_to_fix_or_waive(self) -> None:
+        finding = self.rw.evaluate("postgres", (20,), (19,), [])
+        text = "\n".join(self.rw.report([finding]))
+        for needle in ("::error::", "postgres", "newest GA 20", "highest tested 19", "postgres:20",
+                       "ci.yml", "--print-engines", ".github/release-watch-waivers.json", '"version": "20"'):
+            self.assertIn(needle, text)
+        unknown = "\n".join(self.rw.report([self.rw.evaluate("sqlite", None, (3, 55, 0), [], "timed out")]))
+        self.assertTrue(unknown.startswith("::warning::"))
+        self.assertIn("timed out", unknown)
+        self.assertNotIn("::error::", unknown)
+
+    def test_waiver_file_is_validated_at_the_boundary(self) -> None:
+        good = '{"waivers": [{"family": "mariadb", "version": "13.2", "reason": "r", "date": "2026-12-14"}]}'
+        self.assertEqual(self.rw.parse_waivers(good)[0].version, "13.2")
+        self.assertEqual(self.rw.parse_waivers('{"waivers": []}'), [])
+
+        def entry(**over: Any) -> str:
+            import json
+            fields = {"family": "mysql", "version": "26.12", "reason": "r", "date": "2026-12-14"}
+            fields.update(over)
+            return json.dumps({"waivers": [fields]})
+
+        bad = [
+            "[]", '{"waivers": {}}', '{"nope": []}', "not json",
+            entry(family="oracle"), entry(version="26"), entry(version="26.12-rc"), entry(version="latest"),
+            entry(reason=" "), entry(reason=5), entry(date="14/12/2026"), entry(date="2026-13-01"),
+            '{"waivers": [{"family": "mysql", "version": "26.12", "reason": "r"}]}',
+            entry(extra="x"),
+        ]
+        for text in bad:
+            with self.subTest(text=text[:60]):
+                with self.assertRaises(ValueError):
+                    self.rw.parse_waivers(text)
+        # SQLite releases are exact three-component versions, PostgreSQL series are majors.
+        self.rw.parse_waivers(entry(family="sqlite", version="3.56.0"))
+        self.rw.parse_waivers(entry(family="postgres", version="20"))
+        with self.assertRaises(ValueError):
+            self.rw.parse_waivers(entry(family="postgres", version="20.1"))
+
+    def test_checked_in_waivers_are_valid_and_not_stale(self) -> None:
+        waivers = self.rw.parse_waivers(self.rw.WAIVERS.read_text(encoding="utf-8"))
+        tested = self.rw.tested_docker_series()
+        for w in waivers:
+            if w.family == "sqlite":
+                continue  # the tested SQLite is the library of the job, known only there
+            waived = self.rw.parse_release_tag(w.version, self.rw.DOCKER_FAMILIES[w.family][1])
+            self.assertGreater(waived, tested[w.family], f"stale waiver, delete it: {w}")
+
+    def test_workflow_versions_are_found_for_every_docker_family(self) -> None:
+        tested = self.rw.tested_docker_series()
+        self.assertEqual(set(tested), set(self.rw.DOCKER_FAMILIES))
+        for family, series in tested.items():
+            self.assertEqual(len(series), self.rw.DOCKER_FAMILIES[family][1], family)
+
+    def test_retries_are_bounded_and_back_off(self) -> None:
+        rw = self.rw
+        calls: List[int] = []
+        pauses: List[float] = []
+
+        def flaky() -> str:
+            calls.append(1)
+            if len(calls) < 3:
+                raise OSError("connection reset")
+            return "ok"
+
+        self.assertEqual(rw.with_retries(flaky, sleep=pauses.append), "ok")
+        self.assertEqual((len(calls), pauses), (3, [2.0, 5.0]))
+
+        calls.clear()
+        pauses.clear()
+
+        def down() -> str:
+            calls.append(1)
+            raise ValueError("bad json")
+
+        with self.assertRaises(rw.FetchError) as ctx:
+            rw.with_retries(down, sleep=pauses.append)
+        self.assertEqual(len(calls), rw.ATTEMPTS)
+        self.assertEqual(len(pauses), rw.ATTEMPTS - 1)
+        self.assertIn("bad json", str(ctx.exception))
+        self.assertIn(f"{rw.ATTEMPTS} attempts", str(ctx.exception))
+
+        def bug() -> str:
+            raise RuntimeError("a programming error is not a network problem")
+
+        with self.assertRaises(RuntimeError):
+            rw.with_retries(bug, sleep=pauses.append)
+
+    def test_docker_tags_follow_next_links_within_the_page_bound(self) -> None:
+        import json
+        rw = self.rw
+        served: List[str] = []
+
+        def get(url: str) -> bytes:
+            served.append(url)
+            n = len(served)
+            return json.dumps({"results": [{"name": f"t{n}a"}, {"name": f"t{n}b"}], "next": f"https://hub/{n + 1}"}).encode()
+
+        with patch.object(rw, "_get", get):
+            tags = rw.fetch_docker_tags("mysql")
+        self.assertEqual(len(served), rw.HUB_PAGES)
+        self.assertIn("/library/mysql/tags", served[0])
+        self.assertEqual(len(tags), 2 * rw.HUB_PAGES)
+
+        served.clear()
+        pages = [{"results": [{"name": "19"}], "next": "https://hub/2"}, {"results": [{"name": "18"}], "next": None}]
+        with patch.object(rw, "_get", lambda url: (served.append(url), json.dumps(pages[len(served) - 1]).encode())[1]):
+            self.assertEqual(rw.fetch_docker_tags("postgres"), ["19", "18"])
+        self.assertEqual(len(served), 2)
+
+    def _run_main(self, *, tags: Any, sqlite_page: Any, tested: Dict[str, Tuple[int, ...]], waivers: str) -> Tuple[int, str]:
+        import tempfile
+        rw = self.rw
+
+        def fetch_tags(repo: str) -> List[str]:
+            result = tags[repo]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def fetch_page() -> str:
+            if isinstance(sqlite_page, Exception):
+                raise sqlite_page
+            return sqlite_page
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "waivers.json"
+            path.write_text(waivers, encoding="utf-8")
+            out = io.StringIO()
+            with patch.object(rw, "fetch_docker_tags", fetch_tags), patch.object(rw, "fetch_sqlite_download_page", fetch_page), \
+                    patch.object(rw, "tested_docker_series", lambda: tested), \
+                    patch.object(rw, "tested_sqlite_version", lambda: (3, 55, 0)), patch.object(rw, "WAIVERS", path), \
+                    patch("sys.stdout", out):
+                rc = rw.main([])
+        return rc, out.getvalue()
+
+    TESTED = {"postgres": (19,), "mysql": (26, 10), "mariadb": (13, 1)}
+    CURRENT = {"postgres": ["19", "19.0", "18"], "mysql": ["26.10", "9.7"], "mariadb": ["13.1", "13.0", "13.1-rc"]}
+    PAGE = "PRODUCT,3.55.0,2026/a.zip,1,x\n"
+
+    def test_main_is_green_when_nothing_is_newer(self) -> None:
+        rc, out = self._run_main(tags=self.CURRENT, sqlite_page=self.PAGE, tested=self.TESTED, waivers='{"waivers": []}')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("::", out)
+
+    def test_main_fails_for_a_newer_release_unless_waived_exactly(self) -> None:
+        newer = dict(self.CURRENT, mariadb=["13.2", "13.1"], postgres=["20"])
+        rc, out = self._run_main(tags=newer, sqlite_page=self.PAGE, tested=self.TESTED, waivers='{"waivers": []}')
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("::error::"), 2)
+        waiver = '{"family": "%s", "version": "%s", "reason": "r", "date": "2026-12-14"}'
+        both = '{"waivers": [%s, %s]}' % (waiver % ("mariadb", "13.2"), waiver % ("postgres", "20"))
+        rc, out = self._run_main(tags=newer, sqlite_page=self.PAGE, tested=self.TESTED, waivers=both)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("waived on 2026-12-14"), 2)
+
+    def test_main_never_fails_on_lookup_problems(self) -> None:
+        from urllib.error import URLError
+        rw = self.rw
+        down = dict(self.CURRENT, mysql=rw.FetchError("URLError: <urlopen error timed out> (after 3 attempts)"))
+        rc, out = self._run_main(tags=down, sqlite_page=rw.FetchError("HTTP 503"), tested=self.TESTED, waivers='{"waivers": []}')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("::warning::"), 2)
+        self.assertIn("timed out", out)
+        self.assertIn("HTTP 503", out)
+        self.assertNotIn("::error::", out)
+        # A page without any release or no GA tag is an unknown, not a pass and not a failure.
+        empty = dict(self.CURRENT, postgres=["19beta1", "latest"])
+        rc, out = self._run_main(tags=empty, sqlite_page="<html></html>", tested=self.TESTED, waivers='{"waivers": []}')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("UNKNOWN"), 2)
+        del URLError
+
+    def test_a_real_lookup_outage_ends_as_warnings_and_exit_0(self) -> None:
+        # End to end through the real retry wrapper with a dead network function.
+        import urllib.error
+        rw = self.rw
+
+        def dead(url: str) -> bytes:
+            raise urllib.error.URLError("network is unreachable")
+
+        with patch.object(rw, "_get", dead), patch.object(rw.time, "sleep", lambda s: None), \
+                patch.object(rw, "tested_docker_series", lambda: self.TESTED), \
+                patch.object(rw, "tested_sqlite_version", lambda: (3, 55, 0)), patch("sys.stdout", io.StringIO()) as out:
+            rc = rw.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().count("::warning::"), len(rw.FAMILIES))
+        self.assertIn("network is unreachable", out.getvalue())
+
+    def test_deferred_workflow_runs_the_watch_and_reports_its_failure(self) -> None:
+        deferred = _parse_yaml_minimal(CI_DEFERRED_WORKFLOW.read_text(encoding="utf-8"))
+        job = deferred["jobs"]["release-watch"]
+        self.assertIn("scripts/release_watch.py", "\n".join(str(s.get("run", "")) for s in job["steps"]))
+        self.assertNotIn("continue-on-error", job)
+        for aggregator in ("deferred-success", "report-failure"):
+            self.assertIn("release-watch", deferred["jobs"][aggregator]["needs"])
+            self.assertIn("newest-engine-modules", deferred["jobs"][aggregator]["needs"])
+        # Neither the nightly nor the weekly schedule may skip it.
+        self.assertNotIn("if", job)
+
+
+class TestGateCommands(unittest.TestCase):
+    """scripts/gate_commands.py: the deferred newest-engine job runs the gate's own native-module pool."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        scripts = str(REPO_ROOT / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        import gate_commands
+
+        cls.gc = gate_commands
+        cls.ci = _parse_yaml_minimal(CI_WORKFLOW.read_text(encoding="utf-8"))
+        cls.deferred = _parse_yaml_minimal(CI_DEFERRED_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_selects_the_one_step_of_the_part(self) -> None:
+        wf = {"jobs": {"j": {"steps": [
+            {"name": "Run the full suite", "if": "matrix.part == 'suites'", "run": "S"},
+            {"name": "Run the modules", "if": "matrix.part == 'modules'", "run": "M"},
+            {"name": "Test the other thing", "if": "matrix.part == 'modules'", "run": "X"},
+            {"name": "Run the unconditional", "run": "U"},
+        ]}}}
+        self.assertEqual(self.gc.gate_command(wf, "j", "modules"), "M")
+        self.assertEqual(self.gc.gate_command(wf, "j", "suites"), "S")
+        for job, part in (("j", "other"), ("missing", "modules")):
+            with self.assertRaises(ValueError):
+                self.gc.gate_command(wf, job, part)
+        wf["jobs"]["j"]["steps"].append({"name": "Run the duplicate", "if": "matrix.part == 'modules'", "run": "M2"})
+        with self.assertRaises(ValueError):
+            self.gc.gate_command(wf, "j", "modules")
+
+    def test_every_newest_engine_row_maps_to_a_gate_job_of_the_same_product(self) -> None:
+        job = self.deferred["jobs"]["newest-engine-modules"]
+        rows = job["strategy"]["matrix"]["include"]
+        self.assertEqual({r["expected-product"] for r in rows}, {"mysql", "mariadb"})
+        gate_image_product = {"mysql": "mysql", "mysql-compat": "mariadb"}
+        for row in rows:
+            with self.subTest(row=row["name"]):
+                self.assertEqual(gate_image_product[row["gate-job"]], row["expected-product"])
+                self.assertTrue(str(row["image"]).startswith(row["expected-product"] + ":"))
+                command = self.gc.gate_command(self.ci, row["gate-job"], "modules")
+                self.assertIn("scripts/ci_parallel.py", command)
+                for module in ("test_native_bulk_statements.py", "test_concurrent_backfill.py", "test_binding.py"):
+                    self.assertIn(module, command)
+
+    def test_the_deferred_job_runs_exactly_the_modules_step_with_the_gate_environment(self) -> None:
+        steps = self.deferred["jobs"]["newest-engine-modules"]["steps"]
+        run = next(s for s in steps if "gate_commands.py" in str(s.get("run", "")))
+        self.assertIn('"$GATE_JOB" modules', run["run"])
+        env = run["env"]
+        self.assertEqual(env["MATVIEW_EMULATED_BACKENDS"], "skip")
+        self.assertIn("MYSQL_DSN", env)
+        verify = next(s for s in steps if "verify_engine_matrix.py" in str(s.get("run", "")))
+        self.assertLess(steps.index(verify), steps.index(run))
 
 
 if __name__ == "__main__":

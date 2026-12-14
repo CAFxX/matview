@@ -14,9 +14,9 @@ Use it when a read-heavy aggregate or join view is too slow to evaluate on every
 | Database | Tested on every pull request | Also tested nightly |
 | --- | --- | --- |
 | SQLite | Python `sqlite3`, `apsw`, `sqlcipher3-binary`, `libsql-experimental` | `sqlite3mc`, `sqlean` |
-| PostgreSQL | 15, 18 | 16, 17, Percona 18 |
+| PostgreSQL | 15, 18, 19 | 16, 17, Percona 18 |
 | MySQL | 8.4, 9.7 | Percona 8.4, Percona 9.7, 26.10 |
-| MariaDB | 10.11, 11.8, 12.3 | 11.4, 13.0 |
+| MariaDB | 10.11, 11.8, 12.3 | 11.4, 13.1 |
 
 Python versions: 3.11, 3.12, 3.13, 3.14, 3.15. Server versions are the tags of the images CI runs, so each is the current patch release of that line; the SQLite version is whatever the Python build or driver bundles. Generated from the workflow files and checked by `test_readme_examples.py`: [CI matrix](GUIDE.md#ci-matrix).
 <!-- END GENERATED: engines -->

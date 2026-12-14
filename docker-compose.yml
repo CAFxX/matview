@@ -41,6 +41,27 @@ services:
       timeout: 5s
       retries: 15
 
+  postgres19:
+    image: postgres:19
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: matview_test
+    # Same server flags as the PostgreSQL CI jobs (the two_phase_commit DML cell
+    # needs prepared transactions); test_readme_examples.py keeps them in sync.
+    command:
+      - -c
+      - max_prepared_transactions=10
+      - -c
+      - max_locks_per_transaction=256
+    ports:
+      - "${POSTGRES19_PORT:-5434}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d matview_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
   mysql84:
     image: mysql:8.4
     environment:
@@ -157,6 +178,7 @@ services:
     environment:
       POSTGRES15_DSN: postgresql://postgres:password@postgres15:5432/matview_test
       POSTGRES18_DSN: postgresql://postgres:password@postgres18:5432/matview_test
+      POSTGRES19_DSN: postgresql://postgres:password@postgres19:5432/matview_test
       MYSQL84_DSN: mysql://root:password@mysql84:3306/matview_test
       MYSQL97_DSN: mysql://root:password@mysql97:3306/matview_test
       MARIADB1011_DSN: mysql://root:password@mariadb1011:3306/matview_test
@@ -166,6 +188,8 @@ services:
       postgres15:
         condition: service_healthy
       postgres18:
+        condition: service_healthy
+      postgres19:
         condition: service_healthy
       mysql84:
         condition: service_healthy
