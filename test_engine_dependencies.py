@@ -20,6 +20,8 @@ views over views; schema-qualified and case-sensitive names.
 from __future__ import annotations
 
 import os
+import json
+import uuid
 import sqlite3
 import unittest
 import warnings
@@ -305,6 +307,77 @@ class EngineDependencyTests(unittest.TestCase):
         self.assertEqual(
             s.trigger_tables(), frozenset((schema, t) for t in tables), s.e.label
         )
+
+    def test_declared_function_hidden_relation_dependency_audit(self) -> None:
+        """Audit function bodies that read relations absent from the outer AST.
+
+        The function declarations deliberately claim IMMUTABLE (PostgreSQL) or
+        CONTAINS SQL (MySQL/MariaDB). This records whether the manager rejects
+        the shape, watches the hidden relation, or silently leaves the reader
+        stale after that relation changes. The test does not bless a mismatch.
+        """
+        for e in ENGINES:
+            if e.engine not in ("postgres", "mysql", "mariadb"):
+                continue
+            suffix = uuid.uuid4().hex[:10]
+            input_table = f"m3_input_{suffix}"
+            hidden_table = f"m3_hidden_{suffix}"
+            function = f"m3_hidden_lookup_{suffix}"
+            if e.engine == "postgres":
+                function_ddl = (
+                    f"CREATE FUNCTION {function}(k integer) RETURNS integer "
+                    f"LANGUAGE sql IMMUTABLE AS $ "
+                    f"SELECT COUNT(*)::integer FROM {hidden_table} WHERE g = k $"
+                )
+                drop_function = f"DROP FUNCTION IF EXISTS {function}(integer)"
+            else:
+                function_ddl = (
+                    f"CREATE FUNCTION {function}(k INT) RETURNS INT "
+                    f"DETERMINISTIC CONTAINS SQL "
+                    f"RETURN (SELECT COUNT(*) FROM {hidden_table} WHERE g = k)"
+                )
+                drop_function = f"DROP FUNCTION IF EXISTS {function}"
+            setup = [
+                f"CREATE TABLE {input_table} (id INT PRIMARY KEY, g INT)",
+                f"CREATE TABLE {hidden_table} (id INT PRIMARY KEY, g INT)",
+                f"INSERT INTO {input_table} VALUES (1, 7)",
+                f"INSERT INTO {hidden_table} VALUES (1, 7)",
+                function_ddl,
+            ]
+            teardown = [
+                drop_function,
+                f"DROP TABLE IF EXISTS {input_table}",
+                f"DROP TABLE IF EXISTS {hidden_table}",
+            ]
+            select = f"SELECT id, {function}(g) AS hidden_count FROM {input_table}"
+            s = self.scenario(e, setup, select, teardown)
+            try:
+                plan = s.register()
+            except UnsupportedMaterializedViewError as exc:
+                print("MATVIEW_HIDDEN_DEP_AUDIT " + json.dumps({
+                    "engine": e.label,
+                    "outcome": "explicit_refusal",
+                    "reason": str(exc),
+                }, sort_keys=True))
+                continue
+
+            s.assert_exact("registration")
+            watched = sorted(s.trigger_tables())
+            _run(s.conn, f"INSERT INTO {hidden_table} VALUES (2, 7)")
+            s.commit()
+            maintained = _rows(s.conn, "SELECT * FROM m3_mv")
+            live = _rows(s.conn, "SELECT * FROM m3_live")
+            print("MATVIEW_HIDDEN_DEP_AUDIT " + json.dumps({
+                "engine": e.label,
+                "outcome": "exact" if maintained == live else "stale_hidden_dependency",
+                "watched_tables": watched,
+                "trigger_sources": list(plan.trigger_sources),
+                "after_hidden_relation_insert": {
+                    "materialized": maintained,
+                    "live": live,
+                },
+                "function_declaration": "IMMUTABLE" if e.engine == "postgres" else "DETERMINISTIC CONTAINS SQL",
+            }, sort_keys=True))
 
     def test_cte_named_like_its_base_table(self) -> None:
         """P0: the model dropped m3_a, shadowed by the CTE, from the trigger
