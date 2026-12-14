@@ -3135,6 +3135,36 @@ MUTANTS = (
         replacement="        unpinned = ()\n",
         target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_vacuum_renumbering_is_healed_by_the_next_write",
     ),
+    Mutant(
+        name="sqlite-sumpn-guard-disabled",
+        source_path="matview/maintenance/single.py",
+        original='            sumpn_guard = f" AND {pn_cond}"',
+        replacement='            sumpn_guard = ""',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_scan_order_overflow_after_cancelling_inserts_updates_and_chunks"
+        ),
+    ),
+    Mutant(
+        name="sqlite-sumpn-same-group-guard-disabled",
+        source_path="matview/maintenance/single.py",
+        original='                    sumpn_guard = f" AND {p_safe} AND {n_safe}"',
+        replacement='                    sumpn_guard = ""',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_scan_order_overflow_after_cancelling_inserts_updates_and_chunks"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-nonraising-disabled",
+        source_path="matview/maintenance/single.py",
+        original="            if item.is_distinct:\n                return self._sqlite_nonraising_distinct_sum_sql(eff)",
+        replacement='            if item.is_distinct:\n                return f"SUM(DISTINCT {eff})"',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_distinct_sum_overflow_raises_on_read_not_write"
+        ),
+    ),
 )
 
 
