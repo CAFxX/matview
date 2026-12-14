@@ -325,9 +325,9 @@ class EngineDependencyTests(unittest.TestCase):
             function = f"m3_hidden_lookup_{suffix}"
             if e.engine == "postgres":
                 function_ddl = (
-                    f"CREATE FUNCTION {function}(k integer) RETURNS integer "
-                    f"LANGUAGE sql IMMUTABLE AS $ "
-                    f"SELECT COUNT(*)::integer FROM {hidden_table} WHERE g = k $"
+                    f"CREATE FUNCTION {function}(integer) RETURNS integer "
+                    f"AS $fn$ SELECT COUNT(*)::integer FROM {hidden_table} WHERE g = $1 $fn$ "
+                    f"LANGUAGE sql IMMUTABLE"
                 )
                 drop_function = f"DROP FUNCTION IF EXISTS {function}(integer)"
             else:
