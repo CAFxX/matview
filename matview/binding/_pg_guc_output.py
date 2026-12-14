@@ -527,10 +527,30 @@ JOIN pg_catalog.pg_namespace pn ON pn.oid = pt.typnamespace
 """
 
 
+def _pg_typeof_inner_arg(node: sqlglot_exp.Expr) -> Optional[sqlglot_exp.Expr]:
+    """If ``node`` is ``pg_typeof(arg)`` (or ``pg_catalog.pg_typeof(arg)``),
+    return ``arg``; otherwise ``None``."""
+    cur = node
+    while isinstance(cur, sqlglot_exp.Paren) and cur.this is not None:
+        cur = cur.this
+    if (
+        isinstance(cur, sqlglot_exp.Dot)
+        and isinstance(cur.this, (sqlglot_exp.Identifier, sqlglot_exp.Column))
+        and cur.this.name.lower() == "pg_catalog"
+        and isinstance(cur.expression, sqlglot_exp.Expr)
+    ):
+        cur = cur.expression
+    if isinstance(cur, sqlglot_exp.Func) and "PG_TYPEOF" in _func_names_upper(cur):
+        args = _func_args(cur)
+        if len(args) == 1:
+            return args[0]
+    return None
+
+
 def _classify_pg_type_oids(
     cur: Any,
     oids: Set[int],
-) -> Tuple[Dict[int, Tuple[bool, bool, str]], Dict[int, Optional[str]]]:
+) -> Tuple[Dict[int, Tuple[bool, bool, str]], Dict[int, Optional[str]], Set[int]]:
     """Classify every OID in ``oids`` recursively using ``pg_catalog.pg_type``.
 
     Returns:
@@ -539,23 +559,32 @@ def _classify_pg_type_oids(
         domains, arrays, ranges, multiranges, and composites so container casts
         such as ``text[]``, ``varchar[]``, domains over ``text[]``, and
         composites with text/JSON fields are all classified).
+      - ``pg_catalog_root_oids``: root OIDs declared in ``pg_catalog`` (used to
+        allow ``pg_typeof(builtin_col)::text`` while still refusing
+        ``pg_typeof(user_type_col)::text`` and arbitrary ``regtype::text``).
     """
     if not oids:
-        return {}, {}
+        return {}, {}, set()
     oid_list = sorted(oids)
     cur.execute(_PG_TYPE_RECURSIVE_SQL, (oid_list,))
     leaves_by_root: Dict[int, List[Tuple[str, str, str]]] = {o: [] for o in oid_list}
+    all_rows_by_root: Dict[int, Set[str]] = {o: set() for o in oid_list}
     for root_oid, typtype, nspname, typname, typlen, typelem in cur.fetchall():
         r_oid = int(root_oid)
         tt = str(typtype)
         ns = str(nspname)
         tn = str(typname)
+        all_rows_by_root.setdefault(r_oid, set()).add(ns)
         is_container = (
             tt in ("d", "r", "m", "c")
             or (tt == "b" and int(typlen) == -1 and int(typelem) != 0)
         )
         if not is_container:
             leaves_by_root.setdefault(r_oid, []).append((tt, ns, tn))
+
+    pg_catalog_root_oids = {
+        o for o, nss in all_rows_by_root.items() if nss == {"pg_catalog"}
+    }
 
     leaf_info: Dict[int, Tuple[bool, bool, str]] = {}
     target_kind: Dict[int, Optional[str]] = {}
@@ -593,7 +622,7 @@ def _classify_pg_type_oids(
             target_kind[o] = "json"
         else:
             target_kind[o] = None
-    return leaf_info, target_kind
+    return leaf_info, target_kind, pg_catalog_root_oids
 
 
 def check_guc_output_in_transaction(
@@ -623,7 +652,7 @@ def check_guc_output_in_transaction(
 
     # Group all probe expressions by (id(enclosing_select), keep_group).
     groups: Dict[Tuple[int, bool], Tuple[sqlglot_exp.Select, List[sqlglot_exp.Expr]]] = {}
-    check_slots: List[Tuple[Optional[Tuple[Tuple[int, bool], int]], List[Tuple[Tuple[int, bool], int]]]] = []
+    check_slots: List[Tuple[Optional[Tuple[Tuple[int, bool], int]], List[Tuple[Tuple[int, bool], int, sqlglot_exp.Expr]]]] = []
     for chk in checks:
         target_slot: Optional[Tuple[Tuple[int, bool], int]] = None
         if chk.target_expr is not None:
@@ -634,7 +663,7 @@ def check_guc_output_in_transaction(
             t_idx = len(groups[t_key][1])
             groups[t_key][1].append(chk.target_expr)
             target_slot = (t_key, t_idx)
-        arg_slots: List[Tuple[Tuple[int, bool], int]] = []
+        arg_slots: List[Tuple[Tuple[int, bool], int, sqlglot_exp.Expr]] = []
         for a in chk.arg_exprs:
             a_keep = (not chk.in_where) and _contains_aggregate(a)
             a_key = (id(chk.enclosing_select), a_keep)
@@ -642,7 +671,7 @@ def check_guc_output_in_transaction(
                 groups[a_key] = (chk.enclosing_select, [])
             a_idx = len(groups[a_key][1])
             groups[a_key][1].append(a)
-            arg_slots.append((a_key, a_idx))
+            arg_slots.append((a_key, a_idx, a))
         check_slots.append((target_slot, arg_slots))
 
     group_oids: Dict[Tuple[int, bool], List[Optional[int]]] = {}
@@ -654,7 +683,7 @@ def check_guc_output_in_transaction(
             if o is not None:
                 all_oids.add(o)
 
-    leaf_info, target_kind = _classify_pg_type_oids(cur, all_oids)
+    leaf_info, target_kind, _ = _classify_pg_type_oids(cur, all_oids)
 
     for chk, (target_slot, arg_slots) in zip(checks, check_slots):
         for_json = chk.kind == "json_fn"
@@ -676,7 +705,7 @@ def check_guc_output_in_transaction(
                 continue
             for_json = tk == "json"
 
-        for a_key, a_idx in arg_slots:
+        for a_key, a_idx, arg_expr in arg_slots:
             a_oid = group_oids[a_key][a_idx]
             if a_oid is None:
                 return (
@@ -688,6 +717,16 @@ def check_guc_output_in_transaction(
                 )
             safe_text, safe_json, bad_desc = leaf_info.get(a_oid, (False, False, f"oid={a_oid}"))
             is_safe = safe_json if for_json else safe_text
+            if not is_safe and bad_desc == "regtype":
+                inner_arg = _pg_typeof_inner_arg(arg_expr)
+                if inner_arg is not None:
+                    i_keep = (not chk.in_where) and _contains_aggregate(inner_arg)
+                    i_oids = _probe_group_oids(cur, chk.enclosing_select, i_keep, [inner_arg], classify_exc)
+                    i_oid = i_oids[0] if i_oids else None
+                    if i_oid is not None:
+                        _, _, pg_cat_oids = _classify_pg_type_oids(cur, {i_oid})
+                        if i_oid in pg_cat_oids:
+                            is_safe = True
             if not is_safe:
                 fmt_kind = "JSON" if for_json else "text/XML"
                 return (
