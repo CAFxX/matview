@@ -795,18 +795,41 @@ class ExactAggregateRoutingMixin(MixinHost):
                     return (col.table.lower(), cname) in grouped_qual_cols or cname in grouped_cols
                 return cname in grouped_cols
 
+            def _walk_subquery(sub: sqlglot_exp.Expr) -> None:
+                inner_tables: Set[str] = set()
+                for inner_s in sub.find_all(sqlglot_exp.Select):
+                    fc = inner_s.args.get("from_")
+                    if isinstance(fc, sqlglot_exp.From) and isinstance(fc.this, sqlglot_exp.Table):
+                        inner_tables.add((fc.this.alias or fc.this.name or "").lower())
+                    for j in inner_s.args.get("joins") or ():
+                        if isinstance(j, sqlglot_exp.Join) and isinstance(j.this, sqlglot_exp.Table):
+                            inner_tables.add((j.this.alias or j.this.name or "").lower())
+                for sub_col in sub.find_all(sqlglot_exp.Column):
+                    if sub_col.table and sub_col.table.lower() not in inner_tables:
+                        if not _is_grouped_col(sub_col):
+                            _record(sub_col.sql(dialect="sqlite"))
+
             # Check HAVING / ORDER BY for any identifier matching a base-table column
             # (or any non-grouped column outside an aggregate).
             def _walk_post_group(node: sqlglot_exp.Expr) -> None:
                 n = _unwrap_parens(node)
                 if _is_agg(n):
                     return
+                if isinstance(n, (sqlglot_exp.Subquery, sqlglot_exp.Select)):
+                    _walk_subquery(n)
+                    return
                 if isinstance(n, sqlglot_exp.Column):
                     cname = n.name.lower()
                     if not n.table and cname in alias_to_expr:
                         # SQLite resolves an unqualified HAVING/ORDER BY identifier
                         # against base-table columns before SELECT aliases.
-                        if cname in base_cols:
+                        ae = alias_to_expr[cname]
+                        same_col = (
+                            isinstance(ae, sqlglot_exp.Column)
+                            and not ae.table
+                            and ae.name.lower() == cname
+                        )
+                        if cname in base_cols and (not same_col or not _is_grouped_col(n)):
                             _record(n.sql(dialect="sqlite"))
                         return
                     if not _is_grouped_col(n):
@@ -857,18 +880,7 @@ class ExactAggregateRoutingMixin(MixinHost):
                     _record(f"{qual}.*" if qual else "*")
                     return
                 if isinstance(n, (sqlglot_exp.Subquery, sqlglot_exp.Select)):
-                    inner_tables: Set[str] = set()
-                    for inner_s in n.find_all(sqlglot_exp.Select):
-                        fc = inner_s.args.get("from_")
-                        if isinstance(fc, sqlglot_exp.From) and isinstance(fc.this, sqlglot_exp.Table):
-                            inner_tables.add((fc.this.alias or fc.this.name or "").lower())
-                        for j in inner_s.args.get("joins") or ():
-                            if isinstance(j, sqlglot_exp.Join) and isinstance(j.this, sqlglot_exp.Table):
-                                inner_tables.add((j.this.alias or j.this.name or "").lower())
-                    for sub_col in n.find_all(sqlglot_exp.Column):
-                        if sub_col.table and sub_col.table.lower() not in inner_tables:
-                            if not _is_grouped_col(sub_col):
-                                _record(sub_col.sql(dialect="sqlite"))
+                    _walk_subquery(n)
                     return
                 if isinstance(n, sqlglot_exp.Column):
                     if isinstance(n.this, sqlglot_exp.Star):
