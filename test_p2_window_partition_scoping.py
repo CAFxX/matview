@@ -1967,14 +1967,27 @@ class TestTier2SemiJoinGroupScoping(unittest.TestCase):
                                 )
                             mv_tbl = plan.backing_table_name
                         with eng.begin() as conn:
+                            before = (
+                                conn.exec_driver_sql(
+                                    "SELECT COALESCE(n_tup_ins + n_tup_upd + n_tup_del, 0) "
+                                    "FROM pg_stat_xact_user_tables WHERE relname = %s",
+                                    (mv_tbl,),
+                                ).scalar()
+                                or 0
+                            )
                             conn.exec_driver_sql("INSERT INTO t2_sj_b VALUES (9001, 250)")
-                            writes = conn.exec_driver_sql(
-                                "SELECT COALESCE(n_tup_ins + n_tup_upd + n_tup_del, 0) "
+                            ins, upd, dels = conn.exec_driver_sql(
+                                "SELECT COALESCE(n_tup_ins, 0), COALESCE(n_tup_upd, 0), COALESCE(n_tup_del, 0) "
                                 "FROM pg_stat_xact_user_tables WHERE relname = %s",
                                 (mv_tbl,),
-                            ).scalar()
+                            ).fetchone()
+                            writes = (ins + upd + dels) - before
                             if expect_scoped:
-                                self.assertLessEqual(writes, 6, f"{vname}: expected O(1) writes, got {writes}")
+                                self.assertLessEqual(
+                                    writes,
+                                    6,
+                                    f"{vname}: expected O(1) writes, got {writes} (ins={ins}, upd={upd}, del={dels}, before={before})",
+                                )
                             mv_rows = conn.exec_driver_sql(f"SELECT * FROM {vname} ORDER BY k").fetchall()
                             live_rows = conn.exec_driver_sql(f"SELECT * FROM ({vsql}) _l ORDER BY k").fetchall()
                             self.assertEqual(mv_rows, live_rows)

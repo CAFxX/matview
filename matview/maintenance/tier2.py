@@ -1752,8 +1752,14 @@ class Tier2Mixin(MixinHost):
         kcols = [f"__mv_kset.__mv_k{i}" for i in range(n)]
         no_null = " AND ".join(f"{k} IS DISTINCT FROM NULL" for k in kcols)
         any_null = " OR ".join(f"{k} IS NOT DISTINCT FROM NULL" for k in kcols)
-        if not uses_group_buckets:
+        if len(self.view.joins) > 1:
             stmts = [self._pg_view_lock_stmt()]
+        elif base_t.lower() != self.view.base_table.lower():
+            # Subquery-table writes serialize against outer-table group buckets
+            # by locking all buckets 0..PG_GROUP_LOCK_BUCKETS in ascending
+            # order (safe even if outer and subquery keys have different SQL
+            # types), while still recomputing only the affected group(s) below.
+            stmts = [self._pg_view_lock_stmt(all_buckets=uses_group_buckets)]
         elif self._pg_group_keys_have_nondet_collation([g for g, _ in group_mv_cols]):
             # Under a nondeterministic collation, canonical key text differs for
             # equal spellings ('A' vs 'a'), whereas PostgreSQL's built-in
@@ -2120,7 +2126,6 @@ class Tier2Mixin(MixinHost):
         uses_group_buckets = (
             self.dialect == Dialect.POSTGRES
             and len(self.view.joins) <= 1
-            and len(self.view.referenced_tables) == 1
             and bool(group_mv_cols)
             and self.view.base_table.lower() not in self._tier2_subquery_tables()
         )
