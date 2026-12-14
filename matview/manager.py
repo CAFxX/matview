@@ -202,7 +202,10 @@ from .sql_frontend import (
 # 40: Maintenance triggers go on the tables the engine reports the view reads
 #     (matview.binding) and watch the columns it reports read; a view whose
 #     tables matview's own reading resolves differently is a full refresh.
-MATVIEW_GENERATOR_VERSION = "40"
+# 41: SQLite SUM overflow hardening: scan-order-safe separate positive/negative
+#     integer fold bounds (__mv_sumpos_* < 2**63 - 1, __mv_sumneg_* < 2**63 - 1)
+#     and non-raising Tier 1 SUM(DISTINCT ...) resolution.
+MATVIEW_GENERATOR_VERSION = "41"
 
 
 def _definition_digest(select_sql: str, dialect: Dialect = Dialect.SQLITE) -> str:
