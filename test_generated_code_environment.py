@@ -2396,3 +2396,105 @@ class TestSqliteScalarMinMax(unittest.TestCase):
                     self.assertEqual(_bag(got), _bag(want), (vname, got, want))
         finally:
             conn.close()
+
+
+class TestPgMixedCaseColumnsAndTables(unittest.TestCase):
+    """PostgreSQL mixed-case columns (including case-differing pairs like "val"/"Val")
+    preserve exact double-quoting in generated populate and maintenance SQL, and
+    mid-registration failures roll back cleanly leaving zero triggers behind."""
+
+    def test_pg_mixed_case_column_quoting_offline(self) -> None:
+        from matview.manager import generate_materialized_view
+
+        schema = (
+            'CREATE TABLE tab_mc (id INT PRIMARY KEY, "Grp" INT, "V" INT, "val" INT, "Val" INT);'
+        )
+        plan = generate_materialized_view(
+            schema,
+            'CREATE VIEW mv_mc AS SELECT "Grp", SUM("V") AS sv, SUM("val") AS s1, SUM("Val") AS s2 '
+            'FROM tab_mc GROUP BY "Grp";',
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertIn('SUM("V")', plan.initial_populate_sql)
+        self.assertIn('SUM(val)', plan.initial_populate_sql)
+        self.assertIn('SUM("Val")', plan.initial_populate_sql)
+        self.assertIn('GROUP BY "Grp"', plan.initial_populate_sql)
+        tr_all = "\n".join(plan.trigger_ddls)
+        self.assertIn('__mv_d."V"', tr_all)
+        self.assertIn('__mv_d."Val"', tr_all)
+        self.assertIn('__mv_d."Grp"', tr_all)
+
+    def test_pg_mixed_case_table_and_columns_and_rollback_native(self) -> None:
+        dsn = os.environ.get("POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("POSTGRES_DSN not set; skipping native PostgreSQL mixed-case test")
+
+        import uuid
+        import psycopg2
+
+        conn = psycopg2.connect(dsn)
+        schema_name = f"mv_mc_{uuid.uuid4().hex[:8]}"
+        try:
+            cur = conn.cursor()
+            cur.execute(f'CREATE SCHEMA "{schema_name}"')
+            cur.execute(f'SET search_path TO "{schema_name}"')
+            cur.execute('CREATE TABLE tab_cols (id INT PRIMARY KEY, "Grp" INT, "V" INT, "val" INT, "Val" INT)')
+            cur.execute("INSERT INTO tab_cols VALUES (1, 1, 10, 2, 20), (2, 1, 30, 4, 40)")
+            cur.execute('CREATE TABLE "TabMixed" (id INT PRIMARY KEY, k INT, "V" INT)')
+            cur.execute('INSERT INTO "TabMixed" VALUES (1, 1, 100), (2, 1, 200)')
+            conn.commit()
+
+            mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+            # 1. Incremental maintenance on mixed-case and case-differing columns ("val"/"Val").
+            mgr.register_view(
+                'CREATE VIEW mv_cols AS SELECT "Grp", SUM("V") AS sv, SUM("val") AS s1, SUM("Val") AS s2 '
+                'FROM tab_cols GROUP BY "Grp";'
+            )
+            # 2. Mixed-case table name with mixed-case column.
+            mgr.register_view('CREATE VIEW mv_tbl AS SELECT k, SUM("V") AS s FROM "TabMixed" GROUP BY k;')
+
+            cur.execute("INSERT INTO tab_cols VALUES (3, 1, 5, 1, 10), (4, 2, 7, 3, 30)")
+            cur.execute('UPDATE tab_cols SET "V" = 15, "Val" = 25 WHERE id = 1')
+            cur.execute("DELETE FROM tab_cols WHERE id = 2")
+            cur.execute('INSERT INTO "TabMixed" VALUES (3, 1, 50)')
+            conn.commit()
+
+            cur.execute("SELECT * FROM mv_cols ORDER BY 1")
+            got_cols = cur.fetchall()
+            cur.execute(
+                'SELECT "Grp", SUM("V") AS sv, SUM("val") AS s1, SUM("Val") AS s2 '
+                'FROM tab_cols GROUP BY "Grp" ORDER BY 1'
+            )
+            self.assertEqual(got_cols, cur.fetchall())
+
+            cur.execute("SELECT * FROM mv_tbl ORDER BY 1")
+            got_tbl = cur.fetchall()
+            cur.execute('SELECT k, SUM("V") AS s FROM "TabMixed" GROUP BY k ORDER BY 1')
+            self.assertEqual(got_tbl, cur.fetchall())
+
+            # 3. Mid-registration failure rolls back cleanly leaving zero triggers on the table.
+            cur.execute("CREATE TABLE tab_rb (id INT PRIMARY KEY, g INT, v INT)")
+            cur.execute("INSERT INTO tab_rb VALUES (1, 1, 10)")
+            conn.commit()
+            with self.assertRaises(Exception):
+                # Trigger an error during initial population (division by zero) after DDL/triggers run.
+                mgr.register_view("CREATE VIEW mv_rb AS SELECT g, SUM(v / 0) AS s FROM tab_rb GROUP BY g;")
+            cur.execute(
+                "SELECT tgname FROM pg_trigger t "
+                "JOIN pg_class c ON c.oid = t.tgrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE NOT t.tgisinternal AND n.nspname = %s AND c.relname = 'tab_rb'",
+                (schema_name,),
+            )
+            self.assertEqual(cur.fetchall(), [], "mid-registration failure left triggers behind on tab_rb")
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                with conn.cursor() as c:
+                    c.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                conn.commit()
+            finally:
+                conn.close()

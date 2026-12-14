@@ -1930,6 +1930,16 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="pg-mixed-case-col-unquoted-in-record-rewrite",
+        source_path="matview/dialects/base.py",
+        original="        def _quote_pg_col(name: str) -> str:\n            if self.dialect == Dialect.POSTGRES and (name != name.strip() or name != name.lower()):",
+        replacement="        def _quote_pg_col(name: str) -> str:\n            if self.dialect == Dialect.POSTGRES and (name != name.strip()):",
+        target_test=(
+            "test_generated_code_environment.TestPgMixedCaseColumnsAndTables."
+            "test_pg_mixed_case_column_quoting_offline"
+        ),
+    ),
 )
 
 
