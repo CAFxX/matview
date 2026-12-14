@@ -1320,20 +1320,25 @@ class MysqlTests(unittest.TestCase):
         self.conn.close()
 
     def test_catalog_classified_functions(self) -> None:
-        views = [
-            # One view (each MySQL registration costs several DDL commits): a
-            # stored scalar, the same function qualified by its database, and
-            # a built-in sqlglot does not model (no lookup; server type).
-            ("v_scalars", f"SELECT id, iadd(v, id) AS a, {self.database}.iadd(v, 1) AS b, CRC32(v) AS c FROM t", T1),
-        ]
-        if self.mariadb:  # MariaDB stored aggregate functions (CREATE AGGREGATE FUNCTION)
-            views += [
-                ("v_ungrouped", "SELECT isum(v) AS a FROM t", T3),
-                ("v_key_arg", "SELECT g, COUNT(*) AS n, isum(g) AS a FROM t GROUP BY g", T3),
-            ]
+        # A built-in sqlglot does not model: no lookup, server type. A stored
+        # function with a built-in's name exists: an unqualified call still
+        # resolves to the built-in (MySQL/MariaDB precedence), so the view is
+        # not a caller of it; the comparison with the live view checks it.
+        views = [("v_scalars", "SELECT id, CRC32(v) AS c FROM t", T1)]
         # ignore_limitations acknowledges MYSQL_NO_TRUNCATE_TRIGGER only.
         mgr = MaterializedViewManager(self.conn, ignore_limitations=True)
         _drive(self, "mariadb" if self.mariadb else "mysql", self.conn, mgr.register_view, views)
+        # A call of a stored function (scalar, qualified, or a MariaDB stored
+        # aggregate) is refused: the tables its body reads are not dependencies
+        # the engine lists (test_mysql_stored_function_dependencies).
+        refused = [f"SELECT id, iadd(v, id) AS a, {self.database}.iadd(v, 1) AS b FROM t"]
+        if self.mariadb:
+            refused += ["SELECT isum(v) AS a FROM t", "SELECT g, COUNT(*) AS n, isum(g) AS a FROM t GROUP BY g"]
+        for i, sql in enumerate(refused):
+            with self.subTest(sql=sql):
+                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "a stored function is called"):
+                    mgr.register_view(f"CREATE VIEW v_refused{i} AS {sql}")
+                self.conn.rollback()
         self._restricted_user()
 
     # --- session- and clock-dependent expressions --------------------------------
@@ -1734,9 +1739,9 @@ class MysqlTests(unittest.TestCase):
     def _restricted_user(self) -> None:
         """A user with only GRANT ALL ON <db>.* cannot read the server-wide
         function catalogs (MySQL performance_schema.user_defined_functions,
-        MariaDB mysql.func / mysql.proc): built-ins need no lookup, stored
-        functions in information_schema.ROUTINES (MySQL) are classified, and
-        the rest gets the exact full refresh, announced."""
+        MariaDB mysql.func / mysql.proc): built-ins need no lookup, and a
+        stored function the user's own view calls is refused by the binder
+        (from the view text, not from those catalogs)."""
         from urllib.parse import urlparse
 
         import pymysql
@@ -1756,59 +1761,35 @@ class MysqlTests(unittest.TestCase):
                                database=self.database, autocommit=False)
         try:
             mgr = MaterializedViewManager(conn, ignore_limitations=True)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                plan = mgr.register_view("CREATE VIEW r_mixed AS SELECT id, CRC32(v) AS a, iadd(v, 1) AS b FROM t")
-            # CRC32: built-in, no lookup. iadd: MySQL lists the user's own
-            # routines in information_schema.ROUTINES (scalar); MariaDB keeps
-            # them in mysql.proc, which this user cannot read, so the view gets
-            # the exact full refresh, announced, naming only IADD.
-            self.assertEqual(plan.strategy, T3 if self.mariadb else T1)
-            mine = [d for d in plan.strategy_diagnostics if d.code == "UNCLASSIFIED_FUNCTION_FULL_REFRESH"]
-            self.assertEqual(len(mine), 1 if self.mariadb else 0, plan.strategy_diagnostics)
-            if mine:
-                self.assertTrue(mine[0].message.startswith("exact result required: falling back to strategy full refresh"))
-                self.assertIn("mysql.proc", mine[0].message)
-                self.assertEqual(mine[0].expressions, ("IADD",))
-            c = conn.cursor()
-            c.execute("INSERT INTO t VALUES (100, 1, 5), (101, 2, NULL)")
-            conn.commit()
-            cases = [("r_mixed", "SELECT id, CRC32(v) AS a, iadd(v, 1) AS b FROM t")]
-            if self.mariadb:
-                # The restricted MariaDB account cannot read mysql.proc, so
-                # IADD forces the exact full-refresh path. The CTE widens a
-                # DECIMAL UNION column; MIN/SUM are modelled functions, but
-                # their result types must follow the server's resolved CTE
-                # type rather than the planner's first-arm inference.
-                numeric_sql = (
+            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "a stored function is called"):
+                mgr.register_view("CREATE VIEW r_stored AS SELECT id, CRC32(v) AS a, iadd(v, 1) AS b FROM t")
+            conn.rollback()
+            # The same shapes with the built-ins only: the server's result
+            # types (a CTE-widened DECIMAL UNION column, a DATE + INTERVAL a
+            # static inference typed as DOUBLE, COALESCE(INT, INT) as DECIMAL)
+            # are the live view's.
+            cases = {
+                "r_mixed": "SELECT id, CRC32(v) AS a, ABS(v + 1) AS b FROM t",
+                "r_numeric": (
                     "WITH u AS ("
                     "SELECT id, CAST(1 AS DECIMAL(5,0)) AS x FROM t "
                     "UNION ALL SELECT id, CAST(2 AS DECIMAL(12,0)) AS x FROM t"
-                    ") SELECT id, iadd(MAX(x), 1) AS udf, MIN(x) AS mn, SUM(x) AS total "
+                    ") SELECT id, ABS(MAX(x)) AS udf, MIN(x) AS mn, SUM(x) AS total "
                     "FROM u GROUP BY id"
-                )
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    numeric_plan = mgr.register_view(f"CREATE VIEW r_numeric AS {numeric_sql}")
-                self.assertEqual(numeric_plan.strategy, T3)
-                self.assertTrue(
-                    any(d.code == "UNCLASSIFIED_FUNCTION_FULL_REFRESH" for d in numeric_plan.strategy_diagnostics),
-                    numeric_plan.strategy_diagnostics,
-                )
-                cases.append(("r_numeric", numeric_sql))
-                # Modelled scalar expressions next to the unclassified call: the
-                # static inference typed a DATE + INTERVAL as DOUBLE (20240103.0)
-                # and COALESCE(INT, INT) as DECIMAL before the server types applied.
-                typed_sql = (
-                    "SELECT id, iadd(v, 1) AS udf, CAST('2024-01-02' AS DATE) + INTERVAL id DAY AS dd, "
+                ),
+                "r_typed": (
+                    "SELECT id, ABS(v + 1) AS udf, CAST('2024-01-02' AS DATE) + INTERVAL id DAY AS dd, "
                     "COALESCE(v, id) AS cv, v / 3 AS v3, CAST(id AS DECIMAL(9,3)) * 2 AS dx FROM t"
-                )
+                ),
+            }
+            for name, sql in cases.items():
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    typed_plan = mgr.register_view(f"CREATE VIEW r_typed AS {typed_sql}")
-                self.assertEqual(typed_plan.strategy, T3)
-                cases.append(("r_typed", typed_sql))
-            for name, sql in cases:
+                    mgr.register_view(f"CREATE VIEW {name} AS {sql}")
+            c = conn.cursor()
+            c.execute("INSERT INTO t VALUES (100, 1, 5), (101, 2, NULL)")
+            conn.commit()
+            for name, sql in cases.items():
                 mv, mv_t = _snap(c, f"SELECT * FROM {name}")
                 mv_meta = _decimal_meta(c.description)
                 live, live_t = _snap(c, sql)

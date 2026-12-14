@@ -1944,6 +1944,23 @@ MUTANTS = (
         target_test="test_binding.TupleOnlyParametersTests.test_catalog_reads_pass_tuples",
     ),
     Mutant(
+        name="mysql-stored-function-declared-no-sql-trusted-to-read-no-table",
+        source_path="matview/binding/_mysql.py",
+        original="    return (_CAVEAT_FUNCTIONS,) if functions else ()",
+        replacement="    return (_CAVEAT_FUNCTIONS,) if any(f.volatility != \"deterministic\" for f in functions) else ()",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_every_stored_function_makes_the_relations_incomplete"
+        ),
+    ),
+    Mutant(
+        name="mariadb-qualified-stored-function-call-not-listed",
+        source_path="matview/binding/_text_deps.py",
+        original="            calls.add((tokens[i - 2].text if qualified else None, name.text))",
+        replacement="            if not qualified:\n                calls.add((None, name.text))",
+        target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_lists_the_quoted_calls",
+    ),
+    Mutant(
         name="mariadb-history-read-not-flagged",
         source_path="matview/binding/_text_deps.py",
         original="    return any(tok.token_type == TokenType.FOR and nxt.text.upper() == \"SYSTEM_TIME\" for tok, nxt in zip(tokens, tokens[1:]))",

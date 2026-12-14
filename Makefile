@@ -73,6 +73,7 @@ REGRESSION_TESTS = \
 	test_sqlite_strict_sources.py \
 	test_sqlite_strict_diagnostics.py \
 	test_native_function_classification.py \
+	test_mysql_stored_function_dependencies.py \
 	test_pg_select_list_srf.py \
 	test_comparison_class.py \
 	test_group_key_collation.py \
