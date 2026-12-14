@@ -7,12 +7,12 @@ live view after each committed mutation. No production code is changed.
 from __future__ import annotations
 
 import json
-import re
 import uuid
 from pathlib import Path
 from typing import Any
 
 import sqlglot
+from sqlglot import exp
 import matview_sync as mv
 from test_engine_dependencies import ENGINES, _rows, _run
 
@@ -69,15 +69,28 @@ def _dialect(engine: str) -> str:
     return {"postgres": "postgres", "mysql": "mysql", "mariadb": "mysql", "sqlite": "sqlite"}[engine]
 
 
+def _rename_tables(sql: str, dialect: str, replacements: dict[str, str]) -> str:
+    statements = sqlglot.parse(sql, read=dialect)
+    for statement in statements:
+        if statement is None:
+            continue
+        for table in statement.find_all(exp.Table):
+            original = table.name.lower()
+            if original in replacements:
+                table.set("this", exp.to_identifier(replacements[original]))
+    return ";\n".join(
+        statement.sql(dialect=dialect)
+        for statement in statements
+        if statement is not None
+    )
+
+
 def _load_fixture(connection: Any, dialect: str, suffix: str) -> dict[str, str]:
     names = ("customers", "orders", "order_items", "employees")
     replacements = {name: f"{name}_{suffix}" for name in names}
     for statement in sqlglot.parse(SCHEMA, read=dialect):
         if statement is not None:
-            sql = statement.sql(dialect=dialect)
-            for original, replacement in replacements.items():
-                sql = re.sub(rf"\\b{original}\\b", replacement, sql, flags=re.IGNORECASE)
-            _run(connection, sql)
+            _run(connection, _rename_tables(statement.sql(dialect=dialect), dialect, replacements))
     connection.commit()
     return replacements
 
@@ -113,14 +126,11 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
             connection = engine.connect()
             suffix = uuid.uuid4().hex[:10]
             replacements = _load_fixture(connection, dialect, suffix)
-            select_sql = select_template
-            mutations = mutation_templates
-            for original, replacement in replacements.items():
-                select_sql = re.sub(rf"\\b{original}\\b", replacement, select_sql, flags=re.IGNORECASE)
-                mutations = tuple(
-                    re.sub(rf"\\b{original}\\b", replacement, statement, flags=re.IGNORECASE)
-                    for statement in mutations
-                )
+            select_sql = _rename_tables(select_template, dialect, replacements)
+            mutations = tuple(
+                _rename_tables(statement, dialect, replacements)
+                for statement in mutation_templates
+            )
             mv_name = f"audit_mv_{suffix}"
             live_name = f"audit_live_{suffix}"
             manager: Any = None
