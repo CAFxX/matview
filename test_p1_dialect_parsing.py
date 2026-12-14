@@ -10,9 +10,7 @@ from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
     Dialect,
     EngineSubdialect,
-    EngineVersion,
     MaterializedViewPlan,
-    SQLGlotTokenType,
     SQLTokenType,
     _sqlglot_dialect,
     _tokenize_sql,

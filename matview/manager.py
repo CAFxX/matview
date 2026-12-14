@@ -14,13 +14,13 @@ import sys
 import time
 import uuid
 import warnings
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
-from sqlalchemy.engine import Connection as _SAConnection, Engine as _SAEngine
+from sqlalchemy.engine import Engine as _SAEngine
 
 from .compiler import IncrementalViewCompiler
 from .native_functions import (
@@ -49,7 +49,6 @@ from .engines import (
     Dialect,
     EngineSubdialect,
     EngineVersion,
-    MaintenanceStrategy,
     PER_CODE_OPT_IN_LIMITATIONS,
     UnsupportedMaterializedViewError,
     _sqlglot_dialect,
@@ -74,7 +73,6 @@ from .sql_frontend import (
     _strip_outer_ident_quotes,
     _strip_sql_comments,
     build_alter_rename_table_sql,
-    build_create_view_sql,
     build_drop_sql,
     parse_plain_views,
     parse_sql_ast,
@@ -559,8 +557,6 @@ class MaterializedViewManager:
     the database engine with zero runtime dependency on this manager.
     """
 
-    CATALOG_TABLE = f"{DEFAULT_OBJECT_PREFIX}catalog"
-
     @staticmethod
     def _connect_database_url(
         conn_or_url: str, dialect: Optional[Dialect] = None
@@ -620,7 +616,6 @@ class MaterializedViewManager:
         self._pg_caller_search_path: Optional[str] = None
         self._pg_pinned_search_path: Optional[str] = None
         self._owned_sa_engine: Optional[_SAEngine] = None
-        self.sa_connection: Optional[_SAConnection] = None
         if isinstance(conn_or_url, str):
             self.conn, inferred_dialect = self._connect_database_url(conn_or_url, hint_d)
             self._owned_sa_engine = getattr(self.conn, "_matview_sa_engine", None)
@@ -631,7 +626,6 @@ class MaterializedViewManager:
             dbapi_conn, owned_eng, sa_conn, sa_dialect = unwrap_dbapi_connection(conn_or_url)
             self.conn = dbapi_conn
             self._owned_sa_engine = owned_eng
-            self.sa_connection = sa_conn
             self._owns_raw_conn = isinstance(conn_or_url, _SAEngine)
             if hint_d is None and sa_dialect is not None:
                 hint_d = sa_dialect

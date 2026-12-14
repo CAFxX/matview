@@ -251,7 +251,6 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
 
     def test_sum_integer_expression_types_pg_and_mysql(self) -> None:
         import re
-        from matview import EngineLimitationError
 
         pg_schema = (
             "CREATE TABLE ik (id INT PRIMARY KEY, g INT, i INT4, s INT2, b INT8, "
@@ -2003,7 +2002,6 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
     """
 
     def test_setop_and_union_all_agg_common_types_offline(self) -> None:
-        from matview import EngineLimitationError
 
         pg_schema = (
             "CREATE TABLE a (id INT PRIMARY KEY, k SMALLINT NOT NULL, x SMALLINT, d NUMERIC(6, 2), s VARCHAR(5), "
@@ -2147,7 +2145,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         self.assertRegex(pm_uagg_int.backing_table_ddl, r"\bmxx INT\b")
 
     def test_pg_catalog_aggregates_and_name_coalesce_offline(self) -> None:
-        from matview import EngineLimitationError, MaintenanceStrategy, UnsupportedMaterializedViewError, parse_view_definition
+        from matview import MaintenanceStrategy, UnsupportedMaterializedViewError, parse_view_definition
 
         pg_schema = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, f DOUBLE PRECISION, n NAME, c CHAR(4), vc VARCHAR(8), tx TEXT);"
 

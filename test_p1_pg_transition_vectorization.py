@@ -24,14 +24,12 @@ import os
 import re
 import unittest
 import uuid
-from typing import Any, List, Optional
 
 import sqlglot
 
 from matview_sync import (
     Dialect,
     MaintenanceStrategy,
-    MaterializedViewManager,
     MaterializedViewPlan,
     _split_top_level,
     generate_materialized_view,

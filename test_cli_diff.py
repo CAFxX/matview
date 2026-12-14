@@ -28,12 +28,10 @@ import io
 import json
 import os
 import sqlite3
-import sys
 import tempfile
 import unittest
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
-from typing import Dict
 
 import matview_sync as mv
 from matview.diagnostics import DiagnosedRefusal

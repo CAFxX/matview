@@ -16,21 +16,16 @@ from .. import key_collation
 from .._host import MixinHost
 from ..engines import (
     AggFunc,
-    DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineSubdialect,
-    EngineVersion,
     MaintenanceStrategy,
     UnsupportedMaterializedViewError,
-    _SIMPLE_IDENT_RE,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
-    _has_subquery_ast,
     _is_simple_column_expr,
     _is_untyped_null_expr,
     _is_word_or_ident_token,
@@ -44,14 +39,10 @@ from ..sql_frontend import (
     _unquote_ident,
     _unwrap_outer_parens,
     _unwrap_pg_catalog_agg_node,
-    build_create_view_sql,
-    build_insert_select_sql,
-    build_select_sql,
     parse_sql_ast,
     pg_collation_ref,
     pg_type_ref,
     quote_sql_identifier,
-    tokenize_sql,
 )
 from ..sql_type_text import (
     collapse_type_spacing,
@@ -68,7 +59,6 @@ from ..sql_type_text import (
     type_text_words,
     unwrap_generic_array_type,
 )
-from .templates import render_procedural_sql
 
 
 _ASCII_IDENT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")

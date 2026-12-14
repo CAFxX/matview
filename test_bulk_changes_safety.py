@@ -52,7 +52,7 @@ import time
 import unittest
 import uuid
 import warnings
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 from unittest import mock
 from urllib.parse import urlparse
 

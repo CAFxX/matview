@@ -31,7 +31,7 @@ from __future__ import annotations
 import unittest
 import warnings
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import sqlglot
 import sqlglot.tokens
@@ -40,7 +40,6 @@ from sqlglot import exp as sqlglot_exp
 
 from matview_sync import (
     Dialect,
-    EngineLimitationWarning,
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
     MaintenanceStrategy,

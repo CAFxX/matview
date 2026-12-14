@@ -6,7 +6,6 @@ from __future__ import annotations
 import re
 import sqlite3
 import unittest
-from typing import List
 
 from matview.diagnostics import DiagnosedRefusal
 from test_matview_sync import FLOAT_OPT_IN

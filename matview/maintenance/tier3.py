@@ -2,55 +2,33 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 
-import sqlglot
 from sqlglot import exp as sqlglot_exp
 
 from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import PgStatementBracket
 from ..engines import (
-    AggFunc,
     Dialect,
-    EngineSubdialect,
-    MaintenanceStrategy,
     UnsupportedMaterializedViewError,
-    _SIMPLE_IDENT_RE,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
 from ..name_binding import pg_dollar_quote
 from ..native_functions import query_has_unmodelled_call
 from ..logical_ir import (
-    ColumnDef,
     IncrementalBackfillSpec,
-    JoinSpec,
     MaterializedViewPlan,
     SelectItem,
-    TableSchema,
-    ViewIndexSpec,
     ViewSpec,
 )
 from ..sql_frontend import (
-    _contains_aggregate_call,
     _extract_set_op_branches_from_ast,
     _set_operation_arm_tree,
-    _extract_verbatim_cte_or_subquery_sql,
-    _is_simple_column_expr,
-    _parse_single_agg_expr,
     _parse_single_create_view_stmt,
-    _split_top_level,
-    _unquote_ident,
     _unwrap_outer_parens,
-    build_create_view_sql,
-    build_insert_select_sql,
-    build_select_sql,
     parse_sql_ast,
-    parse_view_ast,
-    quote_sql_identifier,
 )
 
 

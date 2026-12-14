@@ -24,9 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import io
-import sys
 import unittest
-from unittest.mock import MagicMock
 
 from packaging.version import Version
 
@@ -35,11 +33,7 @@ from matview_sync import (
     EngineSubdialect,
     EngineVersion,
     main as cli_main,
-    detect_engine_version,
     parse_engine_version,
-    _extract_packaging_and_tuple,
-    _extract_version_tuple,
-    _to_packaging_version,
 )
 
 

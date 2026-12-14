@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import json
 import re
-from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .bound_sql import BoundSQL
@@ -19,7 +18,6 @@ from .engines import (
     EngineVersion,
     MaintenanceStrategy,
     TransparencyLimitation,
-    parse_engine_version,
 )
 
 
@@ -158,7 +156,6 @@ class TableIndexDef:
     columns: Tuple[str, ...]
     unique: bool = False
     where_clause: Optional[str] = None
-    is_primary: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "columns", tuple(self.columns))

@@ -14,13 +14,12 @@ Covers all remaining P0 differential oracle contracts:
 
 from __future__ import annotations
 
-from decimal import Decimal, localcontext
+from decimal import Decimal
 import math
 import sqlite3
 import struct
 import sys
 import unittest
-from typing import Any, List, Optional, Sequence, Tuple
 
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (

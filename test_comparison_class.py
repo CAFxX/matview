@@ -39,7 +39,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
 import sqlglot.errors
-from sqlglot import exp as sqlglot_exp
 
 from matview.dialects.comparison_class import ANY_CLASS, NUMERIC_CLASSES, ComparisonClass, ComparisonClasses
 from matview.dialects.mysql import refuse_mariadb_aggregate_left_sides

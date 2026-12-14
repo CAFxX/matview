@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 import ast
-import os
 import re
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -108,15 +107,6 @@ def parse_compose_yaml(text: str) -> Dict[str, Any]:
         i += 1
 
     return root
-
-
-def load_compose(text: str) -> Dict[str, Any]:
-    """Parse docker-compose.yml using yaml.safe_load if available, or fallback to stdlib."""
-    try:
-        import yaml  # type: ignore
-        return yaml.safe_load(text)
-    except (ImportError, Exception):
-        return parse_compose_yaml(text)
 
 
 class DockerfileValidationTests(unittest.TestCase):

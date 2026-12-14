@@ -1956,7 +1956,7 @@ def test_nondeterministic_collation_edge_cases_and_offline_guard(make_env) -> No
     5. Introspection literal prefix (acmv_data), array-edge collation (ci_dom[] COLLATE "C"),
        and exact case-sensitive column identity ("Code" vs "code")."""
     import math
-    from matview import Dialect, generate_materialized_view
+    from matview import generate_materialized_view
     from matview.connectivity import _pg_introspect_nondeterministic_collations
 
     env = make_env(views=[], seed=False, schema_sql=[])

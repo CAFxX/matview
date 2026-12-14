@@ -42,8 +42,6 @@ from matview_sync import (
     UnsupportedMaterializedViewError,
     BackfillInterruptedError,
     UnsafeReplacementError,
-    DEFAULT_OBJECT_PREFIX,
-    AggFunc,
     Dialect,
     EngineLimitationError,
     EngineSubdialect,
@@ -53,14 +51,10 @@ from matview_sync import (
     EngineLimitationWarning,
     PER_CODE_OPT_IN_LIMITATIONS,
     IncrementalViewCompiler,
-    LimitationSeverity,
     MaintenanceStrategy,
     MaterializedViewManager,
     MaterializedViewPlan,
     StrictCompilationError,
-    TableSchema,
-    ViewIndexSpec,
-    ViewSpec,
     _split_top_level,
     _strip_sql_comments,
     generate_materialized_view,
@@ -72,7 +66,6 @@ from matview_sync import (
     parse_table_schema,
     parse_view_definition,
     parse_view_definitions,
-    parse_view_index_spec,
 )
 import matview_sync as _matview_sync_module
 from matview import binding
@@ -3833,80 +3826,6 @@ def _run_unified_50_view_battery(
     return views_installed, checks_run
 
 
-def run_live_postgres_tests_if_available(dsn: str) -> None:
-    """Runs comprehensive 50-view x 2-mode (full, incremental) + manager tests against a real PostgreSQL instance."""
-    conn = _open_live_postgres_connection(dsn)
-    if conn is None:
-        print("Skipping live PostgreSQL test: psycopg2/psycopg not installed.")
-        return
-    cur = conn.cursor()
-    total_views = 0
-    total_checks = 0
-    reset_sql = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
-    for inc_mode in (False, True):
-        v_cnt, c_cnt = _run_unified_50_view_battery(
-            conn, cur, Dialect.POSTGRES, inc_mode=inc_mode, label="live_pg", reset_sql=reset_sql
-        )
-        total_views += v_cnt
-        total_checks += c_cnt
-    total_checks += _run_live_manager_lifecycle_check(conn, cur, Dialect.POSTGRES)
-    conn.close()
-    print(f"LIVE PostgreSQL server test PASSED ({total_views} views installed, {total_checks} live assertions)!")
-
-
-def run_live_mysql_tests_if_available(dsn: str) -> None:
-    """Runs comprehensive 50-view x 2-mode (full, incremental) + manager tests against a real MySQL/MariaDB/Percona instance."""
-    conn, target_db = _open_live_mysql_connection(dsn)
-    if conn is None:
-        print("Skipping live MySQL test: pymysql not installed.")
-        return
-    cur = conn.cursor()
-    total_views = 0
-    total_checks = 0
-    reset_sql = (
-        f"DROP DATABASE IF EXISTS `{target_db}`; "
-        f"CREATE DATABASE `{target_db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; "
-        f"USE `{target_db}`; "
-        "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci; "
-        "SET SESSION collation_connection = @@collation_database;"
-    )
-    for inc_mode in (False, True):
-        v_cnt, c_cnt = _run_unified_50_view_battery(
-            conn, cur, Dialect.MYSQL, inc_mode=inc_mode, label="live_mysql", reset_sql=reset_sql
-        )
-        total_views += v_cnt
-        total_checks += c_cnt
-    total_checks += _run_live_manager_lifecycle_check(conn, cur, Dialect.MYSQL)
-    conn.close()
-    print(f"LIVE MySQL server test PASSED ({total_views} views installed, {total_checks} live assertions)!")
-
-
-def run_live_sqlite_compat_tests_if_available(engine_spec: str) -> None:
-    """
-    Runs comprehensive 50-view x 2-mode (full, incremental) + manager lifecycle live integration
-    tests against SQLite-compatible database engines (`apsw`, `sqlite3mc`, `sqlcipher`, `sqlean`, `libsql`).
-    """
-    eng = engine_spec.strip().lower()
-    total_views = 0
-    total_checks = 0
-    for inc_mode in (False, True):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_file = os.path.join(tmpdir, f"compat_{eng}_{int(inc_mode)}.db")
-            conn = _open_sqlite_compat_connection(eng, db_file)
-            cur = conn.cursor()
-            try:
-                v_cnt, c_cnt = _run_unified_50_view_battery(
-                    conn, cur, Dialect.SQLITE, inc_mode=inc_mode, label=f"live_{eng}"
-                )
-                total_views += v_cnt
-                total_checks += c_cnt
-                if inc_mode:
-                    total_checks += _run_live_manager_lifecycle_check(conn, cur, Dialect.SQLITE)
-            finally:
-                conn.close()
-    print(f"LIVE SQLite-compatible engine ({eng}) test PASSED ({total_views} views installed, {total_checks} live assertions)!")
-
-
 import sys
 import time
 import unittest
@@ -6269,7 +6188,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
     def test_11_independent_code_reviews_urgent_fixes(self) -> None:
         """
         Verifies all 11 urgent correctness, precision, concurrency, and robustness fixes
-        identified across the 3 independent code reviews (reviews/1.md, reviews/2.md, reviews/3.md).
+        identified across the 3 independent code reviews (docs/reviews/1.md, 2.md, 3.md).
         """
         schema = """
             CREATE TABLE rev_items (

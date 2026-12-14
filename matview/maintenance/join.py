@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -15,7 +14,6 @@ from sqlglot import TokenType as SQLGlotTokenType
 from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import (
-    EVENTS as PG_EVENTS,
     SIGN,
     PgAggregateSpec,
     PgDeltaSource,
@@ -25,10 +23,6 @@ from ..engines import (
     AggFunc,
     Dialect,
     EngineSubdialect,
-    MaintenanceStrategy,
-    UnsupportedMaterializedViewError,
-    _SIMPLE_IDENT_RE,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
 from ..logical_ir import (
@@ -38,28 +32,13 @@ from ..logical_ir import (
     MaterializedViewPlan,
     SelectItem,
     TableSchema,
-    ViewIndexSpec,
-    ViewSpec,
 )
 from ..sql_frontend import (
-    _contains_aggregate_call,
-    _extract_set_op_branches_from_ast,
-    _extract_verbatim_cte_or_subquery_sql,
-    _is_simple_column_expr,
     _is_word_or_ident_token,
-    _parse_single_agg_expr,
     _sanitize_ident,
-    _split_top_level,
     _sqlite_type_affinity,
     _tokenize_sql,
-    _unquote_ident,
-    _unwrap_outer_parens,
-    build_create_view_sql,
-    build_insert_select_sql,
-    build_select_sql,
     parse_sql_ast,
-    parse_view_ast,
-    quote_sql_identifier,
 )
 
 

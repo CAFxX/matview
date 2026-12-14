@@ -38,8 +38,6 @@ from matview.dialects import (
     render_procedural_sql,
 )
 from matview.engines import (
-    _IDENT_TOKEN_PATTERN,
-    _SIMPLE_IDENT_RE,
     _SQL_RESERVED_KEYWORDS,
     _extract_packaging_and_tuple,
     _extract_version_tuple,
@@ -57,7 +55,6 @@ from matview.manager import (
 )
 from matview.sql_frontend import (
     _FN_TO_AGG_ENUM,
-    _SQL_EXPR_FUNCTIONS,
     _ast_ident_expr,
     _ast_needs_quotes,
     _ast_table_expr,
@@ -66,7 +63,6 @@ from matview.sql_frontend import (
     _extract_created_object,
     _extract_cte_names_and_strip_with,
     _extract_set_op_branches_from_ast,
-    _extract_sqlite_raw_declared_types,
     _extract_verbatim_cte_or_subquery_sql,
     _find_top_level_token,
     _has_subquery_ast,

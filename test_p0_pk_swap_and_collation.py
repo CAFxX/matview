@@ -24,7 +24,6 @@ Finding #7: MySQL/MariaDB __mv_pk Collation Safety & Case-Insensitive Collision 
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import unittest
 from typing import List, Tuple
@@ -41,7 +40,6 @@ from matview_sync import (
 )
 from test_matview_sync import (
     TranspiledConnectionAdapter,
-    _register_sqlite_compat_udfs,
 )
 
 

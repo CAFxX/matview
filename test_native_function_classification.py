@@ -26,7 +26,6 @@ from __future__ import annotations
 import contextlib
 import os
 import random
-import re
 import sqlite3
 import struct
 import tempfile
@@ -40,7 +39,6 @@ from matview.engines import Dialect
 from matview.nondeterminism import SQLITE_KEYWORD_GUARD, first_nondeterministic_use
 from matview_sync import (
     EngineLimitationError,
-    EngineLimitationWarning,
     MaintenanceStrategy,
     MaterializedViewManager,
     UnsupportedMaterializedViewError,

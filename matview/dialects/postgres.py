@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import hashlib
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -13,34 +12,17 @@ from sqlglot import exp as sqlglot_exp
 
 from .._host import MixinHost
 from ..engines import (
-    AggFunc,
-    DEFAULT_OBJECT_PREFIX,
     Dialect,
-    EngineSubdialect,
-    EngineVersion,
-    MaintenanceStrategy,
     UnsupportedMaterializedViewError,
-    _SIMPLE_IDENT_RE,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
-from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
+from ..logical_ir import SelectItem
 from ..sql_frontend import (
-    _has_subquery_ast,
     _parse_single_agg_expr,
     _parse_single_create_view_stmt,
     _set_operation_arm_tree,
-    _split_top_level,
-    _unquote_ident,
-    _unwrap_outer_parens,
-    build_create_view_sql,
-    build_insert_select_sql,
-    build_select_sql,
     parse_sql_ast,
-    quote_sql_identifier,
-    tokenize_sql,
 )
-from .templates import render_procedural_sql
 
 _PgRelCols = Optional[List[str]]
 _PgScopeStack = List[Tuple[Dict[str, _PgRelCols], Dict[str, bool]]]

@@ -194,7 +194,6 @@ class TestSqlglotExpBuilders(unittest.TestCase):
 
 
     def test_special_char_view_names_and_extract_created_object(self) -> None:
-        import re
 
         from matview.sql_frontend import _extract_created_object
 
