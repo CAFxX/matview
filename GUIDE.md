@@ -586,6 +586,19 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   results to them). Some exact shapes are refused conservatively too (`SELECT
   DISTINCT`, `ORDER BY ... LIMIT`, a parenthesized `(VARIANCE(x))`). Cast the
   argument to `DOUBLE` to keep such shapes.
+- On PostgreSQL, a view that reads (directly, through a plain view, or as a
+  partitioned table) a table with row-level security enabled (`ALTER TABLE ..
+  ENABLE ROW LEVEL SECURITY`). The live view returns each role only the rows its
+  policies allow, while the maintenance statements re-read the base rows as the
+  writing role (the extreme recompute of `MIN`/`MAX`, group recomputes, full
+  refreshes), so no stored result equals the live view for every reader and
+  writer. The refusal names the statements that remove the cause, `ALTER TABLE
+  "schema"."t" DISABLE ROW LEVEL SECURITY` (`NO FORCE` alone does not: a writer
+  that is not the owner is still filtered). A table with only `FORCE` set (row
+  security not enabled) filters nothing and is accepted, and so is one whose
+  partition alone has row security (a view reads a partitioned table through its
+  parent). Row security enabled after registration is reported by `--check-drift`
+  as `invalid` and `--repair` refuses. Native test: `test_pg_row_level_security.py`.
 - On MariaDB, an `IN`/`ANY`/`ALL` subquery predicate whose left side is an
   aggregate or window result. The server answers these wrongly, so they are
   refused (compute the left side in a derived table and test it outside,

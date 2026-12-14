@@ -677,6 +677,7 @@ jobs:
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_pg_select_list_srf.py" \
+            --task "pytest -v -rxXs test_pg_row_level_security.py" \
             --task "python3 test_p1_pg_transition_vectorization.py" \
             --task "python3 test_p0_pk_swap_and_collation.py" \
             --task "python3 test_p2_index_intelligence.py" \

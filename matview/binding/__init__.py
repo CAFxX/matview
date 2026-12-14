@@ -95,6 +95,7 @@ class BindFailure(str, enum.Enum):
     UNSTORABLE_TYPE = "unstorable_type"  # an output column has a type no table column can have
     CLEANUP_FAILED = "cleanup_failed"  # the bind object could not be dropped
     UNSUPPORTED_READ = "unsupported_read"  # the definition reads rows that matview cannot maintain
+    ROW_LEVEL_SECURITY = "row_level_security"  # PostgreSQL: a table read has row-level security enabled
 
 
 _REMEDIES = {
@@ -123,6 +124,10 @@ _REMEDIES = {
     BindFailure.UNSUPPORTED_READ: (
         "read the table's current rows (drop the FOR SYSTEM_TIME clause); a view over its history cannot be "
         "maintained by writes to the table"
+    ),
+    BindFailure.ROW_LEVEL_SECURITY: (
+        "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above (NO FORCE ROW LEVEL SECURITY "
+        "alone is not enough: a writing role that is not the table owner is still filtered)"
     ),
 }
 

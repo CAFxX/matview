@@ -1674,6 +1674,82 @@ class TupleOnlyParametersTests(unittest.TestCase):
         self.assertEqual(resolved, (("main", "t"), None))
 
 
+class _ScriptedPostgresCursor:
+    """A PostgreSQL catalog that answers the binder's reads from a script: the
+    one dependency row it is built with (the shape of ``_DEPS_SQL``)."""
+
+    def __init__(self, dependency_rows: List[Tuple[Any, ...]]) -> None:
+        self.dependency_rows = dependency_rows
+        self.rows: List[Tuple[Any, ...]] = []
+
+    def execute(self, sql: str, params: Any = ()) -> None:
+        self.rows = []
+        if sql.startswith("SELECT version()"):
+            self.rows = [("PostgreSQL 18", "db", "1", "18.7", "owner", False)]
+        elif "regclass::oid" in sql:
+            self.rows = [(1,)]
+        elif sql.startswith("WITH RECURSIVE d("):
+            self.rows = [("k", "integer", None, False)]
+        elif "FROM pg_depend d" in sql:
+            self.rows = self.dependency_rows
+        elif "pg_get_viewdef" in sql:
+            self.rows = [(None, "SELECT k FROM public.t")]
+
+    def fetchall(self) -> List[Tuple[Any, ...]]:
+        return self.rows
+
+    def close(self) -> None:
+        pass
+
+
+class _ScriptedPostgres:
+    autocommit = True
+
+    def __init__(self, dependency_rows: List[Tuple[Any, ...]]) -> None:
+        self._cursor = _ScriptedPostgresCursor(dependency_rows)
+
+    def cursor(self) -> _ScriptedPostgresCursor:
+        return self._cursor
+
+    def rollback(self) -> None:
+        pass
+
+
+class PostgresRowSecurityBindTests(unittest.TestCase):
+    """A table the view reads with row-level security enabled (``relrowsecurity``
+    of the catalog row) is refused by the binder, naming the statement that
+    removes the cause; one without it binds. The native outcome (the view equal
+    to the live view once the statement ran) is test_pg_row_level_security.py."""
+
+    @staticmethod
+    def _bind(relkind: str, row_security: bool) -> Any:
+        from matview.binding import _postgres
+
+        dependency = (True, 7, 0, "s", "t", relkind, None, None, None, None, None, False, False, row_security)
+        session = RegistrationSession(
+            engine="postgres", server_version="18.7", identity=("PostgreSQL 18", "db", "1"), settings=(),
+            default_schema="public", temp_relations=frozenset(),
+        )
+        return _postgres.bind(cast(Any, _ScriptedPostgres([dependency])), session, "SELECT k FROM t")
+
+    def test_a_table_with_row_security_is_refused_with_the_statement_that_removes_it(self) -> None:
+        for relkind in ("r", "p"):
+            with self.subTest(relkind=relkind):
+                bound = self._bind(relkind, True)
+                self.assertIsInstance(bound, CannotBind)
+                refused = cast(CannotBind, bound)
+                self.assertEqual(refused.reason, BindFailure.ROW_LEVEL_SECURITY)
+                self.assertIn('ALTER TABLE "s"."t" DISABLE ROW LEVEL SECURITY', refused.detail)
+                self.assertIn("DISABLE ROW LEVEL SECURITY", refused.remedy)
+
+    def test_a_table_without_row_security_binds(self) -> None:
+        for relkind in ("r", "p"):
+            with self.subTest(relkind=relkind):
+                bound = self._bind(relkind, False)
+                self.assertIsInstance(bound, BoundView, bound)
+                self.assertEqual(cast(BoundView, bound).base_tables, frozenset({("s", "t")}))
+
+
 class ShadowComparisonTests(unittest.TestCase):
     def test_shadow_comparison_with_the_python_model(self) -> None:
         report: Dict[str, Any] = {}
