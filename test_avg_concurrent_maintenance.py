@@ -705,6 +705,23 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
         )
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_join.initial_populate_sqls))
 
+        # Multi-column Tier 2 JOIN falls back to correlated EXISTS and still locks
+        p_t2_join_mc = self._compile(
+            join_ddl,
+            "CREATE VIEW v_t2j_mc AS SELECT a.grp, a.id, GROUP_CONCAT(b.amt ORDER BY b.id) AS gc "
+            "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp, a.id;",
+            dialect=Dialect.MYSQL,
+        )
+        trgs_t2_join_mc = "\n".join(p_t2_join_mc.trigger_ddls)
+        self.assertRegex(
+            trgs_t2_join_mc,
+            r"DELETE FROM __matview_store_v_t2j_mc WHERE EXISTS \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT NEW\.[^;]*LOCK IN SHARE MODE\s*\);",
+        )
+        self.assertRegex(
+            trgs_t2_join_mc,
+            r"DELETE FROM __matview_store_v_t2j_mc WHERE EXISTS \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT OLD\.[^;]*LOCK IN SHARE MODE\s*\);",
+        )
+
         # JOIN with EXISTS subquery in ON clause: writes to its table are maintained,
         # and the inner EXISTS subquery is locked too
         p_join_on_subq = self._compile(

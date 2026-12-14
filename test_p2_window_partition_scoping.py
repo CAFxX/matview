@@ -1117,7 +1117,7 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
         )
         for label, view in shapes:
             with self.subTest(shape=label):
-                steps_by_n: Dict[int, int] = {}
+                steps_by_n: dict[int, int] = {}
                 for n_rows in (200, 1000):
                     conn = sqlite3.connect(":memory:")
                     ms.MaterializedViewManager.configure_sqlite_connection(conn)
