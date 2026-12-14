@@ -262,9 +262,9 @@ differential with a much larger surface. **Recommend restructure**, the strangle
 strategies, with a targeted refactor of their inputs only. Revisit an algebraic IR after M5, once key-scoped
 recompute has replaced the tier-2 emitters and the remaining codegen surface is measured.
 
-## 6. Owner decisions (with recommendations)
+## Decided by the maintainer 2026-12-14. 6. Owner decisions (with recommendations)
 
-1. **Offline generation for PostgreSQL/MySQL/MariaDB** (`matview generate --schema`, `generate_materialized_view(schema_text)`,
+1. **DECIDED: shadow engine (a); refusal with the remedy (b) when no shadow is given; (c) rejected.** **Offline generation for PostgreSQL/MySQL/MariaDB** (`matview generate --schema`, `generate_materialized_view(schema_text)`,
    replicas/hot standbys that cannot bind). Options:
    - (a) A **shadow engine**. `--bind-db <dsn>` is a scratch server of the target version that the user provides;
      `--shadow docker` has matview start `<engine>:<version>` with a memory limit, apply the schema DDL, bind, and
@@ -276,15 +276,15 @@ recompute has replaced the tier-2 emitters and the remaining codegen surface is 
    **Recommend (a), with (b) as the behaviour when no shadow is given** (refusal with that remedy). Reject (c): it
    keeps two sources of truth and blocks M7. SQLite offline needs nothing, because the in-process library is the
    engine (version recorded). Docker becomes an optional dependency of the CLI only.
-2. **Persist the bound form in matview's catalog** (canonical text, outputs, dependencies, settings, version) at
+2. **DECIDED: yes.** **Persist the bound form in matview's catalog** (canonical text, outputs, dependencies, settings, version) at
    registration. Drift, repair and `diff` would compare against it and re-bind only on a primary when needed. This
    resolves the M2 review findings (one bind per view per drift check; a transient bind failure reported as
    `invalid`) and lets a replica answer `diff`. **Recommend yes.** The project is unreleased, so the catalog schema
    just changes.
-3. **The oracle when a read of the live view differs from the bare query** (MySQL ROLLUP keys: BIGINT in the view,
+3. **DECIDED: the oracle is a read of the live view.** **The oracle when a read of the live view differs from the bare query** (MySQL ROLLUP keys: BIGINT in the view,
    INT in the query; open in M2 review). **Recommend: a read of the live view.** The user's object is a view, and the
    bound form is the view's. AGENTS.md should be amended to say so.
-4. **Confirm that the canonical text inherits engine semantics that differ from the text as written in another
+4. **DECIDED: confirmed; the canonical text keeps the engine's own semantics, with session settings frozen at registration.** **Confirm that the canonical text inherits engine semantics that differ from the text as written in another
    engine.** For example, MariaDB drops a `/*!80000 */` body and MySQL executes it, and the MySQL charset
    introducers of the registering session are frozen into the definition. **Recommend confirm.** This is the same
    policy as the decided "session settings frozen at registration", applied to the text.
