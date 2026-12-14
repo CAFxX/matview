@@ -293,7 +293,7 @@ def tested_sqlite_version() -> Series:
     """The newest SQLite library this environment loads: CPython's and, when installed, APSW's."""
     versions = [sqlite3.sqlite_version]
     try:
-        import apsw  # type: ignore[import-not-found]
+        import apsw  # pyright: ignore[reportMissingImports]  # optional driver, absent from the typing gate
 
         versions.append(apsw.sqlite_lib_version())
     except ImportError:
