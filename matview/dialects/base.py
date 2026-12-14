@@ -126,6 +126,11 @@ def _mysql_int_shape(type_text: str, names: FrozenSet[str]) -> Optional[Tuple[st
         return None
     return shape[0], "UNSIGNED" in shape[1], "ZEROFILL" in shape[1]
 
+# MySQL release series whose GROUP BY / DISTINCT integer-key result types were
+# measured natively (test_native_result_types.py); any other series is typed as
+# a plain projection, which the engine does not do for a group key.
+_MYSQL_GROUP_KEY_TYPE_MEASURED = ((8, 4), (9, 7), (26, 10))
+
 _MYSQL_CHAR_TYPE_HEADS = frozenset({
     ("VARCHAR",), ("CHAR",), ("CHARACTER", "VARYING"), ("CHARACTER",), ("NVARCHAR",), ("NCHAR",),
 })
@@ -3108,10 +3113,11 @@ class DialectBaseMixin(MixinHost):
         """MySQL's result type of an integer expression used as a GROUP BY or
         SELECT DISTINCT key.
 
-        MySQL 8.4/9.7 types an integer expression as BIGINT in a plain
-        projection, but the same expression as a GROUP BY / SELECT DISTINCT key
-        is INT [UNSIGNED] when its display length is below 10 characters (the
-        temporary-table field rule) and BIGINT [UNSIGNED] otherwise; arithmetic
+        MySQL 8.4, 9.7 and 26.10 (``_MYSQL_GROUP_KEY_TYPE_MEASURED``) type an
+        integer expression as BIGINT in a plain projection, but the same
+        expression as a GROUP BY / SELECT DISTINCT key is INT [UNSIGNED] when
+        its display length is below 10 characters (the temporary-table field
+        rule) and BIGINT [UNSIGNED] otherwise; arithmetic
         with a NULL literal yields DOUBLE; and conditional functions mixing
         signed values with 64-bit unsigned expressions promote to DECIMAL. The
         group key is matched by AST against the GROUP BY list (also through a
@@ -3126,7 +3132,7 @@ class DialectBaseMixin(MixinHost):
         if (
             self.dialect != Dialect.MYSQL
             or self.subdialect == EngineSubdialect.MARIADB
-            or tuple(self.engine_version.version[:2]) not in ((8, 4), (9, 7))
+            or tuple(self.engine_version.version[:2]) not in _MYSQL_GROUP_KEY_TYPE_MEASURED
             or not (self.view.group_by_cols or self.view.has_top_level_distinct)
         ):
             return None
