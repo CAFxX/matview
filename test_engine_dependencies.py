@@ -808,7 +808,27 @@ class PostgresDependencyTests(unittest.TestCase):
         _run(s.conn, "ALTER TABLE m3_p ATTACH PARTITION m3_p2x FOR VALUES IN (2)")
         s.commit()
         assert s.manager is not None
-        self.assertNotEqual(s.manager.check_schema_drift()["m3_mv"], "ok")
+        drift = s.manager.check_schema_drift()["m3_mv"]
+        self.assertNotEqual(drift, "ok")
+        pre_repair_mv = _rows(s.conn, "SELECT * FROM m3_mv")
+        pre_repair_live = _rows(s.conn, "SELECT * FROM m3_live")
+        self.assertNotEqual(pre_repair_mv, pre_repair_live)
+        cur = s.conn.cursor()
+        cur.execute("SELECT version()")
+        engine_version = str(cur.fetchone()[0])
+        cur.execute("EXPLAIN (FORMAT JSON) SELECT * FROM m3_live")
+        explain = cur.fetchall()
+        cur.close()
+        print("MATVIEW_PARTITION_ATTACH_AUDIT " + json.dumps({
+            "engine_version": engine_version,
+            "outcome": "stale_after_attach_before_repair",
+            "drift": drift,
+            "trigger_sources_before_attach": list(s.plan.trigger_sources),
+            "trigger_ddls_before_attach": list(s.plan.trigger_ddls),
+            "pre_repair_materialized": pre_repair_mv,
+            "pre_repair_live": pre_repair_live,
+            "live_view_explain": explain,
+        }, sort_keys=True, default=str))
         s.commit()
         s.manager.repair_view("m3_mv")
         s.commit()
