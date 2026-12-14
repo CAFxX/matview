@@ -767,7 +767,7 @@ class Tier2Mixin(MixinHost):
         group_mv_cols: List[Tuple[str, str]],
         lhs_table_alias: Optional[str],
         record_prefixes: Sequence[str],
-    ) -> Optional[Tuple[str, str]]:
+    ) -> Optional[Tuple[str, str, str]]:
         """Build sargable uncorrelated ``(non_null_in_pred, null_exists_pred)``
         for a single-column Tier 2 join group/partition key on SQLite/MySQL/MariaDB.
 
@@ -905,7 +905,7 @@ class Tier2Mixin(MixinHost):
             non_null_pred = f"{lhs_e} IN (\n        {union_sql}\n    )"
         null_cond = null_arms[0] if len(null_arms) == 1 else "(" + " OR ".join(null_arms) + ")"
         null_pred = f"{lhs_e} IS NULL AND {null_cond}"
-        return non_null_pred, null_pred
+        return non_null_pred, null_pred, union_sql
 
     def _build_tier2_triggers_for_table(
         self,
@@ -949,32 +949,47 @@ class Tier2Mixin(MixinHost):
             sarg_mv_del = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, mv_table, ("OLD",))
             sarg_mv_upd = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, mv_table, ("OLD", "NEW"))
             if sarg_mv_ins and sarg_mv_del and sarg_mv_upd:
+                q_mv_k = f"{mv_table}.{self._q(group_mv_cols[0][1])}"
+
                 def _sarg_stmts(
-                    mv_pair: Tuple[str, str],
+                    mv_triple: Tuple[str, str, str],
                     rec_pfxs: Sequence[str],
                 ) -> List[str]:
-                    mv_in = self._mysql_apply_locking_read(mv_pair[0])
-                    mv_null = self._mysql_apply_locking_read(mv_pair[1])
+                    mv_null = self._mysql_apply_locking_read(mv_triple[1])
+                    if self.dialect == Dialect.MYSQL:
+                        # Multi-table DELETE ... INNER JOIN (derived) uses the store's
+                        # key index on MariaDB 10.11 as well as 11.8+/MySQL 8.4+
+                        # (MariaDB 10.11 does not semi-join single-table DELETE ... IN).
+                        del_keys = self._mysql_apply_locking_read(mv_triple[2])
+                        del_non_null = (
+                            f"DELETE {mv_table} FROM {mv_table}\n"
+                            f"    INNER JOIN (\n"
+                            f"        {del_keys}\n"
+                            f"    ) AS __mv_keys ON {q_mv_k} = __mv_keys.__mv_k;"
+                        )
+                    else:
+                        mv_in = self._mysql_apply_locking_read(mv_triple[0])
+                        del_non_null = f"DELETE FROM {mv_table} WHERE {mv_in};"
                     stmts = [
-                        f"DELETE FROM {mv_table} WHERE {mv_in};",
+                        del_non_null,
                         f"DELETE FROM {mv_table} WHERE {mv_null};",
                     ]
                     if can_push_down:
-                        inner_pair = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, None, rec_pfxs)
-                        assert inner_pair is not None
+                        inner_triple = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, None, rec_pfxs)
+                        assert inner_triple is not None
                         q_in = self._mysql_apply_locking_read(
-                            self._inject_where_into_source_query(source_query_sql, inner_pair[0])
+                            self._inject_where_into_source_query(source_query_sql, inner_triple[0])
                         )
                         q_null = self._mysql_apply_locking_read(
-                            self._inject_where_into_source_query(source_query_sql, inner_pair[1])
+                            self._inject_where_into_source_query(source_query_sql, inner_triple[1])
                         )
                         stmts.append(f"INSERT INTO {mv_table} ({cols_csv})\n    {q_in};")
                         stmts.append(f"INSERT INTO {mv_table} ({cols_csv})\n    {q_null};")
                     else:
-                        src_pair = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, "__mv_src", rec_pfxs)
-                        assert src_pair is not None
-                        src_in = self._mysql_apply_locking_read(src_pair[0])
-                        src_null = self._mysql_apply_locking_read(src_pair[1])
+                        src_triple = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, "__mv_src", rec_pfxs)
+                        assert src_triple is not None
+                        src_in = self._mysql_apply_locking_read(src_triple[0])
+                        src_null = self._mysql_apply_locking_read(src_triple[1])
                         stmts.append(
                             f"INSERT INTO {mv_table} ({cols_csv})\n"
                             f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"

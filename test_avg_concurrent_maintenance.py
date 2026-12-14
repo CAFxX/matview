@@ -697,11 +697,11 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
         trgs_t2_join = "\n".join(p_t2_join.trigger_ddls)
         self.assertRegex(
             trgs_t2_join,
-            r"DELETE FROM __matview_store_v_t2j WHERE __matview_store_v_t2j\.grp IN \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT NEW\.[^;]*LOCK IN SHARE MODE[^;]*\);",
+            r"DELETE __matview_store_v_t2j FROM __matview_store_v_t2j\s+INNER JOIN \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT NEW\.[^;]*LOCK IN SHARE MODE[^;]*;",
         )
         self.assertRegex(
             trgs_t2_join,
-            r"DELETE FROM __matview_store_v_t2j WHERE __matview_store_v_t2j\.grp IN \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT OLD\.[^;]*LOCK IN SHARE MODE[^;]*\);",
+            r"DELETE __matview_store_v_t2j FROM __matview_store_v_t2j\s+INNER JOIN \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT OLD\.[^;]*LOCK IN SHARE MODE[^;]*;",
         )
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_join.initial_populate_sqls))
 
