@@ -1340,7 +1340,21 @@ FOR EACH ROW
 BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
-        EXISTS (
+        __matview_store_customer_totals.customer_id IN (
+            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    NEW.id AS id,
+                    NEW.customer_id AS customer_id,
+                    NEW.amount AS amount
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NOT NULL
+        );
+    DELETE FROM __matview_store_customer_totals
+    WHERE
+        __matview_store_customer_totals.customer_id IS NULL
+        AND EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -1349,7 +1363,7 @@ BEGIN
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
+            WHERE (__mv_j_0.id) IS NULL
         );
     INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
     SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
@@ -1357,7 +1371,27 @@ BEGIN
     LEFT JOIN orders AS o ON o.customer_id = c.id
     WHERE
         (
-            EXISTS (
+            (c.id) IN (
+                SELECT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL
+            )
+        )
+    GROUP BY c.id;
+    INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+    FROM customers AS c
+    LEFT JOIN orders AS o ON o.customer_id = c.id
+    WHERE
+        (
+            (c.id) IS NULL
+            AND EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
                 INNER JOIN (
@@ -1366,7 +1400,7 @@ BEGIN
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE (c.id) IS (__mv_j_0.id)
+                WHERE (__mv_j_0.id) IS NULL
             )
         )
     GROUP BY c.id;

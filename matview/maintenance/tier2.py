@@ -761,6 +761,152 @@ class Tier2Mixin(MixinHost):
             return occurrence_preds[0]
         return "(" + " OR ".join(f"({p})" for p in occurrence_preds) + ")"
 
+    def _tier2_sargable_single_key_preds(
+        self,
+        base_t: str,
+        group_mv_cols: List[Tuple[str, str]],
+        lhs_table_alias: Optional[str],
+        record_prefixes: Sequence[str],
+    ) -> Optional[Tuple[str, str]]:
+        """Build sargable uncorrelated ``(non_null_in_pred, null_exists_pred)``
+        for a single-column Tier 2 join group/partition key on SQLite/MySQL/MariaDB.
+
+        Splitting the non-NULL ``IN (SELECT ...)`` predicate from the NULL
+        ``lhs IS NULL AND EXISTS (...)`` predicate avoids both correlated
+        ``EXISTS`` full scans and ``OR``-across-``IN``-and-``IS NULL`` index
+        defeats, turning O(store + table) per-row trigger scans into O(1)
+        index lookups on SQLite, MySQL, and MariaDB.
+        """
+        if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL):
+            return None
+        if len(group_mv_cols) != 1 or len(self.view.joins) <= 1:
+            return None
+        if base_t.lower() in self._tier2_subquery_tables():
+            return None
+        matching_joins = [
+            (idx, j)
+            for idx, j in enumerate(self.view.joins)
+            if j.table_name.lower() == base_t.lower()
+        ]
+        if len(matching_joins) != 1:
+            return None
+        (
+            join_quals,
+            unqual_col_to_join,
+            schemas_by_idx,
+            nullable_join_indices,
+            has_fk_cascade,
+            has_natural_join,
+        ) = self._tier2_join_graph_info()
+        if has_fk_cascade or has_natural_join:
+            return None
+
+        target_idx, _target_join = matching_joins[0]
+        g_expr, mv_col = group_mv_cols[0]
+        # Only rewrite the join-lookup case; direct-owned keys already compare
+        # directly against OLD/NEW without a join subquery.
+        if (
+            self._tier2_ast_rewrite_single_join(
+                g_expr, target_idx, record_prefixes[0], join_quals, unqual_col_to_join, schemas_by_idx
+            )
+            is not None
+        ):
+            return None
+
+        nullified_indices = self._tier2_nullified_join_indices(
+            target_idx, nullable_join_indices, join_quals, unqual_col_to_join, schemas_by_idx
+        )
+        if nullified_indices is None:
+            return None
+
+        raw_tables, outer_aliases = self._tier2_raw_join_metadata()
+        if lhs_table_alias:
+            lhs_e = f"{lhs_table_alias}.{self._q(mv_col)}"
+        else:
+            qual_g = self._tier2_ast_qualify_outer(
+                g_expr, join_quals, unqual_col_to_join, schemas_by_idx, outer_aliases
+            )
+            if qual_g is None:
+                return None
+            lhs_e = f"({qual_g})"
+
+        ts_target = self._schemas_lower[base_t.lower()]
+        alias_by_idx = {idx: f"__mv_j_{idx}" for idx in range(len(self.view.joins))}
+        remapped_g = self._tier2_ast_remap_and_nullify(
+            g_expr, alias_by_idx, set(), join_quals, unqual_col_to_join, schemas_by_idx
+        )
+        if remapped_g is None:
+            return None
+        unmatched_g: Optional[str] = None
+        if nullified_indices:
+            unmatched_g = self._tier2_ast_remap_and_nullify(
+                g_expr, alias_by_idx, nullified_indices, join_quals, unqual_col_to_join, schemas_by_idx
+            )
+            if unmatched_g is None:
+                return None
+
+        non_null_arms: List[str] = []
+        null_arms: List[str] = []
+        for rec_pfx in record_prefixes:
+            inline_row_table = self._trigger_row_derived_table(ts_target, rec_pfx, alias_by_idx[target_idx])
+            from_join_sql = self._tier2_build_inner_from_sql(
+                target_idx,
+                inline_row_table,
+                alias_by_idx,
+                raw_tables,
+                join_quals,
+                unqual_col_to_join,
+                schemas_by_idx,
+            )
+            if from_join_sql is None:
+                return None
+            # On SQLite, backing-table key columns have BLOB (no) affinity;
+            # wrapping the subquery projection in COALESCE(expr, NULL) strips
+            # source-column affinity so SQLite uses the backing table's index
+            # on `store.k IN (SELECT ...)` instead of falling back to SCAN store.
+            proj_g = (
+                f"COALESCE(({remapped_g}), NULL)"
+                if self.dialect == Dialect.SQLITE and lhs_table_alias is not None
+                else f"({remapped_g})"
+            )
+            # On MySQL/MariaDB, DISTINCT in the single-arm derived table prevents
+            # derived_merge from collapsing the key set back into an outer table scan.
+            dist_kw = "DISTINCT " if self.dialect == Dialect.MYSQL and len(record_prefixes) == 1 else ""
+            non_null_arms.append(
+                f"SELECT {dist_kw}{proj_g} AS __mv_k FROM {from_join_sql} WHERE ({remapped_g}) IS NOT NULL"
+            )
+            null_arms.append(
+                f"EXISTS (SELECT 1 FROM {from_join_sql} WHERE ({remapped_g}) IS NULL)"
+            )
+            if unmatched_g is not None and unmatched_g != remapped_g:
+                if unmatched_g.strip().upper() != "NULL":
+                    proj_u = (
+                        f"COALESCE(({unmatched_g}), NULL)"
+                        if self.dialect == Dialect.SQLITE and lhs_table_alias is not None
+                        else f"({unmatched_g})"
+                    )
+                    non_null_arms.append(
+                        f"SELECT {proj_u} AS __mv_k FROM {from_join_sql} WHERE ({unmatched_g}) IS NOT NULL"
+                    )
+                null_arms.append(
+                    f"EXISTS (SELECT 1 FROM {from_join_sql} WHERE ({unmatched_g}) IS NULL)"
+                )
+
+        union_sql = "\n        UNION\n        ".join(non_null_arms)
+        if self.dialect == Dialect.MYSQL:
+            non_null_pred = (
+                f"{lhs_e} IN (\n"
+                f"        SELECT __mv_k FROM (\n"
+                f"        {union_sql}\n"
+                f"        ) AS __mv_keys\n"
+                f"    )"
+            )
+        else:
+            non_null_pred = f"{lhs_e} IN (\n        {union_sql}\n    )"
+        null_cond = null_arms[0] if len(null_arms) == 1 else "(" + " OR ".join(null_arms) + ")"
+        null_pred = f"{lhs_e} IS NULL AND {null_cond}"
+        return non_null_pred, null_pred
+
     def _build_tier2_triggers_for_table(
         self,
         view_name: str,
@@ -799,71 +945,117 @@ class Tier2Mixin(MixinHost):
         ]
 
         if pred_mv_old and pred_mv_new:
-            pred_inner_old = pred_inner_new = None
-            if can_push_down:
-                pred_inner_old = self._group_scope_predicate_for_table(
-                    base_t, group_mv_cols, None, "OLD"
-                )
-                pred_inner_new = self._group_scope_predicate_for_table(
-                    base_t, group_mv_cols, None, "NEW"
-                )
-                # Only MariaDB may decline the pushdown (see the cache note in the predicate builder); on every
-                # other engine a push-down-capable shape always has its predicates.
-                assert (pred_inner_old and pred_inner_new) or self.subdialect == EngineSubdialect.MARIADB, (
-                    f"no group-scope pushdown predicate for table {base_t!r}"
-                )
-            if pred_inner_old and pred_inner_new:
-                q_ins = self._mysql_apply_locking_read(
-                    self._inject_where_into_source_query(source_query_sql, pred_inner_new)
-                )
-                q_del = self._mysql_apply_locking_read(
-                    self._inject_where_into_source_query(source_query_sql, pred_inner_old)
-                )
-                q_upd = self._mysql_apply_locking_read(
-                    self._inject_where_into_source_query(
-                        source_query_sql, f"({pred_inner_old}) OR ({pred_inner_new})"
-                    )
-                )
-                ins_stmts = [
-                    f"DELETE FROM {mv_table} WHERE {pred_mv_new};",
-                    f"INSERT INTO {mv_table} ({cols_csv})\n    {q_ins};",
-                ]
-                del_stmts = [
-                    f"DELETE FROM {mv_table} WHERE {pred_mv_old};",
-                    f"INSERT INTO {mv_table} ({cols_csv})\n    {q_del};",
-                ]
-                upd_coalesced_stmts = [
-                    f"DELETE FROM {mv_table} WHERE ({pred_mv_old}) OR ({pred_mv_new});",
-                    f"INSERT INTO {mv_table} ({cols_csv})\n    {q_upd};",
-                ]
+            sarg_mv_ins = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, mv_table, ("NEW",))
+            sarg_mv_del = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, mv_table, ("OLD",))
+            sarg_mv_upd = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, mv_table, ("OLD", "NEW"))
+            if sarg_mv_ins and sarg_mv_del and sarg_mv_upd:
+                def _sarg_stmts(
+                    mv_pair: Tuple[str, str],
+                    rec_pfxs: Sequence[str],
+                ) -> List[str]:
+                    mv_in = self._mysql_apply_locking_read(mv_pair[0])
+                    mv_null = self._mysql_apply_locking_read(mv_pair[1])
+                    stmts = [
+                        f"DELETE FROM {mv_table} WHERE {mv_in};",
+                        f"DELETE FROM {mv_table} WHERE {mv_null};",
+                    ]
+                    if can_push_down:
+                        inner_pair = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, None, rec_pfxs)
+                        assert inner_pair is not None
+                        q_in = self._mysql_apply_locking_read(
+                            self._inject_where_into_source_query(source_query_sql, inner_pair[0])
+                        )
+                        q_null = self._mysql_apply_locking_read(
+                            self._inject_where_into_source_query(source_query_sql, inner_pair[1])
+                        )
+                        stmts.append(f"INSERT INTO {mv_table} ({cols_csv})\n    {q_in};")
+                        stmts.append(f"INSERT INTO {mv_table} ({cols_csv})\n    {q_null};")
+                    else:
+                        src_pair = self._tier2_sargable_single_key_preds(base_t, group_mv_cols, "__mv_src", rec_pfxs)
+                        assert src_pair is not None
+                        src_in = self._mysql_apply_locking_read(src_pair[0])
+                        src_null = self._mysql_apply_locking_read(src_pair[1])
+                        stmts.append(
+                            f"INSERT INTO {mv_table} ({cols_csv})\n"
+                            f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
+                            f"    WHERE {src_in};"
+                        )
+                        stmts.append(
+                            f"INSERT INTO {mv_table} ({cols_csv})\n"
+                            f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
+                            f"    WHERE {src_null};"
+                        )
+                    return stmts
+
+                ins_stmts = _sarg_stmts(sarg_mv_ins, ("NEW",))
+                del_stmts = _sarg_stmts(sarg_mv_del, ("OLD",))
+                upd_coalesced_stmts = _sarg_stmts(sarg_mv_upd, ("OLD", "NEW"))
             else:
-                pred_src_old = self._group_scope_predicate_for_table(
-                    base_t, group_mv_cols, "__mv_src", "OLD"
-                )
-                pred_src_new = self._group_scope_predicate_for_table(
-                    base_t, group_mv_cols, "__mv_src", "NEW"
-                )
-                assert pred_src_old and pred_src_new
-                pred_src_old = self._mysql_apply_locking_read(pred_src_old)
-                pred_src_new = self._mysql_apply_locking_read(pred_src_new)
-                ins_stmts = [
-                    f"DELETE FROM {mv_table} WHERE {pred_mv_new};",
-                    f"INSERT INTO {mv_table} ({cols_csv})\n"
-                    f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
-                    f"    WHERE {pred_src_new};",
-                ]
-                del_stmts = [
-                    f"DELETE FROM {mv_table} WHERE {pred_mv_old};",
-                    f"INSERT INTO {mv_table} ({cols_csv})\n"
-                    f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
-                    f"    WHERE {pred_src_old};",
-                ]
-                upd_coalesced_stmts = [
-                    f"DELETE FROM {mv_table} WHERE ({pred_mv_old}) OR ({pred_mv_new});",
-                    f"INSERT INTO {mv_table} ({cols_csv})\n"
-                    f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
-                    f"    WHERE ({pred_src_old}) OR ({pred_src_new});",
-                ]
+                pred_inner_old = pred_inner_new = None
+                if can_push_down:
+                    pred_inner_old = self._group_scope_predicate_for_table(
+                        base_t, group_mv_cols, None, "OLD"
+                    )
+                    pred_inner_new = self._group_scope_predicate_for_table(
+                        base_t, group_mv_cols, None, "NEW"
+                    )
+                    # Only MariaDB may decline the pushdown (see the cache note in the predicate builder); on every
+                    # other engine a push-down-capable shape always has its predicates.
+                    assert (pred_inner_old and pred_inner_new) or self.subdialect == EngineSubdialect.MARIADB, (
+                        f"no group-scope pushdown predicate for table {base_t!r}"
+                    )
+                if pred_inner_old and pred_inner_new:
+                    q_ins = self._mysql_apply_locking_read(
+                        self._inject_where_into_source_query(source_query_sql, pred_inner_new)
+                    )
+                    q_del = self._mysql_apply_locking_read(
+                        self._inject_where_into_source_query(source_query_sql, pred_inner_old)
+                    )
+                    q_upd = self._mysql_apply_locking_read(
+                        self._inject_where_into_source_query(
+                            source_query_sql, f"({pred_inner_old}) OR ({pred_inner_new})"
+                        )
+                    )
+                    ins_stmts = [
+                        f"DELETE FROM {mv_table} WHERE {pred_mv_new};",
+                        f"INSERT INTO {mv_table} ({cols_csv})\n    {q_ins};",
+                    ]
+                    del_stmts = [
+                        f"DELETE FROM {mv_table} WHERE {pred_mv_old};",
+                        f"INSERT INTO {mv_table} ({cols_csv})\n    {q_del};",
+                    ]
+                    upd_coalesced_stmts = [
+                        f"DELETE FROM {mv_table} WHERE ({pred_mv_old}) OR ({pred_mv_new});",
+                        f"INSERT INTO {mv_table} ({cols_csv})\n    {q_upd};",
+                    ]
+                else:
+                    pred_src_old = self._group_scope_predicate_for_table(
+                        base_t, group_mv_cols, "__mv_src", "OLD"
+                    )
+                    pred_src_new = self._group_scope_predicate_for_table(
+                        base_t, group_mv_cols, "__mv_src", "NEW"
+                    )
+                    assert pred_src_old and pred_src_new
+                    pred_src_old = self._mysql_apply_locking_read(pred_src_old)
+                    pred_src_new = self._mysql_apply_locking_read(pred_src_new)
+                    ins_stmts = [
+                        f"DELETE FROM {mv_table} WHERE {pred_mv_new};",
+                        f"INSERT INTO {mv_table} ({cols_csv})\n"
+                        f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
+                        f"    WHERE {pred_src_new};",
+                    ]
+                    del_stmts = [
+                        f"DELETE FROM {mv_table} WHERE {pred_mv_old};",
+                        f"INSERT INTO {mv_table} ({cols_csv})\n"
+                        f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
+                        f"    WHERE {pred_src_old};",
+                    ]
+                    upd_coalesced_stmts = [
+                        f"DELETE FROM {mv_table} WHERE ({pred_mv_old}) OR ({pred_mv_new});",
+                        f"INSERT INTO {mv_table} ({cols_csv})\n"
+                        f"    SELECT {src_cols_csv} FROM (\n{src_q_trig}\n    ) AS __mv_src{pg_alias_list}\n"
+                        f"    WHERE ({pred_src_old}) OR ({pred_src_new});",
+                    ]
             upd_old_stmts = []
             upd_new_stmts = upd_coalesced_stmts
         else:
