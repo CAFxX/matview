@@ -7,6 +7,8 @@ live view after each committed mutation. No production code is changed.
 from __future__ import annotations
 
 import json
+import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -67,11 +69,17 @@ def _dialect(engine: str) -> str:
     return {"postgres": "postgres", "mysql": "mysql", "mariadb": "mysql", "sqlite": "sqlite"}[engine]
 
 
-def _load_fixture(connection: Any, dialect: str) -> None:
+def _load_fixture(connection: Any, dialect: str, suffix: str) -> dict[str, str]:
+    names = ("customers", "orders", "order_items", "employees")
+    replacements = {name: f"{name}_{suffix}" for name in names}
     for statement in sqlglot.parse(SCHEMA, read=dialect):
         if statement is not None:
-            _run(connection, statement.sql(dialect=dialect))
+            sql = statement.sql(dialect=dialect)
+            for original, replacement in replacements.items():
+                sql = re.sub(rf"\\b{original}\\b", replacement, sql, flags=re.IGNORECASE)
+            _run(connection, sql)
     connection.commit()
+    return replacements
 
 
 def _explain_sql(engine: str, query: str) -> str:
@@ -101,24 +109,35 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
     evidence: list[dict[str, Any]] = []
     for engine in ENGINES:
         dialect = _dialect(engine.engine)
-        for case_id, select_sql, mutations in WORKLOADS:
+        for case_id, select_template, mutation_templates in WORKLOADS:
             connection = engine.connect()
+            suffix = uuid.uuid4().hex[:10]
+            replacements = _load_fixture(connection, dialect, suffix)
+            select_sql = select_template
+            mutations = mutation_templates
+            for original, replacement in replacements.items():
+                select_sql = re.sub(rf"\\b{original}\\b", replacement, select_sql, flags=re.IGNORECASE)
+                mutations = tuple(
+                    re.sub(rf"\\b{original}\\b", replacement, statement, flags=re.IGNORECASE)
+                    for statement in mutations
+                )
+            mv_name = f"audit_mv_{suffix}"
+            live_name = f"audit_live_{suffix}"
             manager: Any = None
             try:
-                _load_fixture(connection, dialect)
                 manager = mv.MaterializedViewManager(connection)
                 plan = manager.register_view(
-                    f"CREATE VIEW audit_mv AS {select_sql}",
+                    f"CREATE VIEW {mv_name} AS {select_sql}",
                     accept_limitations=engine.accept,
                 )
-                _run(connection, f"CREATE VIEW audit_live AS {select_sql}")
+                _run(connection, f"CREATE VIEW {live_name} AS {select_sql}")
                 connection.commit()
 
                 def assert_exact(transition: str) -> None:
                     maintained, maintained_types = _result(
-                        connection, "SELECT * FROM audit_mv"
+                        connection, f"SELECT * FROM {mv_name}"
                     )
-                    live, live_types = _result(connection, "SELECT * FROM audit_live")
+                    live, live_types = _result(connection, f"SELECT * FROM {live_name}")
                     assert (maintained, maintained_types) == (live, live_types), (
                         engine.label,
                         case_id,
@@ -155,7 +174,7 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
                 live_explain = _rows(connection, _explain_sql(engine.engine, select_sql))
                 reader_explain = _rows(
                     connection,
-                    _explain_sql(engine.engine, "SELECT * FROM audit_mv"),
+                    _explain_sql(engine.engine, f"SELECT * FROM {mv_name}"),
                 )
                 evidence.append(
                     {
@@ -167,9 +186,6 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
                         "reader_view_explain": reader_explain,
                     }
                 )
-                _run(connection, "DROP VIEW audit_live")
-                manager.drop_view("audit_mv")
-                connection.commit()
             finally:
                 if engine.server:
                     connection.rollback()
