@@ -1199,6 +1199,14 @@ def _transpile_mysql_expr_to_sqlite(sql: str, pk_cols: Sequence[str] = ("__mv_pk
         )
     # Replace `VALUES(col)` with `excluded.col`
     s = re.sub(r"\bVALUES\s*\(\s*([A-Za-z0-9_]+)\s*\)", r"excluded.\1", s, flags=re.IGNORECASE)
+    # Translate MySQL multi-table `DELETE tbl FROM tbl INNER JOIN (<subq>) AS __mv_keys ON tbl.col = __mv_keys.__mv_k;`
+    # into SQLite `DELETE FROM tbl WHERE tbl.col IN (SELECT __mv_k FROM (<subq>));`.
+    s = re.sub(
+        r"\bDELETE\s+([^\s;]+)\s+FROM\s+\1\s+INNER\s+JOIN\s+\((.*?)\)\s+AS\s+__mv_keys\s+ON\s+([^;]+?)\s*=\s*__mv_keys\.__mv_k\s*;",
+        r"DELETE FROM \1 WHERE \3 IN (SELECT __mv_k FROM (\2));",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     return s
 
 
