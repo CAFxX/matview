@@ -1930,6 +1930,16 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="pg-overlong-ident-refusal-disabled",
+        source_path="matview/sql_frontend.py",
+        original="        if nbytes > _PG_NAMEDATALEN_MAX_BYTES:",
+        replacement="        if False and nbytes > _PG_NAMEDATALEN_MAX_BYTES:",
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierRefusalOffline."
+            "test_pg_overlong_identifiers_refused_and_63_byte_boundary_accepted"
+        ),
+    ),
 )
 
 
