@@ -82,6 +82,20 @@ def _explain_sql(engine: str, query: str) -> str:
     return "EXPLAIN FORMAT=JSON " + query
 
 
+def _result(connection: Any, query: str) -> tuple[list[str], tuple[tuple[str, str], ...]]:
+    cursor = connection.cursor()
+    try:
+        cursor.execute(query)
+        rows = sorted(repr(tuple(row)) for row in cursor.fetchall())
+        description = tuple(
+            (str(column[0]), repr(column[1]))
+            for column in (cursor.description or ())
+        )
+        return rows, description
+    finally:
+        cursor.close()
+
+
 def test_native_plan_capture_and_exact_mutation_oracle() -> None:
     assert ENGINES, "at least SQLite must be available"
     evidence: list[dict[str, Any]] = []
@@ -101,14 +115,18 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
                 connection.commit()
 
                 def assert_exact(transition: str) -> None:
-                    maintained = _rows(connection, "SELECT * FROM audit_mv")
-                    live = _rows(connection, "SELECT * FROM audit_live")
-                    assert maintained == live, (
+                    maintained, maintained_types = _result(
+                        connection, "SELECT * FROM audit_mv"
+                    )
+                    live, live_types = _result(connection, "SELECT * FROM audit_live")
+                    assert (maintained, maintained_types) == (live, live_types), (
                         engine.label,
                         case_id,
                         transition,
                         maintained,
                         live,
+                        maintained_types,
+                        live_types,
                     )
 
                 assert_exact("initial_population")
