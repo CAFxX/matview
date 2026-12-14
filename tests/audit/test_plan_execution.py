@@ -86,7 +86,7 @@ def _rename_tables(sql: str, dialect: str, replacements: dict[str, str]) -> str:
 
 
 def _load_fixture(connection: Any, dialect: str, suffix: str) -> dict[str, str]:
-    names = ("customers", "orders", "order_items", "employees")
+    names = ("customers", "products", "orders", "order_items", "payments", "refunds", "employees", "product_tags")
     replacements = {name: f"{name}_{suffix}" for name in names}
     for statement in sqlglot.parse(SCHEMA, read=dialect):
         if statement is not None:
