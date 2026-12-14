@@ -196,6 +196,8 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
     if isinstance(outputs, CannotBind):
         return outputs
     deps = _dependencies(cur, oid)
+    if deps.row_security:
+        return CannotBind(BindFailure.ROW_LEVEL_SECURITY, _row_security_detail(deps.row_security))
     # Under an empty search_path the text qualifies every relation (and any
     # function or operator outside pg_catalog).
     canonical = str(_rows(cur, "SELECT set_config('search_path', '', true), pg_get_viewdef(%s::oid, false)",
@@ -221,6 +223,26 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
         functions=deps.functions,
         settings=session.settings,
         caveats=deps.caveats,
+    )
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _row_security_detail(relations: Tuple[RelationRef, ...]) -> str:
+    """Why a view over tables with row-level security enabled is refused, with
+    the statement per table that removes the cause. Only the table's own flag
+    counts: a view reads a partitioned table through its parent, whose
+    policies apply, never through the partitions' own policies."""
+    statements = "; ".join(f"ALTER TABLE {_quote(r.schema)}.{_quote(r.name)} DISABLE ROW LEVEL SECURITY"
+                           for r in relations)
+    return (
+        "the definition reads "
+        + ", ".join(f"{_quote(r.schema)}.{_quote(r.name)}" for r in relations)
+        + " with row-level security enabled: the live view returns each role only the rows its policies allow, "
+        "while the maintenance statements re-read the base rows as the writing role, so no stored result equals "
+        f"the live view for every reader and writer; statements: {statements}"
     )
 
 
@@ -273,7 +295,8 @@ _DEPS_SQL = (
     "SELECT d.refclassid = 'pg_class'::regclass, d.refobjid, d.refobjsubid, n.nspname, c.relname, c.relkind, "
     "a.attname, pn.nspname, p.proname, p.provolatile, p.proretset, "
     "position(':varattno 0 ' IN r.ev_action::text) > 0, "
-    "c.relkind <> 'p' AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid) "
+    "c.relkind <> 'p' AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid), "
+    "c.relrowsecurity "
     "FROM pg_depend d JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
     "LEFT JOIN pg_class c ON d.refclassid = 'pg_class'::regclass AND c.oid = d.refobjid "
     "LEFT JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -290,6 +313,7 @@ _DEPS_SQL = (
 @dataclass(frozen=True)
 class _Dependencies:
     relations: Tuple[RelationRef, ...]
+    row_security: Tuple[RelationRef, ...]
     reads: Tuple[ColumnRead, ...]
     functions: Tuple[FunctionRef, ...]
     relations_complete: bool
@@ -303,6 +327,7 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
     column it reads): PostgreSQL records which of the nested view's output
     columns are used, not which base columns feed them."""
     relations: Set[RelationRef] = set()
+    row_security: Set[RelationRef] = set()
     reads: Set[ColumnRead] = set()
     functions: Set[FunctionRef] = set()
     # Why the relations (True) or only their columns (False) are incomplete.
@@ -316,7 +341,7 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
             gaps[_CAVEAT_DEPTH] = True
             continue
         by_relation: Dict[int, Tuple[RelationRef, Set[Optional[str]]]] = {}
-        for is_rel, ref, sub, nsp, rel, kind, att, fnsp, fname, fvol, fset, whole_row, children in _rows(
+        for is_rel, ref, sub, nsp, rel, kind, att, fnsp, fname, fvol, fset, whole_row, children, rls in _rows(
             cur, _DEPS_SQL, (oid, oid)
         ):
             if whole_row:
@@ -333,6 +358,8 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
             if children:
                 gaps[_CAVEAT_INHERITANCE] = True
             relation = RelationRef(schema=str(nsp), name=str(rel), kind=_RELKIND[str(kind)])
+            if rls:
+                row_security.add(relation)
             entry = by_relation.setdefault(int(ref), (relation, set()))
             entry[1].add(None if int(sub) == 0 or att is None else str(att))
         for ref, (relation, columns) in by_relation.items():
@@ -350,6 +377,7 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
     relations |= _partitions(cur, partitioned)
     return _Dependencies(
         relations=tuple(sorted(relations)),
+        row_security=tuple(sorted(row_security)),
         reads=tuple(sorted(reads, key=_read_key)),
         functions=tuple(sorted(functions, key=lambda f: (f.schema or "", f.name))),
         relations_complete=not any(gaps.values()),

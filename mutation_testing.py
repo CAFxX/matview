@@ -1950,6 +1950,33 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="postgres-row-security-table-not-collected",
+        source_path="matview/binding/_postgres.py",
+        original="            if rls:\n                row_security.add(relation)",
+        replacement="            if False:\n                row_security.add(relation)",
+        target_test=(
+            "test_binding.PostgresRowSecurityBindTests."
+            "test_a_table_with_row_security_is_refused_with_the_statement_that_removes_it"
+        ),
+    ),
+    Mutant(
+        name="postgres-row-security-refusal-dropped",
+        source_path="matview/binding/_postgres.py",
+        original="    if deps.row_security:\n        return CannotBind(",
+        replacement="    if False:\n        return CannotBind(",
+        target_test=(
+            "test_binding.PostgresRowSecurityBindTests."
+            "test_a_table_with_row_security_is_refused_with_the_statement_that_removes_it"
+        ),
+    ),
+    Mutant(
+        name="postgres-row-security-table-always-collected",
+        source_path="matview/binding/_postgres.py",
+        original="            if rls:\n                row_security.add(relation)",
+        replacement="            if True:\n                row_security.add(relation)",
+        target_test="test_binding.PostgresRowSecurityBindTests.test_a_table_without_row_security_binds",
+    ),
 )
 
 
