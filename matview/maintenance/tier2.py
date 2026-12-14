@@ -594,6 +594,15 @@ class Tier2Mixin(MixinHost):
                     eff_join_type = "LEFT JOIN" if target_idx == 0 else "RIGHT JOIN"
                 elif idx == target_idx and j.on_condition and "RIGHT" not in jt_up and "FULL" not in jt_up:
                     eff_join_type = "INNER JOIN"
+                elif idx > target_idx and j.on_condition and "RIGHT" in jt_up:
+                    # A change in a table to the left of a RIGHT JOIN cannot affect
+                    # unmatched right-side rows; join INNER so only matching right-side
+                    # rows (and their nullified group keys if applicable) are scoped.
+                    eff_join_type = "INNER JOIN"
+                elif idx > target_idx and j.on_condition and "FULL" in jt_up:
+                    # Similarly, a change to the left of a FULL JOIN cannot affect
+                    # unmatched right-side rows; keep only left-side delta rows and matches.
+                    eff_join_type = "LEFT JOIN"
                 else:
                     eff_join_type = j.join_type
                 join_parts.append(f"{eff_join_type} {tbl_expr}{on_sql}")
@@ -1305,6 +1314,50 @@ class Tier2Mixin(MixinHost):
                 items[i] = f"{item}\nAS {self._q(name)}"
         return f"{sql[: select.end + 1]} " + "\n, ".join(items) + f"\n{sql[end.start :]}"
 
+    def _sqlite_rewrite_right_join_to_left(self, source_query_sql: str) -> str:
+        """On SQLite, rewrite a 2-table ``a RIGHT JOIN b ON ...`` recompute query
+        to the equivalent ``b LEFT JOIN a ON ...`` so SQLite can push the
+        group-key ``WHERE`` filter into ``b``'s index (SQLite does not push
+        outer-query predicates into the right side of a ``RIGHT JOIN``)."""
+        if (
+            self.dialect != Dialect.SQLITE
+            or len(self.view.joins) != 2
+            or "RIGHT" not in self.view.joins[1].join_type.upper()
+        ):
+            return source_query_sql
+        try:
+            ast = parse_sql_ast(source_query_sql, dialect=Dialect.SQLITE)
+        except (sqlglot.errors.SqlglotError, ValueError):
+            return source_query_sql
+        if not isinstance(ast, sqlglot_exp.Select):
+            return source_query_sql
+        # Never reorder FROM/JOIN when an outer projection contains `*` / `t.*`.
+        if any(
+            isinstance(e, sqlglot_exp.Star)
+            or (isinstance(e, sqlglot_exp.Column) and isinstance(e.this, sqlglot_exp.Star))
+            for e in ast.expressions
+        ):
+            return source_query_sql
+        from_node = ast.args.get("from_")
+        joins = ast.args.get("joins") or []
+        if not isinstance(from_node, sqlglot_exp.From) or from_node.this is None or len(joins) != 1:
+            return source_query_sql
+        j = joins[0]
+        if (
+            not isinstance(j, sqlglot_exp.Join)
+            or (j.args.get("side") or "").upper() != "RIGHT"
+            or j.this is None
+            or j.args.get("on") is None
+            or j.args.get("using")
+        ):
+            return source_query_sql
+        left_rel = from_node.this.copy()
+        right_rel = j.this.copy()
+        from_node.set("this", right_rel)
+        j.set("this", left_rel)
+        j.set("side", "LEFT")
+        return ast.sql(dialect="sqlite")
+
     def _compile_tier2_group_scoped(self) -> MaterializedViewPlan:
         if self.dialect == Dialect.MYSQL and any(
             "FULL" in j.join_type.upper() for j in self.view.joins
@@ -1543,6 +1596,7 @@ class Tier2Mixin(MixinHost):
             )
 
         pg_is_pg = self.dialect == Dialect.POSTGRES
+        trigger_source_sql = self._sqlite_rewrite_right_join_to_left(source_query_sql)
         for ref_idx, ref_table in enumerate(self.view.referenced_tables):
             src_bit: Optional[int] = None
             bracket_override: Optional[PgStatementBracket] = None
@@ -1557,7 +1611,7 @@ class Tier2Mixin(MixinHost):
                 base_t=ref_table,
                 target_cols=target_cols,
                 group_mv_cols=group_mv_cols,
-                source_query_sql=source_query_sql,
+                source_query_sql=trigger_source_sql,
                 group_col_types=col_types_by_lower,
                 uses_group_buckets=uses_group_buckets,
                 pg_bracket_source_bit=src_bit,

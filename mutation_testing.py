@@ -1930,6 +1930,26 @@ MUTANTS = (
         replacement="    return False",
         target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
     ),
+    Mutant(
+        name="tier2-right-join-delta-not-inner",
+        source_path="matview/maintenance/tier2.py",
+        original='                elif idx > target_idx and j.on_condition and "RIGHT" in jt_up:',
+        replacement="                elif False:",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_right_join_writes_stay_o1_and_exact"
+        ),
+    ),
+    Mutant(
+        name="sqlite-right-join-recompute-not-flipped",
+        source_path="matview/maintenance/tier2.py",
+        original='        j.set("side", "LEFT")',
+        replacement='        j.set("side", "RIGHT")',
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_right_join_writes_stay_o1_and_exact"
+        ),
+    ),
 )
 
 
