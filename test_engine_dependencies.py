@@ -562,6 +562,29 @@ class EngineDependencyTests(unittest.TestCase):
                     "DELETE FROM m3_sv WHERE id = 2",
                 )
 
+    def test_text_reading_lists_the_quoted_calls(self) -> None:
+        """MariaDB's canonical text quotes the name of a stored function and
+        no built-in's, qualified or not, wherever the call stands."""
+        from matview.binding import _text_deps
+
+        text = ("select `p`.`f`(`t`.`g`) AS `a`,abs(`t`.`g`) AS `b`,`h`(1) + count(0) AS `c` from `p`.`t` "
+                "where `t`.`g` in (1,2) and `p`.`k`(`t`.`g`) > 0")
+        self.assertEqual(_text_deps.quoted_calls(text, "mysql"), {("p", "f"), (None, "h"), ("p", "k")})
+        self.assertEqual(_text_deps.quoted_calls("select abs(`t`.`g`) AS `a` from `t`", "mysql"), set())
+
+    def test_every_stored_function_makes_the_relations_incomplete(self) -> None:
+        """Whatever the function's volatility (the catalog's DETERMINISTIC or
+        none): a declaration says nothing about the tables its body reads."""
+        from matview.binding import _mysql
+
+        self.assertEqual(_mysql._function_gaps(()), ())
+        for volatility in (None, "deterministic", "volatile"):
+            with self.subTest(volatility=volatility):
+                gaps = _mysql._function_gaps((binding.FunctionRef(schema="p", name="f", volatility=volatility,
+                                                                  returns_set=False),))
+                self.assertEqual(gaps, (_mysql._CAVEAT_FUNCTIONS,))
+                self.assertIn(_mysql._CAVEAT_FUNCTIONS, _mysql.REMEDIES)
+
     def test_text_reading_flags_history_reads(self) -> None:
         """MariaDB canonical text of a read of a system-versioned table's history (it prints
         ``TIMESTAMP TIMESTAMP'...'``, which sqlglot cannot parse: tokens decide)."""

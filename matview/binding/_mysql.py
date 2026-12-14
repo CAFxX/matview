@@ -57,12 +57,15 @@ _TIMEOUT_ERRORS = {1205, 1213, 3024, 1969}
 _SESSION_ERRORS = {1352}
 
 _CLIENT_MULTI_STATEMENTS = 1 << 16
-_CAVEAT_FUNCTIONS = "a stored function that may read tables is called: relations its body reads are not listed"
+_CAVEAT_FUNCTIONS = (
+    "a stored function is called: the tables its body reads are not listed, and its declared SQL data access "
+    "(NO SQL, CONTAINS SQL) proves nothing about them"
+)
 _CAVEAT_UNRESOLVED = "the canonical text names relations that could not all be resolved"
 REMEDIES = {
     _CAVEAT_FUNCTIONS: (
-        "declare the function NO SQL or CONTAINS SQL if its body reads no table, or read the tables in the view "
-        "itself (a join or subquery) instead of in the function"
+        "inline the function body into the view, or read the tables in the view itself (a join or subquery) "
+        "instead of in the function, so that the view names every table it reads"
     ),
     _CAVEAT_UNRESOLVED: "grant SHOW VIEW and SELECT on the relations the view reads",
 }
@@ -396,7 +399,7 @@ def _read_back(
     views = [(schema, view_name)] + [(r.schema, r.name) for r in relations if r.kind == "view"]
     functions = quoted if session.engine == "mariadb" else _functions(cur, session, views)
     gaps = ((() if walk_complete else (_CAVEAT_UNRESOLVED,))
-            + ((_CAVEAT_FUNCTIONS,) if _may_read_tables(cur, functions) else ()))
+            + _function_gaps(functions))
     relations_complete = not gaps
     caveats = leftovers + gaps
     if session.temp_relations is None:
@@ -515,20 +518,15 @@ def _walk(
             relations_complete, complete, tuple(sorted(calls, key=lambda f: (f.schema or "", f.name))))
 
 
-def _may_read_tables(cur: Any, functions: Tuple[FunctionRef, ...]) -> bool:
-    """Whether any of ``functions`` may read a table by its declared SQL data
-    access; a function information_schema.ROUTINES does not list (a loadable
-    function, or one invisible to the role) may."""
-    if not functions:
-        return False
-    keys = sorted({((f.schema or "").lower(), f.name.lower()) for f in functions})
-    match = " OR ".join("(LOWER(ROUTINE_SCHEMA) = %s AND LOWER(ROUTINE_NAME) = %s)" for _ in keys)
-    declared = {
-        (_text(s).lower(), _text(n).lower()): _text(a).upper()
-        for s, n, a in _rows(cur, "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, SQL_DATA_ACCESS FROM information_schema.ROUTINES "
-                                  f"WHERE ROUTINE_TYPE = 'FUNCTION' AND ({match})", tuple(v for k in keys for v in k))
-    }
-    return any(declared.get(k) not in ("NO SQL", "CONTAINS SQL") for k in keys)
+def _function_gaps(functions: Tuple[FunctionRef, ...]) -> Tuple[str, ...]:
+    """The caveat of every called stored function. The declared SQL data
+    access (NO SQL, CONTAINS SQL, READS SQL DATA, MODIFIES SQL DATA) and
+    DETERMINISTIC are advisory: the server does not stop a function declared
+    NO SQL from reading a table, so no declaration shows that the body reads
+    none, and a function that reads no table cannot be told from one that
+    does. Nothing watches a table the view text does not name, so every
+    stored function makes the relations incomplete."""
+    return (_CAVEAT_FUNCTIONS,) if functions else ()
 
 
 def _functions(cur: Any, session: RegistrationSession, views: List[Tuple[str, str]]) -> Tuple[FunctionRef, ...]:

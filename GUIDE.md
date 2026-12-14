@@ -146,8 +146,10 @@ follow).
   announced as `DEPENDENCY_MISMATCH_FULL_REFRESH`; give every CTE and derived
   table a name no table has to keep incremental maintenance. A view the
   engine cannot fully account for (a PostgreSQL inheritance child, a
-  PostgreSQL function that is not `IMMUTABLE` or a MySQL/MariaDB stored
-  function that may read tables, relations it cannot resolve) is refused with
+  PostgreSQL function that is not `IMMUTABLE`, any call of a MySQL/MariaDB
+  stored function (its `NO SQL` or `CONTAINS SQL` declaration does not stop its
+  body from reading a table the view never names; inline the body or join the
+  table in the view), relations it cannot resolve) is refused with
   a remedy, as is a SQLite view that reads the registering connection's
   temporary objects. `check_schema_drift` reports a view whose triggers no
   longer cover those tables (an attached partition, say) as `triggers_missing`

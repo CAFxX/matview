@@ -1084,20 +1084,26 @@ class MySQLHygieneTests(unittest.TestCase):
             h.release(c)
 
     def test_a_stored_function_marks_the_dependencies_incomplete(self) -> None:
+        """Any stored function, whatever its declared SQL data access (an
+        advisory declaration: the server enforces none of them for reads)."""
         h = self.h
         c = h.caller()
-        fn, view = f"m1f_{uuid.uuid4().hex[:8]}", f"m1fv_{uuid.uuid4().hex[:8]}"
         try:
-            h.run(c, f"CREATE FUNCTION {fn}() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM m1_ta)")
-            h.run(c, f"CREATE VIEW {view} AS SELECT {fn}() AS n")
-            for select in (f"SELECT id, {fn}() AS n FROM m1_tb", f"SELECT n FROM {view}"):
-                with self.subTest(select=select):
-                    b = _bind(h, select)
-                    assert isinstance(b, BoundView), b
-                    self.assertEqual((b.relations_complete, b.column_reads_complete), (False, False), b)
+            for characteristics in ("NO SQL", "CONTAINS SQL", "READS SQL DATA", "MODIFIES SQL DATA"):
+                for determinism in ("DETERMINISTIC", "NOT DETERMINISTIC"):
+                    fn, view = f"m1f_{uuid.uuid4().hex[:8]}", f"m1fv_{uuid.uuid4().hex[:8]}"
+                    h.run(c, f"CREATE FUNCTION {fn}() RETURNS INT {determinism} {characteristics} "
+                             "RETURN (SELECT COUNT(*) FROM m1_ta)")
+                    h.run(c, f"CREATE VIEW {view} AS SELECT {fn}() AS n")
+                    for select in (f"SELECT id, {fn}() AS n FROM m1_tb", f"SELECT n FROM {view}"):
+                        with self.subTest(select=select, characteristics=characteristics, determinism=determinism):
+                            b = _bind(h, select)
+                            assert isinstance(b, BoundView), b
+                            self.assertEqual((b.relations_complete, b.column_reads_complete), (False, False), b)
+                            self.assertTrue(any("a stored function is called" in cv for cv in b.caveats), b.caveats)
+                    h.run(c, f"DROP VIEW IF EXISTS {view}")
+                    h.run(c, f"DROP FUNCTION IF EXISTS {fn}")
         finally:
-            h.run(c, f"DROP VIEW IF EXISTS {view}")
-            h.run(c, f"DROP FUNCTION IF EXISTS {fn}")
             h.release(c)
 
     def test_user_without_create_view_cannot_bind(self) -> None:
