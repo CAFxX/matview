@@ -2005,15 +2005,6 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="sqlite-determinism-ignores-application-functions-shadowing-built-ins",
-        source_path="matview/native_functions.py",
-        original='    if arity is None:\n        return [r for r in rows if str(r[0]).upper() == name]\n',
-        replacement='    if arity is None:\n        return [r for r in rows if str(r[0]).upper() == name and int(r[1]) == 1]\n',
-        target_test=(
-            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_an_application_function_shadowing_a_built_in_is_judged_by_its_own_flag"
-        ),
-    ),
-    Mutant(
         name="sqlite-determinism-prefers-built-ins-over-application-functions",
         source_path="matview/native_functions.py",
         original="    if user:\n        cands = user\n    exact = [r for r in cands if int(r[4]) == arity]",
@@ -2024,21 +2015,49 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-determinism-operator-calls-ignored",
+        source_path="matview/native_functions.py",
+        original='    sqlglot_exp.Glob: "GLOB",\n',
+        replacement='',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_operators_that_call_an_application_function_are_judged_by_its_flag"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-calls-by-sqlglot-name",
+        source_path="matview/native_functions.py",
+        original='FUNCTION_PARSERS.items() if k == "CAST"}',
+        replacement='FUNCTION_PARSERS.items()}',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_call_is_resolved_by_the_name_and_count_as_written"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-generate-materialized-view-unchecked",
+        source_path="matview/manager.py",
+        original='        view_spec = with_sqlite_nondeterministic_calls(schema_sql_or_dict, view_spec)\n',
+        replacement='        pass\n',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_generate_materialized_view_with_a_connection_refuses_too"
+        ),
+    ),
+    Mutant(
         name="sqlite-determinism-trusts-calls-without-a-function-list",
         source_path="matview/native_functions.py",
-        original='    if problem:\n        if all(arity is not None',
-        replacement='    if problem:\n        return ()\n        if all(arity is not None',
+        original='    if problem:\n        raise UnsupportedMaterializedViewError(',
+        replacement='    if problem:\n        return ()\n        raise UnsupportedMaterializedViewError(',
         target_test=(
             "test_native_function_classification.SqliteWithoutFunctionListTests.test_a_view_with_a_call_is_refused_with_the_remedy"
         ),
     ),
     Mutant(
         name="sqlite-nondeterministic-calls-not-recorded",
-        source_path="matview/manager.py",
-        original='        return replace(spec, nondeterministic_calls=found) if found else spec',
-        replacement='        return spec',
+        source_path="matview/native_functions.py",
+        original='    return replace(spec, nondeterministic_calls=found) if found else spec',
+        replacement='    return spec',
         target_test=(
-            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_function_not_registered_deterministic_is_refused_in_every_position"
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
+            "test_a_function_not_registered_deterministic_is_refused_in_every_position"
         ),
     ),
     Mutant(

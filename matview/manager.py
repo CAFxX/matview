@@ -29,7 +29,7 @@ from .native_functions import (
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     overridden_modelled_functions,
-    sqlite_nondeterministic_calls,
+    with_sqlite_nondeterministic_calls,
     set_returning_functions,
     unclassified_calls,
 )
@@ -2886,7 +2886,7 @@ class MaterializedViewManager:
             enforce_pg_function_volatility(self.conn, spec)
             spec = self._with_catalog_set_returning(spec)
         if self.dialect == Dialect.SQLITE:
-            spec = self._with_engine_nondeterministic_calls(spec)
+            spec = with_sqlite_nondeterministic_calls(self.conn, spec)
         if self.dialect != Dialect.MYSQL:
             overridden = overridden_modelled_functions(self.conn, spec, self.dialect)
             if overridden:
@@ -2905,15 +2905,6 @@ class MaterializedViewManager:
             lambda calls: classify_native_functions(self.conn, self.dialect, is_mariadb, calls),
         )
         return self._with_bound_view(spec)
-
-    def _with_engine_nondeterministic_calls(self, spec: ViewSpec) -> ViewSpec:
-        """Record the calls of ``spec`` (and its additional views) SQLite's function list reports as not
-        deterministic; see native_functions.sqlite_nondeterministic_calls."""
-        additional = tuple(self._with_engine_nondeterministic_calls(a) for a in spec.additional_views)
-        if additional != spec.additional_views:
-            spec = replace(spec, additional_views=additional)
-        found = sqlite_nondeterministic_calls(self.conn, spec)
-        return replace(spec, nondeterministic_calls=found) if found else spec
 
     def _with_catalog_set_returning(self, spec: ViewSpec) -> ViewSpec:
         """Record the calls of ``spec`` (and its additional views) that
@@ -6433,6 +6424,9 @@ def generate_materialized_view(
     live = bind_session is not None and (eff_dialect == Dialect.SQLITE) == (
         binding.driver_family(schema_sql_or_dict) == "sqlite"
     )
+    if live and eff_dialect == Dialect.SQLITE:
+        # Registration and a caller's own connection alike: the engine says which calls are deterministic.
+        view_spec = with_sqlite_nondeterministic_calls(schema_sql_or_dict, view_spec)
     if live and not view_spec.engine_tables:
         assert bind_session is not None
         view_spec = _with_bound_view(
