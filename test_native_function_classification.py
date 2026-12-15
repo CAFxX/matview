@@ -504,16 +504,38 @@ class SqliteApplicationFunctionDeterminismTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-    def test_a_three_argument_like_override_is_never_registered(self) -> None:
-        # The engine's binder rejects such a view before the planner judges it: refused either way.
-        for deterministic in (False, True):
-            conn = self._conn()
-            conn.create_function("like", 3, lambda *a: 1, deterministic=deterministic)
-            try:
-                with self.assertRaises((EngineLimitationError, UnsupportedMaterializedViewError)):
-                    MaterializedViewManager(conn).register_view("CREATE VIEW mv AS SELECT id, g LIKE 'a%' ESCAPE '!' AS a FROM t")
-            finally:
-                conn.close()
+    def test_the_escape_clause_makes_like_a_three_argument_call(self) -> None:
+        # Judged on the spec alone: whether the engine's binder accepts a like/3 override depends on its version
+        # (3.46 rejects the view, 3.53 binds it and the live view then calls the override).
+        from matview.native_functions import sqlite_nondeterministic_calls
+        from matview.sql_frontend import parse_view_definition
+
+        conn = self._conn()
+        conn.create_function("like", 3, lambda *a: 1)  # like/3 varies, the built-in like/2 does not
+        try:
+            for expr, flagged in (
+                ("g LIKE 'a%' ESCAPE '!'", True), ("g NOT LIKE 'a%' ESCAPE '!'", True),
+                ("NOT (g LIKE 'a%' ESCAPE '!')", True), ("g LIKE 'a%'", False), ("g NOT LIKE 'a%'", False),
+            ):
+                with self.subTest(expr=expr):
+                    spec = parse_view_definition(
+                        f"CREATE VIEW mv AS SELECT id, {expr} AS a FROM t", known_tables={"t"}, dialect=Dialect.SQLITE
+                    )
+                    self.assertEqual(bool(sqlite_nondeterministic_calls(conn, spec)), flagged)
+        finally:
+            conn.close()
+
+    def test_a_script_of_views_is_refused_for_the_view_that_varies(self) -> None:
+        conn = self._conn()
+        counter = iter(range(10**6))
+        conn.create_function("nxt", 0, lambda: next(counter))
+        try:
+            with self.assertRaisesRegex(EngineLimitationError, r"'mv_b'.*NONDETERMINISTIC_EXPR|NONDETERMINISTIC_EXPR.*nxt\(\)"):
+                MaterializedViewManager(conn).register_view(
+                    "CREATE VIEW mv_a AS SELECT id FROM t; CREATE VIEW mv_b AS SELECT id, nxt() AS a FROM t"
+                )
+        finally:
+            conn.close()
 
     def test_a_call_is_resolved_by_the_name_and_count_as_written(self) -> None:
         # sqlglot renames char() to CHR and string_agg() to GROUP_CONCAT, models trim(x) apart from trim(x, y),

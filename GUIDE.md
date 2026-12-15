@@ -116,9 +116,11 @@ follow).
   (a `public.md5(int)` aggregate, an application `create_aggregate("max", ...)`):
   such names, and names whose overloads mix aggregates and functions, get the
   exact full refresh.
+- A SQLite driver or build without `PRAGMA function_list` cannot say whether a
+  call is deterministic (or an aggregate): a view with any function call is
+  refused, with the remedy (a build that offers the pragma, or no calls).
 - Where the catalog cannot be read (a MySQL/MariaDB user without access to
-  `performance_schema`/`mysql.func`/`mysql.proc`, a SQLite driver without
-  `PRAGMA function_list`), and in offline generation, a call of a function that
+  `performance_schema`/`mysql.func`/`mysql.proc`), and in offline generation, a call of a function that
   is neither modelled nor a known built-in may be an aggregate or a scalar: the
   view gets the always-exact full refresh of the original query, announced as
   `UNCLASSIFIED_FUNCTION_FULL_REFRESH` (offline, PostgreSQL/MySQL need a `CAST`

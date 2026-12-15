@@ -2024,6 +2024,16 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-determinism-escape-like-counted-as-two-arguments",
+        source_path="matview/native_functions.py",
+        original="            arity = 3 if isinstance(node.parent, sqlglot_exp.Escape) else 2\n",
+        replacement="            arity = 2\n",
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
+            "test_the_escape_clause_makes_like_a_three_argument_call"
+        ),
+    ),
+    Mutant(
         name="sqlite-determinism-calls-by-sqlglot-name",
         source_path="matview/native_functions.py",
         original='FUNCTION_PARSERS.items() if k == "CAST"}',

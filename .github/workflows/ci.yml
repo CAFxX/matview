@@ -564,7 +564,8 @@ jobs:
           python3 -m uv pip install --python "$(command -v python3)" sqlean.py
           python3 -m unittest -v \
             test_matview_sync.SqleanStatisticsRefusalNativeTests.test_registration_refuses_sqlean_statistics_and_accepts_the_rest \
-            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_prefixed_functions_are_maintained_equal_to_the_view
+            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_prefixed_functions_are_maintained_equal_to_the_view \
+            test_native_function_classification.SqliteDriverFunctionDeterminismTests
 
       - name: Archive fuzz campaign manifest
         if: always()

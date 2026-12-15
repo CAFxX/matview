@@ -771,7 +771,8 @@ def _sqlite_calls(spec: ViewSpec) -> List[Tuple[str, str, int]]:
     out: List[Tuple[str, str, int]] = []
     for node in root.walk():
         if isinstance(node, sqlglot_exp.Anonymous):
-            out.append((node.sql(dialect="sqlite"), str(node.name).upper(), len(node.expressions)))
+            written = f"{node.name}({', '.join(arg.sql(dialect='sqlite') for arg in node.expressions)})"
+            out.append((written, str(node.name).upper(), len(node.expressions)))
         elif type(node) in _SQLITE_OPERATOR_CALLS:
             arity = 3 if isinstance(node.parent, sqlglot_exp.Escape) else 2
             out.append((node.sql(dialect="sqlite"), _SQLITE_OPERATOR_CALLS[type(node)], arity))
@@ -822,10 +823,8 @@ def sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str,
     return tuple(dict.fromkeys(found))
 
 def with_sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> ViewSpec:
-    """``spec`` and its additional views with ``nondeterministic_calls`` recorded."""
-    additional = tuple(with_sqlite_nondeterministic_calls(conn, a) for a in spec.additional_views)
-    if additional != spec.additional_views:
-        spec = replace(spec, additional_views=additional)
+    """``spec`` with ``nondeterministic_calls`` recorded. (An additional view of a script is a spec of its
+    own that registration classifies in turn.)"""
     found = sqlite_nondeterministic_calls(conn, spec)
     return replace(spec, nondeterministic_calls=found) if found else spec
 
