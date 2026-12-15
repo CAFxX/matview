@@ -2126,6 +2126,7 @@ class TestMysqlExecutableCommentsOffline(unittest.TestCase):
             "CREATE VIEW va7 AS SELECT id, g AS `/*! col */` FROM t;",
             "CREATE VIEW va8 AS SELECT id, g /*/ /*! not executable inside block comment */ FROM t;",
             "CREATE VIEW va9 AS SELECT id, g -- cr does not end line comment\r/*! still comment */\nFROM t;",
+            "CREATE VIEW va10 AS SELECT id, 'a\\'/*! x */' AS s FROM t;",
         )
         for vsql in allowed_views:
             with self.subTest(allowed=vsql):
@@ -2139,6 +2140,30 @@ class TestMysqlExecutableCommentsOffline(unittest.TestCase):
             dialect=Dialect.POSTGRES,
         )
         self.assertTrue(pg_plan.backing_table_ddl)
+
+    def test_mysql_backslash_escaped_string_digest_and_ddl_extraction(self) -> None:
+        from matview.manager import _definition_digest
+        from matview.sql_frontend import _extract_created_object
+
+        mysql_select = "SELECT id, 'a\\'/*! x */' AS s FROM t"
+        try:
+            d1 = _definition_digest(mysql_select, dialect=Dialect.MYSQL)
+            d2 = _definition_digest(mysql_select + " /* trailing */", dialect=Dialect.MYSQL)
+        except Exception as exc:
+            self.fail(f"_definition_digest failed on MySQL backslash-escaped literal: {type(exc).__name__}: {exc}")
+        self.assertEqual(d1, d2)
+
+        mysql_trg = (
+            "CREATE TRIGGER __matview_trg_mv_bs__t_ai AFTER INSERT ON t FOR EACH ROW\n"
+            "BEGIN\n"
+            "  INSERT INTO __matview_store_mv_bs (id, s) VALUES (NEW.id, 'a\\'/*! x */');\n"
+            "END"
+        )
+        try:
+            obj = _extract_created_object(mysql_trg, dialect=Dialect.MYSQL)
+        except Exception as exc:
+            self.fail(f"_extract_created_object failed on MySQL backslash-escaped literal: {type(exc).__name__}: {exc}")
+        self.assertEqual(obj, ("trigger", "__matview_trg_mv_bs__t_ai"))
 
 
 @needs_my
@@ -2170,9 +2195,16 @@ def test_mysql_executable_comments_refused_and_plain_comments_match_live(my: _My
 
     ok_body = "SELECT id, g, '/*! literal */' AS tag /* regular */ FROM t #! hash comment\nWHERE v > 0"
     remedied["v_ec_ok"] = (ok_body, ok_body)
+    bs_body = "SELECT id, g, 'a\\'/*! x */' AS tag FROM t WHERE v > 0"
+    remedied["v_ec_bs"] = (bs_body, bs_body)
     for name, (body, _) in remedied.items():
         my.register(conn, name, body)
         conn.commit()
+    mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+    diff_noop = mgr.diff_views([f"CREATE VIEW v_ec_bs AS {bs_body};"])
+    assert diff_noop["v_ec_bs"].status == "NOOP", diff_noop["v_ec_bs"]
+    diff_chg = mgr.diff_views(["CREATE VIEW v_ec_bs AS SELECT id, g, 'a\\'/*! y */' AS tag FROM t WHERE v > 0;"])
+    assert diff_chg["v_ec_bs"].status == "REPLACE", diff_chg["v_ec_bs"]
     for stmt in (
         "INSERT INTO t VALUES (3, 7, 30)",
         "UPDATE t SET g = 7, v = v + 1 WHERE id = 2",
