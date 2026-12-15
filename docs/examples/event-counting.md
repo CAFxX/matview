@@ -8,6 +8,8 @@ You record page views in one table and want to know how many views each page got
 | --- | --- |
 | `views_per_second`, `views_per_minute`, `views_per_hour`, `views_per_day` | `page`, `bucket` (the start of the interval), `views` (the number of events) |
 
+Each code block below is headed `file=NAME` in its info string, which GitHub does not display: save each block under that name (or copy it straight into your client) to follow along. The SQLite demo needs SQLite 3.38 or newer (`unixepoch()`; the `STRICT` tables need 3.37).
+
 The four views differ only in how the interval start is computed, and that expression is what depends on the engine: each engine below uses a column type and an expression whose result does not depend on the session time zone or on any other session setting, so the stored counters equal what the live query returns when you read them from any session ([The guarantee](../../GUIDE.md#the-guarantee)). Everything else (registering, checking, DML) is identical. All four views are maintained incrementally (`algebraic_delta`, tier 1) on every engine below.
 
 ## Schema and views
@@ -46,7 +48,7 @@ FROM page_views GROUP BY page, bucket;
 
 Integer division truncates toward zero, so a time before 1970 (a negative value) lands in the bucket above it; the views still equal the live query, which computes the same expression.
 
-If the time is ISO-8601 text, use `strftime` and keep the stored value from ever being read as a clock keyword. A stored `'now'` or `'localtime'` would read the clock or the process time zone when the live view is read, so the unguarded form is refused with `SQLITE_DATA_DEPENDENT_CLOCK`; appending a space turns every such keyword into `NULL` and changes no valid timestamp:
+If the time is ISO-8601 text, use `strftime` and keep the stored value from ever being read as a clock keyword. A stored `'now'`, `'subsec'` or `'subsecond'` reads the clock when the live view is read (a stored `'localtime'` reads nothing and gives `NULL`), so the unguarded form is refused with `SQLITE_DATA_DEPENDENT_CLOCK`; appending a space turns every such keyword into `NULL` and changes no valid timestamp:
 
 ```sql file=sqlite-text.refused.sql
 CREATE VIEW views_per_minute AS
@@ -391,11 +393,11 @@ SQLite and MySQL/MariaDB maintain a delete or a move row by row. On SQLite, a de
 
 ## Types to avoid
 
-- **SQLite, `TEXT` time with `strftime`:** refused with `SQLITE_DATA_DEPENDENT_CLOCK` unless a stored `'now'` or `'localtime'` cannot reach the function; append a space as above, or store Unix seconds. `date('now')`, `datetime('now')` and the `'localtime'` and `'utc'` modifiers are refused as session-dependent (`NONDETERMINISTIC_EXPR`).
+- **SQLite, `TEXT` time with `strftime`:** refused with `SQLITE_DATA_DEPENDENT_CLOCK` unless a stored `'now'`, `'subsec'` or `'subsecond'` cannot reach the function; append a space as above, or store Unix seconds. `date('now')`, `datetime('now')` and the `'localtime'` and `'utc'` modifiers are refused as session-dependent (`NONDETERMINISTIC_EXPR`).
 - **PostgreSQL, `timestamptz` with the two-argument `date_trunc`:** refused (`DATE_TRUNC('MINUTE', viewed_at)` is STABLE/session-dependent, with the remedy `DATE_TRUNC('day', ts, 'UTC')`).
+- **MySQL, zero dates:** a table accepts a zero date (`0000-00-00`) or a zero month or day (`2024-00-10`) in a `DATETIME` under a session `sql_mode` without `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`, but once the views are registered the same write fails with `ERROR 1292` on `bucket` (the triggers keep the strict mode they were created under); MariaDB 11.8 accepts it and the views equal the live query. Keep zero dates out of the column (the default `sql_mode` already rejects them); this is tracked in [TODO.md](../../TODO.md).
 - **MySQL and MariaDB, `TIMESTAMP` columns:** not refused, and not exact: a `TIMESTAMP` is converted with the `time_zone` of the writing session, so a view built on one diverges from the live query read in a session with another `time_zone` ([MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`](../../TODO.md)). Use `DATETIME`. `FROM_UNIXTIME`, `UNIX_TIMESTAMP` and `NOW()` are refused as session-dependent (`NONDETERMINISTIC_EXPR`, [limitation codes](../../GUIDE.md#limitation-codes-and-opt-ins)).
 - **MySQL and MariaDB, `TIMESTAMPADD(MINUTE, TIMESTAMPDIFF(MINUTE, '1970-01-01', viewed_at), '1970-01-01')` as the bucket:** registers, but as a full refresh of the original query on every write, announced as `exact result required: falling back to strategy full refresh of the original query` (`COLLATION_KEY_FALLBACK`): use `DATE_FORMAT` as above ([Event-counting bucket expressions that fall back or cost more than they need](../../TODO.md)).
-- **Pre-1970 times on SQLite:** integer division truncates toward zero, so a negative Unix time lands in the bucket above it; the view still equals the live query.
 
 ## Stacking a per-day view on the per-hour counts
 
