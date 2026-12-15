@@ -1357,6 +1357,116 @@ class TestTier2SemiJoinGroupScoping(unittest.TestCase):
         finally:
             con.close()
 
+        # 4) SQLite type-affinity mismatches (all 4 shapes: TEXT/INTEGER and INTEGER/TEXT, EXISTS and IN):
+        #    comparing INTEGER 5 with TEXT '5' and '05' matches BOTH under numeric affinity, so scoping
+        #    by NEW.k would miss '05' and diverge on INSERT/DELETE. Must fall back and announce.
+        affinity_cases = [
+            (
+                "v_aff_txt_int_ex",
+                "CREATE TABLE a (id INTEGER PRIMARY KEY, k TEXT); CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER);",
+                "SELECT a.k, COUNT(*) AS c FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k) GROUP BY a.k",
+                [("INSERT INTO a VALUES (1, '5'), (2, '05')",), ("INSERT INTO b VALUES (1, 5)",), ("DELETE FROM b WHERE id = 1",)],
+            ),
+            (
+                "v_aff_txt_int_in",
+                "CREATE TABLE a (id INTEGER PRIMARY KEY, k TEXT); CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER);",
+                "SELECT a.k, COUNT(*) AS c FROM a WHERE a.k IN (SELECT b.k FROM b) GROUP BY a.k",
+                [("INSERT INTO a VALUES (1, '5'), (2, '05')",), ("INSERT INTO b VALUES (1, 5)",), ("DELETE FROM b WHERE id = 1",)],
+            ),
+            (
+                "v_aff_int_txt_ex",
+                "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER); CREATE TABLE b (id INTEGER PRIMARY KEY, k TEXT);",
+                "SELECT a.k, COUNT(*) AS c FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k) GROUP BY a.k",
+                [("INSERT INTO a VALUES (1, 5)",), ("INSERT INTO b VALUES (1, '5'), (2, '05')",), ("DELETE FROM b WHERE id = 1",)],
+            ),
+            (
+                "v_aff_int_txt_in",
+                "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER); CREATE TABLE b (id INTEGER PRIMARY KEY, k TEXT);",
+                "SELECT a.k, COUNT(*) AS c FROM a WHERE a.k IN (SELECT b.k FROM b) GROUP BY a.k",
+                [("INSERT INTO a VALUES (1, 5)",), ("INSERT INTO b VALUES (1, '5'), (2, '05')",), ("DELETE FROM b WHERE id = 1",)],
+            ),
+        ]
+        for vname, sch, vsql, steps in affinity_cases:
+            with self.subTest(affinity=vname):
+                p_aff = ms.generate_materialized_view(
+                    sch, f"CREATE VIEW {vname} AS {vsql};", dialect=ms.Dialect.SQLITE
+                )
+                self.assertEqual([d.code for d in p_aff.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+                con = sqlite3.connect(":memory:")
+                try:
+                    con.executescript(sch)
+                    con.execute(steps[0][0])
+                    con.commit()
+                    ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views(
+                        [f"CREATE VIEW {vname} AS {vsql};"]
+                    )
+                    for (stmt,) in steps[1:]:
+                        con.execute(stmt)
+                        con.commit()
+                        self.assertEqual(
+                            con.execute(f"SELECT * FROM {vname} ORDER BY k").fetchall(),
+                            con.execute(f"SELECT * FROM ({vsql}) ORDER BY k").fetchall(),
+                            f"{vname} diverged after {stmt}",
+                        )
+                finally:
+                    con.close()
+
+        # 5) Partial multi-key correlation (GROUP BY k1, k2 with only b.k1 = a.k1) must fall back & announce.
+        partial_sch = (
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k1 INTEGER NOT NULL, k2 INTEGER NOT NULL) STRICT;"
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, k1 INTEGER NOT NULL) STRICT;"
+        )
+        partial_sql = (
+            "SELECT a.k1, a.k2, COUNT(*) AS c FROM a "
+            "WHERE EXISTS (SELECT 1 FROM b WHERE b.k1 = a.k1) GROUP BY a.k1, a.k2"
+        )
+        p_part = ms.generate_materialized_view(
+            partial_sch, f"CREATE VIEW v_part AS {partial_sql};", dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual([d.code for d in p_part.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(partial_sch)
+            con.executemany("INSERT INTO a VALUES (?, ?, ?)", [(1, 1, 10), (2, 1, 20), (3, 2, 10)])
+            con.commit()
+            ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views(
+                [f"CREATE VIEW v_part AS {partial_sql};"]
+            )
+            for stmt in ("INSERT INTO b VALUES (1, 1)", "DELETE FROM b WHERE id = 1"):
+                con.execute(stmt)
+                con.commit()
+                self.assertEqual(
+                    con.execute("SELECT * FROM v_part ORDER BY k1, k2").fetchall(),
+                    con.execute(f"SELECT * FROM ({partial_sql}) ORDER BY k1, k2").fetchall(),
+                )
+        finally:
+            con.close()
+
+        # 6) Unqualified inner column shadowing outer column (`WHERE b.k = k` resolves to `b.k = b.k`,
+        #    uncorrelated): b empty->non-empty must flip ALL groups of a and emit TIER2_SOURCE_TABLE_FULL_REFRESH.
+        shadow_sql = "SELECT a.k, COUNT(*) AS c FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = k) GROUP BY a.k"
+        p_sh = ms.generate_materialized_view(
+            schema_nn, f"CREATE VIEW v_sh AS {shadow_sql};", dialect=ms.Dialect.SQLITE
+        )
+        self.assertEqual([d.code for d in p_sh.strategy_diagnostics], ["TIER2_SOURCE_TABLE_FULL_REFRESH"])
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(schema_nn)
+            con.executemany("INSERT INTO a VALUES (?, ?, ?)", [(1, 1, 10), (2, 2, 20)])
+            con.commit()
+            ms.MaterializedViewManager(con, dialect=ms.Dialect.SQLITE).sync_views(
+                [f"CREATE VIEW v_sh AS {shadow_sql};"]
+            )
+            con.execute("INSERT INTO b VALUES (1, 99)")
+            con.commit()
+            self.assertEqual(
+                con.execute("SELECT * FROM v_sh ORDER BY k").fetchall(),
+                con.execute(f"SELECT * FROM ({shadow_sql}) ORDER BY k").fetchall(),
+            )
+            self.assertEqual(con.execute("SELECT * FROM v_sh ORDER BY k").fetchall(), [(1, 1), (2, 1)])
+        finally:
+            con.close()
+
     def test_native_postgres_semijoin_group_scoping(self) -> None:
         dsn = os.environ.get("POSTGRES_DSN")
         if not dsn:

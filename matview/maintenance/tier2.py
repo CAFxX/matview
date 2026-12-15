@@ -228,6 +228,11 @@ class Tier2Mixin(MixinHost):
         def _collations_match(a_def: ColumnDef, b_def: ColumnDef) -> bool:
             return (a_def.collation or "").lower() == (b_def.collation or "").lower()
 
+        def _types_match(a_def: ColumnDef, b_def: ColumnDef) -> bool:
+            a_ty = (a_def.data_type or "").strip().upper()
+            b_ty = (b_def.data_type or "").strip().upper()
+            return bool(a_ty) and a_ty == b_ty
+
         def _flatten_and_conjuncts(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
             n = _unwrap_parens(node)
             if isinstance(n, sqlglot_exp.And):
@@ -307,7 +312,7 @@ class Tier2Mixin(MixinHost):
                     if got is None:
                         return None
                     b_col_name, b_col_def = got
-                    if not _collations_match(o_def, b_col_def):
+                    if not _collations_match(o_def, b_col_def) or not _types_match(o_def, b_col_def):
                         return None
                     matched.append(b_col_name)
                 tup = tuple(matched)
@@ -331,7 +336,7 @@ class Tier2Mixin(MixinHost):
                 if got_b is None:
                     return None
                 b_col_name, b_col_def = got_b
-                if not _collations_match(o_def, b_col_def):
+                if not _collations_match(o_def, b_col_def) or not _types_match(o_def, b_col_def):
                     return None
                 # Positive IN inside top-level AND/OR is immune to NULLs in b_col
                 # or empty b. Negated or 3VL-sensitive IN (NOT IN, CASE, IS, ...)
