@@ -1019,9 +1019,9 @@ class MySQLDialectMixin(MixinHost):
             col = self._lookup_source_col_def(arg.sql(dialect="mysql"))
             arg_type = (col.data_type if col is not None else (self._infer_ast_expr_storage_type(arg.sql(dialect="mysql")) or "")).upper()
             arg_tt = parse_type_text(arg_type, Dialect.MYSQL) if arg_type else None
-            unsigned = bool(arg_tt is not None and "UNSIGNED" in arg_tt.modifiers)
+            unsigned = bool(arg_tt is not None and "UNSIGNED" in arg_tt.words)
             base = (
-                " ".join(arg_tt.head_words + tuple(m for m in arg_tt.modifiers if m not in ("UNSIGNED", "ZEROFILL")))
+                " ".join(w for w in arg_tt.words if w not in ("UNSIGNED", "ZEROFILL"))
                 if arg_tt is not None
                 else ""
             )
