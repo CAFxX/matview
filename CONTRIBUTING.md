@@ -188,7 +188,7 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   (for example `TODO.md`, `AGENTS.md`, `CONTRIBUTING.md`, anything under
   `docs/`) skips the matrix, so on such a pull request the executable examples
   of `CONTRIBUTING.md`, `docs/internal-api.md` and `docs/examples/` are not run
-  (open: [Event-counting bucket expressions that fall back or cost more than they need](TODO.md));
+  (open: [Run the Executable Documentation in Docs-Only PRs](TODO.md));
   changes to `README.md` or `GUIDE.md` run the full gate because their examples
   and generated tables are tests.
   The authoritative whitelist is the `classify` job's `documentationPaths`.

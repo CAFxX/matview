@@ -11,7 +11,7 @@ the original view definition on the same data:
   registered by `matview_sync.py --apply`, the second has the page's original
   `CREATE VIEW` statements and no matview objects (the oracle: the original view
   run natively by the engine, never the generated SQL or the backing tables);
-* every statement of the page's demo script, then 250 seeded random steps
+* every statement of the page's demo script, then 220 seeded random steps
   (inserts, multi-row and duplicate-timestamp inserts, bulk copies, deletes,
   updates of page and time across second/minute/hour/day boundaries, midnight,
   a leap day, the year boundary and 1969/1970, no-op updates, committed and
@@ -19,6 +19,12 @@ the original view definition on the same data:
   databases must hold identical base rows and every view must return identical
   rows (multiplicities, Python values and types) and identical result column
   types;
+* the oracle shares the page's SQL with the registered views, so a wrong bucket expression on the page
+  would pass the comparison above; therefore every check also computes, in Python, the bucket of each
+  stored event (datetime arithmetic: truncation to the second, minute, hour or day) and requires the
+  registered view to hold exactly the per-(page, bucket) counts of that computation, and views with an
+  injected wrong bucket expression (minute truncated to the hour, day boundary shifted by one tick) are
+  shown to fail it;
 * writer and reader sessions use different session time zones;
 * the NULL variants (nullable page and time), the ISO-text SQLite variant and
   the PostgreSQL `timestamptz` variant are run the same way, and the refusals
@@ -139,6 +145,12 @@ class PageTest(unittest.TestCase):
 # -- engines -------------------------------------------------------------------------------------------------------
 
 
+def truncate(value: dt.datetime, granularity: str) -> dt.datetime:
+    """The start of the second, minute, hour or day containing `value` (calendar arithmetic, no SQL)."""
+    keep = {"second": {}, "minute": {"second": 0}, "hour": {"minute": 0, "second": 0}, "day": {"hour": 0, "minute": 0, "second": 0}}
+    return value.replace(microsecond=0, **keep[granularity])
+
+
 class Engine:
     """One native engine: how to create the two databases, connect, and spell timestamps."""
 
@@ -171,6 +183,10 @@ class Engine:
 
     def odd_times(self) -> List[Any]:
         return []
+
+    def bucket(self, value: Any, granularity: str) -> Any:
+        """The bucket the page promises for a stored time, computed in Python, in the type the view returns."""
+        raise NotImplementedError
 
     def version(self) -> str:
         raise NotImplementedError
@@ -211,8 +227,29 @@ class SqliteEngine(Engine):
 
     def odd_times(self) -> List[Any]:
         if self.text:  # clock keywords and invalid dates are data the live view must read as NULL
-            return ["now", "localtime", "subsec", "2024-02-30 00:00:00", "2024-03-01 25:00:00", " 2024-03-01", "2024-03-01T12:00:00Z", "12:34:56", ""]
+            return ["now", "localtime", "subsec", "subsecond", "2024-02-30 00:00:00", "2024-03-01 25:00:00", " 2024-03-01", "2024-03-01T12:00:00Z", "12:34:56", ""]
         return [0, -1, -86400, 2**40, 2**62]
+
+    # Stored text SQLite reads as a time (or not): the documented formats, not what the page's SQL returns.
+    TEXT_TIMES: Dict[str, Optional[dt.datetime]] = {
+        "now": None, "localtime": None, "subsec": None, "subsecond": None, "": None,  # keywords: NULL once guarded
+        "2024-02-30 00:00:00": dt.datetime(2024, 3, 1),  # a day past the month's end rolls over
+        "2024-03-01 25:00:00": None, " 2024-03-01": None,
+        "2024-03-01T12:00:00Z": dt.datetime(2024, 3, 1, 12),
+        "12:34:56": dt.datetime(2000, 1, 1, 12, 34, 56),  # a bare time is on 2000-01-01
+    }
+    TEXT_FORMATS = {"second": "%Y-%m-%d %H:%M:%S", "minute": "%Y-%m-%d %H:%M:00", "hour": "%Y-%m-%d %H:00:00", "day": "%Y-%m-%d"}
+    SECONDS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+
+    def bucket(self, value: Any, granularity: str) -> Any:
+        if value is None:
+            return None
+        if not self.text:
+            unit = self.SECONDS[granularity]
+            # SQL integer division truncates toward zero (the page documents it for negative times).
+            return value // unit * unit if value >= 0 else -(-value // unit) * unit
+        when = self.TEXT_TIMES[value] if value in self.TEXT_TIMES else dt.datetime.fromisoformat(value)
+        return None if when is None else when.strftime(self.TEXT_FORMATS[granularity])
 
     def version(self) -> str:
         return "sqlite " + sqlite3.sqlite_version
@@ -263,6 +300,13 @@ class PostgresEngine(Engine):
 
     def timestamp(self, value: dt.datetime) -> Any:
         return value.replace(tzinfo=dt.timezone.utc) if self.tz else value
+
+    def bucket(self, value: Any, granularity: str) -> Any:
+        if value is None:
+            return None
+        if self.tz:  # the instant, cut in UTC
+            return truncate(value.astimezone(dt.timezone.utc), granularity).replace(tzinfo=dt.timezone.utc)
+        return truncate(value, granularity)
 
     def version(self) -> str:
         conn = self._admin()
@@ -330,6 +374,12 @@ class MysqlEngine(Engine):
         conn = self._connect(urlparse(target).path.lstrip("/"))
         conn.cursor().execute("SET time_zone = %s", ("+05:30" if role == "writer" else "-08:00",))
         return conn
+
+    def bucket(self, value: Any, granularity: str) -> Any:
+        if value is None:
+            return None
+        cut = truncate(value, granularity)
+        return cut.date() if granularity == "day" else cut
 
     def version(self) -> str:
         conn = self._connect(None)
@@ -455,6 +505,22 @@ class Pair:
             f"  original only:     {sorted((want_set - got_set).items(), key=repr)[:6]}"
         )
 
+        self.independent_bucket_check(mv_conn)
+
+    def independent_bucket_check(self, mv_conn) -> None:
+        """Each registered view holds exactly the per-(page, bucket) counts that Python computes from the stored
+        events. The oracle shares the page's SQL, so only this notices a wrong bucket expression on the page."""
+        events, _ = self.read(mv_conn, "SELECT page, viewed_at FROM page_views")
+        for granularity, view in zip(GRANULARITIES, VIEWS):
+            expected = Counter((page, self.engine.bucket(when, granularity)) for page, when in events)
+            want = Counter({tuple(exact(v) for v in (page, bucket, n)): 1 for (page, bucket), n in expected.items()})
+            rows, _ = self.read(mv_conn, f"SELECT page, bucket, views FROM {view}")
+            got = Counter(tuple(exact(v) for v in row) for row in rows)
+            assert got == want, (
+                f"step {self.step}: independent bucket check: {view} differs from the buckets computed in Python from the events\n"
+                f"  view only:     {sorted((got - want).items(), key=repr)[:6]}\n"
+                f"  computed only: {sorted((want - got).items(), key=repr)[:6]}"
+            )
     def check(self, same_ids: bool = True) -> None:
         self.snapshot(self.mv_r, self.live_r, same_ids)
         self.step += 1
@@ -787,6 +853,8 @@ class HotBuckets(unittest.TestCase):
         def body(engine: Engine, pair: Pair) -> None:
             first, second = engine.connect(pair.mv_target, "writer"), engine.connect(pair.mv_target, "writer")
             first_sql, second_sql = self.insert(engine, "/home", 0), self.insert(engine, "/pricing", 0)
+            # A regression that made the second insert wait must fail the test, not hang it.
+            second.cursor().execute("SET lock_timeout = '20s'" if engine.name == "postgres" else "SET innodb_lock_wait_timeout = 20")
             events = "SELECT COUNT(*) FROM page_views"
             before = pair.read(pair.mv_r, events)[0][0][0]
             first.cursor().execute(engine.begin)
@@ -859,6 +927,70 @@ class HotBuckets(unittest.TestCase):
         if engine.name == "postgres":
             return getattr(exc, "pgcode", None) == "40P01"
         return bool(exc is not None and exc.args and exc.args[0] == 1213)
+
+
+def views_script(expressions: Dict[str, str]) -> str:
+    return "\n".join(
+        f"CREATE VIEW views_per_{g} AS\nSELECT page, {expressions[g]} AS bucket, COUNT(*) AS views\nFROM page_views GROUP BY page, bucket;\n"
+        for g in GRANULARITIES
+    )
+
+
+_SQLITE_GUARD = "viewed_at || ' '"
+# Per engine variant: the correct bucket expressions (as on the page) and wrong ones to inject: the minute view
+# truncating to the hour, and the day boundary shifted by one tick (one second, one microsecond).
+_BUCKETS: Dict[str, Dict[str, str]] = {
+    "sqlite": {"second": "viewed_at", "minute": "viewed_at / 60 * 60", "hour": "viewed_at / 3600 * 3600", "day": "viewed_at / 86400 * 86400"},
+    "sqlite-text": {
+        "second": f"strftime('%Y-%m-%d %H:%M:%S', {_SQLITE_GUARD})", "minute": f"strftime('%Y-%m-%d %H:%M:00', {_SQLITE_GUARD})",
+        "hour": f"strftime('%Y-%m-%d %H:00:00', {_SQLITE_GUARD})", "day": f"strftime('%Y-%m-%d', {_SQLITE_GUARD})",
+    },
+    "postgres": {g: f"date_trunc('{g}', viewed_at)" for g in GRANULARITIES},
+    "postgres-tz": {g: f"date_trunc('{g}', viewed_at, 'UTC')" for g in GRANULARITIES},
+    "mysql": {
+        "second": "CAST(DATE_FORMAT(viewed_at, '%Y-%m-%d %H:%i:%s') AS DATETIME)", "minute": "CAST(DATE_FORMAT(viewed_at, '%Y-%m-%d %H:%i:00') AS DATETIME)",
+        "hour": "CAST(DATE_FORMAT(viewed_at, '%Y-%m-%d %H:00:00') AS DATETIME)", "day": "DATE(viewed_at)",
+    },
+}
+_MINUTE_AS_HOUR = {"sqlite": _BUCKETS["sqlite"]["hour"], "sqlite-text": _BUCKETS["sqlite-text"]["hour"], "postgres": "date_trunc('hour', viewed_at)",
+                   "postgres-tz": "date_trunc('hour', viewed_at, 'UTC')", "mysql": _BUCKETS["mysql"]["hour"]}
+_DAY_SHIFTED = {"sqlite": "(viewed_at + 1) / 86400 * 86400", "postgres": "date_trunc('day', viewed_at + interval '1 microsecond')",
+                "mysql": "DATE(viewed_at + INTERVAL 1 MICROSECOND)"}
+
+
+class WrongBucketExpressions(unittest.TestCase):
+    """The independent bucket check fails on views whose bucket expression is wrong (the oracle, which runs the
+    same wrong SQL, still agrees with them), and passes on the page's own expressions."""
+
+    def variants(self) -> List[Tuple[str, Engine]]:
+        out: List[Tuple[str, Engine]] = [("sqlite", SqliteEngine()), ("sqlite-text", SqliteEngine(text=True))]
+        if os.environ.get("POSTGRES_DSN"):
+            out += [("postgres", PostgresEngine(os.environ["POSTGRES_DSN"])), ("postgres-tz", PostgresEngine(os.environ["POSTGRES_DSN"], tz=True))]
+        if os.environ.get("MYSQL_DSN"):
+            out.append(("mysql", MysqlEngine(os.environ["MYSQL_DSN"])))
+        return out
+
+    def test_page_expressions_are_what_the_check_accepts_and_wrong_ones_fail(self) -> None:
+        for name, engine in self.variants():
+            schema = FILES[engine.schema_file]
+            faults = {"minute truncated to the hour": {**_BUCKETS[name], "minute": _MINUTE_AS_HOUR[name]}}
+            if name in _DAY_SHIFTED:
+                faults["day boundary shifted by one tick"] = {**_BUCKETS[name], "day": _DAY_SHIFTED[name]}
+            # The correct expressions are the page's: the test's copy must say what the page says.
+            self.assertEqual(views_script(_BUCKETS[name]).replace("\n", " ").split(), FILES[f"{engine.prefix}.views.sql"].replace("\n", " ").split(), name)
+            for fault, expressions in faults.items():
+                with self.subTest(variant=name, fault=fault):
+                    pair = Pair(engine, schema, views_script(expressions))
+                    try:
+                        pair.check()  # no events yet
+                        p = engine.param
+                        sql = f"INSERT INTO page_views (page, viewed_at, user_id) VALUES ({p}, {p}, 1)"
+                        for when in (dt.datetime(2024, 3, 1, 12, 34, 56), dt.datetime(2024, 2, 29, 23, 59, 59, 999999 if name != "sqlite" and name != "sqlite-text" else 0)):
+                            pair.both(sql, ("/a", engine.timestamp(when)))
+                        with self.assertRaisesRegex(AssertionError, "independent bucket check"):
+                            pair.check()
+                    finally:
+                        pair.close()
 
 
 class SqliteVariants(unittest.TestCase):
