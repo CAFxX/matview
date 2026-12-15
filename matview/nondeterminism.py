@@ -143,6 +143,9 @@ POSTGRES_PLANNER_REFUSED_NAMES = _POSTGRES_CLOCK | _POSTGRES_RANDOM
 _SQLITE_CONNECTION_STATE = frozenset({"CHANGES", "TOTAL_CHANGES", "LAST_INSERT_ROWID"})
 _SQLITE_RANDOM = frozenset({"RANDOM", "RANDOMBLOB"})
 
+# Handled by the planner as NONDETERMINISTIC_EXPR: the SQLite pragma_function_list check leaves these out.
+SQLITE_PLANNER_REFUSED_NAMES = _CLOCK_KEYWORDS | _SQLITE_RANDOM | _SQLITE_CONNECTION_STATE
+
 _Catalog = Tuple[FrozenSet[str], FrozenSet[str], FrozenSet[str], FrozenSet[str], FrozenSet[str]]
 # per engine: clock, random, connection state, session setting, bare keywords (clock or state, no parentheses)
 _CATALOG: Dict[Dialect, _Catalog] = {

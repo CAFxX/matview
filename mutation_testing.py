@@ -1607,6 +1607,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-nondeterministic-udf-not-refused",
+        source_path="matview/native_functions.py",
+        original="        if any(int(r[5]) & _SQLITE_DETERMINISTIC_FLAG for r in scalar_cands):\n            continue",
+        replacement="        if True or any(int(r[5]) & _SQLITE_DETERMINISTIC_FLAG for r in scalar_cands):\n            continue",
+        target_test=(
+            "test_native_function_classification.SqliteTests."
+            "test_sqlite_nondeterministic_udf_refused_and_deterministic_accepted"
+        ),
+    ),
+    Mutant(
+        name="sqlite-nondeterministic-builtin-override-not-checked",
+        source_path="matview/native_functions.py",
+        original="        # SQLite resolves application-defined functions before built-ins, and\n        # exact arity before variadic overloads.\n        user = [r for r in cands if int(r[1]) == 0]\n        if user:\n            cands = user",
+        replacement="        # SQLite resolves application-defined functions before built-ins, and\n        # exact arity before variadic overloads.\n        user = [r for r in cands if int(r[1]) == 0]\n        if False and user:\n            cands = user",
+        target_test=(
+            "test_native_function_classification.SqliteTests."
+            "test_sqlite_nondeterministic_udf_refused_and_deterministic_accepted"
+        ),
+    ),
+    Mutant(
         name="mysql-tier3-refresh-drops-locking-read",
         source_path="matview/maintenance/tier3.py",
         original="        refresh_query = self._mysql_apply_locking_read(raw_query)",

@@ -39,7 +39,7 @@ from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
 from .logical_ir import SelectItem, ViewSpec
-from .nondeterminism import POSTGRES_PLANNER_REFUSED_NAMES
+from .nondeterminism import POSTGRES_PLANNER_REFUSED_NAMES, SQLITE_PLANNER_REFUSED_NAMES
 from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
 
 AGGREGATE = "aggregate"
@@ -722,6 +722,93 @@ def enforce_pg_function_volatility(conn: Any, spec: ViewSpec) -> None:
                 f"(not IMMUTABLE); its result may depend on session settings or execution state and "
                 f"cannot be frozen in a materialized view."
             )
+
+
+_SQLITE_DETERMINISTIC_FLAG = 0x800
+
+
+def _all_sqlite_scalar_calls(spec: ViewSpec) -> List[Tuple[str, int]]:
+    """Collect every scalar function call ``(NAME_UPPER, arity)`` across the
+    entire SQLite view query (SELECT, WHERE, JOIN ON, GROUP BY, HAVING,
+    ORDER BY, WINDOW arguments, CTEs, subqueries, and set operations)."""
+    node = _parse(spec.raw_select_sql, Dialect.SQLITE)
+    if node is None:
+        return []
+    seen: Set[Tuple[str, int]] = set()
+    out: List[Tuple[str, int]] = []
+    for fn in node.find_all(sqlglot_exp.Func):
+        if isinstance(fn, sqlglot_exp.AggFunc):
+            continue
+        if isinstance(fn.parent, sqlglot_exp.Window) and fn.parent.this is fn:
+            continue
+        if isinstance(fn, sqlglot_exp.Anonymous):
+            name = str(fn.name).upper()
+            arity = len(fn.expressions)
+        else:
+            name = str(fn.sql_name()).upper()
+            if isinstance(fn, sqlglot_exp.CurrentVersion):
+                name = "SQLITE_VERSION"
+            listed = len(fn.args.get("expressions") or ())
+            arity = listed + (1 if fn.this is not None else 0)
+        if not name or name in _ROW_VALUE_CONSTRUCTORS or name in SQLITE_PLANNER_REFUSED_NAMES:
+            continue
+        key = (name, arity)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def enforce_sqlite_function_determinism(conn: Any, spec: ViewSpec) -> None:
+    """Refuse SQLite views calling scalar functions that lack the
+    ``SQLITE_DETERMINISTIC`` flag (``0x800``) in ``PRAGMA function_list``.
+
+    Catches non-deterministic extension functions (e.g. ``uuid4()``,
+    ``time_now()``) and application UDFs registered without
+    ``deterministic=True``. Built-in planner-handled names (``RANDOM``,
+    ``CHANGES``, ``CURRENT_TIMESTAMP``, etc.) are left to the planner's
+    ``NONDETERMINISTIC_EXPR`` check.
+    """
+    for extra in spec.additional_views:
+        enforce_sqlite_function_determinism(conn, extra)
+
+    calls = _all_sqlite_scalar_calls(spec)
+    if not calls:
+        return
+    try:
+        rows = _rows(conn, "PRAGMA function_list")
+    except Exception:
+        return
+    if not rows:
+        return
+
+    for name, arity in calls:
+        cands = [
+            r for r in rows
+            if str(r[0]).upper() == name and (int(r[4]) == arity or int(r[4]) < 0)
+        ]
+        if not cands:
+            continue
+        # SQLite resolves application-defined functions before built-ins, and
+        # exact arity before variadic overloads.
+        user = [r for r in cands if int(r[1]) == 0]
+        if user:
+            cands = user
+        exact = [r for r in cands if int(r[4]) == arity]
+        if exact:
+            cands = exact
+        scalar_cands = [r for r in cands if str(r[2]) == "s"]
+        if not scalar_cands:
+            continue
+        if any(int(r[5]) & _SQLITE_DETERMINISTIC_FLAG for r in scalar_cands):
+            continue
+        raise UnsupportedMaterializedViewError(
+            f"View {spec.view_name!r}: SQLite function {name}/{arity} is not marked deterministic "
+            f"(PRAGMA function_list lacks SQLITE_DETERMINISTIC / 0x800); its result may change across "
+            f"executions and cannot be frozen in a materialized view. "
+            f"Remedy: register {name} with deterministic=True (SQLITE_DETERMINISTIC) if it is pure, "
+            f"or remove the non-deterministic call from the view."
+        )
 
 
 def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -> List[Tuple[str, str]]:

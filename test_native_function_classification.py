@@ -145,7 +145,7 @@ class SqliteTests(unittest.TestCase):
 
         # Registered as an aggregate window function: PRAGMA function_list type 'w'.
         conn.create_window_function("py_wsum", 1, PyWinSum)  # pyright: ignore[reportArgumentType]  # sqlite3 window protocol
-        conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x)
+        conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")
         conn.commit()
         return conn
@@ -156,7 +156,7 @@ class SqliteTests(unittest.TestCase):
         # scalar; the SQL-text classifier must defer to the SQLite catalog.
         with tempfile.TemporaryDirectory() as d:
             conn = self._conn(d)
-            conn.create_function("range_agg", 1, lambda value: value)
+            conn.create_function("range_agg", 1, lambda value: value, deterministic=True)
             try:
                 conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(1, 1, 7), (2, 1, 9)])
                 conn.commit()
@@ -194,6 +194,73 @@ class SqliteTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_sqlite_nondeterministic_udf_refused_and_deterministic_accepted(self) -> None:
+        """H15-01: SQLite scalar functions without SQLITE_DETERMINISTIC (0x800)
+        in PRAGMA function_list (non-deterministic UDFs, extension functions
+        like uuid4()/time_now(), or non-deterministic overrides of built-ins)
+        are refused with a concrete remedy; registering with deterministic=True
+        succeeds and matches the live view."""
+        with tempfile.TemporaryDirectory() as d:
+            conn = sqlite3.connect(os.path.join(d, "db.sqlite"))
+            try:
+                counter = [0]
+
+                def nxt() -> int:
+                    val = counter[0]
+                    counter[0] += 1
+                    return val
+
+                conn.create_function("nxt", 0, nxt)
+                conn.create_function("lower", 1, lambda x: f"{x}-{nxt()}")
+                conn.create_function("det_triple", 1, lambda x: None if x is None else x * 3, deterministic=True)
+                conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, v INTEGER NOT NULL) STRICT")
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(1, "a", 10), (2, "b", 20)])
+                conn.commit()
+
+                mgr = MaterializedViewManager(conn)
+                for vname, vsql, expect_fn in (
+                    ("mv_nxt", "SELECT id, nxt() AS u FROM t", "NXT/0"),
+                    ("mv_nxt_where", "SELECT id, v FROM t WHERE v > nxt()", "NXT/0"),
+                    ("mv_lower_nondet", "SELECT id, lower(g) AS lg FROM t", "LOWER/1"),
+                    ("mv_ver", "SELECT id, sqlite_version() AS sv FROM t", "SQLITE_VERSION/0"),
+                ):
+                    with self.subTest(refused=vname):
+                        try:
+                            mgr.register_view(f"CREATE VIEW {vname} AS {vsql};")
+                        except UnsupportedMaterializedViewError as exc:
+                            msg = str(exc)
+                            self.assertIn(expect_fn, msg)
+                            self.assertIn("SQLITE_DETERMINISTIC", msg)
+                            self.assertIn("deterministic=True", msg)
+                        except Exception as exc:
+                            self.fail(f"expected UnsupportedMaterializedViewError for {vname}, got {type(exc).__name__}: {exc}")
+                        else:
+                            self.fail(f"expected UnsupportedMaterializedViewError for {vname}")
+
+                # Deterministic UDF registers cleanly and stays exact across DML + rollback.
+                det_sql = "SELECT id, det_triple(v) AS tv FROM t"
+                plan = mgr.register_view(f"CREATE VIEW mv_det AS {det_sql};")
+                self.assertEqual(plan.strategy, T1)
+                for stmt in (
+                    "INSERT INTO t VALUES (3, 'c', 30)",
+                    "UPDATE t SET v = 15 WHERE id = 1",
+                    "DELETE FROM t WHERE id = 2",
+                ):
+                    conn.execute(stmt)
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM mv_det ORDER BY id").fetchall(),
+                        conn.execute(det_sql + " ORDER BY id").fetchall(),
+                    )
+                conn.execute("INSERT INTO t VALUES (4, 'd', 40)")
+                conn.rollback()
+                self.assertEqual(
+                    conn.execute("SELECT * FROM mv_det ORDER BY id").fetchall(),
+                    conn.execute(det_sql + " ORDER BY id").fetchall(),
+                )
+            finally:
+                conn.close()
+
     def test_application_overrides_of_built_ins(self) -> None:
         # create_aggregate/create_function reusing a built-in name override
         # it (PRAGMA function_list lists both): never maintained as the
@@ -215,8 +282,8 @@ class SqliteTests(unittest.TestCase):
 
             conn.create_aggregate("hex", 1, Total)  # pyright: ignore[reportArgumentType]  # sqlite3 aggregate protocol
             conn.create_aggregate("max", 1, Total)  # pyright: ignore[reportArgumentType]  # sqlite3 aggregate protocol
-            conn.create_function("lower", 1, lambda x: None if x is None else -x)
-            conn.create_function("abs", 1, lambda x: 7)
+            conn.create_function("lower", 1, lambda x: None if x is None else -x, deterministic=True)
+            conn.create_function("abs", 1, lambda x: 7, deterministic=True)
             try:
                 mgr = MaterializedViewManager(conn)
                 _drive(
@@ -713,7 +780,7 @@ class SqliteWithoutFunctionListTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             conn = sqlite3.connect(os.path.join(d, "db.sqlite"), factory=_NoFunctionListConnection)
             try:
-                conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x)
+                conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
                 conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")
                 conn.execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, NULL)")
                 conn.commit()

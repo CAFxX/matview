@@ -28,6 +28,7 @@ from .native_functions import (
     catalog_set_returning_functions,
     classify as classify_native_functions,
     enforce_pg_function_volatility,
+    enforce_sqlite_function_determinism,
     overridden_modelled_functions,
     set_returning_functions,
     unclassified_calls,
@@ -2884,6 +2885,8 @@ class MaterializedViewManager:
         if self.dialect == Dialect.POSTGRES:
             enforce_pg_function_volatility(self.conn, spec)
             spec = self._with_catalog_set_returning(spec)
+        elif self.dialect == Dialect.SQLITE:
+            enforce_sqlite_function_determinism(self.conn, spec)
         if self.dialect != Dialect.MYSQL:
             overridden = overridden_modelled_functions(self.conn, spec, self.dialect)
             if overridden:
