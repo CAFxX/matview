@@ -2497,3 +2497,83 @@ class TestPgPlainViewAliasCapture(unittest.TestCase):
             )
         finally:
             pg.close()
+
+
+class TestCreateViewColumnListRefusal(unittest.TestCase):
+    """CREATE VIEW mv (a, b) AS ... is refused with UnsupportedMaterializedViewError
+    and a safe remedy (including views whose ORDER BY/GROUP BY/HAVING references an
+    output alias); the remedied view matches the native column-list view (both rows
+    and column names)."""
+
+    def test_refuses_create_view_column_list_with_remedy_and_matches_native_view(self) -> None:
+        import sqlite3
+
+        schema_sqlite = "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;"
+        schema_srv = "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL);"
+        bad_sql = "CREATE VIEW mv (a, b) AS SELECT k, COUNT(*) FROM t GROUP BY k;"
+        for dialect, schema in (
+            (Dialect.SQLITE, schema_sqlite),
+            (Dialect.POSTGRES, schema_srv),
+            (Dialect.MYSQL, schema_srv),
+        ):
+            with self.subTest(dialect=dialect):
+                try:
+                    generate_materialized_view(schema, bad_sql, dialect=dialect, ignore_limitations=True)
+                except UnsupportedMaterializedViewError as exc:
+                    msg = str(exc)
+                    self.assertIn("CREATE VIEW column list", msg)
+                    self.assertIn("a, b", msg)
+                    self.assertIn("Remedy:", msg)
+                    self.assertIn("ORDER BY/GROUP BY/HAVING", msg)
+                    self.assertIn("FROM (<query>) AS s", msg)
+                except Exception as exc:
+                    self.fail(
+                        f"expected UnsupportedMaterializedViewError, got {type(exc).__name__}: {exc}"
+                    )
+                else:
+                    self.fail("expected UnsupportedMaterializedViewError for CREATE VIEW column list")
+
+        # Independent oracle: create the ORIGINAL column-list views natively on SQLite
+        # and compare SELECT * (both column names and rows) against the remedied MVs.
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(
+                schema_sqlite
+                + "INSERT INTO t VALUES (1, 10, 5), (2, 10, 7), (3, 20, 9), (4, 30, 10);"
+                + "CREATE VIEW orig_mv (a, b) AS SELECT k, COUNT(*) FROM t GROUP BY k;"
+                + "CREATE VIEW orig_o2 (a) AS SELECT v AS k FROM t ORDER BY k LIMIT 2;"
+            )
+            con.commit()
+            mgr = MaterializedViewManager(con, dialect=Dialect.SQLITE)
+            mgr.sync_views([
+                "CREATE VIEW mv AS SELECT k AS a, COUNT(*) AS b FROM t GROUP BY k;",
+                "CREATE VIEW mv_o2 AS SELECT s.k AS a FROM (SELECT v AS k FROM t ORDER BY k LIMIT 2) AS s;",
+            ])
+
+            def _assert_matches(mv_name: str, orig_name: str, order_by: str) -> None:
+                c_mv = con.execute(f"SELECT * FROM {mv_name} {order_by}")
+                c_orig = con.execute(f"SELECT * FROM {orig_name} {order_by}")
+                self.assertEqual(
+                    [d[0] for d in c_mv.description],
+                    [d[0] for d in c_orig.description],
+                    f"{mv_name} column names differ from native {orig_name}",
+                )
+                self.assertEqual(c_mv.fetchall(), c_orig.fetchall(), f"{mv_name} rows differ from native {orig_name}")
+
+            _assert_matches("mv", "orig_mv", "ORDER BY a")
+            _assert_matches("mv_o2", "orig_o2", "")
+            for stmt in (
+                "INSERT INTO t VALUES (5, 20, 1)",
+                "UPDATE t SET k = 10, v = 2 WHERE id = 3",
+                "DELETE FROM t WHERE id = 1",
+            ):
+                con.execute(stmt)
+                con.commit()
+                _assert_matches("mv", "orig_mv", "ORDER BY a")
+                _assert_matches("mv_o2", "orig_o2", "")
+            con.execute("INSERT INTO t VALUES (6, 10, 0)")
+            con.rollback()
+            _assert_matches("mv", "orig_mv", "ORDER BY a")
+            _assert_matches("mv_o2", "orig_o2", "")
+        finally:
+            con.close()

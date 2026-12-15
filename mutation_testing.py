@@ -2088,6 +2088,16 @@ MUTANTS = (
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_named_remedies_register_and_equal_the_live_view"
         ),
     ),
+    Mutant(
+        name="create-view-column-list-raw-value-error",
+        source_path="matview/sql_frontend.py",
+        original="        isinstance(view_tbl, sqlglot_exp.Schema)\n        and isinstance(view_tbl.this, sqlglot_exp.Table)",
+        replacement="        False and isinstance(view_tbl, sqlglot_exp.Schema)\n        and isinstance(view_tbl.this, sqlglot_exp.Table)",
+        target_test=(
+            "test_generated_code_environment.TestCreateViewColumnListRefusal."
+            "test_refuses_create_view_column_list_with_remedy_and_matches_native_view"
+        ),
+    ),
 )
 
 
