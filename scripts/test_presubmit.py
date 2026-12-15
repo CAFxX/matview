@@ -748,7 +748,7 @@ class StampTests(TmpCase):
 class FailureTests(TmpCase):
     def test_failing_step_fails_run_with_github_skip_semantics(self) -> None:
         repo = make_repo(self.tmp)
-        runner = FakeRunner(fail_when="python3 test_concurrent_backfill.py")
+        runner = FakeRunner(fail_when="python3 tests/test_concurrent_backfill.py")
         outcome, text = run_fake(repo, runner, self.tmp, only=["sqlite"])
         self.assertEqual(outcome.exit_code, ps.EXIT_FAILED)
         r = {x.key: x for x in outcome.results}["sqlite[python-version=3.11]"]
@@ -787,7 +787,7 @@ class FailureTests(TmpCase):
 
     def test_keep_going_runs_remaining_steps(self) -> None:
         repo = make_repo(self.tmp)
-        runner = FakeRunner(fail_when="python3 test_concurrent_backfill.py")
+        runner = FakeRunner(fail_when="python3 tests/test_concurrent_backfill.py")
         outcome, _ = run_fake(repo, runner, self.tmp, only=["sqlite"], keep_going=True)
         r = {x.key: x for x in outcome.results}["sqlite[python-version=3.11]"]
         self.assertEqual(r.status, "failed")
@@ -795,18 +795,19 @@ class FailureTests(TmpCase):
 
     def test_repeat_detects_flaky_concurrency_step(self) -> None:
         repo = make_repo(self.tmp)
-        (repo / "test_concurrent_backfill.py").write_text("import threading\n")
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests" / "test_concurrent_backfill.py").write_text("import threading\n")
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "t")
-        runner = FakeRunner(fail_when="python3 test_concurrent_backfill.py", fail_attempts=[2])
+        runner = FakeRunner(fail_when="python3 tests/test_concurrent_backfill.py", fail_attempts=[2])
         outcome, text = run_fake(repo, runner, self.tmp, only=["sqlite[python-version=3.11]"], repeat=3,
                                  keep_going=True)
         self.assertEqual(outcome.exit_code, ps.EXIT_FAILED)
         self.assertIn("FLAKY/FAILED 1/3", text)
-        n = sum(1 for s, _ in runner.scripts() if "python3 test_concurrent_backfill.py" in s)
+        n = sum(1 for s, _ in runner.scripts() if "python3 tests/test_concurrent_backfill.py" in s)
         self.assertEqual(n, 3)
         # Non-concurrency steps are not repeated.
-        self.assertEqual(sum(1 for s, _ in runner.scripts() if "python3 test_cli_diff.py" in s), 1)
+        self.assertEqual(sum(1 for s, _ in runner.scripts() if "python3 tests/test_cli_diff.py" in s), 1)
 
     def test_service_health_failure_fails_job_and_collects_logs(self) -> None:
         repo = make_repo(self.tmp, postgres_services=True)
@@ -961,7 +962,7 @@ class FastTierTests(TmpCase):
         self.assertIsNone(ps.parse_ci_parallel("python3 test_cli_diff.py"))
 
     def test_fast_tier_narrows_the_ci_parallel_step_to_affected_tasks(self) -> None:
-        repo = make_repo(self.tmp, extra_change="test_cli_diff.py")
+        repo = make_repo(self.tmp, extra_change="tests/test_cli_diff.py")
         runner = FakeRunner(runtimes_ok=(), pythons=("3.11",))
         run_fake(repo, runner, self.tmp, tier="fast")
         pools = [s for s, _ in runner.scripts() if "scripts/ci_parallel.py" in s]
@@ -969,26 +970,27 @@ class FastTierTests(TmpCase):
         self.assertEqual(sum("mutation_testing.py --shard 0/" in s for s in pools), 1,
                          "the fast tier runs the mutation job's pool once")
         for script in pools:
-            tasks = set(re.findall(r"(test_\w+\.py)", script))
-            self.assertLessEqual(tasks, {"test_cli_diff.py", *ps.FAST_CORE_TESTS}, script)
+            tasks = set(re.findall(r"((?:tests/)?test_\w+\.py)", script))
+            self.assertLessEqual(tasks, {"tests/test_cli_diff.py", *ps.FAST_CORE_TESTS}, script)
 
     def test_fast_tier_runs_core_and_affected_only_and_never_stamps(self) -> None:
-        repo = make_repo(self.tmp, extra_change="test_cli_diff.py")
+        repo = make_repo(self.tmp, extra_change="tests/test_cli_diff.py")
         runner = FakeRunner(runtimes_ok=(), pythons=("3.11",))
         outcome, text = run_fake(repo, runner, self.tmp, tier="fast")
         self.assertEqual(outcome.exit_code, ps.EXIT_GREEN, text)
         self.assertIsNone(outcome.stamp)
         self.assertIn("NOT a CI-equivalence claim", text)
         ran = [s for s, _ in runner.scripts()]
-        ran_tests = sorted(set(re.findall(r"(test_\w+\.py)", "\n".join(ran))))
-        self.assertEqual(ran_tests, sorted({"test_cli_diff.py", *ps.FAST_CORE_TESTS}))
+        ran_tests = sorted(set(re.findall(r"((?:tests/)?test_\w+\.py)", "\n".join(ran))))
+        self.assertEqual(ran_tests, sorted({"tests/test_cli_diff.py", *ps.FAST_CORE_TESTS}))
         self.assertFalse(any("docker" in c[1][0] for c in runner.calls if c[0] == "run"))
         self.assertIn("NOT VERIFIED (required by CI)", text)
 
 
     def test_fast_preflight_compiles_and_imports_for_real(self) -> None:
         repo = make_repo(self.tmp, extra_change="helper_mod.py")
-        (repo / "test_sqlite_runtime_boundaries.py").write_text("import helper_mod\n")
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests" / "test_sqlite_runtime_boundaries.py").write_text("import helper_mod\n")
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "t")
         runner = FakeRunner(runtimes_ok=(), pythons=("3.11",))

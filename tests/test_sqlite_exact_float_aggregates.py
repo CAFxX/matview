@@ -1080,7 +1080,7 @@ class TestUpgradeFromPreviousGenerator(ExactAssertions):
     rebuilt -- never kept with drifting triggers or repopulated into the old
     backing table."""
 
-    FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "sqlite_install_generator_v1.json")
+    FIXTURE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures", "sqlite_install_generator_v1.json")
     VIEWS = {
         "v_single": "SELECT g, SUM(x) AS s, AVG(x) AS a, TOTAL(x) AS tt FROM t GROUP BY g",
         "v_join": "SELECT p.g AS g, SUM(o.x) AS s FROM o JOIN p ON o.pid = p.pid GROUP BY p.g",

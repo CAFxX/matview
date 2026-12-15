@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import py_compile
 import shutil
 import subprocess
@@ -45,9 +46,9 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE_DIR = "matview"
 COPIED_FILES: Tuple[str, ...] = (
     "matview_sync.py",
-    "test_matview_sync.py",
-    "test_native_statistical_aggregates.py",
-    "test_comparison_class.py",
+    "tests/test_matview_sync.py",
+    "tests/test_native_statistical_aggregates.py",
+    "tests/test_comparison_class.py",
 )
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
@@ -2136,9 +2137,9 @@ def validate_catalog(mutants: Sequence[Mutant]) -> None:
     for mutant in mutants:
         _require_single_site(ROOT, mutant)
         target_mod = _target_test_module(mutant.target_test)
-        if not (ROOT / f"{target_mod}.py").is_file():
+        if not (ROOT / "tests" / f"{target_mod}.py").is_file():
             raise RuntimeError(
-                f"{mutant.name}: target test module {target_mod}.py does not exist"
+                f"{mutant.name}: target test module tests/{target_mod}.py does not exist"
             )
 
 
@@ -2187,20 +2188,26 @@ def _copy_tree(worktree: Path, target_module: str) -> None:
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     files_to_copy: List[str] = list(COPIED_FILES)
-    target_file = f"{target_module}.py"
+    target_file = f"tests/{target_module}.py"
     if target_file not in files_to_copy:
         files_to_copy.append(target_file)
     for filename in files_to_copy:
-        shutil.copy2(ROOT / filename, worktree / filename)
+        dest = worktree / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / filename, dest)
     sources = [p.relative_to(worktree) for p in sorted((worktree / PACKAGE_DIR).rglob("*.py"))]
     for relative in [*sources, *map(Path, files_to_copy)]:
         _install_bytecode(ROOT, worktree, relative)
 
 
 def _run(root: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    extra = f"{root}{os.pathsep}{root / 'tests'}"
+    env["PYTHONPATH"] = extra + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return subprocess.run(
         [sys.executable, "-B", *args],
         cwd=root,
+        env=env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
