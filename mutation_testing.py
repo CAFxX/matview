@@ -1069,9 +1069,9 @@ MUTANTS = (
     ),
     Mutant(
         name="user-index-backing-col-map-drops-special-alias",
-        source_path="matview/maintenance/single.py",
-        original="                r'\\s+AS\\s+(?:\"(?:\"\"|[^\"])+\"|`(?:``|[^`])+`|\\[[^\\]]+\\]|[A-Za-z0-9_]+)\\s*$',",
-        replacement="                r'\\s+AS\\s+[A-Za-z0-9_\"`\\[\\]]+\\s*$',",
+        source_path="matview/dialects/emitters.py",
+        original="                and idx == len(toks) - 2\n                and _is_word_or_ident_token(toks[idx + 1])",
+        replacement="                and idx == len(toks) - 2\n                and toks[idx + 1].token_type != SQLGlotTokenType.IDENTIFIER\n                and _is_word_or_ident_token(toks[idx + 1])",
         target_test=(
             "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
             "test_dotted_base_tables_and_special_char_user_indexes"
