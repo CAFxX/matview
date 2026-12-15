@@ -9,7 +9,8 @@ in parallel inside one job without letting them interfere:
   after it ends), and the task's DSN environment variable is rewritten to point
   at it; tests already honour the database named in the DSN;
 * every task gets a private ``TMPDIR`` (SQLite files, scratch files) and a
-  private fuzz manifest path (``MATVIEW_FUZZ_MANIFEST``) when it sets none;
+  private fuzz manifest path (``MATVIEW_FUZZ_MANIFEST``, ``<--manifest-prefix>NN.json``)
+  when it sets none; a job that runs several pools gives each its own prefix;
 * tasks matching ``--one-at-a-time REGEX`` never overlap each other (they
   still overlap other tasks), bounding the server's peak memory;
 * tasks listed with ``--serial`` (concurrency tests with deliberate
@@ -20,7 +21,11 @@ in parallel inside one job without letting them interfere:
   Actions cache). Tasks without a record start before the recorded ones, in
   the order of a hash of their command, so a new task of unknown length never
   starts last. The file is advisory: it changes the start order only, never
-  which tasks run, and a missing or unreadable file is ignored.
+  which tasks run, and a missing or unreadable file is ignored;
+* with ``--fail-fast`` the first failed task stops the scheduling of new tasks
+  (parallel phase and serial phase): tasks already running finish and are
+  reported, tasks never started are listed as "not run". The exit status is
+  non-zero whenever a task failed, so a stopped run is never green.
 
 Each task's output is buffered and printed as one block when the task ends, so
 logs never interleave. The script fails if any task fails. A task is never
@@ -184,7 +189,7 @@ class Task:
     index: int
     command: str
     serial: bool
-    rc: Optional[int] = None
+    rc: Optional[int] = None  # None: never started (--fail-fast)
     seconds: float = 0.0
     output: str = ""
     notes: List[str] = field(default_factory=list)
@@ -205,6 +210,7 @@ def run_task(
     prefix: str,
     print_lock: threading.Lock,
     task_timeout: float,
+    manifest_prefix: str = "fuzz-campaign-task",
 ) -> None:
     db = f"{prefix}{task.index:02d}"
     env: Dict[str, str] = dict(os.environ)
@@ -212,7 +218,7 @@ def run_task(
     env["TMPDIR"] = tmp
     env.setdefault("MATVIEW_FUZZ_MANIFEST", "")
     if not env["MATVIEW_FUZZ_MANIFEST"]:
-        env["MATVIEW_FUZZ_MANIFEST"] = f"fuzz-campaign-task{task.index:02d}.json"
+        env["MATVIEW_FUZZ_MANIFEST"] = f"{manifest_prefix}{task.index:02d}.json"
     created: List[ServerDatabases] = []
     start = time.monotonic()
     try:
@@ -319,12 +325,14 @@ def run_parallel_phase(
     jobs: int,
     is_exclusive: Callable[[Task], bool],
     run: Callable[[Task], None],
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> None:
     """Run ``tasks`` on ``jobs`` workers, in order, never two exclusive tasks at once.
 
     A worker takes the first pending task it may start: an exclusive task only
     while no other exclusive task runs. When only blocked exclusive tasks are
-    pending, idle workers wait for the running one to finish.
+    pending, idle workers wait for the running one to finish. Once
+    ``should_stop()`` is true no further task is started; running ones finish.
     """
     pending = list(tasks)
     cond = threading.Condition()
@@ -334,7 +342,7 @@ def run_parallel_phase(
         while True:
             with cond:
                 while True:
-                    if not pending:
+                    if not pending or should_stop():
                         return
                     pick = next(
                         (t for t in pending if not (is_exclusive(t) and state["exclusive_running"])), None
@@ -368,6 +376,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--serial", action="append", default=[], help="a shell command run alone after the parallel phase")
     ap.add_argument("--db-prefix", default="mvw_task", help="prefix of the per-task database names")
     ap.add_argument(
+        "--manifest-prefix",
+        default="fuzz-campaign-task",
+        help="prefix of the per-task fuzz manifest files (<prefix>NN.json); give each pool of one job its own",
+    )
+    ap.add_argument(
         "--durations",
         metavar="FILE",
         default="",
@@ -379,6 +392,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1200.0,
         help="seconds after which a task is killed and fails, with its partial output printed (default 1200)",
+    )
+    ap.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="after the first failed task start no further task (running ones finish and are reported; "
+        "the tasks never started are listed as not run)",
     )
     ap.add_argument(
         "--one-at-a-time",
@@ -397,6 +416,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--jobs must be >= 1")
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", args.db_prefix):
         ap.error("--db-prefix must be a lowercase identifier")
+    if not re.fullmatch(r"fuzz-campaign[\w-]*", args.manifest_prefix):
+        ap.error("--manifest-prefix must start with fuzz-campaign (the artifact upload globs fuzz-campaign*.json)")
 
     tasks = [Task(i, cmd, False) for i, cmd in enumerate(args.task)]
     tasks += [Task(len(tasks) + i, cmd, True) for i, cmd in enumerate(args.serial)]
@@ -413,29 +434,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parallel = longest_first(parallel, durations)
         log("start order (recorded seconds, ? = unrecorded): "
             + "; ".join(f"{durations.get(t.command, '?')} {t.command}" for t in parallel))
+    stop = threading.Event()
+
+    def run_one(task: Task) -> None:
+        run_task(task, servers, args.db_prefix, lock, args.task_timeout, args.manifest_prefix)
+        if args.fail_fast and task.rc != 0:
+            stop.set()
+
     run_parallel_phase(
         parallel,
         args.jobs,
         (lambda t: bool(exclusive.search(t.command))) if exclusive else (lambda t: False),
-        lambda t: run_task(t, servers, args.db_prefix, lock, args.task_timeout),
+        run_one,
+        stop.is_set,
     )
-    for task in (t for t in tasks if t.serial):
-        run_task(task, servers, args.db_prefix, lock, args.task_timeout)
+    for task in (t for t in tasks if t.serial and not stop.is_set()):
+        run_one(task)
     wall = time.monotonic() - t0
     if args.durations:
         save_durations(args.durations, durations, tasks)
 
     print("\nTask durations (slowest first):")
     for task in sorted(tasks, key=lambda t: -t.seconds):
-        mark = "ok  " if task.rc == 0 else "FAIL"
+        mark = "NOT RUN" if task.rc is None else "ok  " if task.rc == 0 else "FAIL"
         print(f"  {mark} {task.seconds:7.1f}s  {'[serial] ' if task.serial else ''}{task.command}")
     busy = sum(t.seconds for t in tasks)
     print(f"Wall {wall:.1f}s for {busy:.1f}s of task time (x{busy / wall if wall else 0:.2f}).")
-    failed = [t for t in tasks if t.rc != 0]
+    failed = [t for t in tasks if t.rc is not None and t.rc != 0]
+    not_run = [t for t in tasks if t.rc is None]
+    if not_run:
+        print(f"{len(not_run)} task(s) not run after the first failure (--fail-fast): "
+              + "; ".join(shlex.quote(t.command) for t in not_run))
     if failed:
         print(f"{len(failed)} task(s) failed: " + "; ".join(shlex.quote(t.command) for t in failed))
-        return 1
-    return 0
+    return 1 if failed or not_run else 0  # a task that never ran is never a pass
 
 
 if __name__ == "__main__":

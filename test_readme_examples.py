@@ -358,8 +358,8 @@ def _job_database(job: Dict[str, Any], row: Dict[str, Any]) -> str:
     driver = row.get("pip-pkg") or row.get("sqlite-engine") or row.get("engine")
     if not driver and row.get("backend") not in (None, "", "sqlite"):
         driver = row["backend"]
-    if driver:
-        return f"SQLite via `{driver}`"
+    if driver:  # one package, or several for a cell that runs several drivers
+        return "SQLite via " + ", ".join(f"`{d}`" for d in str(driver).split())
     return "SQLite bundled with CPython (`sqlite3`)"
 
 
@@ -401,7 +401,7 @@ def render_matrix() -> str:
     parts: List[str] = []
     for title, fname in (
         ("PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fixed fuzz seeds only)", "ci.yml"),
-        ("Extended random-seed fuzz ([`ci-extended.yml`](.github/workflows/ci-extended.yml); every push to master, nightly and on demand; not a merge gate, failures open an issue)", "ci-extended.yml"),
+        ("Extended random-seed fuzz ([`ci-extended.yml`](.github/workflows/ci-extended.yml); every push to master (a burst runs its newest tip), every 6 hours and on demand; not a merge gate, failures open an issue)", "ci-extended.yml"),
         ("Deferred compatibility sweep ([`ci-deferred.yml`](.github/workflows/ci-deferred.yml); nightly, scale-3 fuzz weekly; not a merge gate, scheduled failures open an issue)", "ci-deferred.yml"),
     ):
         parts.append(f"{title}:\n")
@@ -442,12 +442,8 @@ def _engine_cells(rows: Sequence[Tuple[str, str, str]]) -> Tuple[Dict[str, List[
             pythons.append(py)
         images = re.findall(r"`([^`:]+):([^`]+)`", db)
         if not images:
-            if "bundled with CPython" in db:
-                label = "Python `sqlite3`"
-            else:
-                label = db.removeprefix("SQLite via ")
-            if label not in products["SQLite"]:
-                products["SQLite"].append(label)
+            labels = ["Python `sqlite3`"] if "bundled with CPython" in db else db.removeprefix("SQLite via ").split(", ")
+            products["SQLite"] += [label for label in labels if label not in products["SQLite"]]
             continue
         for image, tag in images:
             for name, product, prefix in _SERVER_IMAGES:

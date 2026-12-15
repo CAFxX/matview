@@ -300,6 +300,8 @@ class DriftTests(unittest.TestCase):
             "exclude": lambda wf: wf["jobs"]["sqlite"]["strategy"]["matrix"].__setitem__("exclude", [{"python-version": "3.11"}]),
             "working-directory": lambda wf: wf["jobs"]["sqlite"]["steps"][3].__setitem__("working-directory", "x"),
             "continue-on-error": lambda wf: wf["jobs"]["sqlite"].__setitem__("continue-on-error", True),
+            "cached path": lambda wf: wf["jobs"]["sqlite"]["steps"].insert(
+                1, {"uses": "actions/cache/save@v4", "with": {"path": "ci-durations-x.txt"}}),
             "shell pwsh": lambda wf: wf["jobs"]["sqlite"]["steps"][3].__setitem__("shell", "pwsh"),
         }
         for label, fn in cases.items():
@@ -349,7 +351,7 @@ class DriftTests(unittest.TestCase):
         def fuzz_targets(wf: Dict[str, Any]) -> List[str]:
             jobs = ps.build_jobs(wf, ["sqlite-compat"])
             return [
-                [s for s in j.steps if s.run == "python3 test_matview_sync.py"][0].env["MATVIEW_FUZZ_TARGET"]
+                [s for s in j.steps if "scripts/ci_parallel.py" in (s.run or "")][0].env["MATVIEW_FUZZ_TARGET"]
                 for j in jobs
             ]
 
@@ -361,7 +363,7 @@ class DriftTests(unittest.TestCase):
         )
         # GitHub renders a property missing from a matrix row as the empty string.
         rows[0]["extra"] = "x"
-        step = [s for s in wf["jobs"]["sqlite-compat"]["steps"] if s.get("run") == "python3 test_matview_sync.py"][0]
+        step = [s for s in wf["jobs"]["sqlite-compat"]["steps"] if "scripts/ci_parallel.py" in str(s.get("run"))][0]
         step["env"]["MATVIEW_FUZZ_TARGET"] = "${{ matrix.label }}/${{ matrix.extra }}/"
         self.assertEqual(fuzz_targets(wf), [f"{r['label']}/{r.get('extra', '')}/" for r in rows])
         self.assertTrue(all(t.endswith("//") for t in fuzz_targets(wf)[1:]))
@@ -534,7 +536,7 @@ class ContainerRuntimeTests(TmpCase):
         self.assertIsNone(outcome.stamp)
         by = {r.key: r for r in outcome.results}
         native = [k for k in by if k.startswith(("postgres", "mysql"))]
-        self.assertEqual(len(native), 16)
+        self.assertEqual(len(native), 15)
         for k in native:
             self.assertEqual(by[k].status, "incomplete", k)
             self.assertIn("NOT verified", " ".join(by[k].reasons))
@@ -643,7 +645,7 @@ class StampTests(TmpCase):
         data = json.loads(outcome.stamp.read_text())
         self.assertEqual(data["tree"], git(repo, "rev-parse", "HEAD^{tree}").strip())
         self.assertEqual(data["head"], git(repo, "rev-parse", "HEAD").strip())
-        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 3 + 3 * 2 + 2 * 2 + 3 * 2)
+        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 1 + 3 * 2 + 2 * 2 + (1 + 2 * 2))
         self.assertTrue(data["not_covered"])
         self.assertTrue(str(outcome.stamp).startswith(str(repo / ".git")))
         self.assertEqual(git(repo, "status", "--porcelain").strip(), "")
@@ -671,7 +673,7 @@ class StampTests(TmpCase):
             return self.check(repo)
 
         for label, fn in {
-            "missing job": lambda d: d["jobs"].pop("mysql-compat[mariadb-version=12.3,part=modules]"),
+            "missing job": lambda d: d["jobs"].pop("mysql-compat[mariadb-version=12.3,part=modules,suites=no,modules=yes]"),
             "incomplete job": lambda d: d["jobs"]["postgres[pg-version=18,part=suites]"].__setitem__("status", "incomplete"),
             "substituted job": lambda d: d["jobs"]["sqlite[python-version=3.15]"].__setitem__("status", "substituted"),
             "wrong tree": lambda d: d.__setitem__("tree", "0" * 40),

@@ -5,7 +5,8 @@ The deferred sweep runs the gate's native test modules against newer engine
 releases (the ``newest-engine-modules`` job of ci-deferred.yml). It takes the
 command from the gate job itself, so the module list cannot drift between the
 two workflows: the part's step is the one conditioned on ``matrix.part == '<part>'``
-whose name starts with ``Run the``.
+(or, in a job whose cells may run both parts, ``matrix.<part> == 'yes'``) whose name
+starts with ``Run the``.
 
     python3 scripts/gate_commands.py mysql modules
     bash -c "$(python3 scripts/gate_commands.py mysql-compat modules)"
@@ -26,11 +27,11 @@ GATE_WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 def gate_command(workflow: Dict[str, Any], job: str, part: str) -> str:
     """The ``run`` script of ``job``'s ``part`` test step; ValueError unless exactly one step matches."""
     steps = ((workflow.get("jobs") or {}).get(job) or {}).get("steps") or []
-    wanted = f"matrix.part == '{part}'"
+    wanted = (f"matrix.part == '{part}'", f"matrix.{part} == 'yes'")
     runs = [
         str(step["run"])
         for step in steps
-        if wanted in str(step.get("if", "")) and str(step.get("name", "")).startswith("Run the")
+        if any(w in str(step.get("if", "")) for w in wanted) and str(step.get("name", "")).startswith("Run the")
     ]
     if len(runs) != 1:
         raise ValueError(f"ci.yml job {job!r} has {len(runs)} test steps for part {part!r}, expected exactly 1")

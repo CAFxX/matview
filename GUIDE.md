@@ -900,19 +900,19 @@ PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fix
 | SQLite 3 (Python 3.15) | 3.15 | SQLite bundled with CPython (`sqlite3`) |
 | SQLite 3 mutation sensitivity + differential fuzzer (Python 3.11) | 3.11 | SQLite bundled with CPython (`sqlite3`) |
 | SQLite 3 mutation sensitivity + differential fuzzer (Python 3.15) | 3.15 | SQLite bundled with CPython (`sqlite3`) |
-| APSW SQLite | 3.12 | SQLite via `apsw` |
-| SQLCipher 4 | 3.12 | SQLite via `sqlcipher3-binary` |
-| Turso libSQL | 3.12 | SQLite via `libsql-experimental` |
+| SQLite drivers (APSW, SQLCipher 4, Turso libSQL) | 3.12 | SQLite via `apsw`, `sqlcipher3-binary`, `libsql-experimental` |
 | PostgreSQL 15 (suites,modules) | 3.12 | `postgres:15` |
 | PostgreSQL 18 (suites,modules) | 3.12 | `postgres:18` |
 | PostgreSQL 19 (suites,modules) | 3.12 | `postgres:19` |
 | MySQL 8.4 (suites,modules) | 3.12 | `mysql:8.4` |
 | MySQL 9.7 (suites,modules) | 3.12 | `mysql:9.7` |
-| MariaDB 10.11 LTS (suites,modules) | 3.12 | `mariadb:10.11` |
-| MariaDB 11.8 LTS (suites,modules) | 3.12 | `mariadb:11.8` |
-| MariaDB 12.3 LTS (suites,modules) | 3.12 | `mariadb:12.3` |
+| MariaDB 10.11 LTS (suites+modules) | 3.12 | `mariadb:10.11` |
+| MariaDB 11.8 LTS (suites) | 3.12 | `mariadb:11.8` |
+| MariaDB 11.8 LTS (modules) | 3.12 | `mariadb:11.8` |
+| MariaDB 12.3 LTS (suites) | 3.12 | `mariadb:12.3` |
+| MariaDB 12.3 LTS (modules) | 3.12 | `mariadb:12.3` |
 
-Extended random-seed fuzz ([`ci-extended.yml`](.github/workflows/ci-extended.yml); every push to master, nightly and on demand; not a merge gate, failures open an issue):
+Extended random-seed fuzz ([`ci-extended.yml`](.github/workflows/ci-extended.yml); every push to master (a burst runs its newest tip), every 6 hours and on demand; not a merge gate, failures open an issue):
 
 | CI job | Python | Database |
 | --- | --- | --- |
