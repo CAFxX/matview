@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import re
 import sqlite3
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+
+from sqlglot import TokenType as SQLGlotTokenType
 
 from sqlalchemy import create_engine as _sa_create_engine, event as _sa_event, inspect as _sa_inspect
 from sqlalchemy.engine import Connection as _SAConnection, Engine as _SAEngine
@@ -27,7 +28,8 @@ from .engines import (
     parse_engine_version,
 )
 from .logical_ir import ColumnDef, TableIndexDef, TableSchema
-from .sql_frontend import _strip_sql_comments, parse_table_index_def, parse_table_schema
+from .sql_frontend import _strip_sql_comments, _tokenize_sql, parse_table_index_def, parse_table_schema
+from .sql_type_text import parse_type_text
 
 def detect_engine_version(
     conn: Any,
@@ -493,11 +495,14 @@ def _format_sa_column_type(
     precision = getattr(col_type, "precision", None)
     scale = getattr(col_type, "scale", None)
     raw_str = str(col_type).upper()
+    raw_tt = parse_type_text(raw_str, dialect)
+    head_words = set(raw_tt.head_words) if raw_tt is not None else set()
+    first_head = raw_tt.head_words[0] if raw_tt is not None and raw_tt.head_words else ""
     if precision is not None and scale is not None and (
-        "NUMERIC" in raw_str or "DECIMAL" in raw_str
+        "NUMERIC" in head_words or "DECIMAL" in head_words
     ):
         raw_str = f"DECIMAL({int(precision)}, {int(scale)})"
-    elif (from_domain or _in_array) and raw_str.startswith("VARCHAR") and not getattr(col_type, "length", None):
+    elif (from_domain or _in_array) and first_head == "VARCHAR" and not getattr(col_type, "length", None):
         raw_str = "VARCHAR"
     elif (
         dialect == Dialect.POSTGRES and (from_domain or _in_array)
@@ -507,7 +512,7 @@ def _format_sa_column_type(
         # element) would be CHAR(1); BPCHAR is the unbounded blank-padded type
         # (same result type as CHAR(n)).
         raw_str = "BPCHAR"
-    elif dialect == Dialect.POSTGRES and raw_str.startswith("VARCHAR") and not getattr(col_type, "length", None):
+    elif dialect == Dialect.POSTGRES and first_head == "VARCHAR" and not getattr(col_type, "length", None):
         raw_str = "VARCHAR"
     elif dialect == Dialect.POSTGRES and raw_str in ("TIMESTAMP", "TIME"):
         # SQLAlchemy prints TIMESTAMP(precision=p, timezone=True) as plain
@@ -557,8 +562,10 @@ def _format_sa_column_type(
         members = getattr(col_type, "enums", None) or getattr(col_type, "values", None)
         if members:
             raw_str = raw_str + "(" + ", ".join("'" + str(m).replace("'", "''") + "'" for m in members) + ")"
-    if getattr(col_type, "unsigned", False) and "UNSIGNED" not in raw_str:
-        raw_str = f"{raw_str} UNSIGNED"
+    if getattr(col_type, "unsigned", False):
+        cur_tt = parse_type_text(raw_str, dialect)
+        if cur_tt is None or "UNSIGNED" not in cur_tt.modifiers:
+            raw_str = f"{raw_str} UNSIGNED"
     if domain_collation:
         raw_str = f'{raw_str} COLLATE "{domain_collation}"'
     return raw_str
@@ -1469,17 +1476,42 @@ def introspect_sqlite_schemas(
             pk_cols_seq = tuple(name for _, name in pk_entries)
             pk_count = len(pk_cols_seq)
             raw_tbl_sql = _strip_sql_comments(table_sqls.get(t_str.lower(), ""))
-            rparen_idx = raw_tbl_sql.rfind(")")
-            fb_tail = raw_tbl_sql[rparen_idx + 1 :] if rparen_idx >= 0 else ""
-            fb_without_rowid = bool(re.search(r"\bWITHOUT\s+ROWID\b", fb_tail, re.IGNORECASE))
-            fb_strict = bool(re.search(r"\bSTRICT\b", fb_tail, re.IGNORECASE))
-            fb_pk_desc = bool(
-                re.search(
-                    r"\bPRIMARY\s+KEY\s+DESC\b|\bPRIMARY\s+KEY\s*\([^)]*\bDESC\b",
-                    raw_tbl_sql,
-                    re.IGNORECASE,
-                )
+            try:
+                tbl_toks = _tokenize_sql(raw_tbl_sql, read="sqlite")
+            except Exception:
+                tbl_toks = []
+            last_rparen_idx: Optional[int] = None
+            for idx_t, t in enumerate(tbl_toks):
+                if t.token_type == SQLGlotTokenType.R_PAREN:
+                    last_rparen_idx = idx_t
+            tail_toks = tbl_toks[last_rparen_idx + 1 :] if last_rparen_idx is not None else []
+            fb_without_rowid = any(
+                tail_toks[i].text.upper() == "WITHOUT"
+                and i + 1 < len(tail_toks)
+                and tail_toks[i + 1].text.upper() == "ROWID"
+                for i in range(len(tail_toks))
             )
+            fb_strict = any(t.text.upper() == "STRICT" for t in tail_toks)
+            fb_pk_desc = False
+            n_tbl_toks = len(tbl_toks)
+            for idx_t in range(n_tbl_toks - 2):
+                if (
+                    tbl_toks[idx_t].text.upper() == "PRIMARY"
+                    and tbl_toks[idx_t + 1].text.upper() == "KEY"
+                ):
+                    nxt = tbl_toks[idx_t + 2]
+                    if nxt.token_type == SQLGlotTokenType.DESC:
+                        fb_pk_desc = True
+                        break
+                    if nxt.token_type == SQLGlotTokenType.L_PAREN:
+                        k = idx_t + 3
+                        while k < n_tbl_toks and tbl_toks[k].token_type != SQLGlotTokenType.R_PAREN:
+                            if tbl_toks[k].token_type == SQLGlotTokenType.DESC:
+                                fb_pk_desc = True
+                                break
+                            k += 1
+                        if fb_pk_desc:
+                            break
             cols: Dict[str, ColumnDef] = {}
             for r in t_info:
                 c_name = str(r[1])
@@ -1490,7 +1522,7 @@ def introspect_sqlite_schemas(
                     and pk_count == 1
                     and not fb_without_rowid
                     and not fb_pk_desc
-                    and re.sub(r"\s+", " ", c_type.strip().upper()) == "INTEGER"
+                    and c_type.strip().upper() == "INTEGER"
                 )
                 c_notnull = bool(r[3]) or (c_pk and (fb_without_rowid or c_rowid_alias))
                 cols[c_name] = ColumnDef(
@@ -1621,7 +1653,7 @@ def _mysql_column_defs(
             "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",
         ) and col_type:
             # MariaDB appends `/* mariadb-5.3 */` comments to some temporal COLUMN_TYPE values.
-            dt_up = re.sub(r"\s*/\*.*?\*/", "", col_type).strip().upper()
+            dt_up = _strip_sql_comments(col_type, dialect=Dialect.MYSQL).strip().upper()
         elif dt_up in ("ENUM", "SET") and col_type and "(" in col_type:
             # Preserve exact member literal casing inside ENUM(...)/SET(...).
             dt_up = f"{dt_up}{col_type[col_type.index('('):]}"
