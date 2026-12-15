@@ -6579,7 +6579,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         # --- 1. Required `sqlglot` dependency, `requirements.txt`, AST, Formatter & Quoting ---
         self.assertFalse(hasattr(_mv_mod, "HAS_SQLGLOT"))
         self.assertIs(_mv_mod.sqlglot, _sg)
-        req_file = _pathlib.Path(__file__).resolve().parent / "requirements.txt"
+        req_file = _pathlib.Path(__file__).resolve().parent.parent / "requirements.txt"
         self.assertTrue(req_file.is_file(), "requirements.txt must exist in repository root")
         req_contents = req_file.read_text()
         for expected_dep in ("sqlglot", "psycopg2-binary", "pymysql", "cryptography"):

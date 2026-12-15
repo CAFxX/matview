@@ -161,6 +161,9 @@ def run_step(description: str, cmd: List[str], env_overrides: Optional[Dict[str,
     print(f"\n>>> [RUN] {description}")
     print(f"    Command: {' '.join(cmd)}")
     env = os.environ.copy()
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    extra_pp = f"{repo_root}{os.pathsep}{os.path.join(repo_root, 'tests')}"
+    env["PYTHONPATH"] = extra_pp + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     if env_overrides:
         env.update(env_overrides)
         for k, v in env_overrides.items():
@@ -201,10 +204,10 @@ def main() -> None:
         print("\n============================================================")
         print("Running Base SQLite and Query AST Test Suites")
         print("============================================================")
-        run_step("Query AST Recursive Generator Fuzzer", [python_bin, "test_query_ast_fuzzer.py"])
-        run_step("Query AST Materialized View Differential Tests", [python_bin, "test_query_ast_materialization.py"])
-        run_step("Core Materialized View Sync Tests (SQLite)", [python_bin, "test_matview_sync.py"])
-        run_step("Incremental Backfill Concurrency Tests (SQLite WAL)", [python_bin, "test_concurrent_backfill.py"])
+        run_step("Query AST Recursive Generator Fuzzer", [python_bin, "tests/test_query_ast_fuzzer.py"])
+        run_step("Query AST Materialized View Differential Tests", [python_bin, "tests/test_query_ast_materialization.py"])
+        run_step("Core Materialized View Sync Tests (SQLite)", [python_bin, "tests/test_matview_sync.py"])
+        run_step("Incremental Backfill Concurrency Tests (SQLite WAL)", [python_bin, "tests/test_concurrent_backfill.py"])
 
     if args.engine == "sqlite":
         print("\n[SUCCESS] SQLite test suites completed successfully.")
@@ -244,10 +247,10 @@ def main() -> None:
         run_step(f"Verify Native Engine [{eng['name']}]", [python_bin, "verify_engine_matrix.py"], verify_env)
 
         # Step B: Run full test suite with live integration tests
-        run_step(f"Run test_matview_sync.py [{eng['name']}]", [python_bin, "test_matview_sync.py"], engine_env)
+        run_step(f"Run tests/test_matview_sync.py [{eng['name']}]", [python_bin, "tests/test_matview_sync.py"], engine_env)
 
         # Step C: Run concurrent backfill tests
-        run_step(f"Run test_concurrent_backfill.py [{eng['name']}]", [python_bin, "test_concurrent_backfill.py"], engine_env)
+        run_step(f"Run tests/test_concurrent_backfill.py [{eng['name']}]", [python_bin, "tests/test_concurrent_backfill.py"], engine_env)
 
     print("\n============================================================")
     print("ALL DOCKER INTEGRATION TEST SUITES COMPLETED SUCCESSFULLY!")

@@ -168,6 +168,7 @@ permissions:
   pull-requests: read
 
 env:
+  PYTHONPATH: ".:tests"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Stream test output so per-suite progress and timing are visible live.
   PYTHONUNBUFFERED: "1"
@@ -215,8 +216,8 @@ jobs:
             // dependency/build configuration, generated artifacts, and
             // executable examples all force the normal matrix. README.md and
             // GUIDE.md are not whitelisted: their examples and generated
-            // tables are executed and checked by test_readme_examples.py and
-            // test_native_dml_interactions.py.
+            // tables are executed and checked by tests/test_readme_examples.py and
+            // tests/test_native_dml_interactions.py.
             const documentationPaths = [
               /^AGENTS\.md$/i,
               /^TODO\.md$/i,
@@ -284,7 +285,7 @@ jobs:
       # The cheap meta checks (seconds each) come first: a red run is reported
       # by this job in about a minute, before the pool and its slow tasks start.
       - name: Verify CI matrix definitions and engine verification
-        run: python3 test_p2_ci_matrix_verification.py
+        run: python3 tests/test_p2_ci_matrix_verification.py
 
       - name: Test the local presubmit gate derived from this workflow
         run: python3 scripts/test_presubmit.py
@@ -301,11 +302,11 @@ jobs:
         run: pyright
 
       - name: Verify SQLite runtime feature boundaries
-        run: python3 test_sqlite_runtime_boundaries.py
+        run: python3 tests/test_sqlite_runtime_boundaries.py
 
       # Owner standing order: no regex / ad-hoc string parsing of SQL in matview/.
       - name: Guard against regex SQL parsing (ratchet allowlist)
-        run: python3 test_no_regex_sql_parsing.py
+        run: python3 tests/test_no_regex_sql_parsing.py
 
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
@@ -321,64 +322,64 @@ jobs:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --fail-fast --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 9,11" \
-            --task "python3 test_matview_sync.py --suites 10,13,unit" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_sqlite_exact_float_aggregates.py" \
-            --task "python3 test_native_result_types.py" \
-            --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
-            --task "python3 test_p1_static_typing_gate.py" \
-            --task "python3 test_native_statistical_aggregates.py" \
-            --task "python3 test_readme_examples.py" \
-            --task "python3 test_sqlite_distinct_filtered_aggregates.py" \
-            --task "python3 test_p1_engine_codegen.py" \
-            --task "python3 test_pgmy_exact_float_aggregates.py" \
-            --task "python3 test_float_refresh_fail_closed.py" \
-            --task "python3 test_group_key_collation.py" \
-            --task "python3 test_oracle_adversarial_boundaries.py" \
-            --task "pytest -v test_p1_hypothesis_stateful.py" \
-            --task "python3 test_p1_manager_safety.py" \
-            --task "pytest -v -rxXs test_bound_sql.py" \
-            --task "pytest -v -rxXs test_native_dml_interactions.py" \
-            --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
-            --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
-            --task "pytest -v -rxXs test_generated_code_environment.py" \
-            --task "python3 test_sqlite_strict_sources.py" \
-            --task "python3 test_strength_reporting.py" \
-            --task "python3 test_unrecognized_aggregates.py" \
-            --task "python3 test_sql_layout.py" \
-            --task "python3 test_p1_sqlglot_builders.py" \
-            --task "python3 test_p1_modular_package.py" \
-            --task "python3 test_p0_backfill_watermark_safety.py" \
-            --task "python3 test_query_ast_fuzzer.py" \
-            --task "python3 test_p2_window_partition_scoping.py" \
-            --task "python3 test_minmax_group_arg_index.py" \
-            --task "python3 test_query_ast_materialization.py" \
-            --task "python3 test_sql_construct_showcase.py" \
-            --task "python3 test_sqlite_writer_connections.py" \
-            --task "python3 test_p1_sqlalchemy_integration.py" \
-            --task "python3 test_cli_diff.py" \
-            --task "python3 test_p1_pg_transition_vectorization.py" \
-            --task "python3 test_p2_index_intelligence.py" \
-            --task "python3 test_sqlite_strict_diagnostics.py" \
-            --task "python3 test_p1_quote_identifiers.py" \
-            --task "python3 test_p1_expr_storage_types.py" \
-            --task "python3 test_p0_pk_swap_and_collation.py" \
-            --task "python3 test_p0_compiler_alias_aux_pk_safety.py" \
-            --task "python3 test_sqlite_strict_integer_aggregates.py" \
-            --task "python3 test_oracle_mutation_sensitivity.py" \
-            --task "python3 test_native_function_classification.py" \
-            --task "python3 test_pg_select_list_srf.py" \
-            --task "python3 test_comparison_class.py" \
-            --task "python3 test_p1_dialect_parsing.py" \
-            --task "python3 test_p1_jinja2_templates.py" \
-            --task "python3 test_p1_user_view_indexes.py" \
-            --task "python3 test_sqlite_table_shapes.py" \
-            --task "python3 test_p1_packaging_version.py" \
-            --task "python3 test_docker_test_env.py" \
-            --task "python3 -m unittest -v test_schema_graph_minimizer"
+            --task "python3 tests/test_matview_sync.py --suites 9,11" \
+            --task "python3 tests/test_matview_sync.py --suites 10,13,unit" \
+            --task "python3 tests/test_matview_sync.py --suites 2-8" \
+            --task "python3 tests/test_matview_sync.py --suites 1" \
+            --task "python3 tests/test_sqlite_exact_float_aggregates.py" \
+            --task "python3 tests/test_native_result_types.py" \
+            --task "python3 tests/test_binding.py" \
+            --task "python3 tests/test_engine_dependencies.py" \
+            --task "python3 tests/test_p1_static_typing_gate.py" \
+            --task "python3 tests/test_native_statistical_aggregates.py" \
+            --task "python3 tests/test_readme_examples.py" \
+            --task "python3 tests/test_sqlite_distinct_filtered_aggregates.py" \
+            --task "python3 tests/test_p1_engine_codegen.py" \
+            --task "python3 tests/test_pgmy_exact_float_aggregates.py" \
+            --task "python3 tests/test_float_refresh_fail_closed.py" \
+            --task "python3 tests/test_group_key_collation.py" \
+            --task "python3 tests/test_oracle_adversarial_boundaries.py" \
+            --task "pytest -v tests/test_p1_hypothesis_stateful.py" \
+            --task "python3 tests/test_p1_manager_safety.py" \
+            --task "pytest -v -rxXs tests/test_bound_sql.py" \
+            --task "pytest -v -rxXs tests/test_native_dml_interactions.py" \
+            --task "pytest -v -rxXs tests/test_mariadb_lob_trigger_rows.py" \
+            --task "pytest -v -rxXs tests/test_mariadb_correlated_subquery_cache.py" \
+            --task "pytest -v -rxXs tests/test_generated_code_environment.py" \
+            --task "python3 tests/test_sqlite_strict_sources.py" \
+            --task "python3 tests/test_strength_reporting.py" \
+            --task "python3 tests/test_unrecognized_aggregates.py" \
+            --task "python3 tests/test_sql_layout.py" \
+            --task "python3 tests/test_p1_sqlglot_builders.py" \
+            --task "python3 tests/test_p1_modular_package.py" \
+            --task "python3 tests/test_p0_backfill_watermark_safety.py" \
+            --task "python3 tests/test_query_ast_fuzzer.py" \
+            --task "python3 tests/test_p2_window_partition_scoping.py" \
+            --task "python3 tests/test_minmax_group_arg_index.py" \
+            --task "python3 tests/test_query_ast_materialization.py" \
+            --task "python3 tests/test_sql_construct_showcase.py" \
+            --task "python3 tests/test_sqlite_writer_connections.py" \
+            --task "python3 tests/test_p1_sqlalchemy_integration.py" \
+            --task "python3 tests/test_cli_diff.py" \
+            --task "python3 tests/test_p1_pg_transition_vectorization.py" \
+            --task "python3 tests/test_p2_index_intelligence.py" \
+            --task "python3 tests/test_sqlite_strict_diagnostics.py" \
+            --task "python3 tests/test_p1_quote_identifiers.py" \
+            --task "python3 tests/test_p1_expr_storage_types.py" \
+            --task "python3 tests/test_p0_pk_swap_and_collation.py" \
+            --task "python3 tests/test_p0_compiler_alias_aux_pk_safety.py" \
+            --task "python3 tests/test_sqlite_strict_integer_aggregates.py" \
+            --task "python3 tests/test_oracle_mutation_sensitivity.py" \
+            --task "python3 tests/test_native_function_classification.py" \
+            --task "python3 tests/test_pg_select_list_srf.py" \
+            --task "python3 tests/test_comparison_class.py" \
+            --task "python3 tests/test_p1_dialect_parsing.py" \
+            --task "python3 tests/test_p1_jinja2_templates.py" \
+            --task "python3 tests/test_p1_user_view_indexes.py" \
+            --task "python3 tests/test_sqlite_table_shapes.py" \
+            --task "python3 tests/test_p1_packaging_version.py" \
+            --task "python3 tests/test_docker_test_env.py" \
+            --task "python3 tests/test_schema_graph_minimizer.py"
 
       - name: Save recorded task durations
         if: always()
@@ -397,28 +398,28 @@ jobs:
           retention-days: 30
 
       - name: Test independent-session backfill concurrency
-        run: python3 test_concurrent_backfill.py
+        run: python3 tests/test_concurrent_backfill.py
 
       - name: Test AVG maintenance exactness and concurrency contract
-        run: python3 test_avg_concurrent_maintenance.py
+        run: python3 tests/test_avg_concurrent_maintenance.py
 
       - name: Differentially test native bulk statements (SQLite)
-        run: pytest -v -rxXs test_native_bulk_statements.py
+        run: pytest -v -rxXs tests/test_native_bulk_statements.py
 
       - name: Test atomic MV replacement (SQLite)
-        run: python3 test_registration_replacement.py
+        run: python3 tests/test_registration_replacement.py
 
       - name: Test lifecycle transaction ownership (SQLite)
-        run: python3 test_registration_lifecycle.py
+        run: python3 tests/test_registration_lifecycle.py
 
       - name: Test fail-closed bulk_changes transaction ownership (SQLite)
-        run: python3 test_bulk_changes_safety.py
+        run: python3 tests/test_bulk_changes_safety.py
 
       - name: Test bulk_changes atomic shadow swap and trigger isolation
-        run: python3 test_p0_bulk_changes_isolation.py
+        run: python3 tests/test_p0_bulk_changes_isolation.py
 
       - name: Test guarded materialized-view drop (API and CLI)
-        run: python3 test_drop_view.py
+        run: python3 tests/test_drop_view.py
 
   # Curated mutation sensitivity, per Python end like the `sqlite` job. A job of
   # its own because the two together do not fit one 4 vCPU runner within the
@@ -465,8 +466,8 @@ jobs:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 1/2" \
             --task "python3 mutation_testing.py --shard 0/12" \
             --task "python3 mutation_testing.py --shard 1/12" \
             --task "python3 mutation_testing.py --shard 2/12" \
@@ -567,14 +568,14 @@ jobs:
           for engine in $ENGINES; do
             SQLITE_COMPAT_ENGINE="$engine" python3 scripts/ci_parallel.py --jobs 4 --fail-fast --durations "ci-durations-$engine.json" \
               --manifest-prefix "fuzz-campaign-$engine-task" \
-              --task "python3 test_matview_sync.py --suites 1" \
-              --task "python3 test_matview_sync.py --suites 2-8" \
-              --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
-              --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-              --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-              --task "python3 test_p1_manager_safety.py" \
-              --task "python3 test_registration_lifecycle.py" \
-              --task "python3 test_sqlite_distinct_filtered_aggregates.py" || status=1
+              --task "python3 tests/test_matview_sync.py --suites 1" \
+              --task "python3 tests/test_matview_sync.py --suites 2-8" \
+              --task "python3 tests/test_matview_sync.py --suites 9-11,13,unit" \
+              --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 0/2" \
+              --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 1/2" \
+              --task "python3 tests/test_p1_manager_safety.py" \
+              --task "python3 tests/test_registration_lifecycle.py" \
+              --task "python3 tests/test_sqlite_distinct_filtered_aggregates.py" || status=1
           done
           exit "$status"
 
@@ -703,11 +704,11 @@ jobs:
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 tests/test_matview_sync.py --suites 1" \
+            --task "python3 tests/test_matview_sync.py --suites 2-8" \
+            --task "python3 tests/test_matview_sync.py --suites 9-11,13,unit"
 
       - name: Run the live PostgreSQL ${{ matrix.pg-version }} modules in parallel (one database per task)
         if: matrix.part == 'modules'
@@ -718,38 +719,38 @@ jobs:
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
-            --task "python3 test_native_statistical_aggregates.py" \
-            --task "python3 test_float_refresh_fail_closed.py" \
-            --task "python3 test_p1_manager_safety.py" \
-            --task "python3 test_p1_sqlalchemy_integration.py" \
-            --task "python3 test_native_result_types.py" \
-            --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
-            --task "pytest -v -rxXs test_bound_sql.py" \
-            --task "pytest -v -rxXs test_native_dml_interactions.py" \
-            --task "pytest -v -rxXs test_generated_code_environment.py" \
-            --task "python3 test_query_ast_materialization.py" \
-            --task "python3 test_native_function_classification.py" \
-            --task "python3 test_pg_select_list_srf.py" \
-            --task "pytest -v -rxXs test_pg_row_level_security.py" \
-            --task "python3 test_p1_pg_transition_vectorization.py" \
-            --task "python3 test_p0_pk_swap_and_collation.py" \
-            --task "python3 test_p2_index_intelligence.py" \
-            --task "python3 test_p2_window_partition_scoping.py" \
-            --task "python3 test_drop_view.py" \
-            --task "python3 test_minmax_group_arg_index.py" \
-            --task "python3 test_unrecognized_aggregates.py" \
-            --task "python3 test_pgmy_exact_float_aggregates.py" \
-            --task "pytest -v -rxXs -s test_pg_statement_maintenance.py -k 'not (single_row_cost_does_not_grow_with_view_size or group_lock_table_stays_bounded_hot_and_zero_multixacts)'" \
-            --task "python3 test_registration_replacement.py" \
-            --task "python3 test_registration_lifecycle.py" \
-            --task "python3 test_registration_concurrent_writers.py" \
-            --task "python3 test_bulk_changes_safety.py" \
-            --task "python3 test_p1_engine_codegen.py" \
-            --serial "python3 test_concurrent_backfill.py" \
-            --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py" \
-            --serial "pytest -v -rxXs -s test_pg_statement_maintenance.py -k 'single_row_cost_does_not_grow_with_view_size or group_lock_table_stays_bounded_hot_and_zero_multixacts'"
+            --task "python3 tests/test_native_statistical_aggregates.py" \
+            --task "python3 tests/test_float_refresh_fail_closed.py" \
+            --task "python3 tests/test_p1_manager_safety.py" \
+            --task "python3 tests/test_p1_sqlalchemy_integration.py" \
+            --task "python3 tests/test_native_result_types.py" \
+            --task "python3 tests/test_binding.py" \
+            --task "python3 tests/test_engine_dependencies.py" \
+            --task "pytest -v -rxXs tests/test_bound_sql.py" \
+            --task "pytest -v -rxXs tests/test_native_dml_interactions.py" \
+            --task "pytest -v -rxXs tests/test_generated_code_environment.py" \
+            --task "python3 tests/test_query_ast_materialization.py" \
+            --task "python3 tests/test_native_function_classification.py" \
+            --task "python3 tests/test_pg_select_list_srf.py" \
+            --task "pytest -v -rxXs tests/test_pg_row_level_security.py" \
+            --task "python3 tests/test_p1_pg_transition_vectorization.py" \
+            --task "python3 tests/test_p0_pk_swap_and_collation.py" \
+            --task "python3 tests/test_p2_index_intelligence.py" \
+            --task "python3 tests/test_p2_window_partition_scoping.py" \
+            --task "python3 tests/test_drop_view.py" \
+            --task "python3 tests/test_minmax_group_arg_index.py" \
+            --task "python3 tests/test_unrecognized_aggregates.py" \
+            --task "python3 tests/test_pgmy_exact_float_aggregates.py" \
+            --task "pytest -v -rxXs -s tests/test_pg_statement_maintenance.py -k 'not (single_row_cost_does_not_grow_with_view_size or group_lock_table_stays_bounded_hot_and_zero_multixacts)'" \
+            --task "python3 tests/test_registration_replacement.py" \
+            --task "python3 tests/test_registration_lifecycle.py" \
+            --task "python3 tests/test_registration_concurrent_writers.py" \
+            --task "python3 tests/test_bulk_changes_safety.py" \
+            --task "python3 tests/test_p1_engine_codegen.py" \
+            --serial "python3 tests/test_concurrent_backfill.py" \
+            --serial "python3 tests/test_avg_concurrent_maintenance.py" \
+            --serial "pytest -v -rxXs tests/test_native_bulk_statements.py" \
+            --serial "pytest -v -rxXs -s tests/test_pg_statement_maintenance.py -k 'single_row_cost_does_not_grow_with_view_size or group_lock_table_stays_bounded_hot_and_zero_multixacts'"
 
       - name: Save recorded task durations
         if: always()
@@ -792,7 +793,7 @@ jobs:
             python3 -c "import psycopg2; psycopg2.connect('postgresql://postgres:password@127.0.0.1:5432/matview_pub').close()" 2>/dev/null && break
             sleep 1
           done
-          pytest -v -rxXs test_pg_logical_subscription.py
+          pytest -v -rxXs tests/test_pg_logical_subscription.py
 
   # Both supported Oracle MySQL LTS series are required on every PR.
   mysql:
@@ -893,11 +894,11 @@ jobs:
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+            --task "python3 tests/test_matview_sync.py --suites 2-8" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 tests/test_matview_sync.py --suites 1" \
+            --task "python3 tests/test_matview_sync.py --suites 9-11,13,unit"
 
       - name: Run the live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
         if: matrix.part == 'modules'
@@ -908,36 +909,36 @@ jobs:
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
-            --task "python3 test_native_statistical_aggregates.py" \
-            --task "python3 test_float_refresh_fail_closed.py" \
-            --task "python3 test_native_result_types.py" \
-            --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
-            --task "python3 test_group_key_collation.py" \
-            --task "pytest -v -rxXs test_bound_sql.py" \
-            --task "pytest -v -rxXs test_native_dml_interactions.py" \
-            --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
-            --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
-            --task "python3 test_query_ast_materialization.py" \
-            --task "python3 test_native_function_classification.py" \
-            --task "python3 test_comparison_class.py" \
-            --task "python3 test_p1_manager_safety.py" \
-            --task "python3 test_p1_sqlalchemy_integration.py" \
-            --task "python3 test_p2_index_intelligence.py" \
-            --task "python3 test_p2_window_partition_scoping.py" \
-            --task "python3 test_drop_view.py" \
-            --task "python3 test_minmax_group_arg_index.py" \
-            --task "python3 test_unrecognized_aggregates.py" \
-            --task "python3 test_pgmy_exact_float_aggregates.py" \
-            --task "python3 test_registration_replacement.py" \
-            --task "python3 test_registration_lifecycle.py" \
-            --task "python3 test_registration_concurrent_writers.py" \
-            --task "python3 test_bulk_changes_safety.py" \
-            --task "python3 test_p1_engine_codegen.py" \
-            --serial "python3 test_concurrent_backfill.py" \
-            --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py" \
-            --serial "pytest -v -rxXs test_generated_code_environment.py"
+            --task "python3 tests/test_native_statistical_aggregates.py" \
+            --task "python3 tests/test_float_refresh_fail_closed.py" \
+            --task "python3 tests/test_native_result_types.py" \
+            --task "python3 tests/test_binding.py" \
+            --task "python3 tests/test_engine_dependencies.py" \
+            --task "python3 tests/test_group_key_collation.py" \
+            --task "pytest -v -rxXs tests/test_bound_sql.py" \
+            --task "pytest -v -rxXs tests/test_native_dml_interactions.py" \
+            --task "pytest -v -rxXs tests/test_mariadb_lob_trigger_rows.py" \
+            --task "pytest -v -rxXs tests/test_mariadb_correlated_subquery_cache.py" \
+            --task "python3 tests/test_query_ast_materialization.py" \
+            --task "python3 tests/test_native_function_classification.py" \
+            --task "python3 tests/test_comparison_class.py" \
+            --task "python3 tests/test_p1_manager_safety.py" \
+            --task "python3 tests/test_p1_sqlalchemy_integration.py" \
+            --task "python3 tests/test_p2_index_intelligence.py" \
+            --task "python3 tests/test_p2_window_partition_scoping.py" \
+            --task "python3 tests/test_drop_view.py" \
+            --task "python3 tests/test_minmax_group_arg_index.py" \
+            --task "python3 tests/test_unrecognized_aggregates.py" \
+            --task "python3 tests/test_pgmy_exact_float_aggregates.py" \
+            --task "python3 tests/test_registration_replacement.py" \
+            --task "python3 tests/test_registration_lifecycle.py" \
+            --task "python3 tests/test_registration_concurrent_writers.py" \
+            --task "python3 tests/test_bulk_changes_safety.py" \
+            --task "python3 tests/test_p1_engine_codegen.py" \
+            --serial "python3 tests/test_concurrent_backfill.py" \
+            --serial "python3 tests/test_avg_concurrent_maintenance.py" \
+            --serial "pytest -v -rxXs tests/test_native_bulk_statements.py" \
+            --serial "pytest -v -rxXs tests/test_generated_code_environment.py"
 
       - name: Save recorded task durations
         if: always()
@@ -1094,11 +1095,11 @@ jobs:
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-suites.json \
-            --task "python3 test_matview_sync.py --suites 2-8" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 test_matview_sync.py --suites 1" \
-            --task "python3 test_matview_sync.py --suites 9-11,13,unit"
+            --task "python3 tests/test_matview_sync.py --suites 2-8" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 tests/test_matview_sync.py --suites 12 --seed-shard 1/2" \
+            --task "python3 tests/test_matview_sync.py --suites 1" \
+            --task "python3 tests/test_matview_sync.py --suites 9-11,13,unit"
 
       - name: Run the live MariaDB ${{ matrix.mariadb-version }} LTS modules in parallel (one database per task)
         if: matrix.modules == 'yes'
@@ -1109,36 +1110,36 @@ jobs:
         run: |
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-modules.json --manifest-prefix fuzz-campaign-modules-task \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
-            --task "python3 test_native_statistical_aggregates.py" \
-            --task "python3 test_float_refresh_fail_closed.py" \
-            --task "python3 test_native_result_types.py" \
-            --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
-            --task "python3 test_group_key_collation.py" \
-            --task "pytest -v -rxXs test_bound_sql.py" \
-            --task "pytest -v -rxXs test_native_dml_interactions.py" \
-            --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
-            --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
-            --task "pytest -v -rxXs test_generated_code_environment.py" \
-            --task "python3 test_query_ast_materialization.py" \
-            --task "python3 test_native_function_classification.py" \
-            --task "python3 test_comparison_class.py" \
-            --task "python3 test_p1_manager_safety.py" \
-            --task "python3 test_p1_sqlalchemy_integration.py" \
-            --task "python3 test_p2_index_intelligence.py" \
-            --task "python3 test_p2_window_partition_scoping.py" \
-            --task "python3 test_drop_view.py" \
-            --task "python3 test_minmax_group_arg_index.py" \
-            --task "python3 test_unrecognized_aggregates.py" \
-            --task "python3 test_pgmy_exact_float_aggregates.py" \
-            --task "python3 test_registration_replacement.py" \
-            --task "python3 test_registration_lifecycle.py" \
-            --task "python3 test_registration_concurrent_writers.py" \
-            --task "python3 test_bulk_changes_safety.py" \
-            --task "python3 test_p1_engine_codegen.py" \
-            --serial "python3 test_concurrent_backfill.py" \
-            --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py"
+            --task "python3 tests/test_native_statistical_aggregates.py" \
+            --task "python3 tests/test_float_refresh_fail_closed.py" \
+            --task "python3 tests/test_native_result_types.py" \
+            --task "python3 tests/test_binding.py" \
+            --task "python3 tests/test_engine_dependencies.py" \
+            --task "python3 tests/test_group_key_collation.py" \
+            --task "pytest -v -rxXs tests/test_bound_sql.py" \
+            --task "pytest -v -rxXs tests/test_native_dml_interactions.py" \
+            --task "pytest -v -rxXs tests/test_mariadb_lob_trigger_rows.py" \
+            --task "pytest -v -rxXs tests/test_mariadb_correlated_subquery_cache.py" \
+            --task "pytest -v -rxXs tests/test_generated_code_environment.py" \
+            --task "python3 tests/test_query_ast_materialization.py" \
+            --task "python3 tests/test_native_function_classification.py" \
+            --task "python3 tests/test_comparison_class.py" \
+            --task "python3 tests/test_p1_manager_safety.py" \
+            --task "python3 tests/test_p1_sqlalchemy_integration.py" \
+            --task "python3 tests/test_p2_index_intelligence.py" \
+            --task "python3 tests/test_p2_window_partition_scoping.py" \
+            --task "python3 tests/test_drop_view.py" \
+            --task "python3 tests/test_minmax_group_arg_index.py" \
+            --task "python3 tests/test_unrecognized_aggregates.py" \
+            --task "python3 tests/test_pgmy_exact_float_aggregates.py" \
+            --task "python3 tests/test_registration_replacement.py" \
+            --task "python3 tests/test_registration_lifecycle.py" \
+            --task "python3 tests/test_registration_concurrent_writers.py" \
+            --task "python3 tests/test_bulk_changes_safety.py" \
+            --task "python3 tests/test_p1_engine_codegen.py" \
+            --serial "python3 tests/test_concurrent_backfill.py" \
+            --serial "python3 tests/test_avg_concurrent_maintenance.py" \
+            --serial "pytest -v -rxXs tests/test_native_bulk_statements.py"
 
       - name: Save recorded task durations
         if: always()

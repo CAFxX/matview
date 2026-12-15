@@ -704,7 +704,7 @@ changes](docs/internal-api.md#bulk-changes)). The tested per-engine list is in
 Maintenance runs in triggers on the source tables, so the guarantee depends on
 how rows change and on what else runs on those tables. The matrix below is the
 tested answer per engine. Each row is a cell of
-[`test_native_dml_interactions.py`](test_native_dml_interactions.py): a native
+[`tests/test_native_dml_interactions.py`](tests/test_native_dml_interactions.py): a native
 differential test that runs the scenario and compares every view with its
 original query after each step (in the open transaction and after commit),
 exactly. Cells marked "twin" in the test also run each statement on an

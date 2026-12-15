@@ -36,7 +36,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Sequence, Tuple
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import sql_showcase  # noqa: E402
