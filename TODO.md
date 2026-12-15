@@ -1461,7 +1461,5 @@ Found while bringing CI up to PostgreSQL 19, MySQL 26.10 and MariaDB 13.1 (nativ
 
 - [ ] **Run the Gate's Native Modules on Every Deferred Sweep Row**:
   - The deferred sweep rows (PostgreSQL 16/17, MariaDB 11.4, Percona) run `test_matview_sync.py` only; the gate's native module pool (`modules` part) runs only on the gate rows and, since the `newest-engine-modules` job, on MySQL 26.10 and MariaDB 13.1. Extend that job's matrix (one row per engine; the command comes from `scripts/gate_commands.py`) if the older and vendor rows should carry the modules too; each row costs about 12-25 minutes of runner time.
-- [ ] **Refuse or Measure Unmeasured MySQL Series for Group-Key Integer Types**:
-  - `_mysql_group_key_narrow_integer_type` (`matview/dialects/base.py`) applies the INT-vs-BIGINT group-key rule only on the natively measured series (`_MYSQL_GROUP_KEY_TYPE_MEASURED`: 8.4, 9.7, 26.10). On any other MySQL series (8.0, 9.0-9.6, 26.7 and later) it silently types the key as in a plain projection, which MySQL 26.10 showed to be wrong for group keys (70 of the expressions of `test_mysql_group_key_integer_type_matches_the_length_model` stored BIGINT where the engine returns INT). Either measure each series natively or refuse the shape there, like `_mysql_widened_minmax_type` does for window MIN/MAX over BIT.
 - [ ] **Check the Server Product of PostgreSQL CI Rows**:
   - `verify_engine_matrix.py` verifies the PostgreSQL major only; a Percona image would pass as upstream PostgreSQL of the same major (the MySQL family checks the product).

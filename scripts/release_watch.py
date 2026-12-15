@@ -9,14 +9,19 @@ highest version the workflows test:
   included): the newest GA tag of the official Docker Hub image, against the
   images in .github/workflows/*.yml (Percona builds are not upstream releases
   and are ignored).
-* ``sqlite``: the newest release listed on sqlite.org/download.html, against the
+* ``sqlite``: the newest release on sqlite.org/chronology.html, against the
   newest library the job can load (CPython's bundled ``sqlite3`` and ``apsw``,
-  whose wheels bundle their own SQLite).
+  whose wheels bundle their own SQLite and lag a release by days, sometimes
+  skipping one). A SQLite release gets ``SQLITE_GRACE_DAYS`` days as a warning
+  before it fails the run: nothing here can ship the library earlier.
 
 A newer upstream release fails the check unless ``.github/release-watch-waivers.json``
-lists that exact version with a reason and a date. Network trouble never fails
-it: after bounded retries a family is reported ``unknown`` with the cause (a
-``::warning::`` annotation) and the run stays green.
+lists that exact version with a reason, a date and an ``expires`` date at most
+``WAIVER_MAX_DAYS`` after it; an expired waiver fails again. Only network
+trouble is tolerated: after bounded retries a family is reported ``unknown``
+with the cause (a ``::warning::`` annotation) and the run stays green. A source
+that answers but cannot be understood (no GA tag, no release table) fails the
+run: the watch must not go blind silently.
 
     python3 scripts/release_watch.py
 
@@ -32,9 +37,10 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 WAIVERS = ROOT / ".github" / "release-watch-waivers.json"
@@ -50,13 +56,16 @@ DOCKER_FAMILIES: Dict[str, Tuple[str, int]] = {
 SQLITE = "sqlite"
 FAMILIES = (*DOCKER_FAMILIES, SQLITE)
 
+SQLITE_GRACE_DAYS = 30
+WAIVER_MAX_DAYS = 90
+
 # Network bounds: a failing endpoint costs at most ATTEMPTS * TIMEOUT_S plus the pauses.
 ATTEMPTS = 3
 BACKOFF_S = (2.0, 5.0)
 TIMEOUT_S = 20
 HUB_PAGES = 5  # 100 tags per page, most recently pushed first: a new series is among them
 HUB_URL = "https://hub.docker.com/v2/repositories/library/{repo}/tags?page_size=100&ordering=last_updated"
-SQLITE_DOWNLOAD_URL = "https://sqlite.org/download.html"
+SQLITE_CHRONOLOGY_URL = "https://sqlite.org/chronology.html"
 
 
 # --------------------------------------------------------------------------
@@ -88,17 +97,48 @@ def format_series(series: Series) -> str:
     return ".".join(str(n) for n in series)
 
 
-def parse_sqlite_download_page(text: str) -> Optional[Series]:
-    """The newest release in the machine-readable ``PRODUCT,<version>,<file>,...`` lines of sqlite.org/download.html."""
-    versions: List[Series] = []
-    for line in text.splitlines():
-        fields = line.strip().split(",")
-        if len(fields) < 3 or fields[0] != "PRODUCT":
+class _ChronologyCells(HTMLParser):
+    """The text of every ``<td>`` of the page, in order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cells: List[str] = []
+        self._open = False
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag == "td":
+            self._open = True
+            self.cells.append("")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "td":
+            self._open = False
+
+    def handle_data(self, data: str) -> None:
+        if self._open:
+            self.cells[-1] += data
+
+
+def parse_sqlite_chronology(text: str) -> Optional[Tuple[Series, date]]:
+    """The newest release (version, release date) of sqlite.org/chronology.html, or None.
+
+    The page is a table of ``<td>date</td><td>version</td>`` rows; maintenance
+    releases of older series are rows too, so the newest is the highest version.
+    """
+    parser = _ChronologyCells()
+    parser.feed(text)
+    releases: List[Tuple[Series, date]] = []
+    for day, version in zip(parser.cells, parser.cells[1:]):
+        version = version.strip()
+        parsed = parse_release_tag(version, 3)
+        if parsed is None or len(version.split(".")) != 3:
             continue
-        parsed = parse_release_tag(fields[1], 3)
-        if parsed is not None:
-            versions.append(parsed)
-    return max(versions, default=None)
+        try:
+            released = date.fromisoformat(day.strip())
+        except ValueError:
+            continue
+        releases.append((parsed, released))
+    return max(releases, default=None)
 
 
 @dataclass(frozen=True)
@@ -107,6 +147,7 @@ class Waiver:
     version: str
     reason: str
     date: str
+    expires: str
 
 
 def parse_waivers(text: str) -> List[Waiver]:
@@ -117,9 +158,10 @@ def parse_waivers(text: str) -> List[Waiver]:
         raise ValueError('waiver file must be an object {"waivers": [...]}')
     waivers: List[Waiver] = []
     for i, entry in enumerate(entries):
-        if not isinstance(entry, dict) or set(entry) != {"family", "version", "reason", "date"}:
-            raise ValueError(f"waiver #{i}: needs exactly the keys family, version, reason, date")
-        family, version, reason, day = (entry[k] for k in ("family", "version", "reason", "date"))
+        keys = ("family", "version", "reason", "date", "expires")
+        if not isinstance(entry, dict) or set(entry) != set(keys):
+            raise ValueError(f"waiver #{i}: needs exactly the keys {', '.join(keys)}")
+        family, version, reason, day, expires = (entry[k] for k in keys)
         if family not in FAMILIES:
             raise ValueError(f"waiver #{i}: family must be one of {FAMILIES}, got {family!r}")
         length = 3 if family == SQLITE else DOCKER_FAMILIES[family][1]
@@ -129,24 +171,32 @@ def parse_waivers(text: str) -> List[Waiver]:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"waiver #{i}: a reason is required")
         try:
-            date.fromisoformat(str(day))
+            waived_on = date.fromisoformat(str(day))
+            expires_on = date.fromisoformat(str(expires))
         except ValueError:
-            raise ValueError(f"waiver #{i}: date {day!r} must be YYYY-MM-DD") from None
-        waivers.append(Waiver(family, str(version), reason.strip(), str(day)))
+            raise ValueError(f"waiver #{i}: date {day!r} and expires {expires!r} must be YYYY-MM-DD") from None
+        if not waived_on < expires_on <= waived_on + timedelta(days=WAIVER_MAX_DAYS):
+            raise ValueError(
+                f"waiver #{i}: expires {expires} must be after the waiver date {day} "
+                f"and at most {WAIVER_MAX_DAYS} days after it"
+            )
+        waivers.append(Waiver(family, str(version), reason.strip(), str(day), str(expires)))
     return waivers
 
 
 @dataclass(frozen=True)
 class Finding:
     family: str
-    status: str  # "ok" | "behind" | "waived" | "unknown"
+    # ok | waived | grace (SQLite release inside its grace period) | behind
+    # | unknown (the network failed) | broken (the source answered but was not understood)
+    status: str
     newest: Optional[Series]
     tested: Series
     detail: str
 
     @property
     def failed(self) -> bool:
-        return self.status == "behind"
+        return self.status in ("behind", "broken")
 
 
 FIX_HINT = {
@@ -162,41 +212,65 @@ def evaluate(
     newest: Optional[Series],
     tested: Series,
     waivers: Sequence[Waiver],
+    *,
+    today: date,
+    released: Optional[date] = None,
     unknown_cause: str = "",
+    broken_cause: str = "",
 ) -> Finding:
-    """Compare one family. ``newest`` None means the upstream lookup produced nothing (``unknown_cause`` says why)."""
-    if newest is None:
+    """Compare one family.
+
+    ``unknown_cause`` (the network failed) makes it a warning; ``broken_cause``
+    (the source answered but was not understood) makes it a failure. ``released``
+    is the upstream release date (SQLite only: it starts the grace period).
+    """
+    if broken_cause:
+        return Finding(family, "broken", None, tested, broken_cause)
+    if unknown_cause or newest is None:
         return Finding(family, "unknown", None, tested, unknown_cause or "no upstream release found")
     if newest <= tested:
         return Finding(family, "ok", newest, tested, "")
     version = format_series(newest)
     waiver = next((w for w in waivers if w.family == family and w.version == version), None)
-    if waiver is not None:
-        return Finding(family, "waived", newest, tested, f"waived on {waiver.date}: {waiver.reason}")
+    if waiver is not None and today <= date.fromisoformat(waiver.expires):
+        return Finding(
+            family, "waived", newest, tested,
+            f"waived on {waiver.date} until {waiver.expires}: {waiver.reason}",
+        )
+    if family == SQLITE and released is not None and (today - released).days <= SQLITE_GRACE_DAYS:
+        due = released + timedelta(days=SQLITE_GRACE_DAYS)
+        return Finding(
+            family, "grace", newest, tested,
+            f"SQLite {version} was released on {released}; it fails the watch after {due} "
+            f"unless a driver that bundles it is tested by then",
+        )
+    expired = f"The waiver of {waiver.date} expired on {waiver.expires}. " if waiver is not None else ""
     hint = FIX_HINT[family].format(v=version)
     return Finding(
         family,
         "behind",
         newest,
         tested,
-        f"upstream has {version}, the highest tested is {format_series(tested)}. To fix: {hint}, run the native "
-        f"suites against it, and regenerate the README/GUIDE tables (python3 test_readme_examples.py "
-        f"--print-engines / --print-matrix). To waive for now: add "
-        f'{{"family": "{family}", "version": "{version}", "reason": "...", "date": "YYYY-MM-DD"}} to '
-        f".github/release-watch-waivers.json.",
+        f"{expired}upstream has {version}, the highest tested is {format_series(tested)}. To fix: {hint}, run the "
+        f"native suites against it, and regenerate the README/GUIDE tables (python3 test_readme_examples.py "
+        f"--print-engines / --print-matrix). To waive for now (at most {WAIVER_MAX_DAYS} days): add "
+        f'{{"family": "{family}", "version": "{version}", "reason": "...", "date": "YYYY-MM-DD", '
+        f'"expires": "YYYY-MM-DD"}} to .github/release-watch-waivers.json.',
     )
 
 
 def report(findings: Sequence[Finding]) -> List[str]:
-    """One GitHub Actions line per finding (``::error::`` for a failure, ``::warning::`` for unknown)."""
+    """One GitHub Actions line per finding: ``::error::`` for a failure, ``::warning::`` when attention is due."""
     lines = []
     for f in findings:
         newest = format_series(f.newest) if f.newest else "?"
         head = f"release-watch {f.family}: newest GA {newest}, highest tested {format_series(f.tested)}"
-        if f.status == "behind":
-            lines.append(f"::error::{head}: {f.detail}")
+        if f.failed:
+            lines.append(f"::error::{head}: {f.status.upper()}: {f.detail}")
         elif f.status == "unknown":
             lines.append(f"::warning::{head}: UNKNOWN ({f.detail}); not failing on a lookup problem")
+        elif f.status == "grace":
+            lines.append(f"::warning::{head}: {f.detail}")
         else:
             lines.append(f"{head}: {f.status}{': ' + f.detail if f.detail else ''}")
     return lines
@@ -255,8 +329,8 @@ def fetch_docker_tags(repo: str) -> List[str]:
     return tags
 
 
-def fetch_sqlite_download_page() -> str:
-    page = with_retries(lambda: _get(SQLITE_DOWNLOAD_URL).decode("utf-8"))
+def fetch_sqlite_chronology() -> str:
+    page = with_retries(lambda: _get(SQLITE_CHRONOLOGY_URL).decode("utf-8"))
     assert isinstance(page, str)
     return page
 
@@ -303,20 +377,31 @@ def tested_sqlite_version() -> Series:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    today = date.today()
     waivers = parse_waivers(WAIVERS.read_text(encoding="utf-8"))
     findings: List[Finding] = []
     tested = tested_docker_series()
     for family, (repo, length) in DOCKER_FAMILIES.items():
         try:
-            newest, cause = newest_series(fetch_docker_tags(repo), length), "no GA tag in the newest tags"
+            newest = newest_series(fetch_docker_tags(repo), length)
         except FetchError as exc:
-            newest, cause = None, f"Docker Hub lookup failed: {exc}"
-        findings.append(evaluate(family, newest, tested[family], waivers, cause))
+            findings.append(evaluate(family, None, tested[family], waivers, today=today,
+                                     unknown_cause=f"Docker Hub lookup failed: {exc}"))
+            continue
+        broken = "" if newest is not None else f"no GA tag of {repo} among the newest {HUB_PAGES * 100} tags"
+        findings.append(evaluate(family, newest, tested[family], waivers, today=today, broken_cause=broken))
+    sqlite_tested = tested_sqlite_version()
     try:
-        newest, cause = parse_sqlite_download_page(fetch_sqlite_download_page()), "no PRODUCT line on the download page"
+        release = parse_sqlite_chronology(fetch_sqlite_chronology())
     except FetchError as exc:
-        newest, cause = None, f"sqlite.org lookup failed: {exc}"
-    findings.append(evaluate(SQLITE, newest, tested_sqlite_version(), waivers, cause))
+        findings.append(evaluate(SQLITE, None, sqlite_tested, waivers, today=today,
+                                 unknown_cause=f"sqlite.org lookup failed: {exc}"))
+    else:
+        if release is None:
+            findings.append(evaluate(SQLITE, None, sqlite_tested, waivers, today=today,
+                                     broken_cause="no release row found on sqlite.org/chronology.html"))
+        else:
+            findings.append(evaluate(SQLITE, release[0], sqlite_tested, waivers, today=today, released=release[1]))
     print("\n".join(report(findings)))
     return 1 if any(f.failed for f in findings) else 0
 

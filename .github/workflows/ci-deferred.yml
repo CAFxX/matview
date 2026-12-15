@@ -494,6 +494,11 @@ jobs:
             --skip-log-bin
           for _ in $(seq 1 60); do
             if docker exec mysql-srv sh -c "mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent || mariadb-admin ping -h 127.0.0.1 -uroot -ppassword --silent" 2>/dev/null; then
+              if [ "$GATE_JOB" = mysql-compat ]; then
+                malloc=$(docker exec mysql-srv mariadb -h 127.0.0.1 -uroot -ppassword -N -e "SELECT @@version_malloc_library")
+                echo "malloc library: $malloc"
+                case "$malloc" in jemalloc*) ;; *) echo "expected jemalloc"; exit 1 ;; esac
+              fi
               docker cp scripts/ci_server_watch.sh mysql-srv:/var/tmp/watch.sh
               docker exec -d mysql-srv sh -c 'sh /var/tmp/watch.sh > /var/tmp/server-watch.log 2>&1'
               exit 0
