@@ -230,13 +230,44 @@ def _definition_digest(select_sql: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
-def _stored_select_sql(view_sql: str) -> str:
+_NO_COMMANDS_TOKENIZER_CLASSES: Dict[str, Any] = {}
+
+
+def _tokenize_no_commands(sql: str, dialect: Dialect) -> List[Any]:
+    """Tokenize ``sql`` with sqlglot's dialect tokenizer with ``COMMANDS`` disabled,
+    so ``REPLACE INTO`` / ``DO`` statements expose their inner tokens."""
+    sg_d = _sqlglot_dialect(dialect)
+    cls = _NO_COMMANDS_TOKENIZER_CLASSES.get(sg_d)
+    if cls is None:
+        base = sqlglot.Dialect.get_or_raise(sg_d).tokenizer_class
+
+        class _NoCmdTokenizer(base):
+            COMMANDS: Set[Any] = set()
+
+        cls = _NoCmdTokenizer
+        _NO_COMMANDS_TOKENIZER_CLASSES[sg_d] = cls
+    return list(cls(dialect=sg_d).tokenize(sql))
+
+
+def _heredoc_body(stmt: str, tok: Any) -> str:
+    """Return the payload of a PostgreSQL dollar-quoted ``HEREDOC_STRING`` token,
+    stripping both untagged ``$$...$$`` and tagged ``$tag$...$tag$`` delimiters."""
+    heredoc = stmt[tok.start : tok.end + 1]
+    if len(heredoc) >= 4 and heredoc[0] == "$":
+        tag_len = heredoc.find("$", 1) + 1
+        if tag_len >= 2 and heredoc.endswith(heredoc[:tag_len]):
+            return heredoc[tag_len : len(heredoc) - tag_len]
+    return tok.text
+
+
+def _stored_select_sql(view_sql: str, dialect: Optional[Dialect] = None) -> str:
     """The SELECT of a catalog ``view_sql`` (as written by
     ``_serialize_view_sql_with_indexes``: ``CREATE VIEW n AS <select>;``
     followed by optional ``CREATE INDEX`` lines)."""
     src = view_sql or ""
+    sg_d = _sqlglot_dialect(dialect) if dialect is not None else "sqlite"
     try:
-        toks = sqlglot.Dialect.get_or_raise("sqlite").tokenize(src)
+        toks = sqlglot.Dialect.get_or_raise(sg_d).tokenize(src)
     except Exception:
         return src
     first = src
@@ -1472,7 +1503,7 @@ class MaterializedViewManager:
                 if (
                     isinstance(rec, dict)
                     and isinstance(rec.get("codes"), list)
-                    and rec.get("definition") == _definition_digest(_stored_select_sql(row[1]))
+                    and rec.get("definition") == _definition_digest(_stored_select_sql(row[1], dialect=self.dialect))
                 ):
                     codes = [str(c) for c in rec["codes"]]
                 else:
@@ -3833,18 +3864,7 @@ class MaterializedViewManager:
                     at = at[1:]
                 if at:
                     arg_type = _collapse_ws(stmt[at[0].start : at[-1].end + 1]).lower()
-            bt = toks[body_idx]
-            heredoc = stmt[bt.start : bt.end + 1]
-            if len(heredoc) >= 4 and heredoc[0] == "$":
-                tag_len = heredoc.find("$", 1) + 1
-                prosrc = (
-                    heredoc[tag_len : len(heredoc) - tag_len]
-                    if tag_len >= 2 and heredoc.endswith(heredoc[:tag_len])
-                    else bt.text
-                )
-            else:
-                prosrc = bt.text
-            prosrc = prosrc.replace("\r\n", "\n")
+            prosrc = _heredoc_body(stmt, toks[body_idx]).replace("\r\n", "\n")
             ret_type: Optional[str] = None
             requires_search_path = False
             is_strict = False
@@ -4108,7 +4128,7 @@ class MaterializedViewManager:
         """Extract lower-cased table names written by INSERT/REPLACE/MERGE/UPDATE/DELETE
         statements in a trigger or procedure body using sqlglot's tokenizer."""
         try:
-            toks = _tokenize_sql(body, read=_sqlglot_dialect(dialect))
+            toks = _tokenize_no_commands(body, dialect)
         except Exception:
             return set()
         targets: Set[str] = set()
@@ -4134,7 +4154,12 @@ class MaterializedViewManager:
                     target_idx = idx + 2
             elif tt == SQLGlotTokenType.UPDATE:
                 k = idx + 1
-                if k < n_toks and toks[k].text.upper() == "IGNORE":
+                if (
+                    dialect == Dialect.MYSQL
+                    and k < n_toks
+                    and toks[k].token_type != SQLGlotTokenType.IDENTIFIER
+                    and toks[k].text.upper() == "IGNORE"
+                ):
                     k += 1
                 elif k + 1 < n_toks and toks[k].token_type == SQLGlotTokenType.OR:
                     k += 2
@@ -4162,7 +4187,7 @@ class MaterializedViewManager:
     @staticmethod
     def _sqlite_body_has_raise_skip(body: str) -> bool:
         try:
-            toks = _tokenize_sql(body, read="sqlite")
+            toks = _tokenize_no_commands(body, Dialect.SQLITE)
         except Exception:
             return False
         n_toks = len(toks)
@@ -4225,14 +4250,22 @@ class MaterializedViewManager:
             if on_idx is None:
                 return None, body
             for idx in range(on_idx):
+                if head_toks[idx].token_type == SQLGlotTokenType.IDENTIFIER:
+                    continue
                 up = head_toks[idx].text.upper()
                 if up in ("INSERT", "UPDATE", "DELETE"):
                     timing = "BEFORE"
-                    if idx >= 1 and head_toks[idx - 1].text.upper() in ("BEFORE", "AFTER"):
+                    if (
+                        idx >= 1
+                        and head_toks[idx - 1].token_type != SQLGlotTokenType.IDENTIFIER
+                        and head_toks[idx - 1].text.upper() in ("BEFORE", "AFTER")
+                    ):
                         timing = head_toks[idx - 1].text.upper()
                     elif (
                         idx >= 2
+                        and head_toks[idx - 2].token_type != SQLGlotTokenType.IDENTIFIER
                         and head_toks[idx - 2].text.upper() == "INSTEAD"
+                        and head_toks[idx - 1].token_type != SQLGlotTokenType.IDENTIFIER
                         and head_toks[idx - 1].text.upper() == "OF"
                     ):
                         timing = "INSTEAD OF"
@@ -6263,7 +6296,7 @@ class MaterializedViewManager:
                             for ftok in fn_toks:
                                 if ftok.token_type == SQLGlotTokenType.HEREDOC_STRING:
                                     try:
-                                        body_toks = _tokenize_sql(ftok.text, read=sg_d)
+                                        body_toks = _tokenize_sql(_heredoc_body(stmt, ftok), read=sg_d)
                                     except Exception:
                                         body_toks = []
                                     for b_idx in range(len(body_toks) - 2):
