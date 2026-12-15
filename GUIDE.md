@@ -16,6 +16,7 @@ internal and described only in [docs/internal-api.md](docs/internal-api.md).
 - [Engine support](#engine-support)
 - [Operations guide](#operations-guide)
 - [Known limitations](#known-limitations)
+- [Worked example: counting events per second, minute, hour and day](docs/examples/event-counting.md)
 
 ## The guarantee
 
