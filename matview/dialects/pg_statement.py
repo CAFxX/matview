@@ -473,9 +473,6 @@ class PgStatementMaintenanceMixin(MixinHost):
     def _pg_stage_cols_for_table(
         self, base_t: str, extra_cols: Sequence[str] = ()
     ) -> List[str]:
-        from sqlglot import exp as sqlglot_exp
-        from ..sql_frontend import parse_sql_ast
-
         ts = self._schemas_lower.get(base_t.lower())
         if ts is None:
             return []
@@ -591,9 +588,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         """Qualify bare/quoted non-virtual column references in a PostgreSQL
         virtual generated column's expression with ``record_prefix``."""
         import sqlglot.errors
-        from sqlglot import TokenType as SQLGlotTokenType, exp as sqlglot_exp
-        from ..engines import Dialect
-        from ..sql_frontend import _tokenize_sql, parse_sql_ast, quote_sql_identifier
+        from ..sql_frontend import quote_sql_identifier
 
         non_vgen_by_exact = {c: c for c, cd in ts.columns.items() if not cd.generated_virtual}
         non_vgen_by_lower = {c.lower(): c for c, cd in ts.columns.items() if not cd.generated_virtual}
@@ -730,10 +725,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         so we project every non-virtual column explicitly and compute each
         virtual column from its generation expression over the transition row.
         """
-        from sqlglot import exp as sqlglot_exp
-
-        from ..engines import Dialect
-        from ..sql_frontend import parse_sql_ast, quote_sql_identifier
+        from ..sql_frontend import quote_sql_identifier
 
         ts = self._schemas_lower.get(base_t.lower()) if base_t else None
         if ts is None or not any(c.generated_virtual for c in ts.columns.values()):
@@ -2338,10 +2330,6 @@ class PgStatementMaintenanceMixin(MixinHost):
         """
         from typing import Any
         import sqlglot.errors
-        from sqlglot import exp as sqlglot_exp
-        from sqlglot import TokenType as SQLGlotTokenType
-        from ..engines import Dialect
-        from ..sql_frontend import _tokenize_sql, parse_sql_ast
 
         raw_sql = self.view.raw_select_sql.strip().rstrip(";").strip()
         if not raw_sql:
@@ -3271,13 +3259,25 @@ class PgStatementMaintenanceMixin(MixinHost):
         plan (either because the plan relies on ``_pg_key_text_fn`` or because
         it was compiled offline without the live nondeterministic collation)."""
         sql = self.view.raw_select_sql
-        guard_kws = frozenset({"GROUP", "DISTINCT", "UNION", "INTERSECT", "EXCEPT", "PARTITION", "MIN", "MAX"})
+        guard_tts = frozenset({
+            SQLGlotTokenType.GROUP_BY,
+            SQLGlotTokenType.DISTINCT,
+            SQLGlotTokenType.UNION,
+            SQLGlotTokenType.INTERSECT,
+            SQLGlotTokenType.EXCEPT,
+            SQLGlotTokenType.PARTITION_BY,
+        })
+        guard_kws = frozenset({
+            "GROUP", "GROUP BY", "DISTINCT", "UNION", "INTERSECT", "EXCEPT",
+            "PARTITION", "PARTITION BY", "MIN", "MAX",
+        })
         try:
             guard_toks = _tokenize_sql(sql, read="postgres")
         except Exception:
             guard_toks = []
         if not any(
-            t.token_type != SQLGlotTokenType.STRING and t.text.upper() in guard_kws
+            t.token_type in guard_tts
+            or (t.token_type != SQLGlotTokenType.STRING and t.text.upper() in guard_kws)
             for t in guard_toks
         ):
             return None

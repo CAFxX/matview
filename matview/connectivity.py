@@ -563,7 +563,7 @@ def _format_sa_column_type(
             raw_str = raw_str + "(" + ", ".join("'" + str(m).replace("'", "''") + "'" for m in members) + ")"
     if getattr(col_type, "unsigned", False):
         cur_tt = parse_type_text(raw_str, dialect)
-        if cur_tt is None or "UNSIGNED" not in cur_tt.modifiers:
+        if cur_tt is None or "UNSIGNED" not in cur_tt.words:
             raw_str = f"{raw_str} UNSIGNED"
     if domain_collation:
         raw_str = f'{raw_str} COLLATE "{domain_collation}"'
