@@ -599,8 +599,9 @@ def build_jobs(workflow: Mapping[str, Any], job_ids: Sequence[str]) -> List[Job]
                 elif action in ("actions/cache/restore", "actions/cache/save"):
                     # Only the pool's advisory duration records are cached; any
                     # other cached path could change what a job tests.
-                    if str((s.get("with") or {}).get("path", "")) != "ci-durations.json":
-                        raise PlanError(f"{job_id} step {sidx}: only ci-durations.json may be cached")
+                    # (ci-durations.json, or ci-durations-*.json for jobs with several pools).
+                    if not re.fullmatch(r"ci-durations(-\*)?\.json", str((s.get("with") or {}).get("path", ""))):
+                        raise PlanError(f"{job_id} step {sidx}: only ci-durations.json and ci-durations-*.json may be cached")
                     steps.append(Step(sidx, name, "cache", cond, env=env))
                 else:
                     raise PlanError(f"{job_id} step {sidx}: unsupported action {uses!r}")

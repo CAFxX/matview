@@ -107,7 +107,7 @@ name: CI — Multi-Engine Materialized View Tests
 # no skip) still run them nightly.
 #
 # In-job parallelism (owner budget: every job within 15 minutes). The sqlite,
-# sqlite-mutation, postgres, mysql and mysql-compat jobs run a pool,
+# sqlite-mutation, sqlite-compat, postgres, mysql and mysql-compat jobs run a pool,
 # scripts/ci_parallel.py: each task gets its own database on the job's server
 # (created and dropped by the runner; the step DSN names only the server), its
 # own TMPDIR and its own fuzz manifest. test_matview_sync.py runs as shards
@@ -123,12 +123,22 @@ name: CI — Multi-Engine Materialized View Tests
 # Actions cache (ci-durations.json; unrecorded tasks first, in hash order). The
 # runner never retries a task; it retries only its own database create/drop on
 # transient errors. Each PostgreSQL, MySQL and MariaDB version is two cells
-# (matrix `part`) on separate runners: the test_matview_sync.py shards, and the
+# (matrix `part`; MariaDB 10.11: one cell runs both) on separate runners: the test_matview_sync.py shards, and the
 # modules. The SQLite jobs' Suite 12 runs in the sqlite-mutation job of the same
 # Python. Dependencies are installed with a pinned uv. The
 # MySQL/MariaDB data directory is a tmpfs (measured 1-11% per module).
 # Measured and not adopted: a tmpfs TMPDIR for SQLite and fsync=off for
 # PostgreSQL (no gain beyond runner noise).
+#
+# Job count: GitHub runs at most 20 jobs of this repository at once (measured),
+# and a run submits its gate jobs together, so each job above 20 waits for the
+# first finisher (the 21st waited 4.6 minutes). The gate is therefore at most 20
+# jobs (test_p2_ci_matrix_verification.py checks the expansion), packed by
+# recorded duration: sqlite-compat runs its three drivers in one job, and
+# MariaDB 10.11, the smallest version, runs its `suites` and `modules` parts in
+# one cell. The sqlite job's cheap meta checks run before its pool and the pool
+# stops starting tasks after the first failure (`--fail-fast`), so a red run is
+# reported early; every started task is still reported.
 
 # A new push to a pull request supersedes (cancels) that PR's older run; the
 # group is keyed on the PR number. Every other event (push to master,
@@ -271,6 +281,17 @@ jobs:
       - name: Verify SQLite library version
         run: python3 -c "import sqlite3; print('SQLite version:', sqlite3.sqlite_version)"
 
+      # The cheap meta checks (seconds each) come first: a red run is reported
+      # by this job in about a minute, before the pool and its slow tasks start.
+      - name: Verify CI matrix definitions and engine verification
+        run: python3 test_p2_ci_matrix_verification.py
+
+      - name: Test the local presubmit gate derived from this workflow
+        run: python3 scripts/test_presubmit.py
+
+      - name: Test the docker pull retry helper and its use by every workflow
+        run: python3 scripts/test_docker_pull_retry.py
+
       # Runs once, in the oldest-Python cell: the check targets pythonVersion
       # 3.11 (pyrightconfig.json) whichever interpreter runs it, so repeating it
       # in the 3.15 cell would only duplicate the result. Keep this literal equal
@@ -299,7 +320,7 @@ jobs:
         env:
           MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
         run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+          python3 scripts/ci_parallel.py --jobs 4 --fail-fast --durations ci-durations.json \
             --task "python3 test_matview_sync.py --suites 9,11" \
             --task "python3 test_matview_sync.py --suites 10,13,unit" \
             --task "python3 test_matview_sync.py --suites 2-8" \
@@ -399,15 +420,6 @@ jobs:
       - name: Test guarded materialized-view drop (API and CLI)
         run: python3 test_drop_view.py
 
-      - name: Verify CI matrix definitions and engine verification
-        run: python3 test_p2_ci_matrix_verification.py
-
-      - name: Test the local presubmit gate derived from this workflow
-        run: python3 scripts/test_presubmit.py
-
-      - name: Test the docker pull retry helper and its use by every workflow
-        run: python3 scripts/test_docker_pull_retry.py
-
   # Curated mutation sensitivity, per Python end like the `sqlite` job. A job of
   # its own because the two together do not fit one 4 vCPU runner within the
   # 15-minute budget (both are CPU-bound).
@@ -484,7 +496,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # One representative build per distinct SQLite-compatible implementation.
+  # One representative build per distinct SQLite-compatible implementation. The
+  # job runs the drivers named by `engines` one after the other, each as one
+  # ci_parallel pool (the same shards as the live-engine jobs): a pool is a few
+  # minutes, so one job holds all three within the budget.
   sqlite-compat:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
@@ -495,17 +510,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: "APSW SQLite"
-            engine: "apsw"
-            pip-pkg: "apsw"
-            python-version: "3.12"
-          - label: "SQLCipher 4"
-            engine: "sqlcipher"
-            pip-pkg: "sqlcipher3-binary"
-            python-version: "3.12"
-          - label: "Turso libSQL"
-            engine: "libsql"
-            pip-pkg: "libsql-experimental"
+          - label: "SQLite drivers (APSW, SQLCipher 4, Turso libSQL)"
+            engines: "apsw sqlcipher libsql"
+            pip-pkg: "apsw sqlcipher3-binary libsql-experimental"
             python-version: "3.12"
     steps:
       - name: Checkout repository
@@ -516,50 +523,66 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install Python dependencies and SQLite driver
+      - name: Install Python dependencies and SQLite drivers
         env:
-          ENGINE: ${{ matrix.engine }}
-          PIP_PACKAGE: ${{ matrix.pip-pkg }}
+          ENGINES: ${{ matrix.engines }}
         run: |
           python3 -m pip install "uv==${UV_VERSION}"
           uvi() { python3 -m uv pip install --python "$(command -v python3)" --compile-bytecode "$@"; }
           uvi -r requirements.txt
-          if [ "$ENGINE" = "sqlcipher" ]; then
-            sudo apt-get update
-            sudo apt-get install -y libsqlcipher-dev sqlcipher
-            uvi sqlcipher3-binary || uvi sqlcipher3
-          elif [ "$ENGINE" = "libsql" ]; then
-            uvi libsql-experimental || uvi libsql
-          else
-            uvi "$PIP_PACKAGE"
-          fi
+          for engine in $ENGINES; do
+            case "$engine" in
+              sqlcipher)
+                sudo apt-get update
+                sudo apt-get install -y libsqlcipher-dev sqlcipher
+                uvi sqlcipher3-binary || uvi sqlcipher3 ;;
+              libsql) uvi libsql-experimental || uvi libsql ;;
+              apsw) uvi apsw ;;
+              *) echo "unknown SQLite driver: $engine"; exit 1 ;;
+            esac
+          done
 
-      - name: Run full test suite + live ${{ matrix.label }} integration tests
+      # Wall time per pool task from earlier runs, one file per driver: the pool
+      # starts the longest task first. Advisory only (start order, never the set
+      # of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations-*.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+
+      # Every driver runs every task below once: the whole of
+      # test_matview_sync.py as shards (test_p2_ci_matrix_verification.py checks
+      # the partition) and the three modules that run per driver.
+      - name: Run the full test suite + live driver integration tests in parallel (one TMPDIR per task)
         env:
-          SQLITE_COMPAT_ENGINE: ${{ matrix.engine }}
+          ENGINES: ${{ matrix.engines }}
           MATVIEW_FUZZ_TARGET: "${{ matrix.label }} / Python ${{ matrix.python-version }}"
           MATVIEW_EMULATED_BACKENDS: skip
-        run: python3 test_matview_sync.py
-
-      - name: Test manager cursor leak and rollback safety
-        env:
-          SQLITE_COMPAT_ENGINE: ${{ matrix.engine }}
-        run: python3 test_p1_manager_safety.py
-
-      - name: Test lifecycle transaction ownership (raw driver connection, e.g. APSW)
-        run: python3 test_registration_lifecycle.py
-
-      - name: Test SQLite DISTINCT/FILTER statistical, bitwise and boolean aggregates (SQLCipher; others skip)
-        env:
-          SQLITE_COMPAT_ENGINE: ${{ matrix.engine }}
-        run: python3 test_sqlite_distinct_filtered_aggregates.py
+        run: |
+          # Every driver's pool runs even if an earlier one failed, and the step
+          # fails if any did: a failure of one driver never hides another's.
+          status=0
+          for engine in $ENGINES; do
+            SQLITE_COMPAT_ENGINE="$engine" python3 scripts/ci_parallel.py --jobs 4 --fail-fast --durations "ci-durations-$engine.json" \
+              --manifest-prefix "fuzz-campaign-$engine-task" \
+              --task "python3 test_matview_sync.py --suites 1" \
+              --task "python3 test_matview_sync.py --suites 2-8" \
+              --task "python3 test_matview_sync.py --suites 9-11,13,unit" \
+              --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
+              --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
+              --task "python3 test_p1_manager_safety.py" \
+              --task "python3 test_registration_lifecycle.py" \
+              --task "python3 test_sqlite_distinct_filtered_aggregates.py" || status=1
+          done
+          exit "$status"
 
       # The full sqlean lane is nightly (ci-deferred.yml); matview's own behaviour
       # on sqlean (its VAR_*/STDDEV_* refused, stats_* maintained) costs seconds,
-      # so it also gates every PR, in one cell. The canary on sqlean's own
+      # so it also gates every PR, once. The canary on sqlean's own
       # arithmetic stays nightly: a new sqlean release must not block merges.
       - name: Test sqlean statistics refusal and stats_* alternative (native sqlean)
-        if: matrix.engine == 'apsw'
         env:
           SQLITE_COMPAT_ENGINE: sqlean
         run: |
@@ -569,12 +592,19 @@ jobs:
             test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_prefixed_functions_are_maintained_equal_to_the_view \
             test_native_function_classification.SqliteDriverFunctionDeterminismTests
 
-      - name: Archive fuzz campaign manifest
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations-*.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Archive fuzz campaign manifests
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-campaign-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
-          path: fuzz-campaign.json
+          path: fuzz-campaign*.json
           if-no-files-found: ignore
           retention-days: 30
 
@@ -951,9 +981,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mariadb-version: ["10.11", "11.8", "12.3"]
-        # As in the postgres job: one version's work took up to 15 minutes.
-        part: ["suites", "modules"]
+        # As in the postgres job a version's work is two cells (`suites`,
+        # `modules`: flags say which pools a cell runs), except the oldest
+        # version, whose two halves together fit one runner (about 10 minutes)
+        # and so take one job: that keeps the gate within 20 jobs.
+        include:
+          - mariadb-version: "10.11"
+            part: "suites+modules"
+            suites: "yes"
+            modules: "yes"
+          - mariadb-version: "11.8"
+            part: "suites"
+            suites: "yes"
+            modules: "no"
+          - mariadb-version: "11.8"
+            part: "modules"
+            suites: "no"
+            modules: "yes"
+          - mariadb-version: "12.3"
+            part: "suites"
+            suites: "yes"
+            modules: "no"
+          - mariadb-version: "12.3"
+            part: "modules"
+            suites: "no"
+            modules: "yes"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1024,23 +1076,24 @@ jobs:
       # the server start above. Measured on MySQL 8.4 with this pool: 9 GiB
       # peak, of which up to 7 GiB in use; with default glibc arenas the server
       # is OOM-killed. A kill shows in the failure step below.
-      # Wall time per pool task from earlier runs: the pool starts the longest
-      # task first. Advisory only (start order, never the set of tasks).
+      # Wall time per pool task from earlier runs, one file per pool (the oldest
+      # version runs both): the pool starts the longest task first. Advisory
+      # only (start order, never the set of tasks).
       - name: Restore recorded task durations
         uses: actions/cache/restore@v4
         with:
-          path: ci-durations.json
+          path: ci-durations-*.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
       - name: Run the full test suite on live MariaDB ${{ matrix.mariadb-version }} LTS in parallel (one database per task)
-        if: matrix.part == 'suites'
+        if: matrix.suites == 'yes'
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MariaDB ${{ matrix.mariadb-version }} LTS"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-suites.json \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
@@ -1048,13 +1101,13 @@ jobs:
             --task "python3 test_matview_sync.py --suites 9-11,13,unit"
 
       - name: Run the live MariaDB ${{ matrix.mariadb-version }} LTS modules in parallel (one database per task)
-        if: matrix.part == 'modules'
+        if: matrix.modules == 'yes'
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MariaDB ${{ matrix.mariadb-version }} LTS"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-modules.json --manifest-prefix fuzz-campaign-modules-task \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
@@ -1091,7 +1144,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ci-durations.json
+          path: ci-durations-*.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Archive fuzz campaign manifests

@@ -9,6 +9,7 @@ Addresses Codebase Audit P2 Findings:
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import sys
@@ -174,7 +175,10 @@ class TestCIMatrixVariableConsistency(unittest.TestCase):
         compat_job = jobs["sqlite-compat"]
         matrix = compat_job.get("strategy", {}).get("matrix", {})
         includes = matrix.get("include", [])
-        self.assertGreaterEqual(len(includes), 3, "sqlite-compat must have at least 3 implementations")
+        # Every implementation is one engine of a cell; a cell runs one or more of them.
+        engines = [e for entry in includes for e in str(entry.get("engines", "")).split()]
+        self.assertEqual(sorted(engines), ["apsw", "libsql", "sqlcipher"],
+                         "sqlite-compat must run each of APSW, SQLCipher and libSQL exactly once")
 
         for entry in includes:
             label = entry.get("label", "")
@@ -656,6 +660,23 @@ def gate_fuzz_campaign_errors(workflow: Dict[str, Any]) -> List[str]:
     return errors
 
 
+EXTENDED_MAX_SCHEDULE_GAP_HOURS = 6
+
+
+def _cron_hour_gaps(cron: str) -> List[int]:
+    """Hours between consecutive runs of a daily-or-more-frequent cron with a fixed minute
+    and a comma list of hours ("41 2,8,14,20 * * *"); [] for any other shape."""
+    fields = cron.split()
+    if len(fields) != 5 or fields[2:] != ["*", "*", "*"] or not fields[0].isdigit():
+        return []
+    if not re.fullmatch(r"\d{1,2}(,\d{1,2})*", fields[1]):
+        return []
+    hours = sorted({int(h) for h in fields[1].split(",")})
+    if hours[-1] > 23:
+        return []
+    return [(b - a) for a, b in zip(hours, hours[1:])] + [hours[0] + 24 - hours[-1]]
+
+
 def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> List[str]:
     """Structural contract of the non-required random-seed fuzz workflow."""
     from test_readme_examples import render_matrix_rows
@@ -667,14 +688,21 @@ def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> 
     push = triggers.get("push") or {}
     if not isinstance(push, dict) or list(push.get("branches") or []) != ["master"]:
         errors.append("ci-extended.yml push trigger must be restricted to master")
-    if not triggers.get("schedule"):
-        errors.append("ci-extended.yml needs a schedule (nightly) trigger")
+    # Fresh random seeds are explored at least this often even if no merge arrives (and a steady
+    # stream of merges, each cancelling the previous push run, cannot starve them).
+    crons = [str(c.get("cron")) for c in triggers.get("schedule") or [] if isinstance(c, dict)]
+    gaps = [] if len(crons) != 1 else _cron_hour_gaps(crons[0])
+    if not gaps or max(gaps) > EXTENDED_MAX_SCHEDULE_GAP_HOURS:
+        errors.append(f"ci-extended.yml needs one schedule that runs at least every "
+                      f"{EXTENDED_MAX_SCHEDULE_GAP_HOURS} hours, got {crons}")
 
     concurrency = extended.get("concurrency") or {}
     if "github.event_name" not in str(concurrency.get("group", "")):
-        errors.append("ci-extended.yml concurrency group must separate events (push must not cancel the nightly run)")
-    if str(concurrency.get("cancel-in-progress")).lower() != "false":
-        errors.append("ci-extended.yml must not cancel in-progress exploration runs")
+        errors.append("ci-extended.yml concurrency group must separate events (push must not cancel the scheduled run)")
+    # Only a push run is superseded (by the next push, which runs the newest tip); scheduled and
+    # manual runs are never cancelled in progress.
+    if str(concurrency.get("cancel-in-progress")).replace(" ", "") != "${{github.event_name=='push'}}":
+        errors.append("ci-extended.yml must cancel in-progress runs of the push event only")
 
     perms = extended.get("permissions") or {}
     if perms != {"contents": "read"}:
@@ -832,7 +860,20 @@ class TestFuzzTiering(unittest.TestCase):
         errors = extended_workflow_errors(wf, self.gate)
         self.assertTrue(any("triggers" in e for e in errors), errors)
         self.assertTrue(any("issues: write" in e for e in errors), errors)
-        self.assertTrue(any("cancel" in e for e in errors), errors)
+        self.assertTrue(any("push event only" in e for e in errors), errors)
+        wf["concurrency"]["cancel-in-progress"] = False
+        self.assertTrue(any("push event only" in e for e in extended_workflow_errors(wf, self.gate)))
+
+    def test_extended_schedule_must_keep_the_daily_seed_volume(self) -> None:
+        import copy
+
+        wf = copy.deepcopy(self.extended)
+        self.assertEqual(sorted(_cron_hour_gaps("41 2,8,14,20 * * *")), [6, 6, 6, 6])
+        for cron in ("41 2 * * *", "41 2,8,14 * * *", "41 */6 * * *", "41 2,8,14,20 * * 1", "x"):
+            _workflow_triggers(wf)["schedule"] = [{"cron": cron}]
+            self.assertTrue(any("at least every 6 hours" in e for e in extended_workflow_errors(wf, self.gate)), cron)
+        _workflow_triggers(wf)["schedule"] = [{"cron": "5 0,6,12,18 * * *"}]
+        self.assertEqual(extended_workflow_errors(wf, self.gate), [])
 
     def test_extended_validator_detects_image_not_in_gate(self) -> None:
         import copy
@@ -1239,8 +1280,104 @@ def gate_job_inventory_errors(workflows: Dict[str, Dict[str, Any]], root: Path =
     return errors
 
 
-# Gate jobs whose work is split over runners by the matrix axis ``part``.
+# GitHub runs at most this many jobs at once for this repository (measured: the
+# maximum over 26 full runs is exactly 20). The jobs of a run beyond it only
+# queue behind the first finishers: the 21st gate job started 4.6 minutes late.
+CONCURRENT_JOB_CAP = 20
+NOT_RUNNER_GATE_JOBS = ("classify", "docs-only")
+SQLITE_COMPAT_PACKAGES = {"apsw": "apsw", "libsql": "libsql-experimental", "sqlcipher": "sqlcipher3-binary"}
+SQLITE_COMPAT_ENGINES = tuple(sorted(SQLITE_COMPAT_PACKAGES))
+
+
+def gate_job_cells(job: Dict[str, Any]) -> int:
+    """Number of runner jobs a workflow job expands to: the product of its list axes plus
+    its ``include`` rows (rows extending a cell of the product are not modelled: no gate
+    job uses them)."""
+    matrix = (job.get("strategy") or {}).get("matrix") or {}
+    if not matrix:
+        return 1
+    axes = [len(values) for key, values in matrix.items() if key not in ("include", "exclude")]
+    return (math.prod(axes) if axes else 0) + len(matrix.get("include") or [])
+
+
+def gate_job_count_errors(workflow: Dict[str, Any]) -> List[str]:
+    """The jobs `CI success` aggregates, minus the two bookkeeping jobs, fit the concurrency cap."""
+    jobs = workflow.get("jobs") or {}
+    gate = [j for j in (jobs.get("ci-success") or {}).get("needs") or [] if j not in NOT_RUNNER_GATE_JOBS]
+    total = sum(gate_job_cells(jobs[j]) for j in gate)
+    if total > CONCURRENT_JOB_CAP:
+        return [f"ci.yml expands to {total} gate jobs, above the {CONCURRENT_JOB_CAP} that can run at once: "
+                f"the surplus jobs queue behind the first finishers; repack jobs by recorded duration instead"]
+    return []
+
+
+def sqlite_compat_engine_errors(workflow: Dict[str, Any]) -> List[str]:
+    """Each SQLite-compatible driver runs the whole sqlite-compat pool exactly once.
+
+    A cell lists its drivers in the matrix property ``engines``; the driver install and the
+    test pool both loop over exactly that list (so one pool's commands run once per driver),
+    and every driver is in exactly one cell.
+    """
+    job = (workflow.get("jobs") or {}).get("sqlite-compat") or {}
+    rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    listed = sorted(e for row in rows for e in str(row.get("engines", "")).split())
+    errors: List[str] = []
+    if listed != sorted(SQLITE_COMPAT_ENGINES):
+        errors.append(f"sqlite-compat cells run drivers {listed}, not each of {sorted(SQLITE_COMPAT_ENGINES)} once")
+    for row in rows:  # `pip-pkg` only labels the cell in the generated README/GUIDE tables
+        packages = [SQLITE_COMPAT_PACKAGES.get(e) for e in str(row.get("engines", "")).split()]
+        if str(row.get("pip-pkg", "")).split() != packages:
+            errors.append(f"sqlite-compat cell {row.get('label')!r}: pip-pkg {row.get('pip-pkg')!r} "
+                          f"does not name the packages of its engines {packages}")
+    steps = job.get("steps") or []
+    pools = [s for s in steps if "ci_parallel.py" in str(s.get("run", ""))]
+    installs = [s for s in steps if "uv pip install" in str(s.get("run", "")) and "case " in str(s.get("run", ""))]
+    if len(pools) != 1 or len(installs) != 1:
+        return errors + [f"sqlite-compat needs one pool step and one driver install step, got {len(pools)}/{len(installs)}"]
+    for what, step in (("pool", pools[0]), ("install", installs[0])):
+        run = str(step.get("run", ""))
+        if (step.get("env") or {}).get("ENGINES") != "${{ matrix.engines }}":
+            errors.append(f"sqlite-compat {what} step must set ENGINES: ${{{{ matrix.engines }}}}")
+        if not re.search(r"(?m)^\s*for engine in \$ENGINES; do$", run):
+            errors.append(f"sqlite-compat {what} step must loop `for engine in $ENGINES`")
+    if not re.search(r'(?m)^\s*SQLITE_COMPAT_ENGINE="\$engine" python3 scripts/ci_parallel\.py ', str(pools[0].get("run", ""))):
+        errors.append('sqlite-compat pool must run as SQLITE_COMPAT_ENGINE="$engine" python3 scripts/ci_parallel.py')
+    pool_run = str(pools[0].get("run", ""))
+    if "|| status=1" not in pool_run or not re.search(r'(?m)^\s*exit "\$status"$', pool_run):
+        errors.append("sqlite-compat pool must keep going after a failed driver and fail at the end (|| status=1; exit)")
+    if '--durations "ci-durations-$engine.json"' not in pool_run or \
+            '--manifest-prefix "fuzz-campaign-$engine-task"' not in pool_run:
+        errors.append("sqlite-compat pool must record durations and fuzz manifests per driver")
+    for engine in SQLITE_COMPAT_ENGINES:
+        if not re.search(rf"(?m)^\s*{engine}\)", str(installs[0].get("run", ""))):
+            errors.append(f"sqlite-compat install step has no case for the driver {engine!r}")
+    return errors
+
+
+# Gate jobs whose work is split in two parts, `suites` and `modules`. A cell runs the parts its
+# matrix row names: through the axis ``part`` (``matrix.part == 'suites'``), or through the flags
+# ``suites``/``modules`` of an explicit row (``matrix.suites == 'yes'``) when a version's two
+# parts share one cell.
 PART_SPLIT_JOBS = ("postgres", "mysql", "mysql-compat")
+_PART_CONDITION_RE = re.compile(r"matrix\.part == '(suites|modules)'|matrix\.(suites|modules) == 'yes'")
+
+
+def _matrix_rows(job: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The cells of a job's matrix: the product of its list axes, then ``include`` rows (a row that
+    extends no cell is a cell of its own); enough for the gate jobs, whose rows never extend cells."""
+    matrix = (job.get("strategy") or {}).get("matrix") or {}
+    axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    rows: List[Dict[str, Any]] = [{}] if axes else []
+    for key, values in axes.items():
+        rows = [dict(r, **{key: v}) for r in rows for v in values]
+    return rows + [dict(r) for r in matrix.get("include") or []]
+
+
+def _parts_of(row: Dict[str, Any]) -> List[str]:
+    """The parts a cell runs. A cell with both flags unset is a malformed row."""
+    if "suites" in row or "modules" in row:
+        return [p for p in ("suites", "modules") if row.get(p) == "yes"]
+    return [str(row["part"])] if row.get("part") in ("suites", "modules") else []
 
 
 def step_condition_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
@@ -1258,29 +1395,36 @@ def step_condition_errors(workflows: Dict[str, Dict[str, Any]]) -> List[str]:
                 if value not in values:
                     errors.append(f"ci.yml {jid}: no matrix cell has {key} == {value!r}: {step.get('name')}")
                 used.setdefault(key, set()).add(value)
-        if jid in PART_SPLIT_JOBS:
-            unused = {str(v) for v in matrix.get("part") or []} - used.get("part", set())
+        if jid in PART_SPLIT_JOBS and isinstance(matrix.get("part"), list):
+            unused = {str(v) for v in matrix["part"]} - used.get("part", set())
             if unused or not used.get("part"):
                 errors.append(f"ci.yml {jid}: matrix parts without their own step: {sorted(unused)}")
     return errors
 
 
 def part_split_errors(workflow: Dict[str, Any]) -> List[str]:
-    """A job split over the matrix axis ``part`` runs every command in exactly one
-    part: each step that runs tests is conditioned on one part, and no pool task is
-    listed twice. (That none is lost is the job's inventory, GATE_JOB_PROGRAMS, and
-    the suite partition of matview_sync_partition_errors.)"""
+    """A job split in two parts runs every command in exactly one cell per engine version: each step
+    that runs tests is conditioned on one part, no pool task is listed twice, and over the cells of
+    one version each part runs exactly once. (That none is lost is the job's inventory,
+    GATE_JOB_PROGRAMS, and the suite partition of matview_sync_partition_errors.)"""
     errors: List[str] = []
     for jid in PART_SPLIT_JOBS:
         job = (workflow.get("jobs") or {}).get(jid) or {}
-        if "part" not in ((job.get("strategy") or {}).get("matrix") or {}):
-            errors.append(f"{jid}: not split over the matrix axis part")
+        rows = _matrix_rows(job)
+        version_key = next((k for k in ("pg-version", "mysql-version", "mariadb-version") if any(k in r for r in rows)), None)
+        if version_key is None or not all(_parts_of(r) for r in rows):
+            errors.append(f"{jid}: not split in parts: every cell needs a version and the part(s) it runs")
+        parts: Dict[str, List[str]] = {}
+        for row in rows:
+            parts.setdefault(str(row.get(version_key)), []).extend(_parts_of(row))
+        errors += [f"{jid}: version {v} runs its parts {sorted(ps)}, not suites and modules once"
+                   for v, ps in sorted(parts.items()) if sorted(ps) != ["modules", "suites"]]
         tasks: List[str] = []
         for step in job.get("steps") or []:
             run = _strip_shell_comments(str(step.get("run", "")))
             if "ci_parallel.py" not in run and not re.search(r"(?m)^\s*(python3|pytest)\b.*\btest_\w+\.py", run):
                 continue
-            if not re.fullmatch(r"matrix\.part == '\w+'", str(step.get("if", ""))):
+            if not _PART_CONDITION_RE.fullmatch(str(step.get("if", ""))):
                 errors.append(f"{jid}: step {step.get('name')!r} would run its tests in every part")
             tasks += re.findall(r'--(?:task|serial) "([^"]*)"', run)
         errors += [f"{jid}: task listed twice: {t}" for t in sorted(set(tasks)) if tasks.count(t) > 1]
@@ -1577,6 +1721,7 @@ class TestWorkflowHygiene(unittest.TestCase):
         for st in wfs["ci.yml"]["jobs"]["sqlite-compat"]["steps"]:
             if "test_sqlite_distinct_filtered_aggregates.py" in str(st.get("run", "")):
                 st.pop("env", None)
+                st["run"] = str(st["run"]).replace('SQLITE_COMPAT_ENGINE="$engine" ', "")
         errors = live_job_module_errors(wfs)
         self.assertTrue(any("test_p0_pk_swap_and_collation.py" in e and "'postgres'" in e for e in errors), errors)
         self.assertTrue(any("test_group_key_collation.py" in e and "'mysql-compat'" in e for e in errors), errors)
@@ -1623,6 +1768,70 @@ class TestWorkflowHygiene(unittest.TestCase):
     def test_every_gate_job_runs_its_exact_module_inventory(self) -> None:
         self.assertEqual(gate_job_inventory_errors(self.workflows), [])
 
+    def test_gate_jobs_fit_the_concurrent_job_cap(self) -> None:
+        import copy
+
+        ci = self.workflows["ci.yml"]
+        self.assertEqual(gate_job_count_errors(ci), [])
+        # The count is the real matrix expansion: one more cell is one more job.
+        self.assertEqual({j: gate_job_cells(ci["jobs"][j]) for j in ("sqlite", "sqlite-mutation", "sqlite-compat",
+                                                                      "postgres", "mysql", "mysql-compat")},
+                         {"sqlite": 2, "sqlite-mutation": 2, "sqlite-compat": 1, "postgres": 6, "mysql": 4,
+                          "mysql-compat": 5})
+        wf = copy.deepcopy(ci)
+        wf["jobs"]["mysql-compat"]["strategy"]["matrix"]["include"].append(
+            {"mariadb-version": "99.0", "part": "suites+modules", "suites": "yes", "modules": "yes"})
+        self.assertTrue(any("21 gate jobs" in e for e in gate_job_count_errors(wf)), gate_job_count_errors(wf))
+
+    def test_sqlite_job_reports_a_red_run_before_its_pool(self) -> None:
+        """The cheap meta checks come before the pool, and the pool stops starting tasks after a failure."""
+        steps = self.workflows["ci.yml"]["jobs"]["sqlite"]["steps"]
+        runs = [str(st.get("run", "")) for st in steps]
+        pool = next(i for i, r in enumerate(runs) if "scripts/ci_parallel.py" in r)
+        for meta in ("pyright", "python3 test_no_regex_sql_parsing.py", "python3 test_p2_ci_matrix_verification.py",
+                     "python3 scripts/test_presubmit.py", "python3 scripts/test_docker_pull_retry.py"):
+            first = next((i for i, r in enumerate(runs) if r.strip() == meta), None)
+            self.assertIsNotNone(first, f"sqlite job has no step running {meta!r}")
+            self.assertLess(first, pool, f"{meta!r} must run before the pool")
+        for jid in ("sqlite", "sqlite-compat"):
+            for st in self.workflows["ci.yml"]["jobs"][jid]["steps"]:
+                if "scripts/ci_parallel.py" in str(st.get("run", "")):
+                    self.assertRegex(str(st["run"]), r"ci_parallel\.py [^\n]*--fail-fast", f"{jid} pool must be --fail-fast")
+
+    def test_sqlite_compat_runs_each_driver_through_the_same_pool_once(self) -> None:
+        import copy
+
+        ci = self.workflows["ci.yml"]
+        self.assertEqual(sqlite_compat_engine_errors(ci), [])
+
+        def pool(j: Dict[str, Any]) -> List[Dict[str, Any]]:
+            return [s for s in j["steps"] if "ci_parallel.py" in str(s.get("run"))]
+
+        for mutate, needle in (
+            (lambda j: j["strategy"]["matrix"]["include"][0].update(engines="apsw sqlcipher"), "cells run drivers"),
+            (lambda j: j["strategy"]["matrix"]["include"][0].update(engines="apsw apsw sqlcipher libsql"), "cells run drivers"),
+            (lambda j: j["strategy"]["matrix"]["include"][0].update(**{"pip-pkg": "apsw"}), "pip-pkg"),
+            (lambda j: [s["env"].pop("ENGINES") for s in pool(j)], "pool step must set ENGINES"),
+            (lambda j: [s.update(run=str(s["run"]).replace("for engine in $ENGINES", "for engine in apsw")) for s in pool(j)],
+             "pool step must loop"),
+            (lambda j: [s.update(run=str(s["run"]).replace('SQLITE_COMPAT_ENGINE="$engine" ', "")) for s in pool(j)],
+             "must run as"),
+            # A failing pool must not stop the next driver's pool, nor pass the step.
+            (lambda j: [s.update(run=str(s["run"]).replace("|| status=1", "")) for s in pool(j)], "keep going"),
+            (lambda j: [s.update(run=str(s["run"]).replace('exit "$status"', "")) for s in pool(j)], "keep going"),
+            # One duration record and one manifest name per driver.
+            (lambda j: [s.update(run=str(s["run"]).replace('"ci-durations-$engine.json"', "ci-durations.json")) for s in pool(j)],
+             "per driver"),
+            (lambda j: [s.update(run=str(s["run"]).replace('--manifest-prefix "fuzz-campaign-$engine-task"', "")) for s in pool(j)],
+             "per driver"),
+            (lambda j: [s.update(run=str(s["run"]).replace("libsql)", "other)")) for s in j["steps"] if "case " in str(s.get("run"))],
+             "no case for the driver 'libsql'"),
+        ):
+            wf = copy.deepcopy(ci)
+            mutate(wf["jobs"]["sqlite-compat"])
+            errors = sqlite_compat_engine_errors(wf)
+            self.assertTrue(any(needle in e for e in errors), (needle, errors))
+
     def test_inventory_detects_every_dropped_pool_task(self) -> None:
         """Dropping any single pooled module of any gate job is reported, also when another job runs it."""
         import copy
@@ -1661,6 +1870,17 @@ class TestWorkflowHygiene(unittest.TestCase):
         errors = part_split_errors(wf)
         self.assertTrue(any("listed twice" in e and "--suites 1" in e for e in errors), errors)
         self.assertTrue(any("in every part" in e for e in errors), errors)
+        # Cells that share a version must between them run each part exactly once.
+        for mutate, needle in (
+            (lambda rows: rows[0].update(modules="no"), "version 10.11 runs its parts ['suites']"),
+            (lambda rows: rows[2].update(suites="yes"), "version 11.8 runs its parts ['modules', 'suites', 'suites']"),
+            (lambda rows: rows.pop(), "version 12.3 runs its parts ['suites']"),
+            (lambda rows: rows[1].update(suites="no"), "not split in parts"),
+        ):
+            wf = copy.deepcopy(self.workflows["ci.yml"])
+            mutate(wf["jobs"]["mysql-compat"]["strategy"]["matrix"]["include"])
+            errors = part_split_errors(wf)
+            self.assertTrue(any(needle in e for e in errors), (needle, errors))
 
     def test_pytest_selections_split_a_module_without_losing_tests(self) -> None:
         self.assertEqual(pytest_selection_errors(self.workflows), [])
@@ -2290,6 +2510,60 @@ class TestCiParallelRunner(unittest.TestCase):
         rc, _ = self._main("--jobs", "3", "--task", f"{sys.executable} -c pass")
         self.assertEqual(rc, 0)
 
+    def test_fail_fast_stops_scheduling_after_the_first_failure_and_reports_every_failure(self) -> None:
+        import tempfile
+
+        py = sys.executable
+        with tempfile.TemporaryDirectory() as tmp:
+            ran = Path(tmp) / "ran"
+
+            def mark(name: str, code: int = 0) -> str:
+                return f"{py} -c \"open('{ran}', 'a').write('{name} '); raise SystemExit({code})\""
+
+            # One worker: the failing task is first, nothing after it may start; a serial task is skipped too.
+            rc, out = self._main("--jobs", "1", "--fail-fast", "--task", mark("a", 3), "--task", mark("b"),
+                                 "--serial", mark("c"))
+            self.assertEqual(rc, 1)
+            self.assertEqual(ran.read_text(), "a ", "no task may start after the first failure")
+            self.assertIn("2 task(s) not run after the first failure (--fail-fast)", out)
+            self.assertIn("1 task(s) failed", out)
+            self.assertIn("NOT RUN", out)
+            ran.unlink()
+            # Without --fail-fast every task runs after a failure (the default).
+            rc, out = self._main("--jobs", "1", "--task", mark("a", 3), "--task", mark("b"), "--serial", mark("c"))
+            self.assertEqual((rc, ran.read_text()), (1, "a b c "))
+            self.assertNotIn("not run", out)
+            # A green run is unaffected by the flag.
+            rc, _ = self._main("--jobs", "2", "--fail-fast", "--task", mark("x"), "--task", mark("y"))
+            self.assertEqual(rc, 0)
+
+    def test_stop_lets_running_tasks_finish_and_starts_no_other(self) -> None:
+        import threading
+
+        stop, b_done = threading.Event(), threading.Event()
+        tasks = [self.cp.Task(i, name, False) for i, name in enumerate("abc")]
+
+        def run(task: Any) -> None:
+            if task.command == "a":  # running beside b: finishes only after b failed and requested the stop
+                self.assertTrue(b_done.wait(30))
+                task.rc = 4
+            elif task.command == "b":
+                task.rc = 3
+                stop.set()
+                b_done.set()
+            else:
+                task.rc = 0
+
+        self.cp.run_parallel_phase(tasks, 2, lambda t: False, run, stop.is_set)
+        self.assertEqual([t.rc for t in tasks], [4, 3, None], "a finished, b failed, c must never start")
+
+    def test_a_task_that_never_ran_is_never_a_pass(self) -> None:
+        # Defence in depth: whatever stops a task from starting, the run cannot end green.
+        with patch.object(self.cp, "run_parallel_phase", lambda *a, **k: None):
+            rc, out = self._main("--jobs", "1", "--task", f"{sys.executable} -c pass")
+        self.assertEqual(rc, 1)
+        self.assertIn("not run", out)
+
     def test_each_task_gets_its_own_fuzz_manifest(self) -> None:
         py = sys.executable
         rc, out = self._main("--jobs", "2",
@@ -2298,6 +2572,17 @@ class TestCiParallelRunner(unittest.TestCase):
         self.assertEqual(rc, 0)
         manifests = re.findall(r"M=(fuzz-campaign\S+\.json)", out)
         self.assertEqual(len(set(manifests)), 2, manifests)
+
+    def test_manifest_prefix_keeps_the_pools_of_one_job_apart(self) -> None:
+        py = sys.executable
+        task = f"{py} -c \"import os; print('M=' + os.environ['MATVIEW_FUZZ_MANIFEST'])\""
+        _, default = self._main("--jobs", "1", "--task", task)
+        _, apsw = self._main("--jobs", "1", "--manifest-prefix", "fuzz-campaign-apsw-task", "--task", task)
+        self.assertIn("M=fuzz-campaign-task00.json", default)
+        self.assertIn("M=fuzz-campaign-apsw-task00.json", apsw)
+        # The artifact upload globs fuzz-campaign*.json: a prefix outside it would lose the manifests.
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            self.cp.main(["--jobs", "1", "--manifest-prefix", "other-", "--task", task])
 
     def test_setup_retries_only_transient_errors_and_are_bounded(self) -> None:
         calls: List[int] = []
@@ -2366,8 +2651,12 @@ class TestCiParallelRunner(unittest.TestCase):
                     if "ci_parallel.py" not in run:
                         continue
                     seen += 1
-                    words = shlex.split(run.replace("\\\n", " "), comments=True)
+                    # The invocation is the logical line (continuations joined) that names the
+                    # runner; a loop around it may follow the command on later lines.
+                    line = next(l for l in run.replace("\\\n", " ").splitlines() if "scripts/ci_parallel.py" in l)
+                    words = shlex.split(line, comments=True)
                     args = words[words.index("scripts/ci_parallel.py") + 1:]
+                    args = args[:next((i for i, w in enumerate(args) if w in ("||", "&&", ";")), len(args))]
                     with patch("sys.stderr", io.StringIO()) as err:
                         try:
                             parsed = self.cp.build_parser().parse_args(args)
@@ -2821,6 +3110,10 @@ class TestGateCommands(unittest.TestCase):
         for job, part in (("j", "other"), ("missing", "modules")):
             with self.assertRaises(ValueError):
                 self.gc.gate_command(wf, job, part)
+        flags = {"jobs": {"j": {"steps": [
+            {"name": "Run the full suite", "if": "matrix.suites == 'yes'", "run": "S"},
+            {"name": "Run the modules", "if": "matrix.modules == 'yes'", "run": "M"}]}}}
+        self.assertEqual((self.gc.gate_command(flags, "j", "modules"), self.gc.gate_command(flags, "j", "suites")), ("M", "S"))
         wf["jobs"]["j"]["steps"].append({"name": "Run the duplicate", "if": "matrix.part == 'modules'", "run": "M2"})
         with self.assertRaises(ValueError):
             self.gc.gate_command(wf, "j", "modules")
