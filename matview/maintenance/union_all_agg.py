@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from types import MappingProxyType
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -12,6 +11,7 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
 from .._host import MixinHost
+from ..dialects.emitters import _build_backing_col_map
 from ..dialects.pg_statement import SIGN, PgAggregateSpec, PgDeltaSource, PgStatementBracket
 from ..engines import (
     AggFunc,
@@ -338,17 +338,9 @@ class Tier1UnionAllAggMixin(MixinHost):
             is_backing_store=True,
             pk_cols=pk_cols if (grp_exprs and not has_nullable_grp) else None,
         )
-        stored_work_aliases_lower = {it.alias.lower() for it in work_items if it.alias}
-        backing_col_map = {
-            u_col: re.sub(
-                r'\s+AS\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*$',
-                "",
-                expr_s,
-                flags=re.IGNORECASE,
-            )
-            for u_col, expr_s in self._compound_reader_exprs.items()
-            if expr_s != u_col and ("__mv_elem_" in expr_s or u_col.lower() not in stored_work_aliases_lower)
-        }
+        backing_col_map = _build_backing_col_map(
+            self._compound_reader_exprs, work_items, self.dialect
+        )
         can_pg15_unique_nnd = (
             bool(grp_exprs)
             and has_nullable_grp
@@ -536,6 +528,31 @@ class Tier1UnionAllAggMixin(MixinHost):
             cleanup_all: List[str] = []
             refresh_grp_all: List[str] = []
 
+            sg_d = _sqlglot_dialect(self.dialect)
+
+            def _strip_alias_qual(frag: str, alias: str) -> str:
+                toks = _tokenize_sql(frag, read=sg_d)
+                alias_low = alias.lower()
+                parts: List[str] = []
+                cursor = 0
+                idx = 0
+                n_toks = len(toks)
+                while idx < n_toks:
+                    if (
+                        idx + 1 < n_toks
+                        and _is_word_or_ident_token(toks[idx])
+                        and toks[idx].text.lower() == alias_low
+                        and toks[idx + 1].token_type == SQLGlotTokenType.DOT
+                        and (idx == 0 or toks[idx - 1].token_type != SQLGlotTokenType.DOT)
+                    ):
+                        parts.append(frag[cursor : toks[idx].start])
+                        cursor = toks[idx + 1].end + 1
+                        idx += 2
+                    else:
+                        idx += 1
+                parts.append(frag[cursor:])
+                return "".join(parts)
+
             for bs in b_list:
                 b_alias = bs.joins[0].alias if bs.joins else base_t
                 b_type_ctx = self.with_ir(primary_schema=ts, view=bs)
@@ -544,12 +561,7 @@ class Tier1UnionAllAggMixin(MixinHost):
                 for col_i, b_it in enumerate(bs.select_items):
                     u_col_orig = first_b.select_items[col_i].alias
                     u_col_name = u_col_orig.lower()
-                    cleaned = re.sub(
-                        rf"\b{re.escape(b_alias)}\.",
-                        "",
-                        b_it.raw_expr.strip(),
-                        flags=re.IGNORECASE,
-                    )
+                    cleaned = _strip_alias_qual(b_it.raw_expr.strip(), b_alias)
                     common_col = merged_cols_u.get(u_col_orig)
                     if (
                         self.dialect == Dialect.POSTGRES
@@ -647,11 +659,7 @@ class Tier1UnionAllAggMixin(MixinHost):
                     mapped_work_items.append(new_it)
 
                 mapped_grps = tuple(_subst_u(g) or g for g in orig_grp_exprs)
-                b_w = (
-                    re.sub(rf"\b{re.escape(b_alias)}\.", "", bs.where_clause, flags=re.IGNORECASE)
-                    if bs.where_clause
-                    else None
-                )
+                b_w = _strip_alias_qual(bs.where_clause, b_alias) if bs.where_clause else None
                 o_w = _subst_u(orig_view.where_clause)
                 comb_w = f"({b_w}) AND ({o_w})" if (b_w and o_w) else (b_w or o_w)
 

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import json
-import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import sqlglot
+from sqlglot import TokenType as SQLGlotTokenType
 
 from .bound_sql import BoundSQL
 from .diagnostics import Diagnostic, DiagnosticSeverity
@@ -79,10 +81,22 @@ class ColumnDef:
         carried inside ``data_type`` (live MySQL/MariaDB/PostgreSQL introspection)."""
         if self.collation:
             return self.collation
-        m = re.search(
-            r'\bCOLLATE\s+(?:"[^"]+"\.)?("[^"]+"|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)', self.data_type or "", re.IGNORECASE
-        )
-        return m.group(1).strip('"`').upper() if m else None
+        dt = self.data_type or ""
+        if not dt:
+            return None
+        try:
+            toks = sqlglot.Dialect.get_or_raise("sqlite").tokenize(dt)
+        except Exception:
+            return None
+        for idx, tok in enumerate(toks):
+            if tok.token_type == SQLGlotTokenType.COLLATE and idx + 1 < len(toks):
+                if (
+                    idx + 3 < len(toks)
+                    and toks[idx + 2].token_type == SQLGlotTokenType.DOT
+                ):
+                    return toks[idx + 3].text.upper()
+                return toks[idx + 1].text.upper()
+        return None
 
 
 def _strip_single_quoted_ident(s: str) -> Optional[str]:
@@ -152,14 +166,31 @@ def _normalize_index_column_key(
     single = _strip_single_quoted_ident(s)
     if single is not None:
         return single.strip().lower()
-    s = re.sub(r"\s+NULLS\s+(?:FIRST|LAST)\s*$", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"\s+(?:ASC|DESC)\s*$", "", s, flags=re.IGNORECASE)
-    s = re.sub(
-        r'\s+COLLATE\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\S+)\s*$',
-        "",
-        s,
-        flags=re.IGNORECASE,
-    )
+    try:
+        toks = sqlglot.Dialect.get_or_raise("sqlite").tokenize(s)
+    except Exception:
+        toks = []
+    if toks:
+        end = len(toks)
+        # Strip trailing top-level NULLS FIRST/LAST, ASC/DESC, COLLATE <name>.
+        if (
+            end >= 2
+            and toks[end - 2].text.upper() == "NULLS"
+            and toks[end - 1].text.upper() in ("FIRST", "LAST")
+        ):
+            end -= 2
+        if end >= 1 and toks[end - 1].token_type in (SQLGlotTokenType.ASC, SQLGlotTokenType.DESC):
+            end -= 1
+        if end >= 2 and toks[end - 2].token_type == SQLGlotTokenType.COLLATE:
+            end -= 2
+        elif (
+            end >= 4
+            and toks[end - 4].token_type == SQLGlotTokenType.COLLATE
+            and toks[end - 2].token_type == SQLGlotTokenType.DOT
+        ):
+            end -= 4
+        if end < len(toks):
+            s = s[: toks[end - 1].end + 1] if end > 0 else ""
     s = s.strip()
     if known_columns_lower and s.lower() in known_columns_lower:
         return s.lower()
@@ -618,23 +649,63 @@ class MaterializedViewPlan:
         eff_batch = self.batch_size if batch_size is None else batch_size
         if use_inc and self.incremental_populate_sqls:
             if eff_batch != self.batch_size and self.batch_size > 0:
-                old_b = re.escape(str(self.batch_size))
+                old_b = str(self.batch_size)
                 new_b = str(eff_batch)
+                pg_dialect = sqlglot.Dialect.get_or_raise("postgres")
                 out_inc: List[str] = []
                 for s in self.incremental_populate_sqls:
-                    s_mod = re.sub(
-                        rf"(__mv_batch_size\s+BIGINT\s*(?:DEFAULT|:=)\s*){old_b}\b",
-                        rf"\g<1>{new_b}",
-                        s,
-                        flags=re.IGNORECASE,
-                    )
-                    s_mod = re.sub(
-                        rf"(\(\(ROW_NUMBER\(\)\s+OVER\s*\(\)\s*-\s*1\)\s*/\s*){old_b}(\)\s+AS\s+__mv_batch_id)",
-                        rf"\g<1>{new_b}\g<2>",
-                        s_mod,
-                        flags=re.IGNORECASE,
-                    )
-                    out_inc.append(s_mod)
+                    try:
+                        toks = pg_dialect.tokenize(s)
+                    except Exception:
+                        out_inc.append(s)
+                        continue
+                    spans: List[Tuple[int, int]] = []
+                    n_toks = len(toks)
+                    for idx, tok in enumerate(toks):
+                        if tok.token_type != SQLGlotTokenType.NUMBER or tok.text != old_b:
+                            continue
+                        # Pattern 1: __mv_batch_size BIGINT (DEFAULT | :=) <old_b>
+                        if (
+                            idx >= 3
+                            and toks[idx - 3].text.lower() == "__mv_batch_size"
+                            and toks[idx - 2].token_type == SQLGlotTokenType.BIGINT
+                            and toks[idx - 1].token_type in (SQLGlotTokenType.DEFAULT, SQLGlotTokenType.COLON_EQ)
+                        ):
+                            spans.append((tok.start, tok.end + 1))
+                            continue
+                        # Pattern 2: ((ROW_NUMBER() OVER () - 1) / <old_b>) AS __mv_batch_id
+                        if (
+                            idx >= 12
+                            and idx + 3 < n_toks
+                            and toks[idx - 12].token_type == SQLGlotTokenType.L_PAREN
+                            and toks[idx - 11].token_type == SQLGlotTokenType.L_PAREN
+                            and toks[idx - 10].text.upper() == "ROW_NUMBER"
+                            and toks[idx - 9].token_type == SQLGlotTokenType.L_PAREN
+                            and toks[idx - 8].token_type == SQLGlotTokenType.R_PAREN
+                            and toks[idx - 7].token_type == SQLGlotTokenType.OVER
+                            and toks[idx - 6].token_type == SQLGlotTokenType.L_PAREN
+                            and toks[idx - 5].token_type == SQLGlotTokenType.R_PAREN
+                            and toks[idx - 4].token_type == SQLGlotTokenType.DASH
+                            and toks[idx - 3].token_type == SQLGlotTokenType.NUMBER
+                            and toks[idx - 3].text == "1"
+                            and toks[idx - 2].token_type == SQLGlotTokenType.R_PAREN
+                            and toks[idx - 1].token_type == SQLGlotTokenType.SLASH
+                            and toks[idx + 1].token_type == SQLGlotTokenType.R_PAREN
+                            and toks[idx + 2].token_type == SQLGlotTokenType.ALIAS
+                            and toks[idx + 3].text.lower() == "__mv_batch_id"
+                        ):
+                            spans.append((tok.start, tok.end + 1))
+                    if spans:
+                        parts: List[str] = []
+                        cursor = 0
+                        for st, en in spans:
+                            parts.append(s[cursor:st])
+                            parts.append(new_b)
+                            cursor = en
+                        parts.append(s[cursor:])
+                        out_inc.append("".join(parts))
+                    else:
+                        out_inc.append(s)
                 return out_inc
             return list(self.incremental_populate_sqls)
         if not use_inc and self.full_populate_sqls:
