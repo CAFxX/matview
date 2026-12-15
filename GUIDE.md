@@ -71,10 +71,13 @@ generation or `--apply` run prints it on stderr as a Python
 `UNRECOGNIZED_AGGREGATE_FULL_REFRESH`, `ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH`,
 `OPAQUE_AGGREGATE_FULL_REFRESH` and `GROUPING_SETS_FULL_REFRESH` (the other
 fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`,
-`COLLATION_KEY_FALLBACK`, `UNCLASSIFIED_FUNCTION_FULL_REFRESH`,
-`SET_RETURNING_FULL_REFRESH`, `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH` and
-`DEPENDENCY_MISMATCH_FULL_REFRESH`, described below and in the sections that
-follow).
+`TIER2_SOURCE_TABLE_FULL_REFRESH` (a source table of a group-scoped Tier 2 view
+whose writes cannot be scoped to the affected group keys from the changed row
+alone, e.g. an uncorrelated subquery, a nullable `NOT IN`, or a cross-type /
+collation mismatch), `COLLATION_KEY_FALLBACK`,
+`UNCLASSIFIED_FUNCTION_FULL_REFRESH`, `SET_RETURNING_FULL_REFRESH`,
+`SQLITE_FK_CASCADE_JOIN_FULL_REFRESH` and `DEPENDENCY_MISMATCH_FULL_REFRESH`,
+described below and in the sections that follow).
 
 - A group-scoped recompute is exact only when the aggregate's result is a
   function of the group's rows, because it reads them through a different plan
@@ -550,7 +553,8 @@ Other refusal codes include `MYSQL_NO_TRUNCATE_TRIGGER` (MySQL/MariaDB
 `SQLITE_VERSION_NO_WINDOW_FUNC` and `POSTGRES_VERSION_NO_STATEMENT_TRIGGERS`.
 Strategy diagnostics carry their own codes (for example
 `FULL_REFRESH_FALLBACK`, `UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE`,
-`COLLATION_KEY_FALLBACK`, `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`): see [Supported
+`TIER2_SOURCE_TABLE_FULL_REFRESH`, `COLLATION_KEY_FALLBACK`,
+`SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`): see [Supported
 SQL and refusals](#supported-sql-and-refusals).
 
 ## Supported SQL and refusals

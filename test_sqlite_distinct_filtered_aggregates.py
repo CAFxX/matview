@@ -878,8 +878,13 @@ class TestDistinctAndFilteredStatBitBool(unittest.TestCase):
             self.assertIn(reason, diags[0].message, name)
             self.assertIn("To change it:", diags[0].message, name)
         # Emitted at registration as Python warnings carrying the Diagnostic, once per fallback view.
+        # mv_nested_whr is Tier 2 with a self-referencing scalar subquery on t, so writes to t
+        # fall back to full refresh and are announced with TIER2_SOURCE_TABLE_FULL_REFRESH.
         full = [(d.view, d.code) for d in self.env.diagnostics if d.strategy == DiagnosticStrategy.FULL_REFRESH]
-        self.assertEqual(sorted(full), sorted((n, codes.get(n, "FULL_REFRESH_FALLBACK")) for n in got))
+        expected_full = [(n, codes.get(n, "FULL_REFRESH_FALLBACK")) for n in got]
+        if "mv_nested_whr" in self.env.plans:
+            expected_full.append(("mv_nested_whr", "TIER2_SOURCE_TABLE_FULL_REFRESH"))
+        self.assertEqual(sorted(full), sorted(expected_full))
         for d in self.env.diagnostics:
             if d.strategy == DiagnosticStrategy.FULL_REFRESH:
                 continue
