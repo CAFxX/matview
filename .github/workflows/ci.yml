@@ -466,7 +466,7 @@ jobs:
             --task "python3 tests/test_p1_packaging_version.py" \
             --task "python3 tests/test_docker_test_env.py" \
             --task "python3 tests/test_bulk_changes_safety.py" \
-            --task "python3 -m unittest -v test_schema_graph_minimizer"
+            --task "python3 tests/test_schema_graph_minimizer.py"
 
       - name: Check the M4 census against its golden (SQLite)
         if: matrix.python-version == '3.11'

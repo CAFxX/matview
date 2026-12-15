@@ -113,7 +113,7 @@ permissions:
   contents: read
 
 env:
-  PYTHONPATH: "."
+  PYTHONPATH: ".:tests"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   PYTHONUNBUFFERED: "1"
 

@@ -220,7 +220,8 @@ def run_task(
     db = f"{prefix}{task.index:02d}"
     env: Dict[str, str] = dict(os.environ)
     cwd = os.getcwd()
-    env["PYTHONPATH"] = cwd + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    extra_pp = f"{cwd}{os.pathsep}{os.path.join(cwd, 'tests')}"
+    env["PYTHONPATH"] = extra_pp + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     tmp = tempfile.mkdtemp(prefix=f"{db}-")
     env["TMPDIR"] = tmp
     env.setdefault("MATVIEW_FUZZ_MANIFEST", "")
