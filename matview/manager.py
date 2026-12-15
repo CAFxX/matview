@@ -203,12 +203,14 @@ from .sql_frontend import (
 MATVIEW_GENERATOR_VERSION = "40"
 
 
-def _definition_digest(select_sql: str) -> str:
+def _definition_digest(select_sql: str, dialect: Dialect = Dialect.SQLITE) -> str:
     """Digest of a view's SELECT (comments and whitespace normalized), used to
     bind accepted limitation codes to the definition they were accepted for.
     A plain hash, not a MAC: it prevents accidental reuse of an acceptance for
     another definition; anyone who can write the catalog can recompute it."""
-    norm = re.sub(r"\s+", " ", _strip_sql_comments(select_sql or "")).strip().rstrip(";").strip()
+    norm = re.sub(
+        r"\s+", " ", _strip_sql_comments(select_sql or "", dialect=dialect)
+    ).strip().rstrip(";").strip()
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
@@ -1419,7 +1421,8 @@ class MaterializedViewManager:
                 if (
                     isinstance(rec, dict)
                     and isinstance(rec.get("codes"), list)
-                    and rec.get("definition") == _definition_digest(_stored_select_sql(row[1]))
+                    and rec.get("definition")
+                    == _definition_digest(_stored_select_sql(row[1]), dialect=self.dialect)
                 ):
                     codes = [str(c) for c in rec["codes"]]
                 else:
@@ -1442,7 +1445,7 @@ class MaterializedViewManager:
         h.update(f"strategy:{plan.strategy.value}".encode("utf-8"))
         h.update(f"backing:{plan.backing_table_ddl}".encode("utf-8"))
         h.update(f"reader:{plan.reader_view_ddl}".encode("utf-8"))
-        h.update(_strip_sql_comments(plan.view_spec.raw_select_sql).encode("utf-8"))
+        h.update(_strip_sql_comments(plan.view_spec.raw_select_sql, dialect=self.dialect).encode("utf-8"))
         for pv_name, pv_def in sorted(plan.view_spec.referenced_plain_views, key=lambda kv: kv[0].lower()):
             h.update(f"pv:{pv_name.lower()}:{pv_def}".encode("utf-8"))
         # The tables the engine reports the view reads (through views too):
@@ -2788,7 +2791,8 @@ class MaterializedViewManager:
         entry = catalog.get(self._resolve_catalog_name(v_spec.view_name, catalog)) or {}
         stored: Sequence[str] = ()
         if entry.get("accepted_limitations") and entry.get("accepted_definition") == _definition_digest(
-            v_spec.original_select_sql or v_spec.raw_select_sql
+            v_spec.original_select_sql or v_spec.raw_select_sql,
+            dialect=self.dialect,
         ):
             stored = entry["accepted_limitations"]
         return tuple(sorted(set(self.accept_limitations) | set(stored)))
@@ -3190,7 +3194,8 @@ class MaterializedViewManager:
                     """)
                 accepted_lim_json = json.dumps({
                     "definition": _definition_digest(
-                        plan.view_spec.original_select_sql or plan.view_spec.raw_select_sql
+                        plan.view_spec.original_select_sql or plan.view_spec.raw_select_sql,
+                        dialect=self.dialect,
                     ),
                     "codes": sorted({lim.code for lim in plan.limitations}),
                 })
@@ -3220,14 +3225,14 @@ class MaterializedViewManager:
                     catalog_inserted = True
                     self._commit()
                 for stmt in plan.create_structure_statements():
-                    obj = _extract_created_object(stmt)
+                    obj = _extract_created_object(stmt, dialect=self.dialect)
                     cur.execute(stmt)
                     if obj:
                         created_objects.append(obj)
                 self._check_stored_types(plan)
 
                 for stmt in plan.trigger_ddls:
-                    obj = _extract_created_object(stmt)
+                    obj = _extract_created_object(stmt, dialect=self.dialect)
                     cur.execute(self._mysql_maintenance_trigger_first(cur, stmt, plan.trigger_names))
                     if obj:
                         created_objects.append(obj)
@@ -5799,8 +5804,10 @@ class MaterializedViewManager:
                     )
                 else:
                     query_sql_changed = (
-                        _strip_sql_comments(existing.get("view_sql", "")).strip()
-                        != _strip_sql_comments(self._serialize_view_sql_with_indexes(plan)).strip()
+                        _strip_sql_comments(existing.get("view_sql", ""), dialect=self.dialect).strip()
+                        != _strip_sql_comments(
+                            self._serialize_view_sql_with_indexes(plan), dialect=self.dialect
+                        ).strip()
                     )
                     strategy_changed = cat_strat != plan.strategy.value
                     backing_changed = cat_backing != plan.backing_table_name

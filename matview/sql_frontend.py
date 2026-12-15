@@ -4557,7 +4557,7 @@ def parse_view_definition(
     )
 
 
-def _extract_created_object(stmt: str) -> Optional[Tuple[str, str]]:
+def _extract_created_object(stmt: str, dialect: Dialect = Dialect.SQLITE) -> Optional[Tuple[str, str]]:
     """Extracts object type ('trigger', 'view', 'table') and name created by a DDL statement.
 
     Recognises (on sqlglot tokens, comments ignored, any of `"..."`, `` `...` ``
@@ -4566,7 +4566,7 @@ def _extract_created_object(stmt: str) -> Optional[Tuple[str, str]]:
     ``CREATE [TEMPORARY] TABLE``, each with optional ``IF NOT EXISTS``; the name
     returned is the unqualified (last) part of the object name.
     """
-    toks = _tokenize_sql(stmt, read="sqlite")
+    toks = _tokenize_sql(stmt, read=_sqlglot_dialect(dialect))
     n = len(toks)
     if not n or not _is_keyword_token(toks[0], "CREATE"):
         return None

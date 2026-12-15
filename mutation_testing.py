@@ -1607,6 +1607,26 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="mysql-definition-digest-ignores-dialect",
+        source_path="matview/manager.py",
+        original='    norm = re.sub(\n        r"\\s+", " ", _strip_sql_comments(select_sql or "", dialect=dialect)\n    ).strip().rstrip(";").strip()',
+        replacement='    norm = re.sub(\n        r"\\s+", " ", _strip_sql_comments(select_sql or "")\n    ).strip().rstrip(";").strip()',
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_mysql_backslash_escaped_string_digest_and_ddl_extraction"
+        ),
+    ),
+    Mutant(
+        name="mysql-extract-created-object-ignores-dialect",
+        source_path="matview/sql_frontend.py",
+        original="    toks = _tokenize_sql(stmt, read=_sqlglot_dialect(dialect))",
+        replacement='    toks = _tokenize_sql(stmt, read="sqlite")',
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_mysql_backslash_escaped_string_digest_and_ddl_extraction"
+        ),
+    ),
+    Mutant(
         name="mysql-tier3-refresh-drops-locking-read",
         source_path="matview/maintenance/tier3.py",
         original="        refresh_query = self._mysql_apply_locking_read(raw_query)",
