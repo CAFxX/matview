@@ -309,6 +309,11 @@ class ViewSpec:
     # maintained by full refresh, since such a call returns zero or more rows
     # per input row.
     catalog_set_returning: Tuple[str, ...] = ()
+    # (call as written, UPPER name) of the calls the engine reports as not deterministic (SQLite: the scalar
+    # function it would run lacks SQLITE_DETERMINISTIC in PRAGMA function_list; see
+    # matview.native_functions.sqlite_nondeterministic_calls): the planner refuses the view
+    # (NONDETERMINISTIC_EXPR), since the live view runs such a call again at every read.
+    nondeterministic_calls: Tuple[Tuple[str, str], ...] = ()
     # The engine's dependencies (matview.binding), set at registration on a
     # live connection, empty offline: (schema, name, kind) of every base
     # table a write to which can change the view, PostgreSQL partitions
@@ -329,7 +334,7 @@ class ViewSpec:
             "joins", "referenced_tables", "select_items", "group_by_cols",
             "user_indexes", "additional_views", "referenced_plain_views",
             "native_aggregates", "native_scalar_types", "native_result_types",
-            "unclassified_functions", "catalog_set_returning", "engine_tables",
+            "unclassified_functions", "catalog_set_returning", "nondeterministic_calls", "engine_tables",
             "engine_read_columns",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))

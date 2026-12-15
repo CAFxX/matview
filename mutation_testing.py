@@ -1977,6 +1977,88 @@ MUTANTS = (
         replacement="            if True:\n                row_security.add(relation)",
         target_test="test_binding.PostgresRowSecurityBindTests.test_a_table_without_row_security_binds",
     ),
+    Mutant(
+        name="sqlite-determinism-flag-ignored",
+        source_path="matview/native_functions.py",
+        original='        if any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):',
+        replacement='        if False and any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_function_not_registered_deterministic_is_refused_in_every_position"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-judges-aggregates-by-the-flag",
+        source_path="matview/native_functions.py",
+        original='if str(r[2]) == "s"]\n        if any(not int(',
+        replacement='if True]\n        if any(not int(',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_aggregates_and_windows_carry_no_flag_and_are_not_refused"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-ignores-the-exact-arity",
+        source_path="matview/native_functions.py",
+        original='    return exact or cands\n',
+        replacement='    return cands\n',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_arity_the_engine_would_pick_decides"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-ignores-application-functions-shadowing-built-ins",
+        source_path="matview/native_functions.py",
+        original='    if arity is None:\n        return [r for r in rows if str(r[0]).upper() == name]\n',
+        replacement='    if arity is None:\n        return [r for r in rows if str(r[0]).upper() == name and int(r[1]) == 1]\n',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_an_application_function_shadowing_a_built_in_is_judged_by_its_own_flag"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-prefers-built-ins-over-application-functions",
+        source_path="matview/native_functions.py",
+        original="    if user:\n        cands = user\n    exact = [r for r in cands if int(r[4]) == arity]",
+        replacement="    exact = [r for r in cands if int(r[4]) == arity]",
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
+            "test_a_deterministic_application_function_replaces_a_non_deterministic_built_in"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-trusts-calls-without-a-function-list",
+        source_path="matview/native_functions.py",
+        original='    if problem:\n        if all(arity is not None',
+        replacement='    if problem:\n        return ()\n        if all(arity is not None',
+        target_test=(
+            "test_native_function_classification.SqliteWithoutFunctionListTests.test_a_view_with_a_call_is_refused_with_the_remedy"
+        ),
+    ),
+    Mutant(
+        name="sqlite-nondeterministic-calls-not-recorded",
+        source_path="matview/manager.py",
+        original='        return replace(spec, nondeterministic_calls=found) if found else spec',
+        replacement='        return spec',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_function_not_registered_deterministic_is_refused_in_every_position"
+        ),
+    ),
+    Mutant(
+        name="sqlite-nondeterministic-calls-not-refused-by-the-planner",
+        source_path="matview/planner.py",
+        original='        if use is None and self.raw_view.nondeterministic_calls:',
+        replacement='        if False and use is None and self.raw_view.nondeterministic_calls:',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_function_not_registered_deterministic_is_refused_in_every_position"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-remedy-omits-the-deterministic-registration",
+        source_path="matview/nondeterminism.py",
+        original='                f"deterministic (sqlite3: create_function(name, narg, func, deterministic=True); APSW: "\n                f"create_scalar_function(..., deterministic=True))."',
+        replacement='                f"deterministic."',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_named_remedies_register_and_equal_the_live_view"
+        ),
+    ),
 )
 
 

@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
+from sqlglot.dialects.sqlite import SQLite as _SQLiteDialect
 
 from .aggregate_semantics import known_aggregate_names
 from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
@@ -80,9 +81,10 @@ class FunctionClass:
     reason: str = ""
 
 
-def _parse(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
+def _parse(sql: str, dialect: Any) -> Optional[sqlglot_exp.Expr]:
+    """``dialect``: an engine, or a sqlglot dialect class to read it with."""
     try:
-        return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
+        return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect) if isinstance(dialect, Dialect) else dialect)
     except (sqlglot.errors.SqlglotError, ValueError):
         return None
 
@@ -99,6 +101,16 @@ def _call_of(anon: sqlglot_exp.Anonymous) -> FunctionCall:
         else None
     )
     return FunctionCall(name=str(anon.name).upper(), arity=len(anon.expressions), schema=schema)
+
+
+def _is_known_aggregate_name(name: str, dialect: Dialect) -> bool:
+    """A spelling the planner takes for a built-in aggregate without asking the catalog."""
+    return (
+        name in known_aggregate_names(_sqlglot_dialect(dialect))
+        or name in _FN_TO_AGG_ENUM
+        or name in _STATISTICAL_ALIAS_NAMES
+        or name == "COUNT"
+    )
 
 
 def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
@@ -118,14 +130,7 @@ def unclassified_calls(spec: ViewSpec, dialect: Dialect) -> List[FunctionCall]:
                 continue
             call = _call_of(anon)
             name, schema = call.name, call.schema
-            if (
-                not name
-                or name in known_aggregate_names(_sqlglot_dialect(dialect))
-                or name in _FN_TO_AGG_ENUM
-                or name in _STATISTICAL_ALIAS_NAMES
-                or name == "COUNT"
-                or name in _ROW_VALUE_CONSTRUCTORS
-            ):
+            if not name or _is_known_aggregate_name(name, dialect) or name in _ROW_VALUE_CONSTRUCTORS:
                 continue
             if schema is None and dialect == Dialect.MYSQL and name in MYSQL_BUILTIN_SCALAR_FUNCTIONS:
                 # MySQL/MariaDB resolve an unqualified built-in name before any
@@ -256,6 +261,21 @@ def _classify_postgres(conn: Any, calls: Sequence[FunctionCall]) -> Dict[Functio
     return out
 
 
+def _resolve_sqlite_function(rows: Sequence[Tuple[Any, ...]], name: str, arity: Optional[int]) -> List[Tuple[Any, ...]]:
+    """The ``PRAGMA function_list`` rows an unqualified call of ``name`` with ``arity`` arguments may run
+    (``arity`` None: every overload of the name). SQLite searches application-defined functions before
+    built-ins (a variadic application hex() wins over the built-in hex/1), and prefers the exact arity
+    within the chosen set."""
+    if arity is None:
+        return [r for r in rows if str(r[0]).upper() == name]
+    cands = [r for r in rows if str(r[0]).upper() == name and (int(r[4]) == arity or int(r[4]) < 0)]
+    user = [r for r in cands if int(r[1]) == 0]
+    if user:
+        cands = user
+    exact = [r for r in cands if int(r[4]) == arity]
+    return exact or cands
+
+
 def _classify_sqlite(conn: Any, calls: Sequence[FunctionCall]) -> Dict[FunctionCall, FunctionClass]:
     try:
         rows = _rows(conn, "PRAGMA function_list")
@@ -265,16 +285,7 @@ def _classify_sqlite(conn: Any, calls: Sequence[FunctionCall]) -> Dict[FunctionC
         return {c: FunctionClass(UNCLASSIFIABLE, reason="PRAGMA function_list returned no functions") for c in calls}
     out: Dict[FunctionCall, FunctionClass] = {}
     for call in calls:
-        cands = [r for r in rows if str(r[0]).upper() == call.name and (int(r[4]) == call.arity or int(r[4]) < 0)]
-        # SQLite searches application-defined functions before built-ins
-        # (a variadic application hex() wins over the built-in hex/1), and
-        # prefers the exact arity within the chosen set.
-        user = [r for r in cands if int(r[1]) == 0]
-        if user:
-            cands = user
-        exact = [r for r in cands if int(r[4]) == call.arity]
-        if exact:
-            cands = exact
+        cands = _resolve_sqlite_function(rows, call.name, call.arity)
         kinds = {"aggregate" if str(r[2]) in ("a", "w") else "scalar" for r in cands}
         if not cands:
             out[call] = FunctionClass(UNKNOWN, reason="no function of that name and arity in PRAGMA function_list")
@@ -723,6 +734,84 @@ def enforce_pg_function_volatility(conn: Any, spec: ViewSpec) -> None:
                 f"cannot be frozen in a materialized view."
             )
 
+
+# ------------------------------------------------- SQLite determinism (engine flags)
+# SQLITE_DETERMINISTIC in the ``flags`` column of ``PRAGMA function_list``: the engine's own statement that a
+# scalar function's result depends on its arguments alone (``deterministic=True`` of an application function;
+# every built-in that is pure). Built-in and loaded-extension functions are classified by the engine, never by a
+# list of ours. Aggregates and window functions carry no such flag (their result is a function of a group).
+SQLITE_DETERMINISTIC = 0x800
+_SQLITE_FUNCTION_LIST_FLAGS_COLUMN = 5
+
+
+class _SQLiteNamedCalls(_SQLiteDialect):
+    """SQLite whose every ``name(...)`` stays an ``Anonymous`` call spelled and counted as written: SQLite
+    resolves a call by that spelling and argument count, not by what sqlglot models it as."""
+
+    class Parser(_SQLiteDialect.Parser):
+        FUNCTIONS = {}
+
+
+def _sqlite_calls(spec: ViewSpec) -> List[Tuple[str, str, Optional[int]]]:
+    """(call as written, UPPER name, argument count or None for any) of every function call in the query,
+    in reading order: select list, WHERE, ON, GROUP BY, HAVING, ORDER BY, CTEs, subqueries, set operations.
+    Calls sqlglot parses with a syntax of their own (``TRIM``, ``SUBSTRING``) have no fixed count here."""
+    root = _parse(spec.raw_select_sql, _SQLiteNamedCalls)
+    if root is None:
+        return []
+    out: List[Tuple[str, str, Optional[int]]] = []
+    for node in root.find_all(sqlglot_exp.Func):
+        if isinstance(node, sqlglot_exp.Anonymous):
+            out.append((node.sql(dialect="sqlite"), str(node.name).upper(), len(node.expressions)))
+        else:
+            out.append((node.sql(dialect="sqlite"), node.sql_name().upper(), None))
+    return out
+
+
+def _sqlite_function_list(conn: Any) -> Tuple[List[Tuple[Any, ...]], str]:
+    """``PRAGMA function_list`` with its ``flags`` column, and why it is unusable ('' when it is usable)."""
+    try:
+        rows = _rows(conn, "PRAGMA function_list")
+    except Exception as exc:  # compiled out (SQLITE_OMIT_INTROSPECTION_PRAGMAS) or a driver without it
+        return [], str(exc).strip()
+    if not rows:
+        return [], "it returned no functions"
+    if any(len(r) <= _SQLITE_FUNCTION_LIST_FLAGS_COLUMN for r in rows):
+        return [], "it has no flags column"
+    return rows, ""
+
+
+def sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str, str], ...]:
+    """(call, UPPER name) of every call in ``spec``'s query the engine does not report as deterministic: the
+    function SQLite would run for it is a scalar whose ``PRAGMA function_list`` flags lack SQLITE_DETERMINISTIC
+    (an application function registered without ``deterministic=True``, a loaded extension's ``uuid4()`` or
+    ``time_now()``, ``random()``, ``sqlite_version()``, ...). The live view runs such a call again at every
+    read, so no stored value equals it.
+
+    Fails closed (``UnsupportedMaterializedViewError``): with a call to judge and no usable function list,
+    nothing says whether the call, or an application function shadowing it, is deterministic. Only the
+    spellings of the built-in aggregates are taken for what they are then (as everywhere else without the
+    catalog), so that a view of plain aggregates needs no function list."""
+    calls = _sqlite_calls(spec)
+    if not calls:
+        return ()
+    rows, problem = _sqlite_function_list(conn)
+    if problem:
+        if all(arity is not None and _is_known_aggregate_name(name, Dialect.SQLITE) for _, name, arity in calls):
+            return ()
+        raise UnsupportedMaterializedViewError(
+            f"View {spec.view_name!r}: PRAGMA function_list is unavailable ({problem}), so matview cannot tell "
+            f"whether the function calls of this view are deterministic (an application function registered "
+            f"without deterministic=True, or one shadowing a built-in, returns another value at every read of the "
+            f"live view). Use a SQLite build and driver that offer PRAGMA function_list, or write the view without "
+            f"function calls (aggregates such as COUNT, SUM and MAX excepted)."
+        )
+    found: List[Tuple[str, str]] = []
+    for text, name, arity in calls:
+        scalars = [r for r in _resolve_sqlite_function(rows, name, arity) if str(r[2]) == "s"]
+        if any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):
+            found.append((text, name))
+    return tuple(dict.fromkeys(found))
 
 def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -> List[Tuple[str, str]]:
     """Built-in functions that sqlglot models (min, max, abs, lower, md5, ...)
