@@ -479,6 +479,75 @@ class SqliteApplicationFunctionDeterminismTests(unittest.TestCase):
         finally:
             conn.close()
 
+    # Operators SQLite evaluates by calling the application-overridable function of that name.
+    OPERATORS = (
+        ("like", 2, "g LIKE 'a%'"), ("like", 2, "g NOT LIKE 'a%'"),
+        ("glob", 2, "g GLOB 'a*'"), ("regexp", 2, "g REGEXP 'a'"), ("regexp", 2, "g NOT REGEXP 'a'"),
+        ("match", 2, "g MATCH 'a'"), ("->", 2, "g -> '$.a'"), ("->>", 2, "g ->> '$.a'"),
+    )
+
+    def test_operators_that_call_an_application_function_are_judged_by_its_flag(self) -> None:
+        for name, narg, expr in self.OPERATORS:
+            for deterministic in (False, True):
+                conn = self._conn()
+                conn.create_function(name, narg, lambda *a: 1, deterministic=deterministic)
+                try:
+                    sql = f"SELECT id, {expr} AS a FROM t"
+                    with self.subTest(expr=expr, deterministic=deterministic):
+                        manager = MaterializedViewManager(conn)
+                        if deterministic:
+                            self._registers(manager, "mv_op", sql)
+                            self.assertEqual(sorted(conn.execute("SELECT * FROM mv_op")), sorted(conn.execute(sql)))
+                        else:
+                            with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                                manager.register_view(f"CREATE VIEW mv_op AS {sql}")
+                finally:
+                    conn.close()
+
+    def test_a_three_argument_like_override_is_never_registered(self) -> None:
+        # The engine's binder rejects such a view before the planner judges it: refused either way.
+        for deterministic in (False, True):
+            conn = self._conn()
+            conn.create_function("like", 3, lambda *a: 1, deterministic=deterministic)
+            try:
+                with self.assertRaises((EngineLimitationError, UnsupportedMaterializedViewError)):
+                    MaterializedViewManager(conn).register_view("CREATE VIEW mv AS SELECT id, g LIKE 'a%' ESCAPE '!' AS a FROM t")
+            finally:
+                conn.close()
+
+    def test_a_call_is_resolved_by_the_name_and_count_as_written(self) -> None:
+        # sqlglot renames char() to CHR and string_agg() to GROUP_CONCAT, models trim(x) apart from trim(x, y),
+        # and CAST is syntax: none of that is what SQLite runs.
+        for name, narg, call, refused in (
+            ("char", -1, "char(v)", True), ("string_agg", 2, "string_agg(g, ',')", True), ("trim", 1, "trim(g)", True),
+            ("chr", -1, "char(v)", False), ("cast", 1, "CAST(v AS TEXT)", False), ("trim", 3, "trim(g)", False),
+            ("trim", 2, "trim(g)", False),
+        ):
+            conn = self._conn()
+            conn.create_function(name, narg, lambda *a: 1)
+            try:
+                sql = f"SELECT id, {call} AS a FROM t" + (" GROUP BY id" if name == "string_agg" else "")
+                with self.subTest(registered=f"{name}/{narg}", call=call):
+                    manager = MaterializedViewManager(conn)
+                    if refused:
+                        with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                            manager.register_view(f"CREATE VIEW mv_n AS {sql}")
+                    else:
+                        self._registers(manager, "mv_n", sql)
+            finally:
+                conn.close()
+
+    def test_generate_materialized_view_with_a_connection_refuses_too(self) -> None:
+        from matview_sync import generate_materialized_view
+
+        conn = self._conn()
+        conn.create_function("nxt", 1, lambda x: x)
+        try:
+            with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                generate_materialized_view(conn, "CREATE VIEW mv AS SELECT id, nxt(v) AS a FROM t", dialect="sqlite")
+        finally:
+            conn.close()
+
     def test_built_ins_the_engine_reports_non_deterministic_are_refused(self) -> None:
         conn = self._conn()
         # (current_date and its siblings are keywords with their own, tested, analysis: they take no parentheses.)
@@ -976,7 +1045,7 @@ class SqliteWithoutFunctionListTests(unittest.TestCase):
     an aggregate nor whether it is deterministic (an application function
     registered without ``deterministic=True`` varies at every read, and
     one may shadow any built-in): a view with such a call is refused with the
-    remedy; a view of plain aggregates and operators is unaffected."""
+    remedy; a view of operators, CAST and CASE is unaffected."""
 
     def _conn(self, d: str) -> sqlite3.Connection:
         conn = sqlite3.connect(os.path.join(d, "db.sqlite"), factory=_NoFunctionListConnection)
@@ -995,7 +1064,8 @@ class SqliteWithoutFunctionListTests(unittest.TestCase):
                     "SELECT id, py_twice(v) AS a FROM t",  # unmodelled
                     "SELECT id, abs(v) AS a FROM t",  # modelled by sqlglot: an application function may shadow it
                     "SELECT id FROM t WHERE py_twice(v) > 1",
-                    "SELECT g, COUNT(*) AS n, abs(MAX(v)) AS m FROM t GROUP BY g",
+                    "SELECT g, COUNT(*) AS n FROM t GROUP BY g",  # any built-in, an aggregate too, can be shadowed
+                    "SELECT id FROM t WHERE CAST(v AS TEXT) LIKE '1%'",  # LIKE calls like()
                 ):
                     with self.subTest(sql=sql):
                         with self.assertRaisesRegex(UnsupportedMaterializedViewError, "PRAGMA function_list") as raised:
@@ -1009,7 +1079,7 @@ class SqliteWithoutFunctionListTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             conn = self._conn(d)
             try:
-                sql = "SELECT g, COUNT(*) AS n, SUM(v) AS s, MAX(v) AS m, v + 1 AS w FROM t GROUP BY g, v"
+                sql = "SELECT id, v + 1 AS w, CAST(v AS TEXT) AS c, CASE WHEN v > 1 THEN 'big' END AS k FROM t WHERE v IS NOT NULL"
                 plan = MaterializedViewManager(conn).register_view(f"CREATE VIEW v_plain AS {sql}")
                 self.assertEqual(plan.strategy, T1)
                 conn.execute("UPDATE t SET v = 5 WHERE id = 3")
