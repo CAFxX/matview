@@ -5613,10 +5613,13 @@ class PlannerMixin(MixinHost):
                 message=exact_fallback_message(
                     Strategy.FULL_REFRESH,
                     f"writes to {tables_csv} cannot be scoped to the affected group key(s) from the changed row alone.",
-                    f"every write to {tables_csv} recomputes the entire view; writes to other source tables stay group-scoped.",
-                    "correlate the subquery directly to the outer GROUP BY key(s) with an equality predicate "
-                    "(e.g. EXISTS (SELECT 1 FROM t WHERE t.k = outer.k) or outer.k IN (SELECT t.k FROM t), "
-                    "and declare both keys NOT NULL for NOT IN), or rewrite as a join.",
+                    f"every write to {tables_csv} recomputes the entire view (O(size of the view query) per statement on "
+                    "PostgreSQL; per written row on SQLite, MySQL, and MariaDB); writes to other source tables stay "
+                    "group-scoped.",
+                    "correlate the subquery directly to the outer GROUP BY key(s) with an equality predicate over "
+                    "matching column types and collations (e.g. EXISTS (SELECT 1 FROM t WHERE t.k = outer.k) or "
+                    "outer.k IN (SELECT t.k FROM t), and declare both keys NOT NULL for NOT IN), or rewrite as a join "
+                    "against SELECT DISTINCT ...",
                 ),
                 details={
                     "maintenance_strategy": strategy.value,
