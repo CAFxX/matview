@@ -639,9 +639,9 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
             "KEY idx_big (g_big)"
             ") ENGINE=InnoDB;"
         )
-        # 1. Matching indexed generated columns on MySQL 8.4/9.7/26.10 (including
+        # 1. Matching indexed generated columns on MySQL 8.4 and later (9.7, 26.7, 26.10) (including
         #    MySQL-formatted inner parens / backticks and qualified keys) emit diagnostic + warning.
-        for dialect in ("mysql:8.4", "mysql:9.7", "mysql:26.10"):
+        for dialect in ("mysql:8.4", "mysql:9.7", "mysql:26.7", "mysql:26.10"):
             for view_sql, exp_col, exp_ix in (
                 ("CREATE VIEW v_hit AS SELECT gk.s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY gk.s % 2;", "g_s_mod", "idx_s_mod"),
                 ("CREATE VIEW v_par AS SELECT (gk.s + gk.s) % 3 AS k, COUNT(*) AS c FROM gk GROUP BY (gk.s + gk.s) % 3;", "g_paren", "idx_paren"),
@@ -677,6 +677,8 @@ class MySQLPlannedResultTypeTests(unittest.TestCase):
             ("mysql:8.4", "CREATE VIEW v_big AS SELECT i % 2 AS k, COUNT(*) AS c FROM gk GROUP BY i % 2;"),
             ("mysql:8.4", "CREATE VIEW v_plain AS SELECT id, s % 2 AS k FROM gk;"),
             ("mariadb:11.8", "CREATE VIEW v_mdb AS SELECT s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY s % 2;"),
+            # Below 8.4 the rule is not claimed: the projection typing stays.
+            ("mysql:8.0", "CREATE VIEW v_old AS SELECT gk.s % 2 AS k, COUNT(*) AS c FROM gk GROUP BY gk.s % 2;"),
         )
         for dialect, view_sql in silent_cases:
             with self.subTest(dialect=dialect, view_sql=view_sql):

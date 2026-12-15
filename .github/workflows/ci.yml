@@ -635,6 +635,27 @@ jobs:
           EXPECTED_PG_MAJOR: ${{ matrix.pg-version }}
         run: python3 verify_engine_matrix.py
 
+      # test_pg_dump_restore_real_pg_dump_cli dumps with the real pg_dump and
+      # restores with the real psql: both must be of the server's own major. The
+      # runner's client can be older than the server (PostgreSQL 19: "aborting
+      # because of server version mismatch"), so the two tools run in the server
+      # container, which reaches itself on 127.0.0.1:5432 like the tests do.
+      - name: Use the server's own pg_dump and psql
+        if: matrix.part == 'modules'
+        env:
+          PG_VERSION: ${{ matrix.pg-version }}
+        run: |
+          bindir="$RUNNER_TEMP/server-client"
+          mkdir -p "$bindir"
+          printf '#!/bin/sh\nexec docker exec postgres-srv pg_dump "$@"\n' > "$bindir/pg_dump"
+          printf '#!/bin/sh\nexec docker exec -i postgres-srv psql "$@"\n' > "$bindir/psql"
+          chmod +x "$bindir/pg_dump" "$bindir/psql"
+          echo "$bindir" >> "$GITHUB_PATH"
+          PATH="$bindir:$PATH"
+          pg_dump --version
+          pg_dump --version | grep -F "(PostgreSQL) ${PG_VERSION}."
+          psql --version | grep -F "(PostgreSQL) ${PG_VERSION}."
+
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
       - name: Restore recorded task durations

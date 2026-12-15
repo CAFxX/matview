@@ -959,8 +959,10 @@ Newer upstream releases are caught automatically: a nightly "release watch"
 job compares the newest GA PostgreSQL, MySQL (Innovation included), MariaDB
 (rolling included) and SQLite releases with the highest version the workflows
 test, and fails when upstream is ahead, unless
-`.github/release-watch-waivers.json` waives that exact version with a reason
-and a date. A failed lookup is only a warning.
+`.github/release-watch-waivers.json` waives that exact version with a reason,
+a date and an expiry (at most 90 days later). A new SQLite release is only a
+warning for 30 days (the bundled drivers lag it); a network failure is only a
+warning; a source the job cannot parse fails.
 
 ### MariaDB server defects the generated code works around
 

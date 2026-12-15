@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
@@ -2448,6 +2449,8 @@ class TestReleaseWatch(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.rw = _release_watch()
 
+    TODAY = date(2026, 12, 14)
+
     def test_release_tags_are_ga_series_only(self) -> None:
         parse = self.rw.parse_release_tag
         ga = [("19", 1, (19,)), ("19.0", 1, (19,)), ("18.7", 1, (18,)), ("26.10", 2, (26, 10)),
@@ -2477,77 +2480,122 @@ class TestReleaseWatch(unittest.TestCase):
         self.assertEqual(self.rw.highest_tested(["8.4", "9.7", "Percona 9.9", "26.10"], 2), (26, 10))
         self.assertIsNone(self.rw.highest_tested(["Percona 18"], 1))
 
-    def test_sqlite_download_page_newest_release(self) -> None:
-        page = ("<!-- Download product data for scripts to read\n"
-                "PRODUCT,VERSION,RELATIVE-URL,SIZE-IN-BYTES,SHA3-HASH\n"
-                "PRODUCT,3.9.0,2026/sqlite-src-3090000.zip,1,aa\n"
-                "PRODUCT,3.55.0,2026/sqlite-src-3550000.zip,2,bb\n"
-                "PRODUCT,3.55.0,2026/sqlite-doc-3550000.zip,3,cc\n"
-                "PRODUCT,3.100.0-rc1,2026/x.zip,4,dd\n"
-                "NOTPRODUCT,3.99.0,x,5,ee\n"
-                "-->\n")
-        self.assertEqual(self.rw.parse_sqlite_download_page(page), (3, 55, 0))
-        self.assertIsNone(self.rw.parse_sqlite_download_page("<html>no data</html>"))
+    CHRONOLOGY = (
+        "<table><tr><th>Date<th>Version\n"
+        "<tr><td width='100'><a href='x'>2026-12-07</a></td>\n<td width='100'><a href=\"r\">3.55.0</a></td></tr>\n"
+        "<tr><td><a href='x'>2026-12-04</a></td>\n<td>3.53.7</td></tr>\n"
+        "<tr><td><a href='x'>2026-11-13</a></td>\n<td>3.50.8</td></tr>\n"
+        "<tr><td><a href='x'>2026-10-09</a></td>\n<td><a href=\"r\">3.9.0</a></td></tr>\n"
+        "<tr><td>2026-13-45</td><td>3.99.0</td></tr>\n"
+        "<tr><td>2026-12-08</td><td>3.100.0-rc1</td></tr></table>\n"
+    )
+
+    def test_sqlite_chronology_newest_release_and_its_date(self) -> None:
+        self.assertEqual(self.rw.parse_sqlite_chronology(self.CHRONOLOGY), ((3, 55, 0), date(2026, 12, 7)))
+        # Maintenance releases of old series do not hide a release: the newest is the highest version.
+        only_old = "<tr><td>2026-12-04</td><td>3.53.7</td></tr><tr><td>2026-11-13</td><td>3.50.8</td></tr>"
+        self.assertEqual(self.rw.parse_sqlite_chronology(only_old), ((3, 53, 7), date(2026, 12, 4)))
+        for page in ("<html>no table</html>", "", "<tr><td>soon</td><td>3.60.0</td></tr>"):
+            with self.subTest(page=page):
+                self.assertIsNone(self.rw.parse_sqlite_chronology(page))
 
     def _waiver(self, **over: str) -> Any:
-        fields = {"family": "mysql", "version": "26.12", "reason": "driver lacks support", "date": "2026-12-14"}
+        fields = {"family": "mysql", "version": "26.12", "reason": "driver lacks support", "date": "2026-12-01",
+                  "expires": "2026-12-31"}
         fields.update(over)
         return self.rw.Waiver(**fields)
 
+    def _ev(self, family: str, newest: Any, tested: Any, waivers: Any = (), **kw: Any) -> Any:
+        kw.setdefault("today", self.TODAY)
+        return self.rw.evaluate(family, newest, tested, list(waivers), **kw)
+
     def test_evaluate_every_status(self) -> None:
-        ev, W = self.rw.evaluate, self._waiver
-        self.assertEqual(ev("mysql", (26, 10), (26, 10), []).status, "ok")
-        self.assertEqual(ev("mysql", (9, 7), (26, 10), []).status, "ok")
-        behind = ev("mysql", (26, 12), (26, 10), [])
+        self.assertEqual(self._ev("mysql", (26, 10), (26, 10)).status, "ok")
+        self.assertEqual(self._ev("mysql", (9, 7), (26, 10)).status, "ok")
+        behind = self._ev("mysql", (26, 12), (26, 10))
         self.assertTrue(behind.failed)
         self.assertEqual(behind.status, "behind")
-        waived = ev("mysql", (26, 12), (26, 10), [W()])
+        waived = self._ev("mysql", (26, 12), (26, 10), [self._waiver()])
         self.assertEqual((waived.status, waived.failed), ("waived", False))
-        self.assertIn("2026-12-14", waived.detail)
+        self.assertIn("2026-12-01", waived.detail)
+        self.assertIn("2026-12-31", waived.detail)
         self.assertIn("driver lacks support", waived.detail)
-        unknown = ev("mysql", None, (26, 10), [], "Docker Hub lookup failed: boom")
+        unknown = self._ev("mysql", None, (26, 10), unknown_cause="Docker Hub lookup failed: boom")
         self.assertEqual((unknown.status, unknown.failed), ("unknown", False))
         self.assertIn("boom", unknown.detail)
+        broken = self._ev("mysql", None, (26, 10), broken_cause="no GA tag")
+        self.assertEqual((broken.status, broken.failed), ("broken", True))
 
     def test_a_waiver_covers_only_its_exact_family_and_version(self) -> None:
-        ev, W = self.rw.evaluate, self._waiver
+        W = self._waiver
         for other in (W(version="26.11"), W(family="mariadb"), W(version="26.1")):
             with self.subTest(waiver=other):
-                self.assertEqual(ev("mysql", (26, 12), (26, 10), [other]).status, "behind")
+                self.assertEqual(self._ev("mysql", (26, 12), (26, 10), [other]).status, "behind")
         # A still newer release than the waived one fails again.
-        self.assertEqual(ev("mysql", (26, 13), (26, 10), [W()]).status, "behind")
+        self.assertEqual(self._ev("mysql", (26, 13), (26, 10), [W()]).status, "behind")
+
+    def test_an_expired_waiver_fails_again_on_its_last_day_plus_one(self) -> None:
+        w = self._waiver(expires="2026-12-14")
+        self.assertEqual(self._ev("mysql", (26, 12), (26, 10), [w], today=date(2026, 12, 14)).status, "waived")
+        expired = self._ev("mysql", (26, 12), (26, 10), [w], today=date(2026, 12, 15))
+        self.assertEqual((expired.status, expired.failed), ("behind", True))
+        self.assertIn("expired on 2026-12-14", expired.detail)
+
+    def test_sqlite_release_is_a_warning_for_30_days_then_a_failure(self) -> None:
+        released = date(2026, 12, 7)
+        for days, status in ((0, "grace"), (30, "grace"), (31, "behind"), (200, "behind")):
+            with self.subTest(days=days):
+                finding = self._ev("sqlite", (3, 55, 0), (3, 53, 1), today=released + timedelta(days=days),
+                                   released=released)
+                self.assertEqual((finding.status, finding.failed), (status, status == "behind"))
+        grace = self._ev("sqlite", (3, 55, 0), (3, 53, 1), released=released, today=released + timedelta(days=3))
+        self.assertIn("2027-01-06", grace.detail)
+        self.assertTrue(self.rw.report([grace])[0].startswith("::warning::"))
+        # The grace period is SQLite's alone: a PostgreSQL major is red from the day it is released.
+        self.assertEqual(self._ev("postgres", (20,), (19,), released=released, today=released).status, "behind")
+        # A waiver still takes precedence, and a release without a known date gets no grace.
+        self.assertEqual(self._ev("sqlite", (3, 55, 0), (3, 53, 1), [self._waiver(family="sqlite", version="3.55.0")],
+                                  released=released, today=released + timedelta(days=90)).status, "behind")
+        self.assertEqual(self._ev("sqlite", (3, 55, 0), (3, 53, 1)).status, "behind")
 
     def test_failure_message_says_family_versions_and_how_to_fix_or_waive(self) -> None:
-        finding = self.rw.evaluate("postgres", (20,), (19,), [])
+        finding = self._ev("postgres", (20,), (19,))
         text = "\n".join(self.rw.report([finding]))
         for needle in ("::error::", "postgres", "newest GA 20", "highest tested 19", "postgres:20",
-                       "ci.yml", "--print-engines", ".github/release-watch-waivers.json", '"version": "20"'):
+                       "ci.yml", "--print-engines", ".github/release-watch-waivers.json", '"version": "20"',
+                       '"expires"', "90 days"):
             self.assertIn(needle, text)
-        unknown = "\n".join(self.rw.report([self.rw.evaluate("sqlite", None, (3, 55, 0), [], "timed out")]))
+        unknown = "\n".join(self.rw.report([self._ev("sqlite", None, (3, 55, 0), unknown_cause="timed out")]))
         self.assertTrue(unknown.startswith("::warning::"))
         self.assertIn("timed out", unknown)
         self.assertNotIn("::error::", unknown)
+        broken = "\n".join(self.rw.report([self._ev("sqlite", None, (3, 55, 0), broken_cause="no release row")]))
+        self.assertTrue(broken.startswith("::error::"))
+        self.assertIn("no release row", broken)
 
     def test_waiver_file_is_validated_at_the_boundary(self) -> None:
-        good = '{"waivers": [{"family": "mariadb", "version": "13.2", "reason": "r", "date": "2026-12-14"}]}'
-        self.assertEqual(self.rw.parse_waivers(good)[0].version, "13.2")
-        self.assertEqual(self.rw.parse_waivers('{"waivers": []}'), [])
+        import json
 
         def entry(**over: Any) -> str:
-            import json
-            fields = {"family": "mysql", "version": "26.12", "reason": "r", "date": "2026-12-14"}
+            fields = {"family": "mysql", "version": "26.12", "reason": "r", "date": "2026-12-14",
+                      "expires": "2027-01-14"}
             fields.update(over)
             return json.dumps({"waivers": [fields]})
 
+        self.assertEqual(self.rw.parse_waivers(entry(family="mariadb", version="13.2"))[0].version, "13.2")
+        self.assertEqual(self.rw.parse_waivers('{"waivers": []}'), [])
+        # Exactly 90 days is allowed, 91 is not; the waiver must expire after it starts.
+        self.assertEqual(self.rw.parse_waivers(entry(expires="2027-03-14"))[0].expires, "2027-03-14")
         bad = [
             "[]", '{"waivers": {}}', '{"nope": []}', "not json",
             entry(family="oracle"), entry(version="26"), entry(version="26.12-rc"), entry(version="latest"),
             entry(reason=" "), entry(reason=5), entry(date="14/12/2026"), entry(date="2026-13-01"),
-            '{"waivers": [{"family": "mysql", "version": "26.12", "reason": "r"}]}',
+            entry(expires="soon"), entry(expires="2027-03-15"), entry(expires="2026-12-14"), entry(expires="2026-12-01"),
+            '{"waivers": [{"family": "mysql", "version": "26.12", "reason": "r", "date": "2026-12-14"}]}',
             entry(extra="x"),
         ]
         for text in bad:
-            with self.subTest(text=text[:60]):
+            with self.subTest(text=text[:70]):
                 with self.assertRaises(ValueError):
                     self.rw.parse_waivers(text)
         # SQLite releases are exact three-component versions, PostgreSQL series are majors.
@@ -2627,7 +2675,8 @@ class TestReleaseWatch(unittest.TestCase):
             self.assertEqual(rw.fetch_docker_tags("postgres"), ["19", "18"])
         self.assertEqual(len(served), 2)
 
-    def _run_main(self, *, tags: Any, sqlite_page: Any, tested: Dict[str, Tuple[int, ...]], waivers: str) -> Tuple[int, str]:
+    def _run_main(self, *, tags: Any, chronology: Any, tested: Dict[str, Tuple[int, ...]], waivers: str,
+                  today: date = date(2026, 12, 14), sqlite_tested: Tuple[int, ...] = (3, 55, 0)) -> Tuple[int, str]:
         import tempfile
         rw = self.rw
 
@@ -2638,57 +2687,85 @@ class TestReleaseWatch(unittest.TestCase):
             return result
 
         def fetch_page() -> str:
-            if isinstance(sqlite_page, Exception):
-                raise sqlite_page
-            return sqlite_page
+            if isinstance(chronology, Exception):
+                raise chronology
+            return chronology
+
+        class FixedDate(date):
+            @classmethod
+            def today(cls) -> "FixedDate":
+                return cls(today.year, today.month, today.day)
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "waivers.json"
             path.write_text(waivers, encoding="utf-8")
             out = io.StringIO()
-            with patch.object(rw, "fetch_docker_tags", fetch_tags), patch.object(rw, "fetch_sqlite_download_page", fetch_page), \
-                    patch.object(rw, "tested_docker_series", lambda: tested), \
-                    patch.object(rw, "tested_sqlite_version", lambda: (3, 55, 0)), patch.object(rw, "WAIVERS", path), \
+            with patch.object(rw, "fetch_docker_tags", fetch_tags), patch.object(rw, "fetch_sqlite_chronology", fetch_page), \
+                    patch.object(rw, "tested_docker_series", lambda: tested), patch.object(rw, "date", FixedDate), \
+                    patch.object(rw, "tested_sqlite_version", lambda: sqlite_tested), patch.object(rw, "WAIVERS", path), \
                     patch("sys.stdout", out):
                 rc = rw.main([])
         return rc, out.getvalue()
 
     TESTED = {"postgres": (19,), "mysql": (26, 10), "mariadb": (13, 1)}
     CURRENT = {"postgres": ["19", "19.0", "18"], "mysql": ["26.10", "9.7"], "mariadb": ["13.1", "13.0", "13.1-rc"]}
-    PAGE = "PRODUCT,3.55.0,2026/a.zip,1,x\n"
+    NO_WAIVERS = '{"waivers": []}'
 
     def test_main_is_green_when_nothing_is_newer(self) -> None:
-        rc, out = self._run_main(tags=self.CURRENT, sqlite_page=self.PAGE, tested=self.TESTED, waivers='{"waivers": []}')
+        rc, out = self._run_main(tags=self.CURRENT, chronology=self.CHRONOLOGY, tested=self.TESTED, waivers=self.NO_WAIVERS)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("::", out)
 
-    def test_main_fails_for_a_newer_release_unless_waived_exactly(self) -> None:
+    def test_main_fails_for_a_newer_release_unless_waived_exactly_and_unexpired(self) -> None:
         newer = dict(self.CURRENT, mariadb=["13.2", "13.1"], postgres=["20"])
-        rc, out = self._run_main(tags=newer, sqlite_page=self.PAGE, tested=self.TESTED, waivers='{"waivers": []}')
+        rc, out = self._run_main(tags=newer, chronology=self.CHRONOLOGY, tested=self.TESTED, waivers=self.NO_WAIVERS)
         self.assertEqual(rc, 1)
         self.assertEqual(out.count("::error::"), 2)
-        waiver = '{"family": "%s", "version": "%s", "reason": "r", "date": "2026-12-14"}'
+        waiver = ('{"family": "%s", "version": "%s", "reason": "r", "date": "2026-12-01", '
+                  '"expires": "2026-12-31"}')
         both = '{"waivers": [%s, %s]}' % (waiver % ("mariadb", "13.2"), waiver % ("postgres", "20"))
-        rc, out = self._run_main(tags=newer, sqlite_page=self.PAGE, tested=self.TESTED, waivers=both)
+        rc, out = self._run_main(tags=newer, chronology=self.CHRONOLOGY, tested=self.TESTED, waivers=both)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out.count("waived on 2026-12-14"), 2)
+        self.assertEqual(out.count("waived on 2026-12-01"), 2)
+        rc, out = self._run_main(tags=newer, chronology=self.CHRONOLOGY, tested=self.TESTED, waivers=both,
+                                 today=date(2027, 1, 1))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("expired on 2026-12-31"), 2)
 
-    def test_main_never_fails_on_lookup_problems(self) -> None:
-        from urllib.error import URLError
+    def test_main_gives_a_new_sqlite_release_30_days_before_failing(self) -> None:
+        tested = self.TESTED
+        # The chronology says 3.55.0 was released on 2026-12-07; the job loads 3.53.1.
+        def behind(today: date) -> Tuple[int, str]:
+            return self._run_main(tags=self.CURRENT, chronology=self.CHRONOLOGY, tested=tested,
+                                  waivers=self.NO_WAIVERS, today=today, sqlite_tested=(3, 53, 1))
+
+        rc, out = behind(date(2026, 12, 14))
+        self.assertEqual((rc, out.count("::warning::"), out.count("::error::")), (0, 1, 0), out)
+        rc, out = behind(date(2027, 1, 6))
+        self.assertEqual(rc, 0, out)
+        rc, out = behind(date(2027, 1, 7))
+        self.assertEqual((rc, out.count("::error::")), (1, 1), out)
+
+    def test_main_never_fails_on_network_problems(self) -> None:
         rw = self.rw
         down = dict(self.CURRENT, mysql=rw.FetchError("URLError: <urlopen error timed out> (after 3 attempts)"))
-        rc, out = self._run_main(tags=down, sqlite_page=rw.FetchError("HTTP 503"), tested=self.TESTED, waivers='{"waivers": []}')
+        rc, out = self._run_main(tags=down, chronology=rw.FetchError("HTTP 503"), tested=self.TESTED,
+                                 waivers=self.NO_WAIVERS)
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("::warning::"), 2)
         self.assertIn("timed out", out)
         self.assertIn("HTTP 503", out)
         self.assertNotIn("::error::", out)
-        # A page without any release or no GA tag is an unknown, not a pass and not a failure.
+
+    def test_main_fails_when_a_source_answers_but_cannot_be_understood(self) -> None:
+        # No GA tag among the newest tags, or a page without any release row: the watch would go blind.
         empty = dict(self.CURRENT, postgres=["19beta1", "latest"])
-        rc, out = self._run_main(tags=empty, sqlite_page="<html></html>", tested=self.TESTED, waivers='{"waivers": []}')
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(out.count("UNKNOWN"), 2)
-        del URLError
+        rc, out = self._run_main(tags=empty, chronology=self.CHRONOLOGY, tested=self.TESTED, waivers=self.NO_WAIVERS)
+        self.assertEqual((rc, out.count("::error::"), out.count("BROKEN")), (1, 1, 1), out)
+        rc, out = self._run_main(tags=self.CURRENT, chronology="<html>redesigned</html>", tested=self.TESTED,
+                                 waivers=self.NO_WAIVERS)
+        self.assertEqual((rc, out.count("::error::"), out.count("BROKEN")), (1, 1, 1), out)
+        self.assertIn("chronology", out)
 
     def test_a_real_lookup_outage_ends_as_warnings_and_exit_0(self) -> None:
         # End to end through the real retry wrapper with a dead network function.
@@ -2772,6 +2849,26 @@ class TestGateCommands(unittest.TestCase):
         verify = next(s for s in steps if "verify_engine_matrix.py" in str(s.get("run", "")))
         self.assertLess(steps.index(verify), steps.index(run))
 
+
+    def test_the_deferred_mariadb_server_start_keeps_the_gates_jemalloc_assertion(self) -> None:
+        start = next(s for s in self.deferred["jobs"]["newest-engine-modules"]["steps"]
+                     if "docker run -d" in str(s.get("run", "")))
+        self.assertIn("LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2", start["run"])
+        self.assertIn("SELECT @@version_malloc_library", start["run"])
+        self.assertIn('jemalloc*) ;; *) echo "expected jemalloc"; exit 1', start["run"])
+
+    def test_the_gate_dumps_and_restores_with_the_servers_own_client(self) -> None:
+        # The runner's pg_dump can be older than the server (PostgreSQL 19): the real-CLI dump/restore
+        # test must run the tools of the server's major, and the job must prove it before the tests.
+        steps = self.ci["jobs"]["postgres"]["steps"]
+        client = next(s for s in steps if "pg_dump" in str(s.get("run", "")))
+        self.assertEqual(client["if"], "matrix.part == 'modules'")
+        self.assertIn("docker exec postgres-srv pg_dump", client["run"])
+        self.assertIn("docker exec -i postgres-srv psql", client["run"])
+        self.assertEqual(client["env"]["PG_VERSION"], "${{ matrix.pg-version }}")
+        self.assertEqual(client["run"].count('grep -F "(PostgreSQL) ${PG_VERSION}."'), 2)
+        tests = next(s for s in steps if "test_matview_sync.py" in str(s.get("run", "")) or "ci_parallel.py" in str(s.get("run", "")))
+        self.assertLess(steps.index(client), steps.index(tests))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
