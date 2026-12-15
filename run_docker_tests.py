@@ -162,7 +162,8 @@ def run_step(description: str, cmd: List[str], env_overrides: Optional[Dict[str,
     print(f"    Command: {' '.join(cmd)}")
     env = os.environ.copy()
     repo_root = os.path.dirname(os.path.abspath(__file__))
-    env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    extra_pp = f"{repo_root}{os.pathsep}{os.path.join(repo_root, 'tests')}"
+    env["PYTHONPATH"] = extra_pp + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     if env_overrides:
         env.update(env_overrides)
         for k, v in env_overrides.items():

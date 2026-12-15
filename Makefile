@@ -3,7 +3,7 @@
 .PHONY: all test test-regressions docker-up docker-down docker-test presubmit presubmit-full presubmit-check lint install-hooks test-presubmit help
 
 PYTHON ?= python3
-export PYTHONPATH := .$(if $(PYTHONPATH),:$(PYTHONPATH))
+export PYTHONPATH := .:tests$(if $(PYTHONPATH),:$(PYTHONPATH))
 COMPOSE ?= docker compose
 
 # Database services matching docker-compose.yml

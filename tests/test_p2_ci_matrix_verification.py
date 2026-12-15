@@ -1795,7 +1795,7 @@ class TestWorkflowHygiene(unittest.TestCase):
         steps = self.workflows["ci.yml"]["jobs"]["sqlite"]["steps"]
         runs = [str(st.get("run", "")) for st in steps]
         pool = next(i for i, r in enumerate(runs) if "scripts/ci_parallel.py" in r)
-        for meta in ("pyright", "python3 test_no_regex_sql_parsing.py", "python3 test_p2_ci_matrix_verification.py",
+        for meta in ("pyright", "python3 tests/test_no_regex_sql_parsing.py", "python3 tests/test_p2_ci_matrix_verification.py",
                      "python3 scripts/test_presubmit.py", "python3 scripts/test_docker_pull_retry.py"):
             first = next((i for i, r in enumerate(runs) if r.strip() == meta), None)
             self.assertIsNotNone(first, f"sqlite job has no step running {meta!r}")
