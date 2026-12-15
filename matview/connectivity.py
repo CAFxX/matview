@@ -1463,17 +1463,23 @@ def introspect_sqlite_schemas(
             fb_strict = any(t.text.upper() == "STRICT" for t in tail_toks)
             fb_pk_desc = False
             n_tbl_toks = len(tbl_toks)
-            for idx_t in range(n_tbl_toks - 2):
-                if (
-                    tbl_toks[idx_t].text.upper() == "PRIMARY"
+            for idx_t in range(n_tbl_toks):
+                after_pk: Optional[int] = None
+                if tbl_toks[idx_t].token_type == SQLGlotTokenType.PRIMARY_KEY:
+                    after_pk = idx_t + 1
+                elif (
+                    idx_t + 1 < n_tbl_toks
+                    and tbl_toks[idx_t].text.upper() == "PRIMARY"
                     and tbl_toks[idx_t + 1].text.upper() == "KEY"
                 ):
-                    nxt = tbl_toks[idx_t + 2]
+                    after_pk = idx_t + 2
+                if after_pk is not None and after_pk < n_tbl_toks:
+                    nxt = tbl_toks[after_pk]
                     if nxt.token_type == SQLGlotTokenType.DESC:
                         fb_pk_desc = True
                         break
                     if nxt.token_type == SQLGlotTokenType.L_PAREN:
-                        k = idx_t + 3
+                        k = after_pk + 1
                         while k < n_tbl_toks and tbl_toks[k].token_type != SQLGlotTokenType.R_PAREN:
                             if tbl_toks[k].token_type == SQLGlotTokenType.DESC:
                                 fb_pk_desc = True
