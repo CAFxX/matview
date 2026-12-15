@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import re
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
+from sqlglot import TokenType as SQLGlotTokenType
 
 from ..bound_sql import BoundSQL, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import SIGN, PgDeltaSource, PgStatementBracket
 from ..engines import (
     Dialect,
+    _sqlglot_dialect,
 )
 from ..logical_ir import (
     ColumnDef,
@@ -32,6 +33,7 @@ from ..sql_frontend import (
     _sanitize_ident,
     _split_top_level,
     _strip_outer_ident_quotes,
+    _tokenize_sql,
     parse_sql_ast,
     tokenize_sql,
 )
@@ -174,7 +176,7 @@ class Tier1ZSetMixin(MixinHost):
             if (
                 self.dialect == Dialect.SQLITE
                 and len(pk_defs) == 1
-                and re.sub(r"\s+", " ", c.data_type.strip().upper()) == "INTEGER"
+                and c.data_type.strip().upper() == "INTEGER"
             ):
                 continue
             return False
@@ -189,13 +191,28 @@ class Tier1ZSetMixin(MixinHost):
         equivalence), projections preserve each row's exact representation so
         distinct storage classes, decimal scales, and signed zeros stay distinct.
         """
+        sg_d = _sqlglot_dialect(self.dialect)
+
         def _clean(e: str) -> str:
             s = e.strip()
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
+            if s.isidentifier() and s.isascii():
                 return self._q(s)
-            m_dot = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", s)
-            if m_dot:
-                return f"{m_dot.group(1)}.{self._q(m_dot.group(2))}"
+            try:
+                toks = _tokenize_sql(s, read=sg_d)
+            except Exception:
+                return s
+            if (
+                len(toks) == 3
+                and toks[1].token_type == SQLGlotTokenType.DOT
+                and toks[0].start == 0
+                and toks[2].end + 1 == len(s)
+                and toks[0].end + 1 == toks[1].start
+                and toks[1].end + 1 == toks[2].start
+            ):
+                lhs = s[: toks[0].end + 1]
+                rhs = s[toks[2].start :]
+                if lhs.isidentifier() and lhs.isascii() and rhs.isidentifier() and rhs.isascii():
+                    return f"{lhs}.{self._q(rhs)}"
             return s
 
         if self.dialect == Dialect.SQLITE:
