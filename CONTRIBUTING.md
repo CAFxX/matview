@@ -187,9 +187,10 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   a failure. A pull request that changes only whitelisted documentation files
   (for example `TODO.md`, `AGENTS.md`, `CONTRIBUTING.md`, anything under
   `docs/`) skips the matrix, so on such a pull request the executable examples
-  of `CONTRIBUTING.md` and `docs/internal-api.md` are not run; changes to
-  `README.md` or `GUIDE.md` run the full gate because their examples and
-  generated tables are tests.
+  of `CONTRIBUTING.md`, `docs/internal-api.md` and `docs/examples/` are not run
+  (open: [Event-counting bucket expressions that fall back or cost more than they need](TODO.md));
+  changes to `README.md` or `GUIDE.md` run the full gate because their examples
+  and generated tables are tests.
   The authoritative whitelist is the `classify` job's `documentationPaths`.
   Its fuzz campaign uses fixed seeds only (the workflow-level `MATVIEW_FUZZ_*`
   settings: seeds 20261106 and 1337, scenarios 1-2, 70 views and 60 mutations
@@ -252,7 +253,8 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 ## Executable documentation
 
 `test_readme_examples.py` runs in the SQLite PR-gate jobs and executes
-`README.md`, `GUIDE.md`, `CONTRIBUTING.md` and `docs/internal-api.md`. Fenced
+`README.md`, `GUIDE.md`, `CONTRIBUTING.md`, `docs/internal-api.md` and
+`docs/examples/event-counting.md`. Fenced
 blocks follow this convention:
 
 - Every `python`, `sh`, `bash` or `console` block is marked `run` or `no-run`
@@ -290,9 +292,12 @@ by `test_native_dml_interactions.py`.
   in `README.md` or `GUIDE.md` as "planned" prose.
 - Documentation states current behavior. No changelogs, progress notes, PR
   numbers or dates in documents; history is in Git.
-- Every example in `README.md` and `GUIDE.md` (and in this file and
-  `docs/internal-api.md`) is executed by `test_readme_examples.py`; see
-  [Executable documentation](#executable-documentation).
+- Every example in `README.md` and `GUIDE.md` (and in this file,
+  `docs/internal-api.md` and `docs/examples/`) is executed by
+  `test_readme_examples.py`; see
+  [Executable documentation](#executable-documentation). A page under
+  `docs/examples/` also has a native test that registers its SQL on every engine
+  and compares it with the original views (`test_example_event_counting.py`).
 
 ## Review checklist
 

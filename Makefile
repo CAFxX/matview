@@ -27,6 +27,7 @@ REGRESSION_TESTS = \
 	test_avg_concurrent_maintenance.py \
 	test_native_bulk_statements.py \
 	test_native_dml_interactions.py \
+	test_example_event_counting.py \
 	test_oracle_mutation_sensitivity.py \
 	test_sqlite_writer_connections.py \
 	test_registration_replacement.py \

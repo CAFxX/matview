@@ -165,6 +165,7 @@ Falling back to a costlier strategy is never silent: it is announced when you re
 
 - [GUIDE.md](GUIDE.md): the user reference. The guarantee, command-line reference, supported SQL and refusals, per-engine behaviour, operations and known limitations.
 - [CONTRIBUTING.md](CONTRIBUTING.md): running the tests, how correctness is established, CI layout and documentation rules.
+- [Example: counting events per second, minute, hour and day](docs/examples/event-counting.md): page views per page per interval on every engine, tested.
 - [docs/](docs/): design notes and research, and the internal Python API ([docs/internal-api.md](docs/internal-api.md); unstable).
 - [TODO.md](TODO.md): open work and known gaps.
 

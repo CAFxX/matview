@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Execute the user documentation's examples and check its links and CI matrix.
 
-The documents are README.md, GUIDE.md and CONTRIBUTING.md (``DOCS``). Their
+The documents are README.md, GUIDE.md, CONTRIBUTING.md, docs/internal-api.md
+and docs/examples/event-counting.md (``DOCS``). Their
 fenced-code convention (documented in CONTRIBUTING.md, "Executable
 documentation"):
 
@@ -52,7 +53,8 @@ README = ROOT / "README.md"
 GUIDE = ROOT / "GUIDE.md"
 CONTRIBUTING = ROOT / "CONTRIBUTING.md"
 INTERNAL_API = ROOT / "docs" / "internal-api.md"
-DOCS = (README, GUIDE, CONTRIBUTING, INTERNAL_API)
+EVENT_COUNTING = ROOT / "docs" / "examples" / "event-counting.md"
+DOCS = (README, GUIDE, CONTRIBUTING, INTERNAL_API, EVENT_COUNTING)
 TODO = ROOT / "TODO.md"
 WORKFLOWS = ROOT / ".github" / "workflows"
 EXEC_LANGS = {"python", "sh", "bash", "console"}
@@ -724,7 +726,7 @@ class CliDocsAgree(unittest.TestCase):
         cls.flags = set(re.findall(r"--[a-z][a-z-]*", res.stdout)) - {"--help"}
 
     def test_documented_flags_exist(self) -> None:
-        for doc in (README, GUIDE):
+        for doc in (README, GUIDE, EVENT_COUNTING):
             text = _strip_prose_only(doc.read_text(encoding="utf-8"))
             for flag in sorted(set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", text)) - {"--help", "--no-run"} - EXTERNAL_FLAGS):
                 with self.subTest(doc=doc.name, flag=flag):

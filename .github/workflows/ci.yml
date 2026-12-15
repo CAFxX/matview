@@ -357,6 +357,7 @@ jobs:
             --task "python3 test_minmax_group_arg_index.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_sql_construct_showcase.py" \
+            --task "python3 test_example_event_counting.py" \
             --task "python3 test_sqlite_writer_connections.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_cli_diff.py" \
@@ -744,6 +745,7 @@ jobs:
             --task "python3 test_registration_replacement.py" \
             --task "python3 test_registration_lifecycle.py" \
             --task "python3 test_registration_concurrent_writers.py" \
+            --task "python3 test_example_event_counting.py" \
             --task "python3 test_bulk_changes_safety.py" \
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
@@ -932,6 +934,7 @@ jobs:
             --task "python3 test_registration_replacement.py" \
             --task "python3 test_registration_lifecycle.py" \
             --task "python3 test_registration_concurrent_writers.py" \
+            --task "python3 test_example_event_counting.py" \
             --task "python3 test_bulk_changes_safety.py" \
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
@@ -1134,6 +1137,7 @@ jobs:
             --task "python3 test_registration_replacement.py" \
             --task "python3 test_registration_lifecycle.py" \
             --task "python3 test_registration_concurrent_writers.py" \
+            --task "python3 test_example_event_counting.py" \
             --task "python3 test_bulk_changes_safety.py" \
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
