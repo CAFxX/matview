@@ -29,6 +29,7 @@ from .native_functions import (
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     overridden_modelled_functions,
+    sqlite_nondeterministic_calls,
     set_returning_functions,
     unclassified_calls,
 )
@@ -2884,6 +2885,8 @@ class MaterializedViewManager:
         if self.dialect == Dialect.POSTGRES:
             enforce_pg_function_volatility(self.conn, spec)
             spec = self._with_catalog_set_returning(spec)
+        if self.dialect == Dialect.SQLITE:
+            spec = self._with_engine_nondeterministic_calls(spec)
         if self.dialect != Dialect.MYSQL:
             overridden = overridden_modelled_functions(self.conn, spec, self.dialect)
             if overridden:
@@ -2902,6 +2905,15 @@ class MaterializedViewManager:
             lambda calls: classify_native_functions(self.conn, self.dialect, is_mariadb, calls),
         )
         return self._with_bound_view(spec)
+
+    def _with_engine_nondeterministic_calls(self, spec: ViewSpec) -> ViewSpec:
+        """Record the calls of ``spec`` (and its additional views) SQLite's function list reports as not
+        deterministic; see native_functions.sqlite_nondeterministic_calls."""
+        additional = tuple(self._with_engine_nondeterministic_calls(a) for a in spec.additional_views)
+        if additional != spec.additional_views:
+            spec = replace(spec, additional_views=additional)
+        found = sqlite_nondeterministic_calls(self.conn, spec)
+        return replace(spec, nondeterministic_calls=found) if found else spec
 
     def _with_catalog_set_returning(self, spec: ViewSpec) -> ViewSpec:
         """Record the calls of ``spec`` (and its additional views) that
@@ -6405,6 +6417,7 @@ def generate_materialized_view(
             native_result_types=view_sql_or_spec.native_result_types,
             unclassified_functions=view_sql_or_spec.unclassified_functions,
             functions_classified=view_sql_or_spec.functions_classified,
+            nondeterministic_calls=view_sql_or_spec.nondeterministic_calls,
         )
     else:
         view_spec = view_sql_or_spec

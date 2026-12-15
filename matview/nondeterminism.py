@@ -41,6 +41,7 @@ class Kind(enum.Enum):
     CONNECTION_STATE = "the state of the calling connection"
     SESSION_VARIABLE = "a session variable"
     SESSION_SETTING = "a session setting (time_zone, block_encryption_mode)"
+    NON_DETERMINISTIC_FUNCTION = "a function the engine does not report as deterministic"
     DATA_DEPENDENT_CLOCK = "a stored value that may name the clock or the time zone"
 
 
@@ -83,6 +84,14 @@ class NondeterministicUse:
                 "which differs between the writer and a reader: "
                 + _SESSION_SETTING_REMEDIES.get(self.name, "")
                 + "have the writer store the converted value in a column."
+            )
+        if self.kind is Kind.NON_DETERMINISTIC_FUNCTION:
+            return (
+                f"SQLite does not list '{self.text}' as deterministic (PRAGMA function_list lacks SQLITE_DETERMINISTIC), "
+                f"so the live view calls it again at every read: have the writer store the value in a column of the "
+                f"base table and select that column; or, if the function depends on its arguments alone, register it "
+                f"deterministic (sqlite3: create_function(name, narg, func, deterministic=True); APSW: "
+                f"create_scalar_function(..., deterministic=True))."
             )
         if self.kind is Kind.DATA_DEPENDENT_CLOCK:
             return (

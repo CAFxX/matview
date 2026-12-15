@@ -1545,7 +1545,7 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, x BIGINT);"
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema)
-        conn.create_function("boom", 1, boom)
+        conn.create_function("boom", 1, boom, deterministic=True)
         conn.execute("INSERT INTO t VALUES (1, 1), (2, 2)")
         conn.commit()
         view = "CREATE VIEW v_ovf AS SELECT g, SUM(x) AS s FROM (SELECT boom(x) AS g, x FROM t) GROUP BY g;"

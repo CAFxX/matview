@@ -145,7 +145,7 @@ class SqliteTests(unittest.TestCase):
 
         # Registered as an aggregate window function: PRAGMA function_list type 'w'.
         conn.create_window_function("py_wsum", 1, PyWinSum)  # pyright: ignore[reportArgumentType]  # sqlite3 window protocol
-        conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x)
+        conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")
         conn.commit()
         return conn
@@ -156,7 +156,7 @@ class SqliteTests(unittest.TestCase):
         # scalar; the SQL-text classifier must defer to the SQLite catalog.
         with tempfile.TemporaryDirectory() as d:
             conn = self._conn(d)
-            conn.create_function("range_agg", 1, lambda value: value)
+            conn.create_function("range_agg", 1, lambda value: value, deterministic=True)
             try:
                 conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(1, 1, 7), (2, 1, 9)])
                 conn.commit()
@@ -215,8 +215,8 @@ class SqliteTests(unittest.TestCase):
 
             conn.create_aggregate("hex", 1, Total)  # pyright: ignore[reportArgumentType]  # sqlite3 aggregate protocol
             conn.create_aggregate("max", 1, Total)  # pyright: ignore[reportArgumentType]  # sqlite3 aggregate protocol
-            conn.create_function("lower", 1, lambda x: None if x is None else -x)
-            conn.create_function("abs", 1, lambda x: 7)
+            conn.create_function("lower", 1, lambda x: None if x is None else -x, deterministic=True)
+            conn.create_function("abs", 1, lambda x: 7, deterministic=True)
             try:
                 mgr = MaterializedViewManager(conn)
                 _drive(
@@ -340,6 +340,277 @@ class SqliteNondeterministicCallTests(unittest.TestCase):
             conn.execute("INSERT INTO t VALUES (3, 1, changes())")
             conn.commit()
             self.assertEqual(sorted(map(repr, conn.execute("SELECT * FROM mv"))), sorted(map(repr, conn.execute(sql))))
+        finally:
+            conn.close()
+
+
+@engine_independent
+class SqliteApplicationFunctionDeterminismTests(unittest.TestCase):
+    """A call the engine does not report as deterministic (PRAGMA function_list
+    lacks SQLITE_DETERMINISTIC) answers differently at every read of the live
+    view, so no stored value can equal it: refused wherever it is written.
+    A function registered ``deterministic=True`` keeps its cheap maintenance
+    and the materialized view equals the live view (the oracle)."""
+
+    # {c} is the call under test; every position is a place a call can change the result.
+    POSITIONS = (
+        "SELECT id, {c} AS a FROM t",
+        "SELECT id FROM t WHERE {c} IS NOT NULL",
+        "SELECT id, (SELECT MAX({c}) FROM t) AS a FROM t",
+        "WITH c AS (SELECT id, {c} AS a FROM t) SELECT * FROM c",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY {c}",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING MAX({c}) IS NOT NULL",
+        "SELECT x.id FROM t AS x JOIN (SELECT 1 AS one) AS y ON {c} IS NOT NULL",
+        "SELECT id FROM t UNION ALL SELECT {c} FROM t",
+        "SELECT id FROM t ORDER BY {c}",
+    )
+    # Positions the deterministic function must keep registering in (the rest may be refused for other reasons).
+    MAINTAINED = POSITIONS[:4]
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT")
+        conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(1, 1, 10), (2, 1, 20), (3, 2, None)])
+        conn.commit()
+        return conn
+
+    def _registers(self, manager: MaterializedViewManager, name: str, sql: str) -> Any:
+        """Register ``sql``; a refusal fails the test by assertion."""
+        try:
+            return manager.register_view(f"CREATE VIEW {name} AS {sql}")
+        except EngineLimitationError as refusal:
+            self.fail(f"{sql} was refused: {refusal}")
+
+    @staticmethod
+    def _objects(conn: sqlite3.Connection) -> List[Any]:
+        return conn.execute("SELECT type, name FROM sqlite_master WHERE name LIKE '%mv%'").fetchall()
+
+    def test_a_function_not_registered_deterministic_is_refused_in_every_position(self) -> None:
+        conn = self._conn()
+        counter = iter(range(10**6))
+        conn.create_function("nxt", 0, lambda: next(counter))
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x)
+        try:
+            for call in ("nxt()", "twice(v)", 'NXT ( )', '"nxt"()'):
+                for j, position in enumerate(self.POSITIONS):
+                    sql = position.format(c=call)
+                    with self.subTest(sql=sql):
+                        with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv_{j} AS {sql}")
+                        conn.rollback()
+                        self.assertEqual(self._objects(conn), [])
+        finally:
+            conn.close()
+
+    def test_a_deterministic_function_is_maintained_and_equals_the_live_view(self) -> None:
+        conn = self._conn()
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        try:
+            manager = MaterializedViewManager(conn)
+            sqls = [position.format(c="twice(v)") for position in self.MAINTAINED]
+            plans = [self._registers(manager, f"mv_{i}", sql) for i, sql in enumerate(sqls)]
+            self.assertEqual(plans[0].strategy, T1)
+
+            def compare(context: str) -> None:
+                for i, sql in enumerate(sqls):
+                    self.assertEqual(
+                        sorted(map(repr, conn.execute(f"SELECT * FROM mv_{i}"))), sorted(map(repr, conn.execute(sql))),
+                        f"{sql} after {context}",
+                    )
+
+            compare("registration")
+            for step in (
+                "INSERT INTO t VALUES (4, 3, 7)", "UPDATE t SET v = v + 1 WHERE id = 1", "DELETE FROM t WHERE id = 2",
+                "UPDATE t SET v = NULL WHERE id = 4",
+            ):
+                conn.execute(step)
+                conn.commit()
+                compare(step)
+        finally:
+            conn.close()
+
+    def test_the_arity_the_engine_would_pick_decides(self) -> None:
+        conn = self._conn()
+        counter = iter(range(10**6))
+        conn.create_function("f", 0, lambda: next(counter))  # f() varies ...
+        conn.create_function("f", 1, lambda x: x, deterministic=True)  # ... f(x) does not
+        conn.create_function("g", -1, lambda *a: next(counter))  # a variadic g varies ...
+        conn.create_function("g", 2, lambda a, b: a, deterministic=True)  # ... but g(a, b) is the exact arity
+        try:
+            manager = MaterializedViewManager(conn)
+            for i, sql in enumerate(("SELECT id, f(v) AS a FROM t", "SELECT id, g(v, v) AS a FROM t")):
+                self._registers(manager, f"mv_{i}", sql)
+            for sql in ("SELECT id, f() AS a FROM t", "SELECT id, g(v) AS a FROM t"):
+                with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                    manager.register_view(f"CREATE VIEW mv_x AS {sql}")
+                conn.rollback()
+        finally:
+            conn.close()
+
+    def test_an_application_function_shadowing_a_built_in_is_judged_by_its_own_flag(self) -> None:
+        # trim(x) is parsed by sqlglot with a syntax of its own: the call is still the one SQLite resolves by name.
+        for name, narg, call in (
+            ("lower", 1, "lower(v)"), ("abs", 1, "abs(v)"), ("coalesce", -1, "coalesce(v, 0)"), ("trim", 1, "trim(v)"),
+        ):
+            conn = self._conn()
+            conn.create_function(name, narg, lambda *x: 7)
+            try:
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS SELECT id, {call} AS a FROM t")
+            finally:
+                conn.close()
+
+    def test_a_deterministic_application_function_replaces_a_non_deterministic_built_in(self) -> None:
+        # sqlite_source_id() is not deterministic; an application sqlite_source_id() registered deterministic is
+        # what SQLite runs (application functions are searched first), and what the live view is compared with.
+        conn = self._conn()
+        try:
+            manager = MaterializedViewManager(conn)
+            sql = "SELECT id, sqlite_source_id() AS a FROM t"
+            with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                manager.register_view(f"CREATE VIEW mv_a AS {sql}")
+            conn.rollback()
+            conn.create_function("sqlite_source_id", 0, lambda: "pinned", deterministic=True)
+            self._registers(manager, "mv_a", sql)
+            conn.execute("INSERT INTO t VALUES (4, 3, 7)")
+            conn.commit()
+            self.assertEqual(sorted(conn.execute("SELECT * FROM mv_a")), sorted(conn.execute(sql)))
+        finally:
+            conn.close()
+
+    def test_built_ins_the_engine_reports_non_deterministic_are_refused(self) -> None:
+        conn = self._conn()
+        # (current_date and its siblings are keywords with their own, tested, analysis: they take no parentheses.)
+        flagged = conn.execute(
+            "SELECT DISTINCT name, narg FROM pragma_function_list "
+            "WHERE builtin = 1 AND type = 's' AND flags & 2048 = 0 AND name NOT LIKE 'current\\_%' ESCAPE '\\'"
+        ).fetchall()
+        # Names no catalog in matview lists: the engine alone says they are not deterministic.
+        self.assertTrue({"sqlite_version", "sqlite_source_id", "load_extension"} <= {n for n, _ in flagged}, flagged)
+        try:
+            for name, narg in flagged:
+                call = f"{name}({', '.join(['1'] * max(narg, 0))})"
+                with self.subTest(call=call):
+                    with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS SELECT id, {call} AS a FROM t")
+                    conn.rollback()
+        finally:
+            conn.close()
+
+    def test_aggregates_and_windows_carry_no_flag_and_are_not_refused(self) -> None:
+        conn = self._conn()
+        try:
+            manager = MaterializedViewManager(conn)
+            sqls = (
+                "SELECT g, count(*) AS n, sum(v) AS s, group_concat(v) AS c, max(v) AS m, min(v) AS i FROM t GROUP BY g",
+                "SELECT id, row_number() OVER (ORDER BY id) AS r, sum(v) OVER (ORDER BY id) AS s FROM t",
+                "SELECT id, max(v, 5) AS m, upper('x') AS u, date(v, 'unixepoch') AS d FROM t",
+            )
+            for i, sql in enumerate(sqls):
+                self._registers(manager, f"mv_{i}", sql)
+            conn.execute("INSERT INTO t VALUES (4, 3, 7)")
+            conn.commit()
+            for i, sql in enumerate(sqls):
+                self.assertEqual(
+                    sorted(map(repr, conn.execute(f"SELECT * FROM mv_{i}"))), sorted(map(repr, conn.execute(sql))), sql
+                )
+        finally:
+            conn.close()
+
+    def test_the_named_remedies_register_and_equal_the_live_view(self) -> None:
+        conn = self._conn()
+        counter = iter(range(10**6))
+        conn.create_function("nxt", 0, lambda: next(counter))
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x)
+        try:
+            manager = MaterializedViewManager(conn)
+            with self.assertRaises(EngineLimitationError) as raised:
+                manager.register_view("CREATE VIEW mv_a AS SELECT id, nxt() AS a FROM t")
+            conn.rollback()
+            message = str(raised.exception)
+            self.assertIn("store the value in a column of the base table", message)
+            self.assertIn("deterministic=True", message)
+
+            # Remedy 1: the writer stores the value, the view selects the column.
+            conn.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, stamp INTEGER)")
+            conn.execute("INSERT INTO s VALUES (1, nxt())")
+            conn.commit()
+            sql = "SELECT id, stamp FROM s"
+            self._registers(manager, "mv_s", sql)
+            conn.execute("INSERT INTO s VALUES (2, nxt())")
+            conn.commit()
+            self.assertEqual(sorted(conn.execute("SELECT * FROM mv_s")), sorted(conn.execute(sql)))
+
+            # Remedy 2: a pure function is registered deterministic.
+            conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+            sql = "SELECT id, twice(v) AS a FROM t"
+            self._registers(manager, "mv_t", sql)
+            conn.execute("UPDATE t SET v = 5 WHERE id = 3")
+            conn.commit()
+            self.assertEqual(sorted(conn.execute("SELECT * FROM mv_t")), sorted(conn.execute(sql)))
+        finally:
+            conn.close()
+
+
+def _driver(name: str) -> Any:
+    try:
+        return __import__(name)
+    except ImportError:
+        return None
+
+
+class SqliteDriverFunctionDeterminismTests(unittest.TestCase):
+    """The same refusal and registration on the drivers whose function lists differ from sqlite3's: loaded
+    sqlean extensions (``uuid4()``, ``time_now()`` carry no SQLITE_DETERMINISTIC) and APSW's own registration."""
+
+    def _check(self, conn: Any, nondeterministic: Sequence[str], deterministic: Sequence[str]) -> None:
+        def rows(sql: str) -> List[Any]:
+            cur = conn.cursor()
+            cur.execute(sql)
+            return sorted(map(repr, cur.fetchall()))
+
+        def commit() -> None:
+            if hasattr(conn, "commit"):  # APSW autocommits
+                conn.commit()
+
+        conn.cursor().execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT) STRICT")
+        conn.cursor().execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+        commit()
+        manager = MaterializedViewManager(conn)
+        for i, call in enumerate(nondeterministic):
+            with self.subTest(call=call):
+                with self.assertRaisesRegex(EngineLimitationError, "NONDETERMINISTIC_EXPR"):
+                    manager.register_view(f"CREATE VIEW mv_n{i} AS SELECT id, {call} AS a FROM t")
+        for i, call in enumerate(deterministic):
+            with self.subTest(call=call):
+                sql = f"SELECT id, {call} AS a FROM t"
+                self.assertEqual(manager.register_view(f"CREATE VIEW mv_d{i} AS {sql}").strategy, T1)
+                conn.cursor().execute(f"INSERT INTO t VALUES ({10 + i}, 'c')")
+                commit()
+                self.assertEqual(rows(f"SELECT * FROM mv_d{i}"), rows(sql))
+
+    @unittest.skipUnless(_driver("sqlean"), "sqlean not installed")
+    def test_sqlean_extension_functions(self) -> None:
+        sqlean = _driver("sqlean")
+        sqlean.extensions.enable_all()
+        conn = sqlean.connect(":memory:")
+        try:
+            self._check(
+                conn, ["uuid4()", "hex(time_now())", "random()"], ["hex(crypto_md5(g))", "math_sqrt(id)"]
+            )
+        finally:
+            conn.close()
+
+    @unittest.skipUnless(_driver("apsw"), "apsw not installed")
+    def test_apsw_scalar_functions(self) -> None:
+        apsw = _driver("apsw")
+        counter = iter(range(10**6))
+        conn = apsw.Connection(":memory:")
+        conn.create_scalar_function("nxt", lambda: next(counter), 0)
+        conn.create_scalar_function("twice", lambda x: 2 * x, 1, deterministic=True)
+        try:
+            self._check(conn, ["nxt()", "sqlite_version()"], ["twice(id)", "upper(g)"])
         finally:
             conn.close()
 
@@ -701,39 +972,49 @@ class _NoFunctionListConnection(sqlite3.Connection):
 
 
 class SqliteWithoutFunctionListTests(unittest.TestCase):
-    """Without a catalog to ask, an unclassifiable function may be an
-    aggregate or a scalar: the view is maintained by the exact full refresh
-    of the original query and the fallback is announced
-    (UNCLASSIFIED_FUNCTION_FULL_REFRESH) -- never a text guess, never a
-    refusal."""
+    """Without PRAGMA function_list matview can tell neither whether a call is
+    an aggregate nor whether it is deterministic (an application function
+    registered without ``deterministic=True`` varies at every read, and
+    one may shadow any built-in): a view with such a call is refused with the
+    remedy; a view of plain aggregates and operators is unaffected."""
 
-    def test_unclassifiable_function_gets_the_exact_full_refresh(self) -> None:
-        from matview.diagnostics import MatviewDiagnosticWarning
+    def _conn(self, d: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(os.path.join(d, "db.sqlite"), factory=_NoFunctionListConnection)
+        conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT")
+        conn.execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, NULL)")
+        conn.commit()
+        return conn
 
+    def test_a_view_with_a_call_is_refused_with_the_remedy(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            conn = sqlite3.connect(os.path.join(d, "db.sqlite"), factory=_NoFunctionListConnection)
+            conn = self._conn(d)
             try:
-                conn.create_function("py_twice", 1, lambda x: None if x is None else 2 * x)
-                conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")
-                conn.execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, NULL)")
-                conn.commit()
                 mgr = MaterializedViewManager(conn)
-                sql = "SELECT id, py_twice(v) AS a FROM t"
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    plan = mgr.register_view(f"CREATE VIEW v_scalar AS {sql}")
-                mine = [d for d in plan.strategy_diagnostics if d.code == "UNCLASSIFIED_FUNCTION_FULL_REFRESH"]
-                self.assertEqual(len(mine), 1, plan.strategy_diagnostics)
-                self.assertTrue(mine[0].message.startswith(
-                    "exact result required: falling back to strategy full refresh of the original query. Why: function(s) PY_TWICE"
-                ), mine[0].message)
-                self.assertIn("PRAGMA function_list", mine[0].message)
-                warned = [w.message.diagnostic.code for w in caught if isinstance(w.message, MatviewDiagnosticWarning)]
-                self.assertIn("UNCLASSIFIED_FUNCTION_FULL_REFRESH", warned)
-                self.assertEqual(plan.strategy, T3)
+                for sql in (
+                    "SELECT id, py_twice(v) AS a FROM t",  # unmodelled
+                    "SELECT id, abs(v) AS a FROM t",  # modelled by sqlglot: an application function may shadow it
+                    "SELECT id FROM t WHERE py_twice(v) > 1",
+                    "SELECT g, COUNT(*) AS n, abs(MAX(v)) AS m FROM t GROUP BY g",
+                ):
+                    with self.subTest(sql=sql):
+                        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "PRAGMA function_list") as raised:
+                            mgr.register_view(f"CREATE VIEW v_call AS {sql}")
+                        self.assertIn("without function calls", str(raised.exception))
+                        self.assertEqual(conn.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE '%v_call%'").fetchone(), (0,))
+            finally:
+                conn.close()
+
+    def test_a_view_without_a_call_is_maintained_and_equals_the_live_view(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            conn = self._conn(d)
+            try:
+                sql = "SELECT g, COUNT(*) AS n, SUM(v) AS s, MAX(v) AS m, v + 1 AS w FROM t GROUP BY g, v"
+                plan = MaterializedViewManager(conn).register_view(f"CREATE VIEW v_plain AS {sql}")
+                self.assertEqual(plan.strategy, T1)
                 conn.execute("UPDATE t SET v = 5 WHERE id = 3")
                 conn.commit()
-                self.assertEqual(sorted(conn.execute("SELECT * FROM v_scalar").fetchall()), sorted(conn.execute(sql).fetchall()))
+                self.assertEqual(sorted(conn.execute("SELECT * FROM v_plain")), sorted(conn.execute(sql)))
             finally:
                 conn.close()
 

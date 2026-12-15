@@ -13,7 +13,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
 from .native_functions import set_returning_functions
-from .nondeterminism import Kind, first_nondeterministic_use
+from .nondeterminism import Kind, NondeterministicUse, first_nondeterministic_use
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
 from .aggregate_semantics import is_sqlite_scalar_minmax_node
@@ -218,6 +218,9 @@ class PlannerMixin(MixinHost):
             ),
             None,
         )
+        if use is None and self.raw_view.nondeterministic_calls:
+            text, name = self.raw_view.nondeterministic_calls[0]
+            use = NondeterministicUse(text, name, Kind.NON_DETERMINISTIC_FUNCTION)
         if use is not None:
             mitigation = use.mitigation
             if self.dialect == Dialect.SQLITE and use.kind is Kind.CLOCK:
