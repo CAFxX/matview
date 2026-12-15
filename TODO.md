@@ -368,6 +368,105 @@ Crafted (not random) view and DML cases, each reproduced twice on `master` 33b50
 
 - [ ] **Integer-exact sums are refused as floating-point** (`FLOAT_PLAN_DEPENDENT_REFUSED`; SQLite 3.54.1, PG 18.7): over `t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER) STRICT`, SQLite refuses `SUM(CASE WHEN v > 0 THEN v END)`, `SUM(CASE WHEN v > 0 THEN v ELSE 0 END)`, `SUM(COALESCE(v, 0))`, `SUM(IIF(v > 0, v, NULL))`, `SUM(NULLIF(v, 0))`, `SUM(abs(v))`, `SUM(length(k))`, and `SUM(s)` over `SELECT k, v AS s FROM t UNION ALL SELECT k, w FROM u` (STRICT INTEGER `w`), as "accumulates floating-point values", while `SUM(v) FILTER (WHERE v > 0)` and `SUM(CAST(v AS INTEGER))` register as `algebraic_delta`. None of these can yield a REAL (`abs` of INT64_MIN raises integer overflow). PG refuses `SUM`/`AVG` over `interval` and `SUM` over `money`, which are exact integer arithmetic (interval months/days/microseconds, money int64; `AVG(interval)` divides the exact sum once). Fix: propagate STRICT INTEGER through `CASE`/`COALESCE`/`IIF`/`NULLIF`/`abs`/`length` and set-operation branches, and classify `interval`/`money` as exact.
 
+## Adversarial hunt 2026-12-15
+
+Crafted cases, each reproduced twice on `master` 48e8902d and compared with the original SELECT run on the same native state. This hunt covered:
+- engines: PostgreSQL 19.0 and 15; MySQL 26.10.0 and 9.7; MariaDB 13.1.2 and 10.11;
+- SQLite drivers: sqlite3 3.54.1, apsw 3.55.0, sqlean.py 3.55.0, libsql-experimental (SQLite 3.45.1) and sqlcipher3 (SQLite 3.51.1);
+- areas: DDL on sources after registration with `check_schema_drift()`/`repair_view()`/`apply_schema_ddl()`, writer versus reader session settings, and independent-connection writers at READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
+
+SQLite costs are VM instructions (`progress_handler` at 1) and `total_changes`, compared with a hand-written trigger for the same view.
+
+### P0
+- [ ] **H15-01 DIVERGENCE, SQLite (sqlean.py 3.55.0, sqlite3 3.54.1): non-deterministic functions are accepted as `algebraic_delta`.**
+  - Repro: `CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT) STRICT`, a few rows, then on a `sqlean.connect()` connection register `SELECT id, uuid4() AS u FROM t` (or `hex(time_now())`).
+  - The same happens with a Python UDF created by `create_function("nxt", 0, f)` without `deterministic=True`.
+  - Observed: the view differs from the live view right after registration and after every write. The UDF view shows `(1,0),(2,1)` while the live view shows `(1,2),(2,3)`.
+  - Expected: refusal (`NONDETERMINISTIC_EXPR`) or a strategy that is exact.
+  - `matview/nondeterminism.py` lists neither function. The engine already reports the fact: `pragma_function_list` lacks the `SQLITE_DETERMINISTIC` flag (0x800) for `random`, `uuid4`, `time_now` and non-deterministic UDFs, and sets it for `upper`, `math_sqrt` and `crypto_md5`.
+  - Fix: classify every called function by its `pragma_function_list` flags on the writer's connection.
+
+### P1
+- [ ] **H15-02 DIVERGENCE, MySQL 26.10.0 and 9.7, MariaDB 13.1.2 and 10.11: `ALTER TABLE t ENGINE=MyISAM` after registration is reported as `ok` by drift.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, k int, v int) ENGINE=InnoDB`, row `(1,1,10)`, register `SELECT k, SUM(v) AS s, COUNT(*) AS n FROM t GROUP BY k`, then `ALTER TABLE t ENGINE=MyISAM`. `check_schema_drift()` returns `{'mv': 'ok'}`.
+  - MariaDB: `INSERT (2,1,5)`, then `START TRANSACTION; INSERT (3,1,7); ROLLBACK`. The view shows `(1, 15, 2)` and the live view `(1, 22, 3)`: the MyISAM row stays and the store rolls back.
+  - MySQL (GTID consistency is enforced by default): every write to `t` fails with 1785 "Statement violates GTID consistency".
+  - This is the post-registration side of the tracked registration refusal of non-transactional tables. Fix: put the storage engine in the drift signature (state `invalid`) and refuse `repair_view()` until the table is transactional.
+- [ ] **H15-03 DIVERGENCE, PostgreSQL 19.0 and 15: `ALTER COLUMN ... TYPE <same type> USING <expr>` rewrites rows without firing triggers, and drift says `ok`.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, k int, v int)`, rows `(1,1,10),(2,1,20)`, register `SELECT k, SUM(v) AS s, MAX(v) AS m FROM t GROUP BY k`, then `ALTER TABLE t ALTER COLUMN v TYPE int USING v * 10`.
+  - Observed: the view shows `(1, 30, 20)` and the live view `(1, 300, 200)`. `check_schema_drift()` returns `{'mv': 'ok'}`, and later writes apply deltas to the stale state.
+  - Fix: an `ALTER TABLE` event trigger, or a table rewrite identity (`relfilenode`) in the drift signature, that marks the view stale or refreshes it.
+- [ ] **H15-04 DIVERGENCE, PostgreSQL 19.0 and 15: expressions whose result depends on session settings are accepted, while their siblings are refused.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, ts timestamptz, d date, f float8)`, then register in a session with `TimeZone=UTC`, `IntervalStyle=postgres` and `extra_float_digits=1`.
+  - Then a writer or reader with `TimeZone=Europe/Berlin`, `IntervalStyle=sql_standard` and `extra_float_digits=0` sees each of these diverge:
+    - `age(ts, '2026-01-01 00:00+00')` (the `age(timestamptz, timestamptz)` function is STABLE in the catalog): interval off by one hour;
+    - `xmlelement(name x, ts)::text`: `00:30:00+00:00` versus `02:30:00+02:00`;
+    - `(ts - '2026-01-01 00:00+00')::text` (IntervalStyle): `297 days 00:30:00` versus `297 0:30:00`;
+    - `f::text` (extra_float_digits): `0.3` versus `0.30000000000000004`.
+  - `ts::text`, `to_char`, `date_part` and `CAST(ts AS date)` are correctly refused as session-dependent.
+  - PostgreSQL marks `float8out` and `interval_out` IMMUTABLE, so the catalog volatility check alone is not enough.
+  - Fix: route every function through `pg_proc.provolatile` (this catches `age`). Treat XML constructors over `timestamptz` and text casts of `interval`/`float4`/`float8` as session-dependent; the remedy is `to_char` with an explicit format or a `numeric` cast.
+- [ ] **H15-05 DIVERGENCE/SILENT-LABEL, SQLite 3.54.1: after a table swap, `repair_view()` reports `repaired` but leaves the triggers on the renamed old table.**
+  - Repro: `CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, v INTEGER) STRICT` and register `SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g`.
+  - Then: `CREATE TABLE t_new(...same...); INSERT INTO t_new SELECT * FROM t; ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME TO t`.
+  - Drift correctly says `triggers_missing`. `repair_view('mv')` returns `{'mv': 'repaired'}`, but drift still says `triggers_missing`.
+  - Observed: after `INSERT INTO t`, the view shows `(b, 1, 3)` and the live view `(b, 2, 103)`. Writes to `t_old` still change the view.
+  - The same happens with `PRAGMA legacy_alter_table=ON`. The tracked swap item covers MySQL/MariaDB only.
+- [ ] **H15-06 SILENT-LABEL, SQLite 3.54.1: `apply_schema_ddl()` returns normally and the view diverges.**
+  - The API is documented to refresh affected views. It returns normally in three cases, and the view diverges afterwards:
+    - the swap above: `triggers_missing`, and the next `INSERT INTO t` is lost;
+    - `DROP TABLE t; CREATE TABLE t ...; INSERT ...`: the view keeps the old rows, `[(a,1),(b,1)]` against a live `[(z,1)]`;
+    - `ADD COLUMN` under a `SELECT *` view: drift says `ok`, and the view has 2 columns against the live 3.
+  - Expected: re-sync, or refuse the DDL.
+- [ ] **H15-07 DIVERGENCE, SQLite 3.54.1: `SELECT *` views keep the old column list after `ADD COLUMN`.** SQLite re-expands `*` at every read of the original view.
+  - Repro: `CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT) STRICT`, register `SELECT * FROM t`, then `ALTER TABLE t ADD COLUMN x INT`.
+  - Drift says `drifted` and `repair_view()` returns `rebuilt`, but the view keeps `(id, g)` while the live view has `(id, g, x)`. Drift then reports `ok`.
+  - Expected: re-expand on repair, or refuse `*` on SQLite with a remedy that lists the columns.
+- [ ] **H15-08 Availability, SQLite 3.54.1: a double-quoted string literal registers, then every write fails.**
+  - Repro: `CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT) STRICT` and register `SELECT id FROM t WHERE g = "a"`. SQLite reads `"a"` as a string because no column `a` exists.
+  - Registration and population are exact. Then every `INSERT`, `UPDATE` and `DELETE` on `t` fails with `no such column: a`, and drift says `ok`.
+  - `SELECT "hello" AS s FROM t` is refused with a misleading "Selected column 'hello' does not exist".
+  - Expected: refuse with the remedy `'a'`, or emit the literal. The tracked double-quote item is MySQL-only.
+- [ ] **H15-09 Availability, MySQL 26.10.0 and 9.7: a source table with a `VECTOR` column cannot be registered and raises a raw `TypeError`.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, vec VECTOR(3))`. Registering even `SELECT id FROM t` raises `TypeError: NullType() takes no arguments` from SQLAlchemy reflection (`reflection.py:308`).
+  - Expected: maintain the view (a `VECTOR` column the view does not read is irrelevant), or refuse with `UnsupportedMaterializedViewError` and a remedy.
+  - MariaDB 11.8+ `VECTOR` is not checked.
+- [ ] **H15-10 DIVERGENCE, SQLite 3.54.1: identifiers that differ only in non-ASCII case are conflated.** SQLite folds ASCII case only, while matview folds with `str.lower()`.
+  - Column case: `CREATE TABLE t(id INTEGER PRIMARY KEY, "é" INTEGER, "É" INTEGER) STRICT; INSERT INTO t VALUES(1,1,10)`, then register `SELECT SUM("é") AS s FROM t`. The view shows `10` and the live view `1`, from registration on.
+  - Table case: tables `"äb"` and `"ÄB"` both exist, and a view over `"äb"` gets its triggers on `"ÄB"`. After `INSERT INTO "äb"` the view shows `(1, 1)` and the live view `(2, 6)`.
+- [ ] **H15-11 INEFFICIENCY, SQLite 3.54.1: every row written to the joined table recomputes the group of an inner-join `SUM` by re-joining its base rows.**
+  - View: `SELECT u.name, COUNT(*) AS n, SUM(t.v) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.name` over STRICT INTEGER `v`, with `t.g` indexed. It registers as `algebraic_delta`.
+
+    | Statement | matview, N = 1,000 | matview, N = 10,000 | hand-written trigger |
+    |---|---|---|---|
+    | single-row `UPDATE t SET v` | 1,784 | 11,144 | 69 |
+    | `DELETE` | 844 | 5,524 | 88 |
+    | `INSERT` | 937 | 5,617 | 73 |
+
+    The cost grows with group size (16x to 160x). The hand-written trigger does `n±1, s±v` keyed by `u.name`. The single-table `SUM` path is O(1).
+
+### P2
+- [ ] **H15-12 DIVERGENCE, PostgreSQL 19.0 and 15: `ALTER TYPE ... RENAME VALUE` leaves text projections of the enum stale, and drift says `ok`.**
+  - Repro: `CREATE TYPE mood AS ENUM ('sad','happy'); CREATE TABLE t (id int PRIMARY KEY, m mood)`, row `(1,'sad')`, register `SELECT id, m::text AS mt, m FROM t`, then `ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'`.
+  - Observed: the view shows `(1, 'sad', 'blue')` and the live view `(1, 'blue', 'blue')`.
+  - Fix: include the labels of the enums a view reads in the drift signature.
+- [ ] **H15-13 False refusal, SQLite 3.54.1: a mismatch in ASCII table-name case is refused and reported as "a matview defect".**
+  - `CREATE TABLE Tt(id INTEGER PRIMARY KEY, v INTEGER) STRICT` with a view over `tt` or `tT` (and the reverse, and joins with mismatched case) is refused: "the maintenance triggers matview installed do not match the tables the engine reports ... This is a matview defect".
+  - Exact-case references register.
+- [ ] **H15-14 False refusal, SQLite 3.54.1: a schema-qualified source loses its STRICT typing.**
+  - `SELECT g, SUM(v) AS s FROM t GROUP BY g` over STRICT INTEGER `v` registers as `algebraic_delta`, but `FROM main.t` or `FROM MAIN.t` is refused as `FLOAT_PLAN_DEPENDENT_REFUSED`.
+  - This cause differs from the tracked integer-exact-sums item.
+- [ ] **H15-15 INEFFICIENCY, SQLite 3.54.1: a guard trigger runs on every `UPDATE`, including updates of columns no view reads.**
+  - View `SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g` over `t(id, g, v, w)` STRICT. `UPDATE t SET w = w + 1` over all rows costs 102,119 / 1,020,119 instructions at N = 1,000 / 10,000, against 11,026 / 110,026 for a hand-written `AFTER UPDATE OF g, v` trigger (9.3x). The number of writes is the same.
+  - The guard `BEFORE UPDATE` trigger `__matview_trg_<v>__<t>_bu` writes the `__matview_wp_*` probe table on every row.
+  - A single-row `INSERT` costs 254 against 58, and a bulk `INSERT ... SELECT` of 10,000 rows costs 2.54M against 0.58M.
+  - Fix: restrict the guard to `UPDATE OF` the columns read, or check `recursive_triggers` once per statement.
+- [ ] **H15-16 INEFFICIENCY, SQLite 3.54.1: full-refresh fallbacks rewrite the whole view on each single-row write.**
+  - Repro: `SELECT t.id, u.name FROM t LEFT JOIN u ON u.k = t.g` registers as `atomic_query_sync` (announced).
+  - One `INSERT` or `DELETE` on `t` costs 17,643 / 175,143 instructions and 2,002 / 20,002 rows written at N = 1,000 / 10,000, against about 44 instructions and 2 rows hand-written.
+  - The same O(N) pattern holds for `EXISTS`, `IN (subquery)`, `GROUP_CONCAT` and `ORDER BY ... LIMIT` views. A correlated scalar subquery projection is O(N²): about 4.0M / 402M instructions per insert.
+  - A LEFT JOIN projection is key-scoped: delete and re-insert only the `t.id` of the changed row, and the `u.k` matches of a changed `u` row.
+
 ## P0 — Test Correctness & Coverage Gaps
 
 - [x] **PostgreSQL full refresh ran a cached plan** (2026-12-01, pre-existing on master; found diagnosing #255's PG15 flake): the tier-3 trigger ran `INSERT ... SELECT <original query>` as a static PL/pgSQL statement, so the session's first refresh fixed the plan; after `SET enable_hashagg = off` (or another planner setting) the next write refreshed an unordered `STRING_AGG`/`ARRAY_AGG` through the old HashAggregate while the live view used a GroupAggregate. Fixed: the refresh runs through `EXECUTE` (planned at every refresh); regression `test_unrecognized_aggregates.PostgresUnrecognizedAggregateTests.test_full_refresh_follows_the_sessions_planner_settings` (fails without the fix on PG15 and PG18).
