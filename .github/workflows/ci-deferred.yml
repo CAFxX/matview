@@ -113,6 +113,7 @@ permissions:
   contents: read
 
 env:
+  PYTHONPATH: "."
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   PYTHONUNBUFFERED: "1"
 
@@ -779,7 +780,7 @@ jobs:
           if [ "$BACKEND" = "apsw" ]; then
             export SQLITE_COMPAT_ENGINE=apsw
           fi
-          python3 test_matview_sync.py --suites "$suites" --fuzz-scale 3 --seed-shard "$SHARD/$SEED_SHARDS"
+          python3 tests/test_matview_sync.py --suites "$suites" --fuzz-scale 3 --seed-shard "$SHARD/$SEED_SHARDS"
 
       - name: Report failing seeds with replay commands
         if: always()

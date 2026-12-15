@@ -38,7 +38,7 @@ from matview import Dialect, MaterializedViewManager
 from matview.engines import MaintenanceStrategy
 from test_native_bulk_statements import Env, ViewDef, _params, make_env  # noqa: F401  (make_env is a fixture)
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_DIR = ROOT / "fixtures" / "m4_census"
 STRATEGIES = census.strategy_order()
 RANK = {name: i for i, name in enumerate(STRATEGIES)}

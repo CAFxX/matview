@@ -33,10 +33,10 @@ def part_tasks(part: int) -> List[str]:
     """The test_matview_sync.py commands of one part; ValueError for an unknown part."""
     if not 0 <= part < PART_COUNT:
         raise ValueError(f"part must be 0..{PART_COUNT - 1}, got {part}")
-    tasks = [f"python3 test_matview_sync.py --suites 12 --seed-shard {part}/{PART_COUNT}"]
+    tasks = [f"python3 tests/test_matview_sync.py --suites 12 --seed-shard {part}/{PART_COUNT}"]
     extra = EXTRA_SUITES[part]
     if extra is not None:
-        tasks.append(f"python3 test_matview_sync.py --suites {extra}")
+        tasks.append(f"python3 tests/test_matview_sync.py --suites {extra}")
     return tasks
 
 

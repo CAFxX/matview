@@ -3,7 +3,8 @@ FROM python:3.12-slim
 # Prevent interactive prompts during apt installs and buffer flushing
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app
 
 WORKDIR /app
 

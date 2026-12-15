@@ -52,6 +52,7 @@ permissions:
   contents: read
 
 env:
+  PYTHONPATH: "."
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   PYTHONUNBUFFERED: "1"
   MATVIEW_FUZZ_SCALE: "2"
@@ -82,7 +83,7 @@ jobs:
       - name: Run random-seed differential fuzzer (scale 2) and regression corpus
         env:
           MATVIEW_FUZZ_TARGET: "SQLite 3 / Python 3.12"
-        run: python3 test_matview_sync.py --fuzz
+        run: python3 tests/test_matview_sync.py --fuzz
 
       - name: Report failing seeds with replay commands
         if: always()
@@ -149,7 +150,7 @@ jobs:
         env:
           POSTGRES_DSN: "postgresql://postgres:password@127.0.0.1:5432/matview_test"
           MATVIEW_FUZZ_TARGET: "PostgreSQL ${{ matrix.pg-version }}"
-        run: python3 test_matview_sync.py --fuzz
+        run: python3 tests/test_matview_sync.py --fuzz
 
       - name: Report failing seeds with replay commands
         if: always()
@@ -242,7 +243,7 @@ jobs:
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "${{ matrix.label }}"
-        run: python3 test_matview_sync.py --fuzz
+        run: python3 tests/test_matview_sync.py --fuzz
 
       - name: Report failing seeds with replay commands
         if: always()

@@ -53,7 +53,7 @@ def replay_env(manifest: Mapping[str, Any], seeds: Sequence[int]) -> Dict[str, s
 def replay_command(manifest: Mapping[str, Any], seeds: Sequence[int], engine_env: str = "") -> str:
     parts = [engine_env.strip()] if engine_env.strip() else []
     parts += [f"{k}={v}" for k, v in replay_env(manifest, seeds).items()]
-    parts.append("python3 test_matview_sync.py --fuzz")
+    parts.append("python3 tests/test_matview_sync.py --fuzz")
     return " ".join(parts)
 
 
