@@ -652,16 +652,26 @@ class MaterializedViewPlan:
                 old_b = str(self.batch_size)
                 new_b = str(eff_batch)
                 pg_dialect = sqlglot.Dialect.get_or_raise("postgres")
-                out_inc: List[str] = []
-                for s in self.incremental_populate_sqls:
+
+                def _rewrite_batch_tokens(text: str) -> str:
                     try:
-                        toks = pg_dialect.tokenize(s)
+                        toks = pg_dialect.tokenize(text)
                     except Exception:
-                        out_inc.append(s)
-                        continue
-                    spans: List[Tuple[int, int]] = []
+                        return text
+                    spans: List[Tuple[int, int, str]] = []
                     n_toks = len(toks)
                     for idx, tok in enumerate(toks):
+                        if tok.token_type in (SQLGlotTokenType.HEREDOC_STRING, SQLGlotTokenType.STRING):
+                            heredoc = text[tok.start : tok.end + 1]
+                            if len(heredoc) >= 4 and heredoc[0] == "$":
+                                tag_len = heredoc.find("$", 1) + 1
+                                if tag_len >= 2 and heredoc.endswith(heredoc[:tag_len]):
+                                    inner_start = tok.start + tag_len
+                                    inner_end = tok.end + 1 - tag_len
+                                    inner_rewritten = _rewrite_batch_tokens(text[inner_start:inner_end])
+                                    if inner_rewritten != text[inner_start:inner_end]:
+                                        spans.append((inner_start, inner_end, inner_rewritten))
+                            continue
                         if tok.token_type != SQLGlotTokenType.NUMBER or tok.text != old_b:
                             continue
                         # Pattern 1: __mv_batch_size BIGINT (DEFAULT | :=) <old_b>
@@ -671,7 +681,7 @@ class MaterializedViewPlan:
                             and toks[idx - 2].token_type == SQLGlotTokenType.BIGINT
                             and toks[idx - 1].token_type in (SQLGlotTokenType.DEFAULT, SQLGlotTokenType.COLON_EQ)
                         ):
-                            spans.append((tok.start, tok.end + 1))
+                            spans.append((tok.start, tok.end + 1, new_b))
                             continue
                         # Pattern 2: ((ROW_NUMBER() OVER () - 1) / <old_b>) AS __mv_batch_id
                         if (
@@ -694,19 +704,19 @@ class MaterializedViewPlan:
                             and toks[idx + 2].token_type == SQLGlotTokenType.ALIAS
                             and toks[idx + 3].text.lower() == "__mv_batch_id"
                         ):
-                            spans.append((tok.start, tok.end + 1))
-                    if spans:
-                        parts: List[str] = []
-                        cursor = 0
-                        for st, en in spans:
-                            parts.append(s[cursor:st])
-                            parts.append(new_b)
-                            cursor = en
-                        parts.append(s[cursor:])
-                        out_inc.append("".join(parts))
-                    else:
-                        out_inc.append(s)
-                return out_inc
+                            spans.append((tok.start, tok.end + 1, new_b))
+                    if not spans:
+                        return text
+                    parts: List[str] = []
+                    cursor = 0
+                    for st, en, rep in spans:
+                        parts.append(text[cursor:st])
+                        parts.append(rep)
+                        cursor = en
+                    parts.append(text[cursor:])
+                    return "".join(parts)
+
+                return [_rewrite_batch_tokens(s) for s in self.incremental_populate_sqls]
             return list(self.incremental_populate_sqls)
         if not use_inc and self.full_populate_sqls:
             return list(self.full_populate_sqls)
