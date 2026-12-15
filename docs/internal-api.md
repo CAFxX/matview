@@ -14,7 +14,7 @@
 import sqlite3
 from matview import MaterializedViewManager
 
-conn = sqlite3.connect(":memory:")
+conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))  # every SQLite writer connection
 conn.executescript("""
     CREATE TABLE orders (
         id          INTEGER PRIMARY KEY,
@@ -126,7 +126,7 @@ would leave other views unmaintained, are refused before the block runs.
 import sqlite3
 from matview import MaterializedViewManager, TransactionOwnershipError
 
-conn = sqlite3.connect(":memory:")
+conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
 conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, amount INTEGER NOT NULL) STRICT")
 manager = MaterializedViewManager(conn)
 manager.register_view("CREATE VIEW totals AS SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id")
@@ -159,7 +159,7 @@ True
 import sqlite3
 from matview import MaterializedViewManager
 
-conn = sqlite3.connect(":memory:")
+conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
 conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, amount INTEGER NOT NULL) STRICT")
 manager = MaterializedViewManager(conn)
 manager.register_view("""CREATE VIEW customer_totals AS
@@ -340,7 +340,7 @@ default on MariaDB) was evaluated and rejected as unreliable.
 import sqlite3
 from matview import MaterializedViewManager, TransactionOwnershipError
 
-conn = sqlite3.connect(":memory:")
+conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
 conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL)")
 manager = MaterializedViewManager(conn)
 
@@ -396,7 +396,7 @@ followed by `register_view()`:
 import sqlite3
 from matview import MaterializedViewManager, BackfillInterruptedError
 
-conn = sqlite3.connect(":memory:")
+conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect(":memory:"))
 conn.execute("CREATE TABLE readings (id INTEGER PRIMARY KEY, sensor INTEGER NOT NULL, value INTEGER NOT NULL) STRICT")
 conn.executemany("INSERT INTO readings VALUES (?, ?, ?)", [(i, i % 3, i) for i in range(1, 101)])
 conn.commit()

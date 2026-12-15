@@ -1135,7 +1135,8 @@ chunked backfill, and read it back:
 ```sh run
 python3 - <<'EOF'
 import sqlite3
-conn = sqlite3.connect("backfill.db")
+from matview import MaterializedViewManager
+conn = MaterializedViewManager.configure_sqlite_connection(sqlite3.connect("backfill.db"))  # every writer connection
 conn.executescript(open("readings.sql").read())
 conn.executemany("INSERT INTO readings VALUES (?, ?, ?)", [(i, i % 3, i) for i in range(1, 101)])
 conn.commit()

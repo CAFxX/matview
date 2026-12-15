@@ -490,6 +490,35 @@ def readme_engines_section(text: str) -> str:
 # --------------------------------------------------------------------------
 
 
+_SQLITE_OPENERS = ("sqlite3 ", "sqlite3.connect(")
+_SQLITE_WRITE_WORDS = ("insert", "update", "delete", "replace", "executemany", "executescript")
+_SQLITE_WRITER_SETUP = ("recursive_triggers = on", "configure_sqlite_connection(")
+
+
+def unconfigured_sqlite_writers(body: str) -> List[str]:
+    """Return the first line of each segment of ``body`` (one per ``sqlite3``
+    CLI invocation, the rest being one segment) that opens a SQLite connection
+    (the ``sqlite3`` CLI or ``sqlite3.connect(``), writes, and does not first enable
+    ``PRAGMA recursive_triggers = ON`` (directly or through
+    ``configure_sqlite_connection``). Every connection that writes source
+    tables needs it; read-only connections do not."""
+    segments: List[str] = []
+    for line in body.split("\n"):
+        if line.startswith("sqlite3 ") or not segments:
+            segments.append("")
+        segments[-1] += line + "\n"
+    bad: List[str] = []
+    for seg in segments:
+        low = seg.lower()
+        if not any(o in low for o in _SQLITE_OPENERS):
+            continue
+        writes = [low.index(w) for w in _SQLITE_WRITE_WORDS if w in low]
+        setup = [low.index(w) for w in _SQLITE_WRITER_SETUP if w in low]
+        if writes and (not setup or min(setup) > min(writes)):
+            bad.append(seg.strip().split("\n")[0])
+    return bad
+
+
 class DocBlocks(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -502,6 +531,21 @@ class DocBlocks(unittest.TestCase):
                     with self.subTest(doc=doc, line=b.line):
                         marks = {"run", "no-run"} & set(b.attrs)
                         self.assertEqual(len(marks), 1, f"{doc}:{b.line}: ```{b.lang} block needs exactly one of run/no-run")
+
+    def test_sqlite_writer_examples_enable_recursive_triggers(self) -> None:
+        # The detector must flag a writer that omits the setting or sets it too
+        # late, and accept read-only connections and configured writers.
+        self.assertEqual(unconfigured_sqlite_writers('sqlite3 a.db "INSERT INTO t VALUES (1)"'), ['sqlite3 a.db "INSERT INTO t VALUES (1)"'])
+        self.assertEqual(len(unconfigured_sqlite_writers('sqlite3 a.db "INSERT INTO t VALUES (1); PRAGMA recursive_triggers = ON"')), 1)
+        self.assertEqual(len(unconfigured_sqlite_writers('c = sqlite3.connect("a")\nc.executemany("INSERT INTO t VALUES (?)", [])')), 1)
+        self.assertEqual(unconfigured_sqlite_writers('sqlite3 a.db "SELECT * FROM t"'), [])
+        self.assertEqual(unconfigured_sqlite_writers('sqlite3 a.db "PRAGMA recursive_triggers = ON; INSERT INTO t VALUES (1)"'), [])
+        self.assertEqual(unconfigured_sqlite_writers('c = M.configure_sqlite_connection(sqlite3.connect("a"))\nc.execute("INSERT INTO t VALUES (1)")'), [])
+        for doc, blocks in self.docs.items():
+            for b in blocks:
+                if b.lang in EXEC_LANGS:
+                    with self.subTest(doc=doc, line=b.line):
+                        self.assertEqual(unconfigured_sqlite_writers(b.body), [], f"{doc}:{b.line}: SQLite writer without PRAGMA recursive_triggers = ON")
 
     def test_output_blocks_follow_a_run_block(self) -> None:
         for doc, blocks in self.docs.items():
