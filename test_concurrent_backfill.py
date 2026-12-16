@@ -29,7 +29,16 @@ from matview_sync import (
     UnsafeReplacementError,
 )
 from matview.diagnostics import DiagnosedRefusal
-from test_matview_sync import FLOAT_OPT_IN, _register_sqlite_compat_udfs, pin_native_plan
+from test_matview_sync import (
+    FLOAT_OPT_IN,
+    TRANSIENT_BACKOFF_CAP_S,
+    TransientReplayBudgetExhausted,
+    _register_sqlite_compat_udfs,
+    engine_independent,
+    pin_native_plan,
+    replay_transient,
+    transient_backoff_ceiling_s,
+)
 from matview.bound_sql import Slot, bound_sql
 
 # Explicit SQLite opt-in keeping the previous incremental maintenance.
@@ -72,6 +81,101 @@ def _is_transient_lock_error(engine: Dialect, exc: BaseException) -> bool:
     if engine == Dialect.POSTGRES:
         return (getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)) in ("40P01", "40001")
     return False
+
+
+class _TransientError(Exception):
+    pass
+
+
+class _RecordingRng:
+    """Stands in for random.Random: records each uniform(a, b) bound and returns b."""
+
+    def __init__(self) -> None:
+        self.bounds: List[Tuple[float, float]] = []
+
+    def uniform(self, a: float, b: float) -> float:
+        self.bounds.append((a, b))
+        return b
+
+
+@engine_independent
+class TransientReplayPolicyTests(unittest.TestCase):
+    """replay_transient, the replay policy of the concurrent-writer tests. An
+    immediate, un-jittered replay re-entered the same lock conflict (MariaDB
+    10.11 CI: a three-table join writer exhausted 25 immediate replays)."""
+
+    @staticmethod
+    def _run(failures: int, budget: int, error: Exception = _TransientError("victim")) -> Dict[str, Any]:
+        calls: List[int] = []
+        rollbacks: List[int] = []
+        sleeps: List[float] = []
+        rng = _RecordingRng()
+
+        def _txn() -> str:
+            calls.append(len(calls))
+            if len(calls) <= failures:
+                raise error
+            return "committed"
+
+        outcome: Dict[str, Any] = {"calls": calls, "rollbacks": rollbacks, "sleeps": sleeps, "rng": rng}
+        try:
+            outcome["result"] = replay_transient(
+                _txn,
+                rollback=lambda: rollbacks.append(len(calls)),
+                is_transient=lambda exc: isinstance(exc, _TransientError),
+                budget=budget,
+                rng=rng,  # pyright: ignore[reportArgumentType]  # duck-typed uniform() recorder
+                sleep=sleeps.append,
+            )
+        except Exception as exc:
+            outcome["raised"] = exc
+        return outcome
+
+    def test_every_replay_is_preceded_by_a_full_jitter_exponential_backoff(self) -> None:
+        # Exhaustive over a small domain: budgets 0..30, 0..budget+2 transient failures.
+        for budget in range(31):
+            for failures in range(budget + 3):
+                with self.subTest(budget=budget, failures=failures):
+                    out = self._run(failures, budget)
+                    replays = min(failures, budget)
+                    self.assertEqual(len(out["calls"]), replays + 1)
+                    self.assertEqual(len(out["rollbacks"]), min(failures, budget + 1))
+                    expected_bounds = [(0.0, transient_backoff_ceiling_s(n)) for n in range(1, replays + 1)]
+                    self.assertEqual(out["rng"].bounds, expected_bounds)
+                    self.assertEqual(out["sleeps"], [b for _, b in expected_bounds])
+                    if failures <= budget:
+                        self.assertEqual(out["result"], ("committed", failures))
+                        self.assertNotIn("raised", out)
+                    else:
+                        raised = out["raised"]
+                        self.assertIsInstance(raised, TransientReplayBudgetExhausted)
+                        self.assertIsInstance(raised.__cause__, _TransientError)
+                        self.assertIn(f"after {budget} replays", str(raised))
+
+    def test_non_transient_error_is_rolled_back_and_propagates_without_replay(self) -> None:
+        error = ValueError("constraint violation")
+        out = self._run(failures=1, budget=5, error=error)
+        self.assertIs(out["raised"], error)
+        self.assertEqual((len(out["calls"]), len(out["rollbacks"]), out["sleeps"]), (1, 1, []))
+
+    def test_backoff_ceiling_doubles_up_to_the_cap(self) -> None:
+        ceilings = [transient_backoff_ceiling_s(n) for n in range(1, 40)]
+        self.assertGreater(ceilings[0], 0.0)
+        for previous, current in zip(ceilings, ceilings[1:]):
+            self.assertEqual(current, min(TRANSIENT_BACKOFF_CAP_S, previous * 2))
+        self.assertEqual(ceilings[-1], TRANSIENT_BACKOFF_CAP_S)
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                transient_backoff_ceiling_s(bad)
+        self.assertIsInstance(self._run(failures=0, budget=-1)["raised"], ValueError)
+
+    def test_replay_budget_spans_seconds_of_backoff(self) -> None:
+        # The rationale for TRANSIENT_RETRIES: its expected total backoff
+        # (half the sum of the ceilings) outlasts the competing writer streams
+        # of these tests (tens of short transactions), so exhausting it is a
+        # liveness failure, not a run of lost deadlock coin flips.
+        expected_total = sum(transient_backoff_ceiling_s(n) for n in range(1, TRANSIENT_RETRIES + 1)) / 2
+        self.assertGreaterEqual(expected_total, 4.0)
 
 
 class IndependentSessionBackfillTests(unittest.TestCase):
@@ -7739,6 +7843,8 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                     ) -> None:
                         con = self._connect(dsn)
                         rng = random.Random(_seed * 1000 + wid)
+                        # Separate stream: the replay delays must not shift the op stream.
+                        backoff_rng = random.Random(f"backoff-{_seed}-{wid}")
                         try:
                             wcur = con.cursor()
                             wcur.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -7818,26 +7924,24 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
                                             ))
                                         else:
                                             batch.append((f"DELETE FROM {_tc} WHERE id = %s", (rid,)))
-                                committed = False
-                                for _attempt in range(25):
-                                    try:
-                                        for stmt, params in batch:
-                                            wcur.execute(stmt, params)
-                                        con.commit()
-                                        _commits[wid] += 1
-                                        committed = True
-                                        break
-                                    except Exception as exc:
-                                        con.rollback()
-                                        if self._is_retryable_mysql_lock_err(exc):
-                                            _retries[wid] += 1
-                                        else:
-                                            _errors.append(f"w{wid}: {exc!r}")
-                                            break
-                                if not committed and not _errors:
-                                    _errors.append(f"w{wid}: exhausted retry budget on step {_step}")
-                                if _errors:
+                                def _run_batch(_batch: List[tuple[str, tuple[Any, ...]]] = batch) -> None:
+                                    for stmt, params in _batch:
+                                        wcur.execute(stmt, params)
+                                    con.commit()
+
+                                try:
+                                    _, replays = replay_transient(
+                                        _run_batch,
+                                        rollback=con.rollback,
+                                        is_transient=self._is_retryable_mysql_lock_err,
+                                        budget=TRANSIENT_RETRIES,
+                                        rng=backoff_rng,
+                                    )
+                                except Exception as exc:
+                                    _errors.append(f"w{wid} step {_step}: {exc!r}")
                                     break
+                                _commits[wid] += 1
+                                _retries[wid] += replays
                             wcur.close()
                         finally:
                             try:

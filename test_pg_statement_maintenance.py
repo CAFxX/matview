@@ -28,6 +28,7 @@ Every test needs ``POSTGRES_DSN`` and is skipped without it.
 from __future__ import annotations
 
 import os
+import random
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -46,6 +47,7 @@ from test_native_bulk_statements import (
     _wait_for,
     _Worker,
 )
+from test_matview_sync import replay_transient
 
 PG_DSN = os.environ.get("POSTGRES_DSN")
 pytestmark = pytest.mark.skipif(not PG_DSN, reason="needs POSTGRES_DSN (native PostgreSQL)")
@@ -5869,30 +5871,29 @@ def test_pg_nested_user_triggers_and_self_reentrancy(make_env) -> None:
                 cur.execute("SET lock_timeout = '10s'")
                 cur.execute("SET statement_timeout = '20s'")
             c.commit()
+            backoff_rng = random.Random(f"backoff-{wid}-{iso}")
             for step in range(4):
                 row_id = 2000 + wid * 100 + step
                 grp = 1 if (step % 2 == 0) else 2
-                for _attempt in range(12):
-                    try:
-                        with c.cursor() as cur:
-                            cur.execute(f"SET TRANSACTION ISOLATION LEVEL {iso}")
-                            if step == 0 and _attempt == 0:
-                                barrier.wait(timeout=10)
-                            cur.execute(
-                                "INSERT INTO nt_src (id, parent_id, g, v, w) VALUES (%s, NULL, %s, %s, %s)",
-                                (row_id, grp, 10 + step, wid),
-                            )
-                        c.commit()
-                        break
-                    except psycopg2.Error as exc:
-                        c.rollback()
-                        if exc.pgcode in ("40001", "40P01"):
-                            continue
-                        raise
-                else:
-                    raise AssertionError(
-                        f"worker {wid} ({iso}) exhausted 12 retries on row_id={row_id}"
-                    )
+                if step == 0:
+                    barrier.wait(timeout=10)
+
+                def _insert(_row_id: int = row_id, _grp: int = grp, _step: int = step) -> None:
+                    with c.cursor() as cur:
+                        cur.execute(f"SET TRANSACTION ISOLATION LEVEL {iso}")
+                        cur.execute(
+                            "INSERT INTO nt_src (id, parent_id, g, v, w) VALUES (%s, NULL, %s, %s, %s)",
+                            (_row_id, _grp, 10 + _step, wid),
+                        )
+                    c.commit()
+
+                replay_transient(
+                    _insert,
+                    rollback=c.rollback,
+                    is_transient=lambda exc: getattr(exc, "pgcode", None) in ("40001", "40P01"),
+                    budget=12,
+                    rng=backoff_rng,
+                )
         except BaseException as exc:  # pragma: no cover - surfaced below
             errors.append(exc)
         finally:
