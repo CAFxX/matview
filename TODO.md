@@ -443,6 +443,7 @@ The concurrency cases all matched the live view. The MySQL/MariaDB `TIMESTAMP` d
 ### P1
 
 - [ ] **PostgreSQL views fail registration with `UndefinedColumn`** (also on `master`; fails closed): `SELECT g, MAX(n)::text || s AS c FROM t GROUP BY g, s` and `SELECT g AS k, concat(k2, MAX(s)) AS c FROM (SELECT g, g AS k2, s FROM t) q GROUP BY 1, k2`. Expected: maintained exactly, or refused with a remedy.
+- [ ] **No test fails when the `subquery_depth is None and` rowid guard in `matview/dialects/base.py` is removed** (PR for SQLite implicit rowid; `test_sqlite_implicit_rowid.py`): find a view whose subquery `rowid` is rewritten to the outer row without it, or delete the guard as redundant.
 - [ ] **H16-01 DIVERGENCE, PostgreSQL 19.0 and 15: an untyped literal coerced to `timestamptz` outside a comparison is parsed in the writer's `TimeZone`.**
   - Repro: `CREATE TABLE t (id int PRIMARY KEY, ts timestamptz)`. Register in a session with `TimeZone=UTC`. Then a writer with `TimeZone=Europe/Berlin` runs `INSERT INTO t VALUES (1, '2026-03-29 00:30+00')`, and a reader with `TimeZone=UTC` compares:
     - `SELECT id, date_bin('1 day', ts, '2026-01-01') AS d FROM t`: the view shows `2026-03-28 23:00+00` and the live view `2026-03-29 00:00+00`;
