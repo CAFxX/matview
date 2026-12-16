@@ -534,8 +534,8 @@ jobs:
           for engine in $ENGINES; do
             case "$engine" in
               sqlcipher)
-                sudo apt-get update
-                sudo apt-get install -y libsqlcipher-dev sqlcipher
+                . scripts/ci_retry.sh
+                apt_install libsqlcipher-dev sqlcipher
                 uvi sqlcipher3-binary || uvi sqlcipher3 ;;
               libsql) uvi libsql-experimental || uvi libsql ;;
               apsw) uvi apsw ;;
@@ -1208,7 +1208,7 @@ jobs:
           python3 -m pip install "ruff==${RUFF_VERSION}" "yamllint==${YAMLLINT_VERSION}"
           mkdir -p "$RUNNER_TEMP/lint-bin"
           fetch() {  # url sha256 tool
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$3.tar.gz" "$1"
+            curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$3.tar.gz" "$1"
             echo "$2  $RUNNER_TEMP/$3.tar.gz" | sha256sum -c -
             tar -xzf "$RUNNER_TEMP/$3.tar.gz" -C "$RUNNER_TEMP/lint-bin" "$3"
           }

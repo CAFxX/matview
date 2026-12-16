@@ -1,10 +1,12 @@
 """Tests for scripts/ci_retry.sh and for its use by every workflow.
 
-A fake ``docker`` on PATH fails the first N pulls; backoff is zeroed through
-CI_RETRY_DELAYS (the real 5/15/45 s schedule is asserted textually).
+Fake ``docker``, ``sudo`` and ``apt-get`` on PATH; backoff is zeroed through
+CI_RETRY_DELAYS (the real 5/15/45 s schedule is asserted textually). The real
+apt-get, where present, checks which sources the passed options make it read.
 """
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -27,13 +29,56 @@ if [ "$n" -le "$FAKE_FAILS" ]; then
 fi
 """
 
+# Appends each call to $FAKE_DIR/calls and fails the first $FAKE_FAILS calls whose
+# arguments contain $FAKE_FAIL_ON.
+_FAKE_APT_GET = """#!/bin/sh
+echo "$*" >> "$FAKE_DIR/calls"
+case " $* " in *" $FAKE_FAIL_ON "*) ;; *) exit 0 ;; esac
+n=$(cat "$FAKE_DIR/count" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$FAKE_DIR/count"
+[ "$n" -gt "$FAKE_FAILS" ] || exit 100
+"""
+
+
+def fake_bin(directory: str, name: str, script: str) -> None:
+    fake = Path(directory) / name
+    fake.write_text(script)
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+
+
+def apt_install(etc: Path, apt_get: str = _FAKE_APT_GET, **env: str) -> "tuple[int, list[str], str]":
+    """Run `apt_install pkg-a pkg-b` under `sh -e`; return (rc, apt-get calls, output)."""
+    with tempfile.TemporaryDirectory() as d:
+        fake_bin(d, "sudo", '#!/bin/sh\nexec "$@"\n')
+        fake_bin(d, "apt-get", apt_get)
+        full = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "FAKE_DIR": d, "APT_ETC": str(etc),
+                "CI_RETRY_DELAYS": "0 0 0", "FAKE_FAILS": "0", "FAKE_FAIL_ON": "update", **env}
+        r = subprocess.run(["sh", "-ec", f'. "{HELPER}"; apt_install pkg-a pkg-b'], env=full,
+                           capture_output=True, text=True, timeout=60)
+        log = Path(d) / "calls"
+        return r.returncode, log.read_text().splitlines() if log.exists() else [], r.stdout + r.stderr
+
+
+def etc_tree(root: Path, files: "dict[str, str]") -> Path:
+    (root / "sources.list.d").mkdir(parents=True)
+    for name, text in files.items():
+        (root / name).write_text(text)
+    return root
+
+
+def deb822(uri: str) -> str:
+    return f"Types: deb\nURIs: {uri}\nSuites: stable\nComponents: main\n"
+
+
+def one_line(uri: str) -> str:
+    return f"deb {uri} stable main\n"
+
 
 def pull(fails: int, delays: str = "0 0 0") -> "tuple[int, int, str]":
     """Run docker_pull_retry against a docker failing `fails` times; return (rc, calls, stderr)."""
     with tempfile.TemporaryDirectory() as d:
-        fake = Path(d) / "docker"
-        fake.write_text(_FAKE_DOCKER)
-        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        fake_bin(d, "docker", _FAKE_DOCKER)
         env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", FAKE_DIR=d, FAKE_FAILS=str(fails),
                    CI_RETRY_DELAYS=delays)
         r = subprocess.run(["sh", "-ec", f'. "{HELPER}"; docker_pull_retry img:1'], env=env,
@@ -64,26 +109,88 @@ class HelperTest(unittest.TestCase):
         self.assertIn('CI_RETRY_DELAYS-"5 15 45"', HELPER.read_text())
 
 
-def pull_site_problems(workflow: dict) -> "tuple[int, list[str]]":
-    """Return (call sites, problems) for one parsed workflow.
+class AptInstallTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
 
-    A call site is a docker_pull_retry call in a `run:` step. It must source the
-    helper in the same step, and an actions/checkout step must precede it in the
-    same job: scripts/ci_retry.sh only exists once the repository is
-    checked out. Raw `docker pull` lines are problems too.
+    def test_update_then_install_read_only_the_ubuntu_list(self) -> None:
+        for layout in ({"sources.list.d/ubuntu.sources": "", "sources.list": ""}, {"sources.list": ""}):
+            with self.subTest(layout=sorted(layout)):
+                etc = etc_tree(self.tmp / str(len(layout)), layout)
+                used = etc / next(iter(layout))
+                only = f"-o Dir::Etc::SourceList={used} -o Dir::Etc::SourceParts=-"
+                self.assertEqual(apt_install(etc)[:2], (0, [f"{only} update", f"{only} install -y pkg-a pkg-b"]))
+
+    def test_retries_update_and_install_together_and_is_bounded(self) -> None:
+        etc = etc_tree(self.tmp / "etc", {"sources.list": ""})
+        for fail_on, per_try in (("update", ["update"]), ("install", ["update", "install"])):
+            for fails, rc, tries in ((1, 0, 2), (3, 0, 4), (99, 1, 4)):
+                with self.subTest(fail_on=fail_on, fails=fails):
+                    got, calls, out = apt_install(etc, FAKE_FAIL_ON=fail_on, FAKE_FAILS=str(fails))
+                    verbs = [next(w for w in c.split() if w in ("update", "install")) for c in calls]
+                    want = per_try * tries + (["install"] if rc == 0 and fail_on == "update" else [])
+                    self.assertEqual((got, verbs), (rc, want), out)
+
+    def test_fails_fast_without_an_ubuntu_list(self) -> None:
+        rc, calls, out = apt_install(etc_tree(self.tmp / "etc", {}))
+        self.assertEqual((rc, calls), (1, []))
+        self.assertIn("no Ubuntu source list", out)
+
+    @unittest.skipUnless(shutil.which("apt-get"), "needs apt-get")
+    def test_real_apt_ignores_third_party_sources_of_both_formats(self) -> None:
+        real = shutil.which("apt-get")
+        for main, ubuntu in (("sources.list.d/ubuntu.sources", deb822), ("sources.list", one_line)):
+            with self.subTest(main=main):
+                root = self.tmp / ubuntu.__name__
+                etc = etc_tree(root / "etc", {
+                    main: ubuntu("http://ubuntu.invalid/ubuntu"),
+                    "sources.list.d/microsoft-prod.list": one_line("http://third-party-list.invalid/x"),
+                    "sources.list.d/azure.sources": deb822("http://third-party-deb822.invalid/x"),
+                })
+                conf = root / "apt.conf"
+                conf.write_text(f'Dir::Etc "{etc}/";\nDir::State "{root}/state/";\nDir::Cache "{root}/cache/";\n')
+                # Control: without the helper's options apt reads all three.
+                control = subprocess.run([str(real), "update", "--print-uris"], capture_output=True, text=True,
+                                         env={**os.environ, "APT_CONFIG": str(conf)}, check=True, timeout=60).stdout
+                for host in ("ubuntu.invalid", "third-party-list.invalid", "third-party-deb822.invalid"):
+                    self.assertIn(host, control)
+                printing = f'#!/bin/sh\ncase " $* " in *" update "*) exec {real} "$@" --print-uris ;; esac\n'
+                rc, _, out = apt_install(etc, printing, APT_CONFIG=str(conf))
+                self.assertEqual(rc, 0, out)
+                self.assertIn("ubuntu.invalid", out)
+                self.assertNotIn("third-party", out)
+
+
+# Helper function -> the raw command that bypasses it.
+_HELPERS = {"docker_pull_retry": r"docker\s+pull", "apt_install": r"(apt-get|apt|apt-key|add-apt-repository)"}
+
+
+def helper_site_problems(workflow: dict) -> "tuple[dict[str, int], list[str]]":
+    """Return (call sites per helper, problems) for one parsed workflow.
+
+    A call site is a helper call in a `run:` step. It must source
+    scripts/ci_retry.sh in the same step, and an actions/checkout step must
+    precede it in the same job: the file only exists once the repository is
+    checked out. Raw `docker pull` and apt command lines are problems too.
     """
-    sites, problems = 0, []
+    sites, problems = dict.fromkeys(_HELPERS, 0), []
     for job_id, job in workflow["jobs"].items():
         checked_out = False
         for step in job.get("steps", []):
             checked_out = checked_out or str(step.get("uses", "")).startswith("actions/checkout@")
             lines = [ln.strip() for ln in str(step.get("run", "")).splitlines()]
             where = f"{job_id}: step {step.get('name', '?')!r}"
-            if any(re.match(r"docker\s+pull\b", ln) for ln in lines):
-                problems.append(f"{where}: raw docker pull")
-            if not any(ln.startswith("docker_pull_retry ") for ln in lines):
+            calls = 0
+            for helper, raw in _HELPERS.items():
+                if any(re.search(rf"(^|[;&|]\s*)(sudo\s+)?{raw}(\s|$)", ln) for ln in lines):
+                    problems.append(f"{where}: raw command instead of {helper}")
+                n = sum(ln.startswith(f"{helper} ") for ln in lines)
+                sites[helper] += n
+                calls += n
+            if not calls:
                 continue
-            sites += sum(ln.startswith("docker_pull_retry ") for ln in lines)
             if ". scripts/ci_retry.sh" not in lines:
                 problems.append(f"{where}: helper not sourced")
             if not checked_out:
@@ -92,28 +199,32 @@ def pull_site_problems(workflow: dict) -> "tuple[int, list[str]]":
 
 
 class WorkflowsTest(unittest.TestCase):
-    def test_every_pull_goes_through_the_helper_after_checkout(self) -> None:
-        total = 0
+    def test_every_pull_and_apt_install_goes_through_the_helper_after_checkout(self) -> None:
+        total = dict.fromkeys(_HELPERS, 0)
         for wf in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
-            sites, problems = pull_site_problems(yaml.safe_load(wf.read_text()))
+            sites, problems = helper_site_problems(yaml.safe_load(wf.read_text()))
             self.assertEqual(problems, [], wf.name)
-            total += sites
-        self.assertGreaterEqual(total, 8)
+            total = {helper: total[helper] + n for helper, n in sites.items()}
+        self.assertGreaterEqual(total["docker_pull_retry"], 8)
+        self.assertGreaterEqual(total["apt_install"], 1)
 
     def test_checker_rejects_bad_call_sites(self) -> None:
-        pull = {"name": "pull", "run": '. scripts/ci_retry.sh\ndocker_pull_retry "$IMG"\n'}
         checkout = {"uses": "actions/checkout@v4"}
 
         def wf(*steps: dict) -> dict:
             return {"jobs": {"j": {"steps": list(steps)}}}
 
-        self.assertEqual(pull_site_problems(wf(checkout, pull)), (1, []))
-        self.assertIn("before actions/checkout", pull_site_problems(wf(pull, checkout))[1][0])
-        self.assertIn("not sourced", pull_site_problems(wf(checkout, {"run": "docker_pull_retry x"}))[1][0])
-        self.assertIn("raw docker pull", pull_site_problems(wf(checkout, {"run": "docker pull x"}))[1][0])
-        # a checkout in another job does not count
-        other = {"jobs": {"a": {"steps": [checkout]}, "b": {"steps": [pull]}}}
-        self.assertEqual(len(pull_site_problems(other)[1]), 1)
+        for call, raws in (("docker_pull_retry img", ["docker pull x"]),
+                           ("apt_install pkg", ["sudo apt-get update", "true && sudo apt install -y x"])):
+            step = {"run": f". scripts/ci_retry.sh\n{call}\n"}
+            self.assertEqual(helper_site_problems(wf(checkout, step))[1], [])
+            self.assertIn("before actions/checkout", helper_site_problems(wf(step, checkout))[1][0])
+            self.assertIn("not sourced", helper_site_problems(wf(checkout, {"run": call}))[1][0])
+            for raw in raws:
+                self.assertIn("raw command", helper_site_problems(wf(checkout, {"run": raw}))[1][0])
+            # a checkout in another job does not count
+            other = {"jobs": {"a": {"steps": [checkout]}, "b": {"steps": [step]}}}
+            self.assertEqual(len(helper_site_problems(other)[1]), 1)
 
 
 if __name__ == "__main__":
