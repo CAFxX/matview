@@ -316,7 +316,7 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
                             _FormatCheck(
                                 node_sql=node.sql(dialect="postgres"),
                                 enclosing_select=sel,
-                                        kind="text_fn",
+                                kind="text_fn",
                                 target_expr=None,
                                 arg_exprs=(raw_args[0],),
                             )
