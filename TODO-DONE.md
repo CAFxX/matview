@@ -86,6 +86,7 @@ Completed items moved out of [TODO.md](TODO.md), under the headings they had the
 - [x] **P0: SQLite clock and time-zone reads through values**: refused as `NONDETERMINISTIC_EXPR` however the time value is spelled (concatenation, `VALUES`, derived tables, CTEs, folded constants); a time value or modifier read from data not provably free of the keywords (not a STRICT `INTEGER`/`REAL` column) is the per-code opt-in `SQLITE_DATA_DEPENDENT_CLOCK`, with the remedy `date(c || ' ')`.
 - [x] **P0: algebraic strategies missed subqueries** in `UNION ALL` arm select items, `JOIN .. ON` and the `HAVING` of join aggregates (writes to the subquery's tables went unseen): those shapes use another strategy.
 - [x] **Group-scoped delta failed registration with a raw `no such column: col_1`** for an unaliased expression: its source query now names it.
+- [x] **PostgreSQL `1_000` numeric literals** (PR 438): underscore-separated decimal, exponent and octal literals are refused with the underscore-free form as the remedy; `0x1_F` and `0b10_10` stay accepted (`TestPgNumericUnderscoreLiterals`).
 
 ### P1
 
