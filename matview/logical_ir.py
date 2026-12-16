@@ -328,6 +328,10 @@ class ViewSpec:
     # are not the engine's tables, None when they are: the view is then
     # maintained by full refresh, with triggers on ``engine_tables``.
     dependency_mismatch: Optional[str] = None
+    # PostgreSQL: the schemas generated functions search between pg_catalog and
+    # pg_temp (matview.binding BoundView.code_search_path); empty offline, where
+    # the functions record the applying session's path instead.
+    code_search_path: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -335,7 +339,7 @@ class ViewSpec:
             "user_indexes", "additional_views", "referenced_plain_views",
             "native_aggregates", "native_scalar_types", "native_result_types",
             "unclassified_functions", "catalog_set_returning", "nondeterministic_calls", "engine_tables",
-            "engine_read_columns",
+            "engine_read_columns", "code_search_path",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 

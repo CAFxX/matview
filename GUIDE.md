@@ -1022,24 +1022,62 @@ drivers](docs/internal-api.md#transactions-and-drivers).
 Triggers run in the writer's session, so that session must not decide which
 tables they use.
 
-- **PostgreSQL.** Every maintenance function records `SET search_path` as the
-  registering connection's effective schemas (`"$user"` already expanded) with
-  `pg_temp` listed last, and trigger bodies read the tables the view reads
-  schema-qualified, with the schema each resolved in at registration (only
-  those tables, found in the view's parsed query). A writer's temporary
-  tables, own schema or `search_path`, and a table created later in an earlier
-  schema of the path, therefore cannot replace a source table or a matview
-  object. Lifecycle operations run under the same setting and restore the
-  connection's own afterwards (if that fails, the operation raises, or warns
-  when it already failed, naming the `SET search_path` to run);
-  `apply_schema_ddl()` runs your DDL under your own `search_path` (a
-  `search_path` the DDL itself sets does not outlive it). A script
-  printed by the CLI sets and restores it too (apply the whole script in one
-  session). `--check-drift` reports a function whose
-  setting contains `"$user"` or does not end in `pg_temp` as
-  `"triggers_modified"`. Whoever can create tables or functions in a schema of
-  that setting is trusted: register from a connection whose `search_path` lists
-  only schemas you trust.
+- **PostgreSQL.** Every maintenance function records `SET search_path` as
+  `pg_catalog`, the registering connection's effective schemas (`"$user"`
+  already expanded) that no other role can create objects in, and `pg_temp`
+  last, and trigger bodies read the tables the view reads schema-qualified,
+  with the schema each resolved in at registration (only those tables, found
+  in the view's parsed query). A writer's temporary tables, own schema or
+  `search_path`, and a table created later in an earlier schema of the path,
+  therefore cannot replace a source table or a matview object. A role that can
+  create objects in a schema of the path could still plant a function or
+  operator whose argument types match a call exactly (`lower(varchar)` beside
+  the catalog's `lower(text)`, `=(integer, bigint)`), which the server calls
+  instead of the catalog's; the live view keeps the objects it resolved at
+  creation. So a schema that other roles can create objects in (a login role
+  that is not a superuser and is a member of a role holding `CREATE` on it, of
+  its owner, or of `PUBLIC`: members count whether or not they inherit the
+  privilege, they can `SET ROLE`; the database owner of `public` on PostgreSQL
+  15+ through `pg_database_owner`) is left out of the function path, and
+  registration is refused when the schema is one the maintenance code needs:
+  the schema it creates its tables and functions in (the first schema of the
+  registering `search_path`), one that holds a function, operator, type or
+  collation the view resolves by name (extensions included; on the path or
+  not), one that a called function pins in its own `search_path`, or a column
+  type of a table it reads; and any schema of the path when the view calls a
+  function whose body resolves names through its caller's path (a SQL or PL
+  function, or the support function of an aggregate, with no `SET search_path`
+  of its own). The refusal lists alternatives, each with its cost, any one of
+  which ends it: `REVOKE CREATE ON SCHEMA ... FROM ...` (the revoked role, or
+  every role for `PUBLIC`, can no longer create there: other applications of
+  the database may rely on it); `ALTER SCHEMA ... OWNER TO` the registering
+  role (the owner can grant itself `CREATE` again, so it is replaced, not
+  revoked; for `public` on PostgreSQL 15+ the database owner loses the
+  schema); and, for a body that uses its caller's path, `ALTER FUNCTION ...
+  SET search_path = ...` limited to schemas nobody else can create in (the
+  function, for the view and for maintenance alike, then finds names only
+  there). Superusers, the registering role (also as `SET ROLE` target) and the
+  roles that are members of it are trusted: a member can do what the
+  registering role can. Default installs: on PostgreSQL 15 and later `public`
+  can be created in by the database owner only, so registering as the database
+  owner, or as a role granted `CREATE` in a database a superuser owns, is not
+  refused; a database owned by another non-superuser role refuses `public`, and
+  so does every schema of an older cluster that still grants `CREATE` to
+  `PUBLIC`. The check is made at registration (a later `GRANT CREATE` is not
+  noticed). Lifecycle operations (registration and its initial population,
+  incremental backfill, repair, refresh) run under the registering session's
+  path without the schemas that others can create in (the schema they create
+  objects in stays) and restore the connection's own path afterwards (if that
+  fails, the operation raises, or warns when it already failed, naming the
+  `SET search_path` to run); the names a view is read with, and the catalog
+  lookups that classify its function calls, still use the connection's own
+  path. `apply_schema_ddl()` runs your DDL under your own `search_path` (a
+  `search_path` the DDL itself sets does not outlive it). A script printed by
+  the CLI sets and restores it too (apply the whole script in one session); a
+  plan compiled with no connection records the path of the session that
+  applies it (`SET search_path FROM CURRENT`) and has no such protection.
+  `--check-drift` reports a function whose setting contains `"$user"` or does
+  not end in `pg_temp` as `"triggers_modified"`.
 - **MySQL and MariaDB.** A session's `TEMPORARY` table replaces a base table of
   the same name in the triggers that session fires, even when
   database-qualified. Every maintenance trigger therefore first checks the

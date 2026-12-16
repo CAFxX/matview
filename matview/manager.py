@@ -818,10 +818,24 @@ class MaterializedViewManager:
             row = cur.fetchone()
             if not row or not isinstance(row[1], (list, tuple)):
                 return None
-            pinned = pg_pinned_search_path([str(s) for s in row[1]])
+            schemas = [str(s) for s in row[1]]
+            # Population, backfill, repair and every other statement of the operation run with the
+            # schemas nobody else can create objects in, like the maintenance functions do: a function
+            # planted in a creatable schema of the caller's path would otherwise fill the stored view.
+            # The schema the objects are created in stays (registration refuses it while it is creatable).
+            searched = [s for s in schemas if s != "pg_catalog"]
+            # (An emulation over another engine has no roles to ask.)
+            creatable = frozenset() if self._emulated_server else binding.postgres_creatable_schemas(self.conn, schemas)
+            if searched and searched[0] not in creatable:
+                schemas = [s for s in schemas if s not in creatable]
+            pinned = pg_pinned_search_path(schemas)
             if pinned is None:
                 return None
             self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (pinned,))
+            if not self._emulated_server:
+                self._execute_param(
+                    cur, bound_sql("SELECT pg_catalog.set_config('matview.caller_search_path', ", Slot.NEXT, ", false)"), (str(row[0]),)
+                )
         self._pg_pinned_search_path = pinned
         return str(row[0])
 
@@ -837,6 +851,8 @@ class MaterializedViewManager:
                     self._rollback()  # a failed commit left it open
                 with self._cursor() as cur:
                     self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (value,))
+                    if not self._emulated_server:
+                        cur.execute("SELECT pg_catalog.set_config('matview.caller_search_path', '', false)")
                 self._commit()
                 return
             except Exception as exc:  # A cancelled statement, a broken connection.
@@ -6202,6 +6218,7 @@ def _with_bound_view(
         spec,
         engine_tables=tuple(sorted((s, n, relations.get((s, n), "table")) for s, n in bound.base_tables)),
         engine_read_columns=None if read is None else tuple(sorted(read)),
+        code_search_path=bound.code_search_path,
     )
     if engine == EngineSubdialect.SQLITE:
         return spec  # typed by the Python model (TODO.md, M2 remainder)
@@ -6426,6 +6443,7 @@ def generate_materialized_view(
             engine_tables=view_sql_or_spec.engine_tables,
             engine_read_columns=view_sql_or_spec.engine_read_columns,
             dependency_mismatch=view_sql_or_spec.dependency_mismatch,
+            code_search_path=view_sql_or_spec.code_search_path,
         )
 
     live = bind_session is not None and (eff_dialect == Dialect.SQLITE) == (

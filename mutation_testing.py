@@ -2015,6 +2015,116 @@ MUTANTS = (
         target_test="test_binding.PostgresRowSecurityBindTests.test_a_table_without_row_security_binds",
     ),
     Mutant(
+        name="postgres-creatable-schema-check-dropped",
+        source_path="matview/binding/_postgres.py",
+        original='    refused = [s for s in needed if s in creators]',
+        replacement='    refused: List[str] = []',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause"
+        ),
+    ),
+    Mutant(
+        name="postgres-public-create-grant-not-counted",
+        source_path="matview/binding/_postgres.py",
+        original='        if public or who:\n',
+        replacement='        if who:\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause"
+        ),
+    ),
+    Mutant(
+        name="postgres-creatable-schema-kept-in-function-path",
+        source_path="matview/binding/_postgres.py",
+        original='    return tuple(s for s in effective if s not in creators)',
+        replacement='    return tuple(effective)',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_creatable_schema_nothing_needs_is_left_out"
+        ),
+    ),
+    Mutant(
+        name="postgres-named-objects-do-not-need-their-schema",
+        source_path="matview/binding/_postgres.py",
+        original='        if schema != "pg_catalog":\n            needed.setdefault(schema, []).append(',
+        replacement='        if False:\n            needed.setdefault(schema, []).append(',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_creatable_schema_that_holds_something_the_view_resolved_by_name_refuses_it"
+        ),
+    ),
+    Mutant(
+        name="postgres-named-object-off-the-path-needs-no-check",
+        source_path="matview/binding/_postgres.py",
+        original='        if schema != "pg_catalog":\n            needed.setdefault(schema, []).append(',
+        replacement='        if schema in searched:\n            needed.setdefault(schema, []).append(',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_schema_outside_the_path_that_holds_something_the_view_names_is_checked_too"
+        ),
+    ),
+    Mutant(
+        name="postgres-unpinned-function-body-needs-no-schema",
+        source_path="matview/binding/_postgres.py",
+        original='    for signature in deps.unpinned_functions:\n        for schema in searched:',
+        replacement='    for signature in ():\n        for schema in searched:',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_function_whose_body_uses_the_callers_path_is_refused_when_a_schema_would_be_left_out"
+        ),
+    ),
+    Mutant(
+        name="postgres-function-pinned-path-needs-no-trusted-schema",
+        source_path="matview/binding/_postgres.py",
+        original='    for what, setting in deps.pinned_paths:\n',
+        replacement='    for what, setting in ():\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_function_that_pins_a_path_with_a_creatable_schema_is_refused_whatever_the_sessions_path"
+        ),
+    ),
+    Mutant(
+        name="postgres-function-remedy-keeps-the-creatable-schema",
+        source_path="matview/binding/_postgres.py",
+        original='                [s for s in searched if s not in creators],\n',
+        replacement='                list(searched),\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_function_whose_body_uses_the_callers_path_is_refused_when_a_schema_would_be_left_out"
+        ),
+    ),
+    Mutant(
+        name="postgres-schema-owner-revoked-instead-of-replaced",
+        source_path="matview/binding/_postgres.py",
+        original='            elif c.owner:\n',
+        replacement='            elif False:\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause"
+        ),
+    ),
+    Mutant(
+        name="postgres-function-path-without-pg-catalog-first",
+        source_path="matview/name_binding.py",
+        original='    return ", ".join([*([] if "pg_catalog" in schemas else ["pg_catalog"]), *quoted, "pg_temp"])',
+        replacement='    return ", ".join([*quoted, "pg_temp"])',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_generated_functions_record_the_path_and_an_offline_plan_the_applying_sessions"
+        ),
+    ),
+    Mutant(
+        name="postgres-functions-keep-the-applying-sessions-path",
+        source_path="matview/dialects/pg_statement.py",
+        original='        if not self.view.code_search_path:\n            return "SET search_path FROM CURRENT"',
+        replacement='        if True:\n            return "SET search_path FROM CURRENT"',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_generated_functions_record_the_path_and_an_offline_plan_the_applying_sessions"
+        ),
+    ),
+    Mutant(
         name="sqlite-determinism-flag-ignored",
         source_path="matview/native_functions.py",
         original='        if any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):',

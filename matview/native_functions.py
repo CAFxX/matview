@@ -164,6 +164,16 @@ def _rows(conn: Any, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ..
             pass
 
 
+# The setting the connection had before the lifecycle operation pinned its own path
+# (``MaterializedViewManager._pg_pin_search_path``); empty outside one. Returns the
+# path in force before it is switched.
+_CALLER_PATH_SQL = (
+    "SELECT pg_catalog.current_setting('search_path'), pg_catalog.set_config('search_path', "
+    "COALESCE(NULLIF(pg_catalog.current_setting('matview.caller_search_path', true), ''), "
+    "pg_catalog.current_setting('search_path')), true)"
+)
+
+
 def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, ...]]:
     """Read ``pg_catalog.pg_proc`` for ``names``; refuse the view if that read fails.
 
@@ -179,8 +189,13 @@ def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, 
     use_savepoint = not bool(getattr(conn, "autocommit", False))
     cur = conn.cursor()
     try:
+        prior_path: Optional[str] = None
         if use_savepoint:
             cur.execute(f"SAVEPOINT {savepoint}")
+            # The names in the view are the caller's: a lifecycle operation that runs its own
+            # statements with a narrower search_path reads the catalog with the caller's.
+            cur.execute(_CALLER_PATH_SQL)
+            prior_path = str(cur.fetchone()[0])
         try:
             cur.execute(sql, (list(names),))
             rows = [tuple(r) for r in cur.fetchall()]
@@ -195,6 +210,7 @@ def _pg_proc_rows(conn: Any, sql: str, names: Sequence[str]) -> List[Tuple[Any, 
                 f"Grant SELECT on pg_catalog.pg_proc to this role and register again."
             ) from exc
         if use_savepoint:
+            cur.execute("SELECT pg_catalog.set_config('search_path', %s, true)", (prior_path,))
             cur.execute(f"RELEASE SAVEPOINT {savepoint}")
         return rows
     finally:

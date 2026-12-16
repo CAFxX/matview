@@ -1689,20 +1689,52 @@ class TupleOnlyParametersTests(unittest.TestCase):
 
 class _ScriptedPostgresCursor:
     """A PostgreSQL catalog that answers the binder's reads from a script: the
-    one dependency row it is built with (the shape of ``_DEPS_SQL``)."""
+    dependency rows it is built with (the shape of ``_DEPS_SQL``), the session's
+    effective schemas, the (schema, object) pairs the definition resolved by
+    name or stores in its columns' types, and who can create in which schema."""
 
-    def __init__(self, dependency_rows: List[Tuple[Any, ...]]) -> None:
+    def __init__(
+        self,
+        dependency_rows: List[Tuple[Any, ...]],
+        effective: Sequence[str] = ("public",),
+        named: Sequence[Tuple[Any, ...]] = (),
+        column_types: Sequence[Tuple[str, str]] = (),
+        creators: Optional[Dict[str, List[Tuple[Any, ...]]]] = None,
+        pins: Optional[Dict[str, List[str]]] = None,
+    ) -> None:
         self.dependency_rows = dependency_rows
+        self.effective = list(effective)
+        self.named = list(named)
+        self.column_types = list(column_types)
+        # schema -> [(holder role or PUBLIC, holder is the owner, holder is PUBLIC, login roles that are members)]
+        self.creators = creators or {}
+        # search_path setting a function pins -> the schemas the server reads from it
+        self.pins = pins or {}
         self.rows: List[Tuple[Any, ...]] = []
 
     def execute(self, sql: str, params: Any = ()) -> None:
         self.rows = []
         if sql.startswith("SELECT version()"):
             self.rows = [("PostgreSQL 18", "db", "1", "18.7", "owner", False)]
+        elif sql.startswith("SELECT current_setting('search_path')"):
+            self.rows = [("app",)]
+        elif sql.startswith("SELECT set_config('search_path', %s, true), current_schemas"):
+            self.rows = [("app", self.pins.get(params[0], []))]
+        elif "current_schemas(false)" in sql:
+            self.rows = [(self.effective,)]
+        elif sql.startswith("SELECT current_user"):
+            self.rows = [("registrar",)]
         elif "regclass::oid" in sql:
             self.rows = [(1,)]
         elif sql.startswith("WITH RECURSIVE d("):
             self.rows = [("k", "integer", None, False)]
+        elif sql.startswith("WITH RECURSIVE ty("):
+            self.rows = self.column_types
+        elif "WHERE n.nspname = ANY(%s)" in sql:
+            self.rows = [(s, public, owner, holder, who)
+                         for s in params[0] for holder, owner, public, who in self.creators.get(s, [])]
+        elif "CROSS JOIN LATERAL" in sql and "pg_rewrite" in sql:
+            self.rows = [(nsp, what, *(rest + [None, None])[:2]) for nsp, what, *rest in map(list, self.named)]
         elif "FROM pg_depend d" in sql:
             self.rows = self.dependency_rows
         elif "pg_get_viewdef" in sql:
@@ -1718,14 +1750,142 @@ class _ScriptedPostgresCursor:
 class _ScriptedPostgres:
     autocommit = True
 
-    def __init__(self, dependency_rows: List[Tuple[Any, ...]]) -> None:
-        self._cursor = _ScriptedPostgresCursor(dependency_rows)
+    def __init__(self, dependency_rows: List[Tuple[Any, ...]], **catalog: Any) -> None:
+        self._cursor = _ScriptedPostgresCursor(dependency_rows, **catalog)
 
     def cursor(self) -> _ScriptedPostgresCursor:
         return self._cursor
 
     def rollback(self) -> None:
         pass
+
+
+class PostgresCodeSearchPathTests(unittest.TestCase):
+    """The schemas generated functions search: the registering session's schemas
+    that no other role can create objects in. A schema others can create in is
+    left out when nothing the view needs lives there and refuses the view when
+    something does (the schema the maintenance objects are created in, a
+    function, operator, type or collation resolved by name, a column type), with
+    the statements that remove the cause. The native outcome (the stored view
+    equal to the live view after an attacker planted an exact-match function or
+    operator) is test_pg_search_path_hijack.py."""
+
+    @staticmethod
+    def _bind(**catalog: Any) -> Any:
+        from matview.binding import _postgres
+
+        dependency = (True, 7, 0, "app", "t", "r", None, None, None, None, None, False, False, False)
+        session = RegistrationSession(
+            engine="postgres", server_version="18.7", identity=("PostgreSQL 18", "db", "1"), settings=(),
+            default_schema="app", temp_relations=frozenset(),
+        )
+        return _postgres.bind(cast(Any, _ScriptedPostgres([dependency], **catalog)), session, "SELECT k FROM t")
+
+    def _refused(self, **catalog: Any) -> CannotBind:
+        bound = self._bind(**catalog)
+        self.assertIsInstance(bound, CannotBind, bound)
+        refused = cast(CannotBind, bound)
+        self.assertEqual(refused.reason, BindFailure.CREATABLE_SCHEMA)
+        return refused
+
+    def test_schemas_nobody_else_can_create_in_make_the_path_in_the_sessions_order(self) -> None:
+        bound = self._bind(effective=("app", "ext", "public"))
+        self.assertIsInstance(bound, BoundView, bound)
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app", "ext", "public"))
+
+    def test_a_creatable_schema_nothing_needs_is_left_out(self) -> None:
+        creatable = {"shared": [("PUBLIC", False, True, [])]}
+        bound = self._bind(effective=("app", "shared"), creators=creatable)
+        self.assertIsInstance(bound, BoundView, bound)
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app",))
+        # A group nobody but the registrant's own roles can log in through creates nothing.
+        bound = self._bind(effective=("app", "shared"), creators={"shared": [("team", False, False, [])]})
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app", "shared"))
+
+    def test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause(self) -> None:
+        refused = self._refused(effective=("app", "public"),
+                                creators={"app": [("mallory", False, False, ["eve", "mallory"])]})
+        self.assertIn('"eve", "mallory" can create objects in "app"', refused.detail)
+        self.assertIn('REVOKE CREATE ON SCHEMA "app" FROM "mallory"', refused.detail)
+        self.assertIn("lower(varchar)", refused.detail)
+        self.assertIn("one of the alternatives named above", refused.remedy)
+        public = self._refused(effective=("app",), creators={"app": [("PUBLIC", False, True, [])]})
+        self.assertIn('every role (PUBLIC) can create objects in "app"', public.detail)
+        self.assertIn('REVOKE CREATE ON SCHEMA "app" FROM PUBLIC', public.detail)
+        # The owner can grant itself CREATE again, so the owner is handed over, not revoked: the
+        # database owner through pg_database_owner too.
+        for holder in ("mallory", "pg_database_owner"):
+            with self.subTest(owner=holder):
+                owned = self._refused(effective=("app",), creators={"app": [(holder, True, False, ["mallory"])]})
+                self.assertIn('ALTER SCHEMA "app" OWNER TO "registrar"', owned.detail)
+                self.assertNotIn("REVOKE", owned.detail)
+
+    def test_a_creatable_schema_that_holds_something_the_view_resolved_by_name_refuses_it(self) -> None:
+        creatable = {"ext": [("mallory", False, False, ["mallory"])]}
+        for what, kwargs in (
+            ("function shout", {"named": [("ext", "function shout")]}),
+            ("operator =", {"named": [("ext", "operator =")]}),
+            ("type mood", {"column_types": [("ext", "type mood")]}),
+        ):
+            with self.subTest(what=what):
+                refused = self._refused(effective=("app", "ext"), creators=creatable, **kwargs)
+                self.assertIn(f"the view uses {what}", refused.detail)
+                self.assertIn('REVOKE CREATE ON SCHEMA "ext" FROM "mallory"', refused.detail)
+        # The same schema, trusted, serves the view.
+        bound = self._bind(effective=("app", "ext"), named=[("ext", "function shout")])
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app", "ext"))
+
+    def test_a_schema_outside_the_path_that_holds_something_the_view_names_is_checked_too(self) -> None:
+        creatable = {"ext": [("mallory", False, False, ["mallory"])]}
+        refused = self._refused(effective=("app",), creators=creatable, named=[("ext", "function f")])
+        self.assertIn("the view uses function f", refused.detail)
+        self.assertIn('REVOKE CREATE ON SCHEMA "ext" FROM "mallory"', refused.detail)
+        bound = self._bind(effective=("app",), named=[("ext", "function f")])
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app",))
+
+    def test_a_function_that_pins_a_path_with_a_creatable_schema_is_refused_whatever_the_sessions_path(self) -> None:
+        creatable = {"shared": [("mallory", False, False, ["mallory"])]}
+        named = [("app", "function f", None, "app, shared")]
+        refused = self._refused(effective=("app",), creators=creatable, named=named, pins={"app, shared": ["app", "shared"]})
+        self.assertIn("which runs with search_path app, shared", refused.detail)
+        self.assertIn('REVOKE CREATE ON SCHEMA "shared" FROM "mallory"', refused.detail)
+        bound = self._bind(effective=("app",), named=named, pins={"app, shared": ["app", "shared"]})
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app",))
+        self.assertNotIn("ALTER FUNCTION", refused.detail)
+
+    def test_an_explicit_pg_catalog_keeps_its_place_in_the_path(self) -> None:
+        bound = self._bind(effective=("app", "pg_catalog", "ext"))
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app", "pg_catalog", "ext"))
+
+    def test_a_function_whose_body_uses_the_callers_path_is_refused_when_a_schema_would_be_left_out(self) -> None:
+        creatable = {"shared": [("mallory", False, False, ["mallory"])]}
+        signature = 'app.f(integer)'
+        refused = self._refused(effective=("app", "shared"), creators=creatable,
+                                named=[("app", "function f", signature)])
+        self.assertIn(f"the view calls {signature}, whose body resolves names through the search_path", refused.detail)
+        self.assertIn(f'ALTER FUNCTION {signature} SET search_path = "app"', refused.detail)
+        self.assertNotIn('"shared"', refused.detail.split("ALTER FUNCTION")[1])  # only schemas nobody else can create in
+        # With no schema of its own that a trusted path could serve, there is no such alternative.
+        only = self._refused(effective=("shared",), creators=creatable, named=[("shared", "function f", signature)])
+        self.assertNotIn("ALTER FUNCTION", only.detail)
+        # Nothing left out, nothing to resolve differently.
+        bound = self._bind(effective=("app", "shared"), named=[("app", "function f", signature)])
+        self.assertEqual(cast(BoundView, bound).code_search_path, ("app", "shared"))
+
+    def test_generated_functions_record_the_path_and_an_offline_plan_the_applying_sessions(self) -> None:
+        from types import SimpleNamespace
+
+        from matview.dialects.pg_statement import PgStatementMaintenanceMixin
+
+        def clause(path: Tuple[str, ...]) -> str:
+            return PgStatementMaintenanceMixin._pg_search_path_clause(
+                cast(Any, SimpleNamespace(view=SimpleNamespace(code_search_path=path)))
+            )
+
+        self.assertEqual(clause(("app", "My S", 'q"t', "order")),
+                         'SET search_path = pg_catalog, "app", "My S", "q""t", "order", pg_temp')
+        self.assertEqual(clause(("app", "pg_catalog")), 'SET search_path = "app", "pg_catalog", pg_temp')
+        self.assertEqual(clause(()), "SET search_path FROM CURRENT")
 
 
 class PostgresRowSecurityBindTests(unittest.TestCase):
