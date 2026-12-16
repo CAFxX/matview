@@ -2878,6 +2878,26 @@ MUTANTS = (
             "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
         ),
     ),
+    Mutant(
+        name="pg-object-prefix-uppercase-not-folded",
+        source_path="matview/engines.py",
+        original="    return pg_ascii_fold(object_prefix)\n",
+        replacement="    return object_prefix\n",
+        target_test=(
+            "test_generated_code_environment.TestPgCustomObjectPrefix."
+            "test_offline_pg_object_prefix_folds_uppercase_while_sqlite_preserves_case"
+        ),
+    ),
+    Mutant(
+        name="pg-object-prefix-rule-applied-to-every-engine",
+        source_path="matview/engines.py",
+        original="    if dialect != Dialect.POSTGRES or not object_prefix:\n        return object_prefix\n",
+        replacement="    if not object_prefix:\n        return object_prefix\n",
+        target_test=(
+            "test_generated_code_environment.TestPgCustomObjectPrefix."
+            "test_offline_pg_object_prefix_folds_uppercase_while_sqlite_preserves_case"
+        ),
+    ),
 )
 
 
