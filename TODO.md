@@ -173,6 +173,8 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 Semantics
 
 - [ ] **MySQL/MariaDB `drop_view()` dependency tokenizer edge cases** (pre-existing): MariaDB `/*M!...*/` executable comments are not scanned by `view_drop._mysql_mentions`, and `1--1` (no whitespace after `--`) is read as a line comment instead of subtraction.
+- [ ] **MySQL `VALUES(t.g)` with a qualified column fails registration with a raw `ParseError`** (also on `master`; MySQL 8.4): `SELECT id, VALUES(t.g) AS x FROM t`. Fix: keep it by the full refresh like `VALUES(g)`.
+- [ ] **MySQL/MariaDB grouping by a `NULL` column fails registration with a raw engine error** (also on `master`; MySQL 8.4 error 1167, MariaDB 11.8 error 1054): `SELECT NULL AS k, COUNT(*) AS n FROM t GROUP BY k`.
 - [ ] **MySQL CI still runs `test_generated_code_environment.py` serially** (`.github/workflows/ci.yml`): the reason (its backtick table made `drop_view()` refuse elsewhere) is fixed; move it back into the parallel tasks and measure.
 - [ ] **MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`** (SEM-F6; MySQL 8.4, MariaDB 11.8): projections, keys and WHERE diverge silently. Fix: refuse as session-dependent with a remedy, or apply the function in the reader view.
   - Repro (MySQL 8.4.13; from the removed event-counting example, git history at 019ca745): `viewed_at TIMESTAMP(6)`, an hourly view with `CAST(DATE_FORMAT(viewed_at, '%Y-%m-%d %H:00:00') AS DATETIME)`, one event `2024-03-01 10:30:00` written under `time_zone = '+00:00'`: the view and the live view both show bucket `10:00:00`; read under `time_zone = '+05:00'` the live view shows `15:00:00` and the view still `10:00:00`.
