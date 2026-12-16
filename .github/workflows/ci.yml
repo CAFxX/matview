@@ -996,8 +996,9 @@ jobs:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MySQL ${{ matrix.mysql-version }}"
           MATVIEW_EMULATED_BACKENDS: skip
+          GATE_ENGINE_VERSION: ${{ matrix.mysql-version }}
         run: |
-          if [ "${{ matrix.mysql-version }}" = '8.4' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
+          if [ "$GATE_ENGINE_VERSION" = '8.4' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_native_statistical_aggregates.py" \
@@ -1206,8 +1207,9 @@ jobs:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MariaDB ${{ matrix.mariadb-version }} LTS"
           MATVIEW_EMULATED_BACKENDS: skip
+          GATE_ENGINE_VERSION: ${{ matrix.mariadb-version }}
         run: |
-          if [ "${{ matrix.mariadb-version }}" = '11.8' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
+          if [ "$GATE_ENGINE_VERSION" = '11.8' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
           python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-modules.json --manifest-prefix fuzz-campaign-modules-task \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_native_statistical_aggregates.py" \
