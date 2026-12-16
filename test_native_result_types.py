@@ -4690,6 +4690,322 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertRegex(ddl_tt, r"\bext_d NUMERIC\b")
         self.assertRegex(ddl_tt, r"\bdp_d DOUBLE PRECISION\b")
 
+    def test_pg_guc_output_server_classifier_and_fail_closed_offline(self) -> None:
+        """Offline unit test for matview.binding._pg_guc_output: recursive pg_type
+        classification (including container targets text[], composites, regtype, timetz,
+        JSON_OBJECT), fail-closed on unprobeable OIDs and parse errors, and timeout
+        propagation via BindFailure."""
+        from types import SimpleNamespace
+        from matview.binding import BindFailure
+        from matview.binding._pg_guc_output import check_guc_output_in_transaction
+
+        # OIDs: 25=text, 701=float8, 1083=time, 1266=timetz, 2206=regtype,
+        # 1009=text[], 1022=float8[], 9001=mood(enum), 9002=text_dom(domain->text),
+        # 9003=ct(composite with text field), 23=int4
+        type_rows = {
+            23: [("b", "pg_catalog", "int4", 4, 0)],
+            25: [("b", "pg_catalog", "text", -1, 0)],
+            701: [("b", "pg_catalog", "float8", 8, 0)],
+            1009: [("b", "pg_catalog", "_text", -1, 25), ("b", "pg_catalog", "text", -1, 0)],
+            1022: [("b", "pg_catalog", "_float8", -1, 701), ("b", "pg_catalog", "float8", 8, 0)],
+            1083: [("b", "pg_catalog", "time", 8, 0)],
+            1266: [("b", "pg_catalog", "timetz", 12, 0)],
+            2206: [("b", "pg_catalog", "regtype", 4, 0)],
+            9001: [("e", "public", "mood", 4, 0)],
+            9002: [("d", "public", "text_dom", -1, 0), ("b", "pg_catalog", "text", -1, 0)],
+            9003: [("c", "public", "ct", -1, 0), ("b", "pg_catalog", "text", -1, 0)],
+        }
+
+        class _TimeoutErr(RuntimeError):
+            pgcode = "57014"
+
+        def _classify(exc: BaseException) -> BindFailure:
+            if getattr(exc, "pgcode", "") == "57014":
+                return BindFailure.TIMEOUT
+            return BindFailure.REJECTED
+
+        class _StubCur:
+            def __init__(self, probe_oids: Dict[str, Any], fail_exc: Any = None) -> None:
+                self._probe_oids = probe_oids
+                self._fail_exc = fail_exc
+                self.description: Any = None
+                self._rows: List[Any] = []
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                if sql.startswith(("SAVEPOINT", "ROLLBACK TO", "RELEASE")):
+                    return
+                if "pg_catalog.pg_range" in sql:
+                    self._rows = []
+                    for oid in params[0]:
+                        for tt, ns, tn, tlen, telem in type_rows.get(oid, []):
+                            self._rows.append((oid, tt, ns, tn, tlen, telem))
+                    return
+                if self._fail_exc is not None:
+                    raise self._fail_exc
+                self.description = []
+                for key, oid in self._probe_oids.items():
+                    if key in sql:
+                        self.description.append(SimpleNamespace(type_code=oid))
+
+            def fetchall(self) -> List[Any]:
+                return list(self._rows)
+
+        # 1. float8 cast to text_dom, text[], and composite ct -> all refused.
+        err_dom = check_guc_output_in_transaction(
+            _StubCur({"CAST(f AS text_dom)": 9002, "f AS __mv_p1": 701}),
+            "SELECT CAST(f AS text_dom) AS s FROM t",
+            _classify,
+        )
+        self.assertIsNotNone(err_dom)
+        self.assertIn("float8", str(err_dom))
+
+        err_arr = check_guc_output_in_transaction(
+            _StubCur({"CAST(ar AS TEXT[])": 1009, "ar AS __mv_p1": 1022}),
+            "SELECT ar::text[] AS s FROM t",
+            _classify,
+        )
+        self.assertIsNotNone(err_arr)
+        self.assertIn("float8", str(err_arr))
+
+        err_ct = check_guc_output_in_transaction(
+            _StubCur({"CAST(ROW(f) AS ct)": 9003, "f AS __mv_p1": 701}),
+            "SELECT ROW(f)::ct AS s FROM t",
+            _classify,
+        )
+        self.assertIsNotNone(err_ct)
+
+        # 2. regtype cast to text -> refused (search_path-dependent).
+        err_reg = check_guc_output_in_transaction(
+            _StubCur({"CAST(PG_TYPEOF(e) AS TEXT)": 25, "PG_TYPEOF(e) AS __mv_p1": 2206}),
+            "SELECT pg_typeof(e)::text AS s FROM t",
+            _classify,
+        )
+        self.assertIsNotNone(err_reg)
+        self.assertIn("regtype", str(err_reg))
+
+        # 3. Unprobeable argument OID (BindFailure.REJECTED) -> refused fail-closed.
+        err_unp = check_guc_output_in_transaction(
+            _StubCur({}, fail_exc=RuntimeError("probe rejected")),
+            "SELECT to_json(myf(f)) AS j FROM t",
+            _classify,
+        )
+        self.assertIsNotNone(err_unp)
+        self.assertIn("could not be determined", str(err_unp))
+
+        # 4. Timeout/connection errors propagate directly (never turned into "could not be determined").
+        with self.assertRaises(_TimeoutErr):
+            check_guc_output_in_transaction(
+                _StubCur({}, fail_exc=_TimeoutErr("canceling statement due to statement timeout")),
+                "SELECT to_json(f) AS j FROM t",
+                _classify,
+            )
+
+        # 5. sqlglot parse error fails closed (returns error string, never None).
+        err_parse = check_guc_output_in_transaction(
+            _StubCur({}),
+            "SELECT ((( FROM WHERE",
+            _classify,
+        )
+        self.assertIsNotNone(err_parse)
+        self.assertIn("could not parse", str(err_parse))
+
+        # 6. Enum, time, timetz, and JSON_OBJECT('a' VALUE n) over int4 -> allowed.
+        self.assertIsNone(
+            check_guc_output_in_transaction(
+                _StubCur({"CAST(e AS TEXT)": 25, "e AS __mv_p1": 9001}),
+                "SELECT e::text AS s FROM t",
+                _classify,
+            )
+        )
+        self.assertIsNone(
+            check_guc_output_in_transaction(
+                _StubCur({"CAST(tm AS TEXT)": 25, "tm AS __mv_p1": 1083}),
+                "SELECT tm::text AS s FROM t",
+                _classify,
+            )
+        )
+        self.assertIsNone(
+            check_guc_output_in_transaction(
+                _StubCur({"CAST(tmz AS TEXT)": 25, "tmz AS __mv_p1": 1266}),
+                "SELECT tmz::text AS s FROM t",
+                _classify,
+            )
+        )
+        self.assertIsNone(
+            check_guc_output_in_transaction(
+                _StubCur({"n AS __mv_p0": 23}),
+                "SELECT JSON_OBJECT('a' VALUE n) AS j FROM t",
+                _classify,
+            )
+        )
+
+    def test_native_pg_guc_output_server_pg_type_refusal_and_allowlist(self) -> None:
+        """Native PostgreSQL test verifying server-backed pg_type refusal on GUC-dependent
+        formatting (including container targets text[]/varchar[]/domains/composites, bpchar,
+        regtype, CTE/correlated/LATERAL shapes, user functions, percentile_cont, unnest,
+        json_agg, bytea, interval, money), exact support for enum/time/timetz/JSON_OBJECT,
+        and writer-vs-reader DML parity under flipped session GUCs."""
+        dsn = os.environ.get("POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("POSTGRES_DSN not set; skipping native PostgreSQL GUC output test")
+
+        import uuid
+        import psycopg2
+
+        conn = psycopg2.connect(dsn)
+        writer = psycopg2.connect(dsn)
+        schema_name = f"mv_guc_{uuid.uuid4().hex[:8]}"
+        try:
+            cur = conn.cursor()
+            cur.execute(f'CREATE SCHEMA "{schema_name}"')
+            cur.execute(f'SET search_path TO "{schema_name}"')
+            cur.execute("CREATE TYPE mood AS ENUM ('ok', 'bad')")
+            cur.execute("CREATE DOMAIN text_dom AS text")
+            cur.execute("CREATE DOMAIN tarr AS text[]")
+            cur.execute("CREATE TYPE comp_f AS (a float8, b int4)")
+            cur.execute("CREATE TYPE ct AS (a text)")
+            cur.execute(
+                "CREATE FUNCTION myf(x float8) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT x + 1.0 $$"
+            )
+            cur.execute(
+                "CREATE TABLE t (id int PRIMARY KEY, g int, f float8, d date, ts timestamp, "
+                "tstz timestamptz, tm time, tmz timetz, iv interval, b bytea, m money, e mood, "
+                "c comp_f, ar float8[], ari int4[])"
+            )
+            cur.execute(
+                "INSERT INTO t VALUES (1, 1, 0.1234567890123456, '2024-03-15', '2024-03-15 10:20:30', "
+                "'2024-03-15 10:20:30+00', '10:20:30', '10:20:30+02', '1 day', E'\\\\xdeadbeef', "
+                "12.34, 'ok', ROW(0.1234567890123456, 7), ARRAY[0.1234567890123456], ARRAY[1, 2])"
+            )
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+
+            must_refuse = (
+                "SELECT id, myf(f)::text AS s FROM t",
+                "SELECT id, CAST(f AS text_dom) AS s FROM t",
+                "SELECT g, (percentile_cont(0.5) WITHIN GROUP (ORDER BY f))::text AS s FROM t GROUP BY g",
+                "SELECT id, (c).a::text AS s FROM t",
+                "SELECT id, unnest(ar)::text AS s FROM t",
+                "SELECT id, f::text AS s FROM t",
+                "SELECT id, to_json(f) AS j FROM t",
+                "SELECT id, to_jsonb(b) AS j FROM t",
+                "SELECT id, to_jsonb(iv) AS j FROM t",
+                "SELECT id, to_jsonb(tstz) AS j FROM t",
+                "SELECT id, c::text AS s FROM t",
+                "SELECT id, b::text AS s FROM t",
+                "SELECT id, m::text AS s FROM t",
+                "SELECT id, d::text AS s FROM t",
+                "SELECT id, ts::text AS s FROM t",
+                "SELECT id, f || 'x' AS s FROM t",
+                "SELECT g, json_agg(f ORDER BY id) AS j FROM t GROUP BY g",
+                # Container targets, bpchar(), regtype, CTE, correlated, and LATERAL shapes:
+                "SELECT id, ar::text[] AS s FROM t",
+                "SELECT id, ARRAY[f]::text[] AS s FROM t",
+                "SELECT id, ar::varchar[] AS s FROM t",
+                "SELECT id, ar::tarr AS s FROM t",
+                "SELECT id, ROW(f)::ct AS s FROM t",
+                "SELECT id, (ROW(f)::ct).a AS s FROM t",
+                "SELECT id, ARRAY[b]::text[] AS s FROM t",
+                "SELECT id, array_to_json(ar::text[]) AS j FROM t",
+                "SELECT id, bpchar(f) AS s FROM t",
+                "SELECT id, pg_typeof(e)::text AS s FROM t",
+                "WITH c AS (SELECT id, f FROM t) SELECT id, c.f::text AS s FROM c",
+                "SELECT t.id, (SELECT t.f::text) AS s FROM t",
+                "SELECT t.id, x.s FROM t CROSS JOIN LATERAL (SELECT t.f::text AS s) AS x",
+            )
+            for i, sql in enumerate(must_refuse):
+                with self.subTest(refused=sql):
+                    with self.assertRaises(UnsupportedMaterializedViewError):
+                        mgr.register_view(f"CREATE VIEW mv_bad_{i} AS {sql};")
+                    conn.rollback()
+
+            must_allow = [
+                "SELECT id, e::text AS s FROM t",
+                "SELECT id, to_jsonb(e) AS j FROM t",
+                "SELECT id, e || 'x' AS s FROM t",
+                "SELECT g, string_agg(e::text, ',' ORDER BY id) AS s FROM t GROUP BY g",
+                "SELECT id, tm::text AS s FROM t",
+                "SELECT id, tmz::text AS s FROM t",
+                "SELECT id, to_jsonb(d) AS j FROM t",
+                "SELECT id, to_jsonb(ts) AS j FROM t",
+                "SELECT id, (c).b::text AS s FROM t",
+                "SELECT id, unnest(ari)::text AS s FROM t",
+                "SELECT id, f::numeric::text AS s FROM t",
+                "SELECT id, encode(b, 'hex') AS s FROM t",
+                "WITH c AS (SELECT id, e FROM t) SELECT id, c.e::text AS s FROM c",
+                "SELECT t.id, x.s FROM t CROSS JOIN LATERAL (SELECT t.e::text AS s) AS x",
+            ]
+            # JSON_OBJECT('a' VALUE g) requires PostgreSQL 16+.
+            cur.execute("SHOW server_version_num")
+            pg_ver = int(cur.fetchone()[0])
+            conn.commit()
+            if pg_ver >= 160000:
+                must_allow.append("SELECT id, JSON_OBJECT('a' VALUE g) AS j FROM t")
+                with self.subTest(refused="JSON_OBJECT('a' VALUE f)"):
+                    with self.assertRaises(UnsupportedMaterializedViewError):
+                        mgr.register_view("CREATE VIEW mv_bad_json_obj AS SELECT id, JSON_OBJECT('a' VALUE f) AS j FROM t;")
+                    conn.rollback()
+
+            for i, sql in enumerate(must_allow):
+                with self.subTest(allowed=sql):
+                    mgr.register_view(f"CREATE VIEW mv_ok_{i} AS {sql};")
+                    conn.commit()
+
+            # Writer-vs-reader DML test: writer flips all formatting GUCs and runs
+            # INSERT/UPDATE/DELETE; reader compares MV vs live query under default GUCs
+            # AND under flipped GUCs.
+            with writer.cursor() as wcur:
+                wcur.execute(f'SET search_path TO "{schema_name}"')
+                wcur.execute(
+                    "SET DateStyle = 'German, DMY'; SET IntervalStyle = 'iso_8601'; "
+                    "SET extra_float_digits = 0; SET bytea_output = 'escape'; SET TimeZone = 'America/New_York';"
+                )
+                wcur.execute(
+                    "INSERT INTO t VALUES (2, 2, 0.8, '2025-11-05', '2025-11-05 14:30:00', "
+                    "'2025-11-05 14:30:00+00', '14:30:00', '14:30:00-05', '2 hours', E'\\\\x010203', "
+                    "99.50, 'bad', ROW(0.8, 42), ARRAY[0.8], ARRAY[3, 4])"
+                )
+                wcur.execute("UPDATE t SET f = 0.3, e = 'bad', g = 3 WHERE id = 1")
+                wcur.execute("DELETE FROM t WHERE id = 2")
+                wcur.execute(
+                    "INSERT INTO t VALUES (3, 1, 0.7, '2026-01-20', '2026-01-20 08:15:00', "
+                    "'2026-01-20 08:15:00+00', '08:15:00', '08:15:00+00', '3 days', E'\\\\xabcdef', "
+                    "5.00, 'ok', ROW(0.7, 9), ARRAY[0.7], ARRAY[5, 6])"
+                )
+            writer.commit()
+
+            for mode, setup_sql in (
+                ("default_reader", None),
+                (
+                    "flipped_reader",
+                    "SET DateStyle = 'German, DMY'; SET IntervalStyle = 'iso_8601'; "
+                    "SET extra_float_digits = -2; SET bytea_output = 'escape'; SET TimeZone = 'America/New_York';",
+                ),
+            ):
+                if setup_sql:
+                    cur.execute(setup_sql)
+                for i, sql in enumerate(must_allow):
+                    with self.subTest(mode=mode, parity=sql):
+                        cur.execute(f"SELECT * FROM mv_ok_{i} ORDER BY 1")
+                        got = cur.fetchall()
+                        cur.execute(f"SELECT * FROM ({sql}) AS q ORDER BY 1")
+                        self.assertEqual(got, cur.fetchall())
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                with conn.cursor() as c:
+                    c.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                conn.commit()
+            finally:
+                conn.close()
+
 
 
 # ---------------------------------------------------------------------------

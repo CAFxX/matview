@@ -2918,6 +2918,46 @@ MUTANTS = (
             "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
         ),
     ),
+    Mutant(
+        name="pg-guc-output-unprobeable-allowed",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="            if a_oid is None:\n                return (",
+        replacement="            if a_oid is None:\n                continue\n                return (",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-unsafe-type-allowed",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="            if not is_safe:\n                fmt_kind = \"JSON\" if for_json else \"text/XML\"",
+        replacement="            if False and not is_safe:\n                fmt_kind = \"JSON\" if for_json else \"text/XML\"",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-parse-error-fail-open",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="    except sqlglot.errors.SqlglotError as exc:\n        return (",
+        replacement="    except sqlglot.errors.SqlglotError as exc:\n        return None\n        return (",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-swallows-timeout",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="            if reason != BindFailure.REJECTED:\n                # Propagate timeouts",
+        replacement="            if False and reason != BindFailure.REJECTED:\n                # Propagate timeouts",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
 )
 
 
