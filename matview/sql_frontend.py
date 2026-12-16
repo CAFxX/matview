@@ -212,7 +212,20 @@ def _tokenize_sql(
     sg_read = _sqlglot_dialect(read)
 
     def _tokenize(text: str) -> List[Any]:
-        return sqlglot.tokenize(text, read=sg_read) if commands else _command_free_tokenize(text, sg_read)
+        if not commands:
+            return _command_free_tokenize(text, sg_read)
+        toks = sqlglot.tokenize(text, read=sg_read)
+        # sqlglot's SQLite/MySQL tokenizers treat leading `REPLACE` as a command
+        # and swallow `(...)` into a single fake STRING token; re-tokenize
+        # function-call fragments like `replace(s, 'a', 'z')` without commands.
+        if (
+            len(toks) == 2
+            and toks[0].token_type == SQLGlotTokenType.REPLACE
+            and toks[1].token_type == SQLGlotTokenType.STRING
+            and toks[1].text.lstrip().startswith("(")
+        ):
+            return _command_free_tokenize(text, sg_read)
+        return toks
 
     try:
         tokens: Optional[List[Any]] = _tokenize(sql)
@@ -457,9 +470,49 @@ class SQLSelectAST:
     sqlglot_ast: Optional[sqlglot_exp.Expr] = None
 
 
-def parse_sql_ast(sql: str, dialect: Dialect = Dialect.SQLITE) -> sqlglot_exp.Expr:
-    """Parses a SQL expression or statement into a `sqlglot.exp.Expr` AST."""
-    return sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
+def parse_sql_ast(
+    sql: str,
+    dialect: Dialect = Dialect.SQLITE,
+    *,
+    allow_command: bool = False,
+) -> sqlglot_exp.Expr:
+    """Parses a SQL expression or statement into a `sqlglot.exp.Expr` AST.
+
+    Expression fragments that begin with a statement keyword (for example
+    ``replace(s, 'a', 'b')``, which sqlglot parses as a ``REPLACE INTO``
+    ``Command`` at statement level) are re-parsed in expression position via
+    ``SELECT <sql>`` before checking for unparsed ``Command`` nodes.
+
+    Unless ``allow_command=True`` (used only when scanning schema DDL for
+    ``CREATE TABLE`` / ``CREATE INDEX`` statements while skipping unrelated DDL
+    such as ``CREATE COLLATION``), refuses any remaining unparsed
+    ``sqlglot.exp.Command`` fallback with ``UnsupportedMaterializedViewError``.
+    """
+    sg_d = _sqlglot_dialect(dialect)
+    ast = sqlglot.parse_one(sql, read=sg_d)
+    if not allow_command:
+        if isinstance(ast, sqlglot_exp.Command):
+            try:
+                wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)
+            except sqlglot.errors.SqlglotError:
+                wrapped_stmts = []
+            if len(wrapped_stmts) == 1 and isinstance(wrapped_stmts[0], sqlglot_exp.Select):
+                wrapped = wrapped_stmts[0]
+                non_empty_args = {k for k, v in wrapped.args.items() if v is not None}
+                if (
+                    non_empty_args == {"expressions"}
+                    and len(wrapped.expressions) == 1
+                    and wrapped.find(sqlglot_exp.Command) is None
+                ):
+                    return wrapped.expressions[0]
+        cmd = ast if isinstance(ast, sqlglot_exp.Command) else ast.find(sqlglot_exp.Command)
+        if cmd is not None:
+            raise UnsupportedMaterializedViewError(
+                f"The SQL parser could not parse {sql!r} as {dialect.value} SQL "
+                f"(it fell back to an unparsed {cmd.this or 'Command'!r} node). "
+                f"Rewrite the statement or expression into standard SQL syntax."
+            )
+    return ast
 
 
 def tokenize_sql(
@@ -1804,7 +1857,7 @@ def parse_table_index_def(
     eff_dialect = dialect if dialect is not None else Dialect.SQLITE
     sg_d = _sqlglot_dialect(eff_dialect)
     try:
-        stmt_ast = parse_sql_ast(index_sql, dialect=eff_dialect)
+        stmt_ast = parse_sql_ast(index_sql, dialect=eff_dialect, allow_command=True)
     except sqlglot.errors.SqlglotError:
         return None
     if not isinstance(stmt_ast, sqlglot_exp.Create) or (stmt_ast.kind or "").upper() != "INDEX":
@@ -2078,7 +2131,7 @@ def parse_table_schema(
                 sanitize_all=False,
             )
         try:
-            stmt_ast = parse_sql_ast(parse_input_s, dialect=eff_dialect)
+            stmt_ast = parse_sql_ast(parse_input_s, dialect=eff_dialect, allow_command=True)
         except sqlglot.errors.SqlglotError:
             pg_norm_sql = (
                 _pg_bit_varying_as_varbit(parse_input_s) if eff_dialect == Dialect.POSTGRES else None
@@ -3692,7 +3745,7 @@ def parse_plain_views(
         _refuse_unreadable_unicode_identifiers(stmt_s, eff_dialect)
         v_name = ""
         try:
-            stmt_ast = parse_sql_ast(stmt_s, dialect=eff_dialect)
+            stmt_ast = parse_sql_ast(stmt_s, dialect=eff_dialect, allow_command=True)
         except sqlglot.errors.SqlglotError:
             stmt_ast = None
         if (
@@ -4120,12 +4173,19 @@ def _parse_single_create_view_stmt(
     _refuse_pg_join_using_alias(clean, dialect)
     _refuse_pg_numeric_underscores(clean, dialect)
     try:
-        create_ast = parse_sql_ast(clean, dialect=dialect)
+        create_ast = parse_sql_ast(clean, dialect=dialect, allow_command=True)
     except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"Invalid CREATE VIEW syntax: {stmt_sql!r}") from exc
 
     if not isinstance(create_ast, sqlglot_exp.Create) or (create_ast.kind or "").upper() != "VIEW":
         raise ValueError(f"Invalid CREATE VIEW syntax: {stmt_sql!r}")
+    inner_cmd = create_ast.find(sqlglot_exp.Command)
+    if inner_cmd is not None:
+        raise UnsupportedMaterializedViewError(
+            f"The SQL parser could not parse {stmt_sql!r} as {dialect.value} SQL "
+            f"(it fell back to an unparsed {inner_cmd.this or 'Command'!r} node). "
+            f"Rewrite the statement or expression into standard SQL syntax."
+        )
 
     view_tbl = create_ast.this
     view_name = view_tbl.name if isinstance(view_tbl, sqlglot_exp.Table) else ""
