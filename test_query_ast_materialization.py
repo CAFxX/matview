@@ -866,6 +866,10 @@ _MEMBERSHIP_MYSQL_SYNTAX = (
     ("SELECT x.id, (x.g = x.w) < ALL (SELECT v.g FROM v) AS f, x.g = (x.w < ALL (SELECT v.g FROM v)) AS h FROM x", True),
     ("SELECT x.id, x.g = x.w IN (SELECT v.g FROM v) AS i, x.g < x.w = ANY (SELECT v.g FROM v) AS j, "
      "x.g REGEXP '1' = ANY (SELECT v.g FROM v) AS k FROM x", True),
+    # Both in one view.
+    ("SELECT x.id, (x.g = x.w) < ALL (SELECT v.g FROM v) AS f, x.g = (x.w < ALL (SELECT v.g FROM v)) AS h, "
+     "x.g = x.w IN (SELECT v.g FROM v) AS i, x.g < x.w = ANY (SELECT v.g FROM v) AS j, "
+     "x.g REGEXP '1' = ANY (SELECT v.g FROM v) AS k FROM x", True),
 )
 
 
@@ -911,6 +915,11 @@ class _AggregatePredicate(NamedTuple):
         comparison, kept = ("=", "IS NOT FALSE") if self.operator == "NOT IN" else (self.operator[:-4], "IS NOT TRUE")
         return (f"NOT EXISTS (SELECT 1 FROM ({query.sql(dialect='mysql')}) AS t "
                 f"WHERE (d.s {comparison} t.c) {kept})")
+
+    def literal_derived_sql(self) -> str:
+        """The derived-table view with the comparison as written, an ``ALL`` or ``NOT IN`` too."""
+        test = f"d.s {self.operator} ({self.subquery})"
+        return self._replace(derived=True).view_sql().replace(self._derived_test(), test)
 
     def keys_sql(self) -> str:
         """The group keys the server's own answer keeps."""
@@ -1508,6 +1517,13 @@ def _membership_views(seed: int, count: int, sqlite: bool) -> Tuple[List[Tuple[s
         )
         text, lhs, operator, _ = predicate(grouping, having=context in _HAVING_CONTEXTS)
         views.append((template.format(a=text), _mariadb_refuses(context, operator, text, lhs)))
+    # Combinations the deal may leave out: an aggregate left side against subqueries of each type, in a HAVING.
+    for lhs, sub_name in (
+        ("SUM(x.g)", "decimal"), ("AVG(x.g)", "sum_grouped"), ("SUM(x.g)", "count_grouped"), ("AVG(x.g)", "plain"),
+    ):
+        operator = deal("boundary_operator", ("IN", "NOT IN") if sqlite else ("IN", "NOT IN", "= ANY", "<> ALL"))
+        text = f"{lhs} {operator} ({_MEMBERSHIP_SUBQUERIES[sub_name]})"
+        views.append((_MEMBERSHIP_CONTEXTS["having"].format(a=text), _mariadb_refuses("having", operator, text, lhs)))
     return views, used
 
 
@@ -1628,7 +1644,11 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                 with self.assertRaisesRegex(UnsupportedMaterializedViewError, reason) as caught:
                     self._compile(predicate.view_sql())
                 self.assertRegex(str(caught.exception), _LEFT_SIDE_STEP)
-                self._compile(predicate._replace(derived=True).view_sql())
+                derived = predicate._replace(derived=True).view_sql()
+                self._compile(derived)
+                if (literal := predicate.literal_derived_sql()) != derived:  # an ALL or NOT IN stays refused there
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS"):
+                        self._compile(literal)
                 self._compile(predicate.view_sql(), "mysql-8.4")  # MySQL answers them correctly
 
     @engine_independent
@@ -1735,6 +1755,10 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                         conn.rollback()
                         # The remedy it names registers, and is maintained exactly.
                         sql = predicate._replace(derived=True).view_sql()
+                        if (literal := predicate.literal_derived_sql()) != sql:  # an ALL or NOT IN stays refused there
+                            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS", msg=literal):
+                                manager.register_view(f"CREATE VIEW mv{len(views)} AS {literal}")
+                            conn.rollback()
                     manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
                     views.append(sql)
                 conn.commit()
@@ -1906,9 +1930,10 @@ class MembershipPredicateTests(unittest.TestCase):
             "WHERE d.s > ALL (SELECT v.g FROM v)",
         }
         conn = _mysql_connect()
+        refused: Dict[str, str] = {}
         if "mariadb" in conn.server_version.lower():
             # every ALL and every negation is refused
-            views = {"in": "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v)",
+            refused, views = views, {"in": "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v)",
                      "any": "SELECT x.id FROM x WHERE x.g > ANY (SELECT v.g FROM v)"}
         else:
             del views["and_all"], views["derived"]  # refused there: the left side may read a const table
@@ -1928,6 +1953,10 @@ class MembershipPredicateTests(unittest.TestCase):
             manager = MaterializedViewManager(conn, ignore_limitations=True)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
+                for name, sql in refused.items():
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS", msg=sql):
+                        manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
+                    conn.rollback()
                 for name, sql in views.items():
                     manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
             conn.commit()
@@ -2411,6 +2440,11 @@ class MembershipPredicateTests(unittest.TestCase):
             f"COUNT(DISTINCT x.g) IN {subquery}": "derived table",
             f"JSON_ARRAYAGG(x.g) IN {subquery}": "derived table",
             f"(SELECT SUM(x.g)) IN {subquery}": "derived table",
+            # A value, not a filter term, whatever its left side is.
+            f"(SELECT MAX(v.g) FROM v WHERE v.id = x.id) IN {subquery}": "derived table",
+            f"x.g = x.id IN {subquery}": "CASE WHEN EXISTS",
+            f"x.g < x.id = ANY {subquery}": "CASE WHEN EXISTS",
+            f"x.g LIKE '1' IN {subquery}": "CASE WHEN EXISTS",
             nested: "nested more than 6 deep",
         }
 
