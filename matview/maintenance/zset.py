@@ -95,6 +95,9 @@ class Tier1ZSetMixin(MixinHost):
 
     def _rewrite_branch_expr(self, expr: str, ts: TableSchema, alias: str, record_prefix: Optional[str]) -> str:
         col_map = {c.lower(): c for c in ts.columns}
+        if self.dialect == Dialect.SQLITE:  # the implicit rowid, unless a declared column takes the name
+            for name in ("rowid", "_rowid_", "oid"):
+                col_map.setdefault(name, name)
         quals_lower = {q.lower() for q in (ts.name, alias) if q}
         toks = tokenize_sql(expr, dialect=self.dialect)
         out: List[str] = []
