@@ -1307,6 +1307,10 @@ Owner order: get rid of every regex / ad-hoc string parse of SQL text and make s
 - [ ] **`dialects/mysql.py` MariaDB AVG scale still pre-filters with a regex** (around line 67: `re.search(r"\b(?:DECIMAL|NUMERIC|DEC|FIXED)\b", source_type)` and the integer family search before calling `_numeric_precision_scale_from_type`): the prefilter still sees words inside literals/quoted names (`ENUM('decimal')`) that the token-based helper rejects; convert it with the `dialects/mysql.py` batch.
 - [ ] **Guard coverage limits**: the str-method check recognises SQL text by receiver name (`sql`, `query`, `ddl`, `expr`, `raw`, ...) and literal SQL keywords, so SQL held in neutrally named variables escapes it; reviewers enforce the rule there (PR review checklist in `AGENTS.md`).
 
+## CI environment health after the master-push tree lookup
+
+- [ ] **Keep sampling environment health once the master push skips its full run** (PR 467 review): the lookup (`scripts/ci_lookup.py`) removes the re-run of an identical tree, which once in ~23 master pushes caught a flaky environment (PR 421's re-run, a MySQL OOM). Fine by contract (a tree is the same tree), but nothing then samples runner/service health per merge. The compensating check is the scheduled full run of ci-extended (6-hourly, from PR 466; NOT merged when this was written): confirm it runs the full gate matrix or an equivalent health sample, and that a failing scheduled run opens an issue, before relying on it.
+
 ## Timing assertions in the PR gate
 
 Owner standing order: tests are never flaky. A bound on elapsed time depends on the runner, so replace it with a deterministic count (SQLite VM steps, server-side row/scan counters, executed lines) or with an observed state. Remaining ones, all native PostgreSQL (convert with a server to verify against):

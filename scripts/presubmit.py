@@ -305,7 +305,9 @@ def extract_docs_classifier(workflow: Mapping[str, Any]) -> DocsClassifier:
 # --------------------------------------------------------------------------
 
 _DOCS_TRUE = "needs.classify.outputs.docs_only == 'true'"
-_DOCS_NOT_TRUE = "needs.classify.outputs.docs_only != 'true'"
+# A gate job also stays skipped on a push to master whose tree scripts/ci_lookup.py
+# verified; the local gate never takes that path (it always plans the full jobs).
+_FULL_PATH_IF = "needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'"
 
 
 def _strip_expr(value: Any) -> str:
@@ -315,7 +317,11 @@ def _strip_expr(value: Any) -> str:
 
 
 def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
-    """Return (docs_only_required, full_required) job ids from the CI success job."""
+    """Return (docs_only_required, full_required) job ids from the CI success job.
+
+    The aggregator also has a verified-tree path (``['classify']`` plus any job
+    without an ``if``, see scripts/ci_lookup.py); it is checked here but not returned: it exists only
+    on pushes to master and the local gate never plans it."""
     jobs = workflow["jobs"]
     agg = [jid for jid, j in jobs.items() if isinstance(j, dict) and j.get("name") == REQUIRED_CHECK_NAME]
     if len(agg) != 1:
@@ -330,7 +336,7 @@ def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[
     if not m:
         raise PlanError("cannot extract the CI success heredoc")
     tree = ast.parse(textwrap.dedent(m.group(1)))
-    found: Optional[Tuple[List[str], List[str]]] = None
+    found: Optional[Tuple[List[str], List[str], List[str]]] = None
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Assign)
@@ -340,14 +346,18 @@ def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[
         ):
             v = node.value
             if not (isinstance(v, ast.IfExp) and isinstance(v.test, ast.Name) and v.test.id == "docs_only"):
-                raise PlanError("required_jobs is no longer 'A if docs_only else B'")
+                raise PlanError("required_jobs is no longer 'A if docs_only else (C if tree_verified else B)'")
+            rest = v.orelse
+            if not (isinstance(rest, ast.IfExp) and isinstance(rest.test, ast.Name) and rest.test.id == "tree_verified"):
+                raise PlanError("required_jobs is no longer 'A if docs_only else (C if tree_verified else B)'")
             try:
-                found = (list(ast.literal_eval(v.body)), list(ast.literal_eval(v.orelse)))
+                found = (list(ast.literal_eval(v.body)), list(ast.literal_eval(rest.orelse)),
+                         list(ast.literal_eval(rest.body)))
             except ValueError as exc:
                 raise PlanError("required_jobs lists are not literals") from exc
     if found is None:
         raise PlanError("CI success script has no required_jobs assignment")
-    docs_req, full_req = found
+    docs_req, full_req, verified_req = found
     for jid in docs_req + full_req:
         if jid not in needs:
             raise PlanError(f"required job {jid!r} is not in CI success needs")
@@ -363,9 +373,9 @@ def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[
         cond = _strip_expr(jobs[jid].get("if", ""))
         if cond == "" and jid in docs_req:
             continue
-        if cond != _DOCS_NOT_TRUE:
+        if cond != _FULL_PATH_IF:
             raise PlanError(
-                f"job {jid!r} is required on the full path but its 'if' is not {_DOCS_NOT_TRUE!r} "
+                f"job {jid!r} is required on the full path but its 'if' is not {_FULL_PATH_IF!r} "
                 "(or absent with the job required on the docs-only path too)"
             )
     for jid in docs_req:
@@ -381,6 +391,12 @@ def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[
             )
     if "classify" not in docs_req or "classify" not in full_req:
         raise PlanError("classify must be required on both paths")
+    # A verified tree skips exactly the gated jobs: a job without an `if` runs there
+    # too, so its result must not be ignored.
+    unconditional = [jid for jid in full_req if jid != "classify" and not _strip_expr(jobs[jid].get("if", ""))]
+    if sorted(verified_req) != sorted(["classify", *unconditional]):
+        raise PlanError("a verified tree may skip the gate jobs but must still require exactly ['classify'] "
+                        "and the jobs without an 'if'")
     return docs_req, full_req
 
 

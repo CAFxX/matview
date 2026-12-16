@@ -182,7 +182,8 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   `postgres` (15, 18, each split into a `suites` and a `modules` cell),
   `mysql` (8.4, 9.7) and `mysql-compat` (MariaDB 10.11,
   11.8, 12.3), preceded by a `classify` job. `CI success` always runs, requires
-  `classify` plus either `docs-only` or every matrix job to have succeeded, and
+  `classify` plus either `docs-only`, every matrix job, or (push to master only)
+  evidence of a verified tree (below) to have succeeded, and
   is the only required check; a `BLOCKED` merge state while it is pending is not
   a failure. A pull request that changes only whitelisted documentation files
   (for example `TODO.md`, `AGENTS.md`, `CONTRIBUTING.md`, anything under
@@ -196,6 +197,41 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   settings: seeds 20261106 and 1337, scenarios 1-2, 70 views and 60 mutations
   per scenario, no random seeds), so a fuzz failure in the gate reproduces from
   the tested revision. A new push to a pull request cancels that PR's older run.
+- Master-push tree lookup ([`scripts/ci_lookup.py`](scripts/ci_lookup.py), a step
+  of `classify`, tested by `scripts/test_ci_lookup.py`). A rebase-only merge of an
+  up-to-date PR puts the PR's commits on master with new SHAs and the same git
+  tree, so the full matrix on that push would repeat what the PR run proved.
+  On a push to `master` only, `classify` skips the six gate jobs and `CI
+  success` passes on the evidence (PR number, head SHA, check-run URL in its
+  output and summary) if ALL of this holds, each proven from the GitHub API and
+  git: exactly one merged PR of this repository (no fork, base `master`) has the
+  tip as its merge commit; the commits landed since the previous tip are exactly
+  the PR's commits, and the PR head contains that previous tip; the tree of the
+  PR head equals the tree of the tip (so the workflow files are identical too);
+  that head has exactly one check run `CI success` from the GitHub Actions app
+  (app id checked, not the name), concluded `success` within 14 days; it is the
+  job of a `pull_request` run of `ci.yml` on that head and branch, first attempt
+  only (a pass on a re-run is never evidence), whose job list shows the
+  documentation-only job skipped and every gate job that the workflow itself
+  defines (names derived with `scripts/presubmit.py`) successful; and the commit
+  that run really tested (named by its `Tested commit` classify step: the head
+  merged into the PR's base at that time) is a commit of that PR against
+  `master`, has the head as a parent and has the tree of the tip. The last
+  condition closes the retarget attack: a PR opened against another branch is
+  green on merge(head, other base), is retargeted to master without a new run
+  (`edited` is not a trigger) and would otherwise land a tree nobody tested.
+  Anything else, and any API error, timeout, rate limit, malformed answer or
+  exception, leaves the matrix to run exactly as before (fail closed). Pull
+  requests, `merge_group`, `workflow_dispatch`, schedules and `ci-extended.yml`
+  always run in full; nothing a PR runs is reduced. Why this is equivalent:
+  strict freshness (a PR merges only when its head contains master) plus
+  rebase-only merges keep the PR's tested tree equal to the pushed tree, and the
+  lookup checks that equality on the commit the run tested, not on the head;
+  trust assumptions:
+  branch protection keeps those rules, master only moves forward, and the
+  GitHub API and Actions app are honest. The aggregator cannot be satisfied by
+  skipped jobs without that evidence on a push (property-tested against the real
+  aggregator script).
 - In-job parallelism: the `sqlite`, `sqlite-mutation`, `postgres`, `mysql` and
   `mysql-compat` jobs run their work as a pool through
   [`scripts/ci_parallel.py`](scripts/ci_parallel.py): `--jobs N`, `--task CMD`

@@ -385,13 +385,14 @@ class DriftTests(unittest.TestCase):
             ps.extract_required_jobs(wf)
 
     def test_job_without_if_must_be_required_on_both_paths(self) -> None:
-        """An unconditional job runs on docs-only PRs too: it is accepted only when
-        both aggregator lists require it; a gated job keeps its single path.
+        """An unconditional job runs on docs-only PRs and verified trees too: it is
+        accepted only when all three aggregator lists require it; a gated job keeps
+        its single path.
 
         The workflow has no such job today (the SQL showcase check is a task of the
         `sqlite` job and a step of `docs-only`, to stay within the 20-job cap), so
         the rule is exercised on a copy that gains one."""
-        def workflow(docs_list: str, full_tail: str) -> Dict[str, Any]:
+        def workflow(docs_list: str, full_tail: str, verified: str = '["classify", "always"]') -> Dict[str, Any]:
             wf = yaml.safe_load(CI_YML.read_text())
             wf["jobs"]["always"] = {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
             wf["jobs"]["ci-success"]["needs"].append("always")
@@ -399,6 +400,8 @@ class DriftTests(unittest.TestCase):
             run = step["run"]
             self.assertIn('["classify", "docs-only"]', run)
             self.assertIn('"mysql-compat"]', run)
+            self.assertIn('else ["classify"]\n', run)
+            run = run.replace('else ["classify"]\n', f"else {verified}\n")
             step["run"] = run.replace('["classify", "docs-only"]', docs_list).replace('"mysql-compat"]', full_tail)
             return wf
 
@@ -419,6 +422,34 @@ class DriftTests(unittest.TestCase):
         # A path-gated job may not be required on the other path.
         with self.assertRaises(ps.PlanError):
             ps.extract_required_jobs(workflow('["classify", "docs-only", "always", "postgres"]', '"mysql-compat", "always"]'))
+
+        # Dropped from the verified-tree list: its failure on a verified master push would be ignored.
+        with self.assertRaises(ps.PlanError) as ctx:
+            ps.extract_required_jobs(
+                workflow('["classify", "docs-only", "always"]', '"mysql-compat", "always"]', '["classify"]'))
+        self.assertIn("without an 'if'", str(ctx.exception))
+
+    def test_the_verified_tree_path_is_pinned(self) -> None:
+        """A gate job may be skipped on a verified tree only as scripts/ci_lookup.py's contract says."""
+        def run_of(wf: Dict[str, Any]) -> str:
+            return wf["jobs"]["ci-success"]["steps"][0]["run"]
+
+        original = run_of(yaml.safe_load(CI_YML.read_text()))
+        self.assertEqual(ps.extract_required_jobs(yaml.safe_load(CI_YML.read_text())), ps.extract_required_jobs(RAW_WF))
+        for old, new in (
+            ('else ["classify"]\n', 'else ["classify", "docs-only"]\n'),   # the verified path demands more
+            ('else ["classify"]\n', 'else []\n'),                          # ... or nothing at all
+            ("if tree_verified\n", "if docs_only\n"),                      # keyed on the wrong flag
+        ):
+            self.assertEqual(original.count(old), 1, old)
+            wf = yaml.safe_load(CI_YML.read_text())
+            wf["jobs"]["ci-success"]["steps"][0]["run"] = original.replace(old, new)
+            with self.assertRaises(ps.PlanError, msg=new):
+                ps.extract_required_jobs(wf)
+        wf = yaml.safe_load(CI_YML.read_text())
+        wf["jobs"]["postgres"]["if"] = "needs.classify.outputs.docs_only != 'true'"  # skips never on a verified tree
+        with self.assertRaises(ps.PlanError):
+            ps.extract_required_jobs(wf)
 
 
 # ---------------------------------------------------------------------------

@@ -184,12 +184,24 @@ env:
 jobs:
   # Only an explicitly whitelisted documentation-only PR may skip the matrix.
   # Other events (including merge_group) always run the full required CI gate.
+  #
+  # A push to master may also skip the heavy gate jobs, but only with evidence
+  # (scripts/ci_lookup.py, CONTRIBUTING.md "CI organization"): the pushed git tree equals the tree of
+  # a merged PR head whose full-matrix `CI success` is green. Any doubt or error
+  # leaves tree_verified unset and the full matrix runs.
   classify:
     name: Classify changed paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      checks: read
     outputs:
       docs_only: ${{ steps.paths.outputs.docs_only }}
+      tree_verified: ${{ steps.lookup.outputs.tree_verified }}
+      tree_evidence: ${{ steps.lookup.outputs.tree_evidence }}
     steps:
       - name: Classify pull request paths
         id: paths
@@ -239,6 +251,38 @@ jobs:
             core.setOutput("docs_only", docsOnly ? "true" : "false");
             core.info(`Classified ${files.length} changed path(s): docs_only=${docsOnly}`);
 
+      # Names the commit this run really tests (the PR head merged into its base at
+      # that time): the jobs API shows evaluated step names, and scripts/ci_lookup.py
+      # on the later master push requires its tree to equal the pushed tree.
+      - name: Tested commit ${{ github.sha }} of PR ${{ github.event.pull_request.number }} on base ${{ github.event.pull_request.base.ref }}
+        if: github.event_name == 'pull_request'
+        run: echo "Tested commit $GITHUB_SHA"
+
+      - name: Check out the pushed commit for the tree lookup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Set up Python for the tree lookup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        continue-on-error: true
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Look up an identical, already verified tree (fails closed)
+        id: lookup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          python3 -m pip install --quiet "pyyaml==6.0.3"
+          python3 scripts/ci_lookup.py
+
   docs-only:
     name: Documentation-only fast path
     needs: classify
@@ -272,7 +316,7 @@ jobs:
   # Standard-library SQLite at the oldest and newest supported CPython ends.
   sqlite:
     needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
     name: SQLite 3 (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -311,6 +355,9 @@ jobs:
 
       - name: Test the CI retry helper and its use by every workflow
         run: python3 scripts/test_ci_retry.py
+
+      - name: Test the master-push tree lookup (evidence checks, fail-closed cases)
+        run: python3 scripts/test_ci_lookup.py
 
       # Runs once, in the oldest-Python cell: the check targets pythonVersion
       # 3.11 (pyrightconfig.json) whichever interpreter runs it, so repeating it
@@ -454,7 +501,7 @@ jobs:
   # 15-minute budget (both are CPU-bound).
   sqlite-mutation:
     needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
     name: SQLite 3 mutation sensitivity + differential fuzzer (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -536,7 +583,7 @@ jobs:
   # minutes, so one job holds all three within the budget.
   sqlite-compat:
     needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
     name: ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -646,7 +693,7 @@ jobs:
   # Oldest and newest supported upstream PostgreSQL major versions.
   postgres:
     needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
     name: PostgreSQL ${{ matrix.pg-version }} (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -840,7 +887,7 @@ jobs:
   # Both supported Oracle MySQL LTS series are required on every PR.
   mysql:
     needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
     name: MySQL ${{ matrix.mysql-version }} (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1026,7 +1073,7 @@ jobs:
   # Representative LTS boundaries for MariaDB: oldest, previous, newest LTS.
   mysql-compat:
     needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
     name: MariaDB ${{ matrix.mariadb-version }} LTS (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1323,10 +1370,21 @@ jobs:
           import sys
 
           results = json.loads(os.environ["NEEDS_JSON"])
-          docs_only = results["classify"]["outputs"].get("docs_only") == "true"
+          outputs = results["classify"]["outputs"]
+          docs_only = outputs.get("docs_only") == "true"
+          tree_verified = outputs.get("tree_verified") == "true"
+          evidence = outputs.get("tree_evidence") or ""
+          # The gate jobs are skipped only on a push to master whose tree was
+          # verified by scripts/ci_lookup.py; skipped jobs never satisfy this
+          # aggregator without that evidence.
+          if tree_verified and (docs_only or not evidence or os.environ.get("GITHUB_EVENT_NAME") != "push"):
+              print("::error::tree_verified without evidence on a push (or on the documentation-only path)")
+              sys.exit(1)
           required_jobs = (
               ["classify", "docs-only"]
               if docs_only
+              else ["classify"]
+              if tree_verified
               else ["classify", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
           )
           unsuccessful = {
@@ -1341,6 +1399,11 @@ jobs:
 
           if docs_only:
               print("Documentation-only PR: matrix skipped; docs-only gate succeeded.")
+          elif tree_verified:
+              print(f"Gate jobs skipped on a verified tree. {evidence}")
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                      out.write(f"### Gate jobs skipped: tree already verified\n\n{evidence}\n")
           else:
               print("All required CI jobs succeeded.")
           PY
