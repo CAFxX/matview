@@ -23,7 +23,7 @@ import pytest
 import sqlglot.errors
 
 from matview import MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
-from matview.engines import Dialect
+from matview.engines import Dialect, EngineSubdialect, EngineVersion, MaintenanceStrategy
 from matview.name_binding import (
     guard_mysql_temporary_tables,
     mysql_creates_temporary_table,
@@ -2531,119 +2531,129 @@ class TestPgPlainViewAliasCapture(unittest.TestCase):
             pg.close()
 
 
-class TestMysqlValuesFunctionRefusal(unittest.TestCase):
-    """MySQL VALUES(col) and MariaDB VALUE(col) must be refused at registration."""
+_VALUES_SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT, s VARCHAR(8), `values` INT)"
+# Shapes whose incremental triggers evaluated the call and failed every write (1054),
+# and shapes only a full evaluation maintains; ``{f}`` is the function's name.
+_VALUES_VIEWS = {
+    "proj": "SELECT id, {f}(g) AS x FROM t",
+    "str": "SELECT id, {f}(s) AS x, CONCAT_WS('-', s, {f}(s)) AS y FROM t",
+    "filter": "SELECT id, g FROM t WHERE {f}(g) IS NULL",
+    "agg": "SELECT g, COUNT({f}(v)) AS c, MAX({f}(v)) AS m, COUNT(*) AS n FROM t GROUP BY g",
+    "key": "SELECT {f}(g) AS x, COUNT(*) AS n FROM t GROUP BY {f}(g)",
+    "union": "SELECT id, g FROM t UNION ALL SELECT id, {f}(g) FROM t",
+    "cte": "WITH c AS (SELECT id, {f}(g) AS x FROM t) SELECT id, x FROM c",
+    "derived": "SELECT d.id, d.x FROM (SELECT id, {f}(g) AS x FROM t) AS d",
+    "limit": "SELECT id, {f}(g) AS x FROM t ORDER BY id LIMIT 2",
+    "window": "SELECT id, {f}(v) AS x, SUM(v) OVER (PARTITION BY g) AS w FROM t",
+    "distinct": "SELECT DISTINCT {f}(g) AS x FROM t",
+    "subquery": "SELECT id FROM t WHERE g IN (SELECT {f}(g) FROM t)",
+}
+# Writes, including the statements where VALUES() has its other meaning.
+_VALUES_DML = [
+    ["INSERT INTO t VALUES (3, 1, 30, 'c', 3)"],
+    ["UPDATE t SET g = 2, v = 11, s = 'z' WHERE id = 1"],
+    ["INSERT INTO t VALUES (1, 5, 50, 'u', 1) ON DUPLICATE KEY UPDATE g = VALUES(g), v = VALUES(v)"],
+    [
+        "INSERT INTO t VALUES (4, 2, 40, 'd', 4), (2, 1, NULL, NULL, 2) "
+        "ON DUPLICATE KEY UPDATE g = VALUES(g), v = VALUES(v), s = VALUES(s)"
+    ],
+    ["REPLACE INTO t VALUES (4, 1, 44, 'r', 4)"],
+    ["DELETE FROM t WHERE id = 3"],
+    ["DELETE FROM t", "INSERT INTO t VALUES (7, 1, 70, 'g', 7)"],
+]
+_VALUES_CODE = "VALUES_FUNCTION_FULL_REFRESH"
 
-    def test_offline_refuses_values_and_mariadb_value_allows_column_and_remedies(self) -> None:
-        from matview.engines import EngineLimitationError, EngineSubdialect, EngineVersion
 
-        schema = parse_table_schema(
-            "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT, `values` INT);",
-            dialect=Dialect.MYSQL,
+class TestMysqlValuesFunctionFullRefresh(unittest.TestCase):
+    """MySQL VALUES(col) / MariaDB VALUE(col) in a view: kept by the full refresh."""
+
+    def test_offline_announces_full_refresh_only_for_the_function_call(self) -> None:
+        schema = parse_table_schema(_VALUES_SCHEMA + ";", dialect=Dialect.MYSQL)
+
+        mysql = EngineVersion(Dialect.MYSQL, EngineSubdialect.MYSQL, (8, 4, 0))
+        mariadb = EngineVersion(Dialect.MYSQL, EngineSubdialect.MARIADB, (11, 8, 0))
+
+        def plan(body: str, engine: EngineVersion) -> Any:
+            return generate_materialized_view(
+                schema,
+                f"CREATE VIEW mv AS {body};",
+                dialect=Dialect.MYSQL,
+                engine_version=engine,
+                ignore_limitations=True,
+            )
+
+        def codes(body: str, engine: EngineVersion) -> List[str]:
+            return [d.code for d in plan(body, engine).strategy_diagnostics if d.code == _VALUES_CODE]
+
+        for name, body in _VALUES_VIEWS.items():
+            with self.subTest(view=name):
+                got = plan(body.format(f="VALUES"), mysql)
+                self.assertEqual(got.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                # Offline, an inlined CTE or derived table reads as
+                # "(VALUES ..)" and is announced for its shape instead.
+                if name not in ("cte", "derived"):
+                    self.assertEqual(codes(body.format(f="VALUES"), mysql), [_VALUES_CODE])
+        # Offline, MariaDB's VALUE() has no known result type unless cast.
+        for body in (
+            _VALUES_VIEWS["filter"].format(f="VALUE"),
+            _VALUES_VIEWS["subquery"].format(f="value"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(codes(body, mariadb), [_VALUES_CODE])
+        message = next(
+            d.message
+            for d in plan("SELECT id, VALUES(g) AS x FROM t", mysql).strategy_diagnostics
+            if d.code == _VALUES_CODE
         )
-        mysql_ev = EngineVersion(Dialect.MYSQL, EngineSubdialect.MYSQL, (8, 4, 0))
-        mariadb_ev = EngineVersion(Dialect.MYSQL, EngineSubdialect.MARIADB, (11, 8, 0))
-
-        for label, sql, ev in (
-            ("mysql_select_values", "SELECT id, VALUES(g) AS vg FROM t", mysql_ev),
-            ("mysql_select_values_lower", "SELECT id, values(g) AS vg FROM t", mysql_ev),
-            ("mysql_where_values", "SELECT id, g FROM t WHERE VALUES(g) IS NULL", mysql_ev),
-            ("mysql_agg_values", "SELECT g, COUNT(VALUES(v)) AS c FROM t GROUP BY g", mysql_ev),
-            ("mysql_union_values", "SELECT id, g FROM t UNION ALL SELECT id, VALUES(g) FROM t", mysql_ev),
-            ("mariadb_select_value", "SELECT id, VALUE(g) AS vg FROM t", mariadb_ev),
-            ("mariadb_select_value_lower", "SELECT id, value(g) AS vg FROM t", mariadb_ev),
-            ("mariadb_where_value", "SELECT id, g FROM t WHERE VALUE(g) IS NULL", mariadb_ev),
+        self.assertIn("exact result required: falling back to strategy", message)
+        for body in (
+            "SELECT id, `values` FROM t",  # a column, not a call
+            "SELECT id, NULL AS x FROM t",  # the announced remedy
         ):
-            with self.subTest(phase="refused", case=label):
-                # Refused under bare default settings (no ignore_limitations),
-                # under accept_limitations=['MYSQL_NO_TRUNCATE_TRIGGER'] (default non-ignore opt-in),
-                # and under ignore_limitations=True.
-                with self.assertRaises((UnsupportedMaterializedViewError, EngineLimitationError)):
-                    generate_materialized_view(
-                        schema,
-                        f"CREATE VIEW mv_{label} AS {sql};",
-                        dialect=Dialect.MYSQL,
-                        engine_version=ev,
-                    )
-                with self.assertRaises(UnsupportedMaterializedViewError) as ctx_def:
-                    generate_materialized_view(
-                        schema,
-                        f"CREATE VIEW mv_{label} AS {sql};",
-                        dialect=Dialect.MYSQL,
-                        accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
-                        engine_version=ev,
-                    )
-                self.assertIn("ON DUPLICATE KEY UPDATE", str(ctx_def.exception))
-                with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
-                    generate_materialized_view(
-                        schema,
-                        f"CREATE VIEW mv_{label} AS {sql};",
-                        dialect=Dialect.MYSQL,
-                        ignore_limitations=True,
-                        engine_version=ev,
-                    )
-                self.assertIn("ON DUPLICATE KEY UPDATE", str(ctx.exception))
+            with self.subTest(body=body):
+                self.assertEqual(plan(body, mysql).strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                self.assertEqual(codes(body, mysql), [])
 
-        for label, sql, ev in (
-            ("mysql_col_named_values", "SELECT id, `values` FROM t", mysql_ev),
-            ("mysql_remedy_null", "SELECT id, NULL AS vg FROM t", mysql_ev),
-            ("mysql_remedy_col", "SELECT id, g AS vg FROM t", mysql_ev),
-            ("mariadb_col_named_values", "SELECT id, `values` FROM t", mariadb_ev),
-        ):
-            with self.subTest(phase="allowed", case=label):
-                plan = generate_materialized_view(
-                    schema,
-                    f"CREATE VIEW mv_{label} AS {sql};",
-                    dialect=Dialect.MYSQL,
-                    ignore_limitations=True,
-                    engine_version=ev,
-                )
-                self.assertEqual(plan.view_name, f"mv_{label}")
-
-    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
-    def test_native_mysql_and_mariadb_refuse_values_and_maintain_remedies(self) -> None:
+    @unittest.skipUnless(MY_DSN, "MYSQL_DSN not set")
+    def test_native_views_equal_the_live_view(self) -> None:
         my = _My()
         try:
             conn = my.connect()
-            _run(conn, "CREATE TABLE t_vals (id INT PRIMARY KEY, g INT, v INT, `values` INT)")
-            _run(conn, "INSERT INTO t_vals VALUES (1, 10, 100, 7), (2, 20, 200, 9)")
+            fn = "VALUE" if my.mariadb else "VALUES"
+            _run(conn, _VALUES_SCHEMA.replace("TABLE t ", "TABLE w "))
+            _run(conn, "DROP TABLE t")
+            _run(conn, "RENAME TABLE w TO t")
+            _run(conn, "INSERT INTO t VALUES (1, 1, 10, 'a', 1), (2, 2, 20, 'b', 2)")
+            _run(conn, f"CREATE VIEW pv AS SELECT id, {fn}(g) AS x FROM t")
             conn.commit()
-            mgr = my.manager(conn)
-            bad_fn = "VALUE" if my.mariadb else "VALUES"
-            for label, sql in (
-                ("sel", f"SELECT id, {bad_fn}(g) AS vg FROM t_vals"),
-                ("sel_lower", f"SELECT id, {bad_fn.lower()}(g) AS vg FROM t_vals"),
-                ("whr", f"SELECT id, g FROM t_vals WHERE {bad_fn}(g) IS NULL"),
-                ("agg", f"SELECT g, COUNT({bad_fn}(v)) AS c FROM t_vals GROUP BY g"),
-            ):
-                with self.subTest(phase="refused", case=label):
-                    # Refused under default settings (no ignore_limitations).
-                    with self.assertRaises(UnsupportedMaterializedViewError) as ctx_def:
-                        mgr.register_view(
-                            f"CREATE VIEW mv_bad_{label} AS {sql};",
-                            accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
-                        )
-                    self.assertIn("ON DUPLICATE KEY UPDATE", str(ctx_def.exception))
-                    conn.rollback()
-                    with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
-                        mgr.register_view(f"CREATE VIEW mv_bad_{label} AS {sql};", ignore_limitations=True)
-                    self.assertIn("ON DUPLICATE KEY UPDATE", str(ctx.exception))
-                    conn.rollback()
+            bodies = {name: body.format(f=fn) for name, body in _VALUES_VIEWS.items()}
+            bodies["plain_view"] = "SELECT id, x FROM pv"
+            # The remedy the announcement names.
+            bodies["remedy"] = "SELECT id, NULL AS x FROM t"
+            for name, body in bodies.items():
+                _run(conn, f"CREATE VIEW live_{name} AS {body}")
+                plan = my.register(conn, f"mv_{name}", body)
+                # MySQL stores VALUES(col) as NULL in a plain view, and announces
+                # an inlined CTE or derived table for its shape instead.
+                expected = name != "remedy" and (my.mariadb or name not in ("plain_view", "cte", "derived"))
+                self.assertEqual(
+                    any(d.code == _VALUES_CODE for d in plan.strategy_diagnostics), expected, name
+                )
 
-            ok_views = [
-                ("mv_ok_null", "SELECT id, NULL AS vg FROM t_vals"),
-                ("mv_ok_col", "SELECT id, g AS vg FROM t_vals"),
-                ("mv_ok_values_col", "SELECT id, `values` FROM t_vals"),
-            ]
-            for vname, body in ok_views:
-                mgr.register_view(f"CREATE VIEW {vname} AS {body};", ignore_limitations=True)
-                self.assertEqual(_bag(_run(conn, f"SELECT * FROM {vname}")), _bag(_run(conn, body)), vname)
+            def check(step: str) -> None:
+                for name in bodies:
+                    got = _run(conn, f"SELECT * FROM mv_{name}")
+                    want = _run(conn, f"SELECT * FROM live_{name}")
+                    self.assertEqual(_bag(got), _bag(want), f"{name} after {step}")
 
-            _run(conn, "INSERT INTO t_vals VALUES (3, 30, 300, 11)")
-            _run(conn, "UPDATE t_vals SET g = 15, `values` = 8 WHERE id = 1")
-            _run(conn, "DELETE FROM t_vals WHERE id = 2")
-            conn.commit()
-            for vname, body in ok_views:
-                self.assertEqual(_bag(_run(conn, f"SELECT * FROM {vname}")), _bag(_run(conn, body)), vname)
+            check("populate")
+            for statements in _VALUES_DML:
+                for statement in statements:
+                    _run(conn, statement)
+                conn.commit()
+                check(statements[-1])
+            _run(conn, "UPDATE t SET g = 9")
+            conn.rollback()
+            check("rollback")
         finally:
             my.close()
