@@ -689,7 +689,7 @@ def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> 
     if not isinstance(push, dict) or list(push.get("branches") or []) != ["master"]:
         errors.append("ci-extended.yml push trigger must be restricted to master")
     # Fresh random seeds are explored at least this often even if no merge arrives (and a steady
-    # stream of merges, each cancelling the previous push run, cannot starve them).
+    # stream of merges cannot starve them).
     crons = [str(c.get("cron")) for c in triggers.get("schedule") or [] if isinstance(c, dict)]
     gaps = [] if len(crons) != 1 else _cron_hour_gaps(crons[0])
     if not gaps or max(gaps) > EXTENDED_MAX_SCHEDULE_GAP_HOURS:
@@ -699,10 +699,10 @@ def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> 
     concurrency = extended.get("concurrency") or {}
     if "github.event_name" not in str(concurrency.get("group", "")):
         errors.append("ci-extended.yml concurrency group must separate events (push must not cancel the scheduled run)")
-    # Only a push run is superseded (by the next push, which runs the newest tip); scheduled and
-    # manual runs are never cancelled in progress.
-    if str(concurrency.get("cancel-in-progress")).replace(" ", "") != "${{github.event_name=='push'}}":
-        errors.append("ci-extended.yml must cancel in-progress runs of the push event only")
+    # No run is cancelled in progress: its runner-minutes would be thrown away. Superseded pushes
+    # are dropped while still pending (GitHub keeps one pending run per group).
+    if str(concurrency.get("cancel-in-progress")).lower() != "false":
+        errors.append("ci-extended.yml must never cancel a running fuzz run")
 
     perms = extended.get("permissions") or {}
     if perms != {"contents": "read"}:
@@ -860,9 +860,9 @@ class TestFuzzTiering(unittest.TestCase):
         errors = extended_workflow_errors(wf, self.gate)
         self.assertTrue(any("triggers" in e for e in errors), errors)
         self.assertTrue(any("issues: write" in e for e in errors), errors)
-        self.assertTrue(any("push event only" in e for e in errors), errors)
-        wf["concurrency"]["cancel-in-progress"] = False
-        self.assertTrue(any("push event only" in e for e in extended_workflow_errors(wf, self.gate)))
+        self.assertTrue(any("never cancel" in e for e in errors), errors)
+        wf["concurrency"]["cancel-in-progress"] = "${{ github.event_name == 'push' }}"
+        self.assertTrue(any("never cancel" in e for e in extended_workflow_errors(wf, self.gate)))
 
     def test_extended_schedule_must_keep_the_daily_seed_volume(self) -> None:
         import copy
@@ -965,6 +965,7 @@ class TestFuzzFailureReport(unittest.TestCase):
 # ==============================================================================
 
 CI_DEFERRED_WEEKLY_CRON = "17 3 * * 0"
+CI_DEFERRED_MAX_RUNNERS = 6
 CI_DEFERRED_NIGHTLY_CRON = "17 3 * * 1-6"
 GATE_JOB_TIMEOUT_MAX = 25
 DEFERRED_JOB_TIMEOUT_MAX = {"python-deferred": 30, "compatibility-sweep": 30, "dependency-minimum": 30,
@@ -1483,6 +1484,14 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
     if "github.event_name" not in str(concurrency.get("group", "")) or \
             str(concurrency.get("cancel-in-progress")).lower() != "false":
         errors.append("ci-deferred.yml concurrency must separate events and never cancel a running sweep")
+    # The sweep gates nothing and shares the account's runners with pull requests: its matrix jobs
+    # run at the same time, so their max-parallel bounds add up to the runners it can hold.
+    bounds = {jid: (job.get("strategy") or {}).get("max-parallel")
+              for jid, job in deferred["jobs"].items() if (job.get("strategy") or {}).get("matrix")}
+    if not all(isinstance(n, int) and n >= 1 for n in bounds.values()) \
+            or sum(bounds.values()) > CI_DEFERRED_MAX_RUNNERS:
+        errors.append(f"ci-deferred.yml matrix jobs must set max-parallel summing to at most "
+                      f"{CI_DEFERRED_MAX_RUNNERS} runners, got {bounds}")
     if str((deferred.get("env") or {}).get("PYTHONUNBUFFERED")) != "1":
         errors.append("ci-deferred.yml must set PYTHONUNBUFFERED=1")
 
@@ -1664,6 +1673,15 @@ class TestWorkflowHygiene(unittest.TestCase):
             step["run"] = str(step.get("run", "")).replace("pg_isready -h 127.0.0.1 ", "pg_isready ")
         errors = pg_readiness_probe_errors(wfs)
         self.assertTrue(any("ci-deferred.yml fuzz-stress" in e for e in errors), errors)
+
+    def test_deferred_sweep_runner_bound_validator_detects_a_missing_or_raised_bound(self) -> None:
+        import copy
+
+        for lost in (None, CI_DEFERRED_MAX_RUNNERS):
+            wf = copy.deepcopy(self.deferred)
+            wf["jobs"]["compatibility-sweep"]["strategy"]["max-parallel"] = lost
+            errors = deferred_workflow_errors(wf, self.requirements)
+            self.assertTrue(any("max-parallel" in e for e in errors), (lost, errors))
 
     def test_timeout_validator_detects_missing_and_excessive_timeouts(self) -> None:
         import copy

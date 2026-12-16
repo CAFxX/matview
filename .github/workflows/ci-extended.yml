@@ -24,22 +24,22 @@ name: CI — Extended Random-Seed Fuzz
 # - Measured (first run, 2026-11-18): SQLite 11 min, PostgreSQL 18 12 min,
 #   MySQL 8.4 15 min, MariaDB 12.3 26 min (about 2x the others; the critical
 #   path). The 120 min timeouts leave >4x margin.
-# - Concurrency: one group per event type and ref. Only a push run is cancelled
-#   in progress, by the next push: a burst of merges runs the fuzz once, on the
-#   newest tip (it used to run the whole 55 minutes, ~195 runner minutes, for
-#   every merge). Scheduled and manual runs are never cancelled (their groups are
-#   separate), so exploration cannot be starved by a steady stream of merges.
+# - Concurrency: one group per event type and ref, and no run is cancelled in
+#   progress: cancelling push runs threw away 758 runner-minutes in 10 hours of
+#   merges. A burst of merges still does not pile up: GitHub keeps one running
+#   and one pending run per group, and a newer push replaces the pending one, so
+#   the newest tip runs next. Scheduled and manual runs have their own groups, so
+#   exploration cannot be starved by a steady stream of merges.
 # - Volume: the schedule runs every 6 hours (it was nightly) so that the number of
 #   fresh random-seed campaigns per day does not drop: 4 scheduled runs plus the
-#   run of the newest tip of every burst of merges, against 4.0 completed runs
-#   per day in 2026-12-01..15 (46 push + 14 nightly; the old group kept one
-#   running and one pending run per burst). Every run draws its own random seeds
+#   push runs, against 4.0 completed runs per day in 2026-12-01..15 (46 push +
+#   14 nightly). Every run draws its own random seeds
 #   and a failing seed is reported with a replay command that pins it, so no
 #   failure needs a run per commit to be attributed. The fuzz itself is unchanged.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref_name }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: false
 
 on:
   push:
