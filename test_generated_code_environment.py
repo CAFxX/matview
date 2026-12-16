@@ -536,7 +536,7 @@ def test_pg_functions_pin_a_concrete_search_path_ending_in_pg_temp(pg: _Pg) -> N
     )
     assert configs
     for name, config in configs:
-        assert config == ["search_path=mv_env, public, pg_temp"], (name, config)
+        assert config == ["search_path=pg_catalog, mv_env, public, pg_temp"], (name, config)
     # The manager restores the caller's session setting.
     assert _run(conn, "SHOW search_path") == [('"$user", mv_env, public',)]
     conn.commit()
@@ -711,7 +711,7 @@ def test_pg_rendered_script_pins_the_search_path(pg: _Pg) -> None:
         "SELECT p.proconfig FROM pg_proc p JOIN pg_trigger g ON g.tgfoid = p.oid "
         "WHERE g.tgrelid = 'mv_env.t'::regclass AND p.proconfig IS NOT NULL",
     ):
-        assert config == ["search_path=mv_env, pg_temp"], config
+        assert config == ["search_path=pg_catalog, mv_env, pg_temp"], config
     writer = pg.connect(autocommit=True, path="mv_env")
     _shadow_with_temp_tables(writer, "mv_env")
     _mutate(writer)

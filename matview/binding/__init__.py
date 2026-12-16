@@ -66,6 +66,7 @@ __all__ = [
     "dependency_remedies",
     "driver_family",
     "owned_connector",
+    "postgres_creatable_schemas",
     "relation_outputs",
     "resolve_relations",
     "restoring_idle_caller",
@@ -96,6 +97,7 @@ class BindFailure(str, enum.Enum):
     CLEANUP_FAILED = "cleanup_failed"  # the bind object could not be dropped
     UNSUPPORTED_READ = "unsupported_read"  # the definition reads rows that matview cannot maintain
     ROW_LEVEL_SECURITY = "row_level_security"  # PostgreSQL: a table read has row-level security enabled
+    CREATABLE_SCHEMA = "creatable_schema"  # PostgreSQL: another role can create objects in a schema the code must search
 
 
 _REMEDIES = {
@@ -129,6 +131,12 @@ _REMEDIES = {
         "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above, which remove the security "
         "policy for every role (NO FORCE ROW LEVEL SECURITY alone is not enough: a writing role that is not the "
         "table owner is still filtered), or do not register views over tables with row-level security"
+    ),
+    BindFailure.CREATABLE_SCHEMA: (
+        "run one of the alternatives named above as the schema owner or a superuser (each says what it costs), or register from a schema that only "
+        "the registering role can create objects in (set the connection's search_path to it, for example "
+        "options=-csearch_path%3Dmy_schema in the database URL), and keep other roles from creating objects in "
+        "the schemas the view's functions, operators and types live in"
     ),
 }
 
@@ -242,6 +250,11 @@ class BoundView:
     # Assumptions the engine could not verify for this bind (for example MySQL
     # temporary tables of the caller's session, which no catalog lists).
     caveats: Tuple[str, ...] = ()
+    # PostgreSQL: the schemas generated code resolves names in, between
+    # ``pg_catalog`` and ``pg_temp``: the registering session's effective
+    # schemas that no other role can create objects in. Empty when the engine
+    # has no such path or the session has no usable schema.
+    code_search_path: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         assert self.relations_complete or not self.column_reads_complete, "columns of unlisted relations are unknown"
@@ -519,5 +532,17 @@ def relation_outputs(conn: Any, engine: str, relation: str) -> Union[Tuple[Outpu
             cur.execute("SELECT DATABASE()")
             return _mysql.relation_outputs(cur, str(cur.fetchall()[0][0]), relation)
         return CannotBind(BindFailure.UNSUPPORTED_ENGINE, f"no catalog reader for {engine}")
+    finally:
+        cur.close()
+
+
+def postgres_creatable_schemas(conn: Any, schemas: Sequence[str]) -> FrozenSet[str]:
+    """Which of ``schemas`` another role can create objects in (see
+    ``_postgres._code_search_path``), read on ``conn`` in its current transaction."""
+    from matview.binding import _postgres
+
+    cur = conn.cursor()
+    try:
+        return _postgres.creatable_schemas(cur, schemas)
     finally:
         cur.close()

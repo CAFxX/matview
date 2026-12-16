@@ -63,7 +63,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from .._host import MixinHost
 from ..engines import AggFunc, UnsupportedMaterializedViewError
 from ..logical_ir import SelectItem, TableSchema
-from ..name_binding import pg_dollar_quote
+from ..name_binding import pg_dollar_quote, pg_function_search_path
 from .templates import render_procedural_sql
 
 SIGN = "__mv_s"
@@ -274,6 +274,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             ddls.append(
                 render_procedural_sql(
                     "pg_before_bracket_function",
+                    search_path_clause=self._pg_search_path_clause(),
                     fn_name=fn_before,
                     lock_reg=lock_reg,
                     src_bit=bracket.source_bit,
@@ -300,6 +301,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 ddls.append(
                     render_procedural_sql(
                         "pg_bracketed_statement_function",
+                        search_path_clause=self._pg_search_path_clause(),
                         fn_name=fn,
                         lock_reg=lock_reg,
                         guard_table=guard_table[event],
@@ -315,6 +317,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 ddls.append(
                     render_procedural_sql(
                         "pg_statement_function",
+                        search_path_clause=self._pg_search_path_clause(),
                         fn_name=fn,
                         guard_table=guard_table[event],
                         body_sql=bodies[event].strip(),
@@ -343,6 +346,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             ddls.append(
                 render_procedural_sql(
                     "pg_bracketed_truncate_function",
+                    search_path_clause=self._pg_search_path_clause(),
                     fn_name=fn_trunc,
                     lock_reg=lock_reg,
                     overlap_lock_sql=bracket.overlap_lock_sql.strip(),
@@ -354,6 +358,7 @@ class PgStatementMaintenanceMixin(MixinHost):
             ddls.append(
                 render_procedural_sql(
                     "pg_truncate_function",
+                    search_path_clause=self._pg_search_path_clause(),
                     fn_name=fn_trunc,
                     trunc_block=trunc_body.strip(),
                     repair_fence_sql=repair_fence_sql,
@@ -587,6 +592,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         )
         return render_procedural_sql(
             "pg_reconcile_function",
+            search_path_clause=self._pg_search_path_clause(),
             fn_name=fn_name,
             lock_reg=lock_reg,
             any_staged_cond=any_staged,
@@ -2151,6 +2157,15 @@ class PgStatementMaintenanceMixin(MixinHost):
         p = self.object_prefix if self.object_prefix else "__matview_"
         return self._bounded_ident(f"{p}key_", self.logical_view_name)
 
+    def _pg_search_path_clause(self) -> str:
+        """The ``SET search_path`` every generated function carries: the path the
+        engine's binding found safe (see ``pg_function_search_path``); a plan
+        compiled offline has none and takes the path of the session that applies
+        it (``SET search_path FROM CURRENT``)."""
+        if not self.view.code_search_path:
+            return "SET search_path FROM CURRENT"
+        return f"SET search_path = {pg_function_search_path(self.view.code_search_path)}"
+
     def _pg_key_text_fn_ddl(self) -> str:
         """``<fn>(anyelement) RETURNS text``: equal values give equal text.
 
@@ -2318,7 +2333,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         )
         return (
             f"CREATE OR REPLACE FUNCTION {fn}(v anyelement) RETURNS text\n"
-            "LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET search_path FROM CURRENT AS "
+            f"LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE {self._pg_search_path_clause()} AS "
             f"{pg_dollar_quote(body, 'mv_key')};"
         )
 

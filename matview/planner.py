@@ -2018,6 +2018,7 @@ class PlannerMixin(MixinHost):
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
+            code_search_path=v.code_search_path,
         )
 
     def _try_unwrap_simple_cte_or_derived_view(self, v: ViewSpec, _depth: int = 0) -> ViewSpec:
@@ -2359,6 +2360,7 @@ class PlannerMixin(MixinHost):
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
+            code_search_path=v.code_search_path,
         )
 
     def _decompose_compound_aggregates_and_having(

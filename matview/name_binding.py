@@ -5,8 +5,10 @@ that session may change what it does:
 
 * every PostgreSQL body is dollar-quoted with a delimiter its text cannot contain
   (`pg_dollar_quote`);
-* PostgreSQL functions run with a concrete ``search_path`` ending in ``pg_temp``
-  (`pg_pinned_search_path`), and their reads of the tables the view reads are
+* PostgreSQL functions run with a concrete ``search_path`` of ``pg_catalog``, the
+  schemas no other role can create objects in, and ``pg_temp``
+  (`pg_function_search_path`; the registrant's own effective schemas while a plan
+  is hand-applied or compiled offline, `pg_pinned_search_path`), and their reads of the tables the view reads are
   schema-qualified where the code is generated: the view's query and the
   fragments derived from it by `qualify_pg_view_sources`, the generator's own
   references by ``_q_source``;
@@ -76,6 +78,16 @@ def pg_pinned_search_path(schemas: Sequence[str]) -> Optional[str]:
         return None
     quoted = [s if _pg_plain_name(s) else '"' + s.replace('"', '""') + '"' for s in kept]
     return ", ".join([*quoted, "pg_temp"])
+
+
+def pg_function_search_path(schemas: Sequence[str]) -> str:
+    """The ``search_path`` the maintenance functions record: ``pg_catalog`` first
+    (listed, so it is searched before everything else), then ``schemas`` (the
+    registrant's effective schemas that no other role can create objects in,
+    see ``matview.binding``; an explicit ``pg_catalog`` keeps its place), then
+    ``pg_temp`` last."""
+    quoted = ['"' + s.replace('"', '""') + '"' for s in schemas]  # always: "order" and "user" are keywords
+    return ", ".join([*([] if "pg_catalog" in schemas else ["pg_catalog"]), *quoted, "pg_temp"])
 
 
 def _pg_plain_name(name: str) -> bool:
@@ -717,6 +729,7 @@ __all__: Tuple[str, ...] = (
     "guard_mysql_temporary_tables",
     "mysql_creates_temporary_table",
     "pg_dollar_quote",
+    "pg_function_search_path",
     "pg_pinned_search_path",
     "pg_script_pin_statements",
     "qualify_pg_query",

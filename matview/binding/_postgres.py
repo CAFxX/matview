@@ -14,7 +14,7 @@ relations of kind ``partition``: a write to a partition changes the view."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from matview.binding import (
     BindFailure,
@@ -198,6 +198,10 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
     deps = _dependencies(cur, oid)
     if deps.row_security:
         return CannotBind(BindFailure.ROW_LEVEL_SECURITY, _row_security_detail(deps.row_security))
+    # Before the search_path is emptied below: the session's own path decides it.
+    code_path = _code_search_path(cur, deps)
+    if isinstance(code_path, CannotBind):
+        return code_path
     # Under an empty search_path the text qualifies every relation (and any
     # function or operator outside pg_catalog).
     canonical = str(_rows(cur, "SELECT set_config('search_path', '', true), pg_get_viewdef(%s::oid, false)",
@@ -223,6 +227,7 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
         functions=deps.functions,
         settings=session.settings,
         caveats=deps.caveats,
+        code_search_path=code_path,
     )
 
 
@@ -311,6 +316,71 @@ _DEPS_SQL = (
 )
 
 
+# The identity of a function whose body is source text (not internal or C code) and
+# does not pin its own search_path (a ``BEGIN ATOMIC`` body is bound when the function
+# is created, so it resolves nothing at run time): it resolves the names in its body through the
+# path of whoever calls it, so it needs the path of the maintenance code to be the
+# one the view was registered under. NULL for anything else.
+_PIN_SQL = (
+    "(SELECT substr(c, 13) FROM unnest(COALESCE({p}.proconfig, '{{}}'::text[])) c "
+    "WHERE c LIKE 'search_path=%%' LIMIT 1)"
+)
+
+_BODY_SQL = (
+    "CASE WHEN to_jsonb({p}) ->> 'prosqlbody' IS NULL AND {p}.prolang NOT IN (SELECT oid FROM pg_language WHERE lanname IN ('internal', 'c')) "
+    "AND NOT EXISTS (SELECT 1 FROM unnest(COALESCE({p}.proconfig, '{{}}'::text[])) c "
+    "WHERE c LIKE 'search_path=%%') "
+    "THEN (SELECT quote_ident(nn.nspname) FROM pg_namespace nn WHERE nn.oid = {p}.pronamespace) "
+    "|| '.' || quote_ident({p}.proname) || '(' || pg_get_function_identity_arguments({p}.oid) || ')' END"
+)
+
+# What a rule resolved by name outside pg_catalog: the function, operator, type or
+# collation, with its schema (the server resolves such a name through the
+# search_path again whenever the text is run).
+_NAMED_OBJECTS_SQL = (
+    "SELECT n.nspname, x.what, x.body, x.pin FROM pg_depend d JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass "
+    "AND d.objid = r.oid "
+    "CROSS JOIN LATERAL ("
+    "SELECT p.pronamespace AS nsp, 'function ' || p.proname AS what, " + _BODY_SQL.format(p="p") + " AS body, "
+    + _PIN_SQL.format(p="p") + " AS pin "
+    "FROM pg_proc p WHERE d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid "
+    "UNION ALL SELECT p.pronamespace, 'function ' || p.proname, " + _BODY_SQL.format(p="sf") + ", "
+    + _PIN_SQL.format(p="sf") + " "
+    "FROM pg_proc p JOIN pg_aggregate g ON g.aggfnoid = p.oid JOIN pg_proc sf ON sf.oid IN ("
+    "g.aggtransfn::oid, g.aggfinalfn::oid, g.aggcombinefn::oid, g.aggserialfn::oid, g.aggdeserialfn::oid, "
+    "g.aggmtransfn::oid, g.aggminvtransfn::oid, g.aggmfinalfn::oid) "
+    "WHERE d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid "
+    "UNION ALL SELECT o.oprnamespace, 'operator ' || o.oprname, " + _BODY_SQL.format(p="f") + ", "
+    + _PIN_SQL.format(p="f") + " "
+    "FROM pg_operator o LEFT JOIN pg_proc f ON f.oid = o.oprcode::oid "
+    "WHERE d.refclassid = 'pg_operator'::regclass AND o.oid = d.refobjid "
+    "UNION ALL SELECT t.typnamespace, 'type ' || t.typname, NULL, NULL FROM pg_type t "
+    "WHERE d.refclassid = 'pg_type'::regclass AND t.oid = d.refobjid "
+    "UNION ALL SELECT c.collnamespace, 'collation ' || c.collname, NULL, NULL FROM pg_collation c "
+    "WHERE d.refclassid = 'pg_collation'::regclass AND c.oid = d.refobjid) x "
+    "JOIN pg_namespace n ON n.oid = x.nsp "
+    "WHERE r.ev_class = %s AND n.nspname <> 'pg_catalog'"
+)
+
+# The types of the columns of the relations given, and the types they are made of
+# (domain bases, array elements, range and multirange parts, composite members),
+# outside pg_catalog: generated code names them when it stages or compares rows.
+_COLUMN_TYPES_SQL = (
+    "WITH RECURSIVE ty(oid) AS ("
+    "SELECT a.atttypid FROM pg_attribute a WHERE a.attrelid = ANY(%s) AND a.attnum > 0 AND NOT a.attisdropped "
+    "UNION SELECT parts.oid FROM ty JOIN pg_type t ON t.oid = ty.oid "
+    "CROSS JOIN LATERAL ("
+    "SELECT t.typbasetype AS oid WHERE t.typtype = 'd' "
+    "UNION ALL SELECT t.typelem WHERE t.typcategory = 'A' AND t.typelem <> 0 "
+    "UNION ALL SELECT g.rngsubtype FROM pg_range g WHERE g.rngtypid = t.oid "
+    "UNION ALL SELECT g.rngtypid FROM pg_range g WHERE g.rngmultitypid = t.oid "
+    "UNION ALL SELECT a2.atttypid FROM pg_attribute a2 WHERE t.typtype = 'c' AND a2.attrelid = t.typrelid "
+    "AND a2.attnum > 0 AND NOT a2.attisdropped) parts) "
+    "SELECT DISTINCT n.nspname, 'type ' || t.typname FROM ty JOIN pg_type t ON t.oid = ty.oid "
+    "JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname <> 'pg_catalog'"
+)
+
+
 @dataclass(frozen=True)
 class _Dependencies:
     relations: Tuple[RelationRef, ...]
@@ -320,6 +390,16 @@ class _Dependencies:
     relations_complete: bool
     columns_complete: bool
     caveats: Tuple[str, ...]
+    # Oids of the view and every relation it reads, nested views included.
+    relation_oids: Tuple[int, ...] = ()
+    # (schema, description) of every function, operator, type and collation outside
+    # pg_catalog that the definition resolved by name (the nested views' too).
+    named_objects: Tuple[Tuple[str, str], ...] = ()
+    # Signatures of the functions among them whose source-text body resolves names
+    # through the caller's search_path (no search_path of their own).
+    unpinned_functions: Tuple[str, ...] = ()
+    # (description, search_path setting) of the functions among them that pin their own.
+    pinned_paths: Tuple[Tuple[str, str], ...] = ()
 
 
 def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
@@ -335,12 +415,22 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
     gaps: Dict[str, bool] = {}
     seen: Set[int] = {view_oid}
     partitioned: Set[int] = set()
+    named_objects: Set[Tuple[str, str]] = set()
+    unpinned: Set[str] = set()
+    pinned_paths: Set[Tuple[str, str]] = set()
+    oids: Set[int] = {view_oid}
     pending: List[Tuple[int, int]] = [(view_oid, 0)]
     while pending:
         oid, depth = pending.pop()
         if depth > _MAX_VIEW_DEPTH:
             gaps[_CAVEAT_DEPTH] = True
             continue
+        for nsp, what, body, pin in _rows(cur, _NAMED_OBJECTS_SQL, (oid,)):
+            named_objects.add((str(nsp), str(what)))
+            if body is not None:
+                unpinned.add(str(body))
+            if pin is not None:
+                pinned_paths.add((f"{what} of {nsp}", str(pin)))
         by_relation: Dict[int, Tuple[RelationRef, Set[Optional[str]]]] = {}
         for is_rel, ref, sub, nsp, rel, kind, att, fnsp, fname, fvol, fset, whole_row, children, rls in _rows(
             cur, _DEPS_SQL, (oid, oid)
@@ -363,6 +453,7 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
                 row_security.add(relation)
             entry = by_relation.setdefault(int(ref), (relation, set()))
             entry[1].add(None if int(sub) == 0 or att is None else str(att))
+        oids.update(by_relation)
         for ref, (relation, columns) in by_relation.items():
             relations.add(relation)
             if relation.kind == "partitioned table":
@@ -377,6 +468,10 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
                 reads.add(ColumnRead(schema=relation.schema, table=relation.name, column=column))
     relations |= _partitions(cur, partitioned)
     return _Dependencies(
+        relation_oids=tuple(sorted(oids)),
+        named_objects=tuple(sorted(named_objects)),
+        unpinned_functions=tuple(sorted(unpinned)),
+        pinned_paths=tuple(sorted(pinned_paths)),
         relations=tuple(sorted(relations)),
         row_security=tuple(sorted(row_security)),
         reads=tuple(sorted(reads, key=_read_key)),
@@ -384,6 +479,178 @@ def _dependencies(cur: Any, view_oid: int) -> _Dependencies:
         relations_complete=not any(gaps.values()),
         columns_complete=not gaps,
         caveats=tuple(sorted(gaps)),
+    )
+
+
+
+# Who can put objects into a schema: for the schema's owner and for every grantee of
+# CREATE in its ACL (``oid`` 0 is PUBLIC), the login roles that are members of it (a
+# member can ``SET ROLE`` to it whether or not it inherits its privileges) and are
+# neither superusers nor the registering role or a member of it (those can do
+# anything the registering role can). The owner can always grant itself CREATE, so it
+# counts whether or not the ACL lists it. ``pg_database_owner`` has the database
+# owner as its member.
+_CREATORS_SQL = (
+    "SELECT n.nspname, pw.oid = 0, pw.oid = n.nspowner, "
+    "CASE pw.oid WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(pw.oid) END, "
+    "COALESCE((SELECT array_agg(r.rolname::text ORDER BY r.rolname) FROM pg_roles r "
+    "WHERE r.rolcanlogin AND NOT r.rolsuper "
+    "AND NOT pg_has_role(r.oid, current_user, 'MEMBER') AND NOT pg_has_role(r.oid, session_user, 'MEMBER') "
+    "AND (pw.oid = 0 OR pg_has_role(r.oid, pw.oid, 'MEMBER'))), '{}'::text[]) "
+    "FROM pg_namespace n CROSS JOIN LATERAL ("
+    "SELECT n.nspowner AS oid UNION "
+    "SELECT a.grantee FROM aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a "
+    "WHERE a.privilege_type = 'CREATE') pw "
+    "WHERE n.nspname = ANY(%s) AND NOT EXISTS (SELECT 1 FROM pg_roles q WHERE q.oid = pw.oid AND q.rolsuper)"
+)
+
+_OWN_SCHEMA_REASON = "the view's maintenance tables and functions are created there"
+
+
+@dataclass(frozen=True)
+class _Creators:
+    """Why other roles can create objects in a schema: ``public`` (PUBLIC has CREATE)
+    or the roles ``who`` (login roles) that are members of ``holder``, the schema's
+    owner (``owner``) or a grantee of CREATE."""
+
+    holder: str
+    owner: bool
+    public: bool
+    who: Tuple[str, ...]
+
+
+def _code_search_path(cur: Any, deps: _Dependencies) -> Union[Tuple[str, ...], CannotBind]:
+    """The schemas generated code resolves names in, after ``pg_catalog`` and
+    before ``pg_temp``: the registering session's effective schemas that no
+    other role can create objects in.
+
+    The server calls the candidate whose argument types match a call exactly,
+    wherever it sits on the path, so a schema others can create in lets them
+    replace a catalog function or operator that a call matches only through an
+    implicit conversion (``lower(varchar)`` beside ``lower(text)``). A schema
+    left out of the path cannot do it; one the generated code needs (the one
+    it creates its objects in, and those that hold a function, operator, type
+    or collation the view resolved by name) cannot be left out, so the view is
+    refused while another role can create in it. So is a view calling a function
+    whose body resolves names through the caller's path, when a schema has to be
+    left out: the body would resolve differently than it does for the live view.
+    A function that pins a search_path of its own makes the schemas of that path
+    needed too: its body is called with them, by the live view as by the
+    maintenance code."""
+    # The session's own order is kept, an explicit pg_catalog included: a function of an
+    # earlier schema may shadow a catalog one for the live view too.
+    effective = [
+        str(s)
+        for s in _rows(cur, "SELECT current_schemas(false)::text[]")[0][0]
+        if not str(s).startswith("pg_temp")
+    ]
+    searched = [s for s in effective if s != "pg_catalog"]
+    if not searched:
+        return ()
+    needed: Dict[str, List[str]] = {searched[0]: [_OWN_SCHEMA_REASON]}
+    # A name the definition resolved to an object of a schema off the path is deparsed
+    # qualified, but an implicit conversion is dropped from the text, so an exact-match
+    # overload planted there is chosen as well: every schema of a named object counts.
+    for schema, what in deps.named_objects:
+        if schema != "pg_catalog":
+            needed.setdefault(schema, []).append(f"the view uses {what}")
+    for nsp, what in _rows(cur, _COLUMN_TYPES_SQL, (list(deps.relation_oids),)):
+        if str(nsp) in searched:
+            needed.setdefault(str(nsp), []).append(f"the view uses {what}")
+    for signature in deps.unpinned_functions:
+        for schema in searched:
+            needed.setdefault(schema, []).append(
+                f"the view calls {signature}, whose body resolves names through the search_path of its caller")
+    for what, setting in deps.pinned_paths:
+        for schema in _setting_schemas(cur, setting):
+            needed.setdefault(schema, []).append(f"the view calls {what}, which runs with search_path {setting}")
+    creators = _creators(cur, sorted({*searched, *needed}))
+    # A view calling a function with an unpinned body needs every schema the registering
+    # session searches, so any creatable one among them is a reason to refuse.
+    refused = [s for s in needed if s in creators]
+    if refused:
+        return CannotBind(
+            BindFailure.CREATABLE_SCHEMA,
+            _creatable_schema_detail(
+                refused, needed, creators, _registrar(cur), deps.unpinned_functions,
+                [s for s in searched if s not in creators],
+            ),
+        )
+    return tuple(s for s in effective if s not in creators)
+
+
+def _setting_schemas(cur: Any, setting: str) -> List[str]:
+    """The existing schemas a ``search_path`` setting names (the server expands
+    ``$user``, drops what does not exist and reads the quoting), leaving the
+    transaction's own setting as it was."""
+    saved = str(_rows(cur, "SELECT current_setting('search_path')")[0][0])
+    try:
+        names = _rows(cur, "SELECT set_config('search_path', %s, true), current_schemas(false)::text[]", (setting,))[0][1]
+    finally:
+        cur.execute("SELECT set_config('search_path', %s, true)", (saved,))
+    return [str(n) for n in names if str(n) != "pg_catalog" and not str(n).startswith("pg_temp")]
+
+
+def _creators(cur: Any, schemas: Sequence[str]) -> Dict[str, List[_Creators]]:
+    """Why other roles can create objects in each of ``schemas`` that they can."""
+    creators: Dict[str, List[_Creators]] = {}
+    for nsp, public, owner, holder, who in _rows(cur, _CREATORS_SQL, (list(schemas),)):
+        if public or who:
+            creators.setdefault(str(nsp), []).append(_Creators(str(holder), bool(owner), bool(public), tuple(map(str, who))))
+    return creators
+
+
+def creatable_schemas(cur: Any, schemas: Sequence[str]) -> FrozenSet[str]:
+    """The members of ``schemas`` that another role can create objects in."""
+    return frozenset(_creators(cur, [s for s in schemas if s != "pg_catalog" and not s.startswith("pg_temp")]))
+
+
+def _registrar(cur: Any) -> str:
+    return str(_rows(cur, "SELECT current_user::text")[0][0])
+
+
+def _creatable_schema_detail(
+    refused: List[str],
+    needed: Dict[str, List[str]],
+    creators: Dict[str, List[_Creators]],
+    registrar: str,
+    unpinned: Tuple[str, ...],
+    trusted: List[str],
+) -> str:
+    """The refusal text: who can create where, and the alternatives that end it, each with
+    what it costs (they are alternatives, not a sequence: any one is enough for its schema)."""
+    parts: List[str] = []
+    options: List[str] = []
+    for schema in refused:
+        who: List[str] = []
+        for c in creators[schema]:
+            who.extend(["every role (PUBLIC)"] if c.public else [_quote(w) for w in c.who])
+            if c.public:
+                options.append(f"REVOKE CREATE ON SCHEMA {_quote(schema)} FROM PUBLIC (no role without its own grant "
+                               "can create there any more)")
+            elif c.owner:
+                options.append(f"ALTER SCHEMA {_quote(schema)} OWNER TO {_quote(registrar)} (the owner, which can "
+                               "always grant itself CREATE, loses the schema)")
+            else:
+                options.append(f"REVOKE CREATE ON SCHEMA {_quote(schema)} FROM {_quote(c.holder)} (that role can no "
+                               "longer create there)")
+        reasons = sorted(set(needed[schema]))
+        parts.append(f"{', '.join(dict.fromkeys(who))} can create objects in {_quote(schema)}, which its maintenance "
+                     f"code depends on ({'; '.join(reasons[:3])}{'; ...' if len(reasons) > 3 else ''})")
+    if unpinned and trusted:
+        path = ", ".join(_quote(s) for s in trusted)
+        options.append(
+            "give each function whose body uses its caller's path one of its own, limited to the schemas nobody else "
+            "can create in (both the view and the maintenance code then resolve its body there; names the body "
+            "finds in the other schemas stop resolving): "
+            + "; ".join(f"ALTER FUNCTION {sig} SET search_path = {path}" for sig in unpinned)
+        )
+    return (
+        "; ".join(parts)
+        + ". A role that creates there a function or operator whose argument types match a call exactly (for "
+        "example lower(varchar) beside the catalog's lower(text), or =(integer, bigint)) is called instead of the "
+        "object the view resolved to at registration, so the stored result stops equalling the live view. Run as the "
+        "schema owner or a superuser, and choose by what each costs: " + "; or ".join(dict.fromkeys(options))
     )
 
 

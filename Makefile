@@ -63,6 +63,7 @@ REGRESSION_TESTS = \
 	test_pg_statement_maintenance.py \
 	test_pg_logical_subscription.py \
 	test_pg_row_level_security.py \
+	test_pg_search_path_hijack.py \
 	test_readme_examples.py \
 	test_sql_construct_showcase.py \
 	test_sql_layout.py \
@@ -93,7 +94,7 @@ test:
 test-regressions:
 	@set -e; for test in $(REGRESSION_TESTS); do \
 		case "$$test" in \
-			test_native_bulk_statements.py|test_native_dml_interactions.py|test_generated_code_environment.py|test_p1_hypothesis_stateful.py|test_pg_statement_maintenance.py|test_pg_logical_subscription.py|test_pg_row_level_security.py|test_mariadb_lob_trigger_rows.py|test_mariadb_correlated_subquery_cache.py|test_bound_sql.py) \
+			test_native_bulk_statements.py|test_native_dml_interactions.py|test_generated_code_environment.py|test_p1_hypothesis_stateful.py|test_pg_statement_maintenance.py|test_pg_logical_subscription.py|test_pg_row_level_security.py|test_pg_search_path_hijack.py|test_mariadb_lob_trigger_rows.py|test_mariadb_correlated_subquery_cache.py|test_bound_sql.py) \
 				$(PYTHON) -m pytest -v "$$test" ;; \
 			*) $(PYTHON) "$$test" ;; \
 		esac; \

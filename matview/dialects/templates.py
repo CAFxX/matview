@@ -208,7 +208,7 @@ BEGIN
     {{ trunc_block }}
     RETURN NULL;
 END;
-{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql {{ search_path_clause }};""",
     "pg_truncate_trigger": """CREATE TRIGGER {{ trg_name }}
 AFTER TRUNCATE ON {{ q_base_t }}
 FOR EACH STATEMENT EXECUTE FUNCTION {{ fn_name }}();""",
@@ -239,7 +239,7 @@ BEGIN
     PERFORM pg_catalog.set_config(__mv_guc, __mv_d::pg_catalog.text || ':' || __mv_m::pg_catalog.text || ':' || __mv_bseq::pg_catalog.text || ':' || __mv_tr::pg_catalog.text || ':' || __mv_re::pg_catalog.text, true);
     RETURN NULL;
 END;
-{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql {{ search_path_clause }};""",
     "pg_before_bracket_trigger": """CREATE TRIGGER {{ trg_name }}
 BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON {{ q_base_t }}
 FOR EACH STATEMENT EXECUTE FUNCTION {{ fn_name }}();""",
@@ -304,7 +304,7 @@ BEGIN
     {{ body_sql }}
     RETURN NULL;
 END;
-{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql {{ search_path_clause }};""",
     "pg_bracketed_truncate_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
 RETURNS TRIGGER AS {% filter pg_dollar +%}
 <<__mv_blk>>
@@ -331,7 +331,7 @@ BEGIN
     END IF;
     RETURN NULL;
 END;
-{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql {{ search_path_clause }};""",
     "pg_reconcile_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
 RETURNS VOID AS {% filter pg_dollar +%}
 <<__mv_blk>>
@@ -348,7 +348,7 @@ BEGIN
     {{ reconcile_body_sql }}
     {{ cleanup_sql }}
 END;
-{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql {{ search_path_clause }};""",
     "pg_statement_function": """CREATE OR REPLACE FUNCTION {{ fn_name }}()
 RETURNS TRIGGER AS {% filter pg_dollar +%}
 BEGIN
@@ -361,7 +361,7 @@ BEGIN
     {{ body_sql }}
     RETURN NULL;
 END;
-{% endfilter %} LANGUAGE plpgsql SET search_path FROM CURRENT;""",
+{% endfilter %} LANGUAGE plpgsql {{ search_path_clause }};""",
     "pg_statement_trigger": """CREATE TRIGGER {{ trg_name }}
 AFTER {{ event }} ON {{ q_base_t }}
 REFERENCING {{ referencing }}
