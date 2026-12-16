@@ -434,6 +434,11 @@ Crafted cases, each reproduced twice on `master` 115a9ac4 and compared with the 
 
 The concurrency cases all matched the live view. The MySQL/MariaDB `TIMESTAMP` divergences under a writer `time_zone` are the tracked SEM-F6 item and are not repeated here.
 
+### P0
+
+- [ ] **P0 SQLite columns named `false`, `true`, `offset` or `window` diverge** (also on `master`): over `t(id INTEGER PRIMARY KEY, g INTEGER, "false" INTEGER)`, `SELECT id, false FROM t` stores `0` for rows written after registration; likewise `SELECT id, offset FROM t` drops the column and `SELECT g, MAX(true) FROM t GROUP BY g` keeps the old maximum.
+- [ ] **SQLite unquoted column `fetch` is refused outside aggregates** (also on `master`): `SELECT id, fetch FROM t`, `WHERE fetch > 1`, `GROUP BY fetch` and `MAX(fetch + 1)` do not parse; `"fetch"` registers.
+
 ### P1
 
 - [ ] **H16-01 DIVERGENCE, PostgreSQL 19.0 and 15: an untyped literal coerced to `timestamptz` outside a comparison is parsed in the writer's `TimeZone`.**

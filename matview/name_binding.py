@@ -27,7 +27,6 @@ words.
 
 from __future__ import annotations
 
-import string
 from dataclasses import replace
 from functools import lru_cache
 from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
