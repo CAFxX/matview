@@ -1791,7 +1791,7 @@ class TestWorkflowHygiene(unittest.TestCase):
         runs = [str(st.get("run", "")) for st in steps]
         pool = next(i for i, r in enumerate(runs) if "scripts/ci_parallel.py" in r)
         for meta in ("pyright", "python3 test_no_regex_sql_parsing.py", "python3 test_p2_ci_matrix_verification.py",
-                     "python3 scripts/test_presubmit.py", "python3 scripts/test_docker_pull_retry.py"):
+                     "python3 scripts/test_presubmit.py", "python3 scripts/test_ci_retry.py"):
             first = next((i for i, r in enumerate(runs) if r.strip() == meta), None)
             self.assertIsNotNone(first, f"sqlite job has no step running {meta!r}")
             self.assertLess(first, pool, f"{meta!r} must run before the pool")

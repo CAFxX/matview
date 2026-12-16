@@ -1,7 +1,7 @@
-"""Tests for scripts/docker_pull_retry.sh and for its use by every workflow.
+"""Tests for scripts/ci_retry.sh and for its use by every workflow.
 
 A fake ``docker`` on PATH fails the first N pulls; backoff is zeroed through
-DOCKER_PULL_RETRY_DELAYS (the real 5/15/45 s schedule is asserted textually).
+CI_RETRY_DELAYS (the real 5/15/45 s schedule is asserted textually).
 """
 import os
 import re
@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-HELPER = ROOT / "scripts" / "docker_pull_retry.sh"
+HELPER = ROOT / "scripts" / "ci_retry.sh"
 
 _FAKE_DOCKER = """#!/bin/sh
 n=$(cat "$FAKE_DIR/count" 2>/dev/null || echo 0)
@@ -35,7 +35,7 @@ def pull(fails: int, delays: str = "0 0 0") -> "tuple[int, int, str]":
         fake.write_text(_FAKE_DOCKER)
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
         env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", FAKE_DIR=d, FAKE_FAILS=str(fails),
-                   DOCKER_PULL_RETRY_DELAYS=delays)
+                   CI_RETRY_DELAYS=delays)
         r = subprocess.run(["sh", "-ec", f'. "{HELPER}"; docker_pull_retry img:1'], env=env,
                            capture_output=True, text=True, timeout=60)
         calls = (Path(d) / "calls").read_text().splitlines()
@@ -61,7 +61,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(err.count("retrying in"), 3)
 
     def test_default_backoff_is_5_15_45_seconds(self) -> None:
-        self.assertIn('DOCKER_PULL_RETRY_DELAYS-"5 15 45"', HELPER.read_text())
+        self.assertIn('CI_RETRY_DELAYS-"5 15 45"', HELPER.read_text())
 
 
 def pull_site_problems(workflow: dict) -> "tuple[int, list[str]]":
@@ -69,7 +69,7 @@ def pull_site_problems(workflow: dict) -> "tuple[int, list[str]]":
 
     A call site is a docker_pull_retry call in a `run:` step. It must source the
     helper in the same step, and an actions/checkout step must precede it in the
-    same job: scripts/docker_pull_retry.sh only exists once the repository is
+    same job: scripts/ci_retry.sh only exists once the repository is
     checked out. Raw `docker pull` lines are problems too.
     """
     sites, problems = 0, []
@@ -84,7 +84,7 @@ def pull_site_problems(workflow: dict) -> "tuple[int, list[str]]":
             if not any(ln.startswith("docker_pull_retry ") for ln in lines):
                 continue
             sites += sum(ln.startswith("docker_pull_retry ") for ln in lines)
-            if ". scripts/docker_pull_retry.sh" not in lines:
+            if ". scripts/ci_retry.sh" not in lines:
                 problems.append(f"{where}: helper not sourced")
             if not checked_out:
                 problems.append(f"{where}: runs before actions/checkout, so the helper file is missing")
@@ -101,7 +101,7 @@ class WorkflowsTest(unittest.TestCase):
         self.assertGreaterEqual(total, 8)
 
     def test_checker_rejects_bad_call_sites(self) -> None:
-        pull = {"name": "pull", "run": '. scripts/docker_pull_retry.sh\ndocker_pull_retry "$IMG"\n'}
+        pull = {"name": "pull", "run": '. scripts/ci_retry.sh\ndocker_pull_retry "$IMG"\n'}
         checkout = {"uses": "actions/checkout@v4"}
 
         def wf(*steps: dict) -> dict:
