@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -11,6 +13,7 @@ from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
 from .._host import MixinHost
+from ..aggregate_semantics import BaseTableInfo, ungrouped_columns
 from ..engines import (
     Dialect,
     UnsupportedMaterializedViewError,
@@ -25,7 +28,183 @@ from ..sql_frontend import (
 from .mysql import guard_mariadb_in_subqueries
 
 
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _scratch_table_ddl(table: Any) -> str:
+    """CREATE TABLE of an empty stand-in for ``table`` (columns, declared types, primary key, rowid-ness)."""
+    columns = [
+        f"{_quote_identifier(c.name)} {c.data_type}" + (" PRIMARY KEY" if c.is_rowid_alias else "")
+        for c in table.columns.values()
+    ]
+    key = [] if any(c.is_rowid_alias for c in table.columns.values()) or not table.pk_columns else [
+        "PRIMARY KEY (" + ", ".join(_quote_identifier(c) for c in table.pk_columns) + ")"
+    ]
+    return f"CREATE TABLE {_quote_identifier(table.name)} ({', '.join(columns + key)})" + (
+        " WITHOUT ROWID" if table.without_rowid else ""
+    )
+
+
 class SQLiteDialectMixin(MixinHost):
+    def _sqlite_ungrouped_columns(self, root: sqlglot_exp.Expr) -> List[sqlglot_exp.Column]:
+        """The columns of ``root`` that a grouped SELECT reads outside every aggregate and GROUP BY key."""
+
+        def base_table(table: sqlglot_exp.Table) -> Optional[BaseTableInfo]:
+            schema = self._schemas_lower.get(table.name.lower()) if not table.args.get("db") else None
+            if schema is None:
+                return None
+            columns = {name.lower(): col for name, col in schema.columns.items()}
+
+            pk = tuple(c.lower() for c in schema.effective_pk_columns())
+
+            def identifies(key: Sequence[str]) -> bool:
+                # A key identifies one row when it admits no NULL (SQLite lets a UNIQUE or PRIMARY KEY hold many
+                # NULLs; only the PRIMARY KEY columns of a WITHOUT ROWID table are NOT NULL by themselves).
+                return bool(key) and all(
+                    c in columns and (columns[c].not_null or columns[c].is_rowid_alias or (schema.without_rowid and c in pk))
+                    for c in key
+                )
+
+            keys = [pk]
+            # A non-partial UNIQUE index on plain columns (an expression or COLLATE entry is not a column name).
+            keys += [
+                tuple(c.lower() for c in index.columns)
+                for index in schema.indexes if index.unique and not index.where_clause
+            ]
+            rowid = next((n for n, c in columns.items() if c.is_rowid_alias), None)
+            return BaseTableInfo(frozenset(columns), tuple(k for k in dict.fromkeys(keys) if identifies(k)), rowid)
+
+        scalars = {name for name, _ in self.view.native_scalar_types}
+        return ungrouped_columns(
+            root,
+            self._native_aggregate_names(),
+            _sqlglot_dialect(self.dialect),
+            base_table,
+            lambda call: f"{str(call.name).upper()}/{len(call.expressions)}" in scalars,
+        )
+
+    def _refuse_sqlite_ungrouped_columns(self) -> None:
+        """Refuse a grouped SELECT that reads a column outside every aggregate and every GROUP BY key.
+
+        SQLite accepts it and returns the column of an arbitrary row of the group (`SELECT g, a + b ... GROUP BY g`,
+        `sum(v) + a`, `HAVING a > 1`): the live value depends on the plan's row order, which an index or
+        ANALYZE changes with no write, and a maintained copy keeps the row it saw first (measured: count(*)
+        with `a + b` read 3 where the live view read 15 after one INSERT). No strategy keeps the view equal
+        to every read of the live view, so it is refused; no limitation code lifts it. A column of a table
+        whose whole primary key is a GROUP BY key is determined and stays supported."""
+        if self.dialect != Dialect.SQLITE:
+            return
+        from ..diagnostics import (
+            SQLITE_UNGROUPED_COLUMN_REFUSED, DiagnosedRefusal, Diagnostic, DiagnosticSeverity, Strategy,
+        )
+
+        sql = self._remedy_select_sql()
+        try:
+            root = parse_sql_ast(sql, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return
+        offending = self._sqlite_ungrouped_columns(root)
+        if not offending:
+            return
+        names = tuple(dict.fromkeys(c.sql(dialect="sqlite") for c in offending))
+        message = (
+            f"View '{self.logical_view_name}' refused: column(s) {', '.join(names)} read outside every aggregate and "
+            f"every GROUP BY key of a grouped SELECT. SQLite accepts that and returns the column of an arbitrary row of "
+            f"the group, so the live view's result depends on the order its plan reads the rows (an index or "
+            f"ANALYZE changes it with no write) and no maintenance strategy can keep the view equal to every "
+            f"read of the live view (a column the GROUP BY key determines but that is read bare next to an aggregate "
+            f"in a join is not kept up to date either). ignore_limitations does not lift this refusal."
+        )
+        remedies: List[Dict[str, str]] = []
+        if self._remedy_text_is_the_definition():
+            view_sql = self._sqlite_ungrouped_rewrite(sql)
+            if view_sql is not None and self._sqlite_remedy_registers(view_sql):
+                remedies.append({
+                    "kind": "rewrite", "target": ", ".join(names),
+                    "replacement": ", ".join(f"MAX({n})" for n in names),
+                    "note": "the largest value of the group instead of the value of an arbitrary row: "
+                            "deterministic, and it is your choice",
+                    "view_sql": view_sql,
+                })
+        diag = Diagnostic(
+            code=SQLITE_UNGROUPED_COLUMN_REFUSED, severity=DiagnosticSeverity.WARNING,
+            view=self.logical_view_name, strategy=Strategy.REFUSED, columns=(), expressions=names, message=message,
+            details={"dialect": self.dialect.value}, remedies=tuple(remedies),
+        )
+        raise DiagnosedRefusal(diag)
+
+    @staticmethod
+    def _inside_plain_aggregate(col: sqlglot_exp.Column) -> bool:
+        """Whether ``col`` sits in the arguments of an aggregate that is not a windowed call."""
+        node: Optional[sqlglot_exp.Expr] = col.parent
+        while node is not None and not isinstance(node, sqlglot_exp.Select):
+            head = node.parent if isinstance(node.parent, sqlglot_exp.Filter) and node.parent.this is node else node
+            if isinstance(node, sqlglot_exp.AggFunc) and not isinstance(head.parent, sqlglot_exp.Window):
+                return True
+            node = node.parent
+        return False
+
+    def _sqlite_remedy_registers(self, view_sql: str) -> bool:
+        """Whether ``view_sql`` registers under the default settings and then works, by a dry run on an empty
+        scratch database that has this schema's tables: compile it, create what the plan would, populate, read the
+        view and fire every maintenance trigger once (an error in a trigger body surfaces only when it runs). A
+        rewrite that fails anywhere (invalid SQL, another refusal, an unreadable view, a function the scratch
+        database lacks) is not offered: the refusal stands and says so."""
+        from ..manager import MaterializedViewManager, generate_materialized_view  # it imports this module
+
+        if self.raw_view.nondeterministic_calls:
+            # The engine reported a call as not deterministic (NONDETERMINISTIC_EXPR): the rewrite keeps every call,
+            # and the scratch compile below has no function list to see it, so it would be refused the same way.
+            return False
+
+        schemas = {s.name: s for s in self._schemas_lower.values()}
+        scratch = sqlite3.connect(":memory:")
+        MaterializedViewManager.configure_sqlite_connection(scratch)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schemas, f"CREATE VIEW {self.logical_view_name} AS {view_sql};", dialect=self.dialect,
+                    engine_version=self.engine_version, object_prefix=self.object_prefix or "__matview_",
+                )
+            for table in schemas.values():
+                scratch.execute(_scratch_table_ddl(table))
+            scratch.execute("EXPLAIN " + view_sql)
+            for ddl in (
+                plan.backing_table_ddl, *plan.auxiliary_table_ddls, *plan.index_ddls, *plan.trigger_ddls,
+                *([plan.reader_view_ddl] if plan.reader_view_ddl else []), *plan.readonly_trigger_ddls,
+                *plan.initial_populate_sqls,
+            ):
+                scratch.execute(ddl)
+            scratch.execute(f'SELECT * FROM "{plan.view_name}"').fetchall()
+            for table in schemas.values():
+                quoted = _quote_identifier(table.name)
+                scratch.execute(f"INSERT INTO {quoted} VALUES ({', '.join('0' for _ in table.columns)})")
+                scratch.execute(f"UPDATE {quoted} SET {_quote_identifier(next(iter(table.columns)))} = 1")
+                scratch.execute(f"DELETE FROM {quoted}")
+            scratch.execute(f'SELECT * FROM "{plan.view_name}"').fetchall()
+            return True
+        except Exception:  # any failure means the rewrite is not a verified remedy
+            return False
+        finally:
+            scratch.close()
+
+    def _sqlite_ungrouped_rewrite(self, sql: str) -> Optional[str]:
+        """``sql`` with every ungrouped column wrapped in MAX(...); None when the text does not parse or the
+        rewrite still has an ungrouped column."""
+        try:
+            root = parse_sql_ast(sql, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return None
+        columns = self._sqlite_ungrouped_columns(root)
+        if any(self._inside_plain_aggregate(col) for col in columns):
+            return None  # MAX inside another aggregate is invalid SQL: no rewrite is offered
+        for col in columns:
+            col.replace(sqlglot_exp.Max(this=col.copy()))
+        rewritten = root.sql(dialect="sqlite")
+        return None if self._sqlite_ungrouped_columns(parse_sql_ast(rewritten, dialect=self.dialect)) else rewritten
+
     def _enforce_nonstandard_statistics_refusal(self) -> None:
         """Refuse VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP when the connection
         defines that function and its results differ from the exact definition.
@@ -90,8 +269,10 @@ class SQLiteDialectMixin(MixinHost):
             "result for one value or none), so the materialized view could not equal the original view. "
             "No limitation code and not ignore_limitations lifts this refusal. Use the connection's own "
             "differently named functions (sqlean: stats_var_pop, stats_var_samp, stats_stddev_pop, "
-            "stats_stddev_samp; maintained by a full refresh of the original query, and every connection "
-            "that writes the base tables must define them), or a connection that does not define "
+            "stats_stddev_samp; floating-point accumulators like SUM over floats, so they need "
+            "accept_limitations=['FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED'] and are then maintained by a full "
+            "refresh of the original query, and every connection that writes the base tables must define "
+            "them), or a connection that does not define "
             f"{', '.join(sorted(used))}, on which matview computes the aggregate itself (floating point, "
             "so it needs accept_limitations=['FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED'] or "
             "['FLOAT_REASSOCIATION_ALLOWED'])."

@@ -22,6 +22,7 @@ from ..logical_ir import SelectItem
 from ..sql_frontend import (
     parse_sql_ast,
 )
+from ..sql_type_text import parse_type_text
 from .comparison_class import NUMERIC_CLASSES, ClassSet, ComparisonClasses
 
 
@@ -661,6 +662,22 @@ class MySQLDialectMixin(MixinHost):
             return self.MARIADB_NOT_FIXED_DEC
         return self.MARIADB_UNKNOWN_DEC
 
+    def _mariadb_statistic_reader_expr(self, alias: str, scale: int) -> str:
+        """The reader's expression for a MariaDB VAR/STDDEV column with ``scale`` fixed decimals.
+
+        MariaDB returns such a statistic as a double whose DOUBLE(M, D) type prints it with D decimals: the
+        wire value is the stored double printed correctly rounded. The backing column has the engine's own
+        bound DOUBLE(M, D) type, so reading it as is prints the live view's text. ROUND(col, D) is not
+        that: it rounds half away from zero in decimal arithmetic, which differs from the print at ties
+        (STDDEV_SAMP of DECIMAL(12,3) values +-99999999: 141421354.8230959 live, 141421354.823096 rounded).
+        Without a connection there is no bound type, the backing column is a plain DOUBLE that prints
+        every digit, and ROUND is the nearest reader (still different at ties)."""
+        bound = self._bound_output_type(alias)
+        tt = parse_type_text(bound, self.dialect) if bound else None
+        if tt is not None and tt.head_words == ("DOUBLE",) and tt.params is not None and tt.param_int(1) is not None:
+            return self._q(alias)
+        return f"ROUND({self._q(alias)}, {scale})"
+
     def _mariadb_unreproducible_statistics(self, reader_view_ddl: str) -> List[str]:
         """VAR/STDDEV calls whose MariaDB result the plan cannot reproduce exactly.
 
@@ -675,7 +692,8 @@ class MySQLDialectMixin(MixinHost):
           wherever they appear (native recomputation);
         - a fixed-decimal call is reproducible only when that very node is a
           whole top-level select item of a single query whose compiled reader
-          column is ROUND(col, <native decimals>). Any other occurrence is
+          column is the stored bound DOUBLE(M, D) column read as is (offline: ROUND(col, D), see
+          _mariadb_statistic_reader_expr). Any other occurrence is
           refused, including another copy of the same call text (e.g.
           `VARIANCE(x) + 0` next to a projected `VARIANCE(x)`) and any use in
           HAVING: string conversions there (CAST(VARIANCE(x) AS CHAR),
@@ -734,7 +752,7 @@ class MySQLDialectMixin(MixinHost):
                 )
                 if position is not None and position < len(self.raw_view.select_items):
                     alias = self.raw_view.select_items[position].alias
-                    reader = self._read_as_bound_type(alias, f"ROUND({alias},{scale})", rounded=True)
+                    reader = self._mariadb_statistic_reader_expr(alias, scale)
                     if compact(f"{reader}AS{alias}") in reader_compact:
                         fixed_aliases.add(alias.lower())
                         continue

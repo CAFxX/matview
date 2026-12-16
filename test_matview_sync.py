@@ -5552,27 +5552,82 @@ class SqleanStatisticsRefusalNativeTests(unittest.TestCase):
         conn.execute("INSERT INTO t VALUES (1, 'a', 0.5)")
         self.assertEqual(conn.execute("SELECT g, s FROM sv_sum").fetchall(), [("a", 0.5)])
 
-    def test_sqlean_stats_prefixed_functions_are_maintained_equal_to_the_view(self) -> None:
-        """The working alternative named by the refusal: sqlean's `stats_*`
-        names are not refused, and the maintained view equals the original one
-        through INSERT/UPDATE/DELETE (native recompute with the connection's own
-        function; writers must have the extension loaded, like the reader)."""
-        conn = self._connect()
+    _STATS_ACCUMULATORS = ("stats_var", "stats_var_pop", "stats_var_samp", "stats_stddev", "stats_stddev_pop", "stats_stddev_samp")
+    _STATS_PERCENTILES = ("stats_median", "stats_p25", "stats_p75", "stats_p90", "stats_p95", "stats_p99")
+    _STATS_STEPS = [
+        ("INSERT INTO t VALUES (?, ?, ?)", row)
+        for row in [(1, "a", 0.1), (2, "a", 0.2), (3, "a", 0.5), (4, "b", 1.0), (5, "b", 2.0)]
+    ] + [("UPDATE t SET v = 0.7 WHERE id = ?", (1,)), ("DELETE FROM t WHERE id = ?", (5,))]
+
+    def _assert_maintained_through_dml(self, conn: Any, functions: Sequence[str], **register: Any) -> None:
         mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
-        for fn in ("stats_var_pop", "stats_var_samp", "stats_stddev_pop", "stats_stddev_samp"):
-            mgr.register_view(f"CREATE VIEW sv_{fn} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;")
-        steps = [
-            ("INSERT INTO t VALUES (?, ?, ?)", row)
-            for row in [(1, "a", 0.1), (2, "a", 0.2), (3, "a", 0.5), (4, "b", 1.0), (5, "b", 2.0)]
-        ] + [("UPDATE t SET v = 0.7 WHERE id = ?", (1,)), ("DELETE FROM t WHERE id = ?", (5,))]
-        for sql, params in steps:
+        for fn in functions:
+            mgr.register_view(f"CREATE VIEW sv_{fn} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;", **register)
+        for sql, params in self._STATS_STEPS:
             conn.execute(sql, params)
-            for fn in ("stats_var_pop", "stats_var_samp", "stats_stddev_pop", "stats_stddev_samp"):
+            for fn in functions:
                 self.assertEqual(
                     conn.execute(f"SELECT g, s FROM sv_{fn} ORDER BY g").fetchall(),
                     conn.execute(f"SELECT g, {fn}(v) FROM t GROUP BY g ORDER BY g").fetchall(),
-                    (fn, sql, params),
+                    (fn, sql, params, register),
                 )
+
+    def test_sqlean_stats_percentiles_are_maintained_equal_to_the_view_by_default(self) -> None:
+        """sqlean's percentile aggregates sort their input: the same multiset gives one value in every row
+        order (test below), so they are not float accumulators and need no opt-in."""
+        self._assert_maintained_through_dml(self._connect(), self._STATS_PERCENTILES)
+
+    def test_sqlean_stats_accumulators_are_refused_by_default_and_their_opt_ins_equal_the_view(self) -> None:
+        """TODO.md (L1058, was open): sqlean's stats_var*/stats_stddev* accumulate floating point in the plan's
+        row order exactly like SUM over floats, so a plan change with no write can change the live view's last
+        bits. Same default refusal and same opt-ins as SUM over floats."""
+        conn = self._connect()
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        for fn in self._STATS_ACCUMULATORS:
+            for ignore in (False, True):
+                with self.subTest(fn=fn, ignore_limitations=ignore):
+                    with self.assertRaises(DiagnosedRefusal) as refused:
+                        mgr.register_view(
+                            f"CREATE VIEW sv_{fn} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;", ignore_limitations=ignore
+                        )
+                    diag = refused.exception.diagnostic
+                    self.assertEqual(diag.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+                    self.assertIn(f"{fn}(v)", diag.expressions)
+                    self.assertIn("depends on the order its plan reads the rows", diag.message)
+                    codes = [r["code"] for r in diag.remedies if r["kind"] == "accept_limitation"]
+                    self.assertEqual(codes, ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED", "FLOAT_REASSOCIATION_ALLOWED"])
+        self.assertEqual(
+            conn.execute("SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger') OR instr(name, 'sv_') > 0").fetchall(),
+            [],
+        )
+        # Both offered opt-ins register and equal the live view through INSERT/UPDATE/DELETE.
+        for code in ("FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED", "FLOAT_REASSOCIATION_ALLOWED"):
+            with self.subTest(opt_in=code):
+                conn = self._connect()
+                self._assert_maintained_through_dml(conn, self._STATS_ACCUMULATORS, accept_limitations=(code,))
+
+    def test_sqlean_stats_accumulate_in_row_order_and_percentiles_do_not(self) -> None:
+        """The measurement behind the default: the same multiset of values inserted in different orders gives
+        different bits for the accumulators and one value for the percentiles. Strict canary: it FAILS when
+        sqlean makes an accumulator order-independent (drop it from the float policy) or a percentile
+        order-dependent (add it)."""
+        import random
+
+        rnd = random.Random(1)
+        values = [rnd.uniform(-1e3, 1e3) * 10 ** rnd.randint(-8, 8) for _ in range(40)]
+        conn = self._connect()
+        seen: Dict[str, Set[float]] = {fn: set() for fn in (*self._STATS_ACCUMULATORS, *self._STATS_PERCENTILES)}
+        for _ in range(30):
+            order = list(range(len(values)))
+            rnd.shuffle(order)
+            conn.execute("DELETE FROM t")
+            conn.executemany("INSERT INTO t VALUES (?, 'g', ?)", [(i, values[j]) for i, j in enumerate(order)])
+            for fn, results in seen.items():
+                results.add(conn.execute(f"SELECT {fn}(v) FROM t").fetchone()[0])
+        for fn in self._STATS_ACCUMULATORS:
+            self.assertGreater(len(seen[fn]), 1, fn)
+        for fn in self._STATS_PERCENTILES:
+            self.assertEqual(len(seen[fn]), 1, fn)
 
     def test_sqlean_statistics_still_diverge_from_the_exact_definition(self) -> None:
         from fractions import Fraction

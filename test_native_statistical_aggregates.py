@@ -710,13 +710,12 @@ class NativeStatisticalAggregateTests(unittest.TestCase):
                         self._run(engine, dsn, col_type, slice(start, start + _VIEWS_PER_TABLE))
 
 
-class MariaDBLargeStatisticKnownDefect(unittest.TestCase):
-    """Known defect (TODO.md, also on master): MariaDB returns STDDEV_SAMP of
-    a DECIMAL(12,3) column as its DOUBLE(30,7) value, while the materialized
-    view reads ROUND(s, 7) of the same stored double, which differs in the
-    7th decimal at this magnitude (141421354.823096 vs 141421354.8230959)."""
+class MariaDBLargeStatisticRegression(unittest.TestCase):
+    """Regression (was TODO.md P0, also on master): MariaDB returns STDDEV_SAMP of
+    a DECIMAL(12,3) column as its DOUBLE(30,7) value, printed with 7 decimals. The
+    reader used to return ROUND(s, 7) of the same stored double, which rounds the
+    tie differently (141421354.823096 vs the live 141421354.8230959)."""
 
-    @unittest.expectedFailure
     def test_stddev_samp_of_large_decimals_equals_the_live_view(self) -> None:
         dsn = os.environ.get("MYSQL_DSN")
         if not dsn:

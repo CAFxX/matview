@@ -1650,7 +1650,8 @@ class TestPlainViewAsSource(unittest.TestCase):
                 ("mv_qstar_pv", "SELECT pv_double.* FROM pv_double", "SELECT pv_double.* FROM pv_double ORDER BY id"),
                 ("mv_star_2cols", "SELECT * FROM pv_2cols", "SELECT * FROM pv_2cols ORDER BY id"),
                 ("mv_qstar_2cols", "SELECT pv_2cols.* FROM pv_2cols", "SELECT pv_2cols.* FROM pv_2cols ORDER BY id"),
-                ("mv_having", "SELECT g, SUM(v) AS v FROM pv_double GROUP BY g HAVING v >= 30", "SELECT g, SUM(v) AS v FROM pv_double GROUP BY g HAVING v >= 30 ORDER BY g"),
+                # The alias is not the column's name: in SQLite `HAVING v` reads the column v (an arbitrary row's), not the alias.
+                ("mv_having", "SELECT g, SUM(v) AS sv FROM pv_double GROUP BY g HAVING sv >= 30", "SELECT g, SUM(v) AS sv FROM pv_double GROUP BY g HAVING sv >= 30 ORDER BY g"),
                 ("mv_cte_s", "SELECT g, sv FROM pv_cte_s", "SELECT g, sv FROM pv_cte_s ORDER BY g"),
                 ("mv_paren_j", "SELECT a.g, SUM(a.v + b.v2) AS s FROM (pv_p1 a JOIN pv_p2 b ON b.id = a.id) GROUP BY a.g", "SELECT a.g, SUM(a.v + b.v2) FROM (pv_p1 a JOIN pv_p2 b ON b.id = a.id) GROUP BY a.g ORDER BY a.g"),
                 ("mv_main_qual", "SELECT main.pv_p1.g, SUM(main.pv_p1.v) AS s FROM main.pv_p1 GROUP BY main.pv_p1.g", "SELECT main.pv_p1.g, SUM(main.pv_p1.v) FROM main.pv_p1 GROUP BY main.pv_p1.g ORDER BY 1"),
