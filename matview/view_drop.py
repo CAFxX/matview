@@ -546,8 +546,14 @@ def _mysql_qual(schema_name: str, obj_name: str) -> str:
     return f"{_ident(schema_name).sql(dialect='mysql')}.{_ident(obj_name).sql(dialect='mysql')}"
 
 
+_MYSQL_SYSTEM_SCHEMAS = ("mysql", "sys", "information_schema", "performance_schema")
+_MYSQL_ALL_PRIVILEGES = frozenset({"ALL", "ALL PRIVILEGES"})
+
+
 def _mysql_global_privileges(cur: Any, sql_mode: str) -> Optional[Set[str]]:
-    """Extract global (``ON *.*``) privileges from ``SHOW GRANTS`` using sqlglot tokens.
+    """Privileges held on every user database: ``ON *.*`` grants from
+    ``SHOW GRANTS`` (sqlglot tokens) minus those a partial revoke
+    (``partial_revokes=ON``) takes away on a non-system database.
 
     Returns ``None`` if ``SHOW GRANTS`` fails or cannot be tokenized (fail closed).
     """
@@ -558,6 +564,7 @@ def _mysql_global_privileges(cur: Any, sql_mode: str) -> Optional[Set[str]]:
         return None
     dialect = _mysql_dialect_for_mode(sql_mode)
     privs: Set[str] = set()
+    revoked: Set[str] = set()
     for row in rows:
         if not row or not row[0]:
             continue
@@ -565,31 +572,40 @@ def _mysql_global_privileges(cur: Any, sql_mode: str) -> Optional[Set[str]]:
             tokens = dialect.tokenize(str(row[0]))
         except sqlglot.errors.TokenError:
             return None
-        if not tokens or tokens[0].token_type != TokenType.GRANT:
+        verb = tokens[0].text.upper() if tokens else ""
+        if verb not in ("GRANT", "REVOKE"):
             continue
-        on_idx: Optional[int] = None
-        for idx in range(1, len(tokens) - 3):
+        # "<verb> <privileges> ON <database or *> . * ..."
+        for on_idx in range(1, len(tokens) - 3):
             if (
-                tokens[idx].token_type == TokenType.ON
-                and tokens[idx + 1].token_type == TokenType.STAR
-                and tokens[idx + 2].token_type == TokenType.DOT
-                and tokens[idx + 3].token_type == TokenType.STAR
+                tokens[on_idx].token_type == TokenType.ON
+                and tokens[on_idx + 2].token_type == TokenType.DOT
+                and tokens[on_idx + 3].token_type == TokenType.STAR
             ):
-                on_idx = idx
                 break
-        if on_idx is None:
+        else:
             continue
+        database = tokens[on_idx + 1]
+        if verb == "GRANT":
+            if database.token_type != TokenType.STAR:
+                continue
+        elif database.text.lower() in _MYSQL_SYSTEM_SCHEMAS:
+            continue
+        listed: Set[str] = set()
         cur_parts: List[str] = []
         for tok in tokens[1:on_idx]:
             if tok.token_type == TokenType.COMMA:
-                if cur_parts:
-                    privs.add(" ".join(cur_parts))
-                    cur_parts = []
+                listed.add(" ".join(cur_parts))
+                cur_parts = []
             else:
                 cur_parts.append(tok.text.upper())
-        if cur_parts:
-            privs.add(" ".join(cur_parts))
-    return privs
+        listed.add(" ".join(cur_parts))
+        (privs if verb == "GRANT" else revoked).update(listed)
+    if revoked & _MYSQL_ALL_PRIVILEGES:
+        return set()
+    if revoked and privs & _MYSQL_ALL_PRIVILEGES:
+        privs = (privs - _MYSQL_ALL_PRIVILEGES) | {"SHOW VIEW", "TRIGGER", "EVENT", "SELECT"}
+    return privs - revoked
 
 
 def dependents_mysql(
@@ -620,17 +636,17 @@ def dependents_mysql(
         if not (has_all or "SHOW VIEW" in global_privs):
             found.append(
                 "other databases' views may be hidden from this user "
-                "(missing global SHOW VIEW privilege: GRANT SHOW VIEW ON *.*)"
+                "(missing global SHOW VIEW privilege, or revoked on a database: GRANT SHOW VIEW ON *.*)"
             )
         if not (has_all or "TRIGGER" in global_privs):
             found.append(
                 "other databases' triggers may be hidden from this user "
-                "(missing global TRIGGER privilege: GRANT TRIGGER ON *.*)"
+                "(missing global TRIGGER privilege, or revoked on a database: GRANT TRIGGER ON *.*)"
             )
         if not (has_all or "EVENT" in global_privs):
             found.append(
                 "other databases' events may be hidden from this user "
-                "(missing global EVENT privilege: GRANT EVENT ON *.*)"
+                "(missing global EVENT privilege, or revoked on a database: GRANT EVENT ON *.*)"
             )
         if not (
             has_all
@@ -646,7 +662,7 @@ def dependents_mysql(
                 "(missing global SHOW_ROUTINE/SELECT privilege: GRANT SHOW_ROUTINE ON *.*)"
             )
 
-    system = "('mysql', 'sys', 'information_schema', 'performance_schema')"
+    system = "(" + ", ".join(f"'{name}'" for name in _MYSQL_SYSTEM_SCHEMAS) + ")"
     schema_low = schema.lower()
 
     def _scan(label: str, definition: Optional[str], sql_mode: str, declared_name: Optional[str], qualified_only: bool) -> None:

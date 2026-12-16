@@ -1236,6 +1236,77 @@ class MySQLDropTest(_RaceContract, _DropContract, unittest.TestCase):
             cur.execute(f"DROP DATABASE IF EXISTS `{other_db}`")
             self.conn.commit()
 
+    def test_partial_revoke_refuses_the_drop(self) -> None:
+        import pymysql
+
+        assert self.dsn is not None
+        p = urlparse(self.dsn)
+
+        def connect(user: str, password: str, database: Optional[str] = None) -> Any:
+            return pymysql.connect(
+                host=p.hostname, port=p.port or 3306, user=user, password=password,
+                database=database, autocommit=True,
+            )
+
+        root = connect(p.username or "root", p.password or "")
+        cur = root.cursor()
+        cur.execute("SHOW VARIABLES LIKE 'partial_revokes'")
+        row = cur.fetchone()
+        if row is None:  # MariaDB has no partial revokes
+            root.close()
+            self.skipTest("the server has no partial_revokes")
+        db, other, user = f"{self.db}_pr", f"{self.db}_pro", f"{self.db[:20]}_pr"
+
+        def cleanup() -> None:
+            cur.execute(f"DROP DATABASE IF EXISTS {db}")
+            cur.execute(f"DROP DATABASE IF EXISTS {other}")
+            cur.execute(f"DROP USER IF EXISTS {user}")
+
+        cleanup()
+        try:
+            cur.execute("SET GLOBAL partial_revokes = ON")
+            cur.execute(f"CREATE DATABASE {db}")
+            cur.execute(f"CREATE DATABASE {other}")
+            cur.execute(f"CREATE TABLE {db}.o (id INT PRIMARY KEY, cid INT, amt INT)")
+            cur.execute(f"CREATE TABLE {other}.src (id INT PRIMARY KEY)")
+            cur.execute(f"CREATE USER {user} IDENTIFIED BY 'pw'")
+            cur.execute(f"GRANT ALL ON *.* TO {user}")
+            conn = connect(user, "pw", db)
+            try:
+                mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+                mgr.register_view("CREATE VIEW v AS SELECT cid, SUM(amt) AS s FROM o GROUP BY cid")
+            finally:
+                conn.close()
+            cur.execute(
+                f"CREATE TRIGGER {other}.reads_v AFTER INSERT ON {other}.src "
+                f"FOR EACH ROW SET @n = (SELECT COUNT(*) FROM {db}.v)"
+            )
+            cur.execute(f"REVOKE TRIGGER ON {other}.* FROM {user}")
+            conn = connect(user, "pw", db)
+            try:
+                mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+                with self.assertRaises(UnsafeDropError) as ctx:
+                    mgr.drop_view("v")
+                self.assertIn("triggers may be hidden", str(ctx.exception))
+            finally:
+                conn.close()
+            # The named remedy lifts the partial revoke: the trigger is now seen.
+            cur.execute(f"GRANT TRIGGER ON *.* TO {user}")
+            conn = connect(user, "pw", db)
+            try:
+                mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+                with self.assertRaises(UnsafeDropError) as ctx:
+                    mgr.drop_view("v")
+                self.assertIn("reads_v", str(ctx.exception))
+                cur.execute(f"DROP TRIGGER {other}.reads_v")
+                self.assertTrue(mgr.drop_view("v"))
+            finally:
+                conn.close()
+        finally:
+            cleanup()
+            cur.execute(f"SET GLOBAL partial_revokes = {'ON' if row[1] == 'ON' else 'OFF'}")
+            root.close()
+
     def _objects(self) -> Set[Tuple[str, str, str]]:
         db = f"'{self.db}'"
         return {
@@ -1421,6 +1492,23 @@ class MySQLDropDependencyOfflineTests(unittest.TestCase):
             "db", plan, {}, rules,
         )
         self.assertEqual(deps_ok, [])
+
+        def blocked(*grants: str) -> str:
+            all_global = "GRANT ALL PRIVILEGES ON *.* TO `u`@`%`"
+            return " ".join(view_drop.dependents_mysql(_PrivCur([all_global, *grants]), "db", plan, {}, rules))
+
+        # partial_revokes=ON: a privilege revoked on a user database hides that
+        # database's objects, whatever is granted globally.
+        deps = blocked("REVOKE TRIGGER ON `q2`.* FROM `u`@`%`")
+        self.assertIn("triggers may be hidden", deps)
+        self.assertNotIn("views may be hidden", deps)
+        deps = blocked("REVOKE SHOW VIEW, EVENT ON `q2`.* FROM `u`@`%`")
+        self.assertIn("views may be hidden", deps)
+        self.assertIn("events may be hidden", deps)
+        self.assertNotIn("triggers may be hidden", deps)
+        self.assertIn("routines may be hidden", blocked("REVOKE ALL PRIVILEGES ON `q2`.* FROM `u`@`%`"))
+        # System databases hold no objects the drop looks for.
+        self.assertEqual(blocked("REVOKE SELECT, TRIGGER ON `mysql`.* FROM `u`@`%`"), "")
 
     def test_dependents_mysql_skips_concurrently_dropped_but_refuses_access_denied(self) -> None:
         from matview import view_drop
