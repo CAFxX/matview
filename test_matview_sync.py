@@ -1232,6 +1232,16 @@ def _rewrite_mysql_trim_trailing(sql: str) -> str:
         sql = f"{sql[:m.start()]}MV_TRIM_TRAILING({src}, {rem}){sql[i:]}"
 
 
+def _strip_mysql_engine_option(sql: str) -> str:
+    """``sql`` without the ``ENGINE = name`` table option of a CREATE TABLE (SQLite has no storage engines); cut by
+    the position of its tokens, so the rest of the statement is untouched."""
+    tokens = sqlglot.tokenize(sql, read="mysql")
+    for i in range(len(tokens) - 2):
+        if tokens[i].text.upper() == "ENGINE" and tokens[i + 1].token_type == sqlglot.TokenType.EQ:
+            return sql[: tokens[i].start] + sql[tokens[i + 2].end + 1 :]
+    return sql
+
+
 def _transpile_mysql_expr_to_sqlite(sql: str, pk_cols: Sequence[str] = ("__mv_pk",)) -> str:
     s = _rewrite_mysql_trim_trailing(_strip_row_locking_clause(sql))
     s = re.sub(r"\bCREATE\s+ALGORITHM\s*=\s*\w+\s+VIEW\b", "CREATE VIEW", s, flags=re.IGNORECASE)
@@ -3321,6 +3331,8 @@ class TranspiledConnectionAdapter:
             return [], 0
 
         if s_up.startswith("CREATE TABLE"):
+            if self.dialect == Dialect.MYSQL:
+                s = _strip_mysql_engine_option(s)
             self._record_table_pks(s)
 
         if self.dialect == Dialect.POSTGRES:

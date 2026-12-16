@@ -343,6 +343,7 @@ jobs:
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
+            --task "pytest -v -rxXs test_mysql_storage_and_session_dependence.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_sqlite_strict_sources.py" \
@@ -374,6 +375,7 @@ jobs:
             --task "python3 test_mysql_stored_function_dependencies.py" \
             --task "python3 test_pg_select_list_srf.py" \
             --task "python3 test_comparison_class.py" \
+            --task "python3 test_mysql_refusal_rules.py" \
             --task "python3 test_p1_dialect_parsing.py" \
             --task "python3 test_p1_jinja2_templates.py" \
             --task "python3 test_p1_user_view_indexes.py" \
@@ -921,6 +923,7 @@ jobs:
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
+            --task "pytest -v -rxXs test_mysql_storage_and_session_dependence.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
@@ -1123,6 +1126,7 @@ jobs:
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
+            --task "pytest -v -rxXs test_mysql_storage_and_session_dependence.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
             --task "python3 test_query_ast_materialization.py" \

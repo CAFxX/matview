@@ -1,0 +1,428 @@
+"""MySQL/MariaDB: what the storage engine and the writer's session settings do to a maintained view.
+
+Oracle: the original ``SELECT`` on the same native state (the harness of
+``test_native_bulk_statements``: exact values, scales and driver type codes).
+Run with ``MYSQL_DSN`` (the product is read from the server).
+
+* Storage. A base table that is not transactional (MyISAM, MEMORY, CSV, ARCHIVE, BLACKHOLE,
+  Aria) keeps a row a ROLLBACK should remove, so the view maintained in the writer's transaction
+  would differ from the live view: the registration is refused, with the ``ALTER TABLE ... ENGINE=InnoDB``
+  remedy, which is registered and compared with the live view here. The tables matview creates are
+  InnoDB whatever ``default_storage_engine`` says.
+* Group keys. A key that is a boolean expression (``NOT x``, ``a OR b``) is embedded in the
+  generated key text; its operator precedence must not leak into the surrounding ``IS NULL``.
+* Session settings the generated triggers do not freeze (they freeze ``sql_mode`` and the character
+  set and collation of their creator): ``lc_time_names`` (day and month names) and
+  ``default_week_format`` (``WEEK(d)``) change what a call returns in the writer's session. A call
+  they reach is refused (``NONDETERMINISTIC_EXPR``) unless written so they cannot, and each remedy is
+  registered and compared with the live view while the writer's session differs.
+* Stored functions. One declared ``NOT DETERMINISTIC`` has no single result a later read could be
+  compared with: refused, whichever account registers (also one that cannot read the server-wide
+  function catalogs).
+"""
+
+from __future__ import annotations
+
+import os
+import warnings
+from typing import Any, List, Sequence, Tuple
+from urllib.parse import urlparse
+
+import pytest
+
+import test_native_bulk_statements as bulk
+from matview import EngineLimitationError, UnsupportedMaterializedViewError
+from test_native_bulk_statements import Env, Target, ViewDef, _params, _relation
+
+make_env = bulk.make_env  # the shared environment fixture
+
+MYSQL = _params(("mysql",))
+
+_NON_TRANSACTIONAL = ("MyISAM", "MEMORY", "CSV", "ARCHIVE", "BLACKHOLE", "Aria")
+
+
+def _supported_engines(env: Env) -> List[str]:
+    cur = env.conn.cursor()
+    cur.execute("SELECT ENGINE FROM information_schema.ENGINES WHERE SUPPORT IN ('YES', 'DEFAULT')")
+    out = [str(r[0]).lower() for r in cur.fetchall()]
+    env.conn.commit()
+    return out
+
+
+def _all_cases(env: Env, views: Sequence[ViewDef]) -> None:
+    for vd in views:
+        env.register(vd)
+
+
+def _rows(env: Env, sql: str, conn: Any = None) -> Any:
+    cur = (conn or env.conn).cursor()
+    cur.execute(sql)
+    out = cur.fetchall()
+    (conn or env.conn).commit()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Storage engine of the base tables
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("engine", _NON_TRANSACTIONAL)
+def test_non_transactional_base_table_is_refused_and_its_remedy_is_exact(make_env, target: Target, engine: str) -> None:
+    # CSV allows no key and no NULL; ARCHIVE and BLACKHOLE are as plain; one table shape serves all.
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL) ENGINE=InnoDB",
+    ])
+    if engine.lower() not in _supported_engines(env):
+        pytest.skip(f"{engine} is not available on this server")
+    env.execute(f"CREATE TABLE t (id INT NOT NULL, g INT NOT NULL, v INT NOT NULL) ENGINE={engine}")
+    env.commit()
+    select = "SELECT g, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY g"
+    vd = ViewDef("v_t", select)
+    with pytest.raises(UnsupportedMaterializedViewError) as refused:
+        env.register(vd)
+    text = str(refused.value)
+    assert f"{env.ns}.t" in text and engine.lower() in text.lower(), text
+    assert "ROLLBACK" in text and "ALTER TABLE" in text and "ENGINE=InnoDB" in text, text
+    # Nothing was installed.
+    assert _rows(env, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+                      "AND TABLE_NAME LIKE '\\_\\_matview\\_store%'") == ((0,),)
+    # The remedy, run as written, registers the view and keeps it equal to the live view.
+    env.execute("ALTER TABLE t ENGINE=InnoDB")
+    env.commit()
+    env.views = [vd]
+    env.register(vd)
+    env.check("registered")
+    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)")
+    env.rollback()
+    env.check("rolled back insert")
+    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)")
+    env.commit()
+    env.check("insert")
+    env.execute("UPDATE t SET g = 2 WHERE id = 1")
+    env.rollback()
+    env.check("rolled back update")
+    env.execute("DELETE FROM t WHERE id = 3")
+    env.commit()
+    env.check("delete")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_only_the_tables_a_view_reads_decide(make_env, target: Target) -> None:
+    """A MyISAM table the view does not read is irrelevant; one read through a nested view, a join or a
+    subquery is refused, naming the table that is not InnoDB."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE inno (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL) ENGINE=InnoDB",
+        "CREATE TABLE myi (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL) ENGINE=MyISAM",
+        "CREATE VIEW nested AS SELECT g, v FROM myi",
+    ])
+    env.views = [ViewDef("v_ok", "SELECT g, COUNT(*) AS c FROM inno GROUP BY g")]
+    env.register(env.views[0])
+    env.execute("INSERT INTO inno VALUES (1, 1, 5)")
+    env.rollback()
+    env.check("unrelated MyISAM table")
+    for name, select in (
+        ("v_nested", "SELECT g, SUM(v) AS s FROM nested GROUP BY g"),
+        ("v_join", "SELECT inno.g, SUM(myi.v) AS s FROM inno JOIN myi ON inno.g = myi.g GROUP BY inno.g"),
+        ("v_sub", "SELECT g, COUNT(*) AS c FROM inno WHERE g IN (SELECT g FROM myi) GROUP BY g"),
+    ):
+        with pytest.raises(UnsupportedMaterializedViewError) as refused:
+            env.register(ViewDef(name, select))
+        assert f"{env.ns}.myi" in str(refused.value), (name, str(refused.value))
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_cli_refuses_a_non_transactional_base_table(make_env, target: Target, capsys: pytest.CaptureFixture[str]) -> None:
+    from matview.cli import main
+
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL) ENGINE=MyISAM",
+    ])
+    p = urlparse(target.dsn)
+    dsn = f"mysql://{p.username or 'root'}:{p.password or ''}@{p.hostname}:{p.port or 3306}/{env.ns}"
+    rc = main(["--db", dsn, "--view", "CREATE VIEW v_cli AS SELECT g, COUNT(*) AS c FROM t GROUP BY g",
+               "--apply", "--ignore-limitations"])
+    err = capsys.readouterr().err
+    assert rc != 0 and "MyISAM" in err and "ENGINE=InnoDB" in err, (rc, err)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_tables_matview_creates_are_innodb_whatever_the_default_engine(make_env, target: Target) -> None:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT) ENGINE=InnoDB",
+    ])
+    # The manager (and its catalog) exist: only the views registered next see the session's default.
+    env.execute("SET SESSION default_storage_engine = MyISAM")
+    views = [
+        ViewDef("v_sum", "SELECT g, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY g"),
+        ViewDef("v_minmax", "SELECT g, MIN(v) AS lo, MAX(v) AS hi FROM t GROUP BY g"),
+        ViewDef("v_distinct", "SELECT g, COUNT(DISTINCT v) AS d FROM t GROUP BY g"),
+        ViewDef("v_proj", "SELECT id, v + 1 AS w FROM t"),
+    ]
+    env.views = views
+    for vd in views:
+        env.register(vd)
+    engines = _rows(env, "SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+                         "AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME <> 't'")
+    assert engines and all(str(e).lower() == "innodb" for _, e in engines), engines
+    # The stores take part in the writer's transaction: a rollback restores them.
+    env.execute("SET SESSION default_storage_engine = DEFAULT")
+    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20)")
+    env.rollback()
+    env.check("rolled back insert")
+    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20)")
+    env.commit()
+    env.execute("UPDATE t SET v = v + 1")
+    env.rollback()
+    env.check("rolled back update")
+
+
+# ---------------------------------------------------------------------------
+# Boolean-valued group keys
+# ---------------------------------------------------------------------------
+
+# Keys whose expression binds looser than IS NULL (NOT, OR, AND, XOR, comparisons on a boolean).
+_BOOLEAN_KEYS = {
+    "not_bo": "NOT bo",
+    "not_not": "NOT NOT bo",
+    "not_cmp": "NOT (v > 1)",
+    "not_gt": "NOT v > 1",
+    "or_": "bo OR v",
+    "and_": "bo AND v",
+    "xor_": "bo XOR v",
+    "or_not": "NOT bo OR v",
+    "case_": "CASE WHEN v > 1 THEN NOT bo ELSE bo END",
+    "isnull": "bo IS NULL",
+    "between": "v BETWEEN 1 AND 2",
+    "in_": "v IN (1, 3)",
+    "like_": "tx LIKE 'a%'",
+}
+_BOOLEAN_ROWS = (
+    "(1, 1, 1, 1, 'a'), (2, 1, 0, 2, 'b'), (3, 2, NULL, 3, NULL), (4, 2, 1, NULL, 'ab'), (5, 3, 0, 0, 'ba'), "
+    "(6, 3, NULL, NULL, 'a')"
+)
+_BOOLEAN_DML = (
+    "INSERT INTO t VALUES (10, 4, 0, 5, 'z'), (11, 4, NULL, 0, 'a'), (12, 4, 1, NULL, NULL)",
+    "UPDATE t SET bo = NOT bo WHERE id IN (1, 4, 10)",
+    "UPDATE t SET v = NULL WHERE id IN (2, 11)",
+    "UPDATE t SET bo = NULL, v = 3 WHERE id = 5",
+    "DELETE FROM t WHERE id IN (3, 12)",
+    "UPDATE t SET g = g + 1",
+)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_boolean_group_keys_stay_exact(make_env, target: Target) -> None:
+    """On master ``NOT bo`` crashed the registration (duplicate key 'N') and ``bo OR v`` registered but gave
+    one group two rows: ``NOT NEW.bo IS NULL`` is ``NOT (NEW.bo IS NULL)``."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, bo BOOLEAN, v INT, tx VARCHAR(10) COLLATE utf8mb4_bin) "
+        "ENGINE=InnoDB",
+    ])
+    env.execute(f"INSERT INTO t VALUES {_BOOLEAN_ROWS}")
+    env.commit()
+    views = [
+        ViewDef(f"v_{name}", f"SELECT {key} AS e, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY {key}")
+        for name, key in _BOOLEAN_KEYS.items()
+    ]
+    env.views = views
+    for vd in views:
+        env.register(vd)  # exact incremental maintenance: never a raw error, never a refusal
+    env.check("registered")
+    for i, stmt in enumerate(_BOOLEAN_DML):
+        env.execute(stmt)
+        env.rollback()
+        env.check(f"rolled back {i}")
+        env.execute(stmt)
+        env.commit()
+        env.check(f"after {stmt}")
+
+
+# ---------------------------------------------------------------------------
+# Session settings the triggers do not freeze
+# ---------------------------------------------------------------------------
+
+_SESSION_SCHEMA = [
+    "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, d DATE NOT NULL, fmt VARCHAR(20) NOT NULL) ENGINE=InnoDB",
+]
+_SESSION_ROWS = (
+    "(1, 1, '2024-01-01', '%W'), (2, 1, '2023-01-01', '%M'), (3, 2, '2024-03-05', '%Y'), (4, 2, '2024-12-29', '%a'), "
+    "(5, 3, '2021-01-03', '%b'), (6, 3, '2024-07-09', '%m')"
+)
+_SESSION_DML = (
+    "INSERT INTO t VALUES (10, 4, '2024-02-29', '%Y'), (11, 4, '2024-12-31', '%W'), (12, 1, '2022-01-02', '%d')",
+    "UPDATE t SET d = DATE_ADD(d, INTERVAL 3 DAY) WHERE id IN (1, 4, 10)",
+    "UPDATE t SET g = g + 1 WHERE id IN (2, 5)",
+    "DELETE FROM t WHERE id IN (3, 12)",
+)
+
+# Written so that lc_time_names and default_week_format cannot reach the value.
+_PINNED = {
+    "numeric_format": "SELECT id, DATE_FORMAT(d, '%Y-%m-%d %H:%i:%s %p %j %w %U %u %V %v %x %X %c %e %y %D %T %r %f %k %l %h') AS k FROM t",
+    "escaped_percent": "SELECT id, DATE_FORMAT(d, '%%W %%M %Y') AS k FROM t",
+    "week_mode": "SELECT id, WEEK(d, 3) AS a, WEEK(d, 0) AS b, WEEK(d, g) AS c FROM t",
+    "week_siblings": "SELECT id, YEARWEEK(d) AS a, YEARWEEK(d, 3) AS b, WEEKOFYEAR(d) AS c FROM t",
+    "numeric_parts": "SELECT id, DAYOFWEEK(d) AS a, WEEKDAY(d) AS b, MONTH(d) AS c, DAYOFYEAR(d) AS e, QUARTER(d) AS f FROM t",
+    "time_format": "SELECT id, TIME_FORMAT(TIMESTAMP(d, '13:05:00'), '%p %h:%i') AS k FROM t",
+    "key": "SELECT DATE_FORMAT(d, '%Y-%m') AS k, COUNT(*) AS c FROM t GROUP BY DATE_FORMAT(d, '%Y-%m')",
+    "extract_other": "SELECT id, EXTRACT(YEAR FROM d) AS a, EXTRACT(MONTH FROM d) AS b FROM t",
+}
+
+# Reached by the setting: refused with NONDETERMINISTIC_EXPR, unless the caller accepts the limitation.
+_REACHED = {
+    "dayname": ("SELECT id, DAYNAME(d) AS k FROM t", "lc_time_names"),
+    "monthname": ("SELECT id, MONTHNAME(d) AS k FROM t", "lc_time_names"),
+    "dayname_key": ("SELECT DAYNAME(d) AS k, COUNT(*) AS c FROM t GROUP BY DAYNAME(d)", "lc_time_names"),
+    "dayname_where": ("SELECT id FROM t WHERE DAYNAME(d) = 'Monday'", "lc_time_names"),
+    "monthname_agg": ("SELECT g, MAX(MONTHNAME(d)) AS k FROM t GROUP BY g", "lc_time_names"),
+    "format_w": ("SELECT id, DATE_FORMAT(d, '%W') AS k FROM t", "lc_time_names"),
+    "format_m": ("SELECT id, DATE_FORMAT(d, '%Y %M') AS k FROM t", "lc_time_names"),
+    "format_a": ("SELECT id, DATE_FORMAT(d, '%a, %d') AS k FROM t", "lc_time_names"),
+    "format_b": ("SELECT id, DATE_FORMAT(d, '%b') AS k FROM t", "lc_time_names"),
+    "format_column": ("SELECT id, DATE_FORMAT(d, fmt) AS k FROM t", "lc_time_names"),
+    "week_default": ("SELECT id, WEEK(d) AS k FROM t", "default_week_format"),
+    "week_key": ("SELECT WEEK(d) AS k, COUNT(*) AS c FROM t GROUP BY WEEK(d)", "default_week_format"),
+    "extract_week": ("SELECT id, EXTRACT(WEEK FROM d) AS k FROM t", "default_week_format"),
+}
+
+# (original select, the remedy as the limitation's mitigation spells it, columns compared).
+_DAYS = "ELT(WEEKDAY(d) + 1, 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')"
+_MONTHS = (
+    "ELT(MONTH(d), 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', "
+    "'October', 'November', 'December')"
+)
+_REMEDIES = {
+    "dayname": ("SELECT id, DAYNAME(d) AS k FROM t", f"SELECT id, {_DAYS} AS k FROM t"),
+    "monthname": ("SELECT id, MONTHNAME(d) AS k FROM t", f"SELECT id, {_MONTHS} AS k FROM t"),
+    "week_default": ("SELECT id, WEEK(d) AS k FROM t", "SELECT id, WEEK(d, 0) AS k FROM t"),
+    "extract_week": ("SELECT id, EXTRACT(WEEK FROM d) AS k FROM t", "SELECT id, WEEK(d, 0) AS k FROM t"),
+}
+
+
+def _session_env(make_env, target: Target) -> Tuple[Env, Any]:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SESSION_SCHEMA)
+    env.execute(f"INSERT INTO t VALUES {_SESSION_ROWS}")
+    env.commit()
+    writer = env.connect()
+    cur = writer.cursor()
+    # Settings the generated triggers do not freeze; the registering session keeps its defaults.
+    cur.execute("SET SESSION lc_time_names = 'de_DE'")
+    cur.execute("SET SESSION default_week_format = 3")
+    return env, writer
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_calls_the_session_settings_cannot_reach_stay_exact_under_another_writer(make_env, target: Target) -> None:
+    env, writer = _session_env(make_env, target)
+    views = [ViewDef(f"v_{name}", select) for name, select in _PINNED.items()]
+    env.views = views
+    for vd in views:
+        plan = env.register(vd)
+        assert "NONDETERMINISTIC_EXPR" not in env.limitation_codes[vd.name], (vd.name, plan.limitations)
+    env.check("registered")
+    for stmt in _SESSION_DML:
+        env.execute(stmt, conn=writer)
+        env.rollback(conn=writer)
+        env.check(f"rolled back {stmt}")
+        env.execute(stmt, conn=writer)
+        env.commit(conn=writer)
+        env.check(f"after {stmt}")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("name", sorted(_REACHED))
+def test_calls_the_session_settings_reach_are_refused(make_env, target: Target, name: str) -> None:
+    select, setting = _REACHED[name]
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SESSION_SCHEMA)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(EngineLimitationError) as refused:
+            env.manager.register_view(f"CREATE VIEW v_{name} AS {select};", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+    env.conn.rollback()
+    text = str(refused.value)
+    assert "NONDETERMINISTIC_EXPR" in text and setting in text, text
+    assert "Mitigation" in text, text
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_locale_free_format_in_a_nested_view_stays_exact_under_another_writer(make_env, target: Target) -> None:
+    """The nested view's text, as the server prints it, carries a character set introducer on the format."""
+    env, writer = _session_env(make_env, target)
+    env.execute("CREATE VIEW iv AS SELECT id, DATE_FORMAT(d, '%Y-%m %i') AS k FROM t")
+    vd = ViewDef("v_nested", "SELECT id, k FROM iv")
+    env.views = [vd]
+    plan = env.register(vd, ignore_limitations=False, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+    assert "NONDETERMINISTIC_EXPR" not in env.limitation_codes[vd.name], plan.limitations
+    env.check("registered")
+    for stmt in _SESSION_DML:
+        env.execute(stmt, conn=writer)
+        env.commit(conn=writer)
+        env.check(f"after {stmt}")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("name", sorted(_REMEDIES))
+def test_the_remedies_are_registered_and_equal_the_original_under_another_writer(make_env, target: Target, name: str) -> None:
+    original, remedy = _REMEDIES[name]
+    env, writer = _session_env(make_env, target)
+    vd = ViewDef(f"v_{name}", remedy)
+    env.views = [vd]
+    env.register(vd)
+    cur = env.conn.cursor()
+
+    def same(label: str) -> None:
+        mv_cols, mv_rows = _relation(cur, f"SELECT * FROM v_{name}")
+        or_cols, or_rows = _relation(cur, original)
+        env.conn.commit()
+        assert [c[0] for c in mv_cols] == [c[0] for c in or_cols], (label, mv_cols, or_cols)
+        assert mv_rows == or_rows, (label, mv_rows - or_rows, or_rows - mv_rows)
+
+    same("registered")
+    for stmt in _SESSION_DML:
+        env.execute(stmt, conn=writer)
+        env.commit(conn=writer)
+        same(f"after {stmt}")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_reached_call_is_accepted_only_by_naming_the_limitation(make_env, target: Target) -> None:
+    """The limitation is the owner's to accept, by its code; the global ``ignore_limitations`` is not used."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SESSION_SCHEMA)
+    vd = ViewDef("v_accept", "SELECT id, DAYNAME(d) AS k FROM t")
+    env.views = [vd]
+    plan = env.register(vd, ignore_limitations=False, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER", "NONDETERMINISTIC_EXPR"])
+    assert "NONDETERMINISTIC_EXPR" in {lim.code for lim in plan.limitations}
+
+
+@pytest.mark.xfail(strict=True, reason="TODO.md: the writer's DML fails (1260/1406) when its group_concat_max_len differs from the registering session's")
+@pytest.mark.parametrize("target", MYSQL)
+def test_group_concat_writer_with_another_max_len_is_not_refused_by_the_server(make_env, target: Target) -> None:
+    """The failure is loud (the writer's statement errors, nothing diverges); the rewrite would pin the setting in the trigger."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"])
+    env.execute("INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b')")
+    env.commit()
+    env.execute("SET SESSION group_concat_max_len = 300")
+    vd = ViewDef("v_gc", "SELECT g, GROUP_CONCAT(tx ORDER BY id) AS k FROM t GROUP BY g")
+    env.views = [vd]
+    env.register(vd)
+    writer = env.connect()
+    writer.cursor().execute("SET SESSION group_concat_max_len = 1000000")
+    for i in range(10, 22):
+        env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 100))", conn=writer)
+    env.commit(conn=writer)
+    env.check("after the long inserts")
+
+
+@pytest.mark.xfail(strict=True, reason="TODO.md SEM-F7: the writer's div_precision_increment decides the scale of a stored quotient")
+@pytest.mark.parametrize("target", MYSQL)
+def test_division_scale_does_not_follow_the_writers_div_precision_increment(make_env, target: Target) -> None:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)"])
+    vd = ViewDef("v_div", "SELECT id, v / 3 AS a FROM t")
+    env.views = [vd]
+    env.register(vd)
+    writer = env.connect()
+    writer.cursor().execute("SET SESSION div_precision_increment = 0")
+    env.execute("INSERT INTO t VALUES (10, 10)", conn=writer)
+    env.commit(conn=writer)
+    env.check("after the insert by a writer with another div_precision_increment")

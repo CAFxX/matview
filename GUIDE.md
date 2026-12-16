@@ -662,7 +662,7 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
 
 | Code | Raised when | Why |
 | --- | --- | --- |
-| `NONDETERMINISTIC_EXPR` | The view reads the clock, a random generator, the state of the calling connection, a session variable or a session setting: `NOW()`, `CURRENT_TIMESTAMP`, `UUID()`, `RAND()` and their spellings; on MySQL/MariaDB also `CURDATE()`, `UTC_TIMESTAMP()`, `UUID_SHORT()`, `LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()`, `CONNECTION_ID()`, `DATABASE()`, `USER()`, `GET_LOCK()`, `@variables`, `@@variables`, `FROM_UNIXTIME()` and `UNIX_TIMESTAMP()` (the session `time_zone`; `UNIX_TIMESTAMP(c)` is accepted when `c` is a `TIMESTAMP` column read directly from a base table, not grouped on, in a query without CTEs, derived tables or set operations: it is the stored instant. Re-register after changing the column's type), `AES_ENCRYPT()`/`AES_DECRYPT()`/`KDF()` (the session `block_encryption_mode`; on MariaDB 11.2+ not when the call names the cipher mode, or the key width of `KDF`); on SQLite also `changes()`, `total_changes()`, `last_insert_rowid()`, `randomblob()` and date functions that read the clock or the process time zone (`date()`, `datetime('now')`, `unixepoch('subsec')`, `'localtime'`, `'utc'`), however the time value is spelled (`date('no' \|\| 'w')`, through a `VALUES` list, derived table or CTE), and every scalar function the engine does not report as deterministic (`PRAGMA function_list` lacks `SQLITE_DETERMINISTIC`: an application function registered without `deterministic=True`, a loaded extension's `uuid4()` or `time_now()`, `sqlite_version()`; register a pure function with `deterministic=True`, or store the value in a base-table column; without `PRAGMA function_list` any function call is refused; so are the `LIKE`, `GLOB`, `REGEXP`, `MATCH`, `->`, `->>` operators, which call functions of that name). | The value would be frozen at write time, or belongs to the calling connection. |
+| `NONDETERMINISTIC_EXPR` | The view reads the clock, a random generator, the state of the calling connection, a session variable or a session setting: `NOW()`, `CURRENT_TIMESTAMP`, `UUID()`, `RAND()` and their spellings; on MySQL/MariaDB also `CURDATE()`, `UTC_TIMESTAMP()`, `UUID_SHORT()`, `LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()`, `CONNECTION_ID()`, `DATABASE()`, `USER()`, `GET_LOCK()`, `@variables`, `@@variables`, `FROM_UNIXTIME()` and `UNIX_TIMESTAMP()` (the session `time_zone`; `UNIX_TIMESTAMP(c)` is accepted when `c` is a `TIMESTAMP` column read directly from a base table, not grouped on, in a query without CTEs, derived tables or set operations: it is the stored instant. Re-register after changing the column's type), `AES_ENCRYPT()`/`AES_DECRYPT()`/`KDF()` (the session `block_encryption_mode`; on MariaDB 11.2+ not when the call names the cipher mode, or the key width of `KDF`); `DAYNAME()`, `MONTHNAME()` and `DATE_FORMAT()` with a format that has `%a`, `%b`, `%M` or `%W` or that is not a literal (the session `lc_time_names`; use `ELT(WEEKDAY(c) + 1, 'Monday', ...)`, `ELT(MONTH(c), 'January', ...)`), `WEEK(c)` with no mode and `EXTRACT(WEEK FROM c)` (the session `default_week_format`; use `WEEK(c, 0)`); on SQLite also `changes()`, `total_changes()`, `last_insert_rowid()`, `randomblob()` and date functions that read the clock or the process time zone (`date()`, `datetime('now')`, `unixepoch('subsec')`, `'localtime'`, `'utc'`), however the time value is spelled (`date('no' \|\| 'w')`, through a `VALUES` list, derived table or CTE), and every scalar function the engine does not report as deterministic (`PRAGMA function_list` lacks `SQLITE_DETERMINISTIC`: an application function registered without `deterministic=True`, a loaded extension's `uuid4()` or `time_now()`, `sqlite_version()`; register a pure function with `deterministic=True`, or store the value in a base-table column; without `PRAGMA function_list` any function call is refused; so are the `LIKE`, `GLOB`, `REGEXP`, `MATCH`, `->`, `->>` operators, which call functions of that name). | The value would be frozen at write time, or belongs to the calling connection. |
 | `MYSQL_NO_TRUNCATE_TRIGGER` | Every view on MySQL/MariaDB. | `TRUNCATE TABLE` bypasses triggers there. |
 | `MYSQL_FK_CASCADE_NO_TRIGGER` | A source table on MySQL/MariaDB has `ON DELETE`/`ON UPDATE` cascading foreign keys. | InnoDB cascades do not fire triggers. |
 | `SQLITE_VERSION_NO_WINDOW_FUNC`, `MYSQL_VERSION_NO_WINDOW_FUNC` | Window functions on an engine version without them. | The query cannot run there. |
@@ -1031,6 +1031,26 @@ connection of a lifecycle operation is refused before any SQL runs (exit code
 also supports other drivers (APSW, SQLCipher, libSQL on SQLite) and documents
 the per-driver behaviour: [Transactions and
 drivers](docs/internal-api.md#transactions-and-drivers).
+
+### MySQL/MariaDB: storage engines, session settings and stored functions
+
+- **Every table a view reads must be InnoDB.** A MyISAM, MEMORY, CSV, ARCHIVE,
+  BLACKHOLE or Aria table keeps its rows when the writer's transaction rolls
+  back, while the maintained view (InnoDB) loses them. Registration refuses
+  with the table, its engine and the fix (`ALTER TABLE ... ENGINE=InnoDB`),
+  and the tables matview creates are always `ENGINE=InnoDB` whatever the
+  session's `default_storage_engine`. A table the view does not read is not
+  looked at.
+- **Settings frozen by the triggers** (the creating session's `sql_mode`,
+  character set and collation, and the scale of `AVG`) cannot make a view
+  differ from the original, whichever session writes. `lc_time_names` and
+  `default_week_format` are not frozen: a view whose result they can change
+  (see `NONDETERMINISTIC_EXPR`) is refused with a locale-free rewrite. The
+  scale of a stored quotient (`v / 3`) follows the writer's
+  `div_precision_increment`, which is not yet handled (TODO.md, SEM-F7).
+- **Stored functions** must be `DETERMINISTIC`: a `NOT DETERMINISTIC` function
+  (even `NO SQL`) is refused, naming it. `ALTER FUNCTION` cannot change
+  determinism: drop and recreate the function.
 
 ### Name resolution in maintenance code
 

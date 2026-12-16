@@ -476,7 +476,11 @@ class DialectBaseMixin(MixinHost):
             fillfactor_tail = f" WITH (fillfactor = {self.pg_fillfactor})"
 
         table_options: List[str] = []
-        if self.dialect == Dialect.SQLITE:
+        if self.dialect == Dialect.MYSQL:
+            # Never the session's default_storage_engine: a non-transactional store would keep what a rolled-back
+            # writer's triggers wrote.
+            table_options.append("ENGINE=InnoDB")
+        elif self.dialect == Dialect.SQLITE:
             cols, pks, autoinc = self._sqlite_parse_col_defs(col_defs_sql)
             rowid_reason = self._sqlite_rowid_reason(cols, pks, autoinc, pk_cols)
             if not self.sqlite_without_rowid and not rowid_reason:
@@ -5937,8 +5941,8 @@ class DialectBaseMixin(MixinHost):
             # under an IF) made the MariaDB CI jobs about 1.3-1.45x slower. An empty
             # unit trims nothing, so the weight string is then kept whole.
             unit = f"IF({spc} = '', HEX(WEIGHT_STRING({spc})), 'G')"
-            return f"IF({expr} IS NULL, 'N', CONCAT('W', SHA2(TRIM(TRAILING {unit} FROM {w}), 256)))"
-        return f"IF({expr} IS NULL, 'N', CONCAT('W', SHA2(IF({spc} = '', {padded}, {w}), 256)))"
+            return f"IF({self._operand(expr)} IS NULL, 'N', CONCAT('W', SHA2(TRIM(TRAILING {unit} FROM {w}), 256)))"
+        return f"IF({self._operand(expr)} IS NULL, 'N', CONCAT('W', SHA2(IF({spc} = '', {padded}, {w}), 256)))"
 
     def _sqlite_collation_folded(self, expr: str) -> str:
         """``expr`` rewritten so that values equal under the group key's
@@ -7073,6 +7077,16 @@ class DialectBaseMixin(MixinHost):
             return "INTERVAL"
         return f"{type_part}{coll_tail}" if coll_tail and self._pg_type_supports_collation(type_part) else arg_type
 
+    def _operand(self, expr: str) -> str:
+        """``expr`` as the operand of a postfix or infix operator (``IS NULL``, ``<=>``): parenthesized when its
+        top node is an operator of lower precedence (``NOT x IS NULL`` is ``NOT (x IS NULL)``, ``a OR b <=> c`` is
+        ``a OR (b <=> c)``), or when sqlglot cannot read it; a column, literal or call is left as written."""
+        try:
+            node = sqlglot.parse_one(expr, read=_sqlglot_dialect(self.dialect))
+        except sqlglot.errors.SqlglotError:
+            return f"({expr})"
+        return f"({expr})" if isinstance(node, (sqlglot_exp.Binary, sqlglot_exp.Unary, sqlglot_exp.Predicate)) else expr
+
     def _null_safe_eq(self, left_expr: str, right_expr: str, is_nullable: bool = True) -> str:
         if not is_nullable:
             return f"{left_expr} = {right_expr}"
@@ -7244,10 +7258,10 @@ class DialectBaseMixin(MixinHost):
                 elif typed is not None:
                     # A numeric/temporal rendering never contains the '|' separator,
                     # so it needs no length prefix.
-                    parts.append(f"IF({e} IS NULL, 'N', CONCAT('V', CAST({typed} AS CHAR CHARACTER SET utf8mb4)))")
+                    parts.append(f"IF({self._operand(e)} IS NULL, 'N', CONCAT('V', CAST({typed} AS CHAR CHARACTER SET utf8mb4)))")
                 else:
                     parts.append(
-                        f"IF({e} IS NULL, 'N', CONCAT('V', OCTET_LENGTH(CAST({e} AS CHAR CHARACTER SET utf8mb4)), ':', CAST({e} AS CHAR CHARACTER SET utf8mb4)))"
+                        f"IF({self._operand(e)} IS NULL, 'N', CONCAT('V', OCTET_LENGTH(CAST({e} AS CHAR CHARACTER SET utf8mb4)), ':', CAST({e} AS CHAR CHARACTER SET utf8mb4)))"
                     )
             return f"CONCAT_WS('|', {', '.join(parts)}) COLLATE utf8mb4_bin"
         return " || '|' || ".join(self._sqlite_canonical_pk_term(e) for e in cleaned_exprs)

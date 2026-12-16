@@ -1,0 +1,131 @@
+"""MySQL/MariaDB refusal and code-generation rules, decided without a server.
+
+Each rule is exercised natively (with the live view as oracle) by
+``test_mysql_storage_and_session_dependence.py``; these tests pin the same rules where no database is needed,
+so the curated mutants of ``mutation_testing.py`` (a SQLite-only runner) can show each rule is guarded.
+"""
+from __future__ import annotations
+
+import unittest
+import warnings
+from typing import Optional
+
+from matview import generate_materialized_view
+from matview.binding import BoundView, FunctionRef, RelationRef
+from matview.engines import Dialect, UnsupportedMaterializedViewError
+from matview.manager import _refuse_unsafe_mysql_dependencies
+from matview.nondeterminism import first_nondeterministic_use
+
+
+def _bound(engine: str = "mysql", *, tables=(("db", "t", "InnoDB"),), functions=()) -> BoundView:
+    return BoundView(
+        engine=engine, server_version="8.4.0", canonical_sql="select 1", outputs=(),
+        relations=tuple(RelationRef(s, n, "table", e) for s, n, e in tables) + (RelationRef("db", "v", "view"),),
+        relations_complete=True, base_reads=(), column_reads_complete=True, functions=tuple(functions), settings=(),
+    )
+
+
+class StorageEngineAndFunctionRefusals(unittest.TestCase):
+    def test_innodb_is_accepted_whatever_its_case(self) -> None:
+        for engine in ("InnoDB", "INNODB", "innodb"):
+            for product in ("mysql", "mariadb"):
+                _refuse_unsafe_mysql_dependencies("mv", _bound(product, tables=(("db", "t", engine),)))
+
+    def test_every_other_engine_and_an_unreported_one_is_refused(self) -> None:
+        for engine in ("MyISAM", "MEMORY", "CSV", "ARCHIVE", "BLACKHOLE", "Aria", "ROCKSDB", "", None):
+            with self.subTest(engine=engine), self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                _refuse_unsafe_mysql_dependencies("mv", _bound(tables=(("db", "ok", "InnoDB"), ("db", "t", engine))))
+            message = str(caught.exception)
+            self.assertIn("`db`.`t` ENGINE=InnoDB", message)
+            self.assertIn("ROLLBACK", message)
+            self.assertNotIn("`db`.`ok`", message, "only the offending table is named")
+
+    def test_other_products_have_no_storage_engine(self) -> None:
+        for product in ("sqlite", "postgres"):
+            _refuse_unsafe_mysql_dependencies("mv", _bound(product, tables=(("main", "t", None),)))
+
+    def test_a_not_deterministic_function_is_refused_and_a_deterministic_one_is_not(self) -> None:
+        def call(volatility: Optional[str]) -> None:
+            _refuse_unsafe_mysql_dependencies("mv", _bound(functions=(FunctionRef("db", "f", volatility, False),)))
+
+        for ok in ("deterministic", None):
+            call(ok)
+        with self.assertRaises(UnsupportedMaterializedViewError) as caught:
+            call("volatile")
+        self.assertIn("db.f", str(caught.exception))
+        self.assertIn("NOT DETERMINISTIC", str(caught.exception))
+        self.assertIn("DETERMINISTIC", str(caught.exception).split("Remedy:")[1])
+
+
+class SessionSettingClassification(unittest.TestCase):
+    """What lc_time_names and default_week_format can reach (measured natively on MySQL 8.4 and MariaDB 11.8)."""
+
+    @staticmethod
+    def _refused(sql: str) -> bool:
+        return first_nondeterministic_use(f"SELECT {sql} FROM t", Dialect.MYSQL) is not None
+
+    def test_calls_the_settings_reach(self) -> None:
+        for sql in (
+            "DAYNAME(d)", "MONTHNAME(d)", "WEEK(d)", "EXTRACT(WEEK FROM d)", "DATE_FORMAT(d, '%W')", "DATE_FORMAT(d, '%a')",
+            "DATE_FORMAT(d, '%b')", "DATE_FORMAT(d, '%M')", "DATE_FORMAT(d, '%Y %W')", "DATE_FORMAT(d, '%%%W')",
+            "DATE_FORMAT(d, fmt)", "DATE_FORMAT(d, CONCAT('%', 'W'))", "DATE_FORMAT(d, '%' 'W')", "DATE_FORMAT(d, '%Y ' '%M')", "DATE_FORMAT(d, CONCAT('%Y', fmt))", "MAX(DAYNAME(d))",
+            # A view's text, as MySQL prints it, carries the character set introducer (its specifiers are unconverted).
+            "date_format(`t`.`d`, _utf8mb4'%W')", "date_format(`t`.`d`, _utf8mb4'%M')", "date_format(`t`.`d`, _utf8mb4'%a')",
+        ):
+            with self.subTest(sql=sql):
+                self.assertTrue(self._refused(sql))
+
+    def test_calls_they_cannot_reach_are_accepted(self) -> None:
+        for sql in (
+            "WEEK(d, 0)", "WEEK(d, mode)", "EXTRACT(YEAR FROM d)", "EXTRACT(MONTH FROM d)", "YEARWEEK(d)", "WEEKOFYEAR(d)",
+            "DATE_FORMAT(d, '%Y-%m-%d %H:%i:%s')", "DATE_FORMAT(d, '%p %j %w %U %u %V %v %x %X %c %e %y %D %T %r %f')",
+            "DATE_FORMAT(d, '%%W %%M')", "DATE_FORMAT(d, '%Y' '-%m')", "DATE_FORMAT(d, CONCAT('%Y', '-%i'))", "date_format(`t`.`d`, _utf8mb4'%Y-%m %i')", "TIME_FORMAT(t, '%p %h')", "STR_TO_DATE(s, '%W')", "FORMAT(x, 2)",
+        ):
+            with self.subTest(sql=sql):
+                self.assertFalse(self._refused(sql))
+
+    def test_the_message_names_the_settings_and_a_remedy(self) -> None:
+        use = first_nondeterministic_use("SELECT DAYNAME(d) FROM t", Dialect.MYSQL)
+        assert use is not None
+        text = use.mitigation
+        for needle in ("lc_time_names", "ELT(WEEKDAY(c) + 1"):
+            self.assertIn(needle, text)
+        week = first_nondeterministic_use("SELECT WEEK(d) FROM t", Dialect.MYSQL)
+        assert week is not None
+        self.assertIn("WEEK(c, 0)", week.mitigation)
+
+
+class GeneratedCode(unittest.TestCase):
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, bo BOOLEAN, v INT);"
+
+    def _plan(self, select: str):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+            )
+
+    def test_a_low_precedence_group_key_is_parenthesized_before_is_null(self) -> None:
+        for key in ("NOT bo", "bo OR v", "NOT v > 1"):
+            with self.subTest(key=key):
+                ddl = "\n".join(self._plan(f"SELECT {key} AS k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY {key}").trigger_ddls)
+                self.assertNotRegex(ddl, r"(?<![(])NOT NEW\.bo IS NULL|IF\(NEW\.bo OR NEW\.v IS NULL")
+                self.assertIn(" IS NULL", ddl)
+                self.assertRegex(ddl, r"IF\(\([^()]*(?:NEW\.\w+)[^()]*\) IS NULL")
+
+    def test_the_update_skip_comparison_parenthesizes_low_precedence_expressions(self) -> None:
+        ddl = "\n".join(self._plan(
+            "SELECT NOT bo AS k, bo OR v AS j, COUNT(*) AS c, AVG(v) AS a FROM t GROUP BY NOT bo, bo OR v"
+        ).trigger_ddls)
+        self.assertIn("(NOT OLD.bo) <=> (NOT NEW.bo)", ddl)
+        self.assertIn("(OLD.bo OR OLD.v) <=> (NEW.bo OR NEW.v)", ddl)
+        self.assertNotRegex(ddl, r"[^(]OLD\.bo OR OLD\.v <=>|[^(]NOT OLD\.bo <=>")
+
+    def test_maintenance_tables_are_innodb_whatever_the_default_engine(self) -> None:
+        plan = self._plan("SELECT bo, COUNT(*) AS c, MIN(v) AS m FROM t GROUP BY bo")
+        for ddl in (plan.backing_table_ddl, *plan.auxiliary_table_ddls):
+            self.assertIn("ENGINE=InnoDB", ddl)
+
+
+if __name__ == "__main__":
+    unittest.main()

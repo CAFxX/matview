@@ -23,7 +23,7 @@ import sqlite3
 import unittest
 from typing import Any, List, Optional, Set, Tuple
 
-from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN
+from test_matview_sync import FLOAT_OPT_IN, SQLITE_FLOAT_OPT_IN, _strip_mysql_engine_option
 from matview.engines import UnsupportedMaterializedViewError
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (
@@ -56,6 +56,12 @@ class CursorTrackingWrapper:
             close_fn = getattr(self._real_cursor, "close", None)
             if callable(close_fn):
                 close_fn()
+
+    def execute(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        # The SQLite behind this wrapper has no storage engines: MySQL DDL runs without its ENGINE option.
+        if isinstance(sql, str) and sql.lstrip().upper().startswith("CREATE TABLE"):
+            sql = _strip_mysql_engine_option(sql)
+        return self._real_cursor.execute(sql, *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         if name in ("__enter__", "__exit__"):
@@ -441,6 +447,8 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
                     if "CREATE ALGORITHM" in sql:
                         sql = sql.replace("ALGORITHM = TEMPTABLE ", "")
                     sql = sql.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
+                    if sql.lstrip().upper().startswith("CREATE TABLE"):
+                        sql = _strip_mysql_engine_option(sql)
                     if a:  # the pending catalog row (committed first on MySQL): pyformat -> qmark
                         sql = sql.replace("%s", "?")
                     return self._real_cursor.execute(sql, *a, **kw)

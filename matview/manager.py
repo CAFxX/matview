@@ -1077,7 +1077,7 @@ class MaterializedViewManager:
                         backfill_owner VARCHAR(64) DEFAULT NULL,
                         accepted_limitations_json TEXT DEFAULT NULL,
                         partitions_json TEXT DEFAULT NULL
-                    );
+                    ){" ENGINE=InnoDB" if self.dialect == Dialect.MYSQL else ""};
                     """
                 )
                 self._commit()
@@ -6176,6 +6176,43 @@ def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialec
             return target.sql(dialect=sg)
     raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
 
+def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) -> None:
+    """Refuse a MySQL/MariaDB view that reads a table outside the writer's transaction or calls a stored
+    function that is not deterministic, as the engine reports them (``information_schema``).
+
+    A table of a storage engine other than InnoDB (MyISAM, MEMORY, CSV, ARCHIVE, BLACKHOLE, Aria, which
+    MariaDB makes crash-safe but not transactional) keeps its rows on ROLLBACK, while the maintenance
+    triggers' writes to the matview tables (InnoDB) are undone: the view would differ from the live view.
+    A function declared NOT DETERMINISTIC has no result a later read could be compared with."""
+    if bound.engine not in ("mysql", "mariadb"):
+        return
+    foreign = [(r, r.storage_engine) for r in bound.relations if r.is_base and (r.storage_engine or "").lower() != "innodb"]
+    if foreign:
+        listed = ", ".join(f"{r.schema}.{r.name} ({engine or 'no storage engine reported'})" for r, engine in foreign)
+        remedy = "; ".join(
+            "ALTER TABLE " + ".".join(f"`{part.replace('`', '``')}`" for part in (r.schema, r.name)) + " ENGINE=InnoDB"
+            for r, _ in foreign
+        )
+        raise UnsupportedMaterializedViewError(
+            f"View {view_name!r}: it reads {listed}, which {'is' if len(foreign) == 1 else 'are'} not InnoDB. A table "
+            f"of another storage engine takes no part in the writer's transaction: after a ROLLBACK it keeps the rows "
+            f"the transaction wrote while the maintained view loses them, so the view would differ from the live view. "
+            f"Remedy: {remedy} (every table the view reads must be InnoDB)."
+        )
+    # Guard for the follow-up that re-admits table-free stored functions (today every stored-function call is
+    # refused, see the binder): such a function must be declared DETERMINISTIC, the only thing the catalog can verify.
+    volatile = [f for f in bound.functions if f.volatility == "volatile"]
+    if volatile:
+        listed = ", ".join(f"{f.schema}.{f.name}" if f.schema else f.name for f in volatile)
+        raise UnsupportedMaterializedViewError(
+            f"View {view_name!r}: it calls {listed}, declared NOT DETERMINISTIC, so its result is not a function of "
+            f"the base-table rows and a maintained view cannot stay equal to a later read of the live view. "
+            f"Remedy: if the result depends only on the arguments, recreate the function as DETERMINISTIC "
+            f"(ALTER FUNCTION cannot change it: DROP FUNCTION, then CREATE FUNCTION ... DETERMINISTIC); otherwise let "
+            f"the writer store the value in a column of the base table and select that column."
+        )
+
+
 def _with_bound_view(
     spec: ViewSpec,
     session: binding.RegistrationSession | binding.CannotBind,
@@ -6212,6 +6249,7 @@ def _with_bound_view(
             f"({'; '.join(bound.caveats)}), so matview cannot tell which writes change it. "
             f"Remedy: {'; or '.join(remedies)}."
         )
+    _refuse_unsafe_mysql_dependencies(spec.view_name, bound)
     relations = {(r.schema, r.name): r.kind for r in bound.relations if r.is_base}
     read = bound.read_columns
     spec = replace(
