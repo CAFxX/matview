@@ -2958,6 +2958,16 @@ MUTANTS = (
             "test_pg_guc_output_server_classifier_and_fail_closed_offline"
         ),
     ),
+    Mutant(
+        name="create-view-column-list-raw-value-error",
+        source_path="matview/sql_frontend.py",
+        original="        isinstance(view_tbl, sqlglot_exp.Schema)\n        and isinstance(view_tbl.this, sqlglot_exp.Table)",
+        replacement="        False and isinstance(view_tbl, sqlglot_exp.Schema)\n        and isinstance(view_tbl.this, sqlglot_exp.Table)",
+        target_test=(
+            "test_generated_code_environment.TestCreateViewColumnListRefusal."
+            "test_refuses_create_view_column_list_with_remedy_and_matches_native_view"
+        ),
+    ),
 )
 
 
