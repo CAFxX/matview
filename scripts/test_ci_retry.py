@@ -5,7 +5,7 @@ CI_RETRY_DELAYS (the real 5/15/45 s schedule is asserted textually). The real
 apt-get, where present, checks which sources the passed options make it read.
 """
 import os
-import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -163,8 +163,31 @@ class AptInstallTest(unittest.TestCase):
                 self.assertNotIn("third-party", out)
 
 
-# Helper function -> the raw command that bypasses it.
-_HELPERS = {"docker_pull_retry": r"docker\s+pull", "apt_install": r"(apt-get|apt|apt-key|add-apt-repository)"}
+# Helper function -> the raw commands (as leading words) that bypass it.
+_HELPERS = {
+    "docker_pull_retry": (("docker", "pull"),),
+    "apt_install": (("apt",), ("apt-get",), ("apt-key",), ("add-apt-repository",)),
+}
+
+
+def shell_words(script: str) -> "list[list[str]]":
+    """Tokenise a shell script line by line; quoted text stays one word, comments drop."""
+    lines = []
+    for line in script.replace("\\\n", " ").splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            lines.append(list(lexer))
+        except ValueError:  # part of a multi-line quoted string
+            lines.append(line.split())
+    return lines
+
+
+def runs(words: "list[str]", raw: "tuple[str, ...]") -> bool:
+    """True if `raw` occurs anywhere in `words`, so that no prefix (assignment, sudo and its flags,
+    env, timeout, a path) can hide it. An unquoted mention is flagged too: that fails loudly."""
+    names = [w.rsplit("/", 1)[-1] for w in words]
+    return any(tuple(names[i:i + len(raw)]) == raw for i in range(len(names)))
 
 
 def helper_site_problems(workflow: dict) -> "tuple[dict[str, int], list[str]]":
@@ -180,11 +203,13 @@ def helper_site_problems(workflow: dict) -> "tuple[dict[str, int], list[str]]":
         checked_out = False
         for step in job.get("steps", []):
             checked_out = checked_out or str(step.get("uses", "")).startswith("actions/checkout@")
-            lines = [ln.strip() for ln in str(step.get("run", "")).splitlines()]
+            script = str(step.get("run", ""))
+            lines = [ln.strip() for ln in script.splitlines()]
+            words = shell_words(script)
             where = f"{job_id}: step {step.get('name', '?')!r}"
             calls = 0
-            for helper, raw in _HELPERS.items():
-                if any(re.search(rf"(^|[;&|]\s*)(sudo\s+)?{raw}(\s|$)", ln) for ln in lines):
+            for helper, raws in _HELPERS.items():
+                if any(runs(line, raw) for line in words for raw in raws):
                     problems.append(f"{where}: raw command instead of {helper}")
                 n = sum(ln.startswith(f"{helper} ") for ln in lines)
                 sites[helper] += n
@@ -215,13 +240,25 @@ class WorkflowsTest(unittest.TestCase):
             return {"jobs": {"j": {"steps": list(steps)}}}
 
         for call, raws in (("docker_pull_retry img", ["docker pull x"]),
-                           ("apt_install pkg", ["sudo apt-get update", "true && sudo apt install -y x"])):
+                           ("apt_install pkg", [
+                               "sudo apt-get update",
+                               "true && sudo apt install -y x",
+                               "sudo -E apt-get update",
+                               "DEBIAN_FRONTEND=noninteractive sudo apt-get install -y x",
+                               "DEBIAN_FRONTEND=noninteractive sudo -E -u root /usr/bin/apt-get update",
+                               "sudo \\\n  apt-get update",
+                           ])):
             step = {"run": f". scripts/ci_retry.sh\n{call}\n"}
             self.assertEqual(helper_site_problems(wf(checkout, step))[1], [])
             self.assertIn("before actions/checkout", helper_site_problems(wf(step, checkout))[1][0])
             self.assertIn("not sourced", helper_site_problems(wf(checkout, {"run": call}))[1][0])
             for raw in raws:
-                self.assertIn("raw command", helper_site_problems(wf(checkout, {"run": raw}))[1][0])
+                # alone, and injected next to a proper helper call
+                for script in (raw, f"{step['run']}{raw}\n"):
+                    problems = helper_site_problems(wf(checkout, {"run": script}))[1]
+                    self.assertTrue(any("raw command" in p for p in problems), script)
+            quiet = {"run": f'{step["run"]}echo "apt-get docker pull"  # apt-get\n'}
+            self.assertEqual(helper_site_problems(wf(checkout, quiet))[1], [])
             # a checkout in another job does not count
             other = {"jobs": {"a": {"steps": [checkout]}, "b": {"steps": [step]}}}
             self.assertEqual(len(helper_site_problems(other)[1]), 1)
