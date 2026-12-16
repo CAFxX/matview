@@ -2418,7 +2418,7 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
                     # (taken before its snapshot), so the other session claims
                     # and then waits for them in its first chunk: run it
                     # concurrently and fail while it waits.
-                    from test_avg_concurrent_maintenance import _is_lock_waiting, _session_id
+                    from test_avg_concurrent_maintenance import _is_lock_waiting, _poll_until, _session_id
 
                     monitor = connect(engine, dsn)
                     sessions.append(monitor)
@@ -2432,10 +2432,12 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
 
                     other.append(threading.Thread(target=run_other, daemon=True))
                     other[0].start()
-                    deadline = time.monotonic() + 30
-                    while other[0].is_alive() and not _is_lock_waiting(engine, monitor, other_sid):
-                        self.assertLess(time.monotonic(), deadline, "the other session never waited")
-                        other[0].join(0.02)
+                    self.assertTrue(
+                        _poll_until(
+                            lambda: not other[0].is_alive() or _is_lock_waiting(engine, monitor, other_sid), 30
+                        ),
+                        "the other session never waited",
+                    )
                 else:
                     self._interrupt(managers[1], plans[1])  # other session: claims, one chunk, stops
                 raise Injected("failure after the pre-check, before this call claims")
@@ -3179,7 +3181,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
             self._cleanup(engine, fx)
 
     def test_writer_holding_a_row_in_the_batch_range_does_not_deadlock(self) -> None:
-        from test_avg_concurrent_maintenance import _is_lock_waiting, _session_id
+        from test_avg_concurrent_maintenance import _is_lock_waiting, _poll_until, _session_id
 
         def body(engine, dsn, fx):
             writer = self._session(engine, dsn, fx)
@@ -3193,7 +3195,6 @@ class NativeBackfillLockingTests(unittest.TestCase):
 
             def writer_finishes() -> None:
                 try:
-                    deadline = time.monotonic() + 20
                     def blocked_on_range_lock() -> bool:
                         # Positive engine evidence only, attributed to the
                         # writer holding row 3 (see _lock_wait_evidence).
@@ -3201,14 +3202,12 @@ class NativeBackfillLockingTests(unittest.TestCase):
 
                     # PostgreSQL batches lock no base rows (they hold the
                     # watermark instead): nothing to wait for there.
-                    while engine != Dialect.POSTGRES and not blocked_on_range_lock():
-                        if time.monotonic() > deadline:
-                            from test_avg_concurrent_maintenance import _lock_diagnostics
-                            raise AssertionError(
-                                f"backfill never waited for the writer's row; sid={backfill_sid} "
-                                f"{_lock_diagnostics(engine, monitor, backfill_sid)!r}"
-                            )
-                        time.sleep(0.02)
+                    if engine != Dialect.POSTGRES and not _poll_until(blocked_on_range_lock, 20):
+                        from test_avg_concurrent_maintenance import _lock_diagnostics
+                        raise AssertionError(
+                            f"backfill never waited for the writer's row; sid={backfill_sid} "
+                            f"{_lock_diagnostics(engine, monitor, backfill_sid)!r}"
+                        )
                     # The backfill now waits for row 3; the writer's own
                     # trigger-maintained update must not deadlock with it.
                     wc.execute(f"UPDATE {fx['table']} SET amt = amt + 5 WHERE id = 3")
@@ -3617,7 +3616,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
         # victim. Contract: neither error leaks; the repair completes, the
         # backfill either is fenced ("taken over") or finished before the
         # repair, and the view equals the live view and stays maintained.
-        from test_avg_concurrent_maintenance import _is_lock_waiting, _lock_diagnostics, _session_id
+        from test_avg_concurrent_maintenance import _is_lock_waiting, _lock_diagnostics, _poll_until, _session_id
 
         def body(engine, dsn, fx):
             other = self._session(engine, dsn, fx)
@@ -3648,13 +3647,12 @@ class NativeBackfillLockingTests(unittest.TestCase):
                     th = threading.Thread(target=repair, daemon=True)
                     started.append(th)
                     th.start()
-                    deadline = time.monotonic() + 20
-                    while not repair_blocked() and "repair" not in outcome and "repair_error" not in outcome:
-                        if time.monotonic() > deadline:
-                            raise AssertionError(
-                                f"repair never blocked: {_lock_diagnostics(engine, monitor, repair_sid)!r}"
-                            )
-                        time.sleep(0.02)
+                    if not _poll_until(
+                        lambda: repair_blocked() or "repair" in outcome or "repair_error" in outcome, 20
+                    ):
+                        raise AssertionError(
+                            f"repair never blocked: {_lock_diagnostics(engine, monitor, repair_sid)!r}"
+                        )
                 return original_advance(cur, view_name, cursor_pk, upper_pk, max_pk, active)
 
             manager._advance_backfill_watermark = advance
@@ -6263,9 +6261,12 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
         """Writer 1 inserts (pair, pair) into ``first`` and stays open; writer 2
         inserts the matching row into ``second`` from another session; writer 1
         commits once writer 2 finished or is observed waiting for a lock."""
+        from test_avg_concurrent_maintenance import _is_lock_waiting, _poll_until, _session_id
+
         w1, w2 = self._connect(dsn), self._connect(dsn)
         errors: List[BaseException] = []
         try:
+            w2_sid = _session_id(Dialect.MYSQL, w2)
             for w in (w1, w2):
                 w.cursor().execute(f"SET SESSION TRANSACTION ISOLATION LEVEL {level}")
             w1.cursor().execute(f"INSERT INTO {first} VALUES (%s, %s)", (pair, pair))
@@ -6282,14 +6283,8 @@ class TestMySqlIsolationLevelConcurrency(unittest.TestCase):
             th.start()
             probe = self._connect(dsn)
             try:
-                pcur = probe.cursor()
-                deadline = time.monotonic() + 30
-                while th.is_alive() and time.monotonic() < deadline:
-                    pcur.execute("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'")
-                    if pcur.fetchone()[0]:
-                        break
-                    probe.commit()
-                    time.sleep(0.005)
+                # On a timeout the first writer commits anyway; the second is still required to finish.
+                _poll_until(lambda: not th.is_alive() or _is_lock_waiting(Dialect.MYSQL, probe, w2_sid), 30)
             finally:
                 probe.close()
             w1.commit()

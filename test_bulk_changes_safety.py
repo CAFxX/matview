@@ -1324,7 +1324,7 @@ class NativeMysqlBulkChangesTests(_NativeBase, unittest.TestCase):
     def test_read_operations_on_an_autocommit_connection_leave_no_transaction(self) -> None:
         """With autocommit=1 no read can leave an InnoDB transaction (and its
         metadata locks) behind."""
-        from test_avg_concurrent_maintenance import _session_id
+        from test_avg_concurrent_maintenance import _open_transactions, _session_id
 
         conn = self._connect(autocommit=True)
         manager = MaterializedViewManager(conn, dialect=self.engine, object_prefix=self.prefix, ignore_limitations=True)
@@ -1336,12 +1336,7 @@ class NativeMysqlBulkChangesTests(_NativeBase, unittest.TestCase):
         ):
             with self.subTest(operation=label):
                 operation()
-                time.sleep(0.2)  # information_schema.innodb_trx cache refresh
-                self.assertEqual(
-                    self._observed("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = %s", (sid,)),
-                    [(0,)],
-                    f"{label} left an InnoDB transaction open",
-                )
+                self.assertEqual(_open_transactions(self.observer, sid), 0, f"{label} left an InnoDB transaction open")
 
     def test_dml_path_issues_no_ddl(self) -> None:
         """MySQL/MariaDB DDL commits implicitly: neither success nor failure
