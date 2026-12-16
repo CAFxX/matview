@@ -207,15 +207,30 @@ def _page_views_mysql(collation: str) -> str:
     )
 
 
-EVENT_COUNTING_EXPLANATION = (
-    "An INSERT upserts the counter of its (page, bucket) group (`views = views + 1`);\n"
-    "`__mv_pk` is the quoted page and bucket. A DELETE decrements the counter, deletes\n"
-    "it when it is no longer positive, and re-reads the stored `bucket` from one remaining\n"
-    "event of the group (the last UPDATE: a `LIMIT 1` lookup in `page_views` that the\n"
-    "`(page, viewed_at)` index serves). An UPDATE that changes the page or the time\n"
-    "decrements the old group, upserts the new one and deletes the old one when it is\n"
-    "empty; no row of any other group is touched."
-)
+def _event_explanation(unit: str) -> str:
+    """What the SQLite triggers of the ``unit`` view do.  The per-second view's
+    bucket is the stored column itself, so its store table and its re-read
+    differ from those of the computed buckets."""
+    insert = "An INSERT upserts the counter of its (page, bucket) group (`views = views + 1`);\n"
+    if unit == "second":
+        return insert + (
+            "the store table is keyed by (page, bucket). A DELETE decrements the counter and\n"
+            "deletes it when it is no longer positive. The last UPDATE, which re-reads the\n"
+            "stored `bucket` from a remaining event, runs only when `OLD.viewed_at` is the\n"
+            "smallest 64-bit integer, so in practice no base row is read. An UPDATE that changes\n"
+            "the page or the time decrements the old group, upserts the new one and deletes the\n"
+            "old one when it is empty; no row of any other group is touched."
+        )
+    return insert + (
+        "`__mv_pk` is the quoted page and bucket. A DELETE decrements the counter, deletes\n"
+        "it when it is no longer positive, and re-reads the stored `bucket` from one\n"
+        "remaining event of the group (the last UPDATE, a `LIMIT 1` lookup in\n"
+        "`page_views`). Of the `(page, viewed_at)` index that lookup can use only `page`,\n"
+        "because the bucket expression is not the indexed column: it walks the page's\n"
+        "events until one falls in the bucket. An UPDATE that changes the page or the time\n"
+        "decrements the old group, upserts the new one, deletes the old one when it is empty\n"
+        "and re-reads the old group the same way; no row of any other group is touched."
+    )
 
 
 EVENT_COUNTING_NOTES: Tuple[str, ...] = (
@@ -225,9 +240,11 @@ EVENT_COUNTING_NOTES: Tuple[str, ...] = (
     "time zone or setting.",
     "SQLite: store the time as Unix seconds in an `INTEGER` (UTC), so a bucket is integer arithmetic "
     "(division truncates toward zero, so a time before 1970 lands in the bucket above it; the live "
-    "view computes the same). The `(page, viewed_at)` index is not optional: a delete or a move "
-    "re-reads one event of the group, and deleting 19,928 of 60,000 events (four views, 50 pages) took "
-    "0.3 s with the index and 27.9 s without it (SQLite 3.46.1, measured once). ISO-8601 text works with `strftime(..., "
+    "view computes the same). Create the "
+    "`(page, viewed_at)` index: in the minute, hour and day views a delete or a move re-reads one event of "
+    "the group, and the index limits that read to the events of the page (the per-second view does not "
+    "re-read in practice). Deleting about 20,000 of 60,000 events under the four views took 0.3 to 1.4 s "
+    "with the index and 8 to 28 s without it (two one-off measurements on different data). ISO-8601 text works with `strftime(..., "
     "viewed_at || ' ')`; the appended space keeps a stored `'now'`, `'subsec'` or `'subsecond'` from "
     "reading the clock, and without it the view is refused (`SQLITE_DATA_DEPENDENT_CLOCK`).",
     "PostgreSQL: use `timestamp` (without time zone) and `date_trunc`. For a `timestamptz` column "
@@ -236,11 +253,15 @@ EVENT_COUNTING_NOTES: Tuple[str, ...] = (
     "statement and reads no base rows, so no index is needed.",
     "MySQL and MariaDB: use `DATETIME(6)`, never `TIMESTAMP` (converted with the session `time_zone` "
     "on every read and write; not refused yet, see `TODO.md`). `DATE_FORMAT` truncates the fraction "
-    "and `CAST(... AS DATETIME)` gives every view the same bucket type. Declare `page` with a binary "
+    "and `CAST(... AS DATETIME)` turns its text back into a `DATETIME` in the second, minute and hour "
+    "views; the day view uses `DATE()`, so its bucket is a `DATE`. Declare `page` with a binary "
     "collation (URL paths are case-sensitive): under a case-insensitive one `/Home` and `/home` are "
-    "one group with no fixed spelling and every delete or move re-reads that group's base rows.",
+    "one group with no fixed spelling and every delete or move re-reads that group's base rows. "
+    "On MySQL, a zero date (`0000-00-00`) that the plain table accepts under a lenient `sql_mode` "
+    "(for example `''`) fails with `ERROR 1292` once these views are registered (tracked in `TODO.md`; "
+    "MariaDB 11.8 accepts it).",
     "Costs (measured once on one machine; orders of magnitude, not guarantees): a counter row is "
-    "locked until its transaction ends, so transactions that count a view of the same page in the "
+    "locked until its transaction ends, so transactions that insert events of the same page in the "
     "same interval wait for each other (a per-day counter is one hot row per page and day; keep such "
     "transactions short). A view stores one row per (page, bucket) with at least one event, so the "
     "per-second view is about as large as `page_views` when events are spread thinly and the day "
@@ -262,7 +283,7 @@ def _event_counting_examples() -> Tuple[Example, ...]:
                 indexes=("CREATE INDEX page_views_page_viewed_at ON page_views (page, viewed_at)",),
                 name=f"views_per_{unit}",
                 select_sql=_event_select(unit, "sqlite"),
-                explanation=EVENT_COUNTING_EXPLANATION,
+                explanation=_event_explanation(unit),
                 engine_sources=(
                     EngineSource("postgres", (_PAGE_VIEWS_POSTGRES,), _event_select(unit, "postgres")),
                     EngineSource("mysql", (_page_views_mysql("utf8mb4_0900_bin"),), _event_select(unit, "mysql")),
