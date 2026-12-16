@@ -2866,6 +2866,10 @@ class MaterializedViewManager:
             else compile_spec(view)
         )
         if self.dialect == Dialect.POSTGRES:
+            if isinstance(view, ViewSpec) and view.bound_guc_output_error:
+                raise UnsupportedMaterializedViewError(
+                    f"View {view.view_name!r}: {view.bound_guc_output_error}"
+                )
             # Every path that installs, replaces, repairs or re-validates a view
             # compiles it here: a subscription target is refused at registration,
             # refused by repair_view() and reported "invalid" by check_schema_drift().
@@ -6280,7 +6284,9 @@ def _with_bound_view(
             f"alias."
         )
     return replace(
-        spec, native_result_types=tuple((n, o.column_type(engine.value)) for n, o in zip(names, bound.outputs))
+        spec,
+        native_result_types=tuple((n, o.column_type(engine.value)) for n, o in zip(names, bound.outputs)),
+        bound_guc_output_error=bound.guc_output_error,
     )
 
 

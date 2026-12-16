@@ -332,6 +332,10 @@ class ViewSpec:
     # pg_temp (matview.binding BoundView.code_search_path); empty offline, where
     # the functions record the applying session's path instead.
     code_search_path: Tuple[str, ...] = ()
+    # PostgreSQL GUC-dependent text/JSON/XML output formatting refusal from
+    # matview.binding, if any (raised after planner checks so stable/volatile
+    # and whole-row refusals keep their established priority).
+    bound_guc_output_error: Optional[str] = None
 
     def __post_init__(self) -> None:
         for name in (

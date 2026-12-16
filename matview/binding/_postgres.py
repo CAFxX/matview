@@ -27,6 +27,7 @@ from matview.binding import (
     RelationRef,
 )
 from matview.binding import _common
+from matview.binding._pg_guc_output import check_guc_output_in_transaction
 
 # Settings that change how a definition parses or binds (constant folding of
 # literals included). Order matters only for readability.
@@ -202,6 +203,7 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
     code_path = _code_search_path(cur, deps)
     if isinstance(code_path, CannotBind):
         return code_path
+    guc_output_error = check_guc_output_in_transaction(cur, body, _classify)
     # Under an empty search_path the text qualifies every relation (and any
     # function or operator outside pg_catalog).
     canonical = str(_rows(cur, "SELECT set_config('search_path', '', true), pg_get_viewdef(%s::oid, false)",
@@ -228,6 +230,7 @@ def _bind_in_transaction(cur: Any, session: RegistrationSession, body: str) -> U
         settings=session.settings,
         caveats=deps.caveats,
         code_search_path=code_path,
+        guc_output_error=guc_output_error,
     )
 
 
