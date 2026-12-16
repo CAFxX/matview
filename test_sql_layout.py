@@ -345,8 +345,9 @@ class LayoutPreservesGeneratedSql(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             for example in sql_showcase.EXAMPLES:
-                plan = sql_showcase.plan_for(example)
-                ddls = [example.schema_sql, example.view_sql, plan.reader_view_ddl, *plan.trigger_ddls]
+                plan = sql_showcase.compile_example(example, sql_showcase.SQLITE).plan
+                assert plan is not None
+                ddls = [example.schema_sql(sql_showcase.SQLITE), example.view_sql, plan.reader_view_ddl, *plan.trigger_ddls]
                 for ddl in ddls:
                     with self.subTest(example=example.name, ddl=ddl[:50]):
                         out = layout_sql(ddl, "sqlite", width=sql_showcase.SQL_WIDTH)
@@ -488,7 +489,8 @@ class LayoutBounds(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             for example in sql_showcase.EXAMPLES:
-                plan = sql_showcase.plan_for(example)
+                plan = sql_showcase.compile_example(example, sql_showcase.SQLITE).plan
+                assert plan is not None
                 for ddl in plan.trigger_ddls:
                     for width in (120,):
                         out = layout_sql(ddl, "sqlite", width=width)

@@ -220,9 +220,14 @@ class DriftTests(unittest.TestCase):
 
     def test_gate_jobs_match_ci_success(self) -> None:
         needs = set(RAW_WF["jobs"]["ci-success"]["needs"])
-        self.assertEqual(set(self.gate), needs - {"classify", "docs-only"})
-        _, full = ps.extract_required_jobs(RAW_WF)
-        self.assertEqual(set(full), set(self.gate) | {"classify"})
+        # A job without an `if` runs on every PR, so it is required on both paths
+        # (none today; see test_job_without_if_must_be_required_on_both_paths).
+        # Independent of the production extractor.
+        always = {jid for jid in needs if "if" not in RAW_WF["jobs"][jid]} - {"classify"}
+        self.assertEqual(set(self.gate), needs - {"classify", "docs-only"} - always)
+        docs, full = ps.extract_required_jobs(RAW_WF)
+        self.assertEqual(set(full), set(self.gate) | always | {"classify"})
+        self.assertEqual(set(docs), {"classify", "docs-only"} | always)
 
     def test_every_test_step_present_with_identical_env_and_order(self) -> None:
         wf_env = RAW_WF.get("env") or {}
@@ -378,6 +383,42 @@ class DriftTests(unittest.TestCase):
         wf["jobs"]["postgres"]["if"] = "always()"
         with self.assertRaises(ps.PlanError):
             ps.extract_required_jobs(wf)
+
+    def test_job_without_if_must_be_required_on_both_paths(self) -> None:
+        """An unconditional job runs on docs-only PRs too: it is accepted only when
+        both aggregator lists require it; a gated job keeps its single path.
+
+        The workflow has no such job today (the SQL showcase check is a task of the
+        `sqlite` job and a step of `docs-only`, to stay within the 20-job cap), so
+        the rule is exercised on a copy that gains one."""
+        def workflow(docs_list: str, full_tail: str) -> Dict[str, Any]:
+            wf = yaml.safe_load(CI_YML.read_text())
+            wf["jobs"]["always"] = {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
+            wf["jobs"]["ci-success"]["needs"].append("always")
+            step = wf["jobs"]["ci-success"]["steps"][0]
+            run = step["run"]
+            self.assertIn('["classify", "docs-only"]', run)
+            self.assertIn('"mysql-compat"]', run)
+            step["run"] = run.replace('["classify", "docs-only"]', docs_list).replace('"mysql-compat"]', full_tail)
+            return wf
+
+        docs, full = ps.extract_required_jobs(workflow('["classify", "docs-only", "always"]', '"mysql-compat", "always"]'))
+        self.assertIn("always", docs)
+        self.assertIn("always", full)
+
+        # Dropped from the docs-only list: its failure on a docs-only PR would be ignored.
+        with self.assertRaises(ps.PlanError) as ctx:
+            ps.extract_required_jobs(workflow('["classify", "docs-only"]', '"mysql-compat", "always"]'))
+        self.assertIn("always", str(ctx.exception))
+
+        # Dropped from the full list.
+        with self.assertRaises(ps.PlanError) as ctx:
+            ps.extract_required_jobs(workflow('["classify", "docs-only", "always"]', '"mysql-compat"]'))
+        self.assertIn("always", str(ctx.exception))
+
+        # A path-gated job may not be required on the other path.
+        with self.assertRaises(ps.PlanError):
+            ps.extract_required_jobs(workflow('["classify", "docs-only", "always", "postgres"]', '"mysql-compat", "always"]'))
 
 
 # ---------------------------------------------------------------------------

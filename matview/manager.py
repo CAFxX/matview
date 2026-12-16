@@ -998,6 +998,11 @@ class MaterializedViewManager:
             if row and row[0] is not None:
                 cur.execute(f"LOCK TABLE {self.catalog_table} IN SHARE ROW EXCLUSIVE MODE")
 
+    # The statement every SQLite connection that writes a source table must run;
+    # configure_sqlite_connection() executes and verifies it. It is the only
+    # session setup the generated SQLite triggers rely on.
+    SQLITE_WRITER_PRAGMA = "PRAGMA recursive_triggers = ON;"
+
     @staticmethod
     def configure_sqlite_connection(connection: Any) -> Any:
         """Enable and verify the SQLite settings maintenance triggers rely on.
@@ -1016,7 +1021,7 @@ class MaterializedViewManager:
             raise TypeError("connection must provide a DB-API cursor() method")
         cursor = connection.cursor()
         try:
-            cursor.execute("PRAGMA recursive_triggers = ON;")
+            cursor.execute(MaterializedViewManager.SQLITE_WRITER_PRAGMA)
             cursor.execute("PRAGMA recursive_triggers;")
             row = cursor.fetchone()
             if row is None or int(row[0]) != 1:
