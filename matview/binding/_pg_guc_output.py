@@ -170,7 +170,6 @@ class _FormatCheck:
 
     node_sql: str
     enclosing_select: sqlglot_exp.Select
-    in_where: bool
     kind: str  # "cast" | "dpipe" | "text_fn" | "json_fn"
     target_expr: Optional[sqlglot_exp.Expr]  # Cast / DPipe result node to check target type
     arg_exprs: Tuple[sqlglot_exp.Expr, ...]
@@ -238,25 +237,16 @@ def _func_args(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
     return out
 
 
-def _contains_aggregate(node: sqlglot_exp.Expr) -> bool:
-    return next(node.find_all(sqlglot_exp.AggFunc, sqlglot_exp.WithinGroup), None) is not None
-
-
 def _is_trivial_literal(expr: sqlglot_exp.Expr) -> bool:
     inner = expr.unnest()
     return isinstance(inner, (sqlglot_exp.Null, sqlglot_exp.Literal, sqlglot_exp.Boolean))
 
 
-def _enclosing_select_and_where(node: sqlglot_exp.Expr) -> Tuple[Optional[sqlglot_exp.Select], bool]:
-    in_where = False
+def _enclosing_select(node: sqlglot_exp.Expr) -> Optional[sqlglot_exp.Select]:
     cur = node.parent
-    while cur is not None:
-        if isinstance(cur, sqlglot_exp.Where):
-            in_where = True
-        if isinstance(cur, sqlglot_exp.Select):
-            return cur, in_where
+    while cur is not None and not isinstance(cur, sqlglot_exp.Select):
         cur = cur.parent
-    return None, False
+    return cur
 
 
 def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
@@ -269,14 +259,13 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
             args = tuple(a for a in _unwrap_arg(node.this) if not _is_trivial_literal(a))
             if not args:
                 continue
-            sel, in_where = _enclosing_select_and_where(node)
+            sel = _enclosing_select(node)
             if sel is None:
                 continue
             checks.append(
                 _FormatCheck(
                     node_sql=node.sql(dialect="postgres"),
                     enclosing_select=sel,
-                    in_where=in_where,
                     kind="cast",
                     target_expr=node,
                     arg_exprs=args,
@@ -287,14 +276,13 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
             args = tuple(a for a in (node.this, node.expression) if a is not None and not _is_trivial_literal(a))
             if not args:
                 continue
-            sel, in_where = _enclosing_select_and_where(node)
+            sel = _enclosing_select(node)
             if sel is None:
                 continue
             checks.append(
                 _FormatCheck(
                     node_sql=node.sql(dialect="postgres"),
                     enclosing_select=sel,
-                    in_where=in_where,
                     kind="dpipe",
                     target_expr=node,
                     arg_exprs=args,
@@ -307,14 +295,13 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
                 args = tuple(a for a in _func_args(node) if not _is_trivial_literal(a))
                 if not args:
                     continue
-                sel, in_where = _enclosing_select_and_where(node)
+                sel = _enclosing_select(node)
                 if sel is None:
                     continue
                 checks.append(
                     _FormatCheck(
                         node_sql=node.sql(dialect="postgres"),
                         enclosing_select=sel,
-                        in_where=in_where,
                         kind="text_fn",
                         target_expr=None,
                         arg_exprs=args,
@@ -323,14 +310,13 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
             elif "TO_CHAR" in fnames:
                 raw_args = _func_args(node)
                 if len(raw_args) == 1 and not _is_trivial_literal(raw_args[0]):
-                    sel, in_where = _enclosing_select_and_where(node)
+                    sel = _enclosing_select(node)
                     if sel is not None:
                         checks.append(
                             _FormatCheck(
                                 node_sql=node.sql(dialect="postgres"),
                                 enclosing_select=sel,
-                                in_where=in_where,
-                                kind="text_fn",
+                                        kind="text_fn",
                                 target_expr=None,
                                 arg_exprs=(raw_args[0],),
                             )
@@ -339,14 +325,13 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
                 args = tuple(a for a in _func_args(node) if not _is_trivial_literal(a))
                 if not args:
                     continue
-                sel, in_where = _enclosing_select_and_where(node)
+                sel = _enclosing_select(node)
                 if sel is None:
                     continue
                 checks.append(
                     _FormatCheck(
                         node_sql=node.sql(dialect="postgres"),
                         enclosing_select=sel,
-                        in_where=in_where,
                         kind="json_fn",
                         target_expr=None,
                         arg_exprs=args,
@@ -357,24 +342,32 @@ def _collect_format_checks(root: sqlglot_exp.Expr) -> List[_FormatCheck]:
 
 def _build_probe_sql(
     enclosing_select: sqlglot_exp.Select,
-    keep_group: bool,
+    grouped: bool,
     exprs: Sequence[sqlglot_exp.Expr],
 ) -> str:
-    """Build a ``SELECT <exprs> ... LIMIT 0`` query preserving the enclosing FROM/JOIN/CTE/LATERAL scope."""
+    """Build a ``SELECT ... LIMIT 0`` query whose last columns are ``exprs``,
+    preserving the enclosing FROM/JOIN/CTE/LATERAL scope.
+
+    ``grouped`` also keeps the view's own select list, WHERE, GROUP BY and
+    WINDOW clauses: GROUP BY ordinals and output aliases name select-list items.
+    Without it the expressions are typed row by row, as an aggregate's argument is.
+    """
     probe = sqlglot_exp.Select()
     probe.set(
         "expressions",
-        [sqlglot_exp.alias_(e.copy(), f"__mv_p{i}") for i, e in enumerate(exprs)],
+        [e.copy() for e in (enclosing_select.expressions if grouped else ())]
+        + [sqlglot_exp.alias_(e.copy(), f"__mv_p{i}") for i, e in enumerate(exprs)],
     )
     if enclosing_select.args.get("from_") is not None:
         probe.set("from_", enclosing_select.args["from_"].copy())
     if enclosing_select.args.get("joins"):
         probe.set("joins", [j.copy() for j in enclosing_select.args["joins"]])
-    if keep_group:
-        if enclosing_select.args.get("where") is not None:
-            probe.set("where", enclosing_select.args["where"].copy())
-        if enclosing_select.args.get("group") is not None:
-            probe.set("group", enclosing_select.args["group"].copy())
+    if grouped:
+        for clause in ("where", "group"):
+            if enclosing_select.args.get(clause) is not None:
+                probe.set(clause, enclosing_select.args[clause].copy())
+        if enclosing_select.args.get("windows"):
+            probe.set("windows", [w.copy() for w in enclosing_select.args["windows"]])
 
     # If enclosing_select sits inside a LATERAL or correlated subquery of an outer Select,
     # wrap it in CROSS JOIN LATERAL on the outer Select's FROM and preceding JOINs so
@@ -459,17 +452,21 @@ def _build_probe_sql(
 def _probe_group_oids(
     cur: Any,
     enclosing_select: sqlglot_exp.Select,
-    keep_group: bool,
     exprs: Sequence[sqlglot_exp.Expr],
     classify_exc: Callable[[BaseException], BindFailure],
 ) -> List[Optional[int]]:
-    """Run a rolled-back SAVEPOINT LIMIT 0 describe probe inside the binder's transaction."""
+    """The type OID of each of ``exprs``, from rolled-back SAVEPOINT LIMIT 0
+    describe probes inside the binder's transaction (``None``: the server typed
+    it in neither context)."""
 
-    def _run(sql: str) -> Optional[List[Optional[int]]]:
+    def _run(grouped: bool, wanted: Sequence[sqlglot_exp.Expr]) -> Optional[List[Optional[int]]]:
+        sql = _build_probe_sql(enclosing_select, grouped, wanted)
         cur.execute("SAVEPOINT __mv_guc_probe")
         try:
             cur.execute(sql)
-            desc = cur.description or ()
+            desc = list(cur.description or ())[-len(wanted):]
+            if len(desc) != len(wanted):
+                return None
             return [int(col.type_code) if col.type_code is not None else None for col in desc]
         except Exception as exc:
             reason = classify_exc(exc)
@@ -486,16 +483,16 @@ def _probe_group_oids(
                 # If the connection broke, let the outer exception propagate.
                 pass
 
-    res = _run(_build_probe_sql(enclosing_select, keep_group, exprs))
-    if res is not None and len(res) == len(exprs):
+    # Grouped first; an aggregate's argument is typed only ungrouped.
+    res = _run(True, exprs)
+    if res is not None:
         return res
-
-    # Fallback: probe each expression individually so one unprobeable expression
-    # does not hide the types of sibling expressions in the same SELECT.
+    # One expression at a time, so one unprobeable expression does not hide the
+    # types of its siblings.
     out: List[Optional[int]] = []
     for expr in exprs:
-        single = _run(_build_probe_sql(enclosing_select, keep_group, [expr]))
-        out.append(single[0] if single is not None and len(single) == 1 else None)
+        single = _run(True, [expr]) or _run(False, [expr])
+        out.append(single[0] if single is not None else None)
     return out
 
 
@@ -650,38 +647,25 @@ def check_guc_output_in_transaction(
     if not checks:
         return None
 
-    # Group all probe expressions by (id(enclosing_select), keep_group).
-    groups: Dict[Tuple[int, bool], Tuple[sqlglot_exp.Select, List[sqlglot_exp.Expr]]] = {}
-    check_slots: List[Tuple[Optional[Tuple[Tuple[int, bool], int]], List[Tuple[Tuple[int, bool], int, sqlglot_exp.Expr]]]] = []
-    for chk in checks:
-        target_slot: Optional[Tuple[Tuple[int, bool], int]] = None
-        if chk.target_expr is not None:
-            t_keep = (not chk.in_where) and _contains_aggregate(chk.target_expr)
-            t_key = (id(chk.enclosing_select), t_keep)
-            if t_key not in groups:
-                groups[t_key] = (chk.enclosing_select, [])
-            t_idx = len(groups[t_key][1])
-            groups[t_key][1].append(chk.target_expr)
-            target_slot = (t_key, t_idx)
-        arg_slots: List[Tuple[Tuple[int, bool], int, sqlglot_exp.Expr]] = []
-        for a in chk.arg_exprs:
-            a_keep = (not chk.in_where) and _contains_aggregate(a)
-            a_key = (id(chk.enclosing_select), a_keep)
-            if a_key not in groups:
-                groups[a_key] = (chk.enclosing_select, [])
-            a_idx = len(groups[a_key][1])
-            groups[a_key][1].append(a)
-            arg_slots.append((a_key, a_idx, a))
-        check_slots.append((target_slot, arg_slots))
+    # Group all probe expressions by enclosing SELECT.
+    groups: Dict[int, Tuple[sqlglot_exp.Select, List[sqlglot_exp.Expr]]] = {}
+    check_slots: List[Tuple[Optional[Tuple[int, int]], List[Tuple[int, int, sqlglot_exp.Expr]]]] = []
 
-    group_oids: Dict[Tuple[int, bool], List[Optional[int]]] = {}
+    def _slot(sel: sqlglot_exp.Select, expr: sqlglot_exp.Expr) -> Tuple[int, int]:
+        exprs = groups.setdefault(id(sel), (sel, []))[1]
+        exprs.append(expr)
+        return id(sel), len(exprs) - 1
+
+    for chk in checks:
+        target_slot = None if chk.target_expr is None else _slot(chk.enclosing_select, chk.target_expr)
+        check_slots.append((target_slot, [(*_slot(chk.enclosing_select, a), a) for a in chk.arg_exprs]))
+
+    group_oids: Dict[int, List[Optional[int]]] = {}
     all_oids: Set[int] = set()
     for key, (sel, expr_list) in groups.items():
-        oids = _probe_group_oids(cur, sel, key[1], expr_list, classify_exc)
+        oids = _probe_group_oids(cur, sel, expr_list, classify_exc)
         group_oids[key] = oids
-        for o in oids:
-            if o is not None:
-                all_oids.add(o)
+        all_oids.update(o for o in oids if o is not None)
 
     leaf_info, target_kind, _ = _classify_pg_type_oids(cur, all_oids)
 
@@ -720,9 +704,7 @@ def check_guc_output_in_transaction(
             if not is_safe and bad_desc == "regtype":
                 inner_arg = _pg_typeof_inner_arg(arg_expr)
                 if inner_arg is not None:
-                    i_keep = (not chk.in_where) and _contains_aggregate(inner_arg)
-                    i_oids = _probe_group_oids(cur, chk.enclosing_select, i_keep, [inner_arg], classify_exc)
-                    i_oid = i_oids[0] if i_oids else None
+                    i_oid = _probe_group_oids(cur, chk.enclosing_select, [inner_arg], classify_exc)[0]
                     if i_oid is not None:
                         _, _, pg_cat_oids = _classify_pg_type_oids(cur, {i_oid})
                         if i_oid in pg_cat_oids:

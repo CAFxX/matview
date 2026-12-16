@@ -2939,6 +2939,16 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="pg-guc-probe-drops-select-list",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="        [e.copy() for e in (enclosing_select.expressions if grouped else ())]\n",
+        replacement="        []\n",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_probe_keeps_group_by_referents_offline"
+        ),
+    ),
+    Mutant(
         name="pg-guc-output-unprobeable-allowed",
         source_path="matview/binding/_pg_guc_output.py",
         original="            if a_oid is None:\n                return (",

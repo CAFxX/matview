@@ -437,6 +437,7 @@ The concurrency cases all matched the live view. The MySQL/MariaDB `TIMESTAMP` d
 ### P0
 
 - [ ] **P0 SQLite columns named `false`, `true`, `offset` or `window` diverge** (also on `master`): over `t(id INTEGER PRIMARY KEY, g INTEGER, "false" INTEGER)`, `SELECT id, false FROM t` stores `0` for rows written after registration; likewise `SELECT id, offset FROM t` drops the column and `SELECT g, MAX(true) FROM t GROUP BY g` keeps the old maximum.
+- [ ] **PostgreSQL grouping by a primary key with `concat()` over ungrouped columns registers, then writes fail** (also on `master`; PG 18.7): over `t(id int primary key, s text, v text)`, `SELECT t.id, COUNT(*) AS c, concat(s, v) AS d FROM t GROUP BY 1` raises `ON CONFLICT DO UPDATE command cannot affect row a second time` on the next `UPDATE t SET s = ...`.
 - [ ] **SQLite unquoted column `fetch` is refused outside aggregates** (also on `master`): `SELECT id, fetch FROM t`, `WHERE fetch > 1`, `GROUP BY fetch` and `MAX(fetch + 1)` do not parse; `"fetch"` registers.
 
 ### P1
