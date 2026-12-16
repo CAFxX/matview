@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from matview_sync import Dialect, MaterializedViewManager
-from test_avg_concurrent_maintenance import _is_lock_waiting
+from test_avg_concurrent_maintenance import _is_lock_waiting, _poll_until
 
 WAIT_S = 20.0
 _HOOKS: Dict[int, "_Hook"] = {}
@@ -146,15 +146,12 @@ class _Session:
     def start(self, *statements: str) -> None:
         """Run the statements; return once they finished or the session waits for a lock."""
         self.join()
-        self.thread = threading.Thread(target=self._run, args=(statements,), daemon=True)
-        self.thread.start()
-        deadline = time.monotonic() + WAIT_S
-        while self.thread.is_alive():
-            if _is_lock_waiting(self.dialect, self.monitor, self.sid):
-                return
-            if time.monotonic() > deadline:
-                raise AssertionError(f"writer session {self.sid} neither finished nor waited for a lock")
-            self.thread.join(0.02)
+        thread = self.thread = threading.Thread(target=self._run, args=(statements,), daemon=True)
+        thread.start()
+        if not _poll_until(
+            lambda: not thread.is_alive() or _is_lock_waiting(self.dialect, self.monitor, self.sid), WAIT_S
+        ):
+            raise AssertionError(f"writer session {self.sid} neither finished nor waited for a lock")
 
     def join(self) -> None:
         if self.thread is not None:
@@ -190,13 +187,11 @@ class _Controller:
 
 
 def _wait_until_waiting(dialect: Dialect, monitor: Any, sid: int, finished: threading.Event, what: str) -> None:
-    deadline = time.monotonic() + WAIT_S
-    while not _is_lock_waiting(dialect, monitor, sid):
-        if finished.is_set():
-            raise AssertionError(f"{what} finished without waiting; the interleaving was not exercised")
-        if time.monotonic() > deadline:
-            raise AssertionError(f"{what} never waited for a lock")
-        finished.wait(0.02)
+    if _poll_until(lambda: _is_lock_waiting(dialect, monitor, sid), WAIT_S, finished):
+        return
+    if finished.is_set():
+        raise AssertionError(f"{what} finished without waiting; the interleaving was not exercised")
+    raise AssertionError(f"{what} never waited for a lock")
 
 
 def _not_create(sql: str) -> bool:
@@ -491,11 +486,10 @@ class NativeMysqlRegistrationWriterTests(unittest.TestCase):
                 def steps() -> None:
                     # The refresh either waits for the holder's store row or has
                     # blocked every writer; then the creator's row is deleted.
-                    deadline = time.monotonic() + WAIT_S
-                    while not finished.is_set() and not _is_lock_waiting(Dialect.MYSQL, self.monitor, sid):
-                        if time.monotonic() > deadline:
-                            raise AssertionError("bulk refresh neither waited nor finished")
-                        finished.wait(0.02)
+                    if not _poll_until(
+                        lambda: finished.is_set() or _is_lock_waiting(Dialect.MYSQL, self.monitor, sid), WAIT_S
+                    ):
+                        raise AssertionError("bulk refresh neither waited nor finished")
                     deleter.start(f"DELETE FROM {self.t} WHERE id = {base}")
                     holder.join()
                     holder.conn.rollback()
