@@ -2544,6 +2544,7 @@ class TestPgNumericUnderscoreLiterals(unittest.TestCase):
             ("bare_int_underscore", "SELECT id, 1_000 FROM t", "1_000", "1000"),
             ("dec_underscore", "SELECT id + 1_000.2_5 AS x FROM t", "1_000.2_5", "1000.25"),
             ("exp_underscore", "SELECT id + 1e1_0 AS x FROM t", "1e1_0", "1e10"),
+            ("leading_dot_underscore", "SELECT id + .1_0 AS x FROM t", "'.1_0'", "example, .10)"),
             ("oct_underscore", "SELECT id + 0o7_7 AS x FROM t", "0o7_7", "decimal form"),
         ):
             with self.subTest(phase="refused", case=label):
@@ -2783,6 +2784,41 @@ class TestUnparsedCommandRefusal(unittest.TestCase):
             dialect=Dialect.POSTGRES,
         )
         self.assertEqual(plan_pg.view_name, "v_pg_exists")
+
+    def test_sqlite_column_named_fetch_registers_under_default_settings(self) -> None:
+        """``fetch`` is an unreserved word in SQLite that sqlglot reads alone as a
+        ``FETCH`` command: as a column it must register and equal the live view."""
+        import sqlite3
+        from collections import Counter
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, fetch INTEGER) STRICT")
+            conn.execute("INSERT INTO t VALUES (1, 1, 5), (2, 1, 7), (3, 2, 1)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            views = {
+                "v_max": "SELECT g, MAX(fetch) AS m FROM t GROUP BY g",
+                "v_expr": "SELECT g, MAX(fetch) + 1 AS m FROM t GROUP BY g",
+                "v_global": "SELECT MAX(fetch) AS m FROM t",
+                "v_having": "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING MAX(fetch) > 1",
+            }
+            for vname, body in views.items():
+                mgr.register_view(f"CREATE VIEW {vname} AS {body}")
+            for dml in (
+                "SELECT 1",
+                "INSERT INTO t VALUES (4, 2, 9), (5, 3, 0)",
+                "UPDATE t SET fetch = 0 WHERE id = 2",
+                "UPDATE t SET g = 3, fetch = 8 WHERE id = 1",
+                "DELETE FROM t WHERE id = 4",
+            ):
+                conn.execute(dml)
+                conn.commit()
+                for vname, body in views.items():
+                    got = Counter(conn.execute(f"SELECT * FROM {vname}").fetchall())
+                    self.assertEqual(got, Counter(conn.execute(body).fetchall()), (vname, dml))
+        finally:
+            conn.close()
 
     def test_mysql_native_replace_views_exact(self) -> None:
         import os

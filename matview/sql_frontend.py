@@ -326,10 +326,16 @@ def _refuse_pg_numeric_underscores(sql: str, dialect: Dialect) -> None:
         return end_pos
 
     for i, tok in enumerate(tokens):
+        # ``.1_0``: the leading dot is a token of its own, but part of the literal.
+        lit_start = tok.start
+        if i and tokens[i - 1].token_type == SQLGlotTokenType.DOT and tokens[i - 1].end + 1 == tok.start:
+            lit_start = tokens[i - 1].start
         if tok.token_type == SQLGlotTokenType.NUMBER:
             lit = sql[tok.start : tok.end + 1]
+            # sqlglot 30.39+ lexes ``1_000`` as one NUMBER; older releases split it
+            # into NUMBER and VAR (below).
             if "_" in lit:
-                full_lit = sql[tok.start : _full_numeric_span_end(i) + 1]
+                full_lit = sql[lit_start : _full_numeric_span_end(i) + 1]
                 suggested = full_lit.replace("_", "")
                 raise UnsupportedMaterializedViewError(
                     f"PostgreSQL numeric literal {full_lit!r} uses underscore digit separators, "
@@ -344,7 +350,7 @@ def _refuse_pg_numeric_underscores(sql: str, dialect: Dialect) -> None:
         ):
             nxt = tokens[i + 1]
             if nxt.text.startswith("_"):
-                full_lit = sql[tok.start : _full_numeric_span_end(i + 1) + 1]
+                full_lit = sql[lit_start : _full_numeric_span_end(i + 1) + 1]
                 suggested = full_lit.replace("_", "")
                 raise UnsupportedMaterializedViewError(
                     f"PostgreSQL numeric literal {full_lit!r} uses underscore digit separators, "
@@ -492,6 +498,10 @@ def parse_sql_ast(
     ast = sqlglot.parse_one(sql, read=sg_d)
     if not allow_command:
         if isinstance(ast, sqlglot_exp.Command):
+            # A fragment that is one bare word is a column reference, even when
+            # the word also starts a statement (SQLite's unreserved ``fetch``).
+            if sql.strip().isidentifier():
+                return sqlglot_exp.column(sql.strip())
             try:
                 wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)
             except sqlglot.errors.SqlglotError:

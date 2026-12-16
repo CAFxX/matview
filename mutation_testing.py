@@ -2901,11 +2901,31 @@ MUTANTS = (
     Mutant(
         name="parse-sql-ast-skips-select-reparse",
         source_path="matview/sql_frontend.py",
-        original="        if isinstance(ast, sqlglot_exp.Command):\n            try:",
-        replacement="        if False and isinstance(ast, sqlglot_exp.Command):\n            try:",
+        original='                wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)\n',
+        replacement="                wrapped_stmts = []\n",
         target_test=(
             "test_generated_code_environment.TestUnparsedCommandRefusal."
             "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-bare-word-read-as-command",
+        source_path="matview/sql_frontend.py",
+        original="            if sql.strip().isidentifier():\n",
+        replacement="            if False:\n",
+        target_test=(
+            "test_generated_code_environment.TestUnparsedCommandRefusal."
+            "test_sqlite_column_named_fetch_registers_under_default_settings"
+        ),
+    ),
+    Mutant(
+        name="pg-numeric-underscores-drops-leading-dot",
+        source_path="matview/sql_frontend.py",
+        original="            lit_start = tokens[i - 1].start\n",
+        replacement="            lit_start = tok.start\n",
+        target_test=(
+            "test_generated_code_environment.TestPgNumericUnderscoreLiterals."
+            "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
         ),
     ),
     Mutant(
