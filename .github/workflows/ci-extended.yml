@@ -193,7 +193,7 @@ jobs:
         env:
           MYSQL_IMAGE: ${{ matrix.image }}
         run: |
-          . scripts/docker_pull_retry.sh
+          . scripts/ci_retry.sh
           docker_pull_retry "$MYSQL_IMAGE"
           docker run -d --name fuzz-mysql-srv \
             -e MYSQL_ROOT_PASSWORD=password \

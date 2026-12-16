@@ -289,8 +289,8 @@ jobs:
       - name: Test the local presubmit gate derived from this workflow
         run: python3 scripts/test_presubmit.py
 
-      - name: Test the docker pull retry helper and its use by every workflow
-        run: python3 scripts/test_docker_pull_retry.py
+      - name: Test the CI retry helper and its use by every workflow
+        run: python3 scripts/test_ci_retry.py
 
       # Runs once, in the oldest-Python cell: the check targets pythonVersion
       # 3.11 (pyrightconfig.json) whichever interpreter runs it, so repeating it
@@ -631,7 +631,7 @@ jobs:
         env:
           POSTGRES_IMAGE: postgres:${{ matrix.pg-version }}
         run: |
-          . scripts/docker_pull_retry.sh
+          . scripts/ci_retry.sh
           docker_pull_retry "$POSTGRES_IMAGE"
           docker run -d --name postgres-srv \
             -e POSTGRES_USER=postgres \
@@ -817,7 +817,7 @@ jobs:
         env:
           MYSQL_IMAGE: mysql:${{ matrix.mysql-version }}
         run: |
-          . scripts/docker_pull_retry.sh
+          . scripts/ci_retry.sh
           docker_pull_retry "$MYSQL_IMAGE"
           # glibc malloc keeps freed memory in up to 8 arenas per core; parsed
           # trigger bodies (GiBs per trigger-heavy statement, freed with their
@@ -1017,7 +1017,7 @@ jobs:
         env:
           MYSQL_IMAGE: mariadb:${{ matrix.mariadb-version }}
         run: |
-          . scripts/docker_pull_retry.sh
+          . scripts/ci_retry.sh
           docker_pull_retry "$MYSQL_IMAGE"
           # jemalloc (shipped in the MariaDB images) returns freed memory to the
           # OS; with glibc malloc the server keeps the peak of every trigger-heavy
