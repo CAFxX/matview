@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -19,6 +18,7 @@ from ..engines import (
 from ..logical_ir import SelectItem
 from ..sql_frontend import (
     _fresh_internal_prefix,
+    _is_word_or_ident_token,
     _tokenize_sql,
     parse_sql_ast,
 )
@@ -67,12 +67,28 @@ class SQLiteDialectMixin(MixinHost):
         # The user's own spelling and arguments, from the source text.
         source = self.raw_view.raw_select_sql
         calls: List[str] = []
-        for m in re.finditer(r"\b(%s)\s*\(" % "|".join(sorted(used)), source, flags=re.IGNORECASE):
-            depth, end = 1, m.end()
-            while end < len(source) and depth:
-                depth += {"(": 1, ")": -1}.get(source[end], 0)
-                end += 1
-            calls.append(source[m.start():end])
+        try:
+            src_toks = _tokenize_sql(source, read="sqlite")
+        except Exception:
+            src_toks = []
+        n_src = len(src_toks)
+        for idx, tok in enumerate(src_toks):
+            if (
+                _is_word_or_ident_token(tok)
+                and tok.text.lower() in used
+                and idx + 1 < n_src
+                and src_toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN
+            ):
+                depth = 1
+                k = idx + 2
+                while k < n_src and depth > 0:
+                    if src_toks[k].token_type == SQLGlotTokenType.L_PAREN:
+                        depth += 1
+                    elif src_toks[k].token_type == SQLGlotTokenType.R_PAREN:
+                        depth -= 1
+                    k += 1
+                end_pos = src_toks[k - 1].end + 1 if depth == 0 else len(source)
+                calls.append(source[tok.start : end_pos])
         shown = ", ".join(dict.fromkeys(calls)) or ", ".join(sorted(used))
         if not flagged:
             raise UnsupportedMaterializedViewError(
@@ -131,16 +147,46 @@ class SQLiteDialectMixin(MixinHost):
                 f"WHERE {' AND '.join(k_conds)} LIMIT 1), 0.0)"
             )
         elif mode == "join" and self.view.joins:
+            def _has_alias_qual(frag: str, alias: str) -> bool:
+                toks = _tokenize_sql(frag, read="sqlite")
+                al_low = alias.lower()
+                return any(
+                    _is_word_or_ident_token(toks[i])
+                    and toks[i].text.lower() == al_low
+                    and toks[i + 1].token_type == SQLGlotTokenType.DOT
+                    and (i == 0 or toks[i - 1].token_type != SQLGlotTokenType.DOT)
+                    for i in range(len(toks) - 1)
+                )
+
+            def _replace_alias_qual(frag: str, alias: str, new_alias: str) -> str:
+                toks = _tokenize_sql(frag, read="sqlite")
+                al_low = alias.lower()
+                parts: List[str] = []
+                cursor = 0
+                i = 0
+                n_t = len(toks)
+                while i < n_t:
+                    if (
+                        i + 1 < n_t
+                        and _is_word_or_ident_token(toks[i])
+                        and toks[i].text.lower() == al_low
+                        and toks[i + 1].token_type == SQLGlotTokenType.DOT
+                        and (i == 0 or toks[i - 1].token_type != SQLGlotTokenType.DOT)
+                    ):
+                        parts.append(frag[cursor : toks[i].start])
+                        parts.append(f"{new_alias}.")
+                        cursor = toks[i + 1].end + 1
+                        i += 2
+                    else:
+                        i += 1
+                parts.append(frag[cursor:])
+                return "".join(parts)
+
             for j in self.view.joins:
-                if re.search(rf"\b{re.escape(j.alias)}\.", eff, flags=re.IGNORECASE):
-                    k_eff = re.sub(
-                        rf"\b{re.escape(j.alias)}\.",
-                        "__mv_k.",
-                        eff,
-                        flags=re.IGNORECASE,
-                    )
+                if _has_alias_qual(eff, j.alias):
+                    k_eff = _replace_alias_qual(eff, j.alias, "__mv_k")
                     if not any(
-                        re.search(rf"\b{re.escape(oj.alias)}\.", k_eff, flags=re.IGNORECASE)
+                        _has_alias_qual(k_eff, oj.alias)
                         for oj in self.view.joins
                         if oj.alias.lower() != j.alias.lower()
                     ):
@@ -152,7 +198,28 @@ class SQLiteDialectMixin(MixinHost):
         elif mode == "union_all_agg" and getattr(self, "_union_all_inner_sql", None):
             inner_u = getattr(self, "_union_all_inner_sql")
             u_al = getattr(self, "_union_all_sub_alias", "__mv_u")
-            k_eff = re.sub(rf"\b{re.escape(u_al)}\.", "__mv_k.", eff, flags=re.IGNORECASE)
+            toks_u = _tokenize_sql(eff, read="sqlite")
+            u_low = str(u_al).lower()
+            parts_u: List[str] = []
+            cursor_u = 0
+            iu = 0
+            n_tu = len(toks_u)
+            while iu < n_tu:
+                if (
+                    iu + 1 < n_tu
+                    and _is_word_or_ident_token(toks_u[iu])
+                    and toks_u[iu].text.lower() == u_low
+                    and toks_u[iu + 1].token_type == SQLGlotTokenType.DOT
+                    and (iu == 0 or toks_u[iu - 1].token_type != SQLGlotTokenType.DOT)
+                ):
+                    parts_u.append(eff[cursor_u : toks_u[iu].start])
+                    parts_u.append("__mv_k.")
+                    cursor_u = toks_u[iu + 1].end + 1
+                    iu += 2
+                else:
+                    iu += 1
+            parts_u.append(eff[cursor_u:])
+            k_eff = "".join(parts_u)
             anchor_k = (
                 f"COALESCE((SELECT 1.0 * ({k_eff}) FROM ({inner_u}) AS __mv_k "
                 f"WHERE ({k_eff}) IS NOT NULL LIMIT 1), 0.0)"
@@ -1265,7 +1332,13 @@ class SQLiteDialectMixin(MixinHost):
                     j0_t = j0.this.sql("mysql")
                     on_s = j0.args["on"].sql("mysql")
                     sel_s = ", ".join(e.sql("mysql") for e in sel_ast.expressions)
-                    lhs_col = j0.args["on"].expressions[0].sql("mysql") if j0.args["on"].expressions else j0.args["on"].sql("mysql").split("=")[0].strip()
+                    on_node = j0.args["on"]
+                    if on_node.expressions:
+                        lhs_col = on_node.expressions[0].sql("mysql")
+                    elif isinstance(on_node, sqlglot_exp.Binary) and on_node.this is not None:
+                        lhs_col = on_node.this.sql("mysql")
+                    else:
+                        lhs_col = on_node.sql("mysql")
                     s = (
                         f"SELECT {sel_s} FROM {from_t} LEFT JOIN {j0_t} ON {on_s} "
                         f"UNION ALL "

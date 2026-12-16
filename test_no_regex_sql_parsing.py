@@ -337,10 +337,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     # matview/compiler.py
     ('matview/compiler.py', 'IncrementalViewCompiler._build_compilation_context', 'str'): (1, NON_SQL, 'strips the object-name prefix from a view name, not SQL text'),
     # matview/connectivity.py
-    ('matview/connectivity.py', '_format_sa_column_type', 'str'): (5, SQL, ''),
-    ('matview/connectivity.py', 'introspect_database_schemas', 're'): (1, SQL, ''),
-    ('matview/connectivity.py', 'introspect_sqlite_schemas', 're'): (4, SQL, ''),
-    ('matview/connectivity.py', 'introspect_sqlite_schemas', 'str'): (1, SQL, ''),
     ('matview/connectivity.py', 'normalize_sqlalchemy_url', 'str'): (2, NON_SQL, 'inspects a SQLAlchemy connection URL and its query map, not SQL'),
     # matview/dialects/base.py
     ('matview/dialects/base.py', 'DialectBaseMixin', 're'): (4, SQL, ''),
@@ -378,28 +374,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_strict_columns', 're'): (2, SQL, ''),
     # matview/dialects/emitters.py
     ('matview/dialects/emitters.py', 'DialectEmitMixin._emit_dialect_triggers_for_table._to_sqlite_values_upsert', 're'): (1, SQL, ''),
-    # matview/dialects/mysql.py
-    ('matview/dialects/mysql.py', 'MySQLDialectMixin._mariadb_statistical_result_scale', 're'): (4, SQL, ''),
-    ('matview/dialects/mysql.py', 'MySQLDialectMixin._mariadb_unreproducible_statistics', 're'): (1, SQL, ''),
-    ('matview/dialects/mysql.py', 'MySQLDialectMixin._mysql_untyped_minmax_uses', 're'): (1, SQL, ''),
-    # matview/dialects/pg_statement.py
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_collation_guard_ddl', 're'): (1, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_join_stage_table_ddls', 're'): (1, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_probe_queries._combine_with_prefixes', 're'): (2, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_probe_queries._probe_query_output_columns', 'str'): (1, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_rewrite_vgen_expr', 're'): (1, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_signed_rows_sql', 're'): (1, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_signed_rows_sql._select_list', 're'): (4, SQL, ''),
-    ('matview/dialects/pg_statement.py', 'PgStatementMaintenanceMixin._pg_stage_sqls_for_table._branch_select', 're'): (1, SQL, ''),
-    # matview/dialects/postgres.py
-    ('matview/dialects/postgres.py', '<module>', 're'): (4, SQL, ''),
-    ('matview/dialects/postgres.py', 'PostgresDialectMixin._enforce_pg_no_pseudotype_outputs._ctx_for_select', 're'): (1, SQL, ''),
-    ('matview/dialects/postgres.py', '_pg_is_safe_temporal_literal', 're'): (5, SQL, ''),
-    ('matview/dialects/postgres.py', '_pg_normalize_type_str', 're'): (7, SQL, ''),
-    # matview/dialects/sqlite.py
-    ('matview/dialects/sqlite.py', 'SQLiteDialectMixin._enforce_nonstandard_statistics_refusal', 're'): (1, SQL, ''),
-    ('matview/dialects/sqlite.py', 'SQLiteDialectMixin._rewrite_sqlite_total_in_sql', 'str'): (1, SQL, ''),
-    ('matview/dialects/sqlite.py', 'SQLiteDialectMixin._sqlite_m2_agg_sql', 're'): (8, SQL, ''),
     # matview/engines.py
     ('matview/engines.py', '_extract_packaging_and_tuple', 're'): (12, NON_SQL, 'parses engine server version banners (version() output), not SQL'),
     # matview/key_collation.py
@@ -453,11 +427,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/manager.py', 'MaterializedViewManager.diff_views', 're'): (8, SQL, ''),
     ('matview/manager.py', '_definition_digest', 're'): (1, SQL, ''),
     ('matview/manager.py', '_stored_select_sql', 're'): (2, SQL, ''),
-    # matview/native_functions.py
-    ('matview/native_functions.py', '_all_pg_modelled_function_names', 're'): (1, SQL, ''),
-    ('matview/native_functions.py', '_all_pg_modelled_function_names', 'str'): (1, SQL, ''),
-    ('matview/native_functions.py', '_modelled_function_names', 're'): (1, SQL, ''),
-    ('matview/native_functions.py', '_modelled_function_names', 'str'): (1, SQL, ''),
     # matview/planner.py
     ('matview/planner.py', 'PlannerMixin._build_all_index_ddls', 'str'): (1, NON_SQL, 'object-name prefix check on an index name, not SQL text'),
 }
@@ -710,7 +679,7 @@ class ScanWorkTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 285
+SQL_CEILING = 207
 NON_SQL_CEILING = 20
 
 
