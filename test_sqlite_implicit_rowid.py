@@ -16,6 +16,7 @@ from collections import Counter
 from typing import Any, List
 
 from matview import MaterializedViewManager
+from matview.engines import MaintenanceStrategy
 
 OTHER = "CREATE TABLE u (k INTEGER PRIMARY KEY, y INTEGER)"
 PINNED = "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, g INTEGER)"
@@ -119,6 +120,15 @@ class SqliteImplicitRowidTests(unittest.TestCase):
         ):
             with self.subTest(view=view):
                 self._run(table, view, writes)
+
+    def test_a_declared_column_of_a_rowid_name_stays_incremental(self) -> None:
+        for name in ("oid", "rowid", "_rowid_"):
+            table = f"CREATE TABLE t ({name} INTEGER, x INTEGER, g INTEGER)"
+            view = f"SELECT g, COUNT(*) AS n FROM t WHERE {name} > 7 GROUP BY g"
+            writes = [sql.replace("rowid", name) for sql in WRITES]
+            with self.subTest(name=name):
+                plan = self._run(table, view, writes)
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
 
     def test_a_group_key_alias_named_rowid_is_not_the_group_key(self) -> None:
         # SQLite groups by the rowid, not by the output column of that name: maintained as GROUP BY x before.

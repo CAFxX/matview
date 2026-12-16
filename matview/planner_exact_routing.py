@@ -573,7 +573,7 @@ class ExactAggregateRoutingMixin(MixinHost):
     # -------------------------------------------------------------- routing
     def _unpinned_rowid_tables(self) -> Tuple[str, ...]:
         """The tables of a view reading implicit rowid values whose rowid is not an INTEGER PRIMARY KEY."""
-        names = self._named_implicit_rowids()
+        names = set(self._named_implicit_rowids())
         if not names:
             return ()
         root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
@@ -590,6 +590,8 @@ class ExactAggregateRoutingMixin(MixinHost):
             ts.name
             for ts in schemas
             if ts is not None and not ts.without_rowid and not any(c.is_rowid_alias for c in ts.columns.values())
+            # A declared column of a rowid name is that column, not the rowid.
+            and not names <= {c.lower() for c in ts.columns}
         }
         return tuple(sorted(unpinned))
 
