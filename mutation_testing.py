@@ -50,6 +50,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_native_statistical_aggregates.py",
     "test_comparison_class.py",
     "test_query_ast_fuzzer.py",
+    "scripts/ci_lookup.py",
 )
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
@@ -67,6 +68,194 @@ class Mutant:
 
 
 MUTANTS = (
+    # scripts/ci_lookup.py: the master-push tree lookup must fail closed (see CONTRIBUTING.md "CI organization").
+    Mutant(
+        name="ci-lookup-searches-the-tested-commit-name-instead-of-matching-it-exactly",
+        source_path="scripts/ci_lookup.py",
+        original="_TESTED_STEP_RE.fullmatch(",
+        replacement="_TESTED_STEP_RE.search(",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-tree-the-run-tested",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(_sha(tested_tree, "tested tree") == tip_tree,',
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestRetargetedPullRequest."
+            "test_a_run_that_tested_another_base_is_not_evidence_for_the_pushed_tree"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-base-the-run-tested",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(base == TRUNK,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestRetargetedPullRequest."
+            "test_a_run_that_tested_another_base_is_not_evidence_for_the_pushed_tree"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-pull-request-the-run-tested",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(int(number) == pr_number,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-tested-commit-without-the-head-as-parent",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(head in parents,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-rerun-as-evidence",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(attempt == 1,",
+        replacement="    _need(attempt >= 1,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-branch-of-the-run",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(run.get("head_branch") == pr["head"]["ref"],',
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-the-documentation-only-run",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(outcome.get(DOCS_ONLY_JOB_NAME) == Counter({"skipped": 1}),',
+        replacement='    _need(True or outcome.get(DOCS_ONLY_JOB_NAME) == Counter({"skipped": 1}),',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_the_documentation_only_run_of_a_real_pr_is_rejected"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-counts-skipped-gate-jobs-as-successful",
+        source_path="scripts/ci_lookup.py",
+        original='        done = outcome.get(name, Counter())["success"]',
+        replacement='        done = outcome.get(name, Counter())["success"] + outcome.get(name, Counter())["skipped"]',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-check-run-app-id",
+        source_path="scripts/ci_lookup.py",
+        original='and app.get("id") == GITHUB_ACTIONS_APP_ID and app.get("slug") == GITHUB_ACTIONS_APP_SLUG):',
+        replacement='and app.get("slug") == GITHUB_ACTIONS_APP_SLUG):',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-skips-the-tree-comparison",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(_sha(head_tree, "head tree") == tip_tree,',
+        replacement='    _need(_sha(head_tree, "head tree") == head_tree,',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-fails-open-on-an-unexpected-error",
+        source_path="scripts/ci_lookup.py",
+        original="out.write(f\"tree_verified={'true' if evidence else 'false'}\\n\")",
+        replacement="out.write(f\"tree_verified={'true' if evidence or verdict.reason.startswith('unexpected') else 'false'}\\n\")",
+        target_test=(
+            "scripts.test_ci_lookup.TestMain."
+            "test_an_unexpected_error_fails_closed_and_still_exits_zero"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-check-run-outside-the-window",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(-CLOCK_SKEW <= age <= WINDOW,",
+        replacement="    _need(-CLOCK_SKEW <= age,",
+        target_test="scripts.test_ci_lookup.TestWindow.test_age_boundaries",
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-fork-head",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(_repo_name(head_repo, f"{where} head repo") == repo, f"{where}: head is from a fork")',
+        replacement='    _need(True, f"{where}: head is from a fork")',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-several-merged-pull-requests",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(len(numbers) == 1,",
+        replacement="    _need(len(numbers) >= 1,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-event-of-the-run",
+        source_path="scripts/ci_lookup.py",
+        original='run.get("event") == "pull_request" and ',
+        replacement="",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-which-commits-landed",
+        source_path="scripts/ci_lookup.py",
+        original="    _need([c.message.rstrip() for c in landed] == messages,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-trusts-an-incomplete-listing",
+        source_path="scripts/ci_lookup.py",
+        original="        _need(total is None or total == len(items),",
+        replacement="        _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestPagination."
+            "test_a_listing_that_disagrees_with_its_total_fails_closed"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-freshness-of-the-pull-request-head",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(cmp.get("status") in ("ahead", "identical") and cmp.get("behind_by") == 0,',
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
     Mutant(
         name="mysql-const-table-ignores-a-not-equal-under-a-not",
         source_path="matview/dialects/mysql.py",
@@ -2673,12 +2862,17 @@ MUTANTS = (
 
 
 def _target_test_module(target_test: str) -> str:
+    """Dotted module path of ``target_test`` (``pkg.module.TestClass.test_method``)."""
     parts = [p.strip() for p in target_test.split(".")]
     if len(parts) < 3 or any(not p or not p.isidentifier() for p in parts):
         raise RuntimeError(
             f"invalid target_test {target_test!r}: expected 'module.TestClass.test_method'"
         )
-    return parts[0]
+    return ".".join(parts[:-2])
+
+
+def _module_file(module: str) -> str:
+    return module.replace(".", "/") + ".py"
 
 
 def _resolve_source(root: Path, mutant: Mutant) -> Path:
@@ -2717,9 +2911,9 @@ def validate_catalog(mutants: Sequence[Mutant]) -> None:
     for mutant in mutants:
         _require_single_site(ROOT, mutant)
         target_mod = _target_test_module(mutant.target_test)
-        if not (ROOT / f"{target_mod}.py").is_file():
+        if not (ROOT / _module_file(target_mod)).is_file():
             raise RuntimeError(
-                f"{mutant.name}: target test module {target_mod}.py does not exist"
+                f"{mutant.name}: target test module {_module_file(target_mod)} does not exist"
             )
 
 
@@ -2768,10 +2962,11 @@ def _copy_tree(worktree: Path, target_module: str) -> None:
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     files_to_copy: List[str] = list(COPIED_FILES)
-    target_file = f"{target_module}.py"
+    target_file = _module_file(target_module)
     if target_file not in files_to_copy:
         files_to_copy.append(target_file)
     for filename in files_to_copy:
+        (worktree / filename).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / filename, worktree / filename)
     sources = [p.relative_to(worktree) for p in sorted((worktree / PACKAGE_DIR).rglob("*.py"))]
     for relative in [*sources, *map(Path, files_to_copy)]:
