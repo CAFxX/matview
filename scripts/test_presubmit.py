@@ -1031,6 +1031,15 @@ class FastTierTests(TmpCase):
         self.assertIn("--serial", words)
         self.assertIsNone(ps.filter_ci_parallel(run, lambda cmd: False))
         self.assertIsNone(ps.parse_ci_parallel("python3 test_cli_diff.py"))
+        # The script's other lines stay lines: joined into the command they are a shell syntax error.
+        preamble = 'if [ 3 = 3 ]; then export D="$HOME/d"; fi\n'
+        narrowed = ps.filter_ci_parallel(preamble + run + "echo done\n", lambda cmd: "backfill" in cmd)
+        assert narrowed is not None
+        self.assertTrue(narrowed.startswith(preamble), narrowed)
+        self.assertTrue(narrowed.endswith("\necho done\n"), narrowed)
+        self.assertEqual(ps.parse_ci_parallel(narrowed),
+                         (["python3", "scripts/ci_parallel.py", "--jobs", "4"],
+                          [("--serial", "python3 test_concurrent_backfill.py")]))
 
     def test_fast_tier_narrows_the_ci_parallel_step_to_affected_tasks(self) -> None:
         repo = make_repo(self.tmp, extra_change="test_cli_diff.py")
