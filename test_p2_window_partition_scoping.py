@@ -1106,6 +1106,256 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
             self.skipTest("MYSQL_DSN is not set; native MySQL/MariaDB test only")
         self._run_native_outer_join_matrix(dsn, ms.Dialect.MYSQL)
 
+    def test_sqlite_right_join_writes_stay_o1_and_exact(self) -> None:
+        """Writes to the null-extended table of a RIGHT JOIN must only touch the
+        matching right-side groups (O(1) store writes, not O(view))."""
+        conn = sqlite3.connect(":memory:")
+        ms.MaterializedViewManager.configure_sqlite_connection(conn)
+        conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, y INTEGER) STRICT")
+        conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT")
+        conn.execute("CREATE INDEX a_k ON a(k)")
+        conn.execute("CREATE INDEX b_k ON b(k)")
+        n_rows = 400
+        conn.executemany("INSERT INTO a VALUES (?, ?, ?)", [(i, i, i) for i in range(1, n_rows + 1)])
+        conn.executemany("INSERT INTO b VALUES (?, ?, ?)", [(i, i, i) for i in range(1, n_rows + 1)])
+        # Unmatched right-side rows (including a NULL join key) must stay exact.
+        conn.executemany("INSERT INTO b VALUES (?, ?, ?)", [(n_rows + 1, n_rows + 1, 0), (n_rows + 2, None, 0)])
+        conn.commit()
+
+        view = "SELECT b.k, COUNT(a.y) AS n FROM a RIGHT JOIN b ON a.k = b.k GROUP BY b.k"
+        mgr = ms.MaterializedViewManager(conn)
+        plan = mgr.register_view(f"CREATE VIEW v_rj AS {view};")
+        self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        a_triggers = "\n".join(t for t in plan.trigger_ddls if "ON a" in t)
+        self.assertIn("INNER JOIN", a_triggers.upper())
+
+        def _check(sql: str, max_changes: int) -> None:
+            ch0 = conn.total_changes
+            conn.execute(sql)
+            delta = conn.total_changes - ch0
+            self.assertLessEqual(delta, max_changes, f"{sql}: total_changes={delta} > {max_changes}")
+            mv = sorted(conn.execute("SELECT k, n FROM v_rj").fetchall(), key=repr)
+            live = sorted(conn.execute(view).fetchall(), key=repr)
+            self.assertEqual(mv, live, sql)
+
+        _check("UPDATE a SET y = y + 1 WHERE id = 9", 5)
+        _check("INSERT INTO a VALUES (9999, 9, 42)", 5)
+        _check("UPDATE a SET k = 10 WHERE id = 9999", 7)
+        _check("DELETE FROM a WHERE id = 9999", 5)
+        _check("INSERT INTO a VALUES (9998, NULL, 7)", 5)
+        _check("DELETE FROM a WHERE id = 9998", 5)
+
+        # Rollback restoration.
+        conn.commit()
+        conn.execute("UPDATE a SET y = NULL WHERE id = 9")
+        conn.rollback()
+        self.assertEqual(
+            sorted(conn.execute("SELECT k, n FROM v_rj").fetchall(), key=repr),
+            sorted(conn.execute(view).fetchall(), key=repr),
+        )
+        conn.close()
+
+        # Chained RIGHT JOIN and mixed LEFT + RIGHT JOIN stay O(1) and exact.
+        for label, chain_view in (
+            (
+                "chained_right",
+                "SELECT c.m, COUNT(a.y) AS n FROM a RIGHT JOIN b ON a.k = b.k "
+                "RIGHT JOIN c ON b.m = c.m GROUP BY c.m",
+            ),
+            (
+                "left_then_right",
+                "SELECT c.m, COUNT(a.y) AS n FROM a LEFT JOIN b ON a.k = b.k "
+                "RIGHT JOIN c ON b.m = c.m GROUP BY c.m",
+            ),
+        ):
+            with self.subTest(shape=label):
+                c2 = sqlite3.connect(":memory:")
+                ms.MaterializedViewManager.configure_sqlite_connection(c2)
+                c2.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, y INTEGER) STRICT")
+                c2.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, m INTEGER) STRICT")
+                c2.execute("CREATE TABLE c (id INTEGER PRIMARY KEY, m INTEGER) STRICT")
+                c2.executemany("INSERT INTO a VALUES (?, ?, ?)", [(i, i, i) for i in range(1, 101)])
+                c2.executemany("INSERT INTO b VALUES (?, ?, ?)", [(i, i, i) for i in range(1, 101)])
+                c2.executemany("INSERT INTO c VALUES (?, ?)", [(i, i) for i in range(1, 106)])
+                c2.commit()
+                m2 = ms.MaterializedViewManager(c2)
+                p2 = m2.register_view(f"CREATE VIEW v_ch AS {chain_view};")
+                self.assertEqual(p2.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                for op in (
+                    "UPDATE a SET y = y + 1 WHERE id = 5",
+                    "INSERT INTO a VALUES (999, 5, 11)",
+                    "DELETE FROM a WHERE id = 999",
+                    "UPDATE b SET m = 102 WHERE id = 6",
+                ):
+                    ch0 = c2.total_changes
+                    c2.execute(op)
+                    self.assertLessEqual(c2.total_changes - ch0, 7, f"{label} {op}")
+                    self.assertEqual(
+                        sorted(c2.execute("SELECT m, n FROM v_ch").fetchall(), key=repr),
+                        sorted(c2.execute(chain_view).fetchall(), key=repr),
+                        f"{label} {op}",
+                    )
+                c2.close()
+
+    def test_sqlite_right_join_keeps_collation_representatives(self) -> None:
+        """The recompute keeps the written join order: with the operands swapped,
+        a NOCASE tie picks the other spelling than the live view."""
+        for view in (
+            "SELECT b.x, MIN(b.g) AS m, COUNT(a.y) AS n FROM a RIGHT JOIN b ON a.k = b.k GROUP BY b.x",
+            "SELECT b.g, COUNT(a.y) AS n FROM a RIGHT JOIN b ON a.k = b.k GROUP BY b.g",
+        ):
+            with self.subTest(view=view):
+                conn = sqlite3.connect(":memory:")
+                ms.MaterializedViewManager.configure_sqlite_connection(conn)
+                conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, y INTEGER) STRICT")
+                conn.execute(
+                    "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, g TEXT COLLATE NOCASE, x INTEGER) STRICT"
+                )
+                conn.execute("CREATE INDEX a_k ON a(k)")
+                conn.execute("CREATE INDEX b_k ON b(k)")
+                conn.execute("CREATE INDEX b_x ON b(x)")
+                conn.execute("INSERT INTO a VALUES (1, 2, 20), (2, 1, 10)")
+                conn.execute("INSERT INTO b VALUES (1, 1, 'a', 100), (2, 2, 'A', 100)")
+                conn.commit()
+                plan = ms.MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};")
+                self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                conn.execute("UPDATE a SET y = NULL WHERE id = 1")
+                self.assertEqual(
+                    conn.execute("SELECT * FROM v").fetchall(), conn.execute(view).fetchall()
+                )
+                conn.close()
+
+    def test_native_postgres_right_join_writes_stay_o1(self) -> None:
+        dsn = os.environ.get("POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("POSTGRES_DSN is not set; native PostgreSQL test only")
+        sa = __import__("sqlalchemy")
+        eng = sa.create_engine(_engine_url_for_dialect(dsn, ms.Dialect.POSTGRES))
+        try:
+            with eng.begin() as conn:
+                for stmt in (
+                    "DROP VIEW IF EXISTS mv_rj_o1",
+                    "DROP TABLE IF EXISTS __matview_store_mv_rj_o1",
+                    "DROP TABLE IF EXISTS rj_o1_a",
+                    "DROP TABLE IF EXISTS rj_o1_b",
+                    "CREATE TABLE rj_o1_a (id INT PRIMARY KEY, k INT, y INT)",
+                    "CREATE TABLE rj_o1_b (id INT PRIMARY KEY, k INT, x INT)",
+                    "CREATE INDEX rj_o1_a_k ON rj_o1_a(k)",
+                    "CREATE INDEX rj_o1_b_k ON rj_o1_b(k)",
+                ):
+                    conn.exec_driver_sql(stmt)
+                conn.exec_driver_sql(
+                    "INSERT INTO rj_o1_a SELECT i, i, i FROM generate_series(1, 400) AS i"
+                )
+                conn.exec_driver_sql(
+                    "INSERT INTO rj_o1_b SELECT i, i, i FROM generate_series(1, 402) AS i"
+                )
+            view = "SELECT b.k, COUNT(a.y) AS n FROM rj_o1_a AS a RIGHT JOIN rj_o1_b AS b ON a.k = b.k GROUP BY b.k"
+            with eng.begin() as conn:
+                mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.POSTGRES)
+                plan = mgr.register_view(f"CREATE VIEW mv_rj_o1 AS {view};")
+                self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                store = plan.backing_table_name
+            for op in (
+                "UPDATE rj_o1_a SET y = y + 1 WHERE id = 9",
+                "INSERT INTO rj_o1_a VALUES (999, 9, 42)",
+                "DELETE FROM rj_o1_a WHERE id = 999",
+            ):
+                with eng.begin() as conn:
+                    w0 = conn.exec_driver_sql(
+                        "SELECT pg_stat_get_xact_tuples_inserted(oid) + pg_stat_get_xact_tuples_deleted(oid) "
+                        "FROM pg_class WHERE relname = %s",
+                        (store,),
+                    ).scalar()
+                    conn.exec_driver_sql(op)
+                    w1 = conn.exec_driver_sql(
+                        "SELECT pg_stat_get_xact_tuples_inserted(oid) + pg_stat_get_xact_tuples_deleted(oid) "
+                        "FROM pg_class WHERE relname = %s",
+                        (store,),
+                    ).scalar()
+                    self.assertLessEqual(w1 - w0, 4, f"PG {op}: store tuples written={w1 - w0}")
+                    mv = sorted(conn.exec_driver_sql("SELECT k, n FROM mv_rj_o1").fetchall(), key=repr)
+                    live = sorted(conn.exec_driver_sql(view).fetchall(), key=repr)
+                    self.assertEqual(mv, live, op)
+        finally:
+            with eng.begin() as conn:
+                ms.MaterializedViewManager(conn, dialect=ms.Dialect.POSTGRES).drop_view("mv_rj_o1")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS rj_o1_a")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS rj_o1_b")
+            eng.dispose()
+
+    def test_native_mysql_right_join_writes_stay_o1(self) -> None:
+        """A write left of a RIGHT JOIN touches O(1) rows whatever the table size.
+
+        The handler write+delete count (it includes the engine's internal
+        temp-table writes, which differ by engine and version) must not grow
+        when the tables are ten times larger.
+        """
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN is not set; native MySQL/MariaDB test only")
+        sa = __import__("sqlalchemy")
+        eng = sa.create_engine(_engine_url_for_dialect(dsn, ms.Dialect.MYSQL))
+        view = "SELECT b.k, COUNT(a.y) AS n FROM rj_o1_a AS a RIGHT JOIN rj_o1_b AS b ON a.k = b.k GROUP BY b.k"
+        ops = (
+            "UPDATE rj_o1_a SET y = y + 1 WHERE id = 9",
+            "INSERT INTO rj_o1_a VALUES (999999, 9, 42)",
+            "DELETE FROM rj_o1_a WHERE id = 999999",
+        )
+
+        def handler_cost_per_op(n_rows: int) -> dict[str, int]:
+            try:
+                with eng.begin() as conn:
+                    for stmt in (
+                        "DROP TABLE IF EXISTS rj_o1_a",
+                        "DROP TABLE IF EXISTS rj_o1_b",
+                        "CREATE TABLE rj_o1_a (id INT PRIMARY KEY, k INT, y INT, KEY a_k (k))",
+                        "CREATE TABLE rj_o1_b (id INT PRIMARY KEY, k INT, x INT, KEY b_k (k))",
+                    ):
+                        conn.exec_driver_sql(stmt)
+                    vals_a = ", ".join(f"({i}, {i}, {i})" for i in range(1, n_rows + 1))
+                    vals_b = ", ".join(f"({i}, {i}, {i})" for i in range(1, n_rows + 3))
+                    conn.exec_driver_sql(f"INSERT INTO rj_o1_a VALUES {vals_a}")
+                    conn.exec_driver_sql(f"INSERT INTO rj_o1_b VALUES {vals_b}")
+                with eng.begin() as conn:
+                    mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.MYSQL, ignore_limitations=True)
+                    plan = mgr.register_view(f"CREATE VIEW mv_rj_o1 AS {view};")
+                    self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                cost: dict[str, int] = {}
+                with eng.begin() as conn:
+
+                    def _hw() -> int:
+                        w = int(conn.exec_driver_sql("SHOW SESSION STATUS LIKE 'Handler_write'").fetchone()[1])
+                        d = int(conn.exec_driver_sql("SHOW SESSION STATUS LIKE 'Handler_delete'").fetchone()[1])
+                        return w + d
+
+                    for op in ops:
+                        h0 = _hw()
+                        conn.exec_driver_sql(op)
+                        cost[op] = _hw() - h0
+                        mv = sorted(conn.exec_driver_sql("SELECT k, n FROM mv_rj_o1").fetchall(), key=repr)
+                        live = sorted(conn.exec_driver_sql(view).fetchall(), key=repr)
+                        self.assertEqual(mv, live, op)
+                return cost
+            finally:
+                with eng.begin() as conn:
+                    ms.MaterializedViewManager(conn, dialect=ms.Dialect.MYSQL).drop_view("mv_rj_o1")
+                    conn.exec_driver_sql("DROP TABLE IF EXISTS rj_o1_a")
+                    conn.exec_driver_sql("DROP TABLE IF EXISTS rj_o1_b")
+
+        try:
+            small = handler_cost_per_op(400)
+            large = handler_cost_per_op(4000)
+        finally:
+            eng.dispose()
+        for op in ops:
+            with self.subTest(op=op):
+                self.assertLessEqual(
+                    large[op],
+                    small[op] + 2,
+                    f"MySQL {op}: handler writes+deletes grew from {small[op]} (400 rows) to {large[op]} (4000 rows)",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
