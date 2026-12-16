@@ -388,7 +388,8 @@ class EngineDependencyTests(unittest.TestCase):
         """A HAVING subquery kept in the reader view reads its table when the
         materialized view is queried: no trigger on it, no fallback, and the
         view stays exact through writes to it."""
-        for e in ENGINES:
+        # MariaDB refuses every subquery predicate of a HAVING (its cached answers go stale).
+        for e in (e for e in ENGINES if e.label != "mariadb"):
             with self.subTest(engine=e.label):
                 s = self.scenario(
                     e,
