@@ -2804,7 +2804,10 @@ class TestUnparsedCommandRefusal(unittest.TestCase):
                 "v_having": "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING MAX(fetch) > 1",
             }
             for vname, body in views.items():
-                mgr.register_view(f"CREATE VIEW {vname} AS {body}")
+                try:
+                    mgr.register_view(f"CREATE VIEW {vname} AS {body}")
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"Valid view {vname} over a column named fetch was refused: {exc}")
             for dml in (
                 "SELECT 1",
                 "INSERT INTO t VALUES (4, 2, 9), (5, 3, 0)",
