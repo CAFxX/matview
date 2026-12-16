@@ -89,12 +89,14 @@ GROUP BY page, bucket;
   but the stored value, never on a session time zone or setting.
 - SQLite: store the time as Unix seconds in an `INTEGER` (UTC), so a bucket is integer
   arithmetic (division truncates toward zero, so a time before 1970 lands in the
-  bucket above it; the live view computes the same). The `(page, viewed_at)` index is
-  not optional: a delete or a move re-reads one event of the group, and deleting
-  19,928 of 60,000 events (four views, 50 pages) took 0.3 s with the index and 27.9 s
-  without it (SQLite 3.46.1, measured once). ISO-8601 text works with `strftime(...,
-  viewed_at || ' ')`; the appended space keeps a stored `'now'`, `'subsec'` or
-  `'subsecond'` from reading the clock, and without it the view is refused
+  bucket above it; the live view computes the same). Create the `(page, viewed_at)`
+  index: in the minute, hour and day views a delete or a move re-reads one event of
+  the group, and the index limits that read to the events of the page (the per-second
+  view does not re-read in practice). Deleting about 20,000 of 60,000 events under the
+  four views took 0.3 to 1.4 s with the index and 8 to 28 s without it (two one-off
+  measurements on different data). ISO-8601 text works with `strftime(..., viewed_at
+  || ' ')`; the appended space keeps a stored `'now'`, `'subsec'` or `'subsecond'`
+  from reading the clock, and without it the view is refused
   (`SQLITE_DATA_DEPENDENT_CLOCK`).
 - PostgreSQL: use `timestamp` (without time zone) and `date_trunc`. For a
   `timestamptz` column the two-argument `date_trunc` depends on the session `TimeZone`
@@ -103,12 +105,16 @@ GROUP BY page, bucket;
   needed.
 - MySQL and MariaDB: use `DATETIME(6)`, never `TIMESTAMP` (converted with the session
   `time_zone` on every read and write; not refused yet, see `TODO.md`). `DATE_FORMAT`
-  truncates the fraction and `CAST(... AS DATETIME)` gives every view the same bucket
-  type. Declare `page` with a binary collation (URL paths are case-sensitive): under a
-  case-insensitive one `/Home` and `/home` are one group with no fixed spelling and
-  every delete or move re-reads that group's base rows.
+  truncates the fraction and `CAST(... AS DATETIME)` turns its text back into a
+  `DATETIME` in the second, minute and hour views; the day view uses `DATE()`, so its
+  bucket is a `DATE`. Declare `page` with a binary collation (URL paths are
+  case-sensitive): under a case-insensitive one `/Home` and `/home` are one group with
+  no fixed spelling and every delete or move re-reads that group's base rows. On
+  MySQL, a zero date (`0000-00-00`) that the plain table accepts under a lenient
+  `sql_mode` (for example `''`) fails with `ERROR 1292` once these views are
+  registered (tracked in `TODO.md`; MariaDB 11.8 accepts it).
 - Costs (measured once on one machine; orders of magnitude, not guarantees): a counter
-  row is locked until its transaction ends, so transactions that count a view of the
+  row is locked until its transaction ends, so transactions that insert events of the
   same page in the same interval wait for each other (a per-day counter is one hot row
   per page and day; keep such transactions short). A view stores one row per (page,
   bucket) with at least one event, so the per-second view is about as large as
@@ -121,11 +127,13 @@ GROUP BY page, bucket;
 
 An INSERT upserts the counter of its (page, bucket) group (`views = views + 1`);
 `__mv_pk` is the quoted page and bucket. A DELETE decrements the counter, deletes
-it when it is no longer positive, and re-reads the stored `bucket` from one remaining
-event of the group (the last UPDATE: a `LIMIT 1` lookup in `page_views` that the
-`(page, viewed_at)` index serves). An UPDATE that changes the page or the time
-decrements the old group, upserts the new one and deletes the old one when it is
-empty; no row of any other group is touched.
+it when it is no longer positive, and re-reads the stored `bucket` from one
+remaining event of the group (the last UPDATE, a `LIMIT 1` lookup in
+`page_views`). Of the `(page, viewed_at)` index that lookup can use only `page`,
+because the bucket expression is not the indexed column: it walks the page's
+events until one falls in the bucket. An UPDATE that changes the page or the time
+decrements the old group, upserts the new one, deletes the old one when it is empty
+and re-reads the old group the same way; no row of any other group is touched.
 
 **Session setup:** every SQLite connection that writes a source table must run the
 statement below. The write-protection triggers refuse an `INSERT` or `UPDATE` from a
