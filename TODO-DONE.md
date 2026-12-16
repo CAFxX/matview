@@ -88,6 +88,7 @@ Completed items moved out of [TODO.md](TODO.md), under the headings they had the
 - [x] **Group-scoped delta failed registration with a raw `no such column: col_1`** for an unaliased expression: its source query now names it.
 - [x] **PostgreSQL `1_000` numeric literals** (PR 438): underscore-separated decimal, exponent and octal literals are refused with the underscore-free form as the remedy; `0x1_F` and `0b10_10` stay accepted (`TestPgNumericUnderscoreLiterals`).
 - [x] **PostgreSQL custom `object_prefix` with upper-case or non-ASCII letters** (PR 439): the prefix is folded as the server folds unquoted names (ASCII only), and a prefix that cannot be an unquoted PostgreSQL identifier is refused (`TestPgCustomObjectPrefix`).
+- [x] **`replace()` fell back to an unparsed command** (SEM-F10, PR 410): expression fragments that begin with a statement keyword are parsed in expression position, so `replace()` registers and maintains on SQLite, MySQL and MariaDB; any remaining `Command` fallback in a view is refused.
 
 ### P1
 
