@@ -319,8 +319,15 @@ MUTANTS = (
     Mutant(
         name="mariadb-fresh-refresh-drops-the-users-temporary-table",
         source_path="matview/name_binding.py",
-        original='f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT ({owned} <=> DATABASE()) AND "',
+        original='f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT COALESCE(FIND_IN_SET({database}, {owned}), 0) AND "',
         replacement='f"matview: TEMPORARY table {table} exists; drop or rename it", "FALSE AND "',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-marker-forgets-other-databases",
+        source_path="matview/name_binding.py",
+        original="""f"SET {owned} = IF(FIND_IN_SET({database}, {owned}), {owned}, CONCAT_WS(',', {owned}, {database}));",""",
+        replacement='f"SET {owned} = {database};",',
         target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
     ),
     Mutant(

@@ -314,8 +314,9 @@ class MariaDBFreshRefreshTests(unittest.TestCase):
                     conn.commit()
 
     def test_native_mariadb_fresh_refresh_keeps_the_users_temporary_table(self) -> None:
-        """A TEMPORARY table the session made itself under the refresh's name is never dropped: registration leaves it
-        alone, and a write of that session fails, naming it, until it is gone."""
+        """A TEMPORARY table the session made itself under the refresh's name (no firing of the session failed before)
+        is not dropped: registration leaves it alone, and a write of that session fails, naming it, until it is
+        gone."""
         query = "SELECT x.id FROM x WHERE x.w = 2 AND x.w > ALL (SELECT v.g FROM v)"
         with self._database() as (_, conn):
             cur = conn.cursor()
@@ -332,6 +333,51 @@ class MariaDBFreshRefreshTests(unittest.TestCase):
             cur.execute("INSERT INTO v VALUES (70, 3, 1)")
             conn.commit()
             self._assert_equal_live(cur, {"mv": query}, "the write after the DROP")
+
+    def test_native_mariadb_fresh_refresh_marker_is_per_database(self) -> None:
+        """One session, two databases holding a view of the same name: a firing that fails half way in one leaves its
+        temporary table there, and a later firing in the other (which sets and clears the marker of its own leftover)
+        does not forget it, so the first database stays writable. The marker of one database claims no table of
+        another: a TEMPORARY table the session made itself there under the refresh's name still fails the write."""
+        query = "SELECT x.id, 6 DIV (x.id - 100) AS q FROM x WHERE x.w <> ALL (SELECT v.g FROM v)"
+        with self._database() as (first, conn), self._database() as (second, other):
+            self._register(conn, {"mv": query})
+            self._register(other, {"mv": query})
+            cur = conn.cursor()
+
+            def fail_a_firing(database: str) -> None:
+                cur.execute(f"USE {database}")
+                with self.assertRaisesRegex(Exception, "1365|Division by 0"):
+                    cur.execute("INSERT INTO x VALUES (100, 2, 1)")
+                conn.rollback()
+                cur.execute("SELECT COUNT(*) FROM __matview_fresh_mv")  # left by the failed firing
+
+            def write(database: str, row: int) -> None:
+                cur.execute(f"USE {database}")
+                cur.execute(f"INSERT INTO v VALUES ({row}, 7, 1)")  # 7: x(100) stays in the view
+                conn.commit()
+                self._assert_equal_live(cur, {"mv": query}, (database, row))
+                conn.commit()
+
+            try:
+                fail_a_firing(first)
+                write(second, 80)  # no leftover here
+                write(first, 81)
+                fail_a_firing(first)
+                fail_a_firing(second)  # a leftover in each
+                write(second, 82)
+                write(first, 83)
+                fail_a_firing(first)
+                cur.execute(f"USE {second}")
+                cur.execute("CREATE TEMPORARY TABLE __matview_fresh_mv (mine INT)")
+                with self.assertRaisesRegex(Exception, "TEMPORARY table __matview_fresh_mv"):
+                    cur.execute("INSERT INTO v VALUES (84, 7, 1)")
+                conn.rollback()
+                cur.execute("SELECT COUNT(mine) FROM __matview_fresh_mv")
+                cur.execute("DROP TEMPORARY TABLE __matview_fresh_mv")
+                write(first, 85)
+            finally:
+                conn.rollback()  # else its metadata locks on the second database block that DROP DATABASE
 
     def test_native_mariadb_fresh_refresh_needs_create_temporary_tables(self) -> None:
         """The triggers create their temporary table with the privileges of the account that registered them, and no

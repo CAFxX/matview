@@ -2345,8 +2345,14 @@ class MembershipPredicateTests(unittest.TestCase):
                 body = " ".join(plan.trigger_ddls)
                 self.assertIn("CREATE TEMPORARY TABLE __matview_fresh_mv LIKE __matview_store_mv", body)
                 # a table of that name the writer made is signalled, not dropped
-                self.assertRegex(body, "(?s)IF NOT \\(@`__matview_fresh_mv` <=> DATABASE\\(\\)\\) AND EXISTS.*"
+                self.assertRegex(body, "(?s)IF NOT COALESCE\\(FIND_IN_SET\\(HEX\\(DATABASE\\(\\)\\), @`__matview_fresh_mv`\\), 0\\) AND EXISTS.*"
                                  "DROP TEMPORARY TABLE IF EXISTS `__matview_fresh_mv`")
+                # the marker adds and removes this database only: the session's other databases keep theirs
+                marker = "@`__matview_fresh_mv`"
+                self.assertIn(f"SET {marker} = IF(FIND_IN_SET(HEX(DATABASE()), {marker}), {marker}, "
+                              f"CONCAT_WS(',', {marker}, HEX(DATABASE())));", body)
+                self.assertIn(f"SET {marker} = NULLIF(TRIM(BOTH ',' FROM REPLACE(CONCAT(',', {marker}, ','), "
+                              "CONCAT(',', HEX(DATABASE()), ','), ',')), '');", body)
                 # the original query as written, in the population and in every refresh: no NULL guard
                 self.assertIn(
                     "INSERT INTO __matview_fresh_mv (id)\n    SELECT x.id FROM x WHERE x.w = 2 AND x.w > ALL (SELECT v.g FROM v "
