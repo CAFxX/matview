@@ -390,8 +390,8 @@ class DockerRunnerScriptValidationTests(unittest.TestCase):
 
 class TodoCompletionValidationTests(unittest.TestCase):
     def test_docker_compose_todo_marked_complete(self) -> None:
-        todo_path = REPO_ROOT / "TODO.md"
-        self.assertTrue(todo_path.is_file(), "TODO.md must exist")
+        todo_path = REPO_ROOT / "TODO-DONE.md"
+        self.assertTrue(todo_path.is_file(), "TODO-DONE.md must exist")
         content = todo_path.read_text(encoding="utf-8")
         match = re.search(
             r"-\s*\[x\]\s*\*\*Docker\s*/\s*Docker Compose Integration Test Environment",
@@ -400,7 +400,7 @@ class TodoCompletionValidationTests(unittest.TestCase):
         )
         self.assertIsNotNone(
             match,
-            "TODO.md must mark 'Docker / Docker Compose Integration Test Environment (make docker-test)' complete with '[x]'",
+            "TODO-DONE.md must mark 'Docker / Docker Compose Integration Test Environment (make docker-test)' complete with '[x]'",
         )
 
 

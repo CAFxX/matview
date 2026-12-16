@@ -7,7 +7,8 @@ still lists open parts), stage 2 (PostgreSQL statement-level maintenance,
 co-modification, `matview/maintenance/join.py`) and stage 4 (lean row-trigger
 bodies on SQLite/MySQL/MariaDB, `matview/maintenance/`). Open: stage 5 (its
 default-refusal part is superseded by the strategy ladder), stage 6 and stage 7;
-all tracked in [TODO.md](../TODO.md) ("Bulk maintenance stage 1" to "stage 7",
+tracked in [TODO.md](../TODO.md) and, once complete, in
+[TODO-DONE.md](../TODO-DONE.md) ("Bulk maintenance stage 1" to "stage 7",
 "Strategy ladder: replace refusals with fallbacks"). The measurement,
 findings and appendix sections record the state of master `f1f6561`, before
 stages 2-4; they are historical data that justify the decisions.
@@ -45,7 +46,7 @@ offered at all, it is a separate, documented opt-in.
   `INSERT ... ON CONFLICT` or `UPDATE ... FROM`. Otherwise, a PL/pgSQL
   `FOR row IN SELECT * FROM transition_table LOOP` runs the row body once per
   row. That is the fallback for expression `GROUP BY` keys that need a native
-  recompute (TODO: "Fix PostgreSQL Transition-Table Recomputations for
+  recompute (TODO-DONE: "Fix PostgreSQL Transition-Table Recomputations for
   Expression GROUP BY Keys"). The transition path does not honour the
   `bulk_changes()` bypass. One native test covers it
   (`TestNativePGTransitionTableVectorizationSemantics`); everything else checks
