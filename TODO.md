@@ -476,6 +476,60 @@ SQLite costs are VM instructions (`progress_handler` at 1) and `total_changes`, 
   - The same O(N) pattern holds for `EXISTS`, `IN (subquery)`, `GROUP_CONCAT` and `ORDER BY ... LIMIT` views. A correlated scalar subquery projection is O(N²): about 4.0M / 402M instructions per insert.
   - A LEFT JOIN projection is key-scoped: delete and re-insert only the `t.id` of the changed row, and the `u.k` matches of a changed `u` row.
 
+## Adversarial hunt 2026-12-16
+
+Crafted cases, each reproduced twice on `master` 115a9ac4 and compared with the original SELECT run on the same native state. This hunt covered:
+- engines: PostgreSQL 19.0 and 15; MySQL 26.10.0 and 9.7.4; MariaDB 13.1.2, 12.3.3 and 10.11.19; SQLite 3.46.1 (Python `sqlite3`);
+- areas: DDL on sources after registration with `check_schema_drift()`/`repair_view()`, writer and reader `TimeZone`/`time_zone` different from the registrar's across the 2026-03-29 DST change, and concurrent writers during registration, incremental backfill and repair (PostgreSQL 15, three writer connections), plus two-transaction interleavings at READ COMMITTED and REPEATABLE READ (MariaDB 13.1: 126 cases over MIN/MAX, LEFT JOIN, COUNT DISTINCT, window, EXISTS and DISTINCT views).
+
+The concurrency cases all matched the live view. The MySQL/MariaDB `TIMESTAMP` divergences under a writer `time_zone` are the tracked SEM-F6 item and are not repeated here.
+
+### P1
+- [ ] **H16-01 DIVERGENCE, PostgreSQL 19.0 and 15: an untyped literal coerced to `timestamptz` outside a comparison is parsed in the writer's `TimeZone`.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, ts timestamptz)`. Register in a session with `TimeZone=UTC`. Then a writer with `TimeZone=Europe/Berlin` runs `INSERT INTO t VALUES (1, '2026-03-29 00:30+00')`, and a reader with `TimeZone=UTC` compares:
+    - `SELECT id, date_bin('1 day', ts, '2026-01-01') AS d FROM t`: the view shows `2026-03-28 23:00+00` and the live view `2026-03-29 00:00+00`;
+    - `SELECT id, ts - '2026-03-29 00:00' AS d FROM t`: `01:30:00` against `00:30:00`;
+    - `greatest(ts, '2026-03-29 02:00')`: `01:00+00` against `02:00+00`;
+    - `WHERE ts <@ tstzrange('2026-03-29 00:00', '2026-03-29 01:00')` and `WHERE ts = ANY('{2026-03-29 00:30}'::timestamptz[])`: the view is empty and the live view has row 1.
+  - The direct comparisons `ts < '..'`, `BETWEEN`, `IN (..)` and `CAST('..' AS timestamptz)` are refused as session-dependent. `date_bin` is IMMUTABLE, so the `pg_proc.provolatile` route proposed in H15-04 does not catch these.
+  - Fix: resolve every literal's coerced type from the bound form (function arguments, `GREATEST`/`LEAST`, range constructors, array literals, arithmetic) and refuse or rewrite any text-to-`timestamptz`/`timetz`/`date`/`interval` coercion; the remedy is an explicit offset (`'2026-01-01 00:00+00'`).
+- [ ] **H16-02 DIVERGENCE, PostgreSQL 19.0, MySQL 26.10 and 9.7, MariaDB 13.1, 12.3 and 10.11: a stored generated column's new expression is not in the drift signature.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, v int, gv int GENERATED ALWAYS AS (v*2) STORED)` (MySQL/MariaDB: `gv int AS (v*2) STORED`), row `(1, 10)`, register `SELECT SUM(gv) AS s FROM t`. Then PostgreSQL `ALTER TABLE t ALTER COLUMN gv SET EXPRESSION AS (v*10)`, or MySQL/MariaDB `ALTER TABLE t MODIFY gv int AS (v*10) STORED`.
+  - Observed: `check_schema_drift()` returns `{'mv': 'ok'}`; the view shows `20` and the live view `100`. Later writes apply deltas to the stale state (PostgreSQL after `INSERT (2, 1)`: `30` against `110`).
+  - The same change on a `VIRTUAL` column is reported as `drifted`. On MySQL, `repair_view()` returns `repaired` and restores equality, but nothing tells the user to call it.
+  - Related to H15-03 (a PostgreSQL rewrite without triggers). Fix: put each read stored generated column's generation expression in the drift signature on every engine.
+- [ ] **H16-03 DIVERGENCE, PostgreSQL 19.0 and 15: a user function is trusted by its declared volatility, and redefining it is not drift.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, v int)`, row `(1, 10)`, `CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1*2'`, then register `SELECT id, f(v) AS fv FROM t` (`algebraic_delta`). Then run `CREATE OR REPLACE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1*3'`.
+  - Observed: `check_schema_drift()` returns `{'mv': 'ok'}`; the view shows `(1, 20)` and the live view `(1, 30)`.
+  - An IMMUTABLE-labelled function that reads a table is accepted too (PostgreSQL 19.0). `CREATE TABLE u (x int)`, row `5`, and `f(int) RETURNS bigint IMMUTABLE LANGUAGE sql AS 'SELECT $1 + (SELECT sum(x) FROM u)'`. After `INSERT INTO u VALUES (7)`, the view shows `(1, 6)` and the live view `(1, 13)`.
+  - MySQL/MariaDB refuse every stored function call (43c43fa5). PostgreSQL calls neither the definition nor the function's table reads into question.
+  - Fix: hash each called user function's `prosrc`/`prosqlbody`, `provolatile` and `proconfig` into the drift signature. Then either analyse SQL-language bodies for the tables they read, or refuse user functions as MySQL does, with an announced opt-in.
+- [ ] **H16-04 DIVERGENCE, SQLite 3.46.1 and PostgreSQL 19.0: views reading system catalogs register as a full refresh and go stale on DDL.**
+  - SQLite repro: `CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT) STRICT`, row `(1, 'a')`, register `SELECT t.id, (SELECT count(*) FROM sqlite_schema WHERE type = 'table') AS n FROM t`, then `CREATE TABLE zz(x)`. Drift says `ok`; the view shows `(1, 4)` and the live view `(1, 5)`.
+  - PostgreSQL repro: `CREATE TABLE t (id int PRIMARY KEY)`, row `1`, register `SELECT t.id, (SELECT count(*) FROM pg_class WHERE relname = 'zz') AS n FROM t` (`atomic_query_sync`), then `CREATE TABLE zz (x int)`. Drift says `ok`; the view shows `(1, 0)` and the live view `(1, 1)`.
+  - `information_schema.tables` is refused on PostgreSQL. Expected: refuse catalog relations (`sqlite_schema`/`sqlite_master`, `pg_catalog`, `information_schema`, `performance_schema`) as sources that no trigger can watch.
+
+### P2
+- [ ] **H16-05 False refusal, MySQL 26.10 and 9.7, MariaDB 13.1, 12.3 and 10.11: `SELECT *` over a table with an `INVISIBLE` column is refused as "a matview defect".**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, k int, secret int INVISIBLE)` and register `SELECT * FROM t`.
+  - Observed: `UnsupportedMaterializedViewError: matview would store other column types than the view returns (?: stored int, engine nothing); nothing was registered. This is a matview defect`.
+  - Expected: expand `*` to the visible columns `(id, k)`, as the engine does, and register.
+- [ ] **H16-06 Availability, MySQL 26.10 and MariaDB 13.1: after `ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs` (from `utf8mb4_0900_ai_ci`), every write to `t` fails.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, g varchar(10)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci`, row `(1, 'a')`, register `SELECT MIN(g) AS m FROM t`, convert, then `INSERT INTO t VALUES (3, 'b')`.
+  - Observed: error 1267 `Illegal mix of collations (utf8mb4_0900_as_cs,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '<'` (`DELETE`: operation `'='`). Drift says `drifted`, and `repair_view()` is refused (the tracked MySQL/MariaDB repair-downtime item), so writes stay broken until the view is dropped.
+  - `utf8mb4_general_ci` to `utf8mb4_bin` keeps writes working (MySQL 9.7, MariaDB 10.11 and 12.3).
+  - Same "writes fail" class as the tracked renamed-column item. Fix: compare with an explicit `COLLATE` of the stored column, and report a `writes_fail` drift state.
+- [ ] **H16-07 Raw errors, SQLite 3.46.1 and PostgreSQL 19.0: sources that cannot carry triggers fail registration with driver errors.**
+  - SQLite: a join with an FTS5 or R*Tree virtual table (`SELECT t.id, t.g FROM t JOIN f ON f.rowid = t.id`, `f USING fts5(body)`) or `SELECT count(*) FROM f` raises `OperationalError: cannot create triggers on virtual tables`. The registration rolls back cleanly.
+  - PostgreSQL: a `postgres_fdw` foreign table joined with a table raises `WrongObjectType: "ft" is a foreign table`. A view over only the foreign table raises `ValueError: View 'mv' does not reference any known base tables`.
+  - Also PostgreSQL 17+ `ts AT LOCAL` raises `ValueError: Unsupported statement in view definition script` rather than the session-dependence refusal.
+  - Expected: `UnsupportedMaterializedViewError` naming the relation and why no trigger can watch it.
+- [ ] **H16-08 Availability, SQLite 3.46.1: a view calling an application-defined function makes every write fail on connections that lack the function.**
+  - Repro: on the registering connection, `create_function('dbl', 1, f, deterministic=True)`. Register `SELECT id, dbl(v) AS d FROM t` (`algebraic_delta`, nothing announced).
+  - Observed: `INSERT INTO t ...` on another connection (or the `sqlite3` shell) fails with `no such function: dbl`. Without matview the write succeeds.
+  - A writer whose `dbl` differs diverges silently: view `(3, 15)`, live view `(3, 10)` (tracked SEM-F12).
+  - Expected: announce at registration that every writer connection must register the function with the same definition, and document it in GUIDE.md beside the `recursive_triggers` requirement.
+
 ## Event-counting example findings (2026-12-15)
 
 Found while writing and testing an event-counting example (per-page counts per second, minute, hour and day); the example page and its test were removed (git history at 019ca745).
