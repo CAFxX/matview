@@ -1356,6 +1356,132 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
                     f"MySQL {op}: handler writes+deletes grew from {small[op]} (400 rows) to {large[op]} (4000 rows)",
                 )
 
+    def test_sqlite_tier2_join_writes_stay_o1_index_driven(self) -> None:
+        """Writes to the joined table of a Tier 2 group-scoped/window view must
+        use O(1) index lookups on both the backing store and source table (no
+        O(store + table) correlated-EXISTS full scans)."""
+        shapes = (
+            ("left_join", "SELECT a.k, COUNT(b.x) AS c FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k"),
+            ("inner_distinct", "SELECT a.k, COUNT(DISTINCT b.x) AS c FROM a INNER JOIN b ON a.k = b.k GROUP BY a.k"),
+            ("window_join", "SELECT a.id, a.k, SUM(b.x) OVER (PARTITION BY a.k) AS s FROM a JOIN b ON a.k = b.k"),
+        )
+        for label, view in shapes:
+            with self.subTest(shape=label):
+                steps_by_n: dict[int, int] = {}
+                for n_rows in (200, 1000):
+                    conn = sqlite3.connect(":memory:")
+                    ms.MaterializedViewManager.configure_sqlite_connection(conn)
+                    conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, y INTEGER) STRICT")
+                    conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT")
+                    conn.execute("CREATE INDEX a_k ON a(k)")
+                    conn.execute("CREATE INDEX b_k ON b(k)")
+                    conn.executemany("INSERT INTO a VALUES (?, ?, ?)", [(i, i, i) for i in range(1, n_rows + 1)])
+                    conn.executemany("INSERT INTO b VALUES (?, ?, ?)", [(i, i, i) for i in range(1, n_rows + 1)])
+                    conn.execute("INSERT INTO a VALUES (?, NULL, 0)", (n_rows + 1,))
+                    conn.commit()
+                    mgr = ms.MaterializedViewManager(conn)
+                    plan = mgr.register_view(f"CREATE VIEW v_sarg AS {view};")
+                    self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                    steps = [0]
+                    conn.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 1)
+                    conn.execute("UPDATE b SET x = x + 1 WHERE id = 7")
+                    conn.set_progress_handler(None, 0)
+                    steps_by_n[n_rows] = steps[0]
+                    self.assertEqual(
+                        sorted(conn.execute("SELECT * FROM v_sarg").fetchall(), key=repr),
+                        sorted(conn.execute(view).fetchall(), key=repr),
+                        f"{label} N={n_rows} after UPDATE",
+                    )
+                    if n_rows == 200:
+                        for op in (
+                            "INSERT INTO b VALUES (9999, 7, 42)",
+                            "UPDATE b SET k = 8 WHERE id = 9999",
+                            "DELETE FROM b WHERE id = 9999",
+                            "INSERT INTO b VALUES (9998, NULL, 5)",
+                            "DELETE FROM b WHERE id = 9998",
+                        ):
+                            conn.execute(op)
+                            self.assertEqual(
+                                sorted(conn.execute("SELECT * FROM v_sarg").fetchall(), key=repr),
+                                sorted(conn.execute(view).fetchall(), key=repr),
+                                f"{label} {op}",
+                            )
+                        conn.commit()
+                        conn.execute("UPDATE b SET x = 12345 WHERE id = 7")
+                        conn.rollback()
+                        self.assertEqual(
+                            sorted(conn.execute("SELECT * FROM v_sarg").fetchall(), key=repr),
+                            sorted(conn.execute(view).fetchall(), key=repr),
+                            f"{label} rollback",
+                        )
+                    conn.close()
+                # O(1) cost: 5x larger table must stay well under 2,000 VM steps
+                # (was ~98,000 at N=1,000) and not grow linearly with N.
+                self.assertLess(steps_by_n[1000], 2000, f"{label}: {steps_by_n}")
+                self.assertLessEqual(
+                    steps_by_n[1000],
+                    steps_by_n[200] + 200,
+                    f"{label} grew with N: {steps_by_n}",
+                )
+
+    def test_native_mysql_tier2_join_writes_stay_o1_index_driven(self) -> None:
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN is not set; native MySQL/MariaDB test only")
+        sa = __import__("sqlalchemy")
+        eng = sa.create_engine(_engine_url_for_dialect(dsn, ms.Dialect.MYSQL))
+        try:
+            for label, view in (
+                ("left_join", "SELECT a.k, COUNT(b.x) AS c FROM sarg_a AS a LEFT JOIN sarg_b AS b ON a.k = b.k GROUP BY a.k"),
+                ("inner_distinct", "SELECT a.k, COUNT(DISTINCT b.x) AS c FROM sarg_a AS a INNER JOIN sarg_b AS b ON a.k = b.k GROUP BY a.k"),
+            ):
+                with self.subTest(shape=label):
+                    with eng.begin() as conn:
+                        for stmt in (
+                            "DROP VIEW IF EXISTS mv_sarg_o1",
+                            "DROP TABLE IF EXISTS __matview_store_mv_sarg_o1",
+                            "DROP TABLE IF EXISTS sarg_a",
+                            "DROP TABLE IF EXISTS sarg_b",
+                            "CREATE TABLE sarg_a (id INT PRIMARY KEY, k INT, y INT, KEY a_k (k))",
+                            "CREATE TABLE sarg_b (id INT PRIMARY KEY, k INT, x INT, KEY b_k (k))",
+                        ):
+                            conn.exec_driver_sql(stmt)
+                        vals_a = ", ".join(f"({i}, {i}, {i})" for i in range(1, 601))
+                        vals_b = ", ".join(f"({i}, {i}, {i})" for i in range(1, 601))
+                        conn.exec_driver_sql(f"INSERT INTO sarg_a VALUES {vals_a}")
+                        conn.exec_driver_sql(f"INSERT INTO sarg_b VALUES {vals_b}")
+                        conn.exec_driver_sql("ANALYZE TABLE sarg_a, sarg_b")
+                    try:
+                        with eng.begin() as conn:
+                            mgr = ms.MaterializedViewManager(conn, dialect=ms.Dialect.MYSQL, ignore_limitations=True)
+                            plan = mgr.register_view(f"CREATE VIEW mv_sarg_o1 AS {view};")
+                            self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+                        with eng.begin() as conn:
+                            def _rnd() -> int:
+                                return int(conn.exec_driver_sql("SHOW SESSION STATUS LIKE 'Handler_read_rnd_next'").fetchone()[1])
+
+                            for op in (
+                                "UPDATE sarg_b SET x = x + 1 WHERE id = 7",
+                                "INSERT INTO sarg_b VALUES (999, 7, 42)",
+                                "DELETE FROM sarg_b WHERE id = 999",
+                            ):
+                                r0 = _rnd()
+                                conn.exec_driver_sql(op)
+                                r1 = _rnd()
+                                self.assertLess(r1 - r0, 80, f"MySQL {label} {op}: Handler_read_rnd_next={r1 - r0}")
+                                mv = sorted(conn.exec_driver_sql("SELECT k, c FROM mv_sarg_o1").fetchall(), key=repr)
+                                live = sorted(conn.exec_driver_sql(view).fetchall(), key=repr)
+                                self.assertEqual(mv, live, f"{label} {op}")
+                    finally:
+                        with eng.begin() as conn:
+                            ms.MaterializedViewManager(conn, dialect=ms.Dialect.MYSQL).drop_view("mv_sarg_o1")
+        finally:
+            with eng.begin() as conn:
+                ms.MaterializedViewManager(conn, dialect=ms.Dialect.MYSQL).drop_view("mv_sarg_o1")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS sarg_a")
+                conn.exec_driver_sql("DROP TABLE IF EXISTS sarg_b")
+            eng.dispose()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
