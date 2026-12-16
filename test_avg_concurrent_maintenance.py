@@ -24,7 +24,9 @@ the native tests.
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import pathlib
 import random
 import re
 import threading
@@ -34,6 +36,7 @@ import uuid
 import warnings
 from decimal import Decimal
 from typing import Any, Callable, List, Optional, Sequence, Tuple
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 from matview_sync import (
@@ -808,29 +811,40 @@ def _session_id(engine: Dialect, conn) -> int:
 #   (trx0i_s.cc, CACHE_MIN_IDLE_TIME); a monitor polling faster than that
 #   keeps reading one frozen snapshot forever (observed on MariaDB 10.11, 11.8,
 #   12.3.3 and MySQL 8.4: the waiter never appears and long-gone transactions
-#   keep being listed). Reads are therefore spaced by _IS_TRX_CACHE_IDLE_S.
+#   keep being listed). The cache is one per server, so spacing the reads of one
+#   process is not enough: two test processes probing at once freeze it for both.
+#   Every read goes through _read_is_trx, which spaces them server-wide.
 # * SHOW ENGINE INNODB STATUS (live, both families): the waiter's transaction
 #   block reports "LOCK WAIT" and "WAITING ... FOR THIS LOCK TO BE GRANTED".
 #   It does not name the blocker, so it is evidence only when no specific
 #   blocker is required.
-_IS_TRX_CACHE_IDLE_S = 0.15
-_is_trx_cache_guard = threading.Lock()
-_is_trx_last_read = [float("-inf")]
+_IS_TRX_CACHE_IDLE_S = 0.11  # the server refreshes only after more than 100 ms without a read
+_IS_TRX_MUTEX = "matview_test_innodb_trx"  # a named lock: one per server, shared by every test process
 
 
-def _is_trx_cache_due() -> bool:
-    """True (and claims the read) when the I_S trx cache can have refreshed."""
-    with _is_trx_cache_guard:
-        now = time.monotonic()
-        if now - _is_trx_last_read[0] < _IS_TRX_CACHE_IDLE_S:
-            return False
-        _is_trx_last_read[0] = now
-        return True
+def _read_is_trx(conn, sql: str, params: Tuple = ()) -> list:
+    """Read an INFORMATION_SCHEMA InnoDB transaction table from a snapshot taken for this call.
+
+    Holding the named lock for the idle interval before reading keeps every other
+    reader that uses this function away from the cache, so it refreshes.
+    """
+    cur = conn.cursor()
+    cur.execute("SELECT GET_LOCK(%s, %s)", (_IS_TRX_MUTEX, LOCK_WAIT_TIMEOUT_S))
+    if cur.fetchone()[0] != 1:
+        raise AssertionError(f"timed out waiting for the named lock {_IS_TRX_MUTEX!r}")
+    try:
+        time.sleep(_IS_TRX_CACHE_IDLE_S)
+        cur.execute(sql, params)
+        return list(cur.fetchall())
+    finally:
+        cur.execute("SELECT RELEASE_LOCK(%s)", (_IS_TRX_MUTEX,))
+        cur.fetchall()
 
 
-def _mark_is_trx_read() -> None:
-    with _is_trx_cache_guard:
-        _is_trx_last_read[0] = time.monotonic()
+def _open_transactions(conn, sid: int) -> int:
+    """How many InnoDB transactions connection `sid` has open."""
+    rows = _read_is_trx(conn, "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = %s", (sid,))
+    return int(rows[0][0])
 
 
 def _innodb_status_wait_block(status: str, sid: int) -> Optional[str]:
@@ -847,21 +861,27 @@ def _innodb_status_wait_block(status: str, sid: int) -> Optional[str]:
 
 
 def _lock_wait_evidence(
-    engine: Dialect, monitor, sid: int, *, force_is_trx: bool = False
+    engine: Dialect, monitor, sid: int, *, attribute: bool = True
 ) -> Tuple[List[Tuple[str, Optional[frozenset]]], dict]:
     """Return ([(source, blocker session ids or None)], {source: raw observation}).
 
     The first list holds only sources that positively show `sid` in a lock
-    wait; the blocker set is None when the source cannot attribute it.
+    wait; the blocker set is None when the source cannot attribute it. Reading
+    the cached INFORMATION_SCHEMA tables takes the idle interval, so they are
+    read only to `attribute` a wait the live InnoDB status shows (or when that
+    status is unavailable).
     """
     cur = monitor.cursor()
     evidence: List[Tuple[str, Optional[frozenset]]] = []
     seen: dict = {}
 
-    def query(name: str, sql: str, params: Tuple = ()) -> Optional[list]:
+    def query(name: str, sql: str, params: Tuple = (), *, cached: bool = False) -> Optional[list]:
         try:
-            cur.execute(sql, params)
-            rows = list(cur.fetchall())
+            if cached:
+                rows = _read_is_trx(monitor, sql, params)
+            else:
+                cur.execute(sql, params)
+                rows = list(cur.fetchall())
         except Exception as exc:
             monitor.rollback()
             seen[name] = f"unavailable: {exc!r}"
@@ -893,13 +913,11 @@ def _lock_wait_evidence(
         (sid,),
     )
     if rows:
-        # Resolve blocking transaction ids to connection ids through information_schema.innodb_trx
-        # (read only after a positive wait, spaced by the cache idle interval so it is fresh).
-        time.sleep(_IS_TRX_CACHE_IDLE_S)
-        _mark_is_trx_read()
+        # Resolve blocking transaction ids to connection ids through information_schema.innodb_trx.
         trx_rows = query(
             "information_schema.innodb_trx(blocker ids)",
             "SELECT trx_id, trx_mysql_thread_id FROM information_schema.innodb_trx",
+            cached=True,
         )
         by_trx = {int(t): int(c) for t, c in (trx_rows or []) if t is not None and c is not None}
         want = [int(r[0]) for r in rows if r[0] is not None]
@@ -907,13 +925,14 @@ def _lock_wait_evidence(
         # Unresolved transactions leave the blocker unattributed (never guessed).
         evidence.append(("performance_schema.data_lock_waits", resolved or None))
 
-    if force_is_trx:
-        time.sleep(_IS_TRX_CACHE_IDLE_S)
-        _mark_is_trx_read()
-        due = True
-    else:
-        due = _is_trx_cache_due()
-    if due:
+    status = query("SHOW ENGINE INNODB STATUS", "SHOW ENGINE INNODB STATUS")
+    block = _innodb_status_wait_block(str(status[0][2]), sid) if status else None
+    if status:
+        seen["SHOW ENGINE INNODB STATUS"] = block[:600] if block else "no LOCK WAIT block for this connection"
+    if block:
+        evidence.append(("SHOW ENGINE INNODB STATUS", None))
+
+    if not status or (block and attribute):
         name = "information_schema.innodb_trx+innodb_lock_waits"
         rows = query(
             name,
@@ -922,6 +941,7 @@ def _lock_wait_evidence(
             "LEFT JOIN information_schema.innodb_trx b ON b.trx_id = w.blocking_trx_id "
             "WHERE r.trx_mysql_thread_id = %s",
             (sid,),
+            cached=True,
         )
         if rows is None:  # MySQL 8.0+ has no innodb_lock_waits
             name = "information_schema.innodb_trx"
@@ -929,20 +949,11 @@ def _lock_wait_evidence(
                 name,
                 "SELECT trx_state, NULL FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = %s",
                 (sid,),
+                cached=True,
             )
-        _mark_is_trx_read()
         if rows and any(r[0] == "LOCK WAIT" for r in rows):
             blockers = frozenset(int(r[1]) for r in rows if r[1] is not None)
             evidence.append((name, blockers or None))
-    else:
-        seen["information_schema.innodb_trx"] = "skipped: read within the cache idle interval"
-
-    rows = query("SHOW ENGINE INNODB STATUS", "SHOW ENGINE INNODB STATUS")
-    if rows:
-        block = _innodb_status_wait_block(str(rows[0][2]), sid)
-        seen["SHOW ENGINE INNODB STATUS"] = block[:600] if block else "no LOCK WAIT block for this connection"
-        if block:
-            evidence.append(("SHOW ENGINE INNODB STATUS", None))
     return evidence, seen
 
 
@@ -952,27 +963,41 @@ def _is_lock_waiting(engine: Dialect, monitor, sid: int, blocker_sid: Optional[i
     With `blocker_sid`, the evidence must also attribute the wait to a lock
     held by that session; sources that cannot name the blocker do not count.
     """
-    evidence, _ = _lock_wait_evidence(engine, monitor, sid)
+    evidence, _ = _lock_wait_evidence(engine, monitor, sid, attribute=blocker_sid is not None)
     return any(
         blocker_sid is None or (blockers is not None and blocker_sid in blockers)
         for _, blockers in evidence
     )
 
 
+def _poll_until(condition: Callable[[], bool], budget: float, done: Optional[threading.Event] = None) -> bool:
+    """True once `condition` holds; False once `done` is set or `budget` is spent.
+
+    The last probe starts after the budget ran out, so a probe slower than what
+    was left of it (queued behind other readers on a loaded server) cannot hide
+    a wait.
+    """
+    deadline = time.monotonic() + budget
+    while True:
+        spent = time.monotonic() >= deadline
+        if condition():
+            return True
+        if spent or (done is not None and done.is_set()):
+            return False
+        time.sleep(0.02)
+
+
 def _wait_until_lock_waiting(
     engine: Dialect, monitor, sid: int, done: threading.Event, blocker_sid: Optional[int] = None
 ) -> None:
     budget = LOCK_WAIT_TIMEOUT_AFTER_FAILURE_S if _lock_probe_timed_out.is_set() else LOCK_WAIT_TIMEOUT_S
-    deadline = time.monotonic() + budget
-    while time.monotonic() < deadline:
-        if _is_lock_waiting(engine, monitor, sid, blocker_sid):
-            return
-        if done.is_set():
-            raise AssertionError(
-                "second session finished without waiting for the first session's "
-                "lock; the intended interleaving was not exercised"
-            )
-        time.sleep(0.02)
+    if _poll_until(lambda: _is_lock_waiting(engine, monitor, sid, blocker_sid), budget, done):
+        return
+    if done.is_set():
+        raise AssertionError(
+            "second session finished without waiting for the first session's "
+            "lock; the intended interleaving was not exercised"
+        )
     _lock_probe_timed_out.set()
     raise AssertionError(
         f"session {sid} never entered an engine lock wait"
@@ -996,20 +1021,116 @@ def _lock_diagnostics(engine: Dialect, monitor, sid: Optional[int] = None) -> An
             cur.execute("SELECT id, command, time, state, LEFT(info, 120) FROM information_schema.processlist")
             out["processlist"] = cur.fetchall()
             monitor.commit()
-            time.sleep(_IS_TRX_CACHE_IDLE_S)  # let the I_S trx cache refresh
-            cur.execute("SELECT trx_mysql_thread_id, trx_state, LEFT(trx_query, 120) FROM information_schema.innodb_trx")
-            out["innodb_trx"] = cur.fetchall()
-            _mark_is_trx_read()
+            out["innodb_trx"] = _read_is_trx(
+                monitor, "SELECT trx_mysql_thread_id, trx_state, LEFT(trx_query, 120) FROM information_schema.innodb_trx"
+            )
     except Exception as exc:  # diagnostics only
         out["error"] = repr(exc)
     finally:
         monitor.commit()
     if sid is not None:
         try:
-            out["evidence"], out["sources"] = _lock_wait_evidence(engine, monitor, sid, force_is_trx=True)
+            out["evidence"], out["sources"] = _lock_wait_evidence(engine, monitor, sid)
         except Exception as exc:  # diagnostics only
             out["evidence_error"] = repr(exc)
     return out
+
+
+def _load_peer(number: int) -> Any:
+    """Another copy of this module: its globals are its own, as in another test process on the same server."""
+    spec = importlib.util.spec_from_file_location(f"lock_probe_peer_{number}", __file__)
+    peer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(peer)
+    return peer
+
+
+class LockWaitProbeTests(unittest.TestCase):
+    """The shared lock-wait probe itself."""
+
+    def test_a_probe_that_overruns_the_budget_is_followed_by_one_more(self) -> None:
+        calls: List[int] = []
+
+        def probe(*_args: Any) -> bool:
+            calls.append(1)
+            if len(calls) == 1:
+                time.sleep(0.05)  # the wait appears while this slow probe is already past the deadline
+                return False
+            return True
+
+        patches = {"_is_lock_waiting": probe, "LOCK_WAIT_TIMEOUT_S": 0.01, "_lock_probe_timed_out": threading.Event()}
+        with patch.dict(globals(), patches):
+            _wait_until_lock_waiting(Dialect.MYSQL, None, 1, threading.Event())
+        self.assertEqual(len(calls), 2)
+
+    def test_native_mysql_probe_sees_a_wait_while_other_processes_probe(self) -> None:
+        """MySQL/MariaDB serve innodb_trx from one server-wide cache that is refreshed only after 100 ms without a
+        reader, so probes that space their reads per process freeze it together."""
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN not set")
+        table = f"lw_{uuid.uuid4().hex[:10]}"
+        blocker, waiter, other, monitor = (_connect(Dialect.MYSQL, dsn) for _ in range(4))
+        stop, done = threading.Event(), threading.Event()
+        threads: List[threading.Thread] = []
+        try:
+            cur = blocker.cursor()
+            cur.execute(f"CREATE TABLE {table} (id INT PRIMARY KEY, v INT) ENGINE=InnoDB")
+            cur.execute(f"INSERT INTO {table} VALUES (1, 0), (2, 0)")
+            blocker.commit()
+            blocker_sid, waiter_sid, other_sid = (_session_id(Dialect.MYSQL, c) for c in (blocker, waiter, other))
+            cur.execute(f"UPDATE {table} SET v = 1")
+
+            def keep_probing(peer: Any, conn: Any, probed: threading.Event) -> None:
+                try:
+                    while not stop.is_set():
+                        # `other` waits, but not for the session asked about: the peer reads the cache until stopped.
+                        peer._is_lock_waiting(Dialect.MYSQL, conn, other_sid, waiter_sid)
+                        probed.set()
+                        stop.wait(0.02)
+                finally:
+                    conn.close()
+
+            def wait_for_the_row(conn: Any, row: int, finished: threading.Event) -> None:
+                try:
+                    conn.cursor().execute(f"UPDATE {table} SET v = 2 WHERE id = {row}")
+                    conn.commit()
+                finally:
+                    finished.set()
+
+            threads.append(threading.Thread(target=wait_for_the_row, args=(other, 2, threading.Event()), daemon=True))
+            threads[-1].start()
+            _wait_until_lock_waiting(Dialect.MYSQL, monitor, other_sid, threading.Event(), blocker_sid=blocker_sid)
+            primed: List[threading.Event] = []
+            for number in range(8):
+                primed.append(threading.Event())
+                args = (_load_peer(number), _connect(Dialect.MYSQL, dsn), primed[-1])
+                threads.append(threading.Thread(target=keep_probing, args=args, daemon=True))
+                threads[-1].start()
+                time.sleep(0.02)  # spread the peers' phases
+            for probed in primed:  # the cache holds a snapshot from before the wait
+                self.assertTrue(probed.wait(LOCK_WAIT_TIMEOUT_S), "a peer never probed")
+            threads.append(threading.Thread(target=wait_for_the_row, args=(waiter, 1, done), daemon=True))
+            threads[-1].start()
+            _wait_until_lock_waiting(Dialect.MYSQL, monitor, waiter_sid, done, blocker_sid=blocker_sid)
+        finally:
+            stop.set()
+            blocker.rollback()
+            for thread in threads:
+                thread.join(LOCK_WAIT_TIMEOUT_S)
+            blocker.cursor().execute(f"DROP TABLE IF EXISTS {table}")
+            for conn in (blocker, waiter, other, monitor):
+                conn.close()
+
+    def test_no_other_test_reads_the_innodb_transaction_cache(self) -> None:
+        """A reader that bypasses the server-wide spacing freezes the cache for every probe."""
+        here = pathlib.Path(__file__).resolve()
+        tables = ("information_schema.innodb_trx", "information_schema.innodb_lock")
+        offenders = [
+            path.name
+            for path in sorted(here.parent.glob("test_*.py"))
+            if path != here and any(table in path.read_text().lower() for table in tables)
+        ]
+        self.assertEqual(offenders, [])
 
 
 def _exact(v: Any) -> Any:

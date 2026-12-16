@@ -2050,13 +2050,12 @@ def _session_id(env: Env, conn: Any) -> int:
 
 
 def _wait_for(pred: Callable[[], bool], done: threading.Event, what: str) -> None:
-    deadline = time.monotonic() + LOCK_WAIT_TIMEOUT_S
-    while time.monotonic() < deadline:
-        if pred():
-            return
-        if done.is_set():
-            raise AssertionError(f"the session finished before {what}; the interleaving was not exercised")
-        time.sleep(0.02)
+    from test_avg_concurrent_maintenance import _poll_until
+
+    if _poll_until(pred, LOCK_WAIT_TIMEOUT_S, done):
+        return
+    if done.is_set():
+        raise AssertionError(f"the session finished before {what}; the interleaving was not exercised")
     raise AssertionError(f"timed out waiting until {what}")
 
 
