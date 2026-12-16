@@ -74,10 +74,16 @@ fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`
 `COLLATION_KEY_FALLBACK`, `UNCLASSIFIED_FUNCTION_FULL_REFRESH`,
 `SET_RETURNING_FULL_REFRESH`, `VALUES_FUNCTION_FULL_REFRESH` (a MySQL
 `VALUES(col)` or MariaDB `VALUE(col)` call, which fails inside an incremental
-trigger), `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH` and
-`DEPENDENCY_MISMATCH_FULL_REFRESH`, described below and in the sections that
-follow).
+trigger), `SQLITE_FK_CASCADE_JOIN_FULL_REFRESH`,
+`DEPENDENCY_MISMATCH_FULL_REFRESH` and `UNPINNED_ROWID_FULL_REFRESH`, described
+below and in the sections that follow).
 
+- `UNPINNED_ROWID_FULL_REFRESH` (SQLite): the view names the implicit `rowid`
+  (`_rowid_`, `oid`) and a table it reads has no `INTEGER PRIMARY KEY`, so
+  `VACUUM` may renumber its rows without firing a trigger. Every write re-runs
+  the view; between a `VACUUM` and the next write the view shows the old numbers
+  (`repair_view()` refreshes it). With an `INTEGER PRIMARY KEY` the view is
+  maintained incrementally.
 - A group-scoped recompute is exact only when the aggregate's result is a
   function of the group's rows, because it reads them through a different plan
   than the live view; otherwise the whole original query is re-run. On

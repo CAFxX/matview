@@ -108,7 +108,7 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 - [ ] **A source table name longer than 63 characters read only in a subquery** (found reviewing PR 388, predates it; PG 18 reproduced, full refresh and group-scoped delta): writes to it are missed, the server having truncated the name. Fix: truncate names as the server does before matching, or refuse.
 - [ ] **PostgreSQL quoted column `"G"` next to `g`** (also on `master`; reported by the review of PR 406): the MV column and triggers use `g`, so the MV diverges after INSERT; `SELECT *` over such a table raises a raw `DuplicateColumn`.
 - [ ] **PostgreSQL `SUM` over a numeric column of an inlined plain `DISTINCT ON` view is refused as floating point** (also on `master`; reported by the review of PR 406).
-- [ ] **SQLite `rowid` in `WHERE`: the view registers, then every INSERT into the source fails** (also on `master`; reported by the review of PR 410).
+- [ ] **SQLite `VACUUM` renumbers the implicit rowid of a table without `INTEGER PRIMARY KEY` without firing a trigger**: a view naming it is stale until the next write or `repair_view()` (repro `test_sqlite_implicit_rowid.test_vacuum_renumbering_is_healed_by_the_next_write`, check before the `DELETE`).
 - [ ] **MySQL `CHAR(65)` and `FIELD()` are stored as text** (also on `master`; reported by the review of PR 410).
 - [ ] **A join with a `(VALUES ..)` item** (reported by the review of PR 388 as divergent, predates it; the simple PG 18 inner and left join shapes tried while fixing PR 388 matched): reproduce per engine, then fix or refuse.
 - [ ] **MySQL `_utf8mb4'..'` column fails registration** (also on `master`; MySQL 8.4 reproduced with `_utf8mb4'/* y */'`: raw `DataError` 1265).

@@ -2630,7 +2630,8 @@ class PlannerMixin(MixinHost):
         non_base_alias_to_raw = {
             al: raw_e
             for al, raw_e in alias_to_raw.items()
-            if self._lookup_col_def(al) is None and raw_e.lower() != al
+            # GROUP BY reads a source column before an alias, SQLite's implicit rowid included.
+            if self._lookup_col_def(al) is None and not self._is_implicit_sqlite_rowid(al) and raw_e.lower() != al
         }
         sg_dialect = _sqlglot_dialect(self.dialect)
         for g in self.view.group_by_cols:
@@ -3410,7 +3411,7 @@ class PlannerMixin(MixinHost):
             for g_expr in self._effective_group_by_exprs:
                 if _is_simple_column_expr(g_expr.strip(), dialect=self.dialect):
                     g_col = _unquote_ident(g_expr, dialect=self.dialect)
-                    if g_col.lower() not in col_map:
+                    if g_col.lower() not in col_map and not self._is_implicit_sqlite_rowid(g_col):
                         raise ValueError(
                             f"GROUP BY column {g_col!r} does not exist on table {self.primary_schema.name!r}"
                         )
