@@ -54,6 +54,7 @@ CONTRIBUTING = ROOT / "CONTRIBUTING.md"
 INTERNAL_API = ROOT / "docs" / "internal-api.md"
 DOCS = (README, GUIDE, CONTRIBUTING, INTERNAL_API)
 TODO = ROOT / "TODO.md"
+TODO_DONE = ROOT / "TODO-DONE.md"
 WORKFLOWS = ROOT / ".github" / "workflows"
 EXEC_LANGS = {"python", "sh", "bash", "console"}
 SHELL_LANGS = {"sh", "bash", "console"}
@@ -639,14 +640,15 @@ class DocLinks(unittest.TestCase):
                         self.assertIn(anchor, by_path[resolved], f"{d.name} links to a missing anchor in {path}")
 
     def test_todo_links_name_existing_items(self) -> None:
-        titles = todo_titles(TODO.read_text(encoding="utf-8"))
         named_total = 0
-        for doc, links in self.links.items():
-            named = [label for label, target in links if target == "TODO.md" and label != "TODO.md" and not label.startswith("`")]
-            named_total += len(named)
-            for label in named:
-                with self.subTest(doc=doc, label=label):
-                    self.assertIn(label, titles, f"{doc} names a TODO.md item that does not exist (by exact title)")
+        for backlog in (TODO, TODO_DONE):
+            titles = todo_titles(backlog.read_text(encoding="utf-8"))
+            for doc, links in self.links.items():
+                named = [label for label, target in links if Path(target).name == backlog.name and Path(label).name != backlog.name and not label.startswith("`")]
+                named_total += len(named)
+                for label in named:
+                    with self.subTest(doc=doc, label=label):
+                        self.assertIn(label, titles, f"{doc} names a {backlog.name} item that does not exist (by exact title)")
         self.assertGreater(named_total, 0)
 
 
