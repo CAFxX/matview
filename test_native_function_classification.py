@@ -1859,8 +1859,8 @@ class MysqlTests(unittest.TestCase):
                 # A failing maintenance statement restores it too.
                 wc.execute("SET time_zone = '+05:00'")
                 wc.execute("DROP TABLE __matview_store_ok_mv0")
-                with self.assertRaises(Exception):
-                    wc.execute("UPDATE ev SET g = 1")
+                with self.assertRaises(Exception):  # a change of a column the view reads: its body runs
+                    wc.execute("UPDATE ev SET ts = ts + INTERVAL 1 SECOND")
                 wc.execute("SELECT @@SESSION.time_zone")
                 self.assertEqual(wc.fetchone()[0], "+05:00")
             finally:
