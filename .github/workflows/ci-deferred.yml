@@ -26,6 +26,10 @@ name: CI — Deferred Compatibility Sweep
 #   the engine server and four test processes share 4 vCPUs. Emulated
 #   (transpiled) batches still run in every job: unlike the gate's live jobs
 #   this workflow does not skip them.
+# - Runners: the sweep gates nothing, so the max-parallel bounds of its matrix
+#   jobs add up to at most 6 runners (pull requests share the account's ~20).
+#   Every job still runs; the sweep takes longer (the weekly fuzz campaign, one
+#   job at a time, about 8 h).
 # - Timeouts: 30 min for sweep jobs, 20 min for a scale-3 fuzz shard, 10 min
 #   for the bookkeeping jobs.
 #
@@ -116,6 +120,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         python-version: ["3.13", "3.14"]
@@ -156,6 +161,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         target: [sqlite3mc, sqlean, pg16, pg17, percona-pg18, mysql2610, mariadb114, mariadb131, percona84, percona97]
@@ -326,6 +332,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         target: [pg18, mysql97]
@@ -448,6 +455,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -601,6 +609,7 @@ jobs:
       # SEED_SHARDS equal to the length of the shard list below.
       SEED_SHARDS: "11"
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         target: [sqlite, apsw, pg17, pg18, mysql84, mariadb114]
