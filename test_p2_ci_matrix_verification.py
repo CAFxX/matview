@@ -3120,6 +3120,13 @@ class TestGateCommands(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gc.gate_command(wf, "j", "modules")
 
+    def test_refuses_a_command_holding_a_workflow_expression(self) -> None:
+        # Only Actions expands ${{ }}: handed to a shell it is "bad substitution" and no test runs.
+        wf = {"jobs": {"j": {"steps": [{"name": "Run the modules", "if": "matrix.part == 'modules'",
+                                       "run": "if [ \"${{ matrix.v }}\" = '1' ]; then :; fi"}]}}}
+        with self.assertRaisesRegex(ValueError, "workflow expression"):
+            self.gc.gate_command(wf, "j", "modules")
+
     def test_every_newest_engine_row_maps_to_a_gate_job_of_the_same_product(self) -> None:
         job = self.deferred["jobs"]["newest-engine-modules"]
         rows = job["strategy"]["matrix"]["include"]
@@ -3131,6 +3138,12 @@ class TestGateCommands(unittest.TestCase):
                 self.assertTrue(str(row["image"]).startswith(row["expected-product"] + ":"))
                 command = self.gc.gate_command(self.ci, row["gate-job"], "modules")
                 self.assertIn("scripts/ci_parallel.py", command)
+                # The extracted script sees only the deferred step's environment, not the gate step's.
+                gate_env = {key for step in self.ci["jobs"][row["gate-job"]]["steps"]
+                            if step.get("run") == command for key in step["env"]}
+                run = next(s for s in self.deferred["jobs"]["newest-engine-modules"]["steps"]
+                           if "gate_commands.py" in str(s.get("run", "")))
+                self.assertLessEqual(gate_env, set(run["env"]))
                 for module in ("test_native_bulk_statements.py", "test_concurrent_backfill.py", "test_binding.py"):
                     self.assertIn(module, command)
 

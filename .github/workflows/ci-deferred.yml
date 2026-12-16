@@ -542,6 +542,7 @@ jobs:
           MATVIEW_FUZZ_TARGET: ${{ matrix.name }}
           MATVIEW_EMULATED_BACKENDS: skip
           GATE_JOB: ${{ matrix.gate-job }}
+          GATE_ENGINE_VERSION: ${{ matrix.expected-version }}
         run: |
           gate_command=$(python3 scripts/gate_commands.py "$GATE_JOB" modules)
           bash -ec "$gate_command"
