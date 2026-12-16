@@ -2884,7 +2884,38 @@ class MaterializedViewManager:
                 ],
             )
         self._refuse_unresolvable_qualified_sources(plan)
+        self._refuse_without_temporary_tables(plan)
         return plan
+
+    def _refuse_without_temporary_tables(self, plan: MaterializedViewPlan) -> None:
+        """The triggers of ``plan`` create temporary tables (the MariaDB fresh refresh) with the
+        privileges of their definer, the account registering them: refuse the view now, while
+        the account cannot create one in this database, instead of failing the first write.
+
+        A trigger another account fires runs with no role of its definer, so the probe runs with
+        none (the definer's own session would keep its active role)."""
+        if not plan.trigger_temporary_tables or self._emulated_server:
+            return
+        probe = f"`__matview_probe_{uuid.uuid4().hex}`"  # no table of the session has this name
+        with self._cursor() as cur:
+            cur.execute("SELECT CURRENT_ROLE(), CURRENT_USER(), DATABASE()")
+            role, account, database = cur.fetchone()
+            if role is not None:
+                cur.execute("SET ROLE NONE")
+            try:
+                cur.execute(f"CREATE TEMPORARY TABLE {probe} (a INT)")
+                cur.execute(f"DROP TEMPORARY TABLE {probe}")
+            except Exception as exc:  # the driver's error class: any failure means the triggers would fail too
+                user, _, host = str(account).rpartition("@")
+                raise UnsupportedMaterializedViewError(
+                    f"View '{plan.view_name}' is refreshed through a temporary table its triggers create "
+                    f"at every write, and this account cannot create one in a trigger ({exc}). Run: "
+                    f"GRANT CREATE TEMPORARY TABLES ON `{database}`.* TO '{user}'@'{host}' (to the account "
+                    f"itself: a privilege held through a role does not apply inside a trigger)."
+                ) from exc
+            finally:
+                if role is not None:
+                    cur.execute("SET ROLE `" + str(role).replace("`", "``") + "`")
 
     def _classify_native_functions(
         self,
@@ -3489,6 +3520,7 @@ class MaterializedViewManager:
             user_indexes=p0.user_indexes,
             sub_plans=sub_plans,
             strategy_diagnostics=[d for sp in sub_plans for d in sp.strategy_diagnostics],
+            trigger_temporary_tables=[t for sp in sub_plans for t in sp.trigger_temporary_tables],
         )
 
     @_manager_owned_operation("sync_views")

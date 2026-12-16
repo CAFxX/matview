@@ -6238,14 +6238,23 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         for tr_n in p5.trigger_names:
             self.assertLessEqual(len(tr_n), 62, f"Trigger name too long: {tr_n}")
 
-        # Corpus 6: a NULL left side never reaches MariaDB's NOT IN (SELECT ...)
-        # in trigger SQL (the view is refused there); MySQL runs the view's own predicate.
+        # Corpus 6: a NULL left side never reaches MariaDB's NOT IN (SELECT ...) in trigger SQL
+        # it reuses (the view is refused on 10.11); 11.8 refreshes the original query afresh;
+        # MySQL runs the view's own predicate.
         c6 = corpus["corpus_06_mariadb_not_in_subquery_empty_transition_with_null_lhs"]
         with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS"):
             generate_materialized_view(
-                c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-11.8"),
+                c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-10.11"),
                 ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
             )
+        fresh6 = generate_materialized_view(
+            c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-11.8"),
+            ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
+        )
+        self.assertTrue(fresh6.trigger_temporary_tables)
+        for tr_ddl in fresh6.trigger_ddls:
+            self.assertIn("CREATE TEMPORARY TABLE", tr_ddl.upper())
+            self.assertNotIn("CASE WHEN (PARENT_ID) IS NULL", tr_ddl.upper())
         p6 = generate_materialized_view(
             c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version("mysql-8.4"),
             ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,

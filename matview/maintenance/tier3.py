@@ -15,7 +15,7 @@ from ..engines import (
     UnsupportedMaterializedViewError,
     _sqlglot_dialect,
 )
-from ..name_binding import pg_dollar_quote
+from ..name_binding import guard_mariadb_scratch_table, pg_dollar_quote
 from ..native_functions import query_has_unmodelled_call
 from ..logical_ir import (
     IncrementalBackfillSpec,
@@ -243,7 +243,13 @@ class Tier3Mixin(MixinHost):
             self._build_readonly_view_and_triggers(view_name, mv_table, user_columns)
         )
 
-        raw_query = self._rewrite_sqlite_total_in_sql(self.view.raw_select_sql.strip().rstrip(";"))
+        # MariaDB: a subquery predicate the server would answer from the refresh's earlier
+        # execution is refreshed by the original query prepared afresh (below), which needs
+        # no NULL guard either.
+        fresh = self.dialect == Dialect.MYSQL and self._mariadb_fresh_refresh()
+        raw_query = self._rewrite_sqlite_total_in_sql(
+            self.view.raw_select_sql.strip().rstrip(";"), guard_in_subqueries=not fresh
+        )
         raw_query = self._mysql_inject_big_result_if_needed(raw_query)
         q_user_columns = [self._q(c) for c in user_columns]
         cols_csv = ", ".join(q_user_columns)
@@ -281,6 +287,24 @@ class Tier3Mixin(MixinHost):
             f"DELETE FROM {mv_table};",
             f"INSERT INTO {mv_table} ({cols_csv})\n    {refresh_query};",
         ]
+        temporary_tables: List[str] = []
+        if fresh:
+            # MariaDB keeps a trigger statement parsed once, and with it state of the subquery
+            # predicates from its earlier executions. Reading the query into a temporary table
+            # created afresh at every firing changes the definition of a table the statement
+            # uses, so the server prepares it again (MDEV-5816, 11.2+) and evaluates the
+            # original query as a later read of the live view does. The DELETE stays first: its
+            # row locks on the store order concurrent refreshes as before.
+            q_fresh = self._bounded_ident(f"{self.object_prefix or '__matview_'}fresh_", self.logical_view_name)
+            refresh_stmts = [
+                f"DELETE FROM {mv_table};",
+                *guard_mariadb_scratch_table(q_fresh, (
+                    f"CREATE TEMPORARY TABLE {q_fresh} LIKE {mv_table};",
+                    f"INSERT INTO {q_fresh} ({cols_csv})\n    {refresh_query};",
+                    f"INSERT INTO {mv_table} ({cols_csv}) SELECT {cols_csv} FROM {q_fresh};",
+                )),
+            ]
+            temporary_tables.append(q_fresh)
 
         trigger_ddls: List[str] = []
         trig_names: List[str] = []
@@ -352,5 +376,6 @@ class Tier3Mixin(MixinHost):
             db_view_name=self.db_view_name,
             index_names=index_names,
             user_indexes=list(self.user_indexes),
+            trigger_temporary_tables=temporary_tables,
         )
 
