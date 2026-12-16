@@ -7424,17 +7424,22 @@ class DialectBaseMixin(MixinHost):
         # Stack of (cast_paren_depth, in_type_region) so type names inside
         # CAST(... AS <type>) are never rewritten as table columns.
         cast_stack: List[List[Any]] = []
+        subquery_depth: Optional[int] = None  # paren depth of the outermost subquery being passed through
         while i < n:
             tk = toks[i]
             if tk.token_type == SQLGlotTokenType.L_PAREN:
                 paren_depth += 1
                 if i > 0 and toks[i - 1].text.upper() == "CAST":
                     cast_stack.append([paren_depth, False])
+                if subquery_depth is None and i + 1 < n and toks[i + 1].token_type == SQLGlotTokenType.SELECT:
+                    subquery_depth = paren_depth
                 i += 1
                 continue
             if tk.token_type == SQLGlotTokenType.R_PAREN:
                 if cast_stack and cast_stack[-1][0] == paren_depth:
                     cast_stack.pop()
+                if subquery_depth == paren_depth:
+                    subquery_depth = None
                 if paren_depth > 0:
                     paren_depth -= 1
                 i += 1
@@ -7536,8 +7541,10 @@ class DialectBaseMixin(MixinHost):
                 )
                 if not is_after_dot and not is_before_dot and not is_fn_call:
                     w_low = tk.text.lower()
-                    if w_low in col_names_lower:
-                        actual_c = col_names_lower[w_low]
+                    # SQLite's rowid is a column of the maintained source although no schema lists it; inside
+                    # a subquery the name belongs to the subquery's own table.
+                    if w_low in col_names_lower or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):
+                        actual_c = col_names_lower[w_low] if w_low in col_names_lower else w_low
                         q_actual = (
                             '"' + actual_c.replace('"', '""') + '"'
                             if self.dialect == Dialect.POSTGRES and actual_c != actual_c.strip()
@@ -7611,6 +7618,13 @@ class DialectBaseMixin(MixinHost):
             return False
         ts = self.primary_schema
         return ts is None or all(c.lower() != low for c in ts.columns)
+
+    def _named_implicit_rowids(self) -> Tuple[str, ...]:
+        """The SQLite implicit rowid names (`rowid`, `_rowid_`, `oid`) the view spells as a column."""
+        if self.dialect != Dialect.SQLITE:
+            return ()
+        root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        return tuple(sorted({c.name.lower() for c in root.find_all(sqlglot_exp.Column)} & {"rowid", "_rowid_", "oid"}))
 
     def _quote_pk_range_col(self, col_name: str) -> str:
         if self._is_implicit_sqlite_rowid(col_name):
