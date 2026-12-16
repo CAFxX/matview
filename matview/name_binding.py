@@ -680,21 +680,25 @@ def _mariadb_signal_if_temporary(table: str, message: str, unless: str = "") -> 
 def guard_mariadb_scratch_table(table: str, statements: Sequence[str]) -> List[str]:
     """``statements``, which fill and drop the TEMPORARY ``table`` they create first,
     made safe for the names of the writer's session: a table of that name is dropped
-    only when an earlier run that failed half way left it (a session variable, set to
-    the database, says so); any other one is the user's and fails the write."""
+    only when an earlier run that failed half way left it (a session variable, listing
+    the databases with such a leftover, says so); any other one is the user's and fails
+    the write. The list is needed because one session writes several databases, whose
+    triggers share the variable while the leftovers are per database: a run adds and
+    removes its own database only (in hex, which holds no comma)."""
     name = _mysql_quote(table)
     owned = f"@{name}"
+    database = "HEX(DATABASE())"
     create, *use = statements
     return [
         _mariadb_signal_if_temporary(
-            table, f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT ({owned} <=> DATABASE()) AND "
+            table, f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT COALESCE(FIND_IN_SET({database}, {owned}), 0) AND "
         ),
         f"DROP TEMPORARY TABLE IF EXISTS {name};",
         create,
-        f"SET {owned} = DATABASE();",
+        f"SET {owned} = IF(FIND_IN_SET({database}, {owned}), {owned}, CONCAT_WS(',', {owned}, {database}));",
         *use,
         f"DROP TEMPORARY TABLE {name};",
-        f"SET {owned} = NULL;",
+        f"SET {owned} = NULLIF(TRIM(BOTH ',' FROM REPLACE(CONCAT(',', {owned}, ','), CONCAT(',', {database}, ','), ',')), '');",
     ]
 
 

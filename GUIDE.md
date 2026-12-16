@@ -690,8 +690,11 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   that registers the view needs `CREATE TEMPORARY TABLES` on its database,
   granted to the account itself (its triggers run with that account's
   privileges and no role): registration refuses without it. A `TEMPORARY` table
-  of your own under the refresh's name (`__matview_fresh_<view>`) is never
-  dropped: the write fails and names it. Cost: a temporary table created, filled and dropped per changed row on top
+  of your own under the refresh's name (`__matview_fresh_<view>`) is not
+  dropped: the write fails and names it. The name is reserved, though: a refresh
+  that fails half way leaves its own table under it, and once a session has had
+  such a failure, a table it then makes under that name in that database can be
+  dropped by the next write. Cost: a temporary table created, filled and dropped per changed row on top
   of the full refresh, which copies the result twice: measured on 12.3, a
   write's statement takes 5 to 13% longer (1.8 ms instead of 1.7 with 10 rows,
   2.6 instead of 2.4 with 1,000 and 7.8 instead of 7.1 with 10,000, a tenth of
