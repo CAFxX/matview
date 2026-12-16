@@ -667,17 +667,26 @@ def step_test_file(step: Step) -> Optional[str]:
 _TEST_FILE_RE = re.compile(r"(?:python3?|pytest)\b[^\n]*?(?<![\w./-])((?:[\w.-]+/)*test_\w+\.py)\b")
 
 
+def _ci_parallel_line(run: str) -> Optional[Tuple[List[str], int]]:
+    """The logical lines of a step and the index of its one ``scripts/ci_parallel.py`` command."""
+    lines = run.replace("\\\n", " ").split("\n")
+    at = [i for i, line in enumerate(lines) if "scripts/ci_parallel.py" in line and not line.lstrip().startswith("#")]
+    return (lines, at[0]) if len(at) == 1 else None
+
+
 def parse_ci_parallel(run: str) -> Optional[Tuple[List[str], List[Tuple[str, str]]]]:
-    """Split a ``scripts/ci_parallel.py`` step into (other words, [(flag, command)]).
+    """Split a step's ``scripts/ci_parallel.py`` command into (other words, [(flag, command)]).
 
     ``flag`` is ``--task`` or ``--serial``; every other word (the script, ``--jobs``,
     ...) is kept, in order, in the first element. Returns None for any other step.
-    The step is read the way bash reads it (line continuations, quotes, comments).
+    The command is read the way bash reads it (line continuations, quotes, comments).
     """
-    if "scripts/ci_parallel.py" not in run:
+    found = _ci_parallel_line(run)
+    if found is None:
         return None
+    lines, at = found
     try:
-        words = shlex.split(run.replace("\\\n", " "), comments=True)
+        words = shlex.split(lines[at], comments=True)
     except ValueError:
         return None
     rest: List[str] = []
@@ -705,16 +714,20 @@ def step_test_files(step: Step) -> List[str]:
 def filter_ci_parallel(run: str, keep: Callable[[str], bool]) -> Optional[str]:
     """Rebuild a ci_parallel step with only the tasks whose command satisfies ``keep``.
 
+    Only the runner's command is rewritten; the script's other lines stay as they are.
+
     Returns None when no task remains. Tasks without a test file are always kept
     by the caller's ``keep``; the runner's own options are preserved.
     """
-    parsed = parse_ci_parallel(run)
-    assert parsed is not None
+    parsed, found = parse_ci_parallel(run), _ci_parallel_line(run)
+    assert parsed is not None and found is not None
     rest, tasks = parsed
     kept = [(f, c) for f, c in tasks if keep(c)]
     if not kept:
         return None
-    return shlex.join(rest + [w for f, c in kept for w in (f, c)])
+    lines, at = found
+    lines[at] = shlex.join(rest + [w for f, c in kept for w in (f, c)])
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
