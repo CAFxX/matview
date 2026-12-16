@@ -62,6 +62,7 @@ UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
 SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
 DEPENDENCY_MISMATCH_FULL_REFRESH = "DEPENDENCY_MISMATCH_FULL_REFRESH"
 MARIADB_FRESH_FULL_REFRESH = "MARIADB_FRESH_FULL_REFRESH"
+VALUES_FUNCTION_FULL_REFRESH = "VALUES_FUNCTION_FULL_REFRESH"
 # The incremental alternative the SET_RETURNING_FULL_REFRESH remedy names; the tests register it.
 SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
@@ -547,6 +548,27 @@ class ExactAggregateRoutingMixin(MixinHost):
             for call in aggregate_calls(node, self._native_aggregate_names(), sg_d)
         )
 
+    def _mysql_values_calls(self) -> List[str]:
+        """MySQL ``VALUES(col)`` (MariaDB also ``VALUE(col)``) calls in the view.
+
+        Outside ``INSERT ... ON DUPLICATE KEY UPDATE`` they yield NULL, but an
+        incremental trigger that substitutes ``NEW.col`` into one fails every
+        write with error 1054.
+        """
+        if self.dialect != Dialect.MYSQL:
+            return []
+        root = self._exact_routing_select_ast()
+        if root is None:
+            return []
+        names = {"VALUES", "VALUE"} if self.subdialect == EngineSubdialect.MARIADB else {"VALUES"}
+        return [
+            node.sql(dialect="mysql")
+            for node in root.find_all(sqlglot_exp.Anonymous)
+            # ``db.values(x)`` is a stored function.
+            if str(node.name).upper() in names
+            and not (isinstance(node.parent, sqlglot_exp.Dot) and node.parent.expression is node)
+        ]
+
     # -------------------------------------------------------------- routing
     def _exact_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
         """The full-refresh fallback this view needs for an exact result, if any."""
@@ -618,6 +640,19 @@ class ExactAggregateRoutingMixin(MixinHost):
                 "elements incrementally, keep one row per element in a table of its own and "
                 f"aggregate over a join with it ({SET_RETURNING_REMEDY_SQL}).",
                 tuple(set_returning),
+            )
+        values_calls = self._mysql_values_calls()
+        if values_calls:
+            return ExactRoutingFallback(
+                VALUES_FUNCTION_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                f"{', '.join(values_calls)} is only meaningful inside INSERT ... ON DUPLICATE KEY "
+                f"UPDATE, and an incremental trigger that evaluates it for a changed row fails every "
+                f"write (error 1054); only re-running the original query is exact.",
+                FULL_REFRESH_COST,
+                "no change is needed for an exact result; to enable incremental maintenance, write "
+                "NULL (what the live view yields) in place of each such call outside GROUP BY.",
+                tuple(values_calls),
             )
         if self.view.has_cte or self.view.has_compound_set_op:
             return None  # these shapes are full-refresh already
