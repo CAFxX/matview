@@ -7,7 +7,8 @@ where each kind of documentation lives is in [Documentation rules](#documentatio
 Read [AGENTS.md](AGENTS.md) first: tests are designed from the documented
 contract, native runs are distinguished from transpiled ones, every claim in
 documentation must be backed by an exercised test, and the Git/PR workflow is
-specified there. [TODO.md](TODO.md) is the prioritized backlog.
+specified there. [TODO.md](TODO.md) is the prioritized backlog of open work; completed
+work is in [TODO-DONE.md](TODO-DONE.md).
 
 ## Running tests
 
@@ -185,7 +186,7 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   `classify` plus either `docs-only` or every matrix job to have succeeded, and
   is the only required check; a `BLOCKED` merge state while it is pending is not
   a failure. A pull request that changes only whitelisted documentation files
-  (for example `TODO.md`, `AGENTS.md`, `CONTRIBUTING.md`, anything under
+  (for example `TODO.md`, `TODO-DONE.md`, `AGENTS.md`, `CONTRIBUTING.md`, anything under
   `docs/`) skips the matrix, so on such a pull request the executable examples
   of `CONTRIBUTING.md` and `docs/internal-api.md` are not run
   (open: [Run the Executable Documentation in Docs-Only PRs](TODO.md));
@@ -268,8 +269,8 @@ blocks follow this convention:
   expected standard output.
 
 The test also checks internal anchors, relative file links (and their anchors
-within these documents), that every link to `TODO.md` names an existing
-item by its exact title, and that the CI matrix tables in `GUIDE.md` match the
+within these documents), that every link to `TODO.md` or `TODO-DONE.md`
+names an existing item of that file by its exact title, and that the CI matrix tables in `GUIDE.md` match the
 workflows (`python3 test_readme_examples.py --print-matrix` regenerates them).
 The DML and trigger interaction matrix in `GUIDE.md` is generated and checked
 by `test_native_dml_interactions.py`.

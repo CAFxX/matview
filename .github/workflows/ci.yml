@@ -219,7 +219,7 @@ jobs:
             // test_native_dml_interactions.py.
             const documentationPaths = [
               /^AGENTS\.md$/i,
-              /^TODO\.md$/i,
+              /^TODO(?:-DONE)?\.md$/i,
               /^CHANGELOG(?:\.(?:md|mdx|rst|txt))?$/i,
               /^CONTRIBUTING(?:\.(?:md|mdx|rst|txt))?$/i,
               /^CODE_OF_CONDUCT\.md$/i,

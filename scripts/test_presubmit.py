@@ -476,7 +476,7 @@ class DocsParityTests(unittest.TestCase):
     def test_hand_labelled_js_semantics(self) -> None:
         """Expectations written from ECMAScript semantics (no node needed)."""
         expect = {
-            "README.md": False, "readme.MD": False, "TODO.md": True, "todo.MD": True, "TODO.md\n": False, "docs/a\rb.md": False,
+            "README.md": False, "readme.MD": False, "TODO.md": True, "TODO-DONE.md": True, "TODO-OLD.md": False, "todo.MD": True, "TODO.md\n": False, "docs/a\rb.md": False,
             "docs/a b.md": False, "docs/a\u0085b.md": True, "ſECURITY.md": False,
             "sub/README.md": False, ".github/workflows/README.md": True, ".github/workflows/ci.yml": False,
             "docs/a.jpgg": False, "LICENSE.py": False,
