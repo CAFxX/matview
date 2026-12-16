@@ -2613,3 +2613,90 @@ class TestPgNumericUnderscoreLiterals(unittest.TestCase):
             )
         finally:
             pg.close()
+
+
+class TestPgCustomObjectPrefix(unittest.TestCase):
+    """PostgreSQL custom object_prefix with uppercase letters (e.g. Mv_, MV$x_) must work end-to-end."""
+
+    def test_offline_pg_object_prefix_folds_uppercase_while_sqlite_preserves_case(self) -> None:
+        from matview.engines import normalize_object_prefix
+
+        pg_schema = parse_table_schema(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT);",
+            dialect=Dialect.POSTGRES,
+        )
+        for prefix, expected in (("Mv_", "mv_"), ("MV$x_", "mv$x_"), ("Äb_", "Äb_")):
+            with self.subTest(dialect="postgres", prefix=prefix):
+                plan = generate_materialized_view(
+                    pg_schema,
+                    "CREATE VIEW v_sum AS SELECT g, COUNT(*) AS n FROM t GROUP BY g;",
+                    dialect=Dialect.POSTGRES,
+                    object_prefix=prefix,
+                )
+                self.assertEqual(plan.object_prefix, expected)
+                self.assertTrue(plan.backing_table_name.startswith(expected), plan.backing_table_name)
+
+        # Invalid unquoted identifier prefixes (leading digit, whitespace, quotes, operators) -> ValueError.
+        for bad_prefix in ("1mv_", "mv x_", 'mv"x_', "mv-x_"):
+            with self.subTest(bad_prefix=bad_prefix):
+                with self.assertRaises(ValueError):
+                    generate_materialized_view(
+                        pg_schema,
+                        "CREATE VIEW v_sum AS SELECT g, COUNT(*) AS n FROM t GROUP BY g;",
+                        dialect=Dialect.POSTGRES,
+                        object_prefix=bad_prefix,
+                    )
+
+        sq_schema = parse_table_schema(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);",
+            dialect=Dialect.SQLITE,
+        )
+        sq_plan = generate_materialized_view(
+            sq_schema,
+            "CREATE VIEW v_sum AS SELECT g, COUNT(*) AS n FROM t GROUP BY g;",
+            dialect=Dialect.SQLITE,
+            object_prefix="Mv_",
+        )
+        self.assertEqual(sq_plan.object_prefix, "Mv_")
+        # The PostgreSQL identifier rule does not apply to other engines.
+        for dialect in (Dialect.SQLITE, Dialect.MYSQL):
+            for prefix in ("1mv_", "mv x_"):
+                try:
+                    used = normalize_object_prefix(prefix, dialect)
+                except ValueError as exc:
+                    self.fail(f"{dialect.value} refused {prefix!r}: {exc}")
+                self.assertEqual(used, prefix)
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    def test_native_pg_uppercase_object_prefix_lifecycle(self) -> None:
+        pg = _Pg()
+        try:
+            conn = pg.connect(path="mv_env, public")
+            schema = "mv_env"
+            _run(conn, f"CREATE TABLE {schema}.tp (id INT PRIMARY KEY, g INT, v INT)")
+            _run(conn, f"INSERT INTO {schema}.tp VALUES (1, 1, 10), (2, 2, 20)")
+            conn.commit()
+            for prefix in ("Mv_", "MV$x_", "Äb_"):
+                with self.subTest(prefix=prefix):
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES, object_prefix=prefix)
+                    body = f"SELECT g, COUNT(*) AS n FROM {schema}.tp GROUP BY g"
+                    mgr.register_view(f"CREATE VIEW v_pfx AS {body};")
+                    conn.commit()
+                    self.assertEqual(
+                        _bag(_run(conn, f"SELECT * FROM {schema}.v_pfx")),
+                        _bag(_run(conn, body)),
+                    )
+                    _run(conn, f"INSERT INTO {schema}.tp VALUES (3, 1, 30)")
+                    conn.commit()
+                    self.assertEqual(
+                        _bag(_run(conn, f"SELECT * FROM {schema}.v_pfx")),
+                        _bag(_run(conn, body)),
+                    )
+                    conn.commit()
+                    self.assertEqual(mgr.check_schema_drift()["v_pfx"], "ok")
+                    mgr.drop_view("v_pfx")
+                    conn.commit()
+                    _run(conn, f"DELETE FROM {schema}.tp WHERE id = 3")
+                    conn.commit()
+        finally:
+            pg.close()

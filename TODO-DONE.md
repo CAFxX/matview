@@ -87,6 +87,7 @@ Completed items moved out of [TODO.md](TODO.md), under the headings they had the
 - [x] **P0: algebraic strategies missed subqueries** in `UNION ALL` arm select items, `JOIN .. ON` and the `HAVING` of join aggregates (writes to the subquery's tables went unseen): those shapes use another strategy.
 - [x] **Group-scoped delta failed registration with a raw `no such column: col_1`** for an unaliased expression: its source query now names it.
 - [x] **PostgreSQL `1_000` numeric literals** (PR 438): underscore-separated decimal, exponent and octal literals are refused with the underscore-free form as the remedy; `0x1_F` and `0b10_10` stay accepted (`TestPgNumericUnderscoreLiterals`).
+- [x] **PostgreSQL custom `object_prefix` with upper-case or non-ASCII letters** (PR 439): the prefix is folded as the server folds unquoted names (ASCII only), and a prefix that cannot be an unquoted PostgreSQL identifier is refused (`TestPgCustomObjectPrefix`).
 
 ### P1
 

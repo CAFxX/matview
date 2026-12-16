@@ -14,6 +14,35 @@ from typing import Any, Optional, Sequence, Tuple, Union
 from packaging.version import InvalidVersion, Version
 
 DEFAULT_OBJECT_PREFIX = "__matview_"
+_PG_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def pg_ascii_fold(name: str) -> str:
+    """Fold ASCII uppercase letters to lowercase, matching PostgreSQL's unquoted
+    identifier folding (which leaves non-ASCII uppercase letters such as ``Ä``
+    unchanged)."""
+    return name.translate(_PG_ASCII_LOWER)
+
+
+def normalize_object_prefix(object_prefix: str, dialect: "Dialect") -> str:
+    """``object_prefix`` as matview uses it on ``dialect``.
+
+    PostgreSQL only: generated names are unquoted, so a prefix that cannot start
+    an unquoted identifier (``'1mv_'``, ``'mv x_'``) is refused, and ASCII
+    uppercase letters are folded as the server folds them, so that DDL and
+    catalog lookups name the same relations. Other engines use it unchanged.
+    """
+    if dialect != Dialect.POSTGRES or not object_prefix:
+        return object_prefix
+    head, tail = object_prefix[0], object_prefix[1:]
+    if not (head == "_" or head.isalpha() or not head.isascii()) or not all(
+        ch in "_$" or ch.isalnum() or not ch.isascii() for ch in tail
+    ):
+        raise ValueError(
+            f"Invalid object_prefix {object_prefix!r}: PostgreSQL needs a letter or '_' first, "
+            f"then letters, digits, '_' or '$' (for example '__matview_' or 'mv_')."
+        )
+    return pg_ascii_fold(object_prefix)
 
 
 class Dialect(str, Enum):
