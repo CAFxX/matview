@@ -61,6 +61,7 @@ GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
 SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
 DEPENDENCY_MISMATCH_FULL_REFRESH = "DEPENDENCY_MISMATCH_FULL_REFRESH"
+UNPINNED_ROWID_FULL_REFRESH = "UNPINNED_ROWID_FULL_REFRESH"
 # The incremental alternative the SET_RETURNING_FULL_REFRESH remedy names; the tests register it.
 SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
@@ -541,6 +542,28 @@ class ExactAggregateRoutingMixin(MixinHost):
         )
 
     # -------------------------------------------------------------- routing
+    def _unpinned_rowid_tables(self) -> Tuple[str, ...]:
+        """The tables of a view reading implicit rowid values whose rowid is not an INTEGER PRIMARY KEY."""
+        names = self._named_implicit_rowids()
+        if not names:
+            return ()
+        root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        # A query's ORDER BY reads only the order of the numbers, which VACUUM keeps.
+        if all(
+            isinstance(order := c.find_ancestor(sqlglot_exp.Order), sqlglot_exp.Order)
+            and isinstance(order.parent, sqlglot_exp.Select)
+            for c in root.find_all(sqlglot_exp.Column)
+            if c.name.lower() in names
+        ):
+            return ()
+        schemas = [self._schemas_lower.get(t.name.lower()) for t in root.find_all(sqlglot_exp.Table)]
+        unpinned = {
+            ts.name
+            for ts in schemas
+            if ts is not None and not ts.without_rowid and not any(c.is_rowid_alias for c in ts.columns.values())
+        }
+        return tuple(sorted(unpinned))
+
     def _exact_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
         """The full-refresh fallback this view needs for an exact result, if any."""
         if self.view.dependency_mismatch:
@@ -598,6 +621,19 @@ class ExactAggregateRoutingMixin(MixinHost):
                 "elements incrementally, keep one row per element in a table of its own and "
                 f"aggregate over a join with it ({SET_RETURNING_REMEDY_SQL}).",
                 tuple(set_returning),
+            )
+        unpinned = self._unpinned_rowid_tables()
+        if unpinned:
+            return ExactRoutingFallback(
+                UNPINNED_ROWID_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                f"the view names SQLite's implicit rowid and {', '.join(unpinned)} has no INTEGER PRIMARY KEY, so "
+                "VACUUM may renumber its rows without firing a trigger; rows added or removed incrementally "
+                "would then no longer match, while the next full refresh reads the new numbers.",
+                FULL_REFRESH_COST,
+                "declare an INTEGER PRIMARY KEY column (it is the rowid, and VACUUM keeps it) to enable "
+                "incremental maintenance.",
+                unpinned,
             )
         if self.view.has_cte or self.view.has_compound_set_op:
             return None  # these shapes are full-refresh already

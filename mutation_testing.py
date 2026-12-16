@@ -2886,6 +2886,27 @@ MUTANTS = (
             "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
         ),
     ),
+    Mutant(
+        name="sqlite-implicit-rowid-not-bound-to-the-row-written",
+        source_path="matview/dialects/base.py",
+        original=" or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):",
+        replacement=":",
+        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
+    ),
+    Mutant(
+        name="sqlite-rowid-only-update-not-maintained",
+        source_path="matview/dialects/emitters.py",
+        original="for key_col in [*(update_key_columns or ()), *named_rowids]:",
+        replacement="for key_col in update_key_columns or ():",
+        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
+    ),
+    Mutant(
+        name="sqlite-unpinned-rowid-maintained-incrementally",
+        source_path="matview/planner_exact_routing.py",
+        original="        unpinned = self._unpinned_rowid_tables()\n",
+        replacement="        unpinned = ()\n",
+        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_vacuum_renumbering_is_healed_by_the_next_write",
+    ),
 )
 
 

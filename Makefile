@@ -84,6 +84,7 @@ REGRESSION_TESTS = \
 	test_mysql_storage_and_session_dependence.py \
 	test_mysql_refusal_rules.py \
 	test_sqlite_table_shapes.py \
+	test_sqlite_implicit_rowid.py \
 	test_sqlite_distinct_filtered_aggregates.py \
 	test_float_refresh_fail_closed.py
 

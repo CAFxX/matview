@@ -851,7 +851,9 @@ class DialectEmitMixin(MixinHost):
         # by the dialect's unchanged-column guard (SQLite and MySQL/MariaDB).
         implicit_rowid_aliases: List[str] = []
         seen_ref_cols = {c.lower() for c in ref_cols}
-        for key_col in update_key_columns or ():
+        # A view that names the implicit rowid reads it, so an UPDATE of the rowid alone must maintain it too.
+        named_rowids = () if t_schema and t_schema.without_rowid else self._named_implicit_rowids()
+        for key_col in [*(update_key_columns or ()), *named_rowids]:
             k_low = key_col.lower()
             if k_low not in seen_ref_cols:
                 if (
