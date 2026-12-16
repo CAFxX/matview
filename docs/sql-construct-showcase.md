@@ -12,6 +12,12 @@ object (and for a trigger its timing, event, table and level), and the block
 holds its complete SQL. A page can be long; the views, strategies and
 diagnostics stay visible and the SQL stays folded until you open it.
 
+Most views are written once for every engine. The event-counting examples (one view
+per second, minute, hour and day over a `page_views` table) are not: the expression
+that gives the start of an interval depends on the engine's date types and functions,
+so their pages show one view per engine, with short notes on why and on what the
+views cost.
+
 Everything under **Selected strategy**, **Registration diagnostics** and
 **Generated objects** is real output of
 `matview.generate_materialized_view(..., dialect=..., engine_version=...)` for
@@ -62,6 +68,10 @@ Selected strategy per engine:
 | [11. Partitioned window functions](sql-showcase/11-team_scores.md) | `group_scoped_delta` | `group_scoped_delta` | `group_scoped_delta` | `group_scoped_delta` |
 | [12. Global window function: full refresh](sql-showcase/12-event_sequence.md) | `atomic_query_sync` | `atomic_query_sync` | `atomic_query_sync` | `atomic_query_sync` |
 | [13. LEFT JOIN without aggregation: full refresh](sql-showcase/13-customer_order_rows.md) | `atomic_query_sync` | `atomic_query_sync` | `atomic_query_sync` | `atomic_query_sync` |
+| [14. Event counting per second](sql-showcase/14-views_per_second.md) | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` |
+| [15. Event counting per minute](sql-showcase/15-views_per_minute.md) | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` |
+| [16. Event counting per hour](sql-showcase/16-views_per_hour.md) | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` |
+| [17. Event counting per day](sql-showcase/17-views_per_day.md) | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` | `algebraic_delta` |
 
 ## Registration bookkeeping
 
