@@ -2791,6 +2791,9 @@ class TranspiledConnectionAdapter:
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
             ).fetchone()
             return [(found[0] if found else None,)], 1
+        if self.dialect == Dialect.MYSQL and s_up.startswith(("SELECT @@SESSION.TIME_ZONE", "SET SESSION TIME_ZONE")):
+            # One emulated session without time zones.
+            return [("SYSTEM",)], 1
         if self.dialect == Dialect.MYSQL and s_up.startswith("SELECT GET_LOCK(CONCAT('__MATVIEW_BYPASS:'"):
             # bulk_changes() session-bypass lock: one emulated session.
             return [(1,)], 1
@@ -8506,13 +8509,14 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                 self.fail_on = fail_on
                 self.statements: list[str] = []
 
-            def execute(self, statement: str) -> None:
+            def execute(self, statement: str, params: Any = None) -> None:
                 self.statements.append(statement)
                 if statement == self.fail_on:
                     raise RuntimeError("isolation setup rejected")
 
-            def fetchone(self) -> None:
-                return None
+            def fetchone(self) -> Any:
+                # MySQL: the session's time zone, saved to be restored after the operation.
+                return ("SYSTEM",) if "time_zone" in self.statements[-1] else None
 
         class FailingConnection:
             # A driver that reports its (idle) transaction state, as the
@@ -8579,7 +8583,11 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
                     # PostgreSQL lifecycle operations first read the
                     # connection's search_path to pin it.
                     self.assertEqual(
-                        [s for s in failing_conn.cursor_instance.statements if "current_schemas" not in s],
+                        [
+                            s
+                            for s in failing_conn.cursor_instance.statements
+                            if "current_schemas" not in s and "time_zone" not in s
+                        ],
                         expected_statements,
                     )
                     self.assertEqual(failing_conn.rollback_calls, 1)
