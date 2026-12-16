@@ -49,6 +49,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_matview_sync.py",
     "test_native_statistical_aggregates.py",
     "test_comparison_class.py",
+    "test_query_ast_fuzzer.py",
 )
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
@@ -66,6 +67,186 @@ class Mutant:
 
 
 MUTANTS = (
+    Mutant(
+        name="mysql-const-table-ignores-a-not-equal-under-a-not",
+        source_path="matview/dialects/mysql.py",
+        original='    return isinstance(node, sqlglot_exp.NEQ) and node.find_ancestor(sqlglot_exp.Not) is not None\n',
+        replacement='    return False\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
+        ),
+    ),
+    Mutant(
+        name="mariadb-engine-is-not-told-to-the-refusal",
+        source_path="matview/dialects/mysql.py",
+        original='refuse_stale_quantified_comparisons(self.view.raw_select_sql, self.subdialect == EngineSubdialect.MARIADB)',
+        replacement='refuse_stale_quantified_comparisons(self.view.raw_select_sql, False)',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
+        ),
+    ),
+    Mutant(
+        name="mariadb-subquery-left-side-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if filtering and not subquery_left:\n',
+        replacement='    if filtering:\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-all-comparison-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    filtering = not universal and _is_filter_term(node)\n',
+        replacement='    filtering = _is_filter_term(node)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-predicate-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    filtering = not universal and _is_filter_term(node)\n',
+        replacement='    filtering = not universal\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-predicate-under-if-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        replacement='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren, sqlglot_exp.If, sqlglot_exp.EQ)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-predicate-under-a-not-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        replacement='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren, sqlglot_exp.Not)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-not-predicate-in-derived-or-cte-column-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    column = node.find_ancestor(sqlglot_exp.Alias)\n    if isinstance(parent, sqlglot_exp.Not) and column is not None and isinstance(column.parent.parent, (sqlglot_exp.Subquery, sqlglot_exp.CTE)):\n        return True\n    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-predicate-in-select-list-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    if isinstance(parent, (sqlglot_exp.Select, sqlglot_exp.Alias)):\n        return True\n    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-having-term-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    if isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having)):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-filter-clause-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    if isinstance(parent, sqlglot_exp.Where):\n        return True\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-refuses-ordering-comparisons-only",
+        source_path="matview/dialects/mysql.py",
+        original='    universal = _quantifier_all(node, _COMPARISON_NODES)\n',
+        replacement='    universal = _quantifier_all(node, _ORDERING_NODES)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-stacked-nots-remedy-is-not-offered",
+        source_path="matview/dialects/mysql.py",
+        original='    if _stacked_nots(node):\n',
+        replacement='    if False:\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-remedy-reads-an-aggregate-inside-the-subquery",
+        source_path="matview/dialects/mysql.py",
+        original='remedy = step + _mariadb_remedy(node, operator, bool(universal))',
+        replacement='remedy = _mariadb_remedy(node, operator, bool(universal))',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refuses_predicates_it_reads_or_bounds_differently'
+        ),
+    ),
+    Mutant(
+        name="mariadb-derived-in-filter-remedy-is-not-offered",
+        source_path="matview/dialects/mysql.py",
+        original='if step and not universal and context is not None and context[1] and context[0] % 2 == 0:',
+        replacement='if False:',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-all-in-a-function-call-is-not-read",
+        source_path="matview/dialects/mysql.py",
+        original='if isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in _QUANTIFIERS:',
+        replacement='if False and str(right.this).upper() in _QUANTIFIERS:',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
+        ),
+    ),
+    Mutant(
+        name="mariadb-exists-form-keeps-unknown-rows",
+        source_path="matview/dialects/mysql.py",
+        original='(True, 1): ("NOT EXISTS", "IS FALSE")',
+        replacement='(True, 1): ("NOT EXISTS", "IS NOT TRUE")',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-exists-form-of-a-negated-any-drops-unknown-rows",
+        source_path="matview/dialects/mysql.py",
+        original='(False, 1): ("EXISTS", "IS NOT FALSE")',
+        replacement='(False, 1): ("EXISTS", "IS TRUE")',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-form-reports-unknown-as-false",
+        source_path="matview/dialects/mysql.py",
+        original='decided, other = ("IS FALSE", "0") if universal else ("IS TRUE", "1")',
+        replacement='decided, other = ("IS NOT TRUE", "0") if universal else ("IS TRUE", "1")',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-form-drops-the-unknown-branch",
+        source_path="matview/dialects/mysql.py",
+        original='THEN NULL ELSE {undecided} END',
+        replacement='THEN {undecided} ELSE {undecided} END',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
     Mutant(
         name="comparison-class-takes-a-digit-string-rounding-scale-as-an-integer",
         source_path="matview/dialects/comparison_class.py",

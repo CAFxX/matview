@@ -3903,6 +3903,14 @@ import sys
 import unittest
 
 
+def _has_not_in_subquery(view_ddl: str) -> bool:
+    """Whether the view holds ``a NOT IN (SELECT ..)``."""
+    return any(
+        node.args.get("query") is not None and isinstance(node.parent, sqlglot_exp.Not)
+        for node in sqlglot.parse_one(view_ddl, read="mysql").find_all(sqlglot_exp.In)
+    )
+
+
 class MVTestRunner:
     def __init__(self, *, honor_emulated_skip: bool = False) -> None:
         self.total_views: int = 0
@@ -4127,7 +4135,12 @@ class MVTestRunner:
                         sqlean_statistics = engine_version.sqlite_nonstandard_statistics and bool(
                             _STATISTICAL_CALL_RE.search(eff_v_ddl)
                         )
-                        if not (sqlean_statistics or _libsql_engine_lacks_function(eff_dialect, refusal)):
+                        # MariaDB refuses a NOT IN (SELECT ..) wherever it stands (GUIDE.md).
+                        mariadb_not_in = engine_version.is_mariadb and _has_not_in_subquery(eff_v_ddl)
+                        if not (
+                            mariadb_not_in or sqlean_statistics
+                            or _libsql_engine_lacks_function(eff_dialect, refusal)
+                        ):
                             raise
                         # sqlean: the connection's own VAR_*/STDDEV_* (its stats) differ from
                         # the exact definition. libSQL: a function it lacks (the statistical,
@@ -4135,7 +4148,8 @@ class MVTestRunner:
                         # UDFs) cannot be given a stub, so the engine cannot bind the view (nor
                         # create it as a live view). Refused explicitly, and not bypassable by
                         # the global override.
-                        self.statistics_refusals += 1
+                        if not mariadb_not_in:
+                            self.statistics_refusals += 1
                         if sqlean_statistics:
                             assert "this SQLite connection defines" in str(refusal), refusal
                         try:
@@ -4148,7 +4162,8 @@ class MVTestRunner:
                             pass
                         else:
                             raise AssertionError(f"ignore_limitations bypassed the refusal of {v_name}")
-                        print(f"  [REFUSED] {v_name} [{engine_label}]: function the engine lacks")
+                        reason = "NOT IN subquery on MariaDB" if mariadb_not_in else "function the engine lacks"
+                        print(f"  [REFUSED] {v_name} [{engine_label}]: {reason}")
                         continue
                     if used_override:
                         batch_overrides += 1
@@ -6224,16 +6239,20 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             self.assertLessEqual(len(tr_n), 62, f"Trigger name too long: {tr_n}")
 
         # Corpus 6: a NULL left side never reaches MariaDB's NOT IN (SELECT ...)
-        # in trigger SQL; MySQL runs the view's own predicate.
+        # in trigger SQL (the view is refused there); MySQL runs the view's own predicate.
         c6 = corpus["corpus_06_mariadb_not_in_subquery_empty_transition_with_null_lhs"]
-        for version, guarded in (("mariadb-11.8", True), ("mysql-8.4", False)):
-            p6 = generate_materialized_view(
-                c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version(version),
+        with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS"):
+            generate_materialized_view(
+                c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-11.8"),
                 ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
             )
-            for tr_ddl in p6.trigger_ddls:
-                self.assertIn("PARENT_ID NOT IN (SELECT", tr_ddl.upper())
-                self.assertEqual("CASE WHEN (PARENT_ID) IS NULL THEN IF(EXISTS (SELECT" in tr_ddl.upper(), guarded, tr_ddl)
+        p6 = generate_materialized_view(
+            c6["schema"], c6["views"][0][1], dialect=Dialect.MYSQL, engine_version=parse_engine_version("mysql-8.4"),
+            ignore_limitations=True, accept_limitations=FLOAT_OPT_IN,
+        )
+        for tr_ddl in p6.trigger_ddls:
+            self.assertIn("PARENT_ID NOT IN (SELECT", tr_ddl.upper())
+            self.assertNotIn("CASE WHEN (PARENT_ID) IS NULL", tr_ddl.upper())
 
     def test_postgres_nested_case_result_types_follow_native_common_type(self) -> None:
         schema = """

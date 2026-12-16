@@ -161,7 +161,8 @@ def _refuse_aggregate_left_side(
 ) -> None:
     """MariaDB (10.11 to 12.3) answers a subquery predicate wrongly in three ways when
     its left side holds an aggregate or window result of its own query block. The views
-    that would hit one are refused; a left side in a HAVING is otherwise maintained.
+    that would hit one are refused. What passes here is a term of a HAVING, which
+    `_mariadb_refusal` refuses next: for those terms this only picks the diagnostic.
 
     * The live query itself is wrong, depending on the plan: ``IN``, ``= ANY`` and
       their negations over a COUNT, MIN or MAX (COUNT(DISTINCT) too, over some joins), and any
@@ -209,9 +210,9 @@ def _refuse_aggregate_left_side(
     else:
         return
     raise UnsupportedMaterializedViewError(
-        f"MariaDB {why}: {node.sql(dialect='mysql')!r}. Compute the left side in a derived table and test it "
-        "outside: SELECT d.k, d.s IN (SELECT ...) FROM (SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d "
-        "(or WHERE d.s IN (SELECT ...) for a HAVING)."
+        f"MariaDB {why}: {node.sql(dialect='mysql')!r}. Compute the left side in a derived table and test it in "
+        "the outer WHERE: SELECT d.k FROM (SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d WHERE d.s IN (SELECT ...). "
+        "As a value or under a NOT the test of d.s is refused in turn, with its EXISTS form."
     )
 
 
@@ -337,27 +338,165 @@ def _inside(node: sqlglot_exp.Expr, ancestor: sqlglot_exp.Expr) -> bool:
     return current is ancestor
 
 
-def _negations_up_to_filter(node: sqlglot_exp.Expr) -> Optional[int]:
-    """How many NOTs separate ``node`` from the WHERE or JOIN .. ON it is a boolean term of; None if it
-    is not one (inside IS, CASE, IF, a comparison.. it is evaluated as written)."""
+def _filter_context(node: sqlglot_exp.Expr) -> Optional[Tuple[int, bool]]:
+    """(NOTs between ``node`` and the condition it is a boolean term of, whether that is a HAVING) for a WHERE,
+    JOIN .. ON or HAVING condition; None if ``node`` is no such term (inside IS, CASE, IF, a comparison.. it is
+    evaluated as written)."""
     negations = 0
     child, parent = node, node.parent
     while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Not, sqlglot_exp.Paren)):
         negations += isinstance(parent, sqlglot_exp.Not)
         child, parent = parent, parent.parent
     if isinstance(parent, sqlglot_exp.Where) or (isinstance(parent, sqlglot_exp.Join) and parent.args.get("on") is child):
-        return negations
+        return negations, False
+    if isinstance(parent, sqlglot_exp.Having):
+        return negations, True
     return None
 
 
-def _in_membership_subquery(node: sqlglot_exp.Expr) -> bool:
-    """Whether ``node`` stands inside the subquery of an ``[NOT] IN``, ``= ANY`` or ``<> ALL``."""
+def _negations_up_to_filter(node: sqlglot_exp.Expr) -> Optional[int]:
+    """How many NOTs separate ``node`` from the WHERE or JOIN .. ON it is a boolean term of; None if it
+    is not one (a HAVING included: MySQL answers it afresh)."""
+    context = _filter_context(node)
+    return context[0] if context is not None and not context[1] else None
+
+
+def _is_filter_term(node: sqlglot_exp.Expr) -> bool:
+    """Whether only AND, OR and parentheses stand between ``node`` and the WHERE or JOIN .. ON of its own SELECT
+    (the WHERE of an aggregate's FILTER is none: it becomes a CASE)."""
     child, parent = node, node.parent
-    while parent is not None:
-        if _is_subquery_predicate(parent) and _is_membership_equality(parent) and child.arg_key != "this":
-            return True
+    while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):
         child, parent = parent, parent.parent
-    return False
+    if isinstance(parent, sqlglot_exp.Where):
+        return isinstance(parent.parent, sqlglot_exp.Select)
+    return isinstance(parent, sqlglot_exp.Join) and child.arg_key == "on"
+
+
+def _stacked_nots(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` is the operand of a NOT that is the operand of a NOT (parentheses between them allowed)."""
+    nots, parent = 0, node.parent
+    while isinstance(parent, (sqlglot_exp.Paren, sqlglot_exp.Not)):
+        nots += isinstance(parent, sqlglot_exp.Not)
+        parent = parent.parent
+    return nots >= 2
+
+
+def _quantifier_all(node: sqlglot_exp.Expr, operators: Tuple[type, ...]) -> Optional[bool]:
+    """For ``lhs <op> ALL|ANY|SOME (subquery)`` with ``op`` of ``operators``: whether the quantifier is ALL; None
+    for any other node."""
+    if not isinstance(node, operators):
+        return None
+    right = node.expression
+    if isinstance(right, (sqlglot_exp.Any, sqlglot_exp.All)):
+        return isinstance(right, sqlglot_exp.All)
+    # sqlglot reads ``ALL ((SELECT ..))`` as a call of a function named ALL.
+    if isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in _QUANTIFIERS:
+        return str(right.this).upper() == "ALL"
+    return None
+
+
+# (universal, NOTs above the predicate mod 2) -> the EXISTS form that keeps the rows the filter keeps, and the test of
+# the comparison of the left side with a subquery value: UNKNOWN filters like FALSE under an even number of NOTs.
+_EXISTS_FORMS = {
+    (True, 0): ("NOT EXISTS", "IS NOT TRUE"), (True, 1): ("NOT EXISTS", "IS FALSE"),
+    (False, 0): ("EXISTS", "IS TRUE"), (False, 1): ("EXISTS", "IS NOT FALSE"),
+}
+_COMPARISON_SYMBOLS = {
+    sqlglot_exp.EQ: "=", sqlglot_exp.NEQ: "<>", sqlglot_exp.GT: ">", sqlglot_exp.GTE: ">=", sqlglot_exp.LT: "<",
+    sqlglot_exp.LTE: "<=",
+}
+_REMEDY_TAIL = (
+    "Qualify every column of a (a row value is compared as a row), and give t an alias a does not use. A subquery "
+    "with an aggregate, GROUP BY, HAVING, DISTINCT, LIMIT or UNION goes into a derived table, its column named c "
+    "(replace (SELECT c FROM t WHERE p) by (SELECT c FROM (<subquery>) AS t)). MariaDB cannot read an outer column "
+    "inside a derived table: if such a subquery does, there is no rewrite. The rewrite answers like the predicate when "
+    "a and c have the same data type and collation: for mixed types the server converts them differently in IN, ANY "
+    "and ALL than in a comparison. MariaDB also answers some of them wrongly in the live view (a negated one, where "
+    "an equality with a scalar subquery fixes a), so compare the two answers first."
+)
+
+
+def _mariadb_remedy(node: sqlglot_exp.Expr, operator: str, universal: bool) -> str:
+    """How to write the quantified comparison ``node`` without the quantifier, keeping its answer (NULLs and an
+    empty subquery included): as a boolean term of a WHERE, ON or HAVING, or as a value (select list, IF, CASE)."""
+    quantifier = "ALL" if universal else "ANY"
+    context = _filter_context(node)
+    if context is None:
+        decided, other = ("IS FALSE", "0") if universal else ("IS TRUE", "1")
+        undecided = "1" if universal else "0"
+        return (
+            f"Write the value as CASE WHEN EXISTS, with its three outcomes: a {operator} {quantifier} (SELECT c FROM t WHERE p) becomes "
+            f"CASE WHEN EXISTS (SELECT 1 FROM t WHERE (p) AND (a {operator} c) {decided}) THEN {other} WHEN EXISTS "
+            f"(SELECT 1 FROM t WHERE (p) AND (a {operator} c) IS NULL) THEN NULL ELSE {undecided} END. {_REMEDY_TAIL}"
+        )
+    form, test = _EXISTS_FORMS[(universal, context[0] % 2)]
+    return (
+        f"Write the condition with NOT EXISTS or EXISTS (as a boolean term of a WHERE, ON or HAVING), which keeps the same "
+        f"rows: the predicate a {operator} {quantifier} (SELECT c FROM t WHERE p) (an IN is = ANY, a NOT IN has a NOT around "
+        f"it; keep every NOT in place) becomes {form} (SELECT 1 FROM t WHERE (p) AND (a {operator} c) {test}). "
+        f"{_REMEDY_TAIL}"
+    )
+
+
+def _derived_step(node: sqlglot_exp.Expr) -> str:
+    """For a left side holding an aggregate or window result, which the WHERE of a subquery cannot read: what to do
+    before the rewrite of `_mariadb_remedy`; "" for any other left side."""
+    if node.this.find(sqlglot_exp.AggFunc, sqlglot_exp.Window) is None:
+        return ""
+    return (
+        "First compute the left side in a derived table and test its column outside it: FROM (SELECT k, SUM(c) AS s "
+        "FROM t GROUP BY k) AS d, where a is d.s and a HAVING condition becomes the WHERE condition. "
+    )
+
+
+def _mariadb_refusal(node: sqlglot_exp.Expr) -> Optional[str]:
+    """The refusal for a quantified comparison MariaDB (10.11 to 12.3) answers from an earlier execution of a cached
+    trigger statement or wrongly even in the live view, or None. An allow-list, so that what it admits was measured
+    exact: an IN or ANY that is a filter term (`_is_filter_term`) with no subquery in its left side. (A scalar
+    subquery there is a constant of the statement, and its answer is kept; a correlated one was measured exact, but
+    telling them apart needs name resolution.) Every other subquery predicate is refused: every
+    ALL, and every IN and ANY under a NOT, IS, function, IF, CASE, COALESCE or comparison, in a select list, GROUP BY,
+    ORDER BY, HAVING, window or scalar subquery value. Neither what ties the left side to a constant nor how the value
+    is used afterwards is looked at: the server replaces the left side by a constant an equality of the query gives it
+    (also through derived tables, CTEs, USING, scalar subqueries), and the text of a query cannot show reliably where."""
+    universal = _quantifier_all(node, _COMPARISON_NODES)
+    if universal is None and not _is_subquery_predicate(node):
+        return None
+    filtering = not universal and _is_filter_term(node)
+    subquery_left = node.this.find(sqlglot_exp.Query) is not None
+    if filtering and not subquery_left:
+        return None
+    shown = node.sql(dialect="mysql")
+    if _stacked_nots(node):
+        return (
+            f"MariaDB misreads the NOT applied to a NOT around {shown!r} and may keep its answer across trigger "
+            f"executions, so the view would go stale. Remove the pair of NOTs (NOT NOT p is p)."
+        )
+    operator = "=" if universal is None else _COMPARISON_SYMBOLS[type(node)]
+    if filtering:
+        return (
+            f"MariaDB keeps the answer of {shown!r} across trigger executions when its left side is a constant of "
+            f"the statement, as an uncorrelated scalar subquery is, so the view would go stale; a subquery there is "
+            f"refused whether or not it is correlated. Compute an uncorrelated one in a derived table: "
+            f"FROM .. CROSS JOIN (SELECT (SELECT ..) AS m) AS d, then WHERE d.m "
+            f"{'IN' if universal is None else operator + ' ANY'} (SELECT ..). A correlated one cannot move there. "
+            f"{_mariadb_remedy(node, operator, False)}"
+        )
+    context = _filter_context(node)
+    step = _derived_step(node)
+    if step and not universal and context is not None and context[1] and context[0] % 2 == 0:
+        remedy = (
+            "Compute the left side in a derived table and test it in the outer WHERE, the predicate as written: "
+            "SELECT d.k FROM (SELECT k, SUM(c) AS s FROM t GROUP BY k) AS d WHERE d.s IN (SELECT ..)."
+        )
+    else:
+        remedy = step + _mariadb_remedy(node, operator, bool(universal))
+    return (
+        f"MariaDB keeps the answer of {shown!r} across trigger executions whenever it replaces the left side by a "
+        f"constant, which it does for the left side an equality of the query fixes, and the text of a query cannot "
+        f"show where that happens, so the view would go stale. Only an IN or ANY that stands, combined by AND and OR "
+        f"alone, in the WHERE or JOIN .. ON of its SELECT is answered afresh. {remedy}"
+    )
 
 
 def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None:
@@ -373,24 +512,25 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
     table is scanned (a derived table may hold one row) the view is refused. A one-row MyISAM or MEMORY
     table is const too, and the text cannot show that either (TODO.md).
 
-    MariaDB (10.11 to 13.0) is refused only inside the subquery of an ``[NOT] IN``, ``= ANY`` or
-    ``<> ALL``. It also goes stale outside them when an equality gives the left side a constant
-    (not refused yet, TODO.md).
+    MariaDB (10.11 to 12.3) replaces the left side by the constant an equality of the query gives it, and keeps
+    the answer across executions too, in every position but an IN or ANY filter term. Which equalities it takes
+    (through derived tables, CTEs, USING, scalar subqueries) the text of a query cannot show, and every attempt
+    to follow them, or to list the positions that go stale, leaked: there only those filter terms are admitted
+    (`_mariadb_refusal`).
 
     Rewriting the left side to be non-constant is no way out: it changes the answer inside a semijoin."""
     root = parse_sql_ast(sql, dialect=Dialect.MYSQL)
+    if mariadb:
+        for node in root.walk():
+            reason = _mariadb_refusal(node)
+            if reason is not None:
+                raise UnsupportedMaterializedViewError(reason)
+        return
     sources: Optional[_Sources] = None
     bare_null_safe: Optional[bool] = None
     for node in root.walk():
-        if not isinstance(node, _ORDERING_NODES):
-            continue
-        right = node.expression
-        if isinstance(right, (sqlglot_exp.Any, sqlglot_exp.All)):
-            universal = isinstance(right, sqlglot_exp.All)
-        # sqlglot reads ``ALL ((SELECT ..))`` as a call of a function named ALL.
-        elif isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in _QUANTIFIERS:
-            universal = str(right.this).upper() == "ALL"
-        else:
+        universal = _quantifier_all(node, _ORDERING_NODES)
+        if universal is None:
             continue
         # The server groups ``a = b > ALL (..)`` from the left, the parser does not.
         term, left_sides = node, [node.this]
@@ -407,8 +547,8 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
                 break
             term = parent
             left_sides.append(parent.this)
-        negations = _negations_up_to_filter(term)
-        if negations is None or universal != (negations % 2 == 0) or (mariadb and not _in_membership_subquery(term)):
+        negations = _negations_up_to_filter(term)  # None: no WHERE or ON term (a HAVING included, MySQL answers it afresh)
+        if negations is None or universal != (negations % 2 == 0):
             continue
         if sources is None:
             try:
@@ -418,22 +558,17 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
         read = [(False, True)] if sources is None else [sources.classify(lhs) for lhs in left_sides]
         if any(varies for varies, _ in read) or not any(bound for _, bound in read):
             continue
-        operator = {sqlglot_exp.GT: ">", sqlglot_exp.GTE: ">=", sqlglot_exp.LT: "<", sqlglot_exp.LTE: "<="}[type(node)]
+        operator = _COMPARISON_SYMBOLS[type(node)]
         written = f"a {operator} ALL (SELECT c FROM t WHERE p)" if universal else f"NOT (a {operator} ANY (SELECT c FROM t WHERE p))"
         kept = "IS NOT TRUE" if universal else "IS NOT FALSE"
-        no_remedy = (
-            " On MariaDB, define a derived table that a is read from as a CTE (WITH ...) instead. MariaDB cannot "
-            "read an outer column inside a derived table: if such a subquery does, there is no rewrite."
-            if mariadb else ""
-        )
         raise UnsupportedMaterializedViewError(
-            f"{'MariaDB' if mariadb else 'MySQL'} keeps the answer of {term.sql(dialect='mysql')!r} across trigger executions, so the view "
-            f"would go stale. Write the condition with NOT EXISTS, which keeps the same rows (NULLs and an empty "
-            f"subquery included):{written} becomes NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a {operator} c) "
-            f"{kept}). Qualify every column of a, and give t an alias a does not use. A subquery with an aggregate, "
-            f"GROUP BY, HAVING, DISTINCT, LIMIT or UNION goes into a derived table, its column named c: NOT EXISTS "
-            f"(SELECT 1 FROM (<subquery>) AS q WHERE (a {operator} q.c) {kept}). Remove any NOT applied to another NOT "
-            f"around the condition: the server misreads that even in the live view.{no_remedy}"
+            f"MySQL keeps the answer of {term.sql(dialect='mysql')!r} across trigger "
+            f"executions, so the view would go stale. Write the condition with NOT EXISTS, which keeps the same rows "
+            f"(NULLs and an empty subquery included):{written} becomes NOT EXISTS (SELECT 1 FROM t WHERE (p) AND "
+            f"(a {operator} c) {kept}). Qualify every column of a, and give t an alias a does not use. A subquery with "
+            f"an aggregate, GROUP BY, HAVING, DISTINCT, LIMIT or UNION goes into a derived table, its column named c: "
+            f"NOT EXISTS (SELECT 1 FROM (<subquery>) AS q WHERE (a {operator} q.c) {kept}). Remove any NOT applied to "
+            f"another NOT around the condition: the server misreads that even in the live view."
         )
 
 
@@ -473,7 +608,7 @@ def guard_mariadb_in_subqueries(sql: str, aggregates: AbstractSet[str] = frozens
             raise UnsupportedMaterializedViewError(
                 f"MariaDB keeps the value of the uncorrelated subquery left of {node.sql(dialect='mysql')!r} "
                 "across trigger executions. Compute it in a derived table instead: FROM ... CROSS JOIN "
-                "(SELECT (SELECT ...) AS m) AS d, then d.m IN (SELECT ...). A correlated subquery must "
+                "(SELECT (SELECT ...) AS m) AS d, then WHERE d.m IN (SELECT ...). A correlated subquery must "
                 "qualify the outer column it reads."
             )
     loose = [n for n in found_predicates if _loose_left_side(n, _LOOSE_OPERATORS)]
