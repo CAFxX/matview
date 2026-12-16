@@ -388,8 +388,7 @@ class EngineDependencyTests(unittest.TestCase):
         """A HAVING subquery kept in the reader view reads its table when the
         materialized view is queried: no trigger on it, no fallback, and the
         view stays exact through writes to it."""
-        # MariaDB refuses every subquery predicate of a HAVING (its cached answers go stale).
-        for e in (e for e in ENGINES if e.label != "mariadb"):
+        for e in ENGINES:
             with self.subTest(engine=e.label):
                 s = self.scenario(
                     e,
@@ -402,6 +401,10 @@ class EngineDependencyTests(unittest.TestCase):
                     "GROUP BY b.a_id HAVING b.a_id IN (SELECT g FROM m3_c)",
                     ["DROP TABLE IF EXISTS m3_c", *_AB_DROP],
                 )
+                if e.label == "mariadb":  # every subquery predicate of a HAVING is refused (stale cached answers)
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table"):
+                        s.register()
+                    continue
                 s.register()
                 s.assert_exact("registration")
                 self.assertNotIn(DEPENDENCY_CODE, s.codes())
