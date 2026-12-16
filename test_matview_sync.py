@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sqlite3
 import sqlglot
@@ -35,7 +36,8 @@ from sqlglot import exp as sqlglot_exp
 import struct
 from fractions import Fraction
 import tempfile
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+import time
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
 import warnings
 
 from matview_sync import (
@@ -113,6 +115,65 @@ def pin_native_plan(cur: Any, dialect: Any) -> None:
     if dialect in (Dialect.POSTGRES, "postgres", "postgresql", "pg"):
         for stmt in PG_PINNED_PLAN_SETTINGS:
             cur.execute(stmt)
+
+
+# Replay policy for an application writer transaction that the engine rolled back
+# as a deadlock/serialization/lock-wait victim (the documented application
+# contract is to replay the whole transaction). Capped exponential backoff with
+# full jitter: an immediate replay re-enters the same lock conflict while the
+# winner and the other writers are still mid-transaction, so on a loaded runner
+# the victim loses run after run. With backoff the replay budget spans seconds of
+# waiting (about 5 s for 25 replays), longer than any competing finite writer
+# stream in these tests, so exhausting it means a writer could not commit while
+# the others backed off too (a liveness failure), not a run of bad luck.
+TRANSIENT_BACKOFF_BASE_S = 0.005
+TRANSIENT_BACKOFF_CAP_S = 0.5
+
+_T = TypeVar("_T")
+
+
+class TransientReplayBudgetExhausted(AssertionError):
+    """The transaction was still a transient victim after its whole replay budget."""
+
+
+def transient_backoff_ceiling_s(replay: int) -> float:
+    """Upper bound of the jittered delay before replay number `replay` (1-based)."""
+    if replay < 1:
+        raise ValueError(f"replay numbers start at 1, got {replay}")
+    return min(TRANSIENT_BACKOFF_CAP_S, TRANSIENT_BACKOFF_BASE_S * 2 ** (replay - 1))
+
+
+def replay_transient(
+    transaction: Callable[[], _T],
+    *,
+    rollback: Callable[[], None],
+    is_transient: Callable[[BaseException], bool],
+    budget: int,
+    rng: random.Random,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Tuple[_T, int]:
+    """Run `transaction` (which must commit), replaying it after a transient victim.
+
+    Every failure is rolled back first. A non-transient error propagates at once;
+    a transient one is replayed after `rng.uniform(0, transient_backoff_ceiling_s(n))`
+    seconds, at most `budget` times, then TransientReplayBudgetExhausted (chained to
+    the last error). Returns the transaction's result and the number of replays."""
+    if budget < 0:
+        raise ValueError(f"replay budget must be >= 0, got {budget}")
+    replays = 0
+    while True:
+        try:
+            return transaction(), replays
+        except Exception as exc:
+            rollback()
+            if not is_transient(exc):
+                raise
+            if replays == budget:
+                raise TransientReplayBudgetExhausted(
+                    f"still a transient lock victim after {budget} replays with backoff: {exc!r}"
+                ) from exc
+            replays += 1
+            sleep(rng.uniform(0.0, transient_backoff_ceiling_s(replays)))
 
 
 def engine_independent(test: Any) -> Any:
@@ -3827,7 +3888,6 @@ def _run_unified_50_view_battery(
 
 
 import sys
-import time
 import unittest
 
 
@@ -8679,8 +8739,6 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
 
 
 
-
-import random
 
 import secrets
 from matview.bound_sql import BoundSQL
