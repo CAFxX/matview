@@ -39,6 +39,9 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 from urllib.parse import urlparse
 
+from sqlglot.tokens import TokenType
+
+from matview.sql_frontend import _tokenize_sql
 from matview_sync import (
     Dialect,
     EngineLimitationWarning,
@@ -367,6 +370,23 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
     in parentheses).
     """
 
+    def _assert_locking_store_deletes(self, plan, store: str) -> None:
+        """Every DELETE of ``store`` that joins the source tables reads them with a shared lock,
+        and such statements exist for the OLD and the NEW row image."""
+        images = set()
+        for ddl in plan.trigger_ddls:
+            statement: list = []
+            for token in _tokenize_sql(ddl, Dialect.MYSQL):
+                if token.token_type != TokenType.SEMICOLON:
+                    statement.append(token.text.upper())
+                    continue
+                words = " ".join(statement)
+                if "DELETE" in statement and store.upper() in statement and "__MV_J_0" in statement:
+                    self.assertIn("LOCK IN SHARE MODE", words)
+                    images.update(word for word in ("OLD", "NEW") if word in statement)
+                statement = []
+        self.assertEqual(images, {"OLD", "NEW"})
+
     @staticmethod
     def _compile(
         ddl: str,
@@ -690,23 +710,24 @@ class MySQLRecomputeLockingReadTests(unittest.TestCase):
         self.assertIn("LOCK IN SHARE MODE", "\n".join(p_t2_win.trigger_ddls))
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_win.initial_populate_sqls))
 
-        # Multi-table Tier 2 JOIN: DELETE FROM mv WHERE EXISTS (SELECT 1 FROM ... JOIN ... LOCK IN SHARE MODE)
+        # Multi-table Tier 2 JOIN: the store DELETE that reads the joined tables (by key set for one
+        # group key, correlated EXISTS for several) locks what it reads, for both row images.
         p_t2_join = self._compile(
             join_ddl,
             "CREATE VIEW v_t2j AS SELECT a.grp, GROUP_CONCAT(b.amt ORDER BY b.id) AS gc "
             "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp;",
             dialect=Dialect.MYSQL,
         )
-        trgs_t2_join = "\n".join(p_t2_join.trigger_ddls)
-        self.assertRegex(
-            trgs_t2_join,
-            r"DELETE FROM __matview_store_v_t2j WHERE EXISTS \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT NEW\.[^;]*LOCK IN SHARE MODE\s*\);",
-        )
-        self.assertRegex(
-            trgs_t2_join,
-            r"DELETE FROM __matview_store_v_t2j WHERE EXISTS \([^;]*FROM t1 AS __mv_j_\d+ INNER JOIN \(SELECT OLD\.[^;]*LOCK IN SHARE MODE\s*\);",
-        )
+        self._assert_locking_store_deletes(p_t2_join, "__matview_store_v_t2j")
         self.assertNotIn("LOCK IN SHARE MODE", "\n".join(p_t2_join.initial_populate_sqls))
+
+        p_t2_join_mc = self._compile(
+            join_ddl,
+            "CREATE VIEW v_t2j_mc AS SELECT a.grp, a.id, GROUP_CONCAT(b.amt ORDER BY b.id) AS gc "
+            "FROM t1 a JOIN t2 b ON b.t1_id = a.id GROUP BY a.grp, a.id;",
+            dialect=Dialect.MYSQL,
+        )
+        self._assert_locking_store_deletes(p_t2_join_mc, "__matview_store_v_t2j_mc")
 
         # JOIN with EXISTS subquery in ON clause: writes to its table are maintained,
         # and the inner EXISTS subquery is locked too

@@ -2665,6 +2665,17 @@ class TranspiledConnectionAdapter:
             s,
             flags=re.I | re.S,
         )
+        # `DELETE t FROM t INNER JOIN (<key set>) AS __mv_keys ON t.k = __mv_keys.__mv_k;`
+        # (the key-set group delete of the join recompute): rows whose key is in the set.
+        s = re.sub(
+            r"DELETE\s+([A-Za-z0-9_]+)\s+FROM\s+\1\s+INNER\s+JOIN\s*\((.*?)\)\s*AS\s+__mv_keys\s+ON\s+([^;]+);",
+            lambda m_k: (
+                f"DELETE FROM {m_k.group(1)}\n"
+                f"    WHERE EXISTS (SELECT 1 FROM ({m_k.group(2)}) AS __mv_keys WHERE {m_k.group(3).strip()});"
+            ),
+            s,
+            flags=re.I | re.S,
+        )
         s = re.sub(
             r"DELETE\s+([A-Za-z0-9_]+)\s+FROM\s+\1\s+INNER\s+JOIN\s+([A-Za-z0-9_\"`]+)\s+AS\s+([A-Za-z0-9_\"`]+)\s+ON\s+([^\n]+?)\s+WHERE\s+([^;]+);",
             _repl_multi_del_direct,
