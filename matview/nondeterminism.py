@@ -14,6 +14,10 @@ can only be a number or text that is no clock keyword is safe; one that is
 provably a keyword (also behind concatenation, casts and functions, or through
 a VALUES list, derived table or CTE) is a definite read; anything else may
 hold a keyword in the data and is reported apart (``DATA_DEPENDENT_CLOCK``).
+
+A MySQL/MariaDB ``TIMESTAMP`` column is stored as an instant and converted to
+the session's zone wherever it is used, so it is exact only while every use
+gives the same answer in every zone (``_TimestampZoneAnalysis``).
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from __future__ import annotations
 import enum
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
 import sqlglot
@@ -63,6 +68,12 @@ _SESSION_SETTING_REMEDIES = {
     **dict.fromkeys(
         ("FROM_UNIXTIME", "UNIXTOTIME"),
         "write CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL c SECOND) AS DATETIME) instead of FROM_UNIXTIME(c), or ",
+    ),
+    "TIMESTAMP": (
+        "A TIMESTAMP is converted to the zone of the session that evaluates it, so take the stored instant: "
+        "UNIX_TIMESTAMP(c) > 1719828000 instead of c > '2024-07-01 10:00:00', "
+        "DATE(TIMESTAMP('1970-01-01 00:00:00') + INTERVAL UNIX_TIMESTAMP(c) SECOND) instead of DATE(c) (the UTC "
+        "date; likewise for HOUR, DATE_FORMAT, CAST and arithmetic), or keep a DATETIME column that holds UTC, or "
     ),
     **dict.fromkeys(("DAYNAME", "TIMETOSTR", "TIME_TO_STR"), _LOCALE_REMEDY),
     **dict.fromkeys(
@@ -367,6 +378,311 @@ def first_nondeterministic_use(
     if dialect == Dialect.SQLITE:
         return _SqliteClockAnalysis(root, schemas or {}).first_use()
     return None
+
+
+def first_zone_dependent_timestamp_use(
+    sql: str, schemas: Mapping[str, Any], engine: Optional[EngineVersion], aggregates_read_later: bool
+) -> Optional[NondeterministicUse]:
+    """The first use in ``sql`` (MySQL dialect) of a TIMESTAMP column whose result depends on the session's time
+    zone, or None. ``aggregates_read_later``: the reader view computes the top-level query's HAVING and the
+    expressions around its aggregates, in the reader's own zone, from the stored aggregate values."""
+    mariadb = engine is not None and engine.is_mariadb
+    root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
+    if aggregates_read_later and isinstance(root, sqlglot_exp.Select):
+        root = _stored_part(root)
+    return _TimestampZoneAnalysis(root, schemas, mariadb).first_use()
+
+
+def _stored_part(select: sqlglot_exp.Select) -> sqlglot_exp.Select:
+    """``select`` with each projection and the HAVING that hold aggregate calls replaced by the calls: the
+    values a maintenance statement stores."""
+
+    def calls(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+        return [call for call in node.find_all(sqlglot_exp.AggFunc) if call.find_ancestor(sqlglot_exp.Select) is stored]
+
+    stored = select.copy()
+    projections: List[sqlglot_exp.Expr] = []
+    for projection in stored.expressions:
+        projections += calls(projection) or [projection]
+    having = stored.args.get("having")
+    if having is not None:
+        projections += calls(having)
+        stored.set("having", None)
+    stored.set("expressions", projections)
+    return stored
+
+
+# --- MySQL/MariaDB TIMESTAMP and the session's time zone ----------------------
+
+
+def is_timestamp(column: Any) -> bool:
+    """Whether the schema column is a TIMESTAMP (of any precision)."""
+    return norm_type(column.data_type).partition("(")[0].strip() == "TIMESTAMP"
+
+
+class _Temporal(enum.IntEnum):
+    """What an expression holds of a TIMESTAMP, ordered so that the more restrictive one wins."""
+
+    INSTANT = 1  # a TIMESTAMP: stored and read back as the instant it is
+    WALL = 2  # the session's wall time, a fixed shift away from an instant: only its order and distances are stable
+
+
+_FIXED_UNITS = frozenset({
+    "MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "SECOND_MICROSECOND", "MINUTE_MICROSECOND",
+    "MINUTE_SECOND", "HOUR_MICROSECOND", "HOUR_SECOND", "HOUR_MINUTE", "DAY_MICROSECOND", "DAY_SECOND",
+    "DAY_MINUTE", "DAY_HOUR",
+})
+# Nodes whose temporal operands stay where they are: clauses, truth values and row sources.
+_ZONE_FREE_NODES = (
+    sqlglot_exp.Select, sqlglot_exp.From, sqlglot_exp.Join, sqlglot_exp.Where, sqlglot_exp.Having,
+    sqlglot_exp.Group, sqlglot_exp.CTE, sqlglot_exp.With, sqlglot_exp.Exists, sqlglot_exp.And,
+    sqlglot_exp.Or, sqlglot_exp.Not, sqlglot_exp.Xor, sqlglot_exp.Count, sqlglot_exp.Second,
+    sqlglot_exp.Length,
+)
+# Nodes that hand one operand's value (the first, ``this``) on unchanged.
+_SAME_VALUE_NODES = (
+    sqlglot_exp.Paren, sqlglot_exp.Alias, sqlglot_exp.AnyValue, sqlglot_exp.FirstValue, sqlglot_exp.LastValue,
+    sqlglot_exp.NthValue, sqlglot_exp.Window, sqlglot_exp.IgnoreNulls, sqlglot_exp.RespectNulls,
+    sqlglot_exp.Order, sqlglot_exp.Ordered, sqlglot_exp.Subquery,
+)
+_COMPARISON_NODES = (
+    sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
+    sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ, sqlglot_exp.Between, sqlglot_exp.In, sqlglot_exp.Is,
+)
+
+
+class _ZoneDependent(Exception):
+    def __init__(self, node: sqlglot_exp.Expr) -> None:
+        super().__init__(node)
+        self.node = node
+
+
+class _TimestampZoneAnalysis:
+    """The first use of a TIMESTAMP column whose result differs between sessions in different time zones.
+
+    Passing a value on (projection, MIN/MAX, COALESCE, ...), comparing two of them, ordering and grouping
+    them, and distances between them (TIMESTAMPDIFF in a fixed unit) give one answer in every fixed zone.
+    Everything else converts the instant to a wall time or a string and is reported; so is any node not
+    listed here. A named zone with a DST fold, where two instants share a wall time, is not covered."""
+
+    def __init__(self, root: sqlglot_exp.Expr, schemas: Mapping[str, Any], mariadb: bool) -> None:
+        self.root = root
+        self.mariadb = mariadb
+        self.tables = {name.lower(): table for name, table in schemas.items()}
+        self.timestamp_names = {
+            column.name.lower() for table in self.tables.values() for column in table.columns.values()
+            if is_timestamp(column)
+        }
+        self.resolver = ScopeResolver(root, schemas)
+        # Names that derived tables and CTEs give to temporal values; matched by name, so it over-approximates.
+        self.aliases: Dict[str, _Temporal] = {}
+        self._seen: Dict[int, Optional[_Temporal]] = {}
+
+    def first_use(self) -> Optional[NondeterministicUse]:
+        if not self.timestamp_names:
+            return None
+        try:
+            # An alias is known only after its query was visited: repeat until no new one turns up.
+            while True:
+                known = dict(self.aliases)
+                self._seen = {}
+                self._visit(self.root)
+                self._collect_aliases()
+                if known == self.aliases:
+                    break
+            if self._shows_wall_time(self.root):
+                raise _ZoneDependent(self.root)
+        except _ZoneDependent as found:
+            return _use(found.node, "TIMESTAMP", Kind.SESSION_SETTING, Dialect.MYSQL)
+        return None
+
+    def _shows_wall_time(self, query: sqlglot_exp.Expr) -> bool:
+        """Whether a column of the view's result holds a wall time: the backing table would keep the writer's."""
+        if isinstance(query, sqlglot_exp.SetOperation):
+            return self._shows_wall_time(query.this) or self._shows_wall_time(query.expression)
+        columns = self._arm(query)
+        if columns is None:  # a ``*`` over a derived table or join: any wall time it may carry
+            return _Temporal.WALL in self.aliases.values()
+        return any(kind is _Temporal.WALL for kind, _ in columns)
+
+    def _collect_aliases(self) -> None:
+        for query in self.root.find_all(sqlglot_exp.Subquery, sqlglot_exp.CTE):
+            alias = query.args.get("alias")
+            names = [c.name for c in alias.columns] if isinstance(alias, sqlglot_exp.TableAlias) else []
+            body: sqlglot_exp.Expr = query.this
+            while isinstance(body, sqlglot_exp.SetOperation):
+                body = body.this
+            if not isinstance(body, sqlglot_exp.Select):
+                continue
+            for position, projection in enumerate(body.expressions):
+                kind = self._visit(projection)
+                name = names[position] if position < len(names) else projection.alias_or_name
+                if kind is not None and name:
+                    self.aliases[name.lower()] = max(kind, self.aliases.get(name.lower(), kind))
+
+    def _column(self, column: sqlglot_exp.Column) -> Optional[_Temporal]:
+        name = column.name.lower()
+        found = self.resolver.resolve(column)
+        if found.ok and found.column is not None:
+            return _Temporal.INSTANT if is_timestamp(found.column) else None
+        fallback = _Temporal.INSTANT if name in self.timestamp_names else None
+        return self.aliases.get(name, fallback)
+
+    def _is_offset_literal(self, node: sqlglot_exp.Expr) -> bool:
+        """``'2024-07-01 10:00:00+00:00'``: MySQL converts it to the session's zone, so it names an instant
+        (MariaDB rejects it)."""
+        if isinstance(node, sqlglot_exp.Cast):
+            node = node.this
+        if self.mariadb or not isinstance(node, sqlglot_exp.Literal) or not node.is_string:
+            return False
+        try:
+            parsed = datetime.fromisoformat(node.this)
+        except ValueError:
+            return False
+        return parsed.tzinfo is not None and node.this[-6] in "+-" and node.this[-3] == ":"
+
+    def _compare(self, node: sqlglot_exp.Expr, operands: Iterable[sqlglot_exp.Expr]) -> None:
+        """Instants compare alike in every zone; an instant against anything else is converted first."""
+        operands = list(operands)
+        kinds = [self._visit(operand) for operand in operands]
+        if not any(kinds):
+            return
+        for operand, kind in zip(operands, kinds):
+            stable = isinstance(operand, (sqlglot_exp.Null, sqlglot_exp.Boolean))
+            if kind is None and not stable and not self._is_offset_literal(operand):
+                raise _ZoneDependent(node)
+
+    def _value(self, node: sqlglot_exp.Expr, values: Iterable[sqlglot_exp.Expr]) -> Optional[_Temporal]:
+        """The kind of a node that yields one of ``values``: mixed with another type, a TIMESTAMP is converted."""
+        values = [v for v in values if not isinstance(v, sqlglot_exp.Null)]
+        kinds = [self._visit(value) for value in values]
+        temporal = [kind for kind in kinds if kind is not None]
+        if temporal and len(temporal) != len(kinds):
+            raise _ZoneDependent(node)
+        return max(temporal, default=None)
+
+    def _shift(self, node: sqlglot_exp.Expr, value: sqlglot_exp.Expr, unit: str) -> Optional[_Temporal]:
+        if self._visit(value) is None:
+            return None
+        if unit not in _FIXED_UNITS:
+            raise _ZoneDependent(node)
+        return _Temporal.WALL
+
+    def _visit(self, node: sqlglot_exp.Expr) -> Optional[_Temporal]:
+        if id(node) not in self._seen:
+            self._seen[id(node)] = self._classify_node(node)
+        return self._seen[id(node)]
+
+    def _classify_node(self, node: sqlglot_exp.Expr) -> Optional[_Temporal]:
+        if isinstance(node, sqlglot_exp.Column):
+            return self._column(node)
+        if isinstance(node, sqlglot_exp.SetOperation):
+            return self._set_operation(node)
+        if isinstance(node, sqlglot_exp.Case):
+            return self._case(node)
+        if isinstance(node, sqlglot_exp.If):
+            self._visit(node.this)
+            return self._value(node, [v for v in (node.args.get("true"), node.args.get("false")) if v is not None])
+        if isinstance(node, (sqlglot_exp.Coalesce, sqlglot_exp.Greatest, sqlglot_exp.Least, sqlglot_exp.Max,
+                             sqlglot_exp.Min)):
+            return self._value(node, [node.this, *node.expressions])
+        if isinstance(node, (sqlglot_exp.Lag, sqlglot_exp.Lead)):
+            default = node.args.get("default")
+            return self._value(node, [node.this] if default is None else [node.this, default])
+        if isinstance(node, sqlglot_exp.Nullif):
+            self._compare(node, [node.this, node.expression])
+            kind = self._visit(node.this)
+            return kind if kind is None or self.mariadb else _Temporal.WALL  # MySQL types the result DATETIME
+        if isinstance(node, _COMPARISON_NODES):
+            self._compare(node, node.iter_expressions())
+            return None
+        if isinstance(node, (sqlglot_exp.Add, sqlglot_exp.Sub)):
+            operands = [node.this, node.expression]
+            for interval, value in (operands, operands[::-1]):
+                if isinstance(interval, sqlglot_exp.Interval):
+                    return self._shift(node, value, str(interval.args.get("unit")).upper())
+        if isinstance(node, (sqlglot_exp.DateAdd, sqlglot_exp.DateSub, sqlglot_exp.TimestampAdd)):
+            return self._shift(node, node.this, str(node.args.get("unit") or "DAY").upper())
+        if isinstance(node, sqlglot_exp.TimestampDiff):
+            kinds = [self._visit(node.this), self._visit(node.expression)]
+            if any(kinds) and (str(node.args.get("unit")).upper() not in _FIXED_UNITS or not all(kinds)):
+                raise _ZoneDependent(node)
+            return None
+        if isinstance(node, sqlglot_exp.Join):
+            self._join_by_name(node)
+        kinds = [self._visit(child) for child in node.iter_expressions()]
+        temporal = [kind for kind in kinds if kind is not None]
+        if isinstance(node, sqlglot_exp.Select):
+            return kinds[0] if len(node.expressions) == 1 else None
+        if isinstance(node, _SAME_VALUE_NODES):
+            return None if node.this is None else self._visit(node.this)
+        if isinstance(node, sqlglot_exp.Distinct):
+            return max(temporal, default=None)
+        if not temporal or isinstance(node, _ZONE_FREE_NODES) or self._reads_instant(node, kinds):
+            return None
+        raise _ZoneDependent(node)
+
+    def _reads_instant(self, node: sqlglot_exp.Expr, kinds: List[Optional[_Temporal]]) -> bool:
+        """Whether ``node`` takes a TIMESTAMP and yields the same in every zone."""
+        if isinstance(node, sqlglot_exp.Extract):
+            return str(node.this).upper() in ("SECOND", "MICROSECOND")
+        if not isinstance(node, sqlglot_exp.Anonymous):
+            return False
+        name = str(node.name).upper()
+        # UNIX_TIMESTAMP of anything but a stored epoch is reported by the catalog above.
+        return name in ("UNIX_TIMESTAMP", "MICROSECOND") or (name == "TIMEDIFF" and all(kinds))
+
+    def _join_by_name(self, join: sqlglot_exp.Join) -> None:
+        """USING and NATURAL JOIN compare same-named columns: a TIMESTAMP with another type is converted."""
+        sources = [self.tables[t.name.lower()] for t in self.root.find_all(sqlglot_exp.Table) if t.name.lower() in self.tables]
+        names = {identifier.name.lower() for identifier in join.args.get("using") or []}
+        if str(join.args.get("method") or "").upper() == "NATURAL":
+            names = {column.name.lower() for table in sources for column in table.columns.values()}
+        for name in names:
+            kinds = {is_timestamp(c) for table in sources for c in table.columns.values() if c.name.lower() == name}
+            if len(kinds) > 1:
+                raise _ZoneDependent(join)
+
+    def _case(self, node: sqlglot_exp.Case) -> Optional[_Temporal]:
+        branches = node.args.get("ifs") or []
+        if node.this is not None:
+            self._compare(node, [node.this, *(branch.this for branch in branches)])
+        else:
+            for branch in branches:
+                self._visit(branch.this)
+        default = node.args.get("default")
+        return self._value(node, [b.args["true"] for b in branches] + ([] if default is None else [default]))
+
+    def _set_operation(self, node: sqlglot_exp.SetOperation) -> Optional[_Temporal]:
+        """The arms' columns are unified by position: a TIMESTAMP beside another type is converted."""
+        arms = [self._arm(node.this), self._arm(node.expression)]
+        for arm in (node.this, node.expression):
+            self._visit(arm)
+        left, right = arms
+        if left is None or right is None or len(left) != len(right):
+            raise _ZoneDependent(node)
+        for (a_kind, a_null), (b_kind, b_null) in zip(left, right):
+            if (a_kind is None) != (b_kind is None) and not (a_null or b_null):
+                raise _ZoneDependent(node)
+        return max((k for k, _ in (*left, *right) if k is not None), default=None) if len(left) == 1 else None
+
+    def _arm(self, node: sqlglot_exp.Expr) -> Optional[List[Tuple[Optional[_Temporal], bool]]]:
+        """(kind, is NULL) of each column of a set operation's arm; None if a ``*`` cannot be expanded."""
+        while isinstance(node, (sqlglot_exp.SetOperation, sqlglot_exp.Subquery)):
+            node = node.this
+        if not isinstance(node, sqlglot_exp.Select):
+            return None
+        columns: List[Tuple[Optional[_Temporal], bool]] = []
+        for projection in node.expressions:
+            if not isinstance(projection, sqlglot_exp.Star):
+                columns.append((self._visit(projection), isinstance(projection.unalias(), sqlglot_exp.Null)))
+                continue
+            source = node.args["from_"].this if node.args.get("from_") else None
+            table = self.tables.get(source.name.lower()) if isinstance(source, sqlglot_exp.Table) else None
+            if table is None or node.args.get("joins"):
+                return None
+            columns += [(_Temporal.INSTANT if is_timestamp(c) else None, False) for c in table.columns.values()]
+        return columns
 
 
 # --- SQLite date and time functions -----------------------------------------

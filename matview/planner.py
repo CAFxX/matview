@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -13,7 +13,9 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot import exp as sqlglot_exp
 
 from .native_functions import set_returning_functions
-from .nondeterminism import Kind, NondeterministicUse, first_nondeterministic_use
+from .nondeterminism import (
+    Kind, NondeterministicUse, first_nondeterministic_use, first_zone_dependent_timestamp_use,
+)
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
 from .aggregate_semantics import is_sqlite_scalar_minmax_node
@@ -222,29 +224,7 @@ class PlannerMixin(MixinHost):
             text, name = self.raw_view.nondeterministic_calls[0]
             use = NondeterministicUse(text, name, Kind.NON_DETERMINISTIC_FUNCTION)
         if use is not None:
-            mitigation = use.mitigation
-            if self.dialect == Dialect.SQLITE and use.kind is Kind.CLOCK:
-                mitigation += ' A column called "now" must be qualified: SQLite may read the bare quoted word as the clock.'
-            data_dependent = use.kind is Kind.DATA_DEPENDENT_CLOCK
-            lims.append(
-                TransparencyLimitation(
-                    code=SQLITE_DATA_DEPENDENT_CLOCK if data_dependent else "NONDETERMINISTIC_EXPR",
-                    severity=LimitationSeverity.BLOCKER,
-                    dialect=self.dialect,
-                    affected_object=self.logical_view_name,
-                    description=(
-                        f"View query contains '{use.text}', which depends on {use.kind.value}"
-                        + (
-                            " (the data decides: a value the view feeds it may be a clock keyword, which the live "
-                            "view reads at the time of each read)"
-                            if data_dependent
-                            else ", so it cannot be maintained deterministically by incremental triggers"
-                        )
-                        + "."
-                    ),
-                    mitigation=mitigation,
-                )
-            )
+            lims.append(self._nondeterminism_limitation(use))
         if self.dialect == Dialect.MYSQL and ref_tables:
             # Every MySQL/MariaDB registration states this limitation, so the
             # engine's other unguardable hole is announced with it.
@@ -332,6 +312,41 @@ class PlannerMixin(MixinHost):
                     )
                 )
         return lims
+
+    def _nondeterminism_limitation(self, use: NondeterministicUse) -> TransparencyLimitation:
+        mitigation = use.mitigation
+        if self.dialect == Dialect.SQLITE and use.kind is Kind.CLOCK:
+            mitigation += ' A column called "now" must be qualified: SQLite may read the bare quoted word as the clock.'
+        data_dependent = use.kind is Kind.DATA_DEPENDENT_CLOCK
+        return TransparencyLimitation(
+            code=SQLITE_DATA_DEPENDENT_CLOCK if data_dependent else "NONDETERMINISTIC_EXPR",
+            severity=LimitationSeverity.BLOCKER,
+            dialect=self.dialect,
+            affected_object=self.logical_view_name,
+            description=(
+                f"View query contains '{use.text}', which depends on {use.kind.value}"
+                + (
+                    " (the data decides: a value the view feeds it may be a clock keyword, which the live "
+                    "view reads at the time of each read)"
+                    if data_dependent
+                    else ", so it cannot be maintained deterministically by incremental triggers"
+                )
+                + "."
+            ),
+            mitigation=mitigation,
+        )
+
+    def _timestamp_zone_limitations(
+        self, strategy: Optional[MaintenanceStrategy], reported: Iterable[TransparencyLimitation]
+    ) -> List[TransparencyLimitation]:
+        """A MySQL/MariaDB TIMESTAMP converted to the writer's time zone when the view is maintained."""
+        if self.dialect != Dialect.MYSQL or any(lim.code == "NONDETERMINISTIC_EXPR" for lim in reported):
+            return []
+        use = first_zone_dependent_timestamp_use(
+            self.view.raw_select_sql, self._schemas_lower, self.engine_version,
+            aggregates_read_later=strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and self._decomposed_ok,
+        )
+        return [] if use is None else [self._nondeterminism_limitation(use)]
 
     def _order_sensitive_aggregate_limitations(
         self, strategy: MaintenanceStrategy, alg_mode: str

@@ -249,11 +249,12 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
             pre_strategy, pre_mode = stage5._select_strategy_and_mode()
         except Exception:
             pre_strategy = pre_mode = None  # surfaced by validation below
+        mode_limitations = tuple(stage5._timestamp_zone_limitations(pre_strategy, limitations))
         if pre_strategy is not None and pre_mode is not None:
-            mode_limitations = tuple(stage5._order_sensitive_aggregate_limitations(pre_strategy, pre_mode))
-            if mode_limitations:
-                limitations = limitations + mode_limitations
-                stage5 = stage5._with_context(stage5.context.with_updates(limitations=limitations))
+            mode_limitations += tuple(stage5._order_sensitive_aggregate_limitations(pre_strategy, pre_mode))
+        if mode_limitations:
+            limitations = limitations + mode_limitations
+            stage5 = stage5._with_context(stage5.context.with_updates(limitations=limitations))
         stage5._enforce_limitations()
         stage5._validate_schema_and_view()
 

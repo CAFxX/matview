@@ -21,6 +21,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..logical_ir import IncrementalBackfillSpec, MaterializedViewPlan
+from ..nondeterminism import is_timestamp
 from ..sql_frontend import (
     _ast_table_expr,
     _tokenize_sql,
@@ -764,6 +765,22 @@ class DialectEmitMixin(MixinHost):
         )
         return table, table_ddl, trigger, trigger_ddl
 
+    def _mysql_handles_timestamps(self) -> bool:
+        """Whether maintenance reads a TIMESTAMP column: one the view names (or takes by ``*`` or NATURAL JOIN), or
+        a primary key column, which identifies rows."""
+        root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        names = {node.name.lower() for node in root.find_all(sqlglot_exp.Identifier)}
+        every = any(
+            isinstance(star.parent, (sqlglot_exp.Select, sqlglot_exp.Column)) for star in root.find_all(sqlglot_exp.Star)
+        ) or any(str(join.args.get("method") or "").upper() == "NATURAL" for join in root.find_all(sqlglot_exp.Join))
+        referenced = {table.lower() for table in self.view.referenced_tables}
+        return any(
+            is_timestamp(column)
+            and (every or column.name.lower() in names or column.name in table.pk_columns)
+            for name, table in self._schemas_lower.items() if name in referenced
+            for column in table.columns.values()
+        )
+
     def _emit_dialect_triggers_for_table(
         self,
         view_name: str,
@@ -1044,6 +1061,7 @@ class DialectEmitMixin(MixinHost):
             return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
 
         elif self.dialect == Dialect.MYSQL:
+            pin_zone = self._mysql_handles_timestamps()
             ins_block = "\n        ".join(ins_stmts)
             del_block = "\n        ".join(del_stmts)
             minus_block = "\n        ".join(upd_old_stmts)
@@ -1231,21 +1249,21 @@ class DialectEmitMixin(MixinHost):
                 )
 
             trig_ins = render_procedural_sql(
-                "mysql_row_trigger",
+                "mysql_row_trigger", pin_zone=pin_zone,
                 trg_name=t_ai_name,
                 event="INSERT",
                 q_base_t=q_base_t,
                 body=_guarded_body(ins_section),
             )
             trig_del = render_procedural_sql(
-                "mysql_row_trigger",
+                "mysql_row_trigger", pin_zone=pin_zone,
                 trg_name=t_ad_name,
                 event="DELETE",
                 q_base_t=q_base_t,
                 body=_guarded_body(del_section),
             )
             trig_upd = render_procedural_sql(
-                "mysql_row_trigger",
+                "mysql_row_trigger", pin_zone=pin_zone,
                 trg_name=t_au_name,
                 event="UPDATE",
                 q_base_t=q_base_t,
@@ -1259,7 +1277,7 @@ class DialectEmitMixin(MixinHost):
             if not mysql_prelock:
                 assert bu_count_stmt is not None
                 trig_bu = render_procedural_sql(
-                    "mysql_row_trigger", trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
+                    "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
                     q_base_t=q_base_t, body=bu_count_stmt,
                 )
                 return [trig_bu, trig_ins, trig_del, trig_upd], [t_bu_name, *t_names], []
@@ -1287,15 +1305,15 @@ class DialectEmitMixin(MixinHost):
             t_bi_name = self._bounded_ident(f"{p}trg_", stem, "_bi")
             t_bd_name = self._bounded_ident(f"{p}trg_", stem, "_bd")
             trig_bi = render_procedural_sql(
-                "mysql_row_trigger", trg_name=t_bi_name, timing="BEFORE", event="INSERT",
+                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bi_name, timing="BEFORE", event="INSERT",
                 q_base_t=q_base_t, body=g_new,
             )
             trig_bd = render_procedural_sql(
-                "mysql_row_trigger", trg_name=t_bd_name, timing="BEFORE", event="DELETE",
+                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bd_name, timing="BEFORE", event="DELETE",
                 q_base_t=q_base_t, body=g_old,
             )
             trig_bu = render_procedural_sql(
-                "mysql_row_trigger", trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
+                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
                 q_base_t=q_base_t, body=bu_full_body,
             )
             return (

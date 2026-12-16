@@ -2858,6 +2858,34 @@ MUTANTS = (
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_named_remedies_register_and_equal_the_live_view"
         ),
     ),
+    Mutant(
+        name="mysql-zone-dependent-timestamp-not-refused",
+        source_path="matview/compiler.py",
+        original="mode_limitations = tuple(stage5._timestamp_zone_limitations(pre_strategy, limitations))",
+        replacement="mode_limitations = ()",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
+    Mutant(
+        name="mysql-reader-view-expressions-taken-as-stored",
+        source_path="matview/nondeterminism.py",
+        original="    if aggregates_read_later and isinstance(root, sqlglot_exp.Select):",
+        replacement="    if False:",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-timestamp-trigger-not-pinned",
+        source_path="matview/dialects/templates.py",
+        original="        SET SESSION time_zone = '+00:00';\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
 )
 
 

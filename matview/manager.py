@@ -771,7 +771,9 @@ class MaterializedViewManager:
                 self._commit()
             if operation in self._CATALOG_CHANGING_OPERATIONS:
                 self._lock_catalog_for_change()
-            yield
+            # apply_schema_ddl runs the caller's own statements, which keep the caller's zone.
+            with self._mysql_utc_time_zone(pin=operation != "apply_schema_ddl"):
+                yield
             succeeded = True
         finally:
             self._lifecycle_depth = 0
@@ -801,6 +803,23 @@ class MaterializedViewManager:
                         if dbapi_transaction_state(self.conn) is not False:
                             self._rollback()
                         layer.autocommit = True
+
+    @contextmanager
+    def _mysql_utc_time_zone(self, pin: bool = True) -> Iterator[None]:
+        """MySQL/MariaDB: copy TIMESTAMPs in UTC while filling a backing table, then restore the session's zone.
+        Through a named zone with a DST fold, two instants that share a wall time would become one."""
+        if self.dialect != Dialect.MYSQL or not pin:
+            yield
+            return
+        with self._cursor() as cur:
+            cur.execute("SELECT @@SESSION.time_zone")
+            zone = cur.fetchone()[0]
+            cur.execute("SET SESSION time_zone = '+00:00'")
+        try:
+            yield
+        finally:
+            with self._cursor() as cur:
+                cur.execute("SET SESSION time_zone = %s", (zone,))
 
     def _pg_pin_search_path(self) -> Optional[str]:
         """PostgreSQL: run a lifecycle operation, and record in every function it
@@ -5471,13 +5490,14 @@ class MaterializedViewManager:
                     # mode): the simplest path that restores maintenance.
                     self._begin_bulk_transaction(cur)
                     self._bulk_require_unchanged_catalog(catalog, catalog_lock)
-                    self._bulk_refresh(
-                        cur,
-                        targets,
-                        False,
-                        recreate_triggers=not session_bypass,
-                        all_catalog_views=list(catalog.keys()),
-                    )
+                    with self._mysql_utc_time_zone():
+                        self._bulk_refresh(
+                            cur,
+                            targets,
+                            False,
+                            recreate_triggers=not session_bypass,
+                            all_catalog_views=list(catalog.keys()),
+                        )
                     self._commit()
                 except BaseException as recovery_exc:
                     self._bulk_rollback("recovering from a block that ended the transaction failed")
@@ -5506,13 +5526,14 @@ class MaterializedViewManager:
             try:
                 if suspends:
                     self._bulk_require_unchanged_catalog(catalog, catalog_lock)
-                    self._bulk_refresh(
-                        cur,
-                        targets,
-                        use_shadow_swap,
-                        recreate_triggers=not session_bypass,
-                        all_catalog_views=list(catalog.keys()),
-                    )
+                    with self._mysql_utc_time_zone():
+                        self._bulk_refresh(
+                            cur,
+                            targets,
+                            use_shadow_swap,
+                            recreate_triggers=not session_bypass,
+                            all_catalog_views=list(catalog.keys()),
+                        )
                 self._commit()
                 if dbapi_transaction_state(self.conn) is not False:
                     raise RuntimeError(

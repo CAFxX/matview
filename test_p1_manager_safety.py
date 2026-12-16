@@ -441,6 +441,8 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
             class InterceptingCursor(CursorTrackingWrapper):
                 def execute(self, sql: str, *a: Any, **kw: Any) -> Any:
                     executed_statements.append(sql)
+                    if "time_zone" in sql:  # SQLite has none: saving and restoring the zone changes nothing
+                        return self._real_cursor.execute("SELECT 'SYSTEM'")
                     if "CREATE TRIGGER" in sql.upper():
                         raise sqlite3.OperationalError("Simulated MySQL trigger error (e.g. syntax or permission)")
                     # If simulating MySQL on SQLite, adjust MySQL-specific clauses so DDL succeeds in SQLite
