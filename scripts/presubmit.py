@@ -596,7 +596,7 @@ def build_jobs(workflow: Mapping[str, Any], job_ids: Sequence[str]) -> List[Job]
                 cond_raw = s.get("if")
                 if cond_raw is None:
                     cond = "success"
-                elif _strip_expr(cond_raw) == "always()":
+                elif _strip_expr(cond_raw) in ("always()", "!cancelled()"):
                     cond = "always"
                 elif _strip_expr(cond_raw) == "failure()":
                     cond = "failure"
@@ -1061,6 +1061,7 @@ class Executor:
             "GITHUB_STEP_SUMMARY": str(job_dir / "step-summary.md"),
             "RUNNER_OS": "Linux",
             "RUNNER_TEMP": str(job_dir / "tmp"),
+            "GITHUB_PATH": str(job_dir / "github-path"),
             "LANG": "C.UTF-8",
             "TZ": "UTC",
             "PRESUBMIT": "1",
@@ -1228,9 +1229,13 @@ class Executor:
             res.python = out.strip() if rc == 0 else interp[1]
             return StepResult(step.name, "emulated", f"venv from {interp[0]} ({res.python})")
         script = step.run or ""
-        if self.venv_cache is not None and "pip install" in script and (Path(env.get("VIRTUAL_ENV", "/nonexistent")) / ".presubmit-ok").exists():
+        # A step that also extends GITHUB_PATH installs into the job directory: it runs every time.
+        if self.venv_cache is not None and "pip install" in script and "GITHUB_PATH" not in script and (Path(env.get("VIRTUAL_ENV", "/nonexistent")) / ".presubmit-ok").exists():
             return StepResult(step.name, "skipped", "fast tier: cached venv already provisioned")
         senv = dict(env)
+        added = Path(env.get("GITHUB_PATH", os.devnull))
+        if added.is_file():  # directories earlier steps added, newest first, as on the runner
+            senv["PATH"] = os.pathsep.join([*reversed(added.read_text().split()), senv.get("PATH", "")])
         senv.update({k: rewrite_host_ports(v, cplan.port_map, self.opts.host) for k, v in step.env.items()})
         script = transform_script(script, cplan, runtime=runtime, host=self.opts.host, bind=self.opts.bind,
                                   allow_sudo=self.opts.allow_sudo)

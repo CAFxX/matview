@@ -1286,8 +1286,8 @@ jobs:
           docker cp mysql-compat-srv:/var/tmp/server-watch.log - | tar -xO | tail -n 120
 
   # Bug-class lint, run in parallel with the matrix (no `needs`: it never delays
-  # or is delayed by another job). NOT part of `CI success` and not a required
-  # check yet: the gate is aggregated below. Plain pinned tools, no container
+  # or is delayed by another job). Part of `CI success` on every path, so a lint
+  # failure blocks the merge. Plain pinned tools, no container
   # image (measured about 3 s of linting): ruff with the narrow rule set of
   # .ruff.toml (`make lint`), actionlint (with shellcheck, preinstalled on the
   # runner) on the workflows, yamllint (.yamllint.yml) and gitleaks
@@ -1358,6 +1358,7 @@ jobs:
     needs:
       - classify
       - docs-only
+      - lint
       - sqlite
       - sqlite-mutation
       - sqlite-compat
@@ -1388,11 +1389,11 @@ jobs:
               print("::error::tree_verified without evidence on a push (or on the documentation-only path)")
               sys.exit(1)
           required_jobs = (
-              ["classify", "docs-only"]
+              ["classify", "docs-only", "lint"]
               if docs_only
-              else ["classify"]
+              else ["classify", "lint"]
               if tree_verified
-              else ["classify", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
+              else ["classify", "lint", "sqlite", "sqlite-mutation", "sqlite-compat", "postgres", "mysql", "mysql-compat"]
           )
           unsuccessful = {
               name: results[name]["result"]

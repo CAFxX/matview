@@ -220,8 +220,8 @@ class DriftTests(unittest.TestCase):
 
     def test_gate_jobs_match_ci_success(self) -> None:
         needs = set(RAW_WF["jobs"]["ci-success"]["needs"])
-        # A job without an `if` runs on every PR, so it is required on both paths
-        # (none today; see test_job_without_if_must_be_required_on_both_paths).
+        # A job without an `if` (today `lint`) runs on every PR, so it is required on
+        # both paths (see test_job_without_if_must_be_required_on_both_paths).
         # Independent of the production extractor.
         always = {jid for jid in needs if "if" not in RAW_WF["jobs"][jid]} - {"classify"}
         self.assertEqual(set(self.gate), needs - {"classify", "docs-only"} - always)
@@ -389,20 +389,20 @@ class DriftTests(unittest.TestCase):
         accepted only when all three aggregator lists require it; a gated job keeps
         its single path.
 
-        The workflow has no such job today (the SQL showcase check is a task of the
-        `sqlite` job and a step of `docs-only`, to stay within the 20-job cap), so
-        the rule is exercised on a copy that gains one."""
+        The rule is exercised on a copy that gains a second such job beside `lint`."""
         def workflow(docs_list: str, full_tail: str, verified: str = '["classify", "always"]') -> Dict[str, Any]:
             wf = yaml.safe_load(CI_YML.read_text())
             wf["jobs"]["always"] = {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
             wf["jobs"]["ci-success"]["needs"].append("always")
             step = wf["jobs"]["ci-success"]["steps"][0]
             run = step["run"]
-            self.assertIn('["classify", "docs-only"]', run)
+            self.assertIn('["classify", "docs-only", "lint"]', run)
             self.assertIn('"mysql-compat"]', run)
-            self.assertIn('else ["classify"]\n', run)
-            run = run.replace('else ["classify"]\n', f"else {verified}\n")
-            step["run"] = run.replace('["classify", "docs-only"]', docs_list).replace('"mysql-compat"]', full_tail)
+            self.assertIn('else ["classify", "lint"]\n', run)
+            # `lint` has no `if` either: it stays in the lists the variants below replace.
+            run = run.replace('else ["classify", "lint"]\n', f'else {verified[:-1]}, "lint"]\n')
+            step["run"] = run.replace('["classify", "docs-only", "lint"]', f'{docs_list[:-1]}, "lint"]').replace(
+                '"mysql-compat"]', full_tail)
             return wf
 
         docs, full = ps.extract_required_jobs(workflow('["classify", "docs-only", "always"]', '"mysql-compat", "always"]'))
@@ -437,8 +437,8 @@ class DriftTests(unittest.TestCase):
         original = run_of(yaml.safe_load(CI_YML.read_text()))
         self.assertEqual(ps.extract_required_jobs(yaml.safe_load(CI_YML.read_text())), ps.extract_required_jobs(RAW_WF))
         for old, new in (
-            ('else ["classify"]\n', 'else ["classify", "docs-only"]\n'),   # the verified path demands more
-            ('else ["classify"]\n', 'else []\n'),                          # ... or nothing at all
+            ('else ["classify", "lint"]\n', 'else ["classify", "docs-only"]\n'),   # the verified path demands more
+            ('else ["classify", "lint"]\n', 'else []\n'),                          # ... or nothing at all
             ("if tree_verified\n", "if docs_only\n"),                      # keyed on the wrong flag
         ):
             self.assertEqual(original.count(old), 1, old)
@@ -717,7 +717,7 @@ class StampTests(TmpCase):
         data = json.loads(outcome.stamp.read_text())
         self.assertEqual(data["tree"], git(repo, "rev-parse", "HEAD^{tree}").strip())
         self.assertEqual(data["head"], git(repo, "rev-parse", "HEAD").strip())
-        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 1 + 3 * 2 + 2 * 2 + (1 + 2 * 2))
+        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 1 + 3 * 2 + 2 * 2 + (1 + 2 * 2) + 1)
         self.assertTrue(data["not_covered"])
         self.assertTrue(str(outcome.stamp).startswith(str(repo / ".git")))
         self.assertEqual(git(repo, "status", "--porcelain").strip(), "")
@@ -789,7 +789,7 @@ class StampTests(TmpCase):
         outcome, text = run_fake(repo, FakeRunner(), self.tmp, base="mid")
         self.assertEqual(outcome.exit_code, ps.EXIT_GREEN, text)
         self.assertTrue(outcome.docs_only)
-        self.assertEqual([r.key for r in outcome.results], ["classify", "docs-only"])
+        self.assertEqual([r.key for r in outcome.results], ["classify", "docs-only", "lint"])
         self.assertTrue(json.loads(outcome.stamp.read_text())["docs_only"])
         self.assertTrue(self.check(repo, base="mid")[0])
         ok, msg = self.check(repo, base="base")
