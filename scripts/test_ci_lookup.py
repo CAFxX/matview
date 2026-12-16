@@ -750,7 +750,7 @@ class TestWorkflowWiring(unittest.TestCase):
         run = cls.wf["jobs"]["ci-success"]["steps"][0]["run"]
         cls.aggregator = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\s*$", run, re.S).group(1))  # type: ignore[union-attr]
         cls.needs: List[str] = list(cls.wf["jobs"]["ci-success"]["needs"])
-        cls.gates = [j for j in cls.needs if j not in ("classify", "docs-only")]
+        cls.gates = [j for j in cls.needs if j not in ("classify", "docs-only", "lint")]
 
     def aggregate(self, results: Dict[str, str], outputs: Dict[str, str], event: str = "push") -> subprocess.CompletedProcess[str]:
         needs = {j: {"result": results.get(j, "success"), "outputs": {}} for j in self.needs}
@@ -771,6 +771,8 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertEqual(self.wf["jobs"]["docs-only"]["if"], "needs.classify.outputs.docs_only == 'true'")
         for job in self.gates + ["docs-only"]:
             self.assertEqual(self.wf["jobs"][job]["needs"], "classify", job)
+        self.assertNotIn("if", self.wf["jobs"]["lint"])  # lint runs on every path
+        self.assertNotIn("needs", self.wf["jobs"]["lint"])
 
     def test_only_the_lookup_step_sets_the_verified_outputs_and_only_on_a_master_push(self) -> None:
         classify = self.wf["jobs"]["classify"]
@@ -835,17 +837,21 @@ class TestWorkflowWiring(unittest.TestCase):
     def test_the_ordinary_paths_are_unchanged(self) -> None:
         full = {"docs_only": "false"}
         self.assertEqual(self.aggregate({}, full).returncode, 0)
-        for job in ["classify", *self.gates]:
+        for job in ["classify", "lint", *self.gates]:
             self.assertNotEqual(self.aggregate({job: "failure"}, full).returncode, 0, job)
             self.assertNotEqual(self.aggregate({job: "skipped"}, full).returncode, 0, job)
         docs = {"docs_only": "true"}
         self.assertEqual(self.aggregate(self.skipped() | {"docs-only": "success"}, docs).returncode, 0)
         self.assertNotEqual(self.aggregate(self.skipped(), docs).returncode, 0)
+        verified = {"docs_only": "false", "tree_verified": "true", "tree_evidence": "e"}
+        for result in ("failure", "cancelled", "skipped"):  # lint is required on the short paths too
+            self.assertNotEqual(self.aggregate(self.skipped() | {"docs-only": "success", "lint": result}, docs).returncode, 0, result)
+            self.assertNotEqual(self.aggregate(self.skipped() | {"lint": result}, verified).returncode, 0, result)
 
     @settings(max_examples=80, deadline=None)
     @given(
         results=st.fixed_dictionaries({j: st.sampled_from(["success", "failure", "skipped", "cancelled"])
-                                       for j in ["classify", "docs-only", "sqlite", "sqlite-mutation", "sqlite-compat",
+                                       for j in ["classify", "docs-only", "lint", "sqlite", "sqlite-mutation", "sqlite-compat",
                                                  "postgres", "mysql", "mysql-compat"]}),
         outputs=st.fixed_dictionaries({}, optional={
             "docs_only": st.sampled_from(["true", "false", "", "True"]),
@@ -863,11 +869,11 @@ class TestWorkflowWiring(unittest.TestCase):
         if verified and not proven:
             wanted = False
         elif docs:
-            wanted = results["classify"] == results["docs-only"] == "success"
+            wanted = results["classify"] == results["docs-only"] == results["lint"] == "success"
         elif verified:
-            wanted = results["classify"] == "success"
+            wanted = results["classify"] == results["lint"] == "success"
         else:
-            wanted = all(results[j] == "success" for j in ["classify", *self.gates])
+            wanted = all(results[j] == "success" for j in ["classify", "lint", *self.gates])
         self.assertEqual(done.returncode == 0, wanted, (results, outputs, event, done.stdout))
         if done.returncode == 0 and any(results[j] != "success" for j in self.gates):
             self.assertTrue(docs or proven, "gate jobs not green and no skip policy applies")
