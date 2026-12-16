@@ -11,15 +11,16 @@ Output types and collations come from ``information_schema.COLUMNS``; the
 canonical text from ``information_schema.VIEWS``; relations from
 ``VIEW_TABLE_USAGE`` (MySQL 8.0.13+) or the canonical text (MariaDB, which
 lacks it); column reads from the canonical text, which qualifies every column.
-Stored functions (``VIEW_ROUTINE_USAGE``, on MariaDB the canonical text) that
-may read tables (``SQL_DATA_ACCESS`` ``READS SQL DATA`` or ``MODIFIES SQL
-DATA``, or not listed) mark the relations incomplete: what their bodies read
-is not listed. A function declared ``NO SQL`` or ``CONTAINS SQL`` reads no
-table by its declaration, which the server does not enforce.
+Stored functions (``VIEW_ROUTINE_USAGE``, on MariaDB the canonical text) always
+mark the relations incomplete: what their bodies read is not listed, and the
+declared SQL data access is advisory. ``information_schema.ROUTINES`` gives each
+function's declared determinism (``FunctionRef.volatility``). The storage engine of each base table is
+``information_schema.TABLES.ENGINE`` (``RelationRef.storage_engine``).
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from matview.binding import (
@@ -397,7 +398,7 @@ def _read_back(
         return walked
     relations, reads, walk_complete, complete, quoted = walked
     views = [(schema, view_name)] + [(r.schema, r.name) for r in relations if r.kind == "view"]
-    functions = quoted if session.engine == "mariadb" else _functions(cur, session, views)
+    functions = _declared(cur, quoted if session.engine == "mariadb" else _functions(cur, session, views))
     gaps = ((() if walk_complete else (_CAVEAT_UNRESOLVED,))
             + _function_gaps(functions))
     relations_complete = not gaps
@@ -427,18 +428,22 @@ def _read_back(
     )
 
 
-def _kinds(cur: Any, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
-    """``table`` or ``view`` for each (schema, name) that exists, in one query."""
+def _kinds(cur: Any, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], Tuple[str, Optional[str]]]:
+    """(``table`` or ``view``, the storage engine the server reports or None) for each
+    (schema, name) that exists, in one query."""
     if not keys:
         return {}
     ordered = sorted(keys)
     match = " OR ".join("(TABLE_SCHEMA = %s AND TABLE_NAME = %s)" for _ in ordered)
-    out: Dict[Tuple[str, str], str] = {}
-    for schema, name, kind in _rows(cur, f"SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES "
-                                         f"WHERE {match}", tuple(v for key in ordered for v in key)):
+    out: Dict[Tuple[str, str], Tuple[str, Optional[str]]] = {}
+    for schema, name, kind, engine in _rows(
+        cur, f"SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES WHERE {match}",
+        tuple(v for key in ordered for v in key),
+    ):
         key = (_text(schema), _text(name))
         if key in keys:
-            out[key] = "view" if _text(kind).upper() in ("VIEW", "SYSTEM VIEW") else "table"
+            out[key] = ("view" if _text(kind).upper() in ("VIEW", "SYSTEM VIEW") else "table",
+                        None if engine is None else _text(engine))
     return out
 
 
@@ -492,10 +497,12 @@ def _walk(
                 cur, "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE "
                      "WHERE VIEW_SCHEMA = %s AND VIEW_NAME = %s", (schema, view_name))}
         for key in keys:
-            kind = kinds.get(key)
-            if kind is None:
+            listed = kinds.get(key)
+            if listed is None:
                 continue  # unknown to information_schema: already marked incomplete
-            relations.add(RelationRef(schema=key[0], name=key[1], kind=kind))
+            kind, engine = listed
+            relations.add(RelationRef(schema=key[0], name=key[1], kind=kind,
+                                      storage_engine=engine if kind == "table" else None))
             if kind == "view" and key not in seen:
                 seen.add(key)
                 rows = _rows(cur, "SELECT VIEW_DEFINITION FROM information_schema.VIEWS "
@@ -505,7 +512,7 @@ def _walk(
                                       f"the definition of view {key[0]}.{key[1]} is not visible (SHOW VIEW)")
                 pending.append((key[0], _text(rows[0][0]), depth + 1))
         for s, t, c in found.reads:
-            if kinds.get((s, t)) == "table":
+            if kinds.get((s, t), ("", None))[0] == "table":
                 reads.add(ColumnRead(schema=s, table=t, column=c))
     # VIEW_TABLE_USAGE (MySQL) is a cross-check only: MySQL 8.4 lists the
     # ALIAS of a view read through an alias (``m1_w w`` gives ``w``), so the
@@ -529,21 +536,35 @@ def _function_gaps(functions: Tuple[FunctionRef, ...]) -> Tuple[str, ...]:
     return (_CAVEAT_FUNCTIONS,) if functions else ()
 
 
+def _declared(cur: Any, functions: Tuple[FunctionRef, ...]) -> Tuple[FunctionRef, ...]:
+    """``functions`` with the volatility their declaration gives (``deterministic``, or
+    ``volatile`` for ``NOT DETERMINISTIC``), from ``information_schema.ROUTINES``, which
+    lists the stored functions the account may execute; one it does not list (a loadable
+    function, or one invisible to the account) has no volatility."""
+    if not functions:
+        return ()
+    # The database name is compared as the catalog gives it (lower_case_table_names decides its case); the
+    # function name is never case-sensitive.
+    keys = sorted({(f.schema or "", f.name.lower()) for f in functions})
+    match = " OR ".join("(ROUTINE_SCHEMA = %s AND LOWER(ROUTINE_NAME) = %s)" for _ in keys)
+    listed = {
+        (_text(s), _text(n).lower()): "deterministic" if _text(d).upper() == "YES" else "volatile"
+        for s, n, d in _rows(
+            cur, "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, IS_DETERMINISTIC FROM information_schema.ROUTINES "
+                 f"WHERE ROUTINE_TYPE = 'FUNCTION' AND ({match})", tuple(v for k in keys for v in k))
+    }
+    return tuple(replace(f, volatility=listed.get((f.schema or "", f.name.lower()))) for f in functions)
+
+
 def _functions(cur: Any, session: RegistrationSession, views: List[Tuple[str, str]]) -> Tuple[FunctionRef, ...]:
     """Stored functions MySQL records for any of ``views`` (the bind view and
     those it reads through)."""
-    out: List[FunctionRef] = []
     match = " OR ".join("(u.TABLE_SCHEMA = %s AND u.TABLE_NAME = %s)" for _ in views)
-    for schema, name, deterministic in _rows(
+    names = _rows(
         cur,
-        "SELECT DISTINCT u.SPECIFIC_SCHEMA, u.SPECIFIC_NAME, r.IS_DETERMINISTIC FROM information_schema.VIEW_ROUTINE_USAGE u "
-        "LEFT JOIN information_schema.ROUTINES r ON r.ROUTINE_SCHEMA = u.SPECIFIC_SCHEMA "
-        "AND r.ROUTINE_NAME = u.SPECIFIC_NAME AND r.ROUTINE_TYPE = 'FUNCTION' "
+        "SELECT DISTINCT u.SPECIFIC_SCHEMA, u.SPECIFIC_NAME FROM information_schema.VIEW_ROUTINE_USAGE u "
         f"WHERE {match}",
         tuple(v for key in views for v in key),
-    ):
-        volatility = None if deterministic is None else ("deterministic" if _text(deterministic) == "YES"
-                                                         else "volatile")
-        out.append(FunctionRef(schema=_text(schema), name=_text(name), volatility=volatility, returns_set=False))
-    return tuple(sorted(out, key=lambda f: (f.schema or "", f.name)))
-
+    )
+    return tuple(sorted((FunctionRef(schema=_text(s), name=_text(n), volatility=None, returns_set=False) for s, n in names),
+                        key=lambda f: (f.schema or "", f.name)))

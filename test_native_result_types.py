@@ -4880,16 +4880,6 @@ def _wire_mismatches(engine: Dialect, mv: Sequence[Any], live: Sequence[Any], mv
 
 
 
-# Group-key defects also on master (TODO.md "P0 MySQL group keys"): a TEXT key
-# needs an index prefix in every key matview creates, and a boolean key's
-# encoding collides in __mv_pk. Labels as the failures spell them
-# ("<shape> <expression>"). (A binary-string key is a full refresh, exact:
-# test_group_key_collation.py::test_binary_string_keys_stay_exact.)
-_KNOWN_GROUP_KEY_DEFECTS: Dict[Dialect, FrozenSet[str]] = {
-    Dialect.MYSQL: frozenset({"key tx", "key NOT bo"}),
-}
-
-
 class NativeExpressionResultTypesTest(unittest.TestCase):
     def test_expression_result_types_match_live_view(self) -> None:
         engines = _native_engines()
@@ -5149,14 +5139,6 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
                 conn.close()
         if os.environ.get("MATVIEW_SWEEP_VERBOSE"):
             print(f"{engine.value}: {len(pairs)} views compared, {len(refused)} refused: {sorted(refused)}")
-        known = _KNOWN_GROUP_KEY_DEFECTS.get(engine, frozenset())
-        def label(failure: str) -> str:  # "<step> <shape> <expr>" or "<shape> <expr>"
-            words = failure.split(":")[0].split(" ")
-            return " ".join(words[1:] if words[0] == "initial" or words[0].startswith("dml") else words)
-
-        # The known MySQL/MariaDB group-key defects (TODO.md), excluded here
-        # only; every other divergence fails.
-        failures = [f for f in failures if label(f) not in known]
         self.assertEqual(failures, [], f"{len(failures)} divergences from the live view:\n" + "\n".join(failures))
 
 

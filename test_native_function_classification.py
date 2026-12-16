@@ -1300,7 +1300,7 @@ class MysqlTests(unittest.TestCase):
         cur.execute("CREATE FUNCTION crc32(x INT) RETURNS INT DETERMINISTIC RETURN 42")
         if self.mariadb:
             cur.execute(
-                "CREATE AGGREGATE FUNCTION isum(x INT) RETURNS INT BEGIN "
+                "CREATE AGGREGATE FUNCTION isum(x INT) RETURNS INT DETERMINISTIC BEGIN "
                 "DECLARE s INT DEFAULT 0; DECLARE CONTINUE HANDLER FOR NOT FOUND RETURN s; "
                 "LOOP FETCH GROUP NEXT ROW; SET s = s + IFNULL(x, 0); END LOOP; END"
             )
@@ -1343,9 +1343,11 @@ class MysqlTests(unittest.TestCase):
 
     # --- session- and clock-dependent expressions --------------------------------
 
-    # Arguments tried, in order, until the server accepts a call of a built-in.
+    # Arguments of the calls tried for each built-in: every set the server accepts takes part (DAYNAME(1) is accepted
+    # and NULL under every setting, DAYNAME('2024-03-05') is not).
     _PROBE_ARGUMENTS = (
         "", "1", "'2024-01-01 10:00:00'", "1, 1", "'a'", "'2024-01-01 10:00:00', 1", "'a', 1", "1, 1, 1", "'a', 'b', 'c'",
+        "'2024-03-05'", "'2024-03-05', '%W %a %M %b %p %j %w %U %u %V %v %x %X %c %e'", "'2023-01-01', 0",
     )
     # Built-ins the probes cannot show varying, though they are not stable.
     _UNOBSERVED = {
@@ -1398,7 +1400,7 @@ class MysqlTests(unittest.TestCase):
                 mc.execute("SET time_zone = '-12:00'")
                 for setting in (
                     "time_zone = '+12:30'", "lc_time_names = 'de_DE'", "block_encryption_mode = 'aes-256-ecb'",
-                    "div_precision_increment = 10",
+                    "div_precision_increment = 10", "default_week_format = 3",
                 ):
                     try:
                         oc.execute(f"SET {setting}")
@@ -1406,27 +1408,31 @@ class MysqlTests(unittest.TestCase):
                         lacking.add(setting.split()[0])
                 calls: dict = {}
                 first: dict = {}
+                accepted: dict = {}
                 for name in chunk:
                     for args in self._PROBE_ARGUMENTS:
                         try:
                             mc.execute(f"SELECT {name}({args})")
-                            first[name] = repr(mc.fetchall())
-                            calls[name] = args
-                            break
+                            first[(name, args)] = repr(mc.fetchall())
+                            accepted.setdefault(name, []).append(args)
                         except pymysql.err.MySQLError:
                             continue
+                    if name in accepted:
+                        calls[name] = accepted[name][0]
                 time.sleep(1.1)
                 varying = {}
-                for name, args in calls.items():
-                    mc.execute(f"SELECT {name}({args})")
-                    reads = [repr(mc.fetchall())]
-                    for preamble in ("INSERT INTO probe_rows (v) VALUES (1), (2), (3)", "SELECT SQL_CALC_FOUND_ROWS * FROM probe_rows LIMIT 1"):
-                        oc.execute(preamble)
-                        oc.fetchall()
-                        oc.execute(f"SELECT {name}({args})")
-                        reads.append(repr(oc.fetchall()))
-                    if any(r != first[name] for r in reads):
-                        varying[name] = args
+                for name, arguments in accepted.items():
+                    for args in arguments:
+                        mc.execute(f"SELECT {name}({args})")
+                        reads = [repr(mc.fetchall())]
+                        for preamble in ("INSERT INTO probe_rows (v) VALUES (1), (2), (3)", "SELECT SQL_CALC_FOUND_ROWS * FROM probe_rows LIMIT 1"):
+                            oc.execute(preamble)
+                            oc.fetchall()
+                            oc.execute(f"SELECT {name}({args})")
+                            reads.append(repr(oc.fetchall()))
+                        if any(r != first[(name, args)] for r in reads):
+                            varying[name] = calls[name] = args  # the call that shows it
+                            break
                 return calls, varying
             finally:
                 mine.close()

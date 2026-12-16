@@ -40,12 +40,21 @@ class Kind(enum.Enum):
     RANDOM = "a random generator"
     CONNECTION_STATE = "the state of the calling connection"
     SESSION_VARIABLE = "a session variable"
-    SESSION_SETTING = "a session setting (time_zone, block_encryption_mode)"
+    SESSION_SETTING = "a session setting (time_zone, block_encryption_mode, lc_time_names, default_week_format)"
     NON_DETERMINISTIC_FUNCTION = "a function the engine does not report as deterministic"
     DATA_DEPENDENT_CLOCK = "a stored value that may name the clock or the time zone"
 
 
-# Rewrites of a session-dependent call that compute without the session's zone (a native test runs each).
+# Rewrites of a session-dependent call that compute without the session's setting (a native test runs each).
+_DAY_NAMES = "ELT(WEEKDAY(c) + 1, 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')"
+_MONTH_NAMES = (
+    "ELT(MONTH(c), 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', "
+    "'October', 'November', 'December')"
+)
+_LOCALE_REMEDY = (
+    f"write {_DAY_NAMES} for DAYNAME(c) and {_MONTH_NAMES} for MONTHNAME(c) (c a date or datetime), and in "
+    "DATE_FORMAT keep to a literal format without %a %b %M %W (or compose the names the same way), or "
+)
 _SESSION_SETTING_REMEDIES = {
     "UNIX_TIMESTAMP": (
         "UNIX_TIMESTAMP is taken only of a TIMESTAMP column read directly from a base table (it returns the stored "
@@ -54,6 +63,12 @@ _SESSION_SETTING_REMEDIES = {
     **dict.fromkeys(
         ("FROM_UNIXTIME", "UNIXTOTIME"),
         "write CAST(DATE_ADD('1970-01-01 00:00:00', INTERVAL c SECOND) AS DATETIME) instead of FROM_UNIXTIME(c), or ",
+    ),
+    **dict.fromkeys(("DAYNAME", "TIMETOSTR", "TIME_TO_STR"), _LOCALE_REMEDY),
+    **dict.fromkeys(
+        ("WEEK", "EXTRACT"),
+        "give WEEK its mode, WEEK(c, 0) (what WEEK(c) returns while default_week_format is 0), and use "
+        "WEEK(c, 0) for EXTRACT(WEEK FROM c), or ",
     ),
 }
 
@@ -80,8 +95,8 @@ class NondeterministicUse:
             )
         if self.kind is Kind.SESSION_SETTING:
             return (
-                "The result depends on a setting of the session that evaluates it (time_zone, block_encryption_mode), "
-                "which differs between the writer and a reader: "
+                "The result depends on a setting of the session that evaluates it (time_zone, block_encryption_mode, "
+                "lc_time_names, default_week_format), which differs between the writer and a reader: "
                 + _SESSION_SETTING_REMEDIES.get(self.name, "")
                 + "have the writer store the converted value in a column."
             )
@@ -135,8 +150,18 @@ _MYSQL_CONNECTION_STATE = frozenset({
     "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS", "MASTER_GTID_WAIT", "BINLOG_GTID_POS",
     "PS_CURRENT_THREAD_ID", "PS_THREAD_ID", "NEXTVAL", "LASTVAL", "SETVAL", "NEXTVALUEFOR", "NEXT_VALUE_FOR",
 })
-# Depend on a session setting: time_zone (UNIX_TIMESTAMP() with no argument is the clock), block_encryption_mode.
-_MYSQL_SESSION_SETTING = frozenset({"FROM_UNIXTIME", "UNIX_TIMESTAMP", "UNIXTOTIME", "AES_ENCRYPT", "AES_DECRYPT", "KDF"})
+# Depend on a session setting: time_zone (UNIX_TIMESTAMP() with no argument is the clock), block_encryption_mode,
+# lc_time_names (day and month names: DAYNAME, MONTHNAME, DATE_FORMAT, which sqlglot models as TIME_TO_STR) and
+# default_week_format (WEEK and EXTRACT(WEEK ...) without a mode). The generated triggers freeze the creator's
+# sql_mode, character set and collation, and the scale of AVG, but not these (nor the scale of `/`: TODO.md SEM-F7).
+_MYSQL_SESSION_SETTING = frozenset({
+    "FROM_UNIXTIME", "UNIX_TIMESTAMP", "UNIXTOTIME", "AES_ENCRYPT", "AES_DECRYPT", "KDF",
+    "DAYNAME", "TIMETOSTR", "TIME_TO_STR", "WEEK", "EXTRACT",
+})
+# The conversion sqlglot makes of a MySQL date format (%W -> %A, %M -> %B; %a and %b stay; %i -> %M is minutes)
+# leaves exactly these specifiers for the weekday and month names that lc_time_names translates.
+_NAME_SPECIFIERS = frozenset("abAB")
+_MYSQL_LOCALE_AND_WEEK = frozenset({"DAYNAME", "TIMETOSTR", "TIME_TO_STR", "WEEK", "EXTRACT"})
 # Reserved words a view can write without parentheses.
 _MYSQL_BARE_KEYWORDS = frozenset({
     "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_USER", "LOCALTIME", "LOCALTIMESTAMP",
@@ -186,6 +211,53 @@ _MARIADB_SETTING_PINNED_AT = {"AES_ENCRYPT": 4, "AES_DECRYPT": 4, "KDF": 5}
 _MARIADB_SETTING_FROM = 11
 
 
+def _format_has_no_name(fmt: Optional[sqlglot_exp.Expr]) -> bool:
+    """Whether ``fmt``, as sqlglot converts a MySQL date format, is a literal with no weekday or month name
+    (``%%`` is a percent sign; unknown specifiers print their letter, so ``%A`` is refused too)."""
+    # MySQL prints a literal of a view's text with its character set introducer (_utf8mb4'%Y-%m'), which sqlglot
+    # leaves unconverted: its specifiers are MySQL's own, where %M and %W are the names (and %i the minutes).
+    names = _NAME_SPECIFIERS
+    while isinstance(fmt, (sqlglot_exp.Introducer, sqlglot_exp.Paren)):
+        if isinstance(fmt, sqlglot_exp.Introducer):
+            names, fmt = names | frozenset("MW"), fmt.args.get("expression")
+        else:
+            fmt = fmt.this
+    if isinstance(fmt, sqlglot_exp.Concat) and all(isinstance(e, sqlglot_exp.Literal) and e.is_string for e in fmt.expressions):
+        # Adjacent literals ('%Y' '-%m') or CONCAT of literals: one constant, which sqlglot leaves unconverted.
+        names, text = names | frozenset("MW"), "".join(str(e.this) for e in fmt.expressions)
+    elif isinstance(fmt, sqlglot_exp.Literal) and fmt.is_string:
+        text = str(fmt.this)
+    else:
+        return False
+    i = 0
+    while i < len(text):
+        if text[i] != "%":
+            i += 1
+            continue
+        if text[i + 1:i + 2] == "%":
+            i += 2
+            continue
+        i += 2 if text[i + 1:i + 2] == "-" else 1  # a flag of the converted format (%-m)
+        if text[i:i + 1] in names:
+            return False
+        i += 1
+    return True
+
+
+def _setting_is_pinned(name: str, node: sqlglot_exp.Expr) -> bool:
+    """Whether a call of a function that depends on lc_time_names or default_week_format is written so the
+    setting cannot reach its value: a WEEK with its mode, an EXTRACT of another field, a date format that is a
+    literal without day or month names."""
+    if name == "WEEK":
+        return node.args.get("mode") is not None or (isinstance(node, sqlglot_exp.Anonymous) and _argument_count(node) > 1)
+    if name == "EXTRACT":
+        unit = node.this
+        return not (isinstance(unit, sqlglot_exp.Var) and str(unit.name).upper() == "WEEK")
+    if name in ("TIMETOSTR", "TIME_TO_STR"):
+        return _format_has_no_name(node.args.get("format"))
+    return False
+
+
 def _classify(
     name: str, node: sqlglot_exp.Expr, catalog: _Catalog, engine: Optional[EngineVersion] = None
 ) -> Optional[Kind]:
@@ -201,6 +273,8 @@ def _classify(
         # UNIX_TIMESTAMP() is the clock, UNIX_TIMESTAMP(x) converts in the session's zone.
         if name == "UNIX_TIMESTAMP" and _argument_count(node) == 0:
             return Kind.CLOCK
+        if name in _MYSQL_LOCALE_AND_WEEK and _setting_is_pinned(name, node):
+            return None
         if name in _MARIADB_SETTING_PINNED_AT and engine is not None and engine.is_mariadb and (
             engine.version[0] < _MARIADB_SETTING_FROM or _argument_count(node) >= _MARIADB_SETTING_PINNED_AT[name]
         ):

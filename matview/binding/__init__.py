@@ -194,11 +194,15 @@ class RelationRef:
     ``kind`` is ``table``, ``view``, ``materialized view``, ``foreign table``,
     ``partitioned table`` or ``partition`` (PostgreSQL: a partition, any
     level, of a partitioned table the definition reads). ``schema`` is the
-    PostgreSQL schema, the MySQL database, or ``main`` on SQLite."""
+    PostgreSQL schema, the MySQL database, or ``main`` on SQLite.
+    ``storage_engine`` is the engine MySQL/MariaDB report for a base table
+    (``information_schema.TABLES.ENGINE``, None when it reports none), and None
+    elsewhere."""
 
     schema: str
     name: str
     kind: str
+    storage_engine: Optional[str] = None
 
     @property
     def is_base(self) -> bool:
