@@ -2858,6 +2858,16 @@ MUTANTS = (
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_named_remedies_register_and_equal_the_live_view"
         ),
     ),
+    Mutant(
+        name="tier2-right-join-delta-not-inner",
+        source_path="matview/maintenance/tier2.py",
+        original='                elif idx > target_idx and j.on_condition and "RIGHT" in jt_up:',
+        replacement="                elif False:",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_right_join_writes_stay_o1_and_exact"
+        ),
+    ),
 )
 
 

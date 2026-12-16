@@ -574,6 +574,11 @@ class Tier2Mixin(MixinHost):
                     eff_join_type = "LEFT JOIN" if target_idx == 0 else "RIGHT JOIN"
                 elif idx == target_idx and j.on_condition and "RIGHT" not in jt_up and "FULL" not in jt_up:
                     eff_join_type = "INNER JOIN"
+                elif idx > target_idx and j.on_condition and "RIGHT" in jt_up:
+                    # A change to the left of a RIGHT JOIN affects only the right-side
+                    # rows that the changed row matches; keeping the unmatched ones
+                    # would scope every group.
+                    eff_join_type = "INNER JOIN"
                 else:
                     eff_join_type = j.join_type
                 join_parts.append(f"{eff_join_type} {tbl_expr}{on_sql}")
