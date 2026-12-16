@@ -65,8 +65,9 @@ ENGINES_END = "<!-- END GENERATED: engines -->"
 # cap, and the patterns below (progress notes, PR numbers, dates, the internal
 # Python API) belong in GUIDE.md, CONTRIBUTING.md, docs/ or TODO.md.
 README_MAX_LINES = 300
-# Flags of other tools that the documents mention (e.g. `pg_restore`).
-EXTERNAL_FLAGS = frozenset({"--disable-triggers"})
+# Flags of other tools that the documents mention: `pg_restore` and
+# `scripts/sql_showcase.py` (`--write` regenerates the showcase pages).
+EXTERNAL_FLAGS = frozenset({"--disable-triggers", "--write"})
 README_BANNED = (
     (r"\bReview\s+\d+\b", "a numbered review note"),
     (r"\bPR\s*#\s*\d+", "a PR number"),

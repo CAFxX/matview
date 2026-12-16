@@ -557,9 +557,12 @@ SQL and refusals](#supported-sql-and-refusals).
 
 ## Supported SQL and refusals
 
-For worked examples, with the selected strategy and the generated SQLite
-triggers for common SQL shapes, see the
-[SQL construct compilation showcase](docs/sql-construct-showcase.md).
+For worked examples, with the selected strategy and every object generated for
+common SQL shapes on SQLite, PostgreSQL, MySQL and MariaDB (triggers collapsed),
+see the [SQL construct compilation showcase](docs/sql-construct-showcase.md).
+The pages are generated from the compiler's output: after a change that alters
+the SQL it emits, regenerate them with `python3 scripts/sql_showcase.py --write`
+(CI fails with this command when they are stale).
 
 Input is one or more `CREATE VIEW name AS SELECT ...` (or `WITH ...`)
 statements in the target dialect, parsed with `sqlglot`. The strategy table in

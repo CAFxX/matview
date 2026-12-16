@@ -353,16 +353,32 @@ def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[
             raise PlanError(f"required job {jid!r} is not in CI success needs")
         if jid not in jobs:
             raise PlanError(f"required job {jid!r} does not exist")
+    # A job gated by the classifier belongs to exactly its path. A job with no
+    # `if` runs on every PR, so it must be required on both paths (it can break a
+    # docs-only change too); required on one path only, its other-path result
+    # would be silently ignored by the aggregator.
     for jid in full_req:
         if jid == "classify":
             continue
-        if _strip_expr(jobs[jid].get("if", "")) != _DOCS_NOT_TRUE:
-            raise PlanError(f"job {jid!r} is required on the full path but its 'if' is not {_DOCS_NOT_TRUE!r}")
+        cond = _strip_expr(jobs[jid].get("if", ""))
+        if cond == "" and jid in docs_req:
+            continue
+        if cond != _DOCS_NOT_TRUE:
+            raise PlanError(
+                f"job {jid!r} is required on the full path but its 'if' is not {_DOCS_NOT_TRUE!r} "
+                "(or absent with the job required on the docs-only path too)"
+            )
     for jid in docs_req:
         if jid == "classify":
             continue
-        if _strip_expr(jobs[jid].get("if", "")) != _DOCS_TRUE:
-            raise PlanError(f"job {jid!r} is required on the docs path but its 'if' is not {_DOCS_TRUE!r}")
+        cond = _strip_expr(jobs[jid].get("if", ""))
+        if cond == "" and jid in full_req:
+            continue
+        if cond != _DOCS_TRUE:
+            raise PlanError(
+                f"job {jid!r} is required on the docs path but its 'if' is not {_DOCS_TRUE!r} "
+                "(or absent with the job required on the full path too)"
+            )
     if "classify" not in docs_req or "classify" not in full_req:
         raise PlanError("classify must be required on both paths")
     return docs_req, full_req
