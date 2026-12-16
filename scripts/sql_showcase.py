@@ -35,7 +35,7 @@ import sys
 import textwrap
 import warnings
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -82,15 +82,31 @@ ENGINES: Tuple[Engine, ...] = (
 
 
 @dataclass(frozen=True)
+class EngineSource:
+    """The source tables, their indexes and the view's SELECT as one engine
+    gets them, for a view whose SQL cannot be written once for every engine
+    (a time bucket depends on the engine's date functions and types)."""
+
+    slug: str
+    tables: Tuple[str, ...]
+    select_sql: str
+    indexes: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Example:
     """One showcased view.
 
     ``tables`` are the ``CREATE TABLE`` statements (no terminator) of the
     source tables, written in the portable subset every engine accepts; SQLite
-    declares them ``STRICT``.  The view is ``CREATE VIEW <name> AS
-    <select_sql>;``.  ``explanation`` describes what the SQLite output does;
-    keep it to statements that can be checked against the generated SQL printed
-    on the page."""
+    declares them ``STRICT``.  ``indexes`` are ``CREATE INDEX`` statements of
+    the source tables.  The view is ``CREATE VIEW <name> AS <select_sql>;``.
+    ``engine_sources`` replaces the tables, indexes and SELECT for the engines
+    it names; the other engines (and SQLite always) use the fields above.
+    ``notes`` are the short prose notes printed after the view.
+    ``explanation`` describes what the SQLite output does; keep it to
+    statements that can be checked against the generated SQL printed on the
+    page."""
 
     title: str
     intro: str
@@ -98,17 +114,164 @@ class Example:
     name: str
     select_sql: str
     explanation: str
+    indexes: Tuple[str, ...] = ()
+    engine_sources: Tuple[EngineSource, ...] = ()
+    notes: Tuple[str, ...] = ()
+
+    def source(self, engine: Engine) -> EngineSource:
+        for override in self.engine_sources:
+            if override.slug == engine.slug:
+                return override
+        return EngineSource(engine.slug, self.tables, self.select_sql, self.indexes)
 
     def schema_sql(self, engine: Engine) -> str:
+        source = self.source(engine)
         suffix = " STRICT" if engine.slug == SQLITE.slug else ""
-        return "\n".join(f"{table}{suffix};" for table in self.tables)
+        return "\n".join([*(f"{table}{suffix};" for table in source.tables), *(f"{index};" for index in source.indexes)])
+
+    def select_sql_for(self, engine: Engine) -> str:
+        return self.source(engine).select_sql
+
+    def view_sql_for(self, engine: Engine) -> str:
+        return f"CREATE VIEW {self.name} AS\n{self.select_sql_for(engine)};"
 
     @property
     def view_sql(self) -> str:
-        return f"CREATE VIEW {self.name} AS\n{self.select_sql};"
+        return self.view_sql_for(SQLITE)
 
     def page_path(self, index: int) -> str:
         return f"{PAGES_SUBDIR}/{index:02d}-{self.name}.md"
+
+
+# --- event counting: one view per interval over one page_views table ---------
+
+# The start of each interval, per engine.  Every expression depends on nothing
+# but the stored value (not on a session time zone or any other setting), so
+# the stored counters equal what the live view returns when read from any
+# session.  SQLite stores Unix seconds in an INTEGER; PostgreSQL uses
+# ``timestamp`` (without time zone); MySQL and MariaDB use ``DATETIME(6)``,
+# where DATE_FORMAT truncates the fraction and CAST turns the text back into a
+# DATETIME (CAST(viewed_at AS DATETIME) would round instead).
+EVENT_INTERVALS: Tuple[str, ...] = ("second", "minute", "hour", "day")
+_SECONDS_PER_INTERVAL = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+_MYSQL_BUCKET_FORMAT = {
+    "second": "%Y-%m-%d %H:%i:%s",
+    "minute": "%Y-%m-%d %H:%i:00",
+    "hour": "%Y-%m-%d %H:00:00",
+}
+
+
+def event_bucket_sql(unit: str, slug: str) -> str:
+    """The expression that gives the start of the ``unit`` interval containing
+    ``viewed_at`` on the engine ``slug``."""
+    if slug == "sqlite":
+        seconds = _SECONDS_PER_INTERVAL[unit]
+        return "viewed_at" if seconds == 1 else f"viewed_at / {seconds} * {seconds}"
+    if slug == "postgres":
+        return f"date_trunc('{unit}', viewed_at)"
+    if unit == "day":
+        return "DATE(viewed_at)"
+    return f"CAST(DATE_FORMAT(viewed_at, '{_MYSQL_BUCKET_FORMAT[unit]}') AS DATETIME)"
+
+
+def _event_select(unit: str, slug: str) -> str:
+    return f"SELECT page, {event_bucket_sql(unit, slug)} AS bucket, COUNT(*) AS views\nFROM page_views\nGROUP BY page, bucket"
+
+
+_PAGE_VIEWS_SQLITE = (
+    "CREATE TABLE page_views (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    page TEXT NOT NULL,\n"
+    "    viewed_at INTEGER NOT NULL,\n"
+    "    user_id INTEGER\n"
+    ")"
+)
+_PAGE_VIEWS_POSTGRES = (
+    "CREATE TABLE page_views (\n"
+    "    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n"
+    "    page text NOT NULL,\n"
+    "    viewed_at timestamp(6) NOT NULL,\n"
+    "    user_id integer\n"
+    ")"
+)
+
+
+def _page_views_mysql(collation: str) -> str:
+    return (
+        "CREATE TABLE page_views (\n"
+        "    id BIGINT AUTO_INCREMENT PRIMARY KEY,\n"
+        f"    page VARCHAR(255) CHARACTER SET utf8mb4 COLLATE {collation} NOT NULL,\n"
+        "    viewed_at DATETIME(6) NOT NULL,\n"
+        "    user_id INT\n"
+        ")"
+    )
+
+
+EVENT_COUNTING_EXPLANATION = (
+    "An INSERT upserts the counter of its (page, bucket) group (`views = views + 1`);\n"
+    "`__mv_pk` is the quoted page and bucket. A DELETE decrements the counter, deletes\n"
+    "it when it is no longer positive, and re-reads the stored `bucket` from one remaining\n"
+    "event of the group (the last UPDATE: a `LIMIT 1` lookup in `page_views` that the\n"
+    "`(page, viewed_at)` index serves). An UPDATE that changes the page or the time\n"
+    "decrements the old group, upserts the new one and deletes the old one when it is\n"
+    "empty; no row of any other group is touched."
+)
+
+
+EVENT_COUNTING_NOTES: Tuple[str, ...] = (
+    "Four views over one `page_views` table count the views of each page per second, minute, hour and "
+    "day; `bucket` is the start of the interval. Only that expression depends on the engine, and each "
+    "one is chosen so that its result depends on nothing but the stored value, never on a session "
+    "time zone or setting.",
+    "SQLite: store the time as Unix seconds in an `INTEGER` (UTC), so a bucket is integer arithmetic "
+    "(division truncates toward zero, so a time before 1970 lands in the bucket above it; the live "
+    "view computes the same). The `(page, viewed_at)` index is not optional: a delete or a move "
+    "re-reads one event of the group, and deleting 19,928 of 60,000 events (four views, 50 pages) took "
+    "0.3 s with the index and 27.9 s without it (SQLite 3.46.1, measured once). ISO-8601 text works with `strftime(..., "
+    "viewed_at || ' ')`; the appended space keeps a stored `'now'`, `'subsec'` or `'subsecond'` from "
+    "reading the clock, and without it the view is refused (`SQLITE_DATA_DEPENDENT_CLOCK`).",
+    "PostgreSQL: use `timestamp` (without time zone) and `date_trunc`. For a `timestamptz` column "
+    "the two-argument `date_trunc` depends on the session `TimeZone` and is refused; pass the zone "
+    "as the third argument, `date_trunc('hour', viewed_at, 'UTC')`. Maintenance runs once per "
+    "statement and reads no base rows, so no index is needed.",
+    "MySQL and MariaDB: use `DATETIME(6)`, never `TIMESTAMP` (converted with the session `time_zone` "
+    "on every read and write; not refused yet, see `TODO.md`). `DATE_FORMAT` truncates the fraction "
+    "and `CAST(... AS DATETIME)` gives every view the same bucket type. Declare `page` with a binary "
+    "collation (URL paths are case-sensitive): under a case-insensitive one `/Home` and `/home` are "
+    "one group with no fixed spelling and every delete or move re-reads that group's base rows.",
+    "Costs (measured once on one machine; orders of magnitude, not guarantees): a counter row is "
+    "locked until its transaction ends, so transactions that count a view of the same page in the "
+    "same interval wait for each other (a per-day counter is one hot row per page and day; keep such "
+    "transactions short). A view stores one row per (page, bucket) with at least one event, so the "
+    "per-second view is about as large as `page_views` when events are spread thinly and the day "
+    "view is tiny: keep a per-second view only if you read it.",
+)
+
+
+def _event_counting_examples() -> Tuple[Example, ...]:
+    examples = []
+    for unit in EVENT_INTERVALS:
+        examples.append(
+            Example(
+                title=f"Event counting per {unit}",
+                intro=(
+                    f"Page views counted per page per {unit} (event counting). The same view is\n"
+                    "defined per second, minute, hour and day over one `page_views` table."
+                ),
+                tables=(_PAGE_VIEWS_SQLITE,),
+                indexes=("CREATE INDEX page_views_page_viewed_at ON page_views (page, viewed_at)",),
+                name=f"views_per_{unit}",
+                select_sql=_event_select(unit, "sqlite"),
+                explanation=EVENT_COUNTING_EXPLANATION,
+                engine_sources=(
+                    EngineSource("postgres", (_PAGE_VIEWS_POSTGRES,), _event_select(unit, "postgres")),
+                    EngineSource("mysql", (_page_views_mysql("utf8mb4_0900_bin"),), _event_select(unit, "mysql")),
+                    EngineSource("mariadb", (_page_views_mysql("utf8mb4_nopad_bin"),), _event_select(unit, "mariadb")),
+                ),
+                notes=EVENT_COUNTING_NOTES,
+            )
+        )
+    return tuple(examples)
 
 
 EXAMPLES: Tuple[Example, ...] = (
@@ -492,6 +655,7 @@ EXAMPLES: Tuple[Example, ...] = (
             "trigger replaces the stored result with the result of the original query."
         ),
     ),
+    *_event_counting_examples(),
 )
 
 
@@ -516,7 +680,7 @@ def compile_example(example: Example, engine: Engine, incremental_backfill: bool
         try:
             plan = ms.generate_materialized_view(
                 example.schema_sql(engine),
-                example.view_sql,
+                example.view_sql_for(engine),
                 dialect=engine.slug,
                 engine_version=engine.engine_version,
                 accept_limitations=engine.accepted_limitations,
@@ -861,6 +1025,29 @@ def source_table_blocks(example: Example) -> List[str]:
     return parts
 
 
+def view_blocks(example: Example) -> List[str]:
+    """The view: one ``View`` block when every engine gets the same text, else
+    one block per distinct text, labelled with the engines it was given to."""
+    by_text: Dict[str, List[str]] = {}
+    for engine in ENGINES:
+        by_text.setdefault(example.view_sql_for(engine), []).append(engine.label)
+    parts: List[str] = []
+    for text, labels in by_text.items():
+        heading = "**View**" if len(by_text) == 1 else f"**View ({', '.join(labels)})**"
+        parts += [heading, "", _fence(text, SQLITE), ""]
+    return parts
+
+
+def render_notes(example: Example) -> List[str]:
+    """The example's notes as one bullet each, wrapped at word boundaries."""
+    if not example.notes:
+        return []
+    parts = ["**Notes**", ""]
+    for note in example.notes:
+        parts += textwrap.wrap(note, width=SQL_WIDTH - 2, initial_indent="- ", subsequent_indent="  ", break_long_words=False, break_on_hyphens=False)
+    return [*parts, ""]
+
+
 PAGE_BANNER = f"""\
 <!-- Generated by scripts/sql_showcase.py; do not edit by hand.
      Regenerate with: {REGENERATE_COMMAND} -->
@@ -871,7 +1058,8 @@ def render_example_page(index: int, example: Example) -> str:
     parts = [PAGE_BANNER, f"[Index of the showcase](../{INDEX_PAGE})", ""]
     parts += [f"# {index}. {example.title}", "", example.intro.strip(), ""]
     parts += source_table_blocks(example)
-    parts += ["**View**", "", _fence(example.view_sql, SQLITE), ""]
+    parts += view_blocks(example)
+    parts += render_notes(example)
     for engine in ENGINES:
         parts += render_engine_section(example, engine)
     return "\n".join(parts).rstrip("\n") + "\n"
@@ -911,6 +1099,12 @@ emits** for the view. Objects are collapsed: each `<details>` summary names the
 object (and for a trigger its timing, event, table and level), and the block
 holds its complete SQL. A page can be long; the views, strategies and
 diagnostics stay visible and the SQL stays folded until you open it.
+
+Most views are written once for every engine. The event-counting examples (one view
+per second, minute, hour and day over a `page_views` table) are not: the expression
+that gives the start of an interval depends on the engine's date types and functions,
+so their pages show one view per engine, with short notes on why and on what the
+views cost.
 
 Everything under **Selected strategy**, **Registration diagnostics** and
 **Generated objects** is real output of

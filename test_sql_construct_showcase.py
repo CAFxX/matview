@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import re
 import sqlite3
 import sys
 import tempfile
@@ -234,6 +235,85 @@ WORKLOADS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
 }
 
 
+# Event counting: one workload for the four views over ``page_views``.  Times are
+# Unix seconds; DAY is 2024-03-01 00:00:00 UTC.  The events sit on both sides of
+# every second, minute, hour and day boundary (and of the Unix epoch, where
+# SQLite's integer division truncates toward zero), and the changes move events
+# across those boundaries, within one bucket, and between pages.
+DAY = 1_709_251_200
+EVENT_COUNTING_VIEWS = tuple(f"views_per_{unit}" for unit in sql_showcase.EVENT_INTERVALS)
+EVENT_COUNTING_WORKLOAD: Tuple[Tuple[str, ...], Tuple[str, ...]] = (
+    (
+        "INSERT INTO page_views VALUES "
+        + ", ".join(
+            f"({i}, '{page}', {t}, {i % 3})"
+            for i, (page, t) in enumerate(
+                [
+                    ("/home", DAY - 1),
+                    ("/home", DAY),
+                    ("/home", DAY),
+                    ("/home", DAY + 1),
+                    ("/home", DAY + 59),
+                    ("/home", DAY + 60),
+                    ("/docs", DAY + 3599),
+                    ("/docs", DAY + 3600),
+                    ("/docs", DAY + 86399),
+                    ("/docs", DAY + 86400),
+                    ("/home", -1),
+                    ("/home", -61),
+                    ("/home", 0),
+                ],
+                start=1,
+            )
+        ),
+    ),
+    (
+        # A late event joins a bucket that already has a count.
+        f"INSERT INTO page_views VALUES (20, '/home', {DAY + 30}, 1)",
+        # One event of a shared bucket goes; the next delete empties a bucket.
+        "DELETE FROM page_views WHERE id = 2",
+        "DELETE FROM page_views WHERE id = 3",
+        # The same time inside the same second/minute/hour/day bucket changes no view.
+        f"UPDATE page_views SET viewed_at = {DAY + 1} WHERE id = 4",
+        "UPDATE page_views SET user_id = 9 WHERE id = 4",
+        # Moves across the second, minute, hour and day boundaries (forward and back).
+        f"UPDATE page_views SET viewed_at = {DAY + 60} WHERE id = 5",
+        f"UPDATE page_views SET viewed_at = {DAY + 3600} WHERE id = 7",
+        f"UPDATE page_views SET viewed_at = {DAY + 86400 + 1} WHERE id = 9",
+        f"UPDATE page_views SET viewed_at = {DAY - 1} WHERE id = 10",
+        # A move to another page, and a bulk copy that lands every event in a later day.
+        "UPDATE page_views SET page = '/pricing' WHERE id = 6",
+        f"INSERT INTO page_views (page, viewed_at, user_id) SELECT page, viewed_at + {2 * 86400}, user_id FROM page_views ORDER BY id",
+        # Retention: the first days go, and with them every bucket nothing is left in.
+        f"DELETE FROM page_views WHERE viewed_at < {DAY + 86400}",
+        "DELETE FROM page_views WHERE page = '/docs'",
+    ),
+)
+WORKLOADS.update({name: EVENT_COUNTING_WORKLOAD for name in EVENT_COUNTING_VIEWS})
+
+
+def event_counting_oracle(conn: sqlite3.Connection, name: str) -> List[Tuple[Any, ...]]:
+    """What the event-counting view ``name`` must hold, computed in Python from the
+    stored events alone: every event is assigned to the start of its interval by
+    integer division that truncates toward zero (SQLite's ``/``), and the events
+    of one (page, bucket) are counted.  It shares nothing with the generated SQL
+    or with the view's own expression, so a wrong bucket expression cannot pass."""
+    counts: Counter = Counter()
+    for page, viewed_at in conn.execute("SELECT page, viewed_at FROM page_views"):
+        counts[(page, interval_start(viewed_at, INTERVAL_SECONDS[name]))] += 1
+    return [(page, bucket, views) for (page, bucket), views in counts.items()]
+
+
+INTERVAL_SECONDS = {f"views_per_{unit}": n for unit, n in zip(sql_showcase.EVENT_INTERVALS, (1, 60, 3600, 86400))}
+
+
+def interval_start(viewed_at: int, seconds: int) -> int:
+    """The start of the interval holding ``viewed_at``, by integer division that
+    truncates toward zero (SQLite's ``/``), computed exactly on Python ints."""
+    whole = viewed_at // seconds if viewed_at >= 0 else -(-viewed_at // seconds)
+    return whole * seconds
+
+
 def _same_value(a: Any, b: Any) -> bool:
     if type(a) is not type(b):
         return False
@@ -257,11 +337,13 @@ def _same_rows(mv: List[Tuple[Any, ...]], live: List[Tuple[Any, ...]]) -> bool:
     )
 
 
-def _source_tables(schema_sql: str) -> List[str]:
+def _source_tables(schema_sql: str, kinds: Sequence[str] = ("table",)) -> List[str]:
+    """The names of the objects of the given kinds that the schema creates."""
     scratch = sqlite3.connect(":memory:")
     try:
         scratch.executescript(schema_sql)
-        return [r[0] for r in scratch.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        marks = ", ".join("?" for _ in kinds)
+        return [r[0] for r in scratch.execute(f"SELECT name FROM sqlite_master WHERE type IN ({marks}) AND sql IS NOT NULL ORDER BY name", tuple(kinds))]
     finally:
         scratch.close()
 
@@ -300,7 +382,8 @@ class EnginePage:
 class ExamplePage:
     title: str = ""
     schemas: Dict[str, str] = field(default_factory=dict)  # "(engines)" -> SQL
-    view: str = ""
+    view: str = ""  # the SQLite view
+    views: Dict[str, str] = field(default_factory=dict)  # "(engines)" -> SQL; "" when every engine has the same
     engines: List[EnginePage] = field(default_factory=list)
 
 
@@ -342,8 +425,8 @@ def parse_example_page(text: str) -> ExamplePage:
             page.title = line.split(". ", 1)[1]
         elif line.startswith("**Source tables (") and line.endswith(")**"):
             pending = line[len("**Source tables ") : -2]
-        elif line == "**View**":
-            pending = "view"
+        elif line == "**View**" or (line.startswith("**View (") and line.endswith(")**")):
+            pending = "view" + ("" if line == "**View**" else line[len("**View ") : -2])
         elif line.startswith("**Session setup:**"):
             pending = "session"
         elif line.startswith("<details") or line == "</details>":
@@ -351,8 +434,11 @@ def parse_example_page(text: str) -> ExamplePage:
         elif line == "```sql":
             end = lines.index("```", i + 1)
             body = "\n".join(lines[i + 1 : end])
-            if pending == "view":
-                page.view = body
+            if pending.startswith("view"):
+                label = pending[len("view") :]
+                page.views[label] = body
+                if "SQLite" in label or not label:
+                    page.view = body
             elif pending == "session":
                 page.engines[-1].session_setup = body
             else:
@@ -700,8 +786,11 @@ class ShowcaseIsReadable(unittest.TestCase):
             plan = sql_showcase.compile_example(example, sql_showcase.SQLITE).plan
             with self.subTest(example=example.name):
                 for tables, sql in page.schemas.items():
-                    assert_same_meaning(self, example.schema_sql(sql_showcase.ENGINES[0 if "SQLite" in tables else 1]), sql, "sqlite")
-                assert_same_meaning(self, example.view_sql, page.view, "sqlite")
+                    engine = next(e for e in sql_showcase.ENGINES if e.label in tables)  # a block lists every engine it was given to
+                    assert_same_meaning(self, example.schema_sql(engine), sql, "sqlite")
+                for label, sql in page.views.items():
+                    engine = next((e for e in sql_showcase.ENGINES if e.label in label), sql_showcase.SQLITE)
+                    assert_same_meaning(self, example.view_sql_for(engine), sql, "sqlite")
                 for obj, generated in zip(page.engines[0].objects, sql_showcase.emitted_statements(plan)):
                     assert_same_meaning(self, generated, obj.sql, "sqlite")
                     blocks += 1
@@ -733,6 +822,12 @@ class ShowcaseExamplesAreExact(unittest.TestCase):
             _same_rows(mv, live),
             f"{name} after {step}\n  MV   {sorted(mv, key=_key)}\n  LIVE {sorted(live, key=_key)}",
         )
+        if name in EVENT_COUNTING_VIEWS:  # the live view is the oracle; this is a second, independent one
+            expected = event_counting_oracle(conn, name)
+            self.assertTrue(
+                _same_rows(mv, expected),
+                f"{name} after {step}\n  MV       {sorted(mv, key=_key)}\n  EXPECTED {sorted(expected, key=_key)}",
+            )
 
     def _reinstall_from_page(self, conn: sqlite3.Connection, shown: List[PageObject]) -> None:
         """Replace every trigger and view SQLite holds by the SQL as printed on the
@@ -755,7 +850,7 @@ class ShowcaseExamplesAreExact(unittest.TestCase):
         """What registration created is exactly what the page lists as created:
         tables, indexes, views and triggers, but for the source tables and the
         catalog table (listed once, on the index page)."""
-        sources = set(_source_tables(example.schema_sql(sql_showcase.SQLITE)))
+        sources = set(_source_tables(example.schema_sql(sql_showcase.SQLITE), kinds=("table", "index")))
         installed = {
             name
             for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
@@ -803,6 +898,46 @@ class ShowcaseExamplesAreExact(unittest.TestCase):
                     conn.rollback()
                     self.assertTrue(_same_rows(conn.execute(f"SELECT * FROM {example.name}").fetchall(), before))
                     self._assert_exact(conn, example.name, example.select_sql, "rollback")
+                finally:
+                    conn.close()
+
+    def test_the_event_counting_workload_crosses_every_boundary(self) -> None:
+        """Without events on both sides of a second, minute, hour and day boundary a
+        bucket expression that cuts at the wrong place would pass."""
+        times = [int(t) for t in re.findall(r"'/[a-z]+', (-?\d+),", EVENT_COUNTING_WORKLOAD[0][0])]
+        self.assertEqual(len(times), 13)
+        for name, seconds in INTERVAL_SECONDS.items():
+            crossing = [t for t in times if t + 1 in times and interval_start(t, seconds) != interval_start(t + 1, seconds)]
+            self.assertTrue(crossing, f"{name}: no two events one second apart in different buckets")
+            shared = [t for t in times if t + 1 in times and interval_start(t, seconds) == interval_start(t + 1, seconds)]
+            self.assertTrue(shared or seconds == 1, f"{name}: no two events one second apart in one bucket")
+        self.assertIn(0, [interval_start(t, 60) for t in times if t < 0], "no pre-1970 event")
+
+    def test_the_independent_bucket_check_sees_a_wrong_bucket_expression(self) -> None:
+        """A view whose bucket expression is wrong still equals ITS OWN definition
+        (the live comparison cannot see it); the Python computation must."""
+        example = next(e for e in sql_showcase.EXAMPLES if e.name == "views_per_minute")
+        seed, changes = EVENT_COUNTING_WORKLOAD
+        wrong = {
+            "the minute cut to the hour": "viewed_at / 3600 * 3600",
+            "the minute boundary shifted by one second": "(viewed_at + 1) / 60 * 60",
+            "the bucket rounded instead of truncated": "(viewed_at + 30) / 60 * 60",
+        }
+        for label, expression in wrong.items():
+            with self.subTest(label):
+                select_sql = example.select_sql.replace("viewed_at / 60 * 60", expression)
+                self.assertNotEqual(select_sql, example.select_sql)
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(example.schema_sql(sql_showcase.SQLITE))
+                    conn.execute(seed[0])
+                    conn.commit()
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        install_materialized_view_sqlite(conn, f"CREATE VIEW {example.name} AS\n{select_sql};")
+                    mv = conn.execute(f"SELECT * FROM {example.name}").fetchall()
+                    self.assertTrue(_same_rows(mv, conn.execute(select_sql).fetchall()), "the view equals its own definition")
+                    self.assertFalse(_same_rows(mv, event_counting_oracle(conn, example.name)))
                 finally:
                     conn.close()
 
