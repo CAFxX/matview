@@ -1,11 +1,11 @@
-# Source this file, then call `docker_pull_retry IMAGE`.
+# Source this file, then call `docker_pull_retry IMAGE` or `apt_install PKG...`.
 #
 # Bounded retries, so a transient registry or mirror outage (e.g. a 504 from
 # auth.docker.io) does not fail a CI job: up to four attempts, sleeping 5, 15 and
 # 45 seconds between them. Every failed attempt is printed; after the last one
 # the call returns 1. Sourced (not executed) so that it calls whatever `docker`
-# the caller sees, including the shell function scripts/presubmit.py defines to
-# run the workflow steps locally.
+# and `sudo` the caller sees, including the shell functions scripts/presubmit.py
+# defines to run the workflow steps locally.
 #
 # CI_RETRY_DELAYS overrides the backoff (space-separated seconds; the attempt
 # count is one more than the number of delays). Tests set it to "0 0 0".
@@ -28,4 +28,26 @@ ci_retry() {
 
 docker_pull_retry() {
   ci_retry docker pull "$1"
+}
+
+# `apt-get update` and `install`, reading only the Ubuntu archive. GitHub runners
+# ship third-party sources (packages.microsoft.com and others) that we do not use
+# and whose outage (e.g. a 403) makes `apt-get update` fail. Ubuntu 24.04+ lists
+# its archive in the deb822 file sources.list.d/ubuntu.sources, older releases in
+# sources.list. APT_ETC overrides /etc/apt (tests).
+apt_install() {
+  _ai_list=${APT_ETC-/etc/apt}/sources.list.d/ubuntu.sources
+  [ -f "$_ai_list" ] || _ai_list=${APT_ETC-/etc/apt}/sources.list
+  if [ ! -f "$_ai_list" ]; then
+    echo "apt_install: no Ubuntu source list under ${APT_ETC-/etc/apt}" >&2
+    return 1
+  fi
+  ci_retry _apt_update_install "$_ai_list" "$@"
+}
+
+_apt_update_install() {  # source-list package...
+  _au_list="Dir::Etc::SourceList=$1"
+  shift
+  sudo apt-get -o "$_au_list" -o Dir::Etc::SourceParts=- update &&
+    sudo apt-get -o "$_au_list" -o Dir::Etc::SourceParts=- install -y "$@"
 }
