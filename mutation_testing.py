@@ -2261,23 +2261,33 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="mysql-values-fn-check-skipped",
-        source_path="matview/planner.py",
-        original="        elif self.dialect == Dialect.MYSQL:\n            self._enforce_mysql_no_values_function()",
-        replacement="        elif False and self.dialect == Dialect.MYSQL:\n            self._enforce_mysql_no_values_function()",
+        name="mysql-values-fn-kept-incremental",
+        source_path="matview/planner_exact_routing.py",
+        original="        values_calls = self._mysql_values_calls()\n        if values_calls:",
+        replacement="        values_calls = self._mysql_values_calls()\n        if False and values_calls:",
         target_test=(
-            "test_generated_code_environment.TestMysqlValuesFunctionRefusal."
-            "test_offline_refuses_values_and_mariadb_value_allows_column_and_remedies"
+            "test_generated_code_environment.TestMysqlValuesFunctionFullRefresh."
+            "test_offline_announces_full_refresh_only_for_the_function_call"
         ),
     ),
     Mutant(
-        name="mariadb-value-fn-not-refused",
-        source_path="matview/planner.py",
-        original="        disallowed = (\n            frozenset({\"VALUES\", \"VALUE\"})\n            if self.subdialect == EngineSubdialect.MARIADB\n            else frozenset({\"VALUES\"})\n        )",
-        replacement="        disallowed = frozenset({\"VALUES\"})",
+        name="mariadb-value-fn-not-detected",
+        source_path="matview/planner_exact_routing.py",
+        original="        names = {\"VALUES\", \"VALUE\"} if self.subdialect == EngineSubdialect.MARIADB else {\"VALUES\"}",
+        replacement="        names = {\"VALUES\"}",
         target_test=(
-            "test_generated_code_environment.TestMysqlValuesFunctionRefusal."
-            "test_offline_refuses_values_and_mariadb_value_allows_column_and_remedies"
+            "test_generated_code_environment.TestMysqlValuesFunctionFullRefresh."
+            "test_offline_announces_full_refresh_only_for_the_function_call"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-ignores-partial-revokes",
+        source_path="matview/view_drop.py",
+        original="    return privs - revoked",
+        replacement="    return privs",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_dependents_mysql_refuses_missing_global_privileges_offline"
         ),
     ),
     Mutant(

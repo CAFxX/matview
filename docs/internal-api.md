@@ -462,7 +462,8 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   if the objects to drop changed since that list was reviewed (the CLI passes
   the list it printed). On MySQL/MariaDB, `drop_view()` fails closed unless the
   caller has global visibility privileges (`SHOW VIEW`, `TRIGGER`, `EVENT`, and
-  `SHOW_ROUTINE` or `SELECT` on `*.*`) so that dependents in other databases
+  `SHOW_ROUTINE` or `SELECT` on `*.*`, none of them revoked on a user database
+  under `partial_revokes=ON`) so that dependents in other databases
   cannot be hidden by `information_schema`.
 - `apply_schema_ddl(ddl)` runs DDL and re-registers affected views. On
   MySQL/MariaDB it refuses (`UnsafeReplacementError`, naming the views, before

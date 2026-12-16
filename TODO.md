@@ -172,6 +172,8 @@ Four reviews of master at `e1f3aa7`: semantics (`SEM-`), concurrency, reliabilit
 Semantics
 
 - [ ] **MySQL/MariaDB `drop_view()` dependency tokenizer edge cases** (pre-existing): MariaDB `/*M!...*/` executable comments are not scanned by `view_drop._mysql_mentions`, and `1--1` (no whitespace after `--`) is read as a line comment instead of subtraction.
+- [ ] **MySQL `VALUES(t.g)` with a qualified column fails registration with a raw `ParseError`** (also on `master`; MySQL 8.4): `SELECT id, VALUES(t.g) AS x FROM t`. Fix: keep it by the full refresh like `VALUES(g)`.
+- [ ] **MySQL/MariaDB grouping by a `NULL` column fails registration with a raw engine error** (also on `master`; MySQL 8.4 error 1167, MariaDB 11.8 error 1054): `SELECT NULL AS k, COUNT(*) AS n FROM t GROUP BY k`.
 - [ ] **MySQL CI still runs `test_generated_code_environment.py` serially** (`.github/workflows/ci.yml`): the reason (its backtick table made `drop_view()` refuse elsewhere) is fixed; move it back into the parallel tasks and measure.
 - [ ] **PostgreSQL float, real and bytea text renderings use the writer's output settings** (SEM-F1; PG 15 and 18): stored values and filters silently diverge. Fix: classify every GUC-dependent output function (also xml) as session-dependent, preferably by allowlist (SEM-D1).
 - [ ] **MySQL/MariaDB TIMESTAMP conversions use the writer's `time_zone`** (SEM-F6; MySQL 8.4, MariaDB 11.8): projections, keys and WHERE diverge silently. Fix: refuse as session-dependent with a remedy, or apply the function in the reader view.
