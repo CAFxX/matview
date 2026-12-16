@@ -771,9 +771,7 @@ class MaterializedViewManager:
                 self._commit()
             if operation in self._CATALOG_CHANGING_OPERATIONS:
                 self._lock_catalog_for_change()
-            # apply_schema_ddl runs the caller's own statements, which keep the caller's zone.
-            with self._mysql_utc_time_zone(pin=operation != "apply_schema_ddl"):
-                yield
+            yield
             succeeded = True
         finally:
             self._lifecycle_depth = 0
@@ -805,10 +803,10 @@ class MaterializedViewManager:
                         layer.autocommit = True
 
     @contextmanager
-    def _mysql_utc_time_zone(self, pin: bool = True) -> Iterator[None]:
-        """MySQL/MariaDB: copy TIMESTAMPs in UTC while filling a backing table, then restore the session's zone.
-        Through a named zone with a DST fold, two instants that share a wall time would become one."""
-        if self.dialect != Dialect.MYSQL or not pin:
+    def _maintenance_time_zone(self, plan: MaterializedViewPlan) -> Iterator[None]:
+        """Fill the backing table of a ``utc_maintenance`` view in UTC, as its triggers maintain it, then restore
+        the session's zone."""
+        if not plan.utc_maintenance:
             yield
             return
         with self._cursor() as cur:
@@ -2009,9 +2007,10 @@ class MaterializedViewManager:
                     (plan.view_name,),
                 )
 
-            return self._backfill_incrementally_with_cursor(
-                plan, batch_size, on_progress, snapshot_isolation, cur
-            )
+            with self._maintenance_time_zone(plan):
+                return self._backfill_incrementally_with_cursor(
+                    plan, batch_size, on_progress, snapshot_isolation, cur
+                )
         except BaseException as failure:
             # A refusal (pre-check, lost claim, fence) means this call owns no
             # watermark: only roll back. Resetting would wait for the row lock
@@ -3318,8 +3317,9 @@ class MaterializedViewManager:
                                 snapshot_isolation=use_snap,
                             )
                     else:
-                        for stmt in plan.get_populate_statements(incremental_backfill=False):
-                            cur.execute(stmt)
+                        with self._maintenance_time_zone(plan):
+                            for stmt in plan.get_populate_statements(incremental_backfill=False):
+                                cur.execute(stmt)
                         self._commit()
                 else:
                     self._commit()
@@ -3502,6 +3502,7 @@ class MaterializedViewManager:
             user_indexes=p0.user_indexes,
             sub_plans=sub_plans,
             strategy_diagnostics=[d for sp in sub_plans for d in sp.strategy_diagnostics],
+            utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
         )
 
     @_manager_owned_operation("sync_views")
@@ -4940,8 +4941,9 @@ class MaterializedViewManager:
                         )
                     self._run_lock_probes(cur, mysql_lock_stmts)
                     self._clear_view_contents(cur, plan)
-                    for stmt in plan.get_populate_statements(incremental_backfill=False):
-                        cur.execute(stmt)
+                    with self._maintenance_time_zone(plan):
+                        for stmt in plan.get_populate_statements(incremental_backfill=False):
+                            cur.execute(stmt)
                     self._commit()
                     return
                 except Exception as exc:
@@ -5208,12 +5210,13 @@ class MaterializedViewManager:
                 # the commit (as in repair_view), so no change commits between
                 # what the repopulation reads and what triggers apply.
                 self._run_lock_probes(cur, self._mysql_lock_probe_stmts(plan, schemas, end_read=False))
-            if use_shadow_swap:
-                self._bulk_shadow_swap(cur, plan, entry)
-            else:
-                self._clear_view_contents(cur, plan)
-                for stmt in plan.get_populate_statements(incremental_backfill=False):
-                    cur.execute(stmt)
+            with self._maintenance_time_zone(plan):
+                if use_shadow_swap:
+                    self._bulk_shadow_swap(cur, plan, entry)
+                else:
+                    self._clear_view_contents(cur, plan)
+                    for stmt in plan.get_populate_statements(incremental_backfill=False):
+                        cur.execute(stmt)
             if recreate_triggers or use_shadow_swap:
                 self._bulk_maintenance_ddl_drop(cur, entry)
                 for stmt in plan.trigger_ddls:
@@ -5490,14 +5493,13 @@ class MaterializedViewManager:
                     # mode): the simplest path that restores maintenance.
                     self._begin_bulk_transaction(cur)
                     self._bulk_require_unchanged_catalog(catalog, catalog_lock)
-                    with self._mysql_utc_time_zone():
-                        self._bulk_refresh(
-                            cur,
-                            targets,
-                            False,
-                            recreate_triggers=not session_bypass,
-                            all_catalog_views=list(catalog.keys()),
-                        )
+                    self._bulk_refresh(
+                        cur,
+                        targets,
+                        False,
+                        recreate_triggers=not session_bypass,
+                        all_catalog_views=list(catalog.keys()),
+                    )
                     self._commit()
                 except BaseException as recovery_exc:
                     self._bulk_rollback("recovering from a block that ended the transaction failed")
@@ -5526,14 +5528,13 @@ class MaterializedViewManager:
             try:
                 if suspends:
                     self._bulk_require_unchanged_catalog(catalog, catalog_lock)
-                    with self._mysql_utc_time_zone():
-                        self._bulk_refresh(
-                            cur,
-                            targets,
-                            use_shadow_swap,
-                            recreate_triggers=not session_bypass,
-                            all_catalog_views=list(catalog.keys()),
-                        )
+                    self._bulk_refresh(
+                        cur,
+                        targets,
+                        use_shadow_swap,
+                        recreate_triggers=not session_bypass,
+                        all_catalog_views=list(catalog.keys()),
+                    )
                 self._commit()
                 if dbapi_transaction_state(self.conn) is not False:
                     raise RuntimeError(

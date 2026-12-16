@@ -2878,6 +2878,33 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="mysql-comparing-view-maintained-in-utc",
+        source_path="matview/planner.py",
+        original="            and copies_timestamps_only(self.view.raw_select_sql, self._schemas_lower)\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
+    Mutant(
+        name="mysql-compared-timestamp-taken-as-copied",
+        source_path="matview/nondeterminism.py",
+        original="        else:\n            return False\n\n\n# --- SQLite date and time functions",
+        replacement="        else:\n            return True\n\n\n# --- SQLite date and time functions",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-renamed-timestamp-not-followed",
+        source_path="matview/nondeterminism.py",
+        original="            names.update(p.alias_or_name.lower() for p in first.expressions[position : position + 1])\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
         name="mysql-timestamp-trigger-not-pinned",
         source_path="matview/dialects/templates.py",
         original="        SET SESSION time_zone = '+00:00';\n",

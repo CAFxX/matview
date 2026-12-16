@@ -1057,15 +1057,19 @@ drivers](docs/internal-api.md#transactions-and-drivers).
   looked at.
 - **`TIMESTAMP` columns** are converted to the zone of each session. A view
   that passes them on, compares two of them, orders or groups them, or
-  measures a distance between them in a fixed unit is maintained; triggers and
-  population work in UTC and restore the session's `time_zone`. A view that
+  measures a distance between them in a fixed unit is maintained. A view that
   turns one into a wall time or text (`DATE(c)`, a comparison with a literal,
   `c = datetime_column`, `c + INTERVAL 1 HOUR` in the result, `CAST`) is
   refused (`NONDETERMINISTIC_EXPR`); use `UNIX_TIMESTAMP(c)`. Around an
   aggregate of a grouped view (`DATE(MAX(c))`, `HAVING MAX(c) > '...'`) the
-  view computes the expression when it is read, so it is maintained. A reader
-  in a zone with a DST fold can see two instants of the repeated hour as equal
-  in the original query; the maintained view compares instants.
+  view computes the expression when it is read, so it is maintained.
+  In a zone with a DST fold two instants of the repeated hour share a wall
+  time. A view that only copies `TIMESTAMP`s (projection, `COALESCE`, `CASE`,
+  `UNION ALL`, `IS NULL`, `UNIX_TIMESTAMP`) is filled and maintained with the
+  session in UTC, which keeps every instant, and the session's `time_zone` is
+  restored. A view that compares, groups or orders them is maintained in the
+  writer's zone, as MySQL evaluates it there, so it follows readers of the
+  writers' zone; readers in a zone that folds differently can differ.
 - **Settings frozen by the triggers** (the creating session's `sql_mode`,
   character set and collation, and the scale of `AVG`) cannot make a view
   differ from the original, whichever session writes. `lc_time_names` and

@@ -1061,7 +1061,7 @@ class DialectEmitMixin(MixinHost):
             return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
 
         elif self.dialect == Dialect.MYSQL:
-            pin_zone = self._mysql_handles_timestamps()
+            pin_zone = self._mysql_utc_maintenance()
             ins_block = "\n        ".join(ins_stmts)
             del_block = "\n        ".join(del_stmts)
             minus_block = "\n        ".join(upd_old_stmts)

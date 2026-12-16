@@ -461,6 +461,8 @@ class MaterializedViewPlan:
     # names them (relation SQL): compared with the engine's dependencies at
     # registration (matview.binding).
     trigger_sources: Sequence[str] = ()
+    # MySQL/MariaDB: the backing table is filled and maintained with the session in UTC.
+    utc_maintenance: bool = False
 
     def __post_init__(self) -> None:
         for name in (

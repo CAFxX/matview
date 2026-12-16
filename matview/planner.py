@@ -14,7 +14,8 @@ from sqlglot import exp as sqlglot_exp
 
 from .native_functions import set_returning_functions
 from .nondeterminism import (
-    Kind, NondeterministicUse, first_nondeterministic_use, first_zone_dependent_timestamp_use,
+    Kind, NondeterministicUse, copies_timestamps_only, first_nondeterministic_use,
+    first_zone_dependent_timestamp_use,
 )
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
@@ -347,6 +348,17 @@ class PlannerMixin(MixinHost):
             aggregates_read_later=strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and self._decomposed_ok,
         )
         return [] if use is None else [self._nondeterminism_limitation(use)]
+
+    def _mysql_utc_maintenance(self) -> bool:
+        """MySQL/MariaDB: whether this view's maintenance runs in UTC, which copies every TIMESTAMP unchanged
+        across a DST fold. Only for a view that gives the same rows in every zone; any other is maintained in
+        the writer's zone, which is what a reader in that zone computes."""
+        return (
+            self.dialect == Dialect.MYSQL
+            and not any(lim.code == "NONDETERMINISTIC_EXPR" for lim in self.limitations)
+            and self._mysql_handles_timestamps()
+            and copies_timestamps_only(self.view.raw_select_sql, self._schemas_lower)
+        )
 
     def _order_sensitive_aggregate_limitations(
         self, strategy: MaintenanceStrategy, alg_mode: str
@@ -5151,6 +5163,7 @@ class PlannerMixin(MixinHost):
             full_populate_sqls=full_sqls,
             incremental_populate_sqls=inc_sqls,
             engine_version=self.engine_version,
+            utc_maintenance=self._mysql_utc_maintenance(),
             diagnostics=diagnostics,
             recommended_base_indexes=rec_ddls,
             base_index_recommendations=rec_meta,
@@ -5340,6 +5353,7 @@ class PlannerMixin(MixinHost):
             index_names=[n for sp in sub_plans for n in sp.index_names],
             user_indexes=first_plan.user_indexes,
             sub_plans=sub_plans,
+            utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
             incremental_backfill=self.incremental_backfill,
             batch_size=self.batch_size,
             full_populate_sqls=[d for sp in sub_plans for d in sp.full_populate_sqls],

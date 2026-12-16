@@ -463,7 +463,9 @@ class _TimestampZoneAnalysis:
     Passing a value on (projection, MIN/MAX, COALESCE, ...), comparing two of them, ordering and grouping
     them, and distances between them (TIMESTAMPDIFF in a fixed unit) give one answer in every fixed zone.
     Everything else converts the instant to a wall time or a string and is reported; so is any node not
-    listed here. A named zone with a DST fold, where two instants share a wall time, is not covered."""
+    listed here. A named zone with a DST fold, where two instants share a wall time, is not judged here: only
+    a view that ``copies_timestamps_only`` is the same there too and is maintained in UTC; any other is
+    maintained in the writer's zone, so it follows a reader of that zone."""
 
     def __init__(self, root: sqlglot_exp.Expr, schemas: Mapping[str, Any], mariadb: bool) -> None:
         self.root = root
@@ -683,6 +685,89 @@ class _TimestampZoneAnalysis:
                 return None
             columns += [(_Temporal.INSTANT if is_timestamp(c) else None, False) for c in table.columns.values()]
         return columns
+
+
+# The query clauses that compare rows; the value wrappers that hand a TIMESTAMP on unchanged.
+_ROW_COMPARING_CLAUSES = ("distinct", "group", "having", "order", "limit", "offset", "qualify", "windows")
+_COPYING_NODES = (sqlglot_exp.Alias, sqlglot_exp.Paren, sqlglot_exp.Coalesce)
+
+
+def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
+    """Whether ``sql`` (MySQL dialect) takes its TIMESTAMPs only as instants, so that it gives the same rows in
+    every zone, one with a DST fold included: it copies them, tests them for NULL or reads UNIX_TIMESTAMP,
+    and no clause compares rows. In a fold two instants share a wall time and compare equal, so a view that
+    compares, groups or orders them is not one. Matches columns by name and rejects what it does not know."""
+    root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
+    if root.find(sqlglot_exp.AggFunc, sqlglot_exp.Window) is not None:
+        return False
+    for query in root.find_all(sqlglot_exp.Select, sqlglot_exp.SetOperation):
+        if any(query.args.get(clause) for clause in _ROW_COMPARING_CLAUSES if clause != "distinct"):
+            return False
+        # UNION ALL is the one set operation that compares no rows.
+        union_all = isinstance(query, sqlglot_exp.Union) and not query.args.get("distinct")
+        if not union_all and (isinstance(query, sqlglot_exp.SetOperation) or query.args.get("distinct")):
+            return False
+    for join in root.find_all(sqlglot_exp.Join):
+        if join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL":
+            return False
+    names = {c.name.lower() for table in schemas.values() for c in table.columns.values() if is_timestamp(c)}
+    # A derived table or CTE renames a value: repeat until no new name turns up.
+    while True:
+        known = set(names)
+        for column in root.find_all(sqlglot_exp.Column):
+            if column.name.lower() in known and not _is_copied(column, names):
+                return False
+        if names == known:
+            return True
+
+
+def _is_copied(node: sqlglot_exp.Expr, names: Set[str]) -> bool:
+    """Whether the TIMESTAMP in ``node`` reaches the result, or a test that no zone changes, as it is. Adds to
+    ``names`` what a derived table or CTE calls it."""
+    while True:
+        parent = node.parent
+        if isinstance(parent, _COPYING_NODES):
+            node = parent
+        elif isinstance(parent, sqlglot_exp.Case) and node.arg_key == "default":
+            node = parent
+        elif isinstance(parent, sqlglot_exp.If) and node.arg_key in ("true", "false"):
+            case = parent.parent
+            node = case if parent.arg_key == "ifs" and isinstance(case, sqlglot_exp.Case) else parent
+        elif isinstance(parent, sqlglot_exp.Is):
+            return isinstance(parent.expression, sqlglot_exp.Null)
+        elif isinstance(parent, sqlglot_exp.Anonymous):
+            return str(parent.name).upper() in ("UNIX_TIMESTAMP", "MICROSECOND")
+        elif isinstance(parent, sqlglot_exp.Second):
+            return True
+        elif isinstance(parent, sqlglot_exp.Extract):
+            return str(parent.this).upper() in ("SECOND", "MICROSECOND")
+        elif isinstance(parent, sqlglot_exp.Select) and node.arg_key == "expressions":
+            position = next(i for i, projection in enumerate(parent.expressions) if projection is node)
+            query: sqlglot_exp.Expr = parent
+            while isinstance(query.parent, sqlglot_exp.SetOperation):
+                query = query.parent
+            outer = query.parent
+            if outer is None:
+                return True
+            source = isinstance(outer, sqlglot_exp.CTE) or (
+                isinstance(outer, sqlglot_exp.Subquery)
+                and isinstance(outer.parent, (sqlglot_exp.From, sqlglot_exp.Join))
+            )
+            if not source:
+                if not isinstance(outer, sqlglot_exp.Subquery):
+                    return False
+                node = outer  # a scalar subquery is the value it selects
+                continue
+            first = query
+            while isinstance(first, sqlglot_exp.SetOperation):
+                first = first.this
+            names.update(p.alias_or_name.lower() for p in first.expressions[position : position + 1])
+            alias = outer.args.get("alias")
+            if isinstance(alias, sqlglot_exp.TableAlias):
+                names.update(column.name.lower() for column in alias.columns)
+            return True
+        else:
+            return False
 
 
 # --- SQLite date and time functions -----------------------------------------

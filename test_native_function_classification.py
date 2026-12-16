@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
 from matview.engines import Dialect, parse_engine_version
 from matview.nondeterminism import (
-    SQLITE_KEYWORD_GUARD, first_nondeterministic_use, first_zone_dependent_timestamp_use,
+    SQLITE_KEYWORD_GUARD, copies_timestamps_only, first_nondeterministic_use, first_zone_dependent_timestamp_use,
 )
 from matview_sync import (
     EngineLimitationError,
@@ -1745,11 +1745,17 @@ class MysqlTests(unittest.TestCase):
         finally:
             cur.execute("SET time_zone = DEFAULT")
 
-    # Uses of a TIMESTAMP that give one answer in every time zone; each was compared with the live view on
-    # MySQL 8.4 and MariaDB 11.8 before the rule was written.
-    _ZONE_FREE_VIEWS = (
+    # Views that only copy a TIMESTAMP: the same in every zone, one with a DST fold included.
+    _ZONE_COPY_VIEWS = (
         "SELECT id, ts FROM ev",
         "SELECT * FROM ev",
+        "SELECT id, COALESCE(ts2, ts) AS c, IF(g > 1, ts, ts2) AS i FROM ev WHERE ts2 IS NOT NULL",
+        "SELECT d.id, d.x FROM (SELECT id, ts AS x FROM ev) AS d",
+        "SELECT id, ts FROM ev UNION ALL SELECT id, ts2 FROM ev",
+    )
+    # Uses of a TIMESTAMP that give one answer in every fixed time zone; each was compared with the live view on
+    # MySQL 8.4 and MariaDB 11.8 before the rule was written.
+    _ZONE_FREE_VIEWS = (
         "SELECT g, MAX(ts) AS m, MIN(ts) AS n, COUNT(ts) AS c FROM ev GROUP BY g",
         "SELECT ts, COUNT(*) AS n FROM ev GROUP BY ts",
         "SELECT DISTINCT ts FROM ev",
@@ -1757,8 +1763,6 @@ class MysqlTests(unittest.TestCase):
         "SELECT id, COALESCE(ts2, ts) AS c, GREATEST(ts, ts2) AS h, IF(g > 1, ts, ts2) AS i FROM ev",
         "SELECT id, TIMESTAMPDIFF(DAY, ts, ts2) AS d, SECOND(ts) AS s, ISNULL(ts) AS u, LENGTH(ts) AS l FROM ev",
         "SELECT id FROM ev WHERE ts < ts2 OR ts + INTERVAL 1 HOUR > ts2 OR ts > DATE_SUB(ts2, INTERVAL 1 DAY)",
-        "SELECT d.id, d.x FROM (SELECT id, ts AS x FROM ev) AS d",
-        "SELECT id, ts FROM ev UNION ALL SELECT id, ts2 FROM ev",
         # The reader view computes these from the stored aggregates, in the reader's own zone.
         "SELECT g, DATE(MAX(ts)) AS d, HOUR(MIN(ts)) + COUNT(*) AS h FROM ev GROUP BY g",
         "SELECT g, COUNT(*) AS n FROM ev GROUP BY g HAVING MAX(ts) > '2024-07-01 10:00:00'",
@@ -1790,7 +1794,17 @@ class MysqlTests(unittest.TestCase):
         "SELECT id, ts FROM ev UNION ALL SELECT id, at FROM ev",
     )
 
-    def test_timestamp_views_match_every_zone_or_are_refused_with_a_rewrite(self) -> None:
+    def test_timestamp_views_match_every_fixed_zone_or_are_refused_with_a_rewrite(self) -> None:
+        # Written through fixed zones only: a view that compares rows follows a DST writer's wall time.
+        self._check_timestamp_views(self._ZONE_FREE_VIEWS, "+02:00", ("+00:00", "+05:45", "-07:00"))
+
+    def test_views_that_copy_timestamps_and_the_named_rewrites_match_through_a_dst_fold(self) -> None:
+        views = self._ZONE_COPY_VIEWS + self._ZONE_REMEDY_VIEWS
+        self._check_timestamp_views(views, "Europe/Berlin", ("+00:00", "+05:45", "-07:00", "Europe/Berlin"))
+
+    def _check_timestamp_views(self, views: Sequence[str], dst: str, readers: Sequence[str]) -> None:
+        """``views``, registered and filled in zone ``dst`` and written through several zones, equal the live view
+        in every ``readers`` zone; the zone-dependent ones are refused."""
         cur = self.conn.cursor()
         cur.execute("CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, ts2 TIMESTAMP NULL, at DATETIME)")
         cur.execute("CREATE INDEX ev_g ON ev (g)")
@@ -1805,7 +1819,7 @@ class MysqlTests(unittest.TestCase):
         )
         self.conn.commit()
         try:
-            cur.execute("SET time_zone = 'Europe/Berlin'")  # registration and backfill under a DST fold too
+            cur.execute(f"SET time_zone = '{dst}'")  # registration and backfill
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 strict = MaterializedViewManager(self.conn)
@@ -1817,7 +1831,6 @@ class MysqlTests(unittest.TestCase):
                         self.assertIn(text, str(refused.exception), sql)
                     self.conn.rollback()
                 manager = MaterializedViewManager(self.conn, ignore_limitations=True)
-                views = self._ZONE_FREE_VIEWS + self._ZONE_REMEDY_VIEWS
                 for i, sql in enumerate(views):
                     plan = manager.register_view(f"CREATE VIEW ok_mv{i} AS {sql}")
                     self.assertNotIn("NONDETERMINISTIC_EXPR", [lim.code for lim in plan.limitations], sql)
@@ -1827,10 +1840,10 @@ class MysqlTests(unittest.TestCase):
                 cur.execute("SELECT @@SESSION.time_zone")
                 return str(cur.fetchone()[0])
 
-            self.assertEqual(session_zone(), "Europe/Berlin", "registration restores the caller's zone")
+            self.assertEqual(session_zone(), dst, "registration restores the caller's zone")
 
             def compare(context: str) -> None:
-                for zone in ("+00:00", "+05:45", "-07:00"):
+                for zone in readers:
                     cur.execute(f"SET time_zone = '{zone}'")
                     for i, sql in enumerate(views):
                         cur.execute(f"SELECT * FROM ok_mv{i}")
@@ -1844,11 +1857,11 @@ class MysqlTests(unittest.TestCase):
             try:
                 wc = writer.cursor()
                 for zone, statement in (
-                    ("Europe/Berlin", "UPDATE ev SET g = 2 WHERE id = 2"),
-                    ("Europe/Berlin", "UPDATE ev SET ts2 = ts WHERE id = 2"),
+                    (dst, "UPDATE ev SET g = 2 WHERE id = 2"),
+                    (dst, "UPDATE ev SET ts2 = ts WHERE id = 2"),
                     ("+05:45", f"INSERT INTO ev VALUES (6, 1, '2024-07-01 16:00:00', NULL, NULL)"),
                     ("-07:00", "UPDATE ev SET id = 7 WHERE id = 6"),
-                    ("Europe/Berlin", "UPDATE ev SET g = 3"),
+                    (dst, "UPDATE ev SET g = 3"),
                     ("+05:00", "DELETE FROM ev WHERE id = 1"),
                 ):
                     wc.execute(f"SET time_zone = '{zone}'")
@@ -1865,6 +1878,68 @@ class MysqlTests(unittest.TestCase):
                 self.assertEqual(wc.fetchone()[0], "+05:00")
             finally:
                 writer.close()
+        finally:
+            cur.execute("SET time_zone = DEFAULT")
+
+    # In a DST session zone MySQL compares two instants of the repeated hour by their wall time.
+    _WALL_TIME_VIEWS = (
+        "SELECT id FROM f WHERE a = b",
+        "SELECT id FROM f WHERE a < b",
+        "SELECT g, COUNT(DISTINCT a) AS n FROM f GROUP BY g",
+        "SELECT g, MIN(b) AS m FROM f GROUP BY g",
+    )
+
+    def test_a_dst_zone_compares_the_timestamps_of_a_view_by_wall_time(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE f (id INT PRIMARY KEY, a TIMESTAMP NULL, b TIMESTAMP NULL, g INT)")
+
+        def write(*statements: str) -> None:
+            # MariaDB rejects an offset in a literal, so only a UTC session can name the second 01:30.
+            cur.execute("SET time_zone = '+00:00'" if self.mariadb else "SET time_zone = 'America/New_York'")
+            offset = "" if self.mariadb else "+00:00"
+            for statement in statements:
+                cur.execute(statement.replace("{z}", offset))
+            self.conn.commit()
+            cur.execute("SET time_zone = 'America/New_York'")
+
+        def register(prefix: str) -> None:
+            cur.execute("SET time_zone = 'America/New_York'")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                for i, sql in enumerate(self._WALL_TIME_VIEWS):
+                    manager.register_view(f"CREATE VIEW {prefix}{i} AS {sql}")
+            self.conn.commit()
+
+        def compare(context: str, prefixes: Sequence[str]) -> None:
+            for prefix in prefixes:
+                for i, sql in enumerate(self._WALL_TIME_VIEWS):
+                    cur.execute(f"SELECT * FROM {prefix}{i}")
+                    stored = sorted(map(repr, cur.fetchall()))
+                    cur.execute(sql)
+                    self.assertEqual(stored, sorted(map(repr, cur.fetchall())), f"{sql}\n{prefix} after {context}")
+            self.conn.commit()
+
+        try:
+            register("by_trigger")
+            write(
+                "INSERT INTO f VALUES (1, '2024-11-03 05:30:00{z}', '2024-11-03 06:30:00{z}', 1), "
+                "(2, '2024-11-03 06:30:00{z}', '2024-11-03 06:30:00{z}', 1)"
+            )
+            register("by_population")
+            prefixes = ("by_trigger", "by_population")
+            compare("the insert", prefixes)
+            if not self.mariadb:
+                # 01:50 then 01:10 on the wall. MariaDB's MIN over these differs from the live view (TODO.md).
+                write(
+                    "INSERT INTO f VALUES (3, '2024-11-03 05:50:00{z}', '2024-11-03 05:50:00{z}', 2), "
+                    "(4, '2024-11-03 06:10:00{z}', '2024-11-03 06:10:00{z}', 2)"
+                )
+                compare("instants whose wall times are reversed", prefixes)
+            for statement in ("UPDATE f SET g = 3 WHERE id = 1", "DELETE FROM f WHERE id = 2"):
+                cur.execute(statement)
+                self.conn.commit()
+                compare(statement, prefixes)
         finally:
             cur.execute("SET time_zone = DEFAULT")
 
@@ -1981,7 +2056,7 @@ class OfflineTests(unittest.TestCase):
             found = first_zone_dependent_timestamp_use(sql, schemas, engine, later)
             return None if found is None else found.text
 
-        taken = MysqlTests._ZONE_FREE_VIEWS[:-2] + MysqlTests._ZONE_REMEDY_VIEWS + (
+        taken = MysqlTests._ZONE_COPY_VIEWS + MysqlTests._ZONE_FREE_VIEWS[:-2] + MysqlTests._ZONE_REMEDY_VIEWS + (
             "SELECT id, ts FROM u WHERE ts > '2024-01-01'",
             "SELECT u.ts FROM u JOIN ev ON ev.id = u.id WHERE ev.ts IS NOT NULL",
             "SELECT id FROM ev WHERE ts IN (SELECT ts2 FROM ev) AND ts BETWEEN ts2 AND ts2 + INTERVAL 1 DAY",
@@ -2026,10 +2101,12 @@ class OfflineTests(unittest.TestCase):
 
     def test_the_planner_reports_a_zone_dependent_timestamp(self) -> None:
         ddl = "CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL)"
-        for sql, refused in (
-            ("SELECT id, DATE(ts) AS d FROM ev", True),
-            ("SELECT g, DATE(MAX(ts)) AS d FROM ev GROUP BY g", False),
-            ("SELECT id, ts FROM ev", False),
+        for sql, refused, utc in (
+            ("SELECT id, DATE(ts) AS d FROM ev", True, False),
+            ("SELECT g, DATE(MAX(ts)) AS d FROM ev GROUP BY g", False, False),
+            ("SELECT id FROM ev WHERE ts < ts", False, False),
+            ("SELECT id, ts FROM ev", False, True),
+            ("SELECT id, g FROM ev", False, False),
         ):
             with self.subTest(sql=sql), warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -2038,7 +2115,45 @@ class OfflineTests(unittest.TestCase):
                     ignore_limitations=True,
                 )
                 self.assertEqual("NONDETERMINISTIC_EXPR" in [lim.code for lim in plan.limitations], refused)
-                self.assertTrue(any("SET SESSION time_zone = '+00:00';" in ddl for ddl in plan.trigger_ddls))
+                pinned = any("SET SESSION time_zone = '+00:00';" in ddl for ddl in plan.trigger_ddls)
+                self.assertEqual((plan.utc_maintenance, pinned), (utc, utc))
+
+    def test_only_a_view_that_copies_timestamps_is_maintained_in_utc(self) -> None:
+        schemas = parse_table_schema(
+            "CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, ts2 TIMESTAMP NULL)",
+            dialect=Dialect.MYSQL,
+        )
+        copies = MysqlTests._ZONE_COPY_VIEWS + MysqlTests._ZONE_REMEDY_VIEWS + (
+            "SELECT id, ts FROM ev WHERE ts IS NOT NULL AND g > 1",
+            "SELECT id, CASE WHEN g > 1 THEN ts ELSE ts2 END AS c, IFNULL(ts, ts2) AS n FROM ev",
+            "SELECT id, (ts) AS p, SECOND(ts) AS s, EXTRACT(MICROSECOND FROM ts) AS u FROM ev",
+            "WITH c (x) AS (SELECT ts FROM ev) SELECT x AS y FROM c",
+            "SELECT id, (SELECT e.ts FROM ev AS e WHERE e.id = ev.id) AS c FROM ev",
+        )
+        compares = tuple(
+            sql for sql in MysqlTests._ZONE_FREE_VIEWS if "ts" in sql
+        ) + (
+            "SELECT id FROM ev WHERE ts = ts2",
+            "SELECT id FROM ev WHERE ts IN (SELECT ts2 FROM ev)",
+            "SELECT id, ts FROM ev ORDER BY ts LIMIT 1",
+            "SELECT id, ts FROM ev ORDER BY 2 LIMIT 1",
+            "SELECT DISTINCT ts AS x FROM ev",
+            "SELECT ts AS x FROM ev UNION SELECT ts2 FROM ev",
+            "SELECT ev.id FROM ev JOIN ev AS e USING (ts)",
+            "SELECT ev.id FROM ev NATURAL JOIN ev AS e",
+            "SELECT id, NULLIF(ts, ts2) AS c FROM ev",
+            "SELECT id, CASE ts WHEN ts2 THEN 1 ELSE 0 END AS c FROM ev",
+            "SELECT id FROM (SELECT id, ts AS x, ts2 AS y FROM ev) AS d WHERE x < y",
+            "SELECT id FROM (SELECT g AS id, ts AS x FROM ev UNION ALL SELECT id, ts2 FROM ev) AS d WHERE x > x",
+            "WITH c (p, q) AS (SELECT id, ts FROM ev) SELECT p FROM c WHERE q = q",
+            "SELECT id, (SELECT e.ts FROM ev AS e WHERE e.id = ev.id) < ts AS c FROM ev",
+        )
+        for sql in copies:
+            with self.subTest(copies=sql):
+                self.assertTrue(copies_timestamps_only(sql, schemas))
+        for sql in compares:
+            with self.subTest(compares=sql):
+                self.assertFalse(copies_timestamps_only(sql, schemas))
 
     def test_unix_timestamp_is_taken_only_of_a_timestamp_column_read_from_its_table(self) -> None:
         schemas = parse_table_schema(
