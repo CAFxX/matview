@@ -4742,6 +4742,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
                     return
                 if self._fail_exc is not None:
                     raise self._fail_exc
+                # Keys name aliased probe columns, not the view's own select list.
                 self.description = []
                 for key, oid in self._probe_oids.items():
                     if key in sql:
@@ -4752,7 +4753,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
 
         # 1. float8 cast to text_dom, text[], and composite ct -> all refused.
         err_dom = check_guc_output_in_transaction(
-            _StubCur({"CAST(f AS text_dom)": 9002, "f AS __mv_p1": 701}),
+            _StubCur({"CAST(f AS text_dom) AS __mv_p0": 9002, "f AS __mv_p1": 701}),
             "SELECT CAST(f AS text_dom) AS s FROM t",
             _classify,
         )
@@ -4760,7 +4761,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertIn("float8", str(err_dom))
 
         err_arr = check_guc_output_in_transaction(
-            _StubCur({"CAST(ar AS TEXT[])": 1009, "ar AS __mv_p1": 1022}),
+            _StubCur({"CAST(ar AS TEXT[]) AS __mv_p0": 1009, "ar AS __mv_p1": 1022}),
             "SELECT ar::text[] AS s FROM t",
             _classify,
         )
@@ -4768,7 +4769,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertIn("float8", str(err_arr))
 
         err_ct = check_guc_output_in_transaction(
-            _StubCur({"CAST(ROW(f) AS ct)": 9003, "f AS __mv_p1": 701}),
+            _StubCur({"CAST(ROW(f) AS ct) AS __mv_p0": 9003, "f AS __mv_p1": 701}),
             "SELECT ROW(f)::ct AS s FROM t",
             _classify,
         )
@@ -4776,7 +4777,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
 
         # 2. regtype cast to text -> refused (search_path-dependent).
         err_reg = check_guc_output_in_transaction(
-            _StubCur({"CAST(PG_TYPEOF(e) AS TEXT)": 25, "PG_TYPEOF(e) AS __mv_p1": 2206}),
+            _StubCur({"CAST(PG_TYPEOF(e) AS TEXT) AS __mv_p0": 25, "PG_TYPEOF(e) AS __mv_p1": 2206}),
             "SELECT pg_typeof(e)::text AS s FROM t",
             _classify,
         )
@@ -4812,21 +4813,21 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         # 6. Enum, time, timetz, and JSON_OBJECT('a' VALUE n) over int4 -> allowed.
         self.assertIsNone(
             check_guc_output_in_transaction(
-                _StubCur({"CAST(e AS TEXT)": 25, "e AS __mv_p1": 9001}),
+                _StubCur({"CAST(e AS TEXT) AS __mv_p0": 25, "e AS __mv_p1": 9001}),
                 "SELECT e::text AS s FROM t",
                 _classify,
             )
         )
         self.assertIsNone(
             check_guc_output_in_transaction(
-                _StubCur({"CAST(tm AS TEXT)": 25, "tm AS __mv_p1": 1083}),
+                _StubCur({"CAST(tm AS TEXT) AS __mv_p0": 25, "tm AS __mv_p1": 1083}),
                 "SELECT tm::text AS s FROM t",
                 _classify,
             )
         )
         self.assertIsNone(
             check_guc_output_in_transaction(
-                _StubCur({"CAST(tmz AS TEXT)": 25, "tmz AS __mv_p1": 1266}),
+                _StubCur({"CAST(tmz AS TEXT) AS __mv_p0": 25, "tmz AS __mv_p1": 1266}),
                 "SELECT tmz::text AS s FROM t",
                 _classify,
             )
@@ -4838,6 +4839,120 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
                 _classify,
             )
         )
+
+    def test_pg_guc_probe_keeps_group_by_referents_offline(self) -> None:
+        """Every GROUP BY ordinal or output alias in a grouped probe names the
+        same select-list item as in the view, so the server can type the probe."""
+        import sqlglot
+        from sqlglot import exp as sqlglot_exp
+        from matview.binding import BindFailure
+        from matview.binding._pg_guc_output import check_guc_output_in_transaction
+
+        probes: List[str] = []
+
+        class _Recorder:
+            description: Any = None
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                if sql.startswith("SELECT"):
+                    probes.append(sql)
+
+            def fetchall(self) -> List[Any]:
+                return []
+
+        for view in (
+            "SELECT g, SUM(n)::text AS c FROM t GROUP BY 1",
+            "SELECT SUM(n)::text AS c, g AS k FROM t GROUP BY k",
+            "SELECT g % 2 AS k, concat(MAX(s), SUM(id)) AS c FROM t GROUP BY 1",
+            "SELECT g, b, COUNT(*) || 'x' AS c FROM t GROUP BY 1, 2",
+        ):
+            with self.subTest(view=view):
+                probes.clear()
+                check_guc_output_in_transaction(_Recorder(), view, lambda exc: BindFailure.REJECTED)
+                original = sqlglot.parse_one(view, read="postgres")
+                grouped = sqlglot.parse_one(probes[0], read="postgres")
+                assert isinstance(original, sqlglot_exp.Select) and isinstance(grouped, sqlglot_exp.Select)
+                for key in grouped.args["group"].expressions:
+                    if isinstance(key, sqlglot_exp.Literal):
+                        at = int(key.this) - 1
+                        self.assertEqual(grouped.expressions[at], original.expressions[at], probes[0])
+                    elif isinstance(key, sqlglot_exp.Column) and key.name == "k":
+                        self.assertIn("k", [e.alias for e in grouped.expressions], probes[0])
+
+    def test_native_pg_guc_output_grouped_views_register_and_match_live(self) -> None:
+        """GROUP BY ordinals and output aliases, and named windows:
+        GUC-independent formatting registers and equals the live view after
+        DML; GUC-dependent types are still refused by name."""
+        dsn = os.environ.get("POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("POSTGRES_DSN not set; skipping native PostgreSQL GUC output test")
+
+        import uuid
+        import psycopg2
+
+        conn = psycopg2.connect(dsn)
+        schema_name = f"mv_guc_{uuid.uuid4().hex[:8]}"
+        allowed = (
+            "SELECT g, SUM(n)::text AS c FROM t GROUP BY 1",
+            "SELECT g AS k, COUNT(*)::text AS c FROM t GROUP BY k",
+            "SELECT g, AVG(n)::text AS c FROM t GROUP BY 1",
+            "SELECT g, array_agg(n ORDER BY id)::text AS c FROM t GROUP BY 1",
+            "SELECT g % 2 AS k, bool_and(b)::text AS c FROM t GROUP BY k",
+            "SELECT g, concat(MAX(s), SUM(id)) AS c FROM t GROUP BY 1",
+            "SELECT SUM(n)::text AS c, g FROM t GROUP BY 2",
+            "SELECT g, b, concat_ws(',', g, COUNT(*)) AS c FROM t GROUP BY 1, 2",
+            "SELECT g, SUM(n) AS c FROM t GROUP BY 1 HAVING SUM(n)::text <> '0'",
+            "SELECT n::text AS c, COUNT(*) AS k FROM t GROUP BY 1",
+            "SELECT id, (SUM(n) OVER w)::text AS c FROM t WINDOW w AS (PARTITION BY g)",
+        )
+        refused = (
+            "SELECT g, SUM(f)::text AS c FROM t GROUP BY 1",
+            "SELECT g AS k, concat(g, MAX(f)) AS c FROM t GROUP BY k",
+            "SELECT d::text AS c, COUNT(*) AS k FROM t GROUP BY 1",
+        )
+        try:
+            cur = conn.cursor()
+            cur.execute(f'CREATE SCHEMA "{schema_name}"')
+            cur.execute(f'SET search_path TO "{schema_name}"')
+            cur.execute(
+                "CREATE TABLE t (id int PRIMARY KEY, g int NOT NULL, n int NOT NULL, s text NOT NULL, "
+                "b boolean NOT NULL, f float8, d date)"
+            )
+            cur.execute("INSERT INTO t VALUES (1,1,5,'a',true,0.5,'2024-01-02'), (2,1,7,'b',false,1.5,'2024-02-03')")
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+            for i, sql in enumerate(refused):
+                with self.subTest(refused=sql):
+                    with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                        mgr.register_view(f"CREATE VIEW mv_bad_{i} AS {sql};")
+                    self.assertNotIn("could not be determined", str(ctx.exception))
+                    conn.rollback()
+            for i, sql in enumerate(allowed):
+                with self.subTest(allowed=sql):
+                    mgr.register_view(f"CREATE VIEW mv_ok_{i} AS {sql};")
+                    conn.commit()
+            for dml in (
+                "INSERT INTO t VALUES (3,2,1,'c',true,2.5,'2024-03-04'), (4,3,9,'d',false,3.5,'2024-04-05')",
+                "UPDATE t SET n = 0, s = 'z' WHERE id = 2",
+                "UPDATE t SET g = 3 WHERE id = 1",
+                "DELETE FROM t WHERE id = 4",
+            ):
+                cur.execute(dml)
+                conn.commit()
+                for i, sql in enumerate(allowed):
+                    with self.subTest(dml=dml, parity=sql):
+                        cur.execute(f"SELECT * FROM mv_ok_{i}")
+                        got = sorted(map(repr, cur.fetchall()))
+                        cur.execute(sql)
+                        self.assertEqual(got, sorted(map(repr, cur.fetchall())))
+        finally:
+            try:
+                conn.rollback()
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                conn.commit()
+            finally:
+                conn.close()
 
     def test_native_pg_guc_output_server_pg_type_refusal_and_allowlist(self) -> None:
         """Native PostgreSQL test verifying server-backed pg_type refusal on GUC-dependent
