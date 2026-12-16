@@ -1731,5 +1731,87 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
         conn.close()
 
 
+class TestOpaqueFloatAccumulators(ExactAssertions):
+    """TODO.md L1058 (was open): sqlean's stats_var*/stats_stddev* are opaque floating-point accumulators whose
+    live result depends on the plan's row order (measured on sqlean 3.55 in
+    test_matview_sync.SqleanStatisticsRefusalNativeTests). They get the default refusal and opt-ins of SUM over
+    floats, wherever the connection offers them; the percentile aggregates (order-independent) do not.
+    Here with application-defined functions on the stdlib driver, so it runs in every SQLite job."""
+
+    class _Mean:
+        def __init__(self) -> None:
+            self.values: List[float] = []
+
+        def step(self, value: Any) -> None:
+            if value is not None:
+                self.values.append(value)
+
+        def finalize(self) -> Any:
+            return sum(self.values) / len(self.values) if self.values else None
+
+    ACCUMULATORS = ("stats_var", "stats_var_pop", "stats_var_samp", "stats_stddev", "stats_stddev_pop", "stats_stddev_samp")
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, v REAL);"
+
+    def _conn(self, *, aggregate: bool, names: Sequence[str]) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(self.SCHEMA)
+        for name in names:
+            if aggregate:
+                conn.create_aggregate(name, 1, self._Mean)
+            else:
+                conn.create_function(name, 1, lambda x: x, deterministic=True)
+        conn.commit()
+        return conn
+
+    def test_accumulators_are_refused_by_default_whatever_the_opt_out(self) -> None:
+        conn = self._conn(aggregate=True, names=self.ACCUMULATORS)
+        for fn in self.ACCUMULATORS:
+            for ignore in (False, True):
+                with self.subTest(fn=fn, ignore_limitations=ignore):
+                    with self.assertRaises(DiagnosedRefusal) as refused:
+                        MaterializedViewManager(conn, dialect="sqlite").register_view(
+                            f"CREATE VIEW sv AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;", ignore_limitations=ignore)
+                    diag = refused.exception.diagnostic
+                    self.assertEqual(diag.code, "FLOAT_PLAN_DEPENDENT_REFUSED")
+                    self.assertEqual(diag.expressions, (f"{fn}(v)",))
+                    self.assertEqual(
+                        [r["code"] for r in diag.remedies if r["kind"] == "accept_limitation"],
+                        ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED", "FLOAT_REASSOCIATION_ALLOWED"],
+                    )
+
+    def test_opt_ins_register_and_equal_the_live_view_through_dml(self) -> None:
+        for code in ("FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED", "FLOAT_REASSOCIATION_ALLOWED"):
+            conn = self._conn(aggregate=True, names=self.ACCUMULATORS)
+            mgr = MaterializedViewManager(conn, dialect="sqlite")
+            for fn in self.ACCUMULATORS:
+                mgr.register_view(f"CREATE VIEW sv_{fn} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;", accept_limitations=(code,))
+            for sql, params in [
+                ("INSERT INTO t VALUES (?, ?, ?)", (1, "a", 0.1)), ("INSERT INTO t VALUES (?, ?, ?)", (2, "a", 0.7)),
+                ("INSERT INTO t VALUES (?, ?, ?)", (3, "b", 2.5)), ("UPDATE t SET v = 0.3 WHERE id = ?", (1,)),
+                ("DELETE FROM t WHERE id = ?", (3,)),
+            ]:
+                conn.execute(sql, params)
+                for fn in self.ACCUMULATORS:
+                    self.assertViewExact(conn, f"sv_{fn}", f"SELECT g, {fn}(v) AS s FROM t GROUP BY g", f"{code} {fn} {sql}")
+
+    def test_a_function_of_that_name_that_is_a_scalar_is_not_an_accumulator(self) -> None:
+        # With the catalog read, the name must be defined as an aggregate: an application scalar is none.
+        conn = self._conn(aggregate=False, names=("stats_var",))
+        try:
+            MaterializedViewManager(conn, dialect="sqlite").register_view(
+                "CREATE VIEW sv AS SELECT id, stats_var(v) AS s FROM t;")
+        except DiagnosedRefusal as refused:
+            self.fail(f"an application scalar named stats_var was refused as a float accumulator: {refused.diagnostic.code}")
+
+    def test_percentile_style_aggregates_are_not_float_accumulators(self) -> None:
+        conn = self._conn(aggregate=True, names=("stats_median", "stats_p99"))
+        mgr = MaterializedViewManager(conn, dialect="sqlite")
+        for fn in ("stats_median", "stats_p99"):
+            try:
+                mgr.register_view(f"CREATE VIEW sv_{fn} AS SELECT g, {fn}(v) AS s FROM t GROUP BY g;")
+            except DiagnosedRefusal as refused:
+                self.fail(f"{fn} was refused as a float accumulator: {refused.diagnostic.code}")
+
+
 if __name__ == "__main__":
     unittest.main()

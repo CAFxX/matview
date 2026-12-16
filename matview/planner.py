@@ -788,6 +788,13 @@ class PlannerMixin(MixinHost):
         return list(dict.fromkeys(out))
 
     _SQLITE_SUM_FN_NAMES = frozenset({"SUM", "AVG", "TOTAL"})
+    # sqlean's stats extension: floating-point variance/deviation accumulators. Measured on sqlean 3.55 (30 row
+    # permutations of one multiset): the results differ in their last bits (stats_var* 5 values, stats_stddev* 3),
+    # so the live result depends on the plan's row order exactly like SUM over floats. Its percentile aggregates
+    # (stats_median, stats_p*, stats_perc) sort their input and returned one value in every permutation: not listed.
+    _SQLITE_FLOAT_ACCUMULATOR_FN_NAMES = frozenset({
+        "STATS_VAR", "STATS_VAR_POP", "STATS_VAR_SAMP", "STATS_STDDEV", "STATS_STDDEV_POP", "STATS_STDDEV_SAMP",
+    })
 
     def _sqlite_provably_integer(self, arg: Any, root: Any) -> bool:
         """SQLite: whether every value of ``arg`` is an INTEGER (never REAL):
@@ -888,6 +895,13 @@ class PlannerMixin(MixinHost):
         hits = [ts for ts in sources.values() if ts is None or col.name.lower() in {c.lower() for c in ts.columns}]
         return hits[0] if len(hits) == 1 else None
 
+    def _is_sqlite_float_accumulator(self, upper_name: str) -> bool:
+        """Whether a call of ``upper_name`` is a sqlean floating-point accumulator. When the connection's catalog
+        was read, the name must be one it defines as an aggregate (an application scalar of the same name is not)."""
+        if upper_name not in self._SQLITE_FLOAT_ACCUMULATOR_FN_NAMES:
+            return False
+        return not self.view.functions_classified or upper_name in {n.upper() for n in self._native_aggregate_names()}
+
     def _sqlite_float_nodes(self) -> List[Tuple[str, Any]]:
         """SQLite: (sql, function node) of every SUM/AVG/TOTAL (plain or
         window, any nesting) whose argument is not provably INTEGER, and of
@@ -907,9 +921,13 @@ class PlannerMixin(MixinHost):
         self._sqlite_float_root = root
         for fn in root.find_all(sqlglot_exp.Func):
             name = (fn.name if isinstance(fn, sqlglot_exp.Anonymous) else fn.sql_name()).upper()
-            is_stat = name in self._STAT_FN_NAMES or isinstance(
-                fn, (sqlglot_exp.Variance, sqlglot_exp.VariancePop, sqlglot_exp.Stddev,
-                     sqlglot_exp.StddevPop, sqlglot_exp.StddevSamp)
+            is_stat = (
+                name in self._STAT_FN_NAMES
+                or self._is_sqlite_float_accumulator(name)
+                or isinstance(
+                    fn, (sqlglot_exp.Variance, sqlglot_exp.VariancePop, sqlglot_exp.Stddev,
+                         sqlglot_exp.StddevPop, sqlglot_exp.StddevSamp)
+                )
             )
             if not is_stat and name not in self._SQLITE_SUM_FN_NAMES:
                 continue
@@ -2523,8 +2541,7 @@ class PlannerMixin(MixinHost):
                 ):
                     result_scale = self._mariadb_statistical_result_scale(it)
                     if 0 <= result_scale < self.MARIADB_NOT_FIXED_DEC:
-                        q_al = self._q(it.alias)
-                        reader_exprs[it.alias] = f"{self._read_as_bound_type(it.alias, f'ROUND({q_al}, {result_scale})', rounded=True)} AS {q_al}"
+                        reader_exprs[it.alias] = f"{self._mariadb_statistic_reader_expr(it.alias, result_scale)} AS {self._q(it.alias)}"
                     else:
                         reader_exprs[it.alias] = it.alias
                 elif self.dialect == Dialect.MYSQL and it.agg_func in (AggFunc.BIT_OR, AggFunc.BIT_XOR):
@@ -3368,6 +3385,7 @@ class PlannerMixin(MixinHost):
 
     def _validate_schema_and_view(self) -> None:
         v = self.view
+        self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
         if not v.referenced_tables:
             raise ValueError(f"View '{self.logical_view_name}' does not reference any known base tables.")
         for t_name in v.referenced_tables:

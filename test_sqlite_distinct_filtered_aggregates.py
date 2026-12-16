@@ -356,7 +356,9 @@ VIEWS: Dict[str, str] = {
 COLLATED_VIEWS: Dict[str, str] = {
     "mv_coll_ord": f"SELECT SUBSTR(g, 1, 1) AS gp, {stat('VAR_POP')} AS vp FROM tc GROUP BY 1 COLLATE NOCASE",
     "mv_coll_al": f"SELECT SUBSTR(g, 1, 1) AS gp, {stat('VAR_POP')} AS vp FROM tc GROUP BY gp COLLATE NOCASE",
-    "mv_al_expr": f"SELECT id % 2 AS gp, {stat('VAR_POP')} AS vp FROM tc GROUP BY gp + 1",
+    # The select item is the key expression itself: a bare `id % 2` next to GROUP BY gp + 1 is determined by
+    # the key only by arithmetic (not provable in general, so SQLITE_UNGROUPED_COLUMN_REFUSED).
+    "mv_al_expr": f"SELECT id % 2 + 1 AS gp, {stat('VAR_POP')} AS vp FROM tc GROUP BY id % 2 + 1",
 }
 
 

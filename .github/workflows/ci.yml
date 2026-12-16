@@ -363,6 +363,7 @@ jobs:
             --task "python3 test_p1_pg_transition_vectorization.py" \
             --task "python3 test_p2_index_intelligence.py" \
             --task "python3 test_sqlite_strict_diagnostics.py" \
+            --task "python3 test_sqlite_ungrouped_columns.py" \
             --task "python3 test_p1_quote_identifiers.py" \
             --task "python3 test_p1_expr_storage_types.py" \
             --task "python3 test_p0_pk_swap_and_collation.py" \
@@ -580,7 +581,7 @@ jobs:
           exit "$status"
 
       # The full sqlean lane is nightly (ci-deferred.yml); matview's own behaviour
-      # on sqlean (its VAR_*/STDDEV_* refused, stats_* maintained) costs seconds,
+      # on sqlean (its VAR_*/STDDEV_* refused; stats_* accumulators refused by default, percentiles maintained) costs seconds,
       # so it also gates every PR, once. The canary on sqlean's own
       # arithmetic stays nightly: a new sqlean release must not block merges.
       - name: Test sqlean statistics refusal and stats_* alternative (native sqlean)
@@ -590,7 +591,8 @@ jobs:
           python3 -m uv pip install --python "$(command -v python3)" sqlean.py
           python3 -m unittest -v \
             test_matview_sync.SqleanStatisticsRefusalNativeTests.test_registration_refuses_sqlean_statistics_and_accepts_the_rest \
-            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_prefixed_functions_are_maintained_equal_to_the_view \
+            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_accumulators_are_refused_by_default_and_their_opt_ins_equal_the_view \
+            test_matview_sync.SqleanStatisticsRefusalNativeTests.test_sqlean_stats_percentiles_are_maintained_equal_to_the_view_by_default \
             test_native_function_classification.SqliteDriverFunctionDeterminismTests
 
       - name: Save recorded task durations

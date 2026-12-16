@@ -982,28 +982,19 @@ class ExactAggregateRoutingMixin(MixinHost):
         name that is not an output column, and offline."""
         return dict(self.view.native_result_types).get(column.lower())
 
-    def _read_as_bound_type(self, column: str, expr: str, *, rounded: bool = False) -> str:
+    def _read_as_bound_type(self, column: str, expr: str) -> str:
         """``expr``, a reader expression that computes the output column
         ``column`` from stored columns, cast to the column's bound type where
         its own type would read otherwise: a DECIMAL/NUMERIC takes the stored
-        columns' larger precision (same scale). A MariaDB DOUBLE(M,D) reads
-        with another display width M only when ``rounded`` (``expr`` is
-        already ROUND(x, D), so the cast changes no value: MariaDB's cast
-        rounds otherwise than the live view's output). The cast caps a value
-        at 10^(M-D): MariaDB sizes M of a statistic from its argument's range
-        (VAR_POP of INT is DOUBLE(26,4), of DECIMAL(65,0) DOUBLE(136,4)), and
-        the arguments whose M does not bound the value (FLOAT/DOUBLE(M,D)) are
-        refused on MariaDB, so no accepted value reaches the cap. The value fits the
-        bound type: the engine returns it in that type. A MySQL CAST takes no
-        UNSIGNED (the value's sign is already the engine's)."""
+        columns' larger precision (same scale). The value fits the bound type:
+        the engine returns it in that type. A MySQL CAST takes no UNSIGNED
+        (the value's sign is already the engine's)."""
         bound = self._bound_output_type(column)
         tt = parse_type_text(bound, self.dialect) if bound else None
-        numeric = (("DECIMAL",), ("NUMERIC",))
-        double = rounded and self.subdialect == EngineSubdialect.MARIADB and tt is not None and tt.head_words == ("DOUBLE",)
-        if tt is None or tt.array_dims or not (tt.head_words in numeric or double):
+        if tt is None or tt.array_dims or tt.head_words not in (("DECIMAL",), ("NUMERIC",)):
             return expr
         if tt.params is None:
-            return expr if double else f"CAST({expr} AS {tt.name})"
+            return f"CAST({expr} AS {tt.name})"
         if not tt.params_are_ints:
             return expr
         params = ", ".join(str(tt.param_int(i)) for i in range(len(tt.params)))

@@ -574,6 +574,21 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
 - Invalid input: unknown tables or columns, a non-aggregated column missing
   from `GROUP BY`, a view name that collides with a table, an invalid index
   specification (`ERROR: ...`).
+- SQLite, `SQLITE_UNGROUPED_COLUMN_REFUSED`: a grouped `SELECT` that reads a
+  column outside every aggregate and every `GROUP BY` key (`SELECT g, a + b ...
+  GROUP BY g`, `sum(v) + a`, `HAVING a > 1`). SQLite accepts it and returns the
+  column of an arbitrary row of the group, so the live result depends on the
+  plan's row order (an index created with no write changes it). No code lifts
+  it; the refusal offers a rewrite with `MAX(...)` around each such column only
+  after a dry run registered the rewrite (compile, create, read, fire every
+  trigger on an empty scratch database); otherwise it offers none. A column of
+  a source whose primary key, or non-partial `UNIQUE` index over `NOT NULL`
+  columns, is among the `GROUP BY` keys (or that an inner join on an INTEGER
+  PRIMARY KEY ties to one, or a LEFT join to one through a determined source)
+  is determined and stays supported, as is a grouped derived table or CTE read
+  through its keys. Such a column read bare next to an aggregate in a join is
+  refused too (its stored value is not kept up to date); inside an expression,
+  or without an aggregate, it is maintained.
 - `--strict` and a view that would not use `algebraic_delta` (`WARNING: View
   ... cannot be compiled with Tier 1 ALGEBRAIC_DELTA maintenance ...`).
 - A function the target engine does not define with a known meaning (`ERROR:
@@ -1684,6 +1699,10 @@ views, each key value is mapped to a canonical text by a per-view function
 - Default on every engine: a `SUM`/`AVG`/`TOTAL`/`VAR_*`/`STDDEV_*` (plain,
   `DISTINCT` or window; PostgreSQL also `CORR`/`COVAR_*`/`REGR_*`) whose value
   is floating point is **refused** (`FLOAT_PLAN_DEPENDENT_REFUSED`, exit code 2).
+  On SQLite this includes sqlean's `stats_var*` and `stats_stddev*` (measured:
+  the same rows in another order change their last bits); its percentile
+  functions (`stats_median`, `stats_p*`) do not depend on the row order and are
+  not refused.
   The live view's own result depends on the order its plan reads the rows, and
   the plan can change with no write: `ANALYZE` or auto-analyze, planner
   settings, a parallel read (measured: PostgreSQL 15/18 HashAggregate vs sorted
