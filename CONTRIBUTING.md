@@ -224,6 +224,34 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   MariaDB data directories are tmpfs mounts.
 - When adding a test module, add it to the `sqlite` pool and, if it uses a live
   engine, to those jobs' pools and `GATE_JOB_PROGRAMS`; add it to the Makefile.
+- M4 census ([`m4_census.py`](m4_census.py), slice S0 of the compile-from-the-bound-form
+  restructure): the pool steps of the `sqlite` and `sqlite-mutation` jobs (Python 3.11
+  cell), and of the `postgres` (15 and 18 matrix: version 18), `mysql` (8.4) and
+  `mysql-compat` (MariaDB 11.8) jobs, record for every compile the corpus modules
+  perform the maintenance strategy, the stored column types, the trigger tables and the
+  diagnostic codes (the step sets `MATVIEW_CENSUS_DIR` and puts
+  [`scripts/census_site`](scripts/census_site) on `PYTHONPATH`; its `sitecustomize`
+  imports the recorder only when the variable is set, so nothing runs otherwise). The
+  next step compares them with the golden `fixtures/m4_census/<engine>.json` (one view
+  per line, of one engine version; the SQLite golden also holds the offline compiles
+  for every dialect). It adds no database work and fails when support is lost: a view
+  whose strategy got worse (algebraic delta, group-scoped delta, full refresh,
+  refused, crashed), or a per-target count of views at or above a strategy that
+  dropped, or a recording error. Improvements, new and vanished views and changed
+  types, trigger tables or diagnostics are printed, not failed. A run is compared on
+  the (engine target, test program or `test_matview_sync` shard) pairs it exercised.
+  To review a change of the golden, regenerate it against a server of the golden's
+  version (the CI pool steps of that engine, corpus modules only; a few tens of
+  minutes) and read the line diff; `--verify` compares strictly instead, to show that a
+  golden reproduces:
+
+  ```sh no-run
+  POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/matview_test python3 m4_census.py regenerate postgres --jobs 4
+  ```
+
+  `m4_differential(old, new, ...)` in the same module compares two compile paths
+  on one native database state (strategy, stored types, trigger tables,
+  diagnostics) and runs the live-view oracle on both.
 - Extended random-seed fuzz
   ([`.github/workflows/ci-extended.yml`](.github/workflows/ci-extended.yml)):
   every push to master, nightly and on demand; the scale-2 campaign with fresh

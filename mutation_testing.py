@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import py_compile
 import shutil
 import subprocess
@@ -2597,9 +2598,20 @@ def _copy_tree(worktree: Path, target_module: str) -> None:
 
 
 def _run(root: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
+    # A mutant's compiles are not the corpus: the M4 census recorder (m4_census.py)
+    # stays off in the mutated copy, which must not import this checkout, so neither
+    # its switch nor the sitecustomize directory that starts it may reach the child.
+    census_site = str(ROOT / "scripts" / "census_site")
+    env = {k: v for k, v in os.environ.items() if k != "MATVIEW_CENSUS_DIR"}
+    kept = [d for d in env.get("PYTHONPATH", "").split(os.pathsep) if d and d != census_site]
+    if kept:
+        env["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        env.pop("PYTHONPATH", None)
     return subprocess.run(
         [sys.executable, "-B", *args],
         cwd=root,
+        env=env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
