@@ -641,35 +641,62 @@ Errors raised before anything is installed (the CLI prints `ERROR: ...` or
   rewrite: `a > ALL (SELECT c FROM t WHERE p)` becomes `NOT EXISTS (SELECT 1 FROM
   t WHERE (p) AND (a > c) IS NOT TRUE)`, a negated `ANY` the same with `IS NOT
   FALSE`.
-- On MariaDB (10.11 to 12.3), every `IN`/`ANY`/`ALL` subquery predicate except
-  one kind: an `IN`, `NOT`-free `= ANY`, `<> ANY` or ordering `ANY`/`SOME` that
-  `AND`, `OR` and parentheses alone join to the `WHERE` or `JOIN .. ON` of its
-  own `SELECT`, with no subquery on its left. So refused: every `ALL`; every
-  `NOT IN` and every predicate under a `NOT`; one inside `IS ..`, a function,
-  `IF`, `CASE`, `COALESCE`, `XOR` or a comparison; one in a select list, `GROUP
-  BY`, `ORDER BY`, `HAVING`, a window or a `FILTER` clause; and one whose left
-  side holds a subquery. `EXISTS` and comparisons with a scalar subquery are not
-  concerned. The server replaces a left side by the constant an equality of the
-  query gives it (also through derived tables, CTEs, `USING`, scalar
-  subqueries) and keeps the answer across executions of a trigger statement; a
-  full refresh of the original query inside the trigger (the engine's own
-  strategy for these views) goes stale the same way, so there is no strategy to
-  fall back to. The text of a query cannot show reliably where it happens, so
-  what is admitted is decided by the shape alone, never by what the left side
-  is tied to. The refusal names a rewrite: a filter `a > ALL (SELECT c FROM t
-  WHERE p)` becomes `NOT EXISTS (SELECT 1 FROM t WHERE (p) AND (a > c) IS NOT
-  TRUE)`, a negated `ANY` the same with `IS NOT FALSE` (`a NOT IN` is a negated
-  `= ANY`), and a value (select list, `IF`, `CASE`) `CASE WHEN EXISTS (.. IS
-  FALSE) THEN 0 WHEN EXISTS (.. IS NULL) THEN NULL ELSE 1 END`. For a subquery
-  on the left of a filter, compute an uncorrelated one in a derived table. The
-  rewrite answers like the predicate when both sides have the same type and
-  collation; MariaDB also answers some negated predicates wrongly in the live
-  view, so compare before you rely on it. You own the rewrite because only you
-  know the NULL semantics you intend. Cost: many of these views were exact with
-  the data they were measured with and are refused all the same, because a
-  successful registration has to hold for every data. The `NOT EXISTS` form is
-  maintained like any other view, but the server evaluates it without its
-  `MIN`/`MAX` shortcut, so a write can read far more rows.
+- On MariaDB 10.11 and every series but 11.8 and 12.3, every `IN`/`ANY`/`ALL`
+  subquery predicate except one kind: an `IN`, `NOT`-free `= ANY`, `<> ANY` or
+  ordering `ANY`/`SOME` that `AND`, `OR` and parentheses alone join to the
+  `WHERE` or `JOIN .. ON` of its own `SELECT`, with no subquery on its left. So
+  refused: every `ALL`; every `NOT IN` and every predicate under a `NOT`; one
+  inside `IS ..`, a function, `IF`, `CASE`, `COALESCE`, `XOR` or a comparison;
+  one in a select list, `GROUP BY`, `ORDER BY`, `HAVING`, a window or a `FILTER`
+  clause; and one whose left side holds a subquery. `EXISTS` and comparisons
+  with a scalar subquery are not concerned. The server replaces a left side by
+  the constant an equality of the query gives it (also through derived tables,
+  CTEs, `USING`, scalar subqueries) and keeps the answer across executions of a
+  trigger statement; a full refresh of the original query inside the trigger
+  goes stale the same way on these series. The text of a query cannot show
+  reliably where it happens, so what is admitted is decided by the shape alone,
+  never by what the left side is tied to. The refusal names a rewrite: a filter
+  `a > ALL (SELECT c FROM t WHERE p)` becomes `NOT EXISTS (SELECT 1 FROM t WHERE
+  (p) AND (a > c) IS NOT TRUE)`, a negated `ANY` the same with `IS NOT FALSE`
+  (`a NOT IN` is a negated `= ANY`), and a value (select list, `IF`, `CASE`)
+  `CASE WHEN EXISTS (.. IS FALSE) THEN 0 WHEN EXISTS (.. IS NULL) THEN NULL ELSE
+  1 END`. For a subquery on the left of a filter, compute an uncorrelated one in
+  a derived table. The rewrite answers like the predicate when both sides have
+  the same type and collation; MariaDB also answers some negated predicates
+  wrongly in the live view, so compare before you rely on it. You own the
+  rewrite because only you know the NULL semantics you intend. Cost: many of
+  these views were exact with the data they were measured with and are refused
+  all the same, because a successful registration has to hold for every data.
+  The `NOT EXISTS` form is maintained like any other view, but the server
+  evaluates it without its `MIN`/`MAX` shortcut, so a write can read far more
+  rows.
+- On MariaDB 11.8 and 12.3, such a view is registered instead, with the
+  announced fallback `MARIADB_FRESH_FULL_REFRESH`: every changed row re-runs the
+  original query, unmodified, into a temporary table created afresh, then copies
+  it into the view. A new table makes the server parse the trigger statement
+  again (MDEV-5816, 11.2 and later), so the query is evaluated as a later read
+  of the live view is. Admitted: a predicate in the `WHERE`, a `JOIN .. ON` or
+  the select list of a `SELECT` with a `FROM` and without `HAVING` (at any
+  depth of `NOT`, `IS`, `IF`, `CASE`, comparisons and calls, in derived tables,
+  CTEs, set operations and subqueries alike), whatever its quantifier, left
+  side or binding. Measured equal to the live view on 11.8.9 and 12.3.3 over
+  four differential corpora (1,910 views, 1,730 admitted, 0 divergences; the
+  refused rule admitted 368) and `test_mariadb_fresh_refresh.py`. Still
+  refused (with the reason and the rewrite above): a predicate in a `HAVING` or
+  in a `SELECT` with a `HAVING`, one over a subquery with a window function
+  (the server answers the refresh's `INSERT .. SELECT` differently from the
+  `SELECT` there), one in the select list of a `SELECT` without `FROM`, and one
+  in `GROUP BY`, `ORDER BY`, a window or `FILTER` (not measured). The account
+  that registers the view needs `CREATE TEMPORARY TABLES` on its database,
+  granted to the account itself (its triggers run with that account's
+  privileges and no role): registration refuses without it. A `TEMPORARY` table
+  of your own under the refresh's name (`__matview_fresh_<view>`) is never
+  dropped: the write fails and names it. Cost: a temporary table created, filled and dropped per changed row on top
+  of the full refresh, which copies the result twice: measured on 12.3, a
+  write's statement takes 5 to 13% longer (1.8 ms instead of 1.7 with 10 rows,
+  2.6 instead of 2.4 with 1,000 and 7.8 instead of 7.1 with 10,000, a tenth of
+  them in the view), and server memory does not grow over 2,000 writes. A
+  series joins this list after its own native run.
 - An engine limitation: the view or the engine has a known limitation that
   would break the guarantee (`WARNING: Refusing to create materialized view
   ...`). Each limitation has a code:

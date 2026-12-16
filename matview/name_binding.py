@@ -666,12 +666,36 @@ def _mariadb_shadow_check(table: str) -> str:
     # table: equality on TABLE_SCHEMA and TABLE_NAME reads only that table's
     # entry, while an IN list makes MariaDB list the whole database (measured on
     # 11.8: 1.46 s against 0.28 s for three tables x 10k rows next to 200 tables).
-    message = f"matview: a TEMPORARY table hides {table}"[:128]
+    return _mariadb_signal_if_temporary(table, f"matview: a TEMPORARY table hides {table}")
+
+
+def _mariadb_signal_if_temporary(table: str, message: str, unless: str = "") -> str:
     return (
-        "IF EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+        f"IF {unless}EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
         f"AND TABLE_NAME = {_mysql_literal(table)} AND TABLE_TYPE = 'TEMPORARY') THEN "
-        f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = {_mysql_literal(message)}; END IF;"
+        f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = {_mysql_literal(message[:128])}; END IF;"
     )
+
+
+def guard_mariadb_scratch_table(table: str, statements: Sequence[str]) -> List[str]:
+    """``statements``, which fill and drop the TEMPORARY ``table`` they create first,
+    made safe for the names of the writer's session: a table of that name is dropped
+    only when an earlier run that failed half way left it (a session variable, set to
+    the database, says so); any other one is the user's and fails the write."""
+    name = _mysql_quote(table)
+    owned = f"@{name}"
+    create, *use = statements
+    return [
+        _mariadb_signal_if_temporary(
+            table, f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT ({owned} <=> DATABASE()) AND "
+        ),
+        f"DROP TEMPORARY TABLE IF EXISTS {name};",
+        create,
+        f"SET {owned} = DATABASE();",
+        *use,
+        f"DROP TEMPORARY TABLE {name};",
+        f"SET {owned} = NULL;",
+    ]
 
 
 def _trigger_body(ddl: str) -> Tuple[int, FrozenSet[str]]:
@@ -723,6 +747,7 @@ def guard_mysql_temporary_tables(
 
 
 __all__: Tuple[str, ...] = (
+    "guard_mariadb_scratch_table",
     "guard_mysql_temporary_tables",
     "mysql_creates_temporary_table",
     "pg_dollar_quote",

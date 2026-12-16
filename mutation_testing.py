@@ -268,11 +268,60 @@ MUTANTS = (
     Mutant(
         name="mariadb-engine-is-not-told-to-the-refusal",
         source_path="matview/dialects/mysql.py",
-        original='refuse_stale_quantified_comparisons(self.view.raw_select_sql, self.subdialect == EngineSubdialect.MARIADB)',
-        replacement='refuse_stale_quantified_comparisons(self.view.raw_select_sql, False)',
+        original='            self.subdialect == EngineSubdialect.MARIADB,\n            fresh_refresh=',
+        replacement='            False,\n            fresh_refresh=',
         target_test=(
             'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
         ),
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-admits-having",
+        source_path="matview/dialects/mysql.py",
+        original='            if parent.args.get("having"):\n                return None\n',
+        replacement='',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_admits_by_position",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-admits-window-subqueries",
+        source_path="matview/dialects/mysql.py",
+        original='    if position is not None and not any(isinstance(inner, sqlglot_exp.Window) for inner in subquery.walk()):\n',
+        replacement='    if position is not None:\n',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_admits_by_position",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-admits-unmeasured-positions",
+        source_path="matview/dialects/mysql.py",
+        original='        if isinstance(parent, (sqlglot_exp.Having, sqlglot_exp.Group, sqlglot_exp.Order, sqlglot_exp.Window, sqlglot_exp.Filter)):\n',
+        replacement='        if isinstance(parent, sqlglot_exp.Having):\n',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_admits_by_position",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-on-every-series",
+        source_path="matview/dialects/mysql.py",
+        original='    return tuple(version[:2]) in MARIADB_FRESH_REFRESH_SERIES\n',
+        replacement='    return version[0] >= 11\n',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-keeps-the-null-guard",
+        source_path="matview/maintenance/tier3.py",
+        original='guard_in_subqueries=not fresh',
+        replacement='guard_in_subqueries=True',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-skips-the-privilege-probe-field",
+        source_path="matview/maintenance/tier3.py",
+        original='            temporary_tables.append(q_fresh)\n',
+        replacement='',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-drops-the-users-temporary-table",
+        source_path="matview/name_binding.py",
+        original='f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT ({owned} <=> DATABASE()) AND "',
+        replacement='f"matview: TEMPORARY table {table} exists; drop or rename it", "FALSE AND "',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
     ),
     Mutant(
         name="mariadb-subquery-left-side-is-admitted",
