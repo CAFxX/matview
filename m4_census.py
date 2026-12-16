@@ -74,6 +74,7 @@ GOLDEN_FORMAT = 1
 CORPUS_MODULES = frozenset({
     "test_matview_sync",
     "test_query_ast_materialization",
+    "test_mariadb_fresh_refresh",
     "test_sql_construct_showcase",
     "test_p1_engine_codegen",
     "test_p1_dialect_parsing",

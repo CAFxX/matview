@@ -1101,7 +1101,7 @@ class SQLiteDialectMixin(MixinHost):
                     grp_items.append((resolved_sql, ""))
         return (from_joins_sql, where_sql, grp_items)
 
-    def _rewrite_sqlite_total_in_sql(self, sql: str) -> str:
+    def _rewrite_sqlite_total_in_sql(self, sql: str, guard_in_subqueries: bool = True) -> str:
         if self.dialect == Dialect.SQLITE:
             # Prefix of every generated column/alias name; extended until it cannot
             # occur in the user's SQL, so a user column named ``__mv_g0`` (or an
@@ -1424,7 +1424,7 @@ class SQLiteDialectMixin(MixinHost):
             idx += 1
 
         if self.dialect == Dialect.MYSQL:
-            if self.engine_version.is_mariadb:
+            if self.engine_version.is_mariadb and guard_in_subqueries:
                 s = guard_mariadb_in_subqueries(s, self._native_aggregate_names())
             # Full outer join lowering via sqlglot AST
             try:

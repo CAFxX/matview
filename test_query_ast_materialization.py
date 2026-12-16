@@ -14,7 +14,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from operator import eq, ge, gt, le, lt, ne
-from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 import sqlglot
 from sqlglot import exp as sqlglot_exp
 
@@ -30,6 +30,7 @@ from matview_sync import (
     generate_materialized_view,
     parse_engine_version,
 )
+from matview.engines import MaintenanceStrategy
 from matview.sql_frontend import _spell_sqlite_in_relation
 from test_matview_sync import (
     DifferentialSQLFuzzer,
@@ -1646,9 +1647,10 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                 self.assertRegex(str(caught.exception), _LEFT_SIDE_STEP)
                 derived = predicate._replace(derived=True).view_sql()
                 self._compile(derived)
-                if (literal := predicate.literal_derived_sql()) != derived:  # an ALL or NOT IN stays refused there
+                if (literal := predicate.literal_derived_sql()) != derived:  # an ALL or NOT IN stays refused there ..
                     with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS"):
-                        self._compile(literal)
+                        self._compile(literal, "mariadb-10.11")
+                    self.assertTrue(self._compile(literal).trigger_temporary_tables)  # .. or refreshed afresh on 11.8
                 self._compile(predicate.view_sql(), "mysql-8.4")  # MySQL answers them correctly
 
     @engine_independent
@@ -1728,6 +1730,8 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
         scratch = connect(-1)
         try:
             mariadb = "mariadb" in scratch.server_version.lower()
+            version = parse_engine_version(scratch.server_version, default_dialect="mysql")
+            fresh_series = mariadb and mysql_dialect.mariadb_fresh_refresh_series(version.version)
             remedies = [p._replace(derived=True) for p in predicates]
             wrong, informative = _measure_aggregate_predicates(scratch, {*predicates, *remedies}, transitions)
         finally:
@@ -1756,9 +1760,13 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
                         # The remedy it names registers, and is maintained exactly.
                         sql = predicate._replace(derived=True).view_sql()
                         if (literal := predicate.literal_derived_sql()) != sql:  # an ALL or NOT IN stays refused there
-                            with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS", msg=literal):
+                            if fresh_series:  # .. but on 11.8 and 12.3, refreshed afresh: maintained exactly too
                                 manager.register_view(f"CREATE VIEW mv{len(views)} AS {literal}")
-                            conn.rollback()
+                                views.append(literal)
+                            else:
+                                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "NOT EXISTS", msg=literal):
+                                    manager.register_view(f"CREATE VIEW mv{len(views)} AS {literal}")
+                                conn.rollback()
                     manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
                     views.append(sql)
                 conn.commit()
@@ -1777,6 +1785,76 @@ class MariaDBAggregateLeftSideTests(unittest.TestCase):
             warnings.simplefilter("ignore")
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(lambda args: check(*args), enumerate(batches)))
+
+
+_QUANTIFIED_FILTERS = {  # the comparison is a filter term of its SELECT
+    "where": "SELECT x.id FROM x WHERE {tie}{cmp}",
+    "or": "SELECT x.id FROM x WHERE {tie}({cmp} OR x.id = 1)",
+    "on": "SELECT x.id FROM x JOIN u ON {tie}{cmp}",
+    "left join on": "SELECT x.id FROM x LEFT JOIN u ON {tie}{cmp}",
+    "semijoin": "SELECT x.id FROM x WHERE {tie}x.w IN (SELECT u.g FROM u WHERE {cmp_u})",
+    "exists": "SELECT x.id FROM x WHERE {tie}EXISTS (SELECT 1 FROM u WHERE {cmp_u})",
+    "not exists": "SELECT x.id FROM x WHERE {tie}NOT EXISTS (SELECT 1 FROM u WHERE {cmp_u})",
+    "in a scalar subquery's where": "SELECT x.id FROM x WHERE {tie}x.w = (SELECT MAX(u.g) FROM u WHERE {cmp_u})",
+    "derived table": "SELECT d.id FROM (SELECT x.id, x.w FROM x WHERE {tie}{cmp}) AS d",
+    "cte": "WITH d AS (SELECT x.id, x.w FROM x WHERE {tie}{cmp}) SELECT d.id FROM d",
+    "union": "SELECT x.id FROM x WHERE {tie}{cmp} UNION SELECT u.id FROM u",
+    "where of a block with having": "SELECT x.id FROM x WHERE {tie}{cmp} GROUP BY x.id HAVING COUNT(*) > 0",
+    "in a having's subquery": "SELECT x.w FROM x GROUP BY x.w HAVING EXISTS (SELECT 1 FROM u WHERE {cmp_u})",
+}
+_QUANTIFIED_VALUES = {  # the comparison is read as a value
+    "select list": "SELECT x.id, {cmp} AS f FROM x WHERE {tie}x.id > 0",
+    "if": "SELECT x.id FROM x WHERE {tie}IF({cmp}, 1, 0) = 1",
+    "case": "SELECT x.id FROM x WHERE {tie}CASE WHEN {cmp} THEN 1 END = 1",
+    "is true": "SELECT x.id FROM x WHERE {tie}({cmp}) IS TRUE",
+    "coalesce": "SELECT x.id FROM x WHERE {tie}COALESCE({cmp}, 0) = 1",
+    "compared": "SELECT x.id FROM x WHERE {tie}({cmp}) = 1",
+    "xor": "SELECT x.id FROM x WHERE {tie}({cmp} XOR x.id = 1)",
+    "scalar subquery": "SELECT x.id FROM x WHERE {tie}(SELECT {cmp})",
+    "on, if": "SELECT x.id FROM x JOIN u ON {tie}IF({cmp}, 1, 0) = 1",
+    "having": "SELECT x.id FROM x GROUP BY x.id, x.w HAVING {tie}{cmp}",
+    "having alias": "SELECT x.id, x.w, {cmp} AS b FROM x GROUP BY x.id, x.w HAVING {tie}b",
+    "group by": "SELECT COUNT(*) AS n FROM x GROUP BY {cmp}",
+    "order by": "SELECT x.id FROM x WHERE {tie}x.id > 0 ORDER BY {cmp}, x.id LIMIT 3",
+    "window": "SELECT x.id, SUM({cmp}) OVER () AS n FROM x WHERE {tie}x.id > 0",
+    "filter clause": "SELECT COUNT(*) FILTER (WHERE {tie}{cmp}) AS n FROM x",
+}
+# The positions the MariaDB fresh refresh admits (`_fresh_refresh_position`): measured equal to the live view.
+_FRESH_POSITIONS = (frozenset(_QUANTIFIED_FILTERS) - {"where of a block with having", "in a having's subquery"}) | {
+    "select list", "if", "case", "is true", "coalesce", "compared", "xor", "on, if",
+}
+
+
+def _shape_admits(position: str, left: str, quantifier: str, nots: int) -> bool:
+    """What every MariaDB series admits (`_mariadb_refusal`): an IN or ANY filter term, no subquery on its left."""
+    return position in _QUANTIFIED_FILTERS and quantifier != "ALL" and nots == 0 and "SELECT" not in left
+
+
+def _quantified_grammar() -> Any:
+    """(position, view, left side, quantifier, NOTs above it) for every position of `_QUANTIFIED_FILTERS` and
+    `_QUANTIFIED_VALUES`, around every quantifier, operator, left side and tie of the left side (none, a constant,
+    IN, a scalar subquery, an aggregate subquery)."""
+    sub = "(SELECT v.g FROM v)"
+    ties = (
+        "", "x.w = 2 AND ", "x.w IN (2) AND ", "x.w = (SELECT MIN(u.k) FROM u WHERE u.k = 2) AND ",
+        "x.w = (SELECT u.g FROM u WHERE u.id = 1) AND ",
+    )
+    for position, template in {**_QUANTIFIED_FILTERS, **_QUANTIFIED_VALUES}.items():
+        for tie in ties:
+            if "{tie}" not in template and tie:
+                continue
+            for operator in ("<", "<=", ">", ">=", "=", "<>"):
+                for quantifier in ("ALL", "ANY", "SOME"):
+                    for nots in (0, 1, 2):
+                        for left in (
+                            "x.w", "x.w + 0", "x.id", "2", "(SELECT 2)", "(SELECT u.k FROM u WHERE u.id = 1)",
+                            "COALESCE((SELECT MAX(u.k) FROM u), 2)", "(SELECT u.k FROM u WHERE u.id = x.id)",
+                        ):
+                            if "cmp_u" in template and left != "x.w":
+                                continue
+                            comparison = f"{'NOT ' * nots}({left} {operator} {quantifier} {sub})"
+                            view = template.format(tie=tie, cmp=comparison, cmp_u=comparison.replace(left, "u.g"))
+                            yield position, view, left, quantifier, nots
 
 
 class MembershipPredicateTests(unittest.TestCase):
@@ -1803,11 +1881,20 @@ class MembershipPredicateTests(unittest.TestCase):
         _transactions(conn, [self.SEED_ROWS])
         manager = MaterializedViewManager(conn, ignore_limitations=True)
         views: List[str] = []
+        fresh_series = mariadb and mysql_dialect.mariadb_fresh_refresh_series(
+            parse_engine_version(conn.server_version, default_dialect="mysql").version
+        )
         for sql, refused in generated:
             if mariadb and refused:
-                with self.assertRaisesRegex(UnsupportedMaterializedViewError, "derived table|pair of NOTs", msg=sql):
+                try:
                     manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
-                conn.rollback()
+                except UnsupportedMaterializedViewError as refusal:
+                    self.assertRegex(str(refusal), "derived table|pair of NOTs|not measured exact", sql)
+                    conn.rollback()
+                    continue
+                # 11.8 and 12.3 refresh what the shape rule refuses afresh: then maintained like the rest
+                self.assertTrue(fresh_series, f"{sql} is not refused")
+                views.append(sql)
                 continue
             try:
                 manager.register_view(f"CREATE VIEW mv{len(views)} AS {sql}")
@@ -1916,11 +2003,10 @@ class MembershipPredicateTests(unittest.TestCase):
     def test_native_mysql_membership_writes_stay_linear(self) -> None:
         """A write reads a number of rows that grows with the tables, not with their
         product: a guard must leave the engine's own plan of ``> ALL`` (a lookup of
-        the subquery's MIN/MAX) alone (MySQL; MariaDB refuses those, and keeps
-        ``IN`` and ``ANY`` filters). Rows read are counted by the server, so the
-        bound does not depend on timing."""
-        database = f"matview_cost_{uuid.uuid4().hex[:8]}"
-        x_rows, v_rows = 2000, 200
+        the subquery's MIN/MAX) alone. Rows read are counted by the server, so the
+        bound does not depend on timing. MariaDB refuses those predicates (11.8 and
+        12.3 refresh them afresh instead) and keeps ``IN`` and ``ANY`` filters in the
+        plain refresh, checked with a bound of their own."""
         views = {
             "all": "SELECT x.id FROM x WHERE x.g > ALL (SELECT v.g FROM v)",
             "not_any": "SELECT x.id FROM x WHERE NOT (x.g > ANY (SELECT v.g FROM v))",
@@ -1929,14 +2015,32 @@ class MembershipPredicateTests(unittest.TestCase):
             "derived": "SELECT d.w, d.s FROM (SELECT x.w, SUM(x.g) AS s FROM x GROUP BY x.w) AS d "
             "WHERE d.s > ALL (SELECT v.g FROM v)",
         }
+        filters = {
+            "in": "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v)",
+            "any": "SELECT x.id FROM x WHERE x.g > ANY (SELECT v.g FROM v)",
+        }
         conn = _mysql_connect()
-        refused: Dict[str, str] = {}
-        if "mariadb" in conn.server_version.lower():
-            # every ALL and every negation is refused
-            refused, views = views, {"in": "SELECT x.id FROM x WHERE x.g IN (SELECT v.g FROM v)",
-                     "any": "SELECT x.id FROM x WHERE x.g > ANY (SELECT v.g FROM v)"}
-        else:
-            del views["and_all"], views["derived"]  # refused there: the left side may read a const table
+        try:
+            version = parse_engine_version(conn.server_version, default_dialect="mysql")
+            if version.subdialect.value != "mariadb":
+                del views["and_all"], views["derived"]  # refused there: the left side may read a const table
+                self._assert_writes_stay_linear(conn, views)
+            elif mysql_dialect.mariadb_fresh_refresh_series(version.version):
+                # 11.8 and 12.3 refresh every one afresh: still a pass over x and v per write
+                self._assert_writes_stay_linear(conn, views, fresh=True)
+                self._assert_writes_stay_linear(conn, filters)
+            else:  # every ALL and every negation is refused
+                self._assert_writes_stay_linear(conn, filters, refused=views)
+        finally:
+            conn.close()
+
+    def _assert_writes_stay_linear(
+        self, conn: Any, views: Mapping[str, str], *, refused: Mapping[str, str] = {}, fresh: bool = False
+    ) -> None:
+        """Registers ``views`` (``refused`` must not register) over fresh tables, then bounds the rows one write of
+        each base table reads by a few passes over both, and compares every view with its query."""
+        database = f"matview_cost_{uuid.uuid4().hex[:8]}"
+        x_rows, v_rows = 2000, 200
         cur = conn.cursor()
         cur.execute(f"CREATE DATABASE {database}")
         try:
@@ -1958,7 +2062,8 @@ class MembershipPredicateTests(unittest.TestCase):
                         manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
                     conn.rollback()
                 for name, sql in views.items():
-                    manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
+                    plan = manager.register_view(f"CREATE VIEW mv_{name} AS {sql}")
+                    self.assertEqual(bool(plan.trigger_temporary_tables), fresh, sql)
             conn.commit()
 
             def rows_read(statement: str) -> int:
@@ -1983,7 +2088,6 @@ class MembershipPredicateTests(unittest.TestCase):
         finally:
             conn.rollback()
             cur.execute(f"DROP DATABASE {database}")
-            conn.close()
 
     @engine_independent
     def test_quantified_comparisons_the_server_keeps_stale_are_refused(self) -> None:
@@ -2024,7 +2128,8 @@ class MembershipPredicateTests(unittest.TestCase):
         # refused on MariaDB by the rule for an aggregate on its left side first
         aggregate_left_side = {f"{d} d.m <=> 4 > ALL {body}", f"SELECT x.id FROM x WHERE (SELECT MAX(u.g) FROM u) > ALL {body}"}
         for sql, refused in cases.items():
-            for version in ("mysql-8.4", "mysql-9.7", "mariadb-10.11", "mariadb-11.8"):
+            # (11.4: a series without the fresh refresh, `test_mariadb_fresh_refresh_admits_by_position` covers 11.8)
+            for version in ("mysql-8.4", "mysql-9.7", "mariadb-10.11", "mariadb-11.4"):
                 with self.subTest(sql=sql, version=version):
                     expected = refused[version.startswith("mariadb")]
                     if not expected:
@@ -2059,15 +2164,32 @@ class MembershipPredicateTests(unittest.TestCase):
                 + "END"
             )
             conn.commit()
+            # MariaDB 11.8 and 12.3 admit a view itself where the fresh refresh measured exact (compiled here for this
+            # server; `test_mariadb_fresh_refresh.py` maintains those views against the live view, a few per table).
+            version = parse_engine_version(conn.server_version, default_dialect="mysql")
+            fresh_series = version.subdialect.value == "mariadb" and mysql_dialect.mariadb_fresh_refresh_series(version.version)
+            fresh: Set[int] = set()
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 manager = MaterializedViewManager(conn, ignore_limitations=True)
                 for i, case in enumerate(cases):
-                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "EXISTS", msg=case.view):
-                        manager.register_view(f"CREATE VIEW refused{i} AS {case.view}")
-                    conn.rollback()
+                    try:
+                        if fresh_series:
+                            plan = generate_materialized_view(
+                                ";\n".join(_QUANTIFIED_TABLES), f"CREATE VIEW refused{i} AS {case.view}",
+                                dialect=Dialect.MYSQL, engine_version=version, ignore_limitations=True,
+                            )
+                            self.assertTrue(plan.trigger_temporary_tables, case.view)
+                            fresh.add(i)
+                        else:
+                            manager.register_view(f"CREATE VIEW refused{i} AS {case.view}")
+                            self.fail(f"admitted: {case.view}")
+                    except UnsupportedMaterializedViewError as refusal:
+                        self.assertIn("EXISTS", str(refusal), case.view)
+                        conn.rollback()
                     manager.register_view(f"CREATE VIEW mv{i} AS {case.rewrite}")
             conn.commit()
+            self.assertEqual(bool(fresh), fresh_series, fresh)
             stale: Set[int] = set()
             wrong: Set[int] = set()
             for step in (None, *_QUANTIFIED_DML):
@@ -2114,7 +2236,7 @@ class MembershipPredicateTests(unittest.TestCase):
         for case in _FIXED_LEFT_SIDE_CASES:
             if not case.diverges:
                 continue
-            for version in ("mariadb-10.11", "mariadb-11.8", "mariadb-12.3"):
+            for version in ("mariadb-10.11", "mariadb-11.4", "mariadb-13.1"):  # 11.8 and 12.3 refresh them afresh
                 with self.subTest(sql=case.view, version=version):
                     with self.assertRaisesRegex(UnsupportedMaterializedViewError, "keeps the answer|misreads") as caught:
                         self._compile_view(case.view, version)
@@ -2155,7 +2277,7 @@ class MembershipPredicateTests(unittest.TestCase):
         }
         for view, form in forms.items():
             with self.subTest(sql=view), self.assertRaises(UnsupportedMaterializedViewError) as caught:
-                self._compile_view(view, "mariadb-11.8")
+                self._compile_view(view, "mariadb-10.11")
             self.assertIn(form, str(caught.exception))
             if "EXISTS (" in form or "d.m" in form:
                 self.assertIn("when a and c have the same data type and collation", str(caught.exception))
@@ -2166,62 +2288,15 @@ class MembershipPredicateTests(unittest.TestCase):
         WHERE or JOIN .. ON of its own SELECT, with no subquery on its left, whatever that is tied to. Every position of the grammar is built
         around every quantifier and every tie of the left side (none, a constant, IN, a scalar subquery, an aggregate
         subquery): no tie changes the verdict."""
-        sub = "(SELECT v.g FROM v)"
-        filters = {  # the comparison is a filter term of its SELECT
-            "where": "SELECT x.id FROM x WHERE {tie}{cmp}",
-            "or": "SELECT x.id FROM x WHERE {tie}({cmp} OR x.id = 1)",
-            "on": "SELECT x.id FROM x JOIN u ON {tie}{cmp}",
-            "left join on": "SELECT x.id FROM x LEFT JOIN u ON {tie}{cmp}",
-            "semijoin": "SELECT x.id FROM x WHERE {tie}x.w IN (SELECT u.g FROM u WHERE {cmp_u})",
-            "exists": "SELECT x.id FROM x WHERE {tie}EXISTS (SELECT 1 FROM u WHERE {cmp_u})",
-            "not exists": "SELECT x.id FROM x WHERE {tie}NOT EXISTS (SELECT 1 FROM u WHERE {cmp_u})",
-            "in a scalar subquery's where": "SELECT x.id FROM x WHERE {tie}x.w = (SELECT MAX(u.g) FROM u WHERE {cmp_u})",
-            "derived table": "SELECT d.id FROM (SELECT x.id, x.w FROM x WHERE {tie}{cmp}) AS d",
-            "cte": "WITH d AS (SELECT x.id, x.w FROM x WHERE {tie}{cmp}) SELECT d.id FROM d",
-            "union": "SELECT x.id FROM x WHERE {tie}{cmp} UNION SELECT u.id FROM u",
-        }
-        values = {  # the comparison is read as a value
-            "select list": "SELECT x.id, {cmp} AS f FROM x WHERE {tie}x.id > 0",
-            "if": "SELECT x.id FROM x WHERE {tie}IF({cmp}, 1, 0) = 1",
-            "case": "SELECT x.id FROM x WHERE {tie}CASE WHEN {cmp} THEN 1 END = 1",
-            "is true": "SELECT x.id FROM x WHERE {tie}({cmp}) IS TRUE",
-            "coalesce": "SELECT x.id FROM x WHERE {tie}COALESCE({cmp}, 0) = 1",
-            "compared": "SELECT x.id FROM x WHERE {tie}({cmp}) = 1",
-            "xor": "SELECT x.id FROM x WHERE {tie}({cmp} XOR x.id = 1)",
-            "scalar subquery": "SELECT x.id FROM x WHERE {tie}(SELECT {cmp})",
-            "on, if": "SELECT x.id FROM x JOIN u ON {tie}IF({cmp}, 1, 0) = 1",
-            "having": "SELECT x.id FROM x GROUP BY x.id, x.w HAVING {tie}{cmp}",
-            "having alias": "SELECT x.id, x.w, {cmp} AS b FROM x GROUP BY x.id, x.w HAVING {tie}b",
-            "group by": "SELECT COUNT(*) AS n FROM x GROUP BY {cmp}",
-            "order by": "SELECT x.id FROM x WHERE {tie}x.id > 0 ORDER BY {cmp}, x.id LIMIT 3",
-            "window": "SELECT x.id, SUM({cmp}) OVER () AS n FROM x WHERE {tie}x.id > 0",
-            "filter clause": "SELECT COUNT(*) FILTER (WHERE {tie}{cmp}) AS n FROM x",
-        }
-        ties = (
-            "", "x.w = 2 AND ", "x.w IN (2) AND ", "x.w = (SELECT MIN(u.k) FROM u WHERE u.k = 2) AND ",
-            "x.w = (SELECT u.g FROM u WHERE u.id = 1) AND ",
-        )
-        for position, template in {**filters, **values}.items():
-            for tie in ties:
-                for operator in ("<", "<=", ">", ">=", "=", "<>"):
-                    for quantifier in ("ALL", "ANY", "SOME"):
-                        for nots in (0, 1, 2):
-                            for left in (
-                                "x.w", "x.w + 0", "x.id", "2", "(SELECT 2)", "(SELECT u.k FROM u WHERE u.id = 1)",
-                                "COALESCE((SELECT MAX(u.k) FROM u), 2)", "(SELECT u.k FROM u WHERE u.id = x.id)",
-                            ):
-                                if "cmp_u" in template and left != "x.w":
-                                    continue
-                                comparison = f"{'NOT ' * nots}({left} {operator} {quantifier} {sub})"
-                                view = template.format(tie=tie, cmp=comparison, cmp_u=comparison.replace(left, "u.g"))
-                                with self.subTest(position=position, sql=view):
-                                    if position in filters and quantifier != "ALL" and nots == 0 and "SELECT" not in left:
-                                        mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True)
-                                    else:
-                                        with self.assertRaises(UnsupportedMaterializedViewError):
-                                            mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True)
-        # the compile path applies it, on every version
-        for version in ("mariadb-10.11", "mariadb-11.8", "mariadb-12.3"):
+        for position, view, left, quantifier, nots in _quantified_grammar():
+            with self.subTest(position=position, sql=view):
+                if _shape_admits(position, left, quantifier, nots):
+                    mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True)
+                else:
+                    with self.assertRaises(UnsupportedMaterializedViewError):
+                        mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True)
+        # the compile path applies it, on every version without the fresh refresh
+        for version in ("mariadb-10.11", "mariadb-11.4", "mariadb-13.1"):
             with self.assertRaises(UnsupportedMaterializedViewError):
                 self._compile_view(_fixed(f"x.w = 2 AND {_ALL_V}"), version)
         # a predicate under a NOT is refused also as a column of a derived table or CTE that is filtered outside
@@ -2229,6 +2304,67 @@ class MembershipPredicateTests(unittest.TestCase):
         for view in (f"SELECT d.id FROM ({column}) d WHERE d.f", f"WITH d AS ({column}) SELECT d.id FROM d WHERE d.f"):
             with self.subTest(sql=view), self.assertRaises(UnsupportedMaterializedViewError):
                 mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True)
+
+    @engine_independent
+    def test_mariadb_fresh_refresh_admits_by_position(self) -> None:
+        """MariaDB 11.8 and 12.3 refresh a view the shape rule refuses by its original query prepared afresh: the
+        refresh admits a subquery predicate by its position alone (`_FRESH_POSITIONS`: WHERE, ON or select list of a
+        SELECT without HAVING, at any depth of expression), whatever its quantifier, NOTs, left side or tie, and
+        refuses the rest, and every predicate over a subquery with a window function, with the reason it is not
+        measured exact. The native differential tests measure the admitted positions."""
+        for position, view, left, quantifier, nots in _quantified_grammar():
+            with self.subTest(position=position, sql=view):
+                if position in _FRESH_POSITIONS or _shape_admits(position, left, quantifier, nots):
+                    mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True, fresh_refresh=True)
+                else:
+                    with self.assertRaisesRegex(UnsupportedMaterializedViewError, "not measured exact for this predicate: its position"):
+                        mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True, fresh_refresh=True)
+        windowed = "(SELECT FIRST_VALUE(v.g) OVER (ORDER BY v.id) FROM v)"
+        for view in (
+            _fixed(f"x.w > ALL {windowed}"), _fixed(f"IF(x.w IN {windowed}, 1, 0) = 1"),
+            f"SELECT x.id, x.w = ANY {windowed} AS b FROM x",
+        ):
+            with self.subTest(sql=view), self.assertRaisesRegex(UnsupportedMaterializedViewError, "a window function in its subquery"):
+                mysql_dialect.refuse_stale_quantified_comparisons(view, mariadb=True, fresh_refresh=True)
+
+    @engine_independent
+    def test_mariadb_fresh_refresh_by_series(self) -> None:
+        """The fresh refresh is chosen on the server series that re-prepare it (11.8, 12.3: an allow-list, whatever
+        the server string spells around the version) and only for a view the shape rule refuses; it reads the
+        original query, with no NULL guard, into a temporary table created afresh, announced as a full-refresh
+        fallback. Every other series keeps the refusal, and MySQL and an admitted filter term keep the plain
+        refresh."""
+        view = _fixed(f"x.w = 2 AND {_ALL_V}")
+        for version in ("mariadb-11.8", "mariadb-12.3", "mariadb-5.5.5-11.8.2-MariaDB-log", "mariadb-12.3.3-MariaDB-ubu2404-log"):
+            with self.subTest(version=version):
+                plan = self._compile_view(view, version)
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+                self.assertEqual([d.code for d in plan.strategy_diagnostics], ["MARIADB_FRESH_FULL_REFRESH"])
+                self.assertIn("exact result required: falling back to strategy", plan.strategy_diagnostics[0].message)
+                self.assertEqual(plan.trigger_temporary_tables, ("__matview_fresh_mv",))
+                body = " ".join(plan.trigger_ddls)
+                self.assertIn("CREATE TEMPORARY TABLE __matview_fresh_mv LIKE __matview_store_mv", body)
+                # a table of that name the writer made is signalled, not dropped
+                self.assertRegex(body, "(?s)IF NOT \\(@`__matview_fresh_mv` <=> DATABASE\\(\\)\\) AND EXISTS.*"
+                                 "DROP TEMPORARY TABLE IF EXISTS `__matview_fresh_mv`")
+                # the original query as written, in the population and in every refresh: no NULL guard
+                self.assertIn(
+                    "INSERT INTO __matview_fresh_mv (id)\n    SELECT x.id FROM x WHERE x.w = 2 AND x.w > ALL (SELECT v.g FROM v "
+                    "LOCK IN SHARE MODE) LOCK IN SHARE MODE;", body,
+                )  # every scope a locking read, as in the plain refresh
+                self.assertNotIn("IS NULL", body)
+                self.assertTrue(plan.initial_populate_sqls[0].endswith(f"\n{view};"), plan.initial_populate_sqls[0])
+        for version in ("mariadb-10.11", "mariadb-11.4", "mariadb-12.0", "mariadb-13.1", "mariadb-5.5.5-10.11.8-MariaDB-log"):
+            with self.subTest(version=version), self.assertRaisesRegex(UnsupportedMaterializedViewError, "keeps the answer"):
+                self._compile_view(view, version)
+        for version, admitted in (("mysql-8.4", _fixed("x.w IN (SELECT v.g FROM v)")), ("mariadb-11.8", _fixed("x.w IN (SELECT v.g FROM v)"))):
+            with self.subTest(version=version, sql=admitted):
+                plan = self._compile_view(admitted, version)
+                self.assertEqual(plan.trigger_temporary_tables, ())
+                self.assertNotIn("CREATE TEMPORARY TABLE", " ".join(plan.trigger_ddls))
+        self.assertTrue(mysql_dialect.mariadb_fresh_refresh_series((11, 8, 0)))
+        self.assertFalse(mysql_dialect.mariadb_fresh_refresh_series((11, 80, 0)))
+        self.assertFalse(mysql_dialect.mariadb_fresh_refresh_series((1, 18, 0)))
 
     @engine_independent
     def test_mariadb_refusal_admits_what_it_measured_exact(self) -> None:
@@ -2255,8 +2391,9 @@ class MembershipPredicateTests(unittest.TestCase):
     def test_native_mariadb_fixed_left_sides_diverge_only_where_refused(self) -> None:
         """Every view of `_FIXED_LEFT_SIDE_CASES` is registered unprotected (the refusal switched off: what master did)
         and compared with the live view after every step of `_FIXED_LEFT_SIDE_STEPS` (v, x and u changed by single and
-        multi-row statements, committed and rolled back): it diverges exactly where the table says, and the real
-        registration refuses every view that does. A view the refusal lets through is maintained equal to the live view
+        multi-row statements, committed and rolled back; the fresh refresh switched off too): it diverges exactly where
+        the table says, and the real registration refuses every view that does, except on MariaDB 11.8 and 12.3, which
+        refresh it afresh. A view the registration lets through is maintained equal to the live view
         after every step (the oracle is the live view on the same server state). The views go in batches of a
         database each: every view adds triggers that the server keeps in memory per connection."""
         admin = _mysql_connect()
@@ -2294,7 +2431,9 @@ class MembershipPredicateTests(unittest.TestCase):
                     except UnsupportedMaterializedViewError:
                         conn.rollback()
                         refused.add(case.view)
-                    with mock.patch.object(mysql_dialect, "refuse_stale_quantified_comparisons"):
+                    with mock.patch.object(mysql_dialect, "refuse_stale_quantified_comparisons"), mock.patch.object(
+                        mysql_dialect, "needs_mariadb_fresh_refresh", return_value=False
+                    ):
                         manager.register_view(f"CREATE VIEW raw{i} AS {case.view}")
             conn.commit()
             diverged: Set[str] = set()
@@ -2314,7 +2453,9 @@ class MembershipPredicateTests(unittest.TestCase):
                                 self.fail(f"{case.view}\nadmitted, but differs from the live view after step {number}: {statements}")
                             diverged.add(case.view)
                 conn.commit()
-            self.assertLessEqual(diverged, refused, "a diverging view is not refused")
+            version = parse_engine_version(conn.server_version, default_dialect="mysql")
+            if not mysql_dialect.mariadb_fresh_refresh_series(version.version):
+                self.assertLessEqual(diverged, refused, "a diverging view is not refused")
             return diverged
         finally:
             conn.close()
@@ -2400,7 +2541,7 @@ class MembershipPredicateTests(unittest.TestCase):
             "SELECT x.id, x.g IN (1, 2) AS a, x.g IN (SELECT v.g FROM v) AS b FROM x": (1, 0),
         }
         for sql, (case_guards, condition_guards) in views.items():
-            for version in ("mariadb-11.8", "mysql-8.4"):
+            for version in ("mariadb-10.11", "mysql-8.4"):  # 11.8 and 12.3 refresh these afresh, unguarded
                 mariadb = version.startswith("mariadb")
                 # The shape refusal of these predicates (tested on its own) is switched off: this is the guard's SQL.
                 with mock.patch.object(mysql_dialect, "refuse_stale_quantified_comparisons"):
@@ -2417,7 +2558,10 @@ class MembershipPredicateTests(unittest.TestCase):
     @engine_independent
     def test_mariadb_refuses_predicates_it_reads_or_bounds_differently(self) -> None:
         """Operands MariaDB binds differently than the parser, and unbounded guard
-        nesting, are refused (the parenthesized remedies run in the native test)."""
+        nesting, are refused where the NULL guard rewrites the predicate (the
+        parenthesized remedies run in the native test). MariaDB 11.8 and 12.3 refresh
+        such a view by its original text, with no guard: what the server binds
+        is the live view's own reading (`test_native_mariadb_fresh_refresh_equals_the_live_view`)."""
         schema = "CREATE TABLE x (id INT PRIMARY KEY, g INT); CREATE TABLE v (id INT PRIMARY KEY, g INT);"
         subquery = "(SELECT v.g FROM v)"
         nested = f"x.g IN {subquery}"
@@ -2451,7 +2595,7 @@ class MembershipPredicateTests(unittest.TestCase):
         def generate(item: str) -> None:
             generate_materialized_view(
                 schema, f"CREATE VIEW mv AS SELECT {item} AS f FROM x", dialect=Dialect.MYSQL,
-                engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+                engine_version=parse_engine_version("mariadb-10.11"), ignore_limitations=True,
             )
 
         for item, remedy in refused.items():
@@ -2464,25 +2608,34 @@ class MembershipPredicateTests(unittest.TestCase):
             with self.subTest(condition=condition):
                 generate_materialized_view(
                     schema, f"CREATE VIEW mv AS SELECT x.id FROM x WHERE {condition}", dialect=Dialect.MYSQL,
-                    engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+                    engine_version=parse_engine_version("mariadb-10.11"), ignore_limitations=True,
                 )
         # A subquery on the left, correlated too: refused, with the EXISTS form.
         with self.assertRaisesRegex(UnsupportedMaterializedViewError, "left side is a constant.*EXISTS"):
             generate_materialized_view(
                 schema, f"CREATE VIEW mv AS SELECT x.id FROM x WHERE (SELECT MAX(v.g) FROM v WHERE v.id = x.id) IN {subquery}",
-                dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+                dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-10.11"), ignore_limitations=True,
             )
         # MariaDB reads this as ``x.g = (x.id IN ..)``: a value.
         with self.assertRaisesRegex(UnsupportedMaterializedViewError, "CASE WHEN EXISTS"):
             generate_materialized_view(
                 schema, f"CREATE VIEW mv AS SELECT x.id FROM x WHERE x.g = x.id IN {subquery}", dialect=Dialect.MYSQL,
-                engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+                engine_version=parse_engine_version("mariadb-10.11"), ignore_limitations=True,
             )
+
+        for item, remedy in refused.items():
+            if remedy in ("Parenthesize", "nested more than 6 deep"):
+                with self.subTest(fresh=item):
+                    plan = generate_materialized_view(
+                        schema, f"CREATE VIEW mv AS SELECT {item} AS f FROM x", dialect=Dialect.MYSQL,
+                        engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+                    )
+                    self.assertTrue(plan.trigger_temporary_tables)
 
         def generate_having(condition: str) -> None:
             generate_materialized_view(
                 schema, f"CREATE VIEW mv AS SELECT x.id AS k, COUNT(*) AS n FROM x GROUP BY x.id HAVING {condition}",
-                dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-11.8"), ignore_limitations=True,
+                dialect=Dialect.MYSQL, engine_version=parse_engine_version("mariadb-10.11"), ignore_limitations=True,
             )
 
         for condition in (

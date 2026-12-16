@@ -5137,6 +5137,7 @@ class PlannerMixin(MixinHost):
             incremental_populate_sqls=inc_sqls,
             engine_version=self.engine_version,
             diagnostics=diagnostics,
+            trigger_temporary_tables=raw_plan.trigger_temporary_tables,
             recommended_base_indexes=rec_ddls,
             base_index_recommendations=rec_meta,
             strategy_diagnostics=strategy_diagnostics,
@@ -5332,6 +5333,7 @@ class PlannerMixin(MixinHost):
             engine_version=self.engine_version,
             diagnostics=first_plan.diagnostics,
             strategy_diagnostics=[d for sp in sub_plans for d in sp.strategy_diagnostics],
+            trigger_temporary_tables=[t for sp in sub_plans for t in sp.trigger_temporary_tables],
         )
 
 

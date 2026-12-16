@@ -499,7 +499,82 @@ def _mariadb_refusal(node: sqlglot_exp.Expr) -> Optional[str]:
     )
 
 
-def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None:
+def _fresh_refresh_position(node: sqlglot_exp.Expr) -> Optional[str]:
+    """Where the subquery predicate ``node`` stands in its SELECT for the fresh refresh: "WHERE", "ON" or
+    "select list" (of a SELECT with a FROM), at any depth of expression (NOT, IS, IF, CASE, a comparison, a
+    call); None for every other position (HAVING, GROUP BY, ORDER BY, a window, FILTER, the select list of
+    a SELECT without FROM), and for any predicate inside such a position of an enclosing SELECT or in a
+    SELECT with a HAVING (which may read it through an alias)."""
+    found: Optional[str] = None
+    child, parent = node, node.parent
+    while parent is not None:
+        if isinstance(parent, (sqlglot_exp.Having, sqlglot_exp.Group, sqlglot_exp.Order, sqlglot_exp.Window, sqlglot_exp.Filter)):
+            return None
+        if isinstance(parent, sqlglot_exp.Select):
+            if parent.args.get("having"):
+                return None
+            if found is None:
+                # A select list of a SELECT without FROM, `(SELECT p)`, is no place measured exact: the server
+                # answers a negated predicate there wrongly, and differently in an INSERT .. SELECT.
+                from_clause = parent.args.get("from_") or parent.args.get("from")
+                if from_clause is None or not any(child is item for item in parent.expressions):
+                    return None
+                found = "select list"
+        elif found is None and isinstance(parent, sqlglot_exp.Where):
+            found = "WHERE"
+        elif found is None and isinstance(parent, sqlglot_exp.Join) and parent.args.get("on") is child:
+            found = "ON"
+        child, parent = parent, parent.parent
+    return found
+
+
+def _mariadb_fresh_refusal(node: sqlglot_exp.Expr, reason: str) -> Optional[str]:
+    """The refusal of the subquery predicate ``node`` (refused by `_mariadb_refusal` for ``reason``) when the
+    view is refreshed by the original query prepared afresh at every firing (MariaDB 11.8, 12.3), or None.
+
+    An allow-list of what that refresh measured equal to the live view, after every write, rollback and
+    multi-row statement of the differential corpora: a predicate in the WHERE, a JOIN .. ON or the select
+    list of a SELECT without HAVING (nested in derived tables, CTEs, set operations and subqueries alike),
+    whose subquery has no window function. The refresh then runs the original text unmodified, parsed
+    anew, as a read of the live view does; what remains are the places where the server answers an
+    INSERT .. SELECT differently from the SELECT: a HAVING (a column a constant of the HAVING fixes) and a
+    window function in the subquery (FIRST_VALUE under IN and ANY), measured diverging and refused with
+    every position not measured (GROUP BY, ORDER BY, a window, FILTER)."""
+    position = _fresh_refresh_position(node)
+    subquery = _subquery_of(node) if _is_subquery_predicate(node) else node.expression
+    if position is not None and not any(isinstance(inner, sqlglot_exp.Window) for inner in subquery.walk()):
+        return None
+    where = (
+        "a window function in its subquery" if position is not None
+        else "its position (only the WHERE, JOIN .. ON and select list of a SELECT without HAVING are)"
+    )
+    return (
+        f"{reason} (MariaDB 11.8 and 12.3 refresh such a view by the original query prepared afresh at every "
+        f"write, which is not measured exact for this predicate: {where}.)"
+    )
+
+
+# MariaDB series on which the full refresh re-prepares its query at every trigger firing (the
+# refresh reads into a temporary table created afresh, and a changed table definition makes the
+# server parse the statement again: MDEV-5816, 11.2 and later) and on which that refresh measured
+# exact (`_mariadb_fresh_refusal`). An allow-list: a series joins after its own native run.
+# 10.11 keeps the statement it parsed first, whatever the table, and keeps its refusals.
+MARIADB_FRESH_REFRESH_SERIES = frozenset({(11, 8), (12, 3)})
+
+
+def mariadb_fresh_refresh_series(version: Tuple[int, ...]) -> bool:
+    """Whether the MariaDB server ``version`` (major, minor, ...) is of a series that re-prepares
+    the fresh refresh (`MARIADB_FRESH_REFRESH_SERIES`)."""
+    return tuple(version[:2]) in MARIADB_FRESH_REFRESH_SERIES
+
+
+def needs_mariadb_fresh_refresh(sql: str) -> bool:
+    """Whether the view ``sql`` has a subquery predicate MariaDB answers from an earlier execution of
+    a cached trigger statement (`_mariadb_refusal`): its full refresh must be prepared afresh."""
+    return any(_mariadb_refusal(node) is not None for node in parse_sql_ast(sql, dialect=Dialect.MYSQL).walk())
+
+
+def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False, fresh_refresh: bool = False) -> None:
     """Refuse a view with a quantified comparison the server answers from an earlier trigger execution.
 
     MySQL (measured on 8.4 and 9.7) rewrites ``lhs <|<=|>|>= ALL (subquery)`` (and a negated ``ANY``)
@@ -523,6 +598,8 @@ def refuse_stale_quantified_comparisons(sql: str, mariadb: bool = False) -> None
     if mariadb:
         for node in root.walk():
             reason = _mariadb_refusal(node)
+            if reason is not None and fresh_refresh:
+                reason = _mariadb_fresh_refusal(node, reason)
             if reason is not None:
                 raise UnsupportedMaterializedViewError(reason)
         return
@@ -978,8 +1055,21 @@ class MySQLDialectMixin(MixinHost):
                 self.view.raw_select_sql, self._native_aggregate_names(), self._declared_column_type
             )
 
+    def _mariadb_fresh_refresh(self) -> bool:
+        """Whether the full refresh must be prepared afresh at every firing (and can be: the
+        server's series re-prepares it, `mariadb_fresh_refresh_series`)."""
+        return (
+            self.subdialect == EngineSubdialect.MARIADB
+            and mariadb_fresh_refresh_series(self.engine_version.version)
+            and needs_mariadb_fresh_refresh(self.view.raw_select_sql)
+        )
+
     def _enforce_quantified_comparisons(self) -> None:
-        refuse_stale_quantified_comparisons(self.view.raw_select_sql, self.subdialect == EngineSubdialect.MARIADB)
+        refuse_stale_quantified_comparisons(
+            self.view.raw_select_sql,
+            self.subdialect == EngineSubdialect.MARIADB,
+            fresh_refresh=self._mariadb_fresh_refresh(),
+        )
 
     def _enforce_mysql_minmax_typing(self) -> None:
         issues = self._mysql_untyped_minmax_uses()

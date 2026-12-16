@@ -461,6 +461,10 @@ class MaterializedViewPlan:
     # names them (relation SQL): compared with the engine's dependencies at
     # registration (matview.binding).
     trigger_sources: Sequence[str] = ()
+    # Temporary tables the maintenance triggers create at every firing (the MariaDB
+    # fresh refresh): the trigger definer needs CREATE TEMPORARY TABLES, checked at
+    # registration.
+    trigger_temporary_tables: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -469,7 +473,7 @@ class MaterializedViewPlan:
             "auxiliary_table_names", "trigger_names", "function_names",
             "index_names", "user_indexes", "sub_plans", "full_populate_sqls",
             "incremental_populate_sqls", "recommended_base_indexes",
-            "strategy_diagnostics", "limitations", "trigger_sources",
+            "strategy_diagnostics", "limitations", "trigger_sources", "trigger_temporary_tables",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
         object.__setattr__(self, "base_index_recommendations", _deep_freeze(self.base_index_recommendations))

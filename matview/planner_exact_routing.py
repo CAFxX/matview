@@ -61,6 +61,7 @@ GROUPING_SETS_FULL_REFRESH = "GROUPING_SETS_FULL_REFRESH"
 UNCLASSIFIED_FUNCTION_FULL_REFRESH = "UNCLASSIFIED_FUNCTION_FULL_REFRESH"
 SET_RETURNING_FULL_REFRESH = "SET_RETURNING_FULL_REFRESH"
 DEPENDENCY_MISMATCH_FULL_REFRESH = "DEPENDENCY_MISMATCH_FULL_REFRESH"
+MARIADB_FRESH_FULL_REFRESH = "MARIADB_FRESH_FULL_REFRESH"
 # The incremental alternative the SET_RETURNING_FULL_REFRESH remedy names; the tests register it.
 SET_RETURNING_REMEDY_SQL = "SELECT t.g, COUNT(*) AS n FROM t JOIN elements AS e ON e.t_id = t.id GROUP BY t.g"
 
@@ -84,6 +85,12 @@ class ExactRoutingFallback:
         return exact_fallback_message(self.strategy, self.reason, self.cost, self.remedy)
 
 
+MARIADB_FRESH_FULL_REFRESH_COST = (
+    "every changed row re-runs the whole view query into a temporary table created afresh "
+    "(MariaDB 11.8, 12.3): O(table) plus a temporary table per changed row; all writers of "
+    "the view's tables serialize on the refresh, and concurrent writers can deadlock (1213) "
+    "and roll back."
+)
 GROUP_RECOMPUTE_COST = (
     "every write recomputes each affected group from the base rows with the view's own "
     "aggregate: O(rows in the group) with an index on the GROUP BY columns "
@@ -543,6 +550,19 @@ class ExactAggregateRoutingMixin(MixinHost):
     # -------------------------------------------------------------- routing
     def _exact_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
         """The full-refresh fallback this view needs for an exact result, if any."""
+        if self._mariadb_fresh_refresh():
+            return ExactRoutingFallback(
+                MARIADB_FRESH_FULL_REFRESH,
+                Strategy.FULL_REFRESH,
+                "MariaDB answers a subquery predicate of this view (an ALL, or an IN or ANY that is not "
+                "a plain WHERE or ON filter term) from an earlier execution of a cached trigger "
+                "statement; only the original query, prepared afresh at every write, is exact.",
+                MARIADB_FRESH_FULL_REFRESH_COST,
+                "no change is needed for an exact result; to enable incremental maintenance, write each "
+                "such predicate with EXISTS or NOT EXISTS (the refusal on MariaDB 10.11 spells out the "
+                "rewrite).",
+                (),
+            )
         if self.view.dependency_mismatch:
             return ExactRoutingFallback(
                 DEPENDENCY_MISMATCH_FULL_REFRESH,
