@@ -37,11 +37,9 @@ import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot import TokenType as SQLGlotTokenType
 
-from .engines import Dialect, UnsupportedMaterializedViewError
+from .engines import Dialect, UnsupportedMaterializedViewError, pg_ascii_fold
 from .logical_ir import ViewSpec
 from .sql_frontend import _tokenize_sql
-
-_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 def pg_dollar_quote(body: str, tag: str = "") -> str:
@@ -134,7 +132,7 @@ def relation_name(ident: sqlglot_exp.Expr, dialect: Dialect) -> str:
     the callers."""
     name = str(ident.this)
     if dialect == Dialect.POSTGRES and not ident.args.get("quoted"):
-        return name.translate(_ASCII_FOLD)
+        return pg_ascii_fold(name)
     return name
 
 
@@ -285,7 +283,7 @@ def _function_item_name(item: sqlglot_exp.Expr, tokens: Sequence[Any]) -> Option
         if token.start == start and following.token_type == SQLGlotTokenType.L_PAREN:
             if token.token_type == SQLGlotTokenType.IDENTIFIER:
                 return str(token.text)
-            name = str(token.text).translate(_ASCII_FOLD)
+            name = pg_ascii_fold(str(token.text))
             return None if name in _PG_RENAMED_CALLS else name
     return None
 
