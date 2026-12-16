@@ -2700,3 +2700,160 @@ class TestPgCustomObjectPrefix(unittest.TestCase):
                     conn.commit()
         finally:
             pg.close()
+
+
+class TestUnparsedCommandRefusal(unittest.TestCase):
+    """SEM-F10: expression fragments starting with statement keywords such as
+    ``replace(...)`` are re-parsed in expression position via ``SELECT <frag>``
+    so projections, WHERE predicates, MAX(replace(...)), and UNION branches
+    maintain exact live parity, while real unparsed ``sqlglot.exp.Command``
+    fallbacks are refused with ``UnsupportedMaterializedViewError``."""
+
+    def test_sqlite_replace_projection_where_aggregate_and_command_refusal(self) -> None:
+        import sqlite3
+        from collections import Counter
+        from matview import Dialect, MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
+        from matview.sql_frontend import parse_sql_ast
+
+        def _bag(rows: List[tuple[Any, ...]]) -> Counter[tuple[tuple[str, Any], ...]]:
+            return Counter(tuple((type(v).__name__, v) for v in r) for r in rows)
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, s TEXT NOT NULL) STRICT;")
+            conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, s TEXT NOT NULL) STRICT;")
+            conn.execute("INSERT INTO t VALUES (1, 1, 'ab'), (2, 1, 'aa'), (3, 2, 'ba');")
+            conn.execute("INSERT INTO u VALUES (10, 1, 'ab'), (11, 2, 'cc');")
+            conn.commit()
+            mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+
+            views = {
+                "v_rep_proj": "SELECT id, replace(s, 'a', 'z') AS r FROM t",
+                "v_rep_paren": "SELECT id, (replace(s, 'a', 'z')) AS r FROM t",
+                "v_rep_where": "SELECT id, s FROM t WHERE replace(s, 'a', 'z') = 'zb'",
+                "v_rep_max": "SELECT g, MAX(replace(s, 'a', 'z')) AS mr FROM t GROUP BY g",
+                "v_rep_union": (
+                    "SELECT id, replace(s, 'a', 'z') AS r FROM t "
+                    "UNION SELECT id, replace(s, 'a', 'z') AS r FROM u"
+                ),
+            }
+            for vname, select_sql in views.items():
+                try:
+                    mgr.register_view(f"CREATE VIEW {vname} AS {select_sql};")
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"Valid replace() view {vname} was unexpectedly refused: {exc}")
+
+            def _check_all() -> None:
+                for vname, select_sql in views.items():
+                    got = conn.execute(f"SELECT * FROM {vname}").fetchall()
+                    want = conn.execute(select_sql).fetchall()
+                    self.assertEqual(_bag(got), _bag(want), (vname, got, want))
+
+            _check_all()
+            conn.execute("INSERT INTO t VALUES (4, 2, 'aba'), (5, 3, 'ab');")
+            conn.execute("UPDATE t SET s = 'zz' WHERE id = 1;")
+            conn.execute("DELETE FROM t WHERE id = 2;")
+            conn.execute("INSERT INTO u VALUES (12, 3, 'ac');")
+            conn.execute("UPDATE u SET s = 'za' WHERE id = 11;")
+            conn.commit()
+            _check_all()
+
+            # Rollback must preserve exact parity.
+            conn.execute("BEGIN")
+            conn.execute("UPDATE t SET s = 'ab' WHERE id = 3;")
+            conn.execute("DELETE FROM u WHERE id = 10;")
+            conn.rollback()
+            _check_all()
+        finally:
+            conn.close()
+
+        # Real unparsed Command fallbacks must still be refused with UnsupportedMaterializedViewError.
+        for bad_sql in ("REPLACE INTO t VALUES (1)", "EXPLAIN QUERY PLAN SELECT 1"):
+            with self.assertRaises(UnsupportedMaterializedViewError, msg=bad_sql):
+                parse_sql_ast(bad_sql, dialect=Dialect.SQLITE)
+
+        # PostgreSQL: EXISTS (SELECT FROM u) MUST NOT be falsely refused.
+        pg_schema = (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL);"
+        )
+        plan_pg = generate_materialized_view(
+            pg_schema,
+            "CREATE VIEW v_pg_exists AS SELECT id, v FROM t WHERE EXISTS (SELECT FROM u WHERE u.g = t.g);",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_pg.view_name, "v_pg_exists")
+
+    def test_mysql_native_replace_views_exact(self) -> None:
+        import os
+        import uuid
+        from collections import Counter
+        from urllib.parse import urlparse
+        from matview import Dialect, MaterializedViewManager
+
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN is not set; native MySQL/MariaDB test only")
+        import pymysql
+
+        p = urlparse(dsn)
+        db = "mv_rep_" + uuid.uuid4().hex[:10]
+        admin = pymysql.connect(
+            host=p.hostname or "127.0.0.1",
+            port=p.port or 3306,
+            user=p.username or "root",
+            password=p.password or "",
+            autocommit=True,
+        )
+        try:
+            with admin.cursor() as acur:
+                acur.execute(f"CREATE DATABASE `{db}`")
+            conn = pymysql.connect(
+                host=p.hostname or "127.0.0.1",
+                port=p.port or 3306,
+                user=p.username or "root",
+                password=p.password or "",
+                database=db,
+            )
+            try:
+                cur = conn.cursor()
+                cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, s VARCHAR(32) NOT NULL)")
+                cur.execute("CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL, s VARCHAR(32) NOT NULL)")
+                cur.execute("INSERT INTO t VALUES (1, 1, 'ab'), (2, 1, 'aa'), (3, 2, 'ba')")
+                cur.execute("INSERT INTO u VALUES (10, 1, 'ab'), (11, 2, 'cc')")
+                conn.commit()
+
+                mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+                views = {
+                    "v_rep_proj": "SELECT id, replace(s, 'a', 'z') AS r FROM t",
+                    "v_rep_where": "SELECT id, s FROM t WHERE replace(s, 'a', 'z') = 'zb'",
+                    "v_rep_max": "SELECT g, MAX(replace(s, 'a', 'z')) AS mr FROM t GROUP BY g",
+                    "v_rep_union": (
+                        "SELECT id, replace(s, 'a', 'z') AS r FROM t "
+                        "UNION SELECT id, replace(s, 'a', 'z') AS r FROM u"
+                    ),
+                }
+                for vname, select_sql in views.items():
+                    mgr.register_view(f"CREATE VIEW {vname} AS {select_sql};")
+
+                def _check_all() -> None:
+                    for vname, select_sql in views.items():
+                        cur.execute(f"SELECT * FROM {vname}")
+                        got = Counter(cur.fetchall())
+                        cur.execute(select_sql)
+                        want = Counter(cur.fetchall())
+                        self.assertEqual(got, want, (vname, got, want))
+
+                _check_all()
+                cur.execute("INSERT INTO t VALUES (4, 2, 'aba'), (5, 3, 'ab')")
+                cur.execute("UPDATE t SET s = 'zz' WHERE id = 1")
+                cur.execute("DELETE FROM t WHERE id = 2")
+                cur.execute("INSERT INTO u VALUES (12, 3, 'ac')")
+                conn.commit()
+                _check_all()
+            finally:
+                conn.close()
+        finally:
+            with admin.cursor() as acur:
+                acur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+            admin.close()
