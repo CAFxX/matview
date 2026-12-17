@@ -1055,8 +1055,10 @@ class TestScanOrderIndexDifferential(ExactAssertions):
     Grammar: one table t(id, g, x, y), STRICT INTEGER (default settings) or
     untyped columns where x also holds REAL and NULL (opt-in); zero to two
     indexes drawn from 13 key shapes (ASC/DESC, covering, with and without the
-    group key, with the unreferenced column y between the keys); three view
-    shapes (grouped, grouped with COUNT, ungrouped); x from int64 extremes,
+    group key, with the unreferenced column y between the keys), or a single
+    expression-key or partial index; five view shapes (grouped, grouped
+    with COUNT, ungrouped, grouped SUM(DISTINCT), grouped with a WHERE on the
+    unreferenced y); x from int64 extremes,
     +-2**62, +-2**61 and small integers; statements: single-row INSERT with a
     shuffled id, UPDATE of x, g, y or id, DELETE, and multi-row
     INSERT .. SELECT .. ORDER BY. Not covered: UNION ALL/join sources,
@@ -1066,13 +1068,24 @@ class TestScanOrderIndexDifferential(ExactAssertions):
 
     SEEDS = range(int(os.environ.get("MATVIEW_SCAN_ORDER_SEEDS", "40")))
     INDEXES = (
-        "x", "x DESC", "g", "g, x", "g, x DESC", "g DESC, x", "x, g", "x DESC, g", "g DESC, x DESC",
-        "g, y, x", "y, g, x", "y DESC, x", "g, y DESC, x DESC",
+        "(x)", "(x DESC)", "(g)", "(g, x)", "(g, x DESC)", "(g DESC, x)", "(x, g)", "(x DESC, g)", "(g DESC, x DESC)",
+        "(g, y, x)", "(y, g, x)", "(y DESC, x)", "(g, y DESC, x DESC)",
+    )
+    # Expression keys (an UPDATE of the column they read moves the row in the
+    # index) and partial indexes. Drawn one at a time: next to a second index
+    # on g the planner can scan one for the view and search the other for the
+    # group's recompute, a plan mismatch that is a known limit (TODO.md,
+    # "Resolve SQLite SUM Overflow Edge Cases").
+    SOLO_INDEXES = (
+        "(g, y + 0, x)", "(g, -x)", "(g, abs(y - 1), x)", "(g, x COLLATE NOCASE)",
+        "(g, x) WHERE y > 1", "(g, y, x) WHERE x IS NOT NULL",
     )
     VIEWS = (
         "SELECT g, SUM(x) AS s FROM t GROUP BY g",
         "SELECT g, SUM(x) AS s, COUNT(*) AS n FROM t GROUP BY g",
         "SELECT SUM(x) AS s FROM t",
+        "SELECT g, SUM(DISTINCT x) AS sd FROM t GROUP BY g",
+        "SELECT g, SUM(x) AS s FROM t WHERE y > 1 GROUP BY g",
     )
     INT_POOL = (2**63 - 1, -(2**63), 2**62, -(2**62), 2**62 - 1, 2**61, -(2**61), 1, -1, 0, 7, -7)
     STRICT_SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER, y INTEGER) STRICT;"
@@ -1100,7 +1113,7 @@ class TestScanOrderIndexDifferential(ExactAssertions):
             used.add(i := rng.choice(free))
             return i
 
-        indexes = rng.sample(cls.INDEXES, rng.randint(0, 2))
+        indexes = [rng.choice(cls.SOLO_INDEXES)] if rng.random() < 0.3 else rng.sample(cls.INDEXES, rng.randint(0, 2))
         initial = [(i, rng.randint(1, 2), value(), rng.randint(0, 3)) for i in map(lambda _: new_id(), range(rng.randint(0, 5))) if i]
         statements: List[Tuple[str, Tuple[Any, ...]]] = []
         for _ in range(30):
@@ -1140,11 +1153,12 @@ class TestScanOrderIndexDifferential(ExactAssertions):
         schema = self.STRICT_SCHEMA if sc["strict"] else self.UNTYPED_SCHEMA
         conn = sqlite3.connect(":memory:")
         conn.execute(schema)
-        for i, cols in enumerate(sc["indexes"]):
-            conn.execute(f"CREATE INDEX t_i{i} ON t({cols})")
+        for i, tail in enumerate(sc["indexes"]):
+            conn.execute(f"CREATE INDEX t_i{i} ON t{tail}")
         conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", sc["initial"])
         conn.commit()
-        for n, v in enumerate(self.VIEWS):
+        views = [(n, v) for n, v in enumerate(self.VIEWS) if len(sc["indexes"]) < 2 or "WHERE" not in v]
+        for n, v in views:
             if sc["strict"]:  # default settings: no opt-in
                 install_materialized_view_sqlite(conn, f"CREATE VIEW v{n} AS {v};", schema_sql=schema)
             else:
@@ -1153,7 +1167,7 @@ class TestScanOrderIndexDifferential(ExactAssertions):
             for step, stmt in enumerate(sc["statements"]):
                 conn.execute(*stmt)
                 conn.commit()
-                for n, v in enumerate(self.VIEWS):
+                for n, v in views:
                     live, mv = _outcome(conn, v), _outcome(conn, f"SELECT * FROM v{n}")
                     if not _same_outcome(mv, live):
                         return f"step {step} {stmt}\n  {v}\n  MV   {mv}\n  LIVE {live}"
@@ -1178,10 +1192,13 @@ class TestScanOrderIndexDifferential(ExactAssertions):
         # an indexed column the view does not read) makes the original view
         # raise although no referenced column changed.
         min64 = -(2**63)
-        for strict_kw, index in itertools.product(("", " STRICT"), ("", "CREATE INDEX t_gyx ON t(g, y, x)")):
+        for strict_kw, index, view in itertools.product(
+            ("", " STRICT"),
+            ("", "CREATE INDEX t_gyx ON t(g, y, x)"),
+            ("SELECT g, SUM(x) AS s FROM t GROUP BY g", "SELECT g, SUM(DISTINCT x) AS s FROM t GROUP BY g"),
+        ):
             schema = f"CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER, y INTEGER){strict_kw};"
-            view = "SELECT g, SUM(x) AS s FROM t GROUP BY g"
-            with self.subTest(strict=bool(strict_kw), index=index):
+            with self.subTest(strict=bool(strict_kw), index=index, view=view):
                 conn = sqlite3.connect(":memory:")
                 conn.execute(schema)
                 if index:
@@ -1200,6 +1217,211 @@ class TestScanOrderIndexDifferential(ExactAssertions):
                     self.assertEqual(self.assertSameOutcome(conn, "v", view, "indexed column update")[0], "error")
                     conn.execute("UPDATE t SET y = 9 WHERE id = 3")
                     self.assertEqual(self.assertSameOutcome(conn, "v", view, "indexed column update back")[0], "rows")
+                conn.close()
+
+    def test_distinct_sum_follows_the_scan_of_the_original_aggregate(self) -> None:
+        # SUM(DISTINCT x) adds the values in the scan order of the view's own
+        # loop (here the table's rowid order), not in the order `SELECT DISTINCT
+        # x` would read them: that one takes the index on x (ascending), in
+        # which -2**63 meets -2**61 and overflows, while the view's order
+        # (MAX, MIN, -2**61) does not.
+        schemas = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER) STRICT;",
+            "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, g INTEGER NOT NULL, x INTEGER) STRICT, WITHOUT ROWID;",
+        )
+        view = "SELECT g, SUM(DISTINCT x) AS sd FROM t GROUP BY g"
+        for schema, index in itertools.product(schemas, ("CREATE INDEX i ON t(x)", "CREATE INDEX i ON t(x DESC)")):
+            with self.subTest(schema=schema[:60], index=index):
+                conn = sqlite3.connect(":memory:")
+                conn.execute(schema)
+                conn.execute(index)
+                conn.execute("INSERT INTO t VALUES (3, 3, ?)", (-(2**61),))
+                conn.commit()
+                install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "initial")[0], "rows")
+                conn.execute("INSERT INTO t VALUES (1, 3, ?)", (2**63 - 1,))
+                self.assertSameOutcome(conn, "v", view, "insert MAX")
+                conn.execute("INSERT INTO t VALUES (2, 3, ?)", (-(2**63),))
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "insert MIN")[0], "rows")
+                conn.execute("UPDATE t SET id = 9 WHERE id = 1")  # MIN, -2**61, MAX: overflows
+                self.assertSameOutcome(conn, "v", view, "rowid reorder")
+                conn.execute("DELETE FROM t WHERE id = 3")
+                self.assertSameOutcome(conn, "v", view, "delete")
+                conn.close()
+
+    def test_ungrouped_distinct_sum_follows_the_index_on_its_argument(self) -> None:
+        # An ungrouped query with the single aggregate SUM(DISTINCT x) feeds the
+        # DISTINCT from an index on x (ascending: -5e18, 4e18, 6e18 does not
+        # overflow; the rowid order 6e18, 4e18 does). Next to a second
+        # aggregate SQLite scans plainly. The stored value follows both.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER) STRICT;"
+        for view in (
+            "SELECT SUM(DISTINCT x) AS sd FROM t",
+            "SELECT SUM(DISTINCT x) AS sd, COUNT(*) AS n FROM t",
+            "SELECT SUM(DISTINCT x) AS sd FROM t WHERE g > 0",
+        ):
+            with self.subTest(view=view):
+                conn = sqlite3.connect(":memory:")
+                conn.execute(schema)
+                conn.execute("CREATE INDEX i ON t(x)")
+                conn.executemany(
+                    "INSERT INTO t VALUES (?, 1, ?)",
+                    [(1, 6 * 10**18), (2, 4 * 10**18), (3, -5 * 10**18)],
+                )
+                conn.commit()
+                install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+                self.assertSameOutcome(conn, "v", view, "population")
+                for sql in (
+                    "INSERT INTO t VALUES (4, 1, 7)",
+                    "UPDATE t SET x = 3000000000000000000 WHERE id = 2",
+                    "DELETE FROM t WHERE id = 3",
+                    "INSERT INTO t VALUES (5, 1, -6000000000000000000)",
+                ):
+                    conn.execute(sql)
+                    self.assertSameOutcome(conn, "v", view, sql)
+                conn.close()
+
+    def test_distinct_sum_of_values_above_two_to_the_52_is_exact_at_registration(self) -> None:
+        # The single-pass population sums in binary64; it is only exact while
+        # both distinct partial sums stay below 2**52.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER) STRICT;"
+        view = "SELECT g, SUM(DISTINCT x) AS sd FROM t GROUP BY g"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        conn.executemany("INSERT INTO t VALUES (?, 1, ?)", [(1, 2**53 + 1), (2, 2), (3, 2)])
+        conn.commit()
+        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        self.assertEqual(self.assertSameOutcome(conn, "v", view, "population")[1], [(1, 2**53 + 3)])
+        conn.close()
+
+    def test_a_declared_unique_constraint_does_not_hide_the_live_indexes(self) -> None:
+        # The CREATE TABLE text declares a UNIQUE constraint but not the CREATE
+        # INDEX statements: the planner's covering index (y, g, x) must still be
+        # known, or the UPDATE of g (read by neither the view nor the key) that
+        # moves a row inside it is not maintained.
+        min64 = -(2**63)
+        schema = "CREATE TABLE t (id INTEGER NOT NULL UNIQUE, g INTEGER NOT NULL, x INTEGER, y INTEGER) STRICT;"
+        view = "SELECT y, SUM(x) AS s FROM t GROUP BY y"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        conn.execute("CREATE INDEX i ON t(y, g, x)")
+        conn.commit()
+        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+        for sql, params in (
+            ("INSERT INTO t VALUES (2, 2, ?, 0)", (min64,)),
+            ("INSERT INTO t VALUES (10, 3, 7, 1)", ()),
+            ("INSERT INTO t VALUES (28, 3, -1, 1)", ()),
+            ("UPDATE t SET y = 1 WHERE id = 2", ()),  # y = 1 in index order: (2, MIN), (3, -1), (3, 7): overflows
+            ("UPDATE t SET g = 2 WHERE id = 10", ()),
+            ("UPDATE t SET g = 3 WHERE id = 10", ()),
+        ):
+            conn.execute(sql, params)
+            self.assertSameOutcome(conn, "v", view, sql)
+        conn.close()
+
+    def test_expression_and_partial_indexes_are_maintained(self) -> None:
+        # An index key that is an expression (or collated column) names no column;
+        # the columns it reads still move the row in the index, so an UPDATE of
+        # them reaches the trigger, and every UPDATE succeeds. Both schema
+        # sources are covered: the CREATE TABLE text and the live connection.
+        min64 = -(2**63)
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER, y INTEGER) STRICT;"
+        view = "SELECT g, SUM(x) AS s FROM t GROUP BY g"
+        for index in (
+            "CREATE INDEX i ON t(g, y + 0, x)",
+            "CREATE INDEX i ON t(g, -x)",
+            "CREATE INDEX i ON t(g, abs(y - 1), x)",
+            "CREATE INDEX i ON t(g, x COLLATE NOCASE)",
+            "CREATE INDEX i ON t(g, y, x) WHERE x IS NOT NULL",
+        ):
+            for source in ("schema_sql", "live"):
+                with self.subTest(index=index, source=source):
+                    conn = sqlite3.connect(":memory:")
+                    MaterializedViewManager.configure_sqlite_connection(conn)
+                    conn.execute(schema)
+                    conn.execute(index)
+                    conn.executemany("INSERT INTO t VALUES (?, 1, ?, ?)", [(1, min64, 1), (2, 1, 2), (3, -1, 3)])
+                    conn.commit()
+                    if source == "live":
+                        MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};")
+                    else:
+                        install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+                    self.assertSameOutcome(conn, "v", view, "initial")
+                    for sql in (
+                        "UPDATE t SET x = 6 WHERE id = 1",
+                        "UPDATE t SET x = ? WHERE id = 1",
+                        "UPDATE t SET y = 0 WHERE id = 3",
+                        "UPDATE t SET g = 2 WHERE id = 2",
+                        "UPDATE t SET y = 9 WHERE id = 3",
+                        "UPDATE t SET id = 7 WHERE id = 1",
+                    ):
+                        conn.execute(sql, (min64,) if "?" in sql else ())
+                        self.assertSameOutcome(conn, "v", view, sql)
+                    conn.close()
+
+    def test_expression_index_columns_move_the_scan(self) -> None:
+        # (-2**63, 1, -1) never overflows in the covering index's order
+        # (g, y + 0, x) = ids 1, 2, 3; y = 0 on id 3 puts -1 ahead of 1.
+        min64 = -(2**63)
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER, y INTEGER) STRICT;"
+        view = "SELECT g, SUM(x) AS s FROM t GROUP BY g"
+        for source in ("schema_sql", "live"):
+            with self.subTest(source=source):
+                conn = sqlite3.connect(":memory:")
+                conn.execute(schema)
+                conn.execute("CREATE INDEX i ON t(g, y + 0, x)")
+                conn.executemany("INSERT INTO t VALUES (?, 1, ?, ?)", [(1, min64, 1), (2, 1, 2), (3, -1, 3)])
+                conn.commit()
+                if source == "live":
+                    MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};")
+                else:
+                    install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "initial")[0], "rows")
+                conn.execute("UPDATE t SET y = 0 WHERE id = 3")
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "y moved")[0], "error")
+                conn.execute("UPDATE t SET y = 9 WHERE id = 3")
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "y moved back")[0], "rows")
+                conn.close()
+
+    def test_an_update_that_changes_nothing_the_view_reads_rewrites_no_backing_row(self) -> None:
+        # Skip no-op rewrites: an UPDATE of the primary key or of an indexed
+        # column the view does not read changes one row (the base row) while the
+        # stored group cannot depend on the scan order (both partial sums below
+        # 2**63 - 1, no REAL value). Once it can, the trigger must still run.
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER) STRICT;"
+        views = (
+            "SELECT g, SUM(x) AS s, COUNT(*) AS n FROM t GROUP BY g",
+            "SELECT g, SUM(x) AS s, AVG(x) AS a FROM t GROUP BY g",
+            "SELECT g, SUM(x) AS s FROM t WHERE x > 0 GROUP BY g",
+            "SELECT SUM(x) AS s FROM t",
+        )
+        for view in views:
+            with self.subTest(view=view):
+                conn = sqlite3.connect(":memory:")
+                MaterializedViewManager.configure_sqlite_connection(conn)
+                conn.execute(schema)
+                conn.execute("CREATE INDEX t_y ON t(y)")
+                conn.execute("CREATE INDEX t_gy ON t(g, y)")
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?, 1)", [(i, i % 3, i * 10) for i in range(1, 31)])
+                conn.commit()
+                install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+
+                def changes(sql: str) -> int:
+                    before = conn.total_changes
+                    conn.execute(sql)
+                    return conn.total_changes - before
+
+                for sql in ("UPDATE t SET y = 2 WHERE id = 5", "UPDATE t SET id = 105 WHERE id = 5"):
+                    self.assertEqual(changes(sql), 1, sql)
+                    self.assertViewExact(conn, "v", view, sql)
+                # Changing a column the view reads still maintains the group.
+                self.assertGreater(changes("UPDATE t SET x = x + 1 WHERE id = 6"), 1)
+                self.assertViewExact(conn, "v", view, "x update")
+                # A saturated partial sum may depend on the scan order: maintained.
+                conn.execute("UPDATE t SET x = ? WHERE id = 6", (2**63 - 1,))
+                conn.execute("UPDATE t SET x = ? WHERE id = 9", (-(2**63),))
+                self.assertGreater(changes("UPDATE t SET y = 3 WHERE id = 6"), 1)
+                self.assertSameOutcome(conn, "v", view, "saturated y update")
                 conn.close()
 
     @unittest.expectedFailure

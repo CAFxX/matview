@@ -1817,7 +1817,9 @@ views, each key value is mapped to a canonical text by a per-view function
   `__mv_sumpos_* < 2^63 - 1` and `__mv_sumneg_* < 2^63 - 1` so trigger-order
   cancellation cannot hide a scan-order overflow; an `UPDATE` of the rowid, the
   primary key or an indexed column (which reorders a table or covering-index scan
-  without touching a column the view reads) also reaches the trigger. Remaining
+  without touching a column the view reads) also reaches the trigger, and
+  rewrites the stored group only when its partial sums, approximate-value
+  counters or floating-point accumulators can depend on that order. Remaining
   exclusions,
   rejected with `integer overflow` at write/registration time: registering a
   join or `UNION ALL` view while its `SUM` overflows fails, and Tier 2

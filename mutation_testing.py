@@ -645,8 +645,8 @@ MUTANTS = (
     Mutant(
         name="single-backfill-trigger-omits-unreferenced-pk-update-key",
         source_path="matview/maintenance/single.py",
-        original="            *([wm_pk_col] if wm_pk_col else []),",
-        replacement="            *[],",
+        original="            update_key_columns=[wm_pk_col] if wm_pk_col else None,",
+        replacement="            update_key_columns=None,",
         target_test=(
             "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
             "test_backfill_unreferenced_pk_update_across_watermark_boundaries"
@@ -655,8 +655,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-scan-order-update-keys-dropped",
         source_path="matview/maintenance/single.py",
-        original="            *self._sqlite_scan_order_key_columns(),",
-        replacement="            *[],",
+        original="            sqlite_scan_order_columns=self._sqlite_scan_order_key_columns(),",
+        replacement="            sqlite_scan_order_columns=[],",
         target_test=(
             "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
             "test_an_update_that_only_reorders_the_scan_is_seen"
@@ -675,7 +675,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-scan-order-update-keys-omit-indexed-columns",
         source_path="matview/maintenance/single.py",
-        original="        cols += [col for ix in ts.indexes for col in ix.columns]",
+        original="        cols += [col for ix in ts.indexes for entry in ix.columns for col in self._sqlite_index_entry_columns(entry, ts)]",
         replacement="        cols += []",
         target_test=(
             "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
@@ -685,7 +685,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-schema-sql-drops-the-live-indexes",
         source_path="matview/manager.py",
-        original="                    declared = replace(declared, indexes=live.indexes)",
+        original="                    declared = replace(declared, indexes=(*live.indexes, *extra))",
         replacement="                    pass",
         target_test=(
             "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
@@ -713,8 +713,7 @@ MUTANTS = (
         name="emitters-sqlite-implicit-rowid-omits-unchanged-guard",
         source_path="matview/dialects/emitters.py",
         original=(
-            "            for rowid_alias in implicit_rowid_aliases:\n"
-            "                unchanged_conds.append(f\"OLD.{rowid_alias} = NEW.{rowid_alias}\")"
+            "            conds.extend(f\"OLD.{rowid_alias} = NEW.{rowid_alias}\" for rowid_alias in rowid_aliases)"
         ),
         replacement="            pass",
         target_test=(
@@ -3203,6 +3202,79 @@ MUTANTS = (
         target_test=(
             "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
             "test_distinct_sum_overflow_raises_on_read_not_write"
+        ),
+    ),
+    Mutant(
+        name="sqlite-schema-sql-declared-unique-hides-the-live-indexes",
+        source_path="matview/manager.py",
+        original="                if live is not None and live.indexes:",
+        replacement="                if live is not None and not declared.indexes and live.indexes:",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_a_declared_unique_constraint_does_not_hide_the_live_indexes"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-index-expression-columns-ignored",
+        source_path="matview/maintenance/single.py",
+        original="        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]",
+        replacement="        return []",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_expression_index_columns_move_the_scan"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-guard-never-maintains",
+        source_path="matview/maintenance/single.py",
+        original="""        return f"EXISTS (SELECT 1 FROM {mv_table} WHERE {grp_pred} AND ({' OR '.join(terms)}))\"""",
+        replacement="""        return "0\"""",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-guard-always-maintains",
+        source_path="matview/maintenance/single.py",
+        original="""        return f"EXISTS (SELECT 1 FROM {mv_table} WHERE {grp_pred} AND ({' OR '.join(terms)}))\"""",
+        replacement="        return None",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_changes_nothing_the_view_reads_rewrites_no_backing_row"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-replay-always-reads-select-distinct",
+        source_path="matview/maintenance/single.py",
+        original="        if self._sqlite_distinct_aggregate_wants_value_order():",
+        replacement="        if True:",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_distinct_sum_follows_the_scan_of_the_original_aggregate"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-replay-never-reads-select-distinct",
+        source_path="matview/maintenance/single.py",
+        original="        if self._sqlite_distinct_aggregate_wants_value_order():",
+        replacement="        if False:",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_ungrouped_distinct_sum_follows_the_index_on_its_argument"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-population-bound-removed",
+        source_path="matview/maintenance/single.py",
+        original=(
+            '            f"AND {pos_sum} < {self._SQLITE_EXACT_FLOAT_LIMIT} "\n'
+            '            f"AND {neg_sum} < {self._SQLITE_EXACT_FLOAT_LIMIT} "\n'
+        ),
+        replacement='            "AND 1 "\n',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_distinct_sum_of_values_above_two_to_the_52_is_exact_at_registration"
         ),
     ),
 )
