@@ -3656,6 +3656,16 @@ def _extract_all_referenced_tables(
     return found
 
 
+def _fold_postgres_fragment(fragment: str, dialect: Dialect, *, condition: bool = False) -> str:
+    """`fold_postgres_unquoted_identifiers` for a select-list or WHERE fragment
+    (a user index column, expression or predicate); other dialects unchanged."""
+    if dialect != Dialect.POSTGRES or not fragment:
+        return fragment
+    head = "SELECT 1 WHERE " if condition else "SELECT "
+    folded = fold_postgres_unquoted_identifiers(head + fragment)
+    return folded[len(head) :] if folded.startswith(head) else fragment
+
+
 def parse_view_index_spec(
     spec: ViewIndexSpec | str | Sequence[str] | Dict[str, Any],
     default_view_name: Optional[str] = None,
@@ -3682,19 +3692,21 @@ def parse_view_index_spec(
             cols = tuple(str(c).strip() for c in cols_raw if str(c).strip())
         else:
             raise ValueError(f"Index dict specification requires 'columns': {spec!r}")
+        cols = tuple(_fold_postgres_fragment(c, dialect) for c in cols)
+        where_raw = spec.get("where") or spec.get("where_clause")
         if not cols:
             raise ValueError(f"Index specification must contain at least one column: {spec!r}")
         return ViewIndexSpec(
             columns=cols,
             name=spec.get("name"),
             unique=bool(spec.get("unique", False)),
-            where_clause=spec.get("where") or spec.get("where_clause"),
+            where_clause=_fold_postgres_fragment(where_raw, dialect, condition=True) if where_raw else where_raw,
             using_method=spec.get("using") or spec.get("using_method"),
             target_view=spec.get("target_view") or spec.get("view") or default_view_name,
         )
 
     if isinstance(spec, (tuple, list)):
-        cols = tuple(str(c).strip() for c in spec if str(c).strip())
+        cols = tuple(_fold_postgres_fragment(str(c).strip(), dialect) for c in spec if str(c).strip())
         if not cols:
             raise ValueError(f"Index column list cannot be empty: {spec!r}")
         return ViewIndexSpec(columns=cols, target_view=default_view_name)
@@ -3711,6 +3723,8 @@ def parse_view_index_spec(
     sg_d = _sqlglot_dialect(dialect)
     toks = _tokenize_sql(s, read=sg_d)
     if toks and toks[0].token_type == SQLGlotTokenType.CREATE:
+        if dialect == Dialect.POSTGRES:
+            s = fold_postgres_unquoted_identifiers(s)
         idx_create = parse_sql_ast(s, dialect=dialect)
         if isinstance(idx_create, sqlglot_exp.Create) and (idx_create.kind or "").upper() == "INDEX":
             idx_node = idx_create.this
@@ -3757,13 +3771,13 @@ def parse_view_index_spec(
 
     s = _unwrap_outer_parens(s)
 
-    cols_sh = tuple(c.strip() for c in _split_top_level(s, ",", dialect=dialect) if c.strip())
+    cols_sh = tuple(_fold_postgres_fragment(c.strip(), dialect) for c in _split_top_level(s, ",", dialect=dialect) if c.strip())
     if not cols_sh:
         raise ValueError(f"Invalid index specification: {spec!r}")
     return ViewIndexSpec(
         columns=cols_sh,
         unique=is_unique_sh,
-        where_clause=where_sh,
+        where_clause=_fold_postgres_fragment(where_sh, dialect, condition=True) if where_sh else where_sh,
         target_view=default_view_name,
     )
 
@@ -3987,7 +4001,7 @@ def inline_plain_views(
     def _needs_ident_quote(name: str) -> bool:
         # `name` is a raw (unquoted) identifier: anything but a bare ASCII word,
         # including dots and quote characters, is part of the name.
-        return (not _is_plain_ascii_identifier(name)) or (name.upper() in _SQL_RESERVED_KEYWORDS)
+        return _identifier_needs_quotes(name, dialect)
 
     def _strip_current_schema_qualifiers(expr: sqlglot_exp.Expr) -> None:
         if not cur_schema_low:

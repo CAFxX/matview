@@ -5663,6 +5663,9 @@ class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
                     "SELECT t.id, SUM(n) AS c, s AS d FROM t GROUP BY t.id",
                     "SELECT t.id, SUM(n) AS c, s || v AS d FROM t GROUP BY t.id",
                     "SELECT t.id, d.name, COUNT(*) AS c, t.s || d.name AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.name",
+                    # A column read only inside a non-injective group expression, or after an aggregate.
+                    "SELECT t.id, COUNT(*) AS c, s AS d FROM t GROUP BY t.id, lower(s)",
+                    "SELECT t.id, COUNT(*) + length(s) AS c FROM t GROUP BY t.id",
                     # Same column name on both tables: the qualifier tells them apart.
                     "SELECT t.id, d.s, COUNT(*) AS c, t.s AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.s",
                 ):
@@ -5677,6 +5680,8 @@ class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
                     "SELECT s, COUNT(*) AS c, upper(s) AS d FROM t GROUP BY s",
                     "SELECT t.id, SUM(n) AS c, t.id + 1 AS d FROM t GROUP BY t.id",
                     "SELECT t.s, COUNT(*) AS c, length(t.s) AS d FROM t GROUP BY t.s",
+                    "SELECT t.id, COUNT(*) AS c, lower(t.s) AS d FROM t GROUP BY t.id, lower(t.s)",
+                    "SELECT t.s, SUM(n) FILTER (WHERE v = 'x') AS c FROM t GROUP BY t.s",
                 ):
                     with self.subTest(select=select):
                         self.assertEqual(self._strategy(dialect, select), "algebraic_delta")

@@ -4218,9 +4218,9 @@ MUTANTS = (
     ),
     Mutant(
         name="pg-columns-differing-only-in-case-not-refused",
-        source_path="matview/compiler.py",
-        original='        cls._refuse_columns_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)\n',
-        replacement='        pass\n',
+        source_path="matview/planner.py",
+        original='            self._refuse_read_columns_differing_only_in_case()\n',
+        replacement='            pass\n',
         target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them",
     ),
     # GROUP BY the primary key with items over non-key columns (algebraic delta carries only functions of the key).
@@ -4241,15 +4241,15 @@ MUTANTS = (
     Mutant(
         name="group-column-comparison-accepts-any-column",
         source_path="matview/planner.py",
-        original='if not any(n == name and (not qual or not q or q == qual) for q, n in group_cols):',
-        replacement='if not any(True and (not qual or not q or q == qual) for q, n in group_cols):',
+        original='                if not any(\n                    n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols\n                ):\n',
+        replacement='                if not any(\n                    True and (not col.table or not q or q == col.table.lower()) for q, n in group_cols\n                ):\n',
         target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
     ),
     Mutant(
         name="group-column-comparison-ignores-the-qualifier",
         source_path="matview/planner.py",
-        original='if not any(n == name and (not qual or not q or q == qual) for q, n in group_cols):',
-        replacement='if not any(n == name for q, n in group_cols):',
+        original='                if not any(\n                    n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols\n                ):\n',
+        replacement='                if not any(\n                    n == col.name.lower() for q, n in group_cols\n                ):\n',
         target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
     ),
     Mutant(
@@ -4258,6 +4258,34 @@ MUTANTS = (
         original='                            and not key_determines_row\n',
         replacement='',
         target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="group-columns-taken-from-non-injective-group-expressions",
+        source_path="matview/planner.py",
+        original='            if isinstance(node, sqlglot_exp.Column):\n                group_cols.update(_column_refs(node))\n',
+        replacement='            group_cols.update(_column_refs(node))\n',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="items-checked-before-aggregates-are-split-out",
+        source_path="matview/planner.py",
+        original='for it in (*self.view.select_items, *self._working_select_items):',
+        replacement='for it in self._working_select_items:',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="pg-user-index-columns-not-folded",
+        source_path="matview/sql_frontend.py",
+        original='    if dialect != Dialect.POSTGRES or not fragment:\n        return fragment\n',
+        replacement='    return fragment\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_user_index_specs_fold_unquoted_names_like_the_view_text",
+    ),
+    Mutant(
+        name="pg-case-collision-refuses-views-that-read-neither-spelling",
+        source_path="matview/planner.py",
+        original='if len(spellings) > 1 and (stars or fold in read_names):',
+        replacement='if len(spellings) > 1:',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them",
     ),
 )
 

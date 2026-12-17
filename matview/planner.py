@@ -3253,34 +3253,50 @@ class PlannerMixin(MixinHost):
         return False
 
     def _non_aggregate_items_follow_group_columns(self) -> bool:
-        """Whether every non-aggregate select item reads only columns that the
-        GROUP BY expressions read.
+        """Whether every column a select item reads outside its aggregate calls
+        is a GROUP BY column, or sits inside a subexpression that is itself a
+        GROUP BY expression.
 
         The algebraic delta keeps such an item next to the group key and merges
         delta rows per key, which is exact only when the item is a function of
-        the key's columns (``upper(s)`` grouped by ``s``). An item over other
-        columns is legal when the key determines them (PostgreSQL and MySQL
-        accept ``concat(s, v)`` grouped by the primary key): its value changes
-        with the row while the key stays, so the delta rows of one key disagree
+        the key (``upper(s)`` grouped by ``s``). An item over other columns is
+        legal when the key determines them (PostgreSQL and MySQL accept
+        ``concat(s, v)`` grouped by the primary key): its value changes with the
+        row while the key stays, so the delta rows of one key disagree
         (``ON CONFLICT DO UPDATE command cannot affect row a second time``) and
-        the stored value would go stale. Those views are recomputed per group.
-        Columns are compared by name, and by qualifier too when both sides have
-        one (an unqualified column of a valid view is unambiguous)."""
+        the stored value would go stale. A column read only inside a
+        non-injective group expression (``s`` under ``GROUP BY id, lower(s)``)
+        is not determined by the key either. Such views are recomputed per
+        group. Columns are compared by name, and by qualifier too when both
+        sides have one (an unqualified column of a valid view is unambiguous)."""
+        group_asts = []
         group_cols: Set[Tuple[str, str]] = set()
         for g in self._effective_group_by_exprs:
             try:
-                group_cols.update(_column_refs(parse_sql_ast(g, dialect=self.dialect)))
+                node = parse_sql_ast(g, dialect=self.dialect)
             except sqlglot.errors.SqlglotError:
                 return False
-        for it in self._working_select_items:
-            if it.is_aggregate:
-                continue
+            group_asts.append(node)
+            if isinstance(node, sqlglot_exp.Column):
+                group_cols.update(_column_refs(node))
+        for it in (*self.view.select_items, *self._working_select_items):
             try:
-                refs = _column_refs(parse_sql_ast(it.raw_expr, dialect=self.dialect))
+                item = parse_sql_ast(it.raw_expr, dialect=self.dialect)
             except sqlglot.errors.SqlglotError:
                 return False
-            for qual, name in refs:
-                if not any(n == name and (not qual or not q or q == qual) for q, n in group_cols):
+            for col in item.find_all(sqlglot_exp.Column):
+                chain: List[sqlglot_exp.Expr] = []
+                node: Optional[sqlglot_exp.Expr] = col
+                while node is not None:
+                    chain.append(node)
+                    node = node.parent
+                if any(isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Filter)) for n in chain):
+                    continue  # inside an aggregate call
+                if any(n == g for n in chain for g in group_asts):
+                    continue  # inside a GROUP BY expression
+                if not any(
+                    n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols
+                ):
                     return False
         return True
 
@@ -3894,6 +3910,38 @@ class PlannerMixin(MixinHost):
 
         return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
 
+    def _refuse_read_columns_differing_only_in_case(self) -> None:
+        """A PostgreSQL table can hold columns that differ only in case (`"G"`
+        and `g`). Names are emitted with their catalog spelling, but maintenance
+        resolves a column of a source case-insensitively, so a view that reads
+        either (or ``*``) could be maintained from the other one: refused, never
+        maintained from the wrong column. A view that reads neither is
+        unaffected. (MySQL/MariaDB and SQLite columns are case-insensitive: the
+        catalog itself rejects such a table.)"""
+        if self.dialect != Dialect.POSTGRES or not self.view.raw_select_sql:
+            return
+        tree = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        stars = tree.find(sqlglot_exp.Star) is not None
+        read_names = {c.name.lower() for c in tree.find_all(sqlglot_exp.Column)}
+        for rel in view_relations(self.view.raw_select_sql, self.dialect):
+            ts = self._schemas_lower.get(rel.lower())
+            if ts is None:
+                continue
+            by_fold: Dict[str, Set[str]] = {}
+            for col in ts.columns.values():
+                by_fold.setdefault(col.name.lower(), set()).add(col.name)
+            for fold, spellings in by_fold.items():
+                if len(spellings) > 1 and (stars or fold in read_names):
+                    shown = ", ".join('"' + n.replace('"', '""') + '"' for n in sorted(spellings))
+                    first = sorted(spellings)[0]
+                    raise UnsupportedMaterializedViewError(
+                        f"View '{self.logical_view_name}' reads \"{ts.name}\", whose columns {shown} differ only in "
+                        f"case: matview identifies columns case-insensitively, so it could maintain the view from "
+                        f"the wrong one. Rename all but one of them (ALTER TABLE \"{ts.name}\" RENAME COLUMN "
+                        f"\"{first}\" TO \"{first.lower()}_{len(spellings)}\", or another name differing in more "
+                        f"than case)."
+                    )
+
     def _validate_schema_and_view(self) -> None:
         v = self.view
         self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
@@ -3916,6 +3964,7 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             self._enforce_pg_no_whole_row_or_system_columns()
             self._enforce_pg_no_stable_or_session_dependent_exprs()
+            self._refuse_read_columns_differing_only_in_case()
 
         if (
             len(v.joins) == 1

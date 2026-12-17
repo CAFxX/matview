@@ -6055,6 +6055,9 @@ PK_GROUPED = (
         "v_pkg_mixed",
         "SELECT t.id, SUM(t.w) AS sw, t.v AS bare, upper(concat(t.g, t.m)) AS e, MAX(t.v) AS mv FROM t GROUP BY t.id",
     ),
+    # A column read only inside a non-injective group expression, and after an aggregate.
+    ViewDef("v_pkg_nonkey_group", "SELECT t.id, COUNT(*) AS c, t.g AS gg FROM t GROUP BY t.id, (t.g > 5)"),
+    ViewDef("v_pkg_post_agg", "SELECT t.id, COUNT(*) + t.w AS cw, MAX(t.v) + t.g AS mg FROM t GROUP BY t.id"),
     ViewDef(
         "v_pkg_join",
         "SELECT t.id, d.name, COUNT(*) AS c, concat(t.g, d.name) AS x FROM t JOIN d ON t.g = d.g GROUP BY t.id, d.name",
