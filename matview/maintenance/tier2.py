@@ -766,6 +766,36 @@ class Tier2Mixin(MixinHost):
             return occurrence_preds[0]
         return "(" + " OR ".join(f"({p})" for p in occurrence_preds) + ")"
 
+    def _tier2_on_collations_uniform(
+        self,
+        join_quals: Dict[str, int],
+        unqual_col_to_join: Dict[str, int],
+        schemas_by_idx: List[Optional[TableSchema]],
+    ) -> bool:
+        """Whether every column the ON conditions read has one collation (and none is overridden).
+
+        SQLite builds an automatic index on a join column with the collation of the first
+        equality term it picks, so a column compared under two collations (``a.k = b.k`` binary
+        and ``b.k = c.k`` NOCASE) can be probed under the wrong one and miss rows. The key-set
+        join of the sargable predicates lets the planner choose such a plan; with mixed
+        collations the correlated predicate, which keeps the written join, is used instead."""
+        collations: Set[str] = set()
+        for j in self.view.joins:
+            if not j.on_condition:
+                continue
+            try:
+                ast = parse_sql_ast(j.on_condition, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            if ast.find(sqlglot_exp.Collate) is not None:
+                return False
+            for col in ast.find_all(sqlglot_exp.Column):
+                resolved = self._tier2_resolve_col(col, join_quals, unqual_col_to_join, schemas_by_idx)
+                if resolved is None:
+                    return False
+                collations.add(resolved[1].collation or "BINARY")
+        return len(collations) <= 1
+
     def _tier2_sargable_single_key_preds(
         self,
         base_t: str,
@@ -804,6 +834,10 @@ class Tier2Mixin(MixinHost):
             has_natural_join,
         ) = self._tier2_join_graph_info()
         if has_fk_cascade or has_natural_join:
+            return None
+        if self.dialect == Dialect.SQLITE and not self._tier2_on_collations_uniform(
+            join_quals, unqual_col_to_join, schemas_by_idx
+        ):
             return None
 
         target_idx, _target_join = matching_joins[0]
