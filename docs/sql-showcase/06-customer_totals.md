@@ -316,7 +316,25 @@ FOR EACH ROW
 BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
-        EXISTS (
+        __matview_store_customer_totals.customer_id IN (
+            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    NEW.id AS id,
+                    NEW.customer_id AS customer_id,
+                    NEW.amount AS amount
+                UNION ALL
+                SELECT id, customer_id, amount
+                FROM orders AS __mv_never
+                WHERE __mv_never.rowid = NULL
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NOT NULL
+        );
+    DELETE FROM __matview_store_customer_totals
+    WHERE
+        __matview_store_customer_totals.customer_id IS NULL
+        AND EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -324,8 +342,12 @@ BEGIN
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
+                UNION ALL
+                SELECT id, customer_id, amount
+                FROM orders AS __mv_never
+                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
+            WHERE (__mv_j_0.id) IS NULL
         );
     INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
     SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
@@ -333,7 +355,31 @@ BEGIN
     LEFT JOIN orders AS o ON o.customer_id = c.id
     WHERE
         (
-            EXISTS (
+            (c.id) IN (
+                SELECT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL
+            )
+        )
+    GROUP BY c.id;
+    INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+    FROM customers AS c
+    LEFT JOIN orders AS o ON o.customer_id = c.id
+    WHERE
+        (
+            (c.id) IS NULL
+            AND EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
                 INNER JOIN (
@@ -341,8 +387,12 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE (c.id) IS (__mv_j_0.id)
+                WHERE (__mv_j_0.id) IS NULL
             )
         )
     GROUP BY c.id;
@@ -361,7 +411,25 @@ FOR EACH ROW
 BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
-        EXISTS (
+        __matview_store_customer_totals.customer_id IN (
+            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    OLD.id AS id,
+                    OLD.customer_id AS customer_id,
+                    OLD.amount AS amount
+                UNION ALL
+                SELECT id, customer_id, amount
+                FROM orders AS __mv_never
+                WHERE __mv_never.rowid = NULL
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NOT NULL
+        );
+    DELETE FROM __matview_store_customer_totals
+    WHERE
+        __matview_store_customer_totals.customer_id IS NULL
+        AND EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -369,8 +437,12 @@ BEGIN
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
+                UNION ALL
+                SELECT id, customer_id, amount
+                FROM orders AS __mv_never
+                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
+            WHERE (__mv_j_0.id) IS NULL
         );
     INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
     SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
@@ -378,7 +450,31 @@ BEGIN
     LEFT JOIN orders AS o ON o.customer_id = c.id
     WHERE
         (
-            EXISTS (
+            (c.id) IN (
+                SELECT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        OLD.id AS id,
+                        OLD.customer_id AS customer_id,
+                        OLD.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL
+            )
+        )
+    GROUP BY c.id;
+    INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+    FROM customers AS c
+    LEFT JOIN orders AS o ON o.customer_id = c.id
+    WHERE
+        (
+            (c.id) IS NULL
+            AND EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
                 INNER JOIN (
@@ -386,8 +482,12 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE (c.id) IS (__mv_j_0.id)
+                WHERE (__mv_j_0.id) IS NULL
             )
         )
     GROUP BY c.id;
@@ -424,7 +524,39 @@ WHEN
 BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
-        (
+        __matview_store_customer_totals.customer_id IN (
+            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    OLD.id AS id,
+                    OLD.customer_id AS customer_id,
+                    OLD.amount AS amount
+                UNION ALL
+                SELECT id, customer_id, amount
+                FROM orders AS __mv_never
+                WHERE __mv_never.rowid = NULL
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NOT NULL
+            UNION
+            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    NEW.id AS id,
+                    NEW.customer_id AS customer_id,
+                    NEW.amount AS amount
+                UNION ALL
+                SELECT id, customer_id, amount
+                FROM orders AS __mv_never
+                WHERE __mv_never.rowid = NULL
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NOT NULL
+        );
+    DELETE FROM __matview_store_customer_totals
+    WHERE
+        __matview_store_customer_totals.customer_id IS NULL
+        AND (
             EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
@@ -433,12 +565,14 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
+                WHERE (__mv_j_0.id) IS NULL
             )
-        )
-        OR (
-            EXISTS (
+            OR EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
                 INNER JOIN (
@@ -446,8 +580,12 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE __matview_store_customer_totals.customer_id IS (__mv_j_0.id)
+                WHERE (__mv_j_0.id) IS NULL
             )
         );
     INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
@@ -456,7 +594,45 @@ BEGIN
     LEFT JOIN orders AS o ON o.customer_id = c.id
     WHERE
         (
-            (
+            (c.id) IN (
+                SELECT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        OLD.id AS id,
+                        OLD.customer_id AS customer_id,
+                        OLD.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL
+                UNION
+                SELECT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                    UNION ALL
+                    SELECT id, customer_id, amount
+                    FROM orders AS __mv_never
+                    WHERE __mv_never.rowid = NULL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL
+            )
+        )
+    GROUP BY c.id;
+    INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+    FROM customers AS c
+    LEFT JOIN orders AS o ON o.customer_id = c.id
+    WHERE
+        (
+            (c.id) IS NULL
+            AND (
                 EXISTS (
                     SELECT 1
                     FROM customers AS __mv_j_0
@@ -465,12 +641,14 @@ BEGIN
                             OLD.id AS id,
                             OLD.customer_id AS customer_id,
                             OLD.amount AS amount
+                        UNION ALL
+                        SELECT id, customer_id, amount
+                        FROM orders AS __mv_never
+                        WHERE __mv_never.rowid = NULL
                     ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                    WHERE (c.id) IS (__mv_j_0.id)
+                    WHERE (__mv_j_0.id) IS NULL
                 )
-            )
-            OR (
-                EXISTS (
+                OR EXISTS (
                     SELECT 1
                     FROM customers AS __mv_j_0
                     INNER JOIN (
@@ -478,8 +656,12 @@ BEGIN
                             NEW.id AS id,
                             NEW.customer_id AS customer_id,
                             NEW.amount AS amount
+                        UNION ALL
+                        SELECT id, customer_id, amount
+                        FROM orders AS __mv_never
+                        WHERE __mv_never.rowid = NULL
                     ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                    WHERE (c.id) IS (__mv_j_0.id)
+                    WHERE (__mv_j_0.id) IS NULL
                 )
             )
         )
@@ -2563,18 +2745,29 @@ SET
     MESSAGE_TEXT
         = 'matview multi-source view maintenance requires REPEATABLE READ or SERIALIZABLE on MySQL'; END IF;
 
+DELETE __matview_store_customer_totals
+FROM __matview_store_customer_totals
+INNER JOIN (
+    SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+    FROM customers AS __mv_j_0
+    INNER JOIN (
+        SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
+        FROM DUAL
+    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+) AS __mv_keys ON __matview_store_customer_totals.customer_id = __mv_keys.__mv_k;
+
 DELETE FROM __matview_store_customer_totals
 WHERE
-    EXISTS (
+    __matview_store_customer_totals.customer_id IS NULL
+    AND EXISTS (
         SELECT 1
         FROM customers AS __mv_j_0
         INNER JOIN (
             SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
             FROM DUAL
         ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE
-            __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                IN SHARE MODE
+        WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
     );
 
 INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
@@ -2583,7 +2776,32 @@ FROM customers AS c
 LEFT JOIN orders AS o ON o.customer_id = c.id
 WHERE
     (
-        EXISTS (
+        (c.id) IN (
+            SELECT __mv_k
+            FROM (
+                SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                    FROM DUAL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+            ) AS __mv_keys LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
+
+INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE
+    (
+        (c.id) IS NULL
+        AND EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -2593,7 +2811,7 @@ WHERE
                     NEW.amount AS amount
                 FROM DUAL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE (c.id) <=> (__mv_j_0.id) LOCK IN SHARE MODE
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
         )
     )
 GROUP BY c.id LOCK IN SHARE MODE;
@@ -2641,18 +2859,29 @@ SET
     MESSAGE_TEXT
         = 'matview multi-source view maintenance requires REPEATABLE READ or SERIALIZABLE on MySQL'; END IF;
 
+DELETE __matview_store_customer_totals
+FROM __matview_store_customer_totals
+INNER JOIN (
+    SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+    FROM customers AS __mv_j_0
+    INNER JOIN (
+        SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
+        FROM DUAL
+    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+) AS __mv_keys ON __matview_store_customer_totals.customer_id = __mv_keys.__mv_k;
+
 DELETE FROM __matview_store_customer_totals
 WHERE
-    EXISTS (
+    __matview_store_customer_totals.customer_id IS NULL
+    AND EXISTS (
         SELECT 1
         FROM customers AS __mv_j_0
         INNER JOIN (
             SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
             FROM DUAL
         ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE
-            __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                IN SHARE MODE
+        WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
     );
 
 INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
@@ -2661,7 +2890,32 @@ FROM customers AS c
 LEFT JOIN orders AS o ON o.customer_id = c.id
 WHERE
     (
-        EXISTS (
+        (c.id) IN (
+            SELECT __mv_k
+            FROM (
+                SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        OLD.id AS id,
+                        OLD.customer_id AS customer_id,
+                        OLD.amount AS amount
+                    FROM DUAL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+            ) AS __mv_keys LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
+
+INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE
+    (
+        (c.id) IS NULL
+        AND EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -2671,7 +2925,7 @@ WHERE
                     OLD.amount AS amount
                 FROM DUAL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE (c.id) <=> (__mv_j_0.id) LOCK IN SHARE MODE
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
         )
     )
 GROUP BY c.id LOCK IN SHARE MODE;
@@ -2731,10 +2985,32 @@ IF (
             AND OLD.amount <=> NEW.amount
         )
     )
-) THEN
+) THEN DELETE __matview_store_customer_totals
+FROM __matview_store_customer_totals
+INNER JOIN (
+    (
+        SELECT (__mv_j_0.id) AS __mv_k
+        FROM customers AS __mv_j_0
+        INNER JOIN (
+            SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
+            FROM DUAL
+        ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+        WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+    ) UNION (
+        SELECT (__mv_j_0.id) AS __mv_k
+        FROM customers AS __mv_j_0
+        INNER JOIN (
+            SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
+            FROM DUAL
+        ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+        WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+    )
+) AS __mv_keys ON __matview_store_customer_totals.customer_id = __mv_keys.__mv_k;
+
 DELETE FROM __matview_store_customer_totals
 WHERE
-    (
+    __matview_store_customer_totals.customer_id IS NULL
+    AND (
         EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
@@ -2745,13 +3021,9 @@ WHERE
                     OLD.amount AS amount
                 FROM DUAL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE
-                __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                    IN SHARE MODE
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
         )
-    )
-    OR (
-        EXISTS (
+        OR EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -2761,9 +3033,7 @@ WHERE
                     NEW.amount AS amount
                 FROM DUAL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE
-                __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                    IN SHARE MODE
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
         )
     );
 
@@ -2773,7 +3043,45 @@ FROM customers AS c
 LEFT JOIN orders AS o ON o.customer_id = c.id
 WHERE
     (
-        (
+        (c.id) IN (
+            SELECT __mv_k
+            FROM (
+                (
+                    SELECT (__mv_j_0.id) AS __mv_k
+                    FROM customers AS __mv_j_0
+                    INNER JOIN (
+                        SELECT
+                            OLD.id AS id,
+                            OLD.customer_id AS customer_id,
+                            OLD.amount AS amount
+                        FROM DUAL
+                    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+                ) UNION (
+                    SELECT (__mv_j_0.id) AS __mv_k
+                    FROM customers AS __mv_j_0
+                    INNER JOIN (
+                        SELECT
+                            NEW.id AS id,
+                            NEW.customer_id AS customer_id,
+                            NEW.amount AS amount
+                        FROM DUAL
+                    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+                )
+            ) AS __mv_keys LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
+
+INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE
+    (
+        (c.id) IS NULL
+        AND (
             EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
@@ -2784,11 +3092,9 @@ WHERE
                         OLD.amount AS amount
                     FROM DUAL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE (c.id) <=> (__mv_j_0.id) LOCK IN SHARE MODE
+                WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
             )
-        )
-        OR (
-            EXISTS (
+            OR EXISTS (
                 SELECT 1
                 FROM customers AS __mv_j_0
                 INNER JOIN (
@@ -2798,7 +3104,7 @@ WHERE
                         NEW.amount AS amount
                     FROM DUAL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-                WHERE (c.id) <=> (__mv_j_0.id) LOCK IN SHARE MODE
+                WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
             )
         )
     )
@@ -3201,39 +3507,76 @@ END IF;
 IF NOT (
     COALESCE(@__matview_skip_triggers, 0) <> 0
     AND IS_USED_LOCK(CONCAT('__matview_bypass:', CONNECTION_ID())) <=> CONNECTION_ID()
-) THEN
+) THEN DELETE __matview_store_customer_totals
+FROM __matview_store_customer_totals
+INNER JOIN (
+    SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+    FROM customers AS __mv_j_0
+    INNER JOIN (
+        SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
+        FROM DUAL
+    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+) AS __mv_keys ON __matview_store_customer_totals.customer_id = __mv_keys.__mv_k;
+
 DELETE FROM __matview_store_customer_totals
 WHERE
-    EXISTS (
+    __matview_store_customer_totals.customer_id IS NULL
+    AND EXISTS (
         SELECT 1
         FROM customers AS __mv_j_0
         INNER JOIN (
             SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
             FROM DUAL
         ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE
-            __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                IN SHARE MODE
+        WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
     );
 
 INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
-SELECT __mv_src.customer_id, __mv_src.order_count, __mv_src.total
-FROM (
-    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
-    FROM customers AS c
-    LEFT JOIN orders AS o ON o.customer_id = c.id
-    GROUP BY c.id LOCK IN SHARE MODE
-) AS __mv_src
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
 WHERE
-    EXISTS (
-        SELECT 1
-        FROM customers AS __mv_j_0
-        INNER JOIN (
-            SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
-            FROM DUAL
-        ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE __mv_src.customer_id <=> (__mv_j_0.id) LOCK IN SHARE MODE
-    );
+    (
+        (c.id) IN (
+            SELECT __mv_k
+            FROM (
+                SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                    FROM DUAL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+            ) AS __mv_keys LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
+
+INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE
+    (
+        (c.id) IS NULL
+        AND EXISTS (
+            SELECT 1
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    NEW.id AS id,
+                    NEW.customer_id AS customer_id,
+                    NEW.amount AS amount
+                FROM DUAL
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
 
 END IF;
 
@@ -3284,39 +3627,76 @@ END IF;
 IF NOT (
     COALESCE(@__matview_skip_triggers, 0) <> 0
     AND IS_USED_LOCK(CONCAT('__matview_bypass:', CONNECTION_ID())) <=> CONNECTION_ID()
-) THEN
+) THEN DELETE __matview_store_customer_totals
+FROM __matview_store_customer_totals
+INNER JOIN (
+    SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+    FROM customers AS __mv_j_0
+    INNER JOIN (
+        SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
+        FROM DUAL
+    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+) AS __mv_keys ON __matview_store_customer_totals.customer_id = __mv_keys.__mv_k;
+
 DELETE FROM __matview_store_customer_totals
 WHERE
-    EXISTS (
+    __matview_store_customer_totals.customer_id IS NULL
+    AND EXISTS (
         SELECT 1
         FROM customers AS __mv_j_0
         INNER JOIN (
             SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
             FROM DUAL
         ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE
-            __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                IN SHARE MODE
+        WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
     );
 
 INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
-SELECT __mv_src.customer_id, __mv_src.order_count, __mv_src.total
-FROM (
-    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
-    FROM customers AS c
-    LEFT JOIN orders AS o ON o.customer_id = c.id
-    GROUP BY c.id LOCK IN SHARE MODE
-) AS __mv_src
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
 WHERE
-    EXISTS (
-        SELECT 1
-        FROM customers AS __mv_j_0
-        INNER JOIN (
-            SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
-            FROM DUAL
-        ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-        WHERE __mv_src.customer_id <=> (__mv_j_0.id) LOCK IN SHARE MODE
-    );
+    (
+        (c.id) IN (
+            SELECT __mv_k
+            FROM (
+                SELECT DISTINCT (__mv_j_0.id) AS __mv_k
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        OLD.id AS id,
+                        OLD.customer_id AS customer_id,
+                        OLD.amount AS amount
+                    FROM DUAL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+            ) AS __mv_keys LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
+
+INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE
+    (
+        (c.id) IS NULL
+        AND EXISTS (
+            SELECT 1
+            FROM customers AS __mv_j_0
+            INNER JOIN (
+                SELECT
+                    OLD.id AS id,
+                    OLD.customer_id AS customer_id,
+                    OLD.amount AS amount
+                FROM DUAL
+            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
+        )
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
 
 END IF;
 
@@ -3406,10 +3786,32 @@ IF NOT (
         )
     FROM orders AS __mv_cur
     WHERE __mv_cur.id = OLD.id LOCK IN SHARE MODE
-) = 0 THEN
+) = 0 THEN DELETE __matview_store_customer_totals
+FROM __matview_store_customer_totals
+INNER JOIN (
+    (
+        SELECT (__mv_j_0.id) AS __mv_k
+        FROM customers AS __mv_j_0
+        INNER JOIN (
+            SELECT OLD.id AS id, OLD.customer_id AS customer_id, OLD.amount AS amount
+            FROM DUAL
+        ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+        WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+    ) UNION (
+        SELECT (__mv_j_0.id) AS __mv_k
+        FROM customers AS __mv_j_0
+        INNER JOIN (
+            SELECT NEW.id AS id, NEW.customer_id AS customer_id, NEW.amount AS amount
+            FROM DUAL
+        ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+        WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+    )
+) AS __mv_keys ON __matview_store_customer_totals.customer_id = __mv_keys.__mv_k;
+
 DELETE FROM __matview_store_customer_totals
 WHERE
-    (
+    __matview_store_customer_totals.customer_id IS NULL
+    AND (
         EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
@@ -3420,13 +3822,9 @@ WHERE
                     OLD.amount AS amount
                 FROM DUAL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE
-                __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                    IN SHARE MODE
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
         )
-    )
-    OR (
-        EXISTS (
+        OR EXISTS (
             SELECT 1
             FROM customers AS __mv_j_0
             INNER JOIN (
@@ -3436,49 +3834,82 @@ WHERE
                     NEW.amount AS amount
                 FROM DUAL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE
-                __matview_store_customer_totals.customer_id <=> (__mv_j_0.id) LOCK
-                    IN SHARE MODE
+            WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
         )
     );
 
 INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
-SELECT __mv_src.customer_id, __mv_src.order_count, __mv_src.total
-FROM (
-    SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
-    FROM customers AS c
-    LEFT JOIN orders AS o ON o.customer_id = c.id
-    GROUP BY c.id LOCK IN SHARE MODE
-) AS __mv_src
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
 WHERE
     (
-        EXISTS (
-            SELECT 1
-            FROM customers AS __mv_j_0
-            INNER JOIN (
-                SELECT
-                    OLD.id AS id,
-                    OLD.customer_id AS customer_id,
-                    OLD.amount AS amount
-                FROM DUAL
-            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE __mv_src.customer_id <=> (__mv_j_0.id) LOCK IN SHARE MODE
+        (c.id) IN (
+            SELECT __mv_k
+            FROM (
+                (
+                    SELECT (__mv_j_0.id) AS __mv_k
+                    FROM customers AS __mv_j_0
+                    INNER JOIN (
+                        SELECT
+                            OLD.id AS id,
+                            OLD.customer_id AS customer_id,
+                            OLD.amount AS amount
+                        FROM DUAL
+                    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+                ) UNION (
+                    SELECT (__mv_j_0.id) AS __mv_k
+                    FROM customers AS __mv_j_0
+                    INNER JOIN (
+                        SELECT
+                            NEW.id AS id,
+                            NEW.customer_id AS customer_id,
+                            NEW.amount AS amount
+                        FROM DUAL
+                    ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                    WHERE (__mv_j_0.id) IS NOT NULL LOCK IN SHARE MODE
+                )
+            ) AS __mv_keys LOCK IN SHARE MODE
         )
     )
-    OR (
-        EXISTS (
-            SELECT 1
-            FROM customers AS __mv_j_0
-            INNER JOIN (
-                SELECT
-                    NEW.id AS id,
-                    NEW.customer_id AS customer_id,
-                    NEW.amount AS amount
-                FROM DUAL
-            ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
-            WHERE __mv_src.customer_id <=> (__mv_j_0.id) LOCK IN SHARE MODE
+GROUP BY c.id LOCK IN SHARE MODE;
+
+INSERT INTO __matview_store_customer_totals (customer_id, order_count, total)
+SELECT c.id AS customer_id, COUNT(o.id) AS order_count, SUM(o.amount) AS total
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE
+    (
+        (c.id) IS NULL
+        AND (
+            EXISTS (
+                SELECT 1
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        OLD.id AS id,
+                        OLD.customer_id AS customer_id,
+                        OLD.amount AS amount
+                    FROM DUAL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM customers AS __mv_j_0
+                INNER JOIN (
+                    SELECT
+                        NEW.id AS id,
+                        NEW.customer_id AS customer_id,
+                        NEW.amount AS amount
+                    FROM DUAL
+                ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
+                WHERE (__mv_j_0.id) IS NULL LOCK IN SHARE MODE
+            )
         )
-    );
+    )
+GROUP BY c.id LOCK IN SHARE MODE;
 
 END IF;
 

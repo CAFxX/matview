@@ -82,8 +82,10 @@ CREATE TABLE __matview_store_account_totals (
     payments BIGINT NOT NULL DEFAULT 0,
     total BLOB,
     __mv_cnt_total_1 BIGINT NOT NULL DEFAULT 0,
+    __mv_sumpos_total_2 BIGINT NOT NULL DEFAULT 0,
+    __mv_sumneg_total_3 BIGINT NOT NULL DEFAULT 0,
     __mv_fold_dirty BIGINT NOT NULL DEFAULT 0,
-    __mv_sumraise_total_2 BIGINT NOT NULL DEFAULT 0,
+    __mv_sumraise_total_4 BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (account)
 ) WITHOUT ROWID;
 ```
@@ -112,10 +114,10 @@ SELECT
     payments,
     (
         CASE
-            WHEN __matview_store_account_totals.__mv_sumraise_total_2 <> 0
+            WHEN __matview_store_account_totals.__mv_sumraise_total_4 <> 0
             THEN ABS(
                 -9223372036854775807 - 1 + 0
-                    * __matview_store_account_totals.__mv_sumraise_total_2
+                    * __matview_store_account_totals.__mv_sumraise_total_4
             )
             ELSE __matview_store_account_totals.total
         END
@@ -218,13 +220,34 @@ BEGIN
         account,
         payments,
         total,
-        __mv_cnt_total_1
+        __mv_cnt_total_1,
+        __mv_sumpos_total_2,
+        __mv_sumneg_total_3
     )
     VALUES (
         NEW.account,
         1,
         (NEW.amount),
-        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END)
+        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (NEW.amount)
+                ELSE 0
+            END
+        ),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807 THEN -(NEW.amount)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE 0
+            END
+        )
     )
     ON CONFLICT (account) DO UPDATE SET
         payments = __matview_store_account_totals.payments + 1,
@@ -252,6 +275,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (NEW.amount) <= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    < 9223372036854775807 - (NEW.amount)
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR (NEW.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    < 9223372036854775807 + (NEW.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -260,7 +304,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -276,6 +320,39 @@ BEGIN
         ),
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 + (
             CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 + (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 - (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -299,6 +376,27 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (NEW.amount) <= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR (NEW.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -307,14 +405,14 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
         END;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -349,8 +447,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -484,6 +596,116 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
             )
         ),
         __mv_fold_dirty = 0
@@ -538,6 +760,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (OLD.amount) <= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    >= (OLD.amount)
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR (OLD.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= -(OLD.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -546,7 +789,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -567,6 +810,45 @@ BEGIN
         payments = __matview_store_account_totals.payments - 1,
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 - (
             CASE WHEN (OLD.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 - (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) < 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (OLD.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 + (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -599,6 +881,29 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (OLD.amount) <= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR (OLD.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -607,7 +912,7 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
@@ -619,7 +924,7 @@ BEGIN
         AND __matview_store_account_totals.payments <= 0;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -654,8 +959,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -789,6 +1108,116 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
             )
         ),
         __mv_fold_dirty = 0
@@ -870,6 +1299,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (OLD.amount) <= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    >= (OLD.amount)
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR (OLD.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= -(OLD.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -878,7 +1328,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -899,6 +1349,45 @@ BEGIN
         payments = __matview_store_account_totals.payments - 1,
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 - (
             CASE WHEN (OLD.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 - (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) < 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (OLD.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 + (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -931,6 +1420,29 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (OLD.amount) <= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR (OLD.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -939,7 +1451,7 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
@@ -949,13 +1461,34 @@ BEGIN
         account,
         payments,
         total,
-        __mv_cnt_total_1
+        __mv_cnt_total_1,
+        __mv_sumpos_total_2,
+        __mv_sumneg_total_3
     )
     VALUES (
         NEW.account,
         1,
         (NEW.amount),
-        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END)
+        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (NEW.amount)
+                ELSE 0
+            END
+        ),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807 THEN -(NEW.amount)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE 0
+            END
+        )
     )
     ON CONFLICT (account) DO UPDATE SET
         payments = __matview_store_account_totals.payments + 1,
@@ -983,6 +1516,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (NEW.amount) <= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    < 9223372036854775807 - (NEW.amount)
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR (NEW.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    < 9223372036854775807 + (NEW.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -991,7 +1545,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -1007,6 +1561,39 @@ BEGIN
         ),
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 + (
             CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 + (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 - (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -1030,6 +1617,27 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (NEW.amount) <= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR (NEW.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -1038,14 +1646,14 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
         END;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -1080,8 +1688,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -1217,6 +1839,116 @@ BEGIN
                     ) AS __mv_r
             )
         ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
+        ),
         __mv_fold_dirty = 0
     WHERE
         (__matview_store_account_totals.account = NEW.account)
@@ -1227,7 +1959,7 @@ BEGIN
         AND __matview_store_account_totals.payments <= 0;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -1262,8 +1994,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -1397,6 +2143,116 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
             )
         ),
         __mv_fold_dirty = 0
@@ -1489,7 +2345,74 @@ BEGIN
                             END
                         )
                     ) IN ('integer', 'null')
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND (
+                        __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND (
+                            ((OLD.amount) > 0 OR (NEW.amount) > 0) IS NOT 1
+                            OR (
+                                __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                    CASE
+                                        WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumpos_total_2
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) > 0 THEN (NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        )
+                    )
+                    AND (
+                        __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            ((OLD.amount) < 0 OR (NEW.amount) < 0) IS NOT 1
+                            OR (
+                                (
+                                    (OLD.amount) IS NULL
+                                    OR (OLD.amount) > -9223372036854775807
+                                )
+                                AND (
+                                    (NEW.amount) IS NULL
+                                    OR (NEW.amount) > -9223372036854775807
+                                )
+                                AND __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= (
+                                        CASE
+                                            WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                            ELSE 0
+                                        END
+                                    )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumneg_total_3
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) < 0 THEN -(NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        )
+                    )
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -1515,6 +2438,99 @@ BEGIN
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 - (
             CASE WHEN (OLD.amount) IS NOT NULL THEN 1 ELSE 0 END
         ) + (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN ((OLD.amount) > 0 OR (NEW.amount) > 0)
+                THEN (
+                    CASE
+                        WHEN typeof(OLD.amount) IN ('integer', 'null')
+                            AND typeof(NEW.amount) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND (
+                                __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                    CASE
+                                        WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumpos_total_2
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) > 0 THEN (NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        THEN (
+                            __matview_store_account_totals.__mv_sumpos_total_2 - (
+                                CASE WHEN (OLD.amount) > 0 THEN (OLD.amount) ELSE 0 END
+                            )
+                        ) + (CASE WHEN (NEW.amount) > 0 THEN (NEW.amount) ELSE 0 END)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN ((OLD.amount) < 0 OR (NEW.amount) < 0)
+                THEN (
+                    CASE
+                        WHEN typeof(OLD.amount) IN ('integer', 'null')
+                            AND typeof(NEW.amount) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (
+                                    (OLD.amount) IS NULL
+                                    OR (OLD.amount) > -9223372036854775807
+                                )
+                                AND (
+                                    (NEW.amount) IS NULL
+                                    OR (NEW.amount) > -9223372036854775807
+                                )
+                                AND __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= (
+                                        CASE
+                                            WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                            ELSE 0
+                                        END
+                                    )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumneg_total_3
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) < 0 THEN -(NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        THEN (
+                            __matview_store_account_totals.__mv_sumneg_total_3 - (
+                                CASE WHEN (OLD.amount) < 0 THEN -(OLD.amount) ELSE 0 END
+                            )
+                        ) + (CASE WHEN (NEW.amount) < 0 THEN -(NEW.amount) ELSE 0 END)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
+        ),
         __mv_fold_dirty = CASE
             WHEN (
                 typeof(OLD.amount) IN ('integer', 'null')
@@ -1554,7 +2570,59 @@ BEGIN
                         END
                     )
                 ) IN ('integer', 'null')
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND (
+                    __matview_store_account_totals.__mv_sumpos_total_2
+                        < 9223372036854775807
+                    AND (
+                        ((OLD.amount) > 0 OR (NEW.amount) > 0) IS NOT 1
+                        OR (
+                            __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                CASE WHEN (OLD.amount) > 0 THEN (OLD.amount) ELSE 0 END
+                            )
+                            AND (
+                                __matview_store_account_totals.__mv_sumpos_total_2 - (
+                                    CASE
+                                        WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            ) < 9223372036854775807 - (
+                                CASE WHEN (NEW.amount) > 0 THEN (NEW.amount) ELSE 0 END
+                            )
+                        )
+                    )
+                )
+                AND (
+                    __matview_store_account_totals.__mv_sumneg_total_3
+                        < 9223372036854775807
+                    AND (
+                        ((OLD.amount) < 0 OR (NEW.amount) < 0) IS NOT 1
+                        OR (
+                            (
+                                (OLD.amount) IS NULL
+                                OR (OLD.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (NEW.amount) IS NULL
+                                OR (NEW.amount) > -9223372036854775807
+                            )
+                            AND __matview_store_account_totals.__mv_sumneg_total_3 >= (
+                                CASE WHEN (OLD.amount) < 0 THEN -(OLD.amount) ELSE 0 END
+                            )
+                            AND (
+                                __matview_store_account_totals.__mv_sumneg_total_3 - (
+                                    CASE
+                                        WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            ) < 9223372036854775807 - (
+                                CASE WHEN (NEW.amount) < 0 THEN -(NEW.amount) ELSE 0 END
+                            )
+                        )
+                    )
+                )
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
@@ -1562,7 +2630,7 @@ BEGIN
     WHERE __matview_store_account_totals.account = NEW.account;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -1597,8 +2665,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -1734,6 +2816,116 @@ BEGIN
                     ) AS __mv_r
             )
         ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
+        ),
         __mv_fold_dirty = 0
     WHERE
         (__matview_store_account_totals.account = NEW.account)
@@ -1778,8 +2970,10 @@ INSERT INTO __matview_store_account_totals (
     payments,
     total,
     __mv_cnt_total_1,
+    __mv_sumpos_total_2,
+    __mv_sumneg_total_3,
     __mv_fold_dirty,
-    __mv_sumraise_total_2
+    __mv_sumraise_total_4
 )
 SELECT
     __mv_res.account,
@@ -1796,6 +2990,8 @@ SELECT
         END
     ),
     __mv_res.__mv_cnt_total_1,
+    __mv_res.__mv_sumpos_total_2,
+    __mv_res.__mv_sumneg_total_3,
     0,
     (__mv_res.__mv_r0 IS X'00')
 FROM (
@@ -1910,7 +3106,20 @@ FROM (
                     WHEN 0
                     THEN (
                         CASE
-                            WHEN TOTAL(ABS(1.0 * (amount))) >= 4611686018427387904.0
+                            WHEN (
+                                TOTAL(
+                                    CASE
+                                        WHEN (amount) > 0 THEN 1.0 * (amount)
+                                        ELSE 0.0
+                                    END
+                                ) >= 4611686018427387904.0
+                                OR TOTAL(
+                                    CASE
+                                        WHEN (amount) < 0 THEN -1.0 * (amount)
+                                        ELSE 0.0
+                                    END
+                                ) >= 4611686018427387904.0
+                            )
                             THEN X'01'
                             ELSE (
                                 (
@@ -1928,6 +3137,196 @@ FROM (
             COUNT(amount) AS __mv_cnt_total_1,
             (
                 CASE
+                    WHEN COALESCE(
+                            MAX(
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) >= 9223372036854775807
+                                    THEN 1
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) = 1
+                        OR (
+                            COALESCE(
+                                SUM(
+                                    (
+                                        CASE
+                                            WHEN typeof((amount)) = 'integer'
+                                                AND (amount) > 0
+                                                AND (amount) < 9223372036854775807
+                                            THEN (amount)
+                                            ELSE 0
+                                        END
+                                    ) >> 32
+                                ),
+                                0
+                            ) + (
+                                COALESCE(
+                                    SUM(
+                                        (
+                                            CASE
+                                                WHEN typeof((amount)) = 'integer'
+                                                    AND (amount) > 0
+                                                    AND (amount) < 9223372036854775807
+                                                THEN (amount)
+                                                ELSE 0
+                                            END
+                                        ) & 4294967295
+                                    ),
+                                    0
+                                ) >> 32
+                            )
+                        ) >= 2147483647
+                    THEN 9223372036854775807
+                    ELSE (
+                        (
+                            COALESCE(
+                                SUM(
+                                    (
+                                        CASE
+                                            WHEN typeof((amount)) = 'integer'
+                                                AND (amount) > 0
+                                                AND (amount) < 9223372036854775807
+                                            THEN (amount)
+                                            ELSE 0
+                                        END
+                                    ) >> 32
+                                ),
+                                0
+                            ) + (
+                                COALESCE(
+                                    SUM(
+                                        (
+                                            CASE
+                                                WHEN typeof((amount)) = 'integer'
+                                                    AND (amount) > 0
+                                                    AND (amount) < 9223372036854775807
+                                                THEN (amount)
+                                                ELSE 0
+                                            END
+                                        ) & 4294967295
+                                    ),
+                                    0
+                                ) >> 32
+                            )
+                        ) * 4294967296 + (
+                            COALESCE(
+                                SUM(
+                                    (
+                                        CASE
+                                            WHEN typeof((amount)) = 'integer'
+                                                AND (amount) > 0
+                                                AND (amount) < 9223372036854775807
+                                            THEN (amount)
+                                            ELSE 0
+                                        END
+                                    ) & 4294967295
+                                ),
+                                0
+                            ) & 4294967295
+                        )
+                    )
+                END
+            ) AS __mv_sumpos_total_2,
+            (
+                CASE
+                    WHEN COALESCE(
+                            MAX(
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) <= -9223372036854775807
+                                    THEN 1
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) = 1
+                        OR (
+                            COALESCE(
+                                SUM(
+                                    (
+                                        CASE
+                                            WHEN typeof((amount)) = 'integer'
+                                                AND (amount) < 0
+                                                AND (amount) > -9223372036854775807
+                                            THEN -(amount)
+                                            ELSE 0
+                                        END
+                                    ) >> 32
+                                ),
+                                0
+                            ) + (
+                                COALESCE(
+                                    SUM(
+                                        (
+                                            CASE
+                                                WHEN typeof((amount)) = 'integer'
+                                                    AND (amount) < 0
+                                                    AND (amount) > -9223372036854775807
+                                                THEN -(amount)
+                                                ELSE 0
+                                            END
+                                        ) & 4294967295
+                                    ),
+                                    0
+                                ) >> 32
+                            )
+                        ) >= 2147483647
+                    THEN 9223372036854775807
+                    ELSE (
+                        (
+                            COALESCE(
+                                SUM(
+                                    (
+                                        CASE
+                                            WHEN typeof((amount)) = 'integer'
+                                                AND (amount) < 0
+                                                AND (amount) > -9223372036854775807
+                                            THEN -(amount)
+                                            ELSE 0
+                                        END
+                                    ) >> 32
+                                ),
+                                0
+                            ) + (
+                                COALESCE(
+                                    SUM(
+                                        (
+                                            CASE
+                                                WHEN typeof((amount)) = 'integer'
+                                                    AND (amount) < 0
+                                                    AND (amount) > -9223372036854775807
+                                                THEN -(amount)
+                                                ELSE 0
+                                            END
+                                        ) & 4294967295
+                                    ),
+                                    0
+                                ) >> 32
+                            )
+                        ) * 4294967296 + (
+                            COALESCE(
+                                SUM(
+                                    (
+                                        CASE
+                                            WHEN typeof((amount)) = 'integer'
+                                                AND (amount) < 0
+                                                AND (amount) > -9223372036854775807
+                                            THEN -(amount)
+                                            ELSE 0
+                                        END
+                                    ) & 4294967295
+                                ),
+                                0
+                            ) & 4294967295
+                        )
+                    )
+                END
+            ) AS __mv_sumneg_total_3,
+            (
+                CASE
                     WHEN (
                             (
                                 CASE MAX(
@@ -1943,8 +3342,22 @@ FROM (
                                     WHEN 0
                                     THEN (
                                         CASE
-                                            WHEN TOTAL(ABS(1.0 * (amount)))
-                                                    >= 4611686018427387904.0
+                                            WHEN (
+                                                TOTAL(
+                                                    CASE
+                                                        WHEN (amount) > 0
+                                                        THEN 1.0 * (amount)
+                                                        ELSE 0.0
+                                                    END
+                                                ) >= 4611686018427387904.0
+                                                OR TOTAL(
+                                                    CASE
+                                                        WHEN (amount) < 0
+                                                        THEN -1.0 * (amount)
+                                                        ELSE 0.0
+                                                    END
+                                                ) >= 4611686018427387904.0
+                                            )
                                             THEN X'01'
                                             ELSE (
                                                 (
@@ -1966,7 +3379,7 @@ FROM (
                     ELSE 0
                 END
             ) AS __mv_fold_dirty,
-            0 AS __mv_sumraise_total_2
+            0 AS __mv_sumraise_total_4
         FROM payments
         GROUP BY account
     ) AS __mv_init
@@ -2008,13 +3421,34 @@ BEGIN
         account,
         payments,
         total,
-        __mv_cnt_total_1
+        __mv_cnt_total_1,
+        __mv_sumpos_total_2,
+        __mv_sumneg_total_3
     )
     VALUES (
         NEW.account,
         1,
         (NEW.amount),
-        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END)
+        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (NEW.amount)
+                ELSE 0
+            END
+        ),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807 THEN -(NEW.amount)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE 0
+            END
+        )
     )
     ON CONFLICT (account) DO UPDATE SET
         payments = __matview_store_account_totals.payments + 1,
@@ -2042,6 +3476,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (NEW.amount) <= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    < 9223372036854775807 - (NEW.amount)
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR (NEW.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    < 9223372036854775807 + (NEW.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -2050,7 +3505,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -2066,6 +3521,39 @@ BEGIN
         ),
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 + (
             CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 + (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 - (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -2089,6 +3577,27 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (NEW.amount) <= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR (NEW.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -2097,14 +3606,14 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
         END;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -2153,8 +3662,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -2317,6 +3840,131 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
+                                )
+                            )
+                    )
             )
         ),
         __mv_fold_dirty = 0
@@ -2383,6 +4031,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (OLD.amount) <= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    >= (OLD.amount)
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR (OLD.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= -(OLD.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -2391,7 +4060,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -2412,6 +4081,45 @@ BEGIN
         payments = __matview_store_account_totals.payments - 1,
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 - (
             CASE WHEN (OLD.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 - (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) < 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (OLD.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 + (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -2444,6 +4152,29 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (OLD.amount) <= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR (OLD.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -2452,7 +4183,7 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
@@ -2464,7 +4195,7 @@ BEGIN
         AND __matview_store_account_totals.payments <= 0;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -2513,8 +4244,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -2677,6 +4422,131 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
+                                )
+                            )
+                    )
             )
         ),
         __mv_fold_dirty = 0
@@ -2759,6 +4629,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (OLD.amount) <= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    >= (OLD.amount)
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR (OLD.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (OLD.amount) >= 0
+                                OR (OLD.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= -(OLD.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -2767,7 +4658,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -2788,6 +4679,45 @@ BEGIN
         payments = __matview_store_account_totals.payments - 1,
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 - (
             CASE WHEN (OLD.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 - (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(OLD.amount) = 'integer' AND (OLD.amount) < 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (OLD.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 + (
+                            OLD.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -2820,6 +4750,29 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (OLD.amount) <= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                OLD.amount
+                            )
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR (OLD.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (OLD.amount) >= 0
+                            OR (OLD.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3 >= -(
+                                OLD.amount
+                            )
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -2828,7 +4781,7 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
@@ -2852,13 +4805,34 @@ BEGIN
         account,
         payments,
         total,
-        __mv_cnt_total_1
+        __mv_cnt_total_1,
+        __mv_sumpos_total_2,
+        __mv_sumneg_total_3
     )
     SELECT
         NEW.account,
         1,
         (NEW.amount),
-        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END)
+        (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (NEW.amount)
+                ELSE 0
+            END
+        ),
+        (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807 THEN -(NEW.amount)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE 0
+            END
+        )
     WHERE
         (
             NOT EXISTS (
@@ -2899,6 +4873,27 @@ BEGIN
                                     END
                                 )
                             ) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (NEW.amount) <= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumpos_total_2
+                                    < 9223372036854775807 - (NEW.amount)
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR (NEW.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (NEW.amount) >= 0
+                                OR (NEW.amount) IS NULL
+                                OR __matview_store_account_totals.__mv_sumneg_total_3
+                                    < 9223372036854775807 + (NEW.amount)
+                            )
                         )
                         OR (
                             typeof(__matview_store_account_totals.total) = 'real'
@@ -2907,7 +4902,7 @@ BEGIN
                             ) < 4503599627370496.0
                         )
                     )
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -2923,6 +4918,39 @@ BEGIN
         ),
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 + (
             CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END
+        ),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) > 0
+                THEN (
+                    CASE
+                        WHEN __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumpos_total_2 + (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN typeof(NEW.amount) = 'integer' AND (NEW.amount) < 0
+                THEN (
+                    CASE
+                        WHEN (NEW.amount) > -9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        THEN __matview_store_account_totals.__mv_sumneg_total_3 - (
+                            NEW.amount
+                        )
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
         ),
         __mv_fold_dirty = CASE
             WHEN (
@@ -2946,6 +4974,27 @@ BEGIN
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            (NEW.amount) <= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - (NEW.amount)
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR (NEW.amount) > -9223372036854775807
+                        )
+                        AND (
+                            (NEW.amount) >= 0
+                            OR (NEW.amount) IS NULL
+                            OR __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 + (NEW.amount)
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -2954,14 +5003,14 @@ BEGIN
                         ) < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
         END;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -3010,8 +5059,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -3174,6 +5237,131 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
+                                )
+                            )
+                    )
             )
         ),
         __mv_fold_dirty = 0
@@ -3212,7 +5400,7 @@ BEGIN
         AND __matview_store_account_totals.payments <= 0;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -3261,8 +5449,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -3425,6 +5627,131 @@ BEGIN
                             )
                         )
                     ) AS __mv_r
+            )
+        ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
+                                )
+                            )
+                    )
             )
         ),
         __mv_fold_dirty = 0
@@ -3544,7 +5871,74 @@ BEGIN
                             END
                         )
                     ) IN ('integer', 'null')
-                    AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                    AND (
+                        __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND (
+                            ((OLD.amount) > 0 OR (NEW.amount) > 0) IS NOT 1
+                            OR (
+                                __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                    CASE
+                                        WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumpos_total_2
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) > 0 THEN (NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        )
+                    )
+                    AND (
+                        __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND (
+                            ((OLD.amount) < 0 OR (NEW.amount) < 0) IS NOT 1
+                            OR (
+                                (
+                                    (OLD.amount) IS NULL
+                                    OR (OLD.amount) > -9223372036854775807
+                                )
+                                AND (
+                                    (NEW.amount) IS NULL
+                                    OR (NEW.amount) > -9223372036854775807
+                                )
+                                AND __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= (
+                                        CASE
+                                            WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                            ELSE 0
+                                        END
+                                    )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumneg_total_3
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) < 0 THEN -(NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        )
+                    )
+                    AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
                 )
                 THEN (
                     CASE
@@ -3570,6 +5964,99 @@ BEGIN
         __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1 - (
             CASE WHEN (OLD.amount) IS NOT NULL THEN 1 ELSE 0 END
         ) + (CASE WHEN (NEW.amount) IS NOT NULL THEN 1 ELSE 0 END),
+        __mv_sumpos_total_2 = (
+            CASE
+                WHEN ((OLD.amount) > 0 OR (NEW.amount) > 0)
+                THEN (
+                    CASE
+                        WHEN typeof(OLD.amount) IN ('integer', 'null')
+                            AND typeof(NEW.amount) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND (
+                                __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                    CASE
+                                        WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumpos_total_2
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) > 0 THEN (NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        THEN (
+                            __matview_store_account_totals.__mv_sumpos_total_2 - (
+                                CASE WHEN (OLD.amount) > 0 THEN (OLD.amount) ELSE 0 END
+                            )
+                        ) + (CASE WHEN (NEW.amount) > 0 THEN (NEW.amount) ELSE 0 END)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumpos_total_2
+            END
+        ),
+        __mv_sumneg_total_3 = (
+            CASE
+                WHEN ((OLD.amount) < 0 OR (NEW.amount) < 0)
+                THEN (
+                    CASE
+                        WHEN typeof(OLD.amount) IN ('integer', 'null')
+                            AND typeof(NEW.amount) IN ('integer', 'null')
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND (
+                                (
+                                    (OLD.amount) IS NULL
+                                    OR (OLD.amount) > -9223372036854775807
+                                )
+                                AND (
+                                    (NEW.amount) IS NULL
+                                    OR (NEW.amount) > -9223372036854775807
+                                )
+                                AND __matview_store_account_totals.__mv_sumneg_total_3
+                                    >= (
+                                        CASE
+                                            WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                            ELSE 0
+                                        END
+                                    )
+                                AND (
+                                    __matview_store_account_totals.__mv_sumneg_total_3
+                                        - (
+                                            CASE
+                                                WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                                ELSE 0
+                                            END
+                                        )
+                                ) < 9223372036854775807 - (
+                                    CASE
+                                        WHEN (NEW.amount) < 0 THEN -(NEW.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            )
+                        THEN (
+                            __matview_store_account_totals.__mv_sumneg_total_3 - (
+                                CASE WHEN (OLD.amount) < 0 THEN -(OLD.amount) ELSE 0 END
+                            )
+                        ) + (CASE WHEN (NEW.amount) < 0 THEN -(NEW.amount) ELSE 0 END)
+                        ELSE 9223372036854775807
+                    END
+                )
+                ELSE __matview_store_account_totals.__mv_sumneg_total_3
+            END
+        ),
         __mv_fold_dirty = CASE
             WHEN (
                 typeof(OLD.amount) IN ('integer', 'null')
@@ -3609,7 +6096,59 @@ BEGIN
                         END
                     )
                 ) IN ('integer', 'null')
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND (
+                    __matview_store_account_totals.__mv_sumpos_total_2
+                        < 9223372036854775807
+                    AND (
+                        ((OLD.amount) > 0 OR (NEW.amount) > 0) IS NOT 1
+                        OR (
+                            __matview_store_account_totals.__mv_sumpos_total_2 >= (
+                                CASE WHEN (OLD.amount) > 0 THEN (OLD.amount) ELSE 0 END
+                            )
+                            AND (
+                                __matview_store_account_totals.__mv_sumpos_total_2 - (
+                                    CASE
+                                        WHEN (OLD.amount) > 0 THEN (OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            ) < 9223372036854775807 - (
+                                CASE WHEN (NEW.amount) > 0 THEN (NEW.amount) ELSE 0 END
+                            )
+                        )
+                    )
+                )
+                AND (
+                    __matview_store_account_totals.__mv_sumneg_total_3
+                        < 9223372036854775807
+                    AND (
+                        ((OLD.amount) < 0 OR (NEW.amount) < 0) IS NOT 1
+                        OR (
+                            (
+                                (OLD.amount) IS NULL
+                                OR (OLD.amount) > -9223372036854775807
+                            )
+                            AND (
+                                (NEW.amount) IS NULL
+                                OR (NEW.amount) > -9223372036854775807
+                            )
+                            AND __matview_store_account_totals.__mv_sumneg_total_3 >= (
+                                CASE WHEN (OLD.amount) < 0 THEN -(OLD.amount) ELSE 0 END
+                            )
+                            AND (
+                                __matview_store_account_totals.__mv_sumneg_total_3 - (
+                                    CASE
+                                        WHEN (OLD.amount) < 0 THEN -(OLD.amount)
+                                        ELSE 0
+                                    END
+                                )
+                            ) < 9223372036854775807 - (
+                                CASE WHEN (NEW.amount) < 0 THEN -(NEW.amount) ELSE 0 END
+                            )
+                        )
+                    )
+                )
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN __matview_store_account_totals.__mv_fold_dirty
             ELSE 1
@@ -3617,7 +6156,7 @@ BEGIN
     WHERE __matview_store_account_totals.account = NEW.account;
     UPDATE __matview_store_account_totals
     SET
-        (total, __mv_sumraise_total_2) = (
+        (total, __mv_sumraise_total_4) = (
             SELECT
                 CASE
                     WHEN __mv_r IS X'00'
@@ -3666,8 +6205,22 @@ BEGIN
                                             WHEN 0
                                             THEN (
                                                 CASE
-                                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                                            >= 4611686018427387904.0
+                                                    WHEN (
+                                                        TOTAL(
+                                                            CASE
+                                                                WHEN (amount) > 0
+                                                                THEN 1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                        OR TOTAL(
+                                                            CASE
+                                                                WHEN (amount) < 0
+                                                                THEN -1.0 * (amount)
+                                                                ELSE 0.0
+                                                            END
+                                                        ) >= 4611686018427387904.0
+                                                    )
                                                     THEN X'01'
                                                     ELSE (
                                                         (
@@ -3832,6 +6385,131 @@ BEGIN
                     ) AS __mv_r
             )
         ),
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
+            SELECT
+                (
+                    CASE
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
+                            )
+                        )
+                    END
+                )
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
+                                )
+                            )
+                    )
+            )
+        ),
         __mv_fold_dirty = 0
     WHERE
         (__matview_store_account_totals.account = NEW.account)
@@ -3861,8 +6539,10 @@ INSERT INTO __matview_store_account_totals (
     payments,
     total,
     __mv_cnt_total_1,
+    __mv_sumpos_total_2,
+    __mv_sumneg_total_3,
     __mv_fold_dirty,
-    __mv_sumraise_total_2
+    __mv_sumraise_total_4
 )
 SELECT
     account,
@@ -3881,7 +6561,14 @@ SELECT
             WHEN 0
             THEN (
                 CASE
-                    WHEN TOTAL(ABS(1.0 * (amount))) >= 4611686018427387904.0 THEN X'01'
+                    WHEN (
+                        TOTAL(CASE WHEN (amount) > 0 THEN 1.0 * (amount) ELSE 0.0 END)
+                            >= 4611686018427387904.0
+                        OR TOTAL(
+                            CASE WHEN (amount) < 0 THEN -1.0 * (amount) ELSE 0.0 END
+                        ) >= 4611686018427387904.0
+                    )
+                    THEN X'01'
                     ELSE (
                         (SUM((amount) >> 32) + (SUM((amount) & 4294967295) >> 32))
                             * 4294967296 + (SUM((amount) & 4294967295) & 4294967295)
@@ -3891,6 +6578,196 @@ SELECT
         END
     ),
     COUNT(amount),
+    (
+        CASE
+            WHEN COALESCE(
+                    MAX(
+                        CASE
+                            WHEN typeof((amount)) = 'integer'
+                                AND (amount) >= 9223372036854775807
+                            THEN 1
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) = 1
+                OR (
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) + (
+                        COALESCE(
+                            SUM(
+                                (
+                                    CASE
+                                        WHEN typeof((amount)) = 'integer'
+                                            AND (amount) > 0
+                                            AND (amount) < 9223372036854775807
+                                        THEN (amount)
+                                        ELSE 0
+                                    END
+                                ) & 4294967295
+                            ),
+                            0
+                        ) >> 32
+                    )
+                ) >= 2147483647
+            THEN 9223372036854775807
+            ELSE (
+                (
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) + (
+                        COALESCE(
+                            SUM(
+                                (
+                                    CASE
+                                        WHEN typeof((amount)) = 'integer'
+                                            AND (amount) > 0
+                                            AND (amount) < 9223372036854775807
+                                        THEN (amount)
+                                        ELSE 0
+                                    END
+                                ) & 4294967295
+                            ),
+                            0
+                        ) >> 32
+                    )
+                ) * 4294967296 + (
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) & 4294967295
+                )
+            )
+        END
+    ),
+    (
+        CASE
+            WHEN COALESCE(
+                    MAX(
+                        CASE
+                            WHEN typeof((amount)) = 'integer'
+                                AND (amount) <= -9223372036854775807
+                            THEN 1
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) = 1
+                OR (
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) + (
+                        COALESCE(
+                            SUM(
+                                (
+                                    CASE
+                                        WHEN typeof((amount)) = 'integer'
+                                            AND (amount) < 0
+                                            AND (amount) > -9223372036854775807
+                                        THEN -(amount)
+                                        ELSE 0
+                                    END
+                                ) & 4294967295
+                            ),
+                            0
+                        ) >> 32
+                    )
+                ) >= 2147483647
+            THEN 9223372036854775807
+            ELSE (
+                (
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) + (
+                        COALESCE(
+                            SUM(
+                                (
+                                    CASE
+                                        WHEN typeof((amount)) = 'integer'
+                                            AND (amount) < 0
+                                            AND (amount) > -9223372036854775807
+                                        THEN -(amount)
+                                        ELSE 0
+                                    END
+                                ) & 4294967295
+                            ),
+                            0
+                        ) >> 32
+                    )
+                ) * 4294967296 + (
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) & 4294967295
+                )
+            )
+        END
+    ),
     (
         CASE
             WHEN (
@@ -3908,8 +6785,20 @@ SELECT
                             WHEN 0
                             THEN (
                                 CASE
-                                    WHEN TOTAL(ABS(1.0 * (amount)))
-                                            >= 4611686018427387904.0
+                                    WHEN (
+                                        TOTAL(
+                                            CASE
+                                                WHEN (amount) > 0 THEN 1.0 * (amount)
+                                                ELSE 0.0
+                                            END
+                                        ) >= 4611686018427387904.0
+                                        OR TOTAL(
+                                            CASE
+                                                WHEN (amount) < 0 THEN -1.0 * (amount)
+                                                ELSE 0.0
+                                            END
+                                        ) >= 4611686018427387904.0
+                                    )
                                     THEN X'01'
                                     ELSE (
                                         (
@@ -3958,6 +6847,20 @@ ON CONFLICT (account) DO UPDATE SET
                                 END
                             )
                         ) IN ('integer', 'null')
+                        AND (
+                            __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807
+                            AND excluded.__mv_sumpos_total_2 < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumpos_total_2
+                                < 9223372036854775807 - excluded.__mv_sumpos_total_2
+                        )
+                        AND (
+                            __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807
+                            AND excluded.__mv_sumneg_total_3 < 9223372036854775807
+                            AND __matview_store_account_totals.__mv_sumneg_total_3
+                                < 9223372036854775807 - excluded.__mv_sumneg_total_3
+                        )
                     )
                     OR (
                         typeof(__matview_store_account_totals.total) = 'real'
@@ -3966,7 +6869,7 @@ ON CONFLICT (account) DO UPDATE SET
                             < 4503599627370496.0
                     )
                 )
-                AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+                AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
             )
             THEN (
                 CASE
@@ -3982,6 +6885,36 @@ ON CONFLICT (account) DO UPDATE SET
     ),
     __mv_cnt_total_1 = __matview_store_account_totals.__mv_cnt_total_1
         + excluded.__mv_cnt_total_1,
+    __mv_sumpos_total_2 = (
+        CASE
+            WHEN (
+                __matview_store_account_totals.__mv_sumpos_total_2 < 9223372036854775807
+                AND excluded.__mv_sumpos_total_2 < 9223372036854775807
+                AND __matview_store_account_totals.__mv_sumpos_total_2
+                    < 9223372036854775807 - excluded.__mv_sumpos_total_2
+            )
+            THEN (
+                __matview_store_account_totals.__mv_sumpos_total_2
+                    + excluded.__mv_sumpos_total_2
+            )
+            ELSE 9223372036854775807
+        END
+    ),
+    __mv_sumneg_total_3 = (
+        CASE
+            WHEN (
+                __matview_store_account_totals.__mv_sumneg_total_3 < 9223372036854775807
+                AND excluded.__mv_sumneg_total_3 < 9223372036854775807
+                AND __matview_store_account_totals.__mv_sumneg_total_3
+                    < 9223372036854775807 - excluded.__mv_sumneg_total_3
+            )
+            THEN (
+                __matview_store_account_totals.__mv_sumneg_total_3
+                    + excluded.__mv_sumneg_total_3
+            )
+            ELSE 9223372036854775807
+        END
+    ),
     __mv_fold_dirty = CASE
         WHEN (
             (
@@ -4000,6 +6933,20 @@ ON CONFLICT (account) DO UPDATE SET
                             END
                         )
                     ) IN ('integer', 'null')
+                    AND (
+                        __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807
+                        AND excluded.__mv_sumpos_total_2 < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumpos_total_2
+                            < 9223372036854775807 - excluded.__mv_sumpos_total_2
+                    )
+                    AND (
+                        __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807
+                        AND excluded.__mv_sumneg_total_3 < 9223372036854775807
+                        AND __matview_store_account_totals.__mv_sumneg_total_3
+                            < 9223372036854775807 - excluded.__mv_sumneg_total_3
+                    )
                 )
                 OR (
                     typeof(__matview_store_account_totals.total) = 'real'
@@ -4007,7 +6954,7 @@ ON CONFLICT (account) DO UPDATE SET
                         + ABS(1.0 * COALESCE(excluded.total, 0)) < 4503599627370496.0
                 )
             )
-            AND __matview_store_account_totals.__mv_sumraise_total_2 = 0
+            AND __matview_store_account_totals.__mv_sumraise_total_4 = 0
         )
         THEN __matview_store_account_totals.__mv_fold_dirty
         ELSE 1

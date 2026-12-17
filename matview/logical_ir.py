@@ -469,6 +469,8 @@ class MaterializedViewPlan:
     # fresh refresh): the trigger definer needs CREATE TEMPORARY TABLES, checked at
     # registration.
     trigger_temporary_tables: Sequence[str] = ()
+    # MySQL/MariaDB: the backing table is filled and maintained with the session in UTC.
+    utc_maintenance: bool = False
 
     def __post_init__(self) -> None:
         for name in (

@@ -211,6 +211,7 @@ tables keep the view's output columns plus (names start with `__mv_`):
 | `__mv_acnt_<col>`, `__mv_fold_dirty` (SQLite) | `SUM`/`TOTAL`/`AVG` | Count of non-INTEGER values per group: while zero the integer fold is exact, otherwise the group is recomputed (any SQLite column can hold `REAL`). `__mv_acnt_*` is not created for a bare STRICT `INTEGER` argument; `__mv_fold_dirty` (the overflow/accumulator guard) still is, its removal is a `TODO.md` item. |
 | `__mv_tcnt_*` | `BOOL_AND` / `BOOL_OR` | Count of true values. |
 | `__mv_sumraise_*` (SQLite) | `SUM`/`TOTAL`/`AVG` over integers | Flag (0 or 1): SQLite's own `SUM` over the group raises `integer overflow`, so reading the view raises it too (a group with the flag set is never folded; only a recompute clears it). |
+| `__mv_sumpos_*`, `__mv_sumneg_*` (SQLite) | `SUM`, `SUM(DISTINCT ...)` | Saturated integer partial sums of positive values and negative magnitudes (of the distinct values for `SUM(DISTINCT ...)`) capped at `2^63 - 1`: single-table folds run only while both stay `< 2^63 - 1` (where every prefix sum of every scan order stays inside signed int64), otherwise the group is recomputed in scan order. |
 | `__mv_branch_id`, `__mv_pk_<n>` | Non-aggregate `UNION ALL` projections | Which branch and which source key a row came from (the table's primary key). Aggregates over `UNION ALL` are recomputed and add no such columns. |
 | `__matview_dist_*` / `__matview_aux_*` tables with `__ref_cnt` | `COUNT/SUM/AVG(DISTINCT ...)`, `DISTINCT` aggregates | Multiplicity of each distinct value per group. |
 | PostgreSQL `__matview_lock_*`, `__matview_stg_*` | Group-scoped, join and full-refresh views (`__matview_lock_*`); every view (`__matview_stg_*`) | Serialisation of writers of one group (or of the whole view); staging of the signed delta when one statement modifies several sources of a view. |
@@ -973,8 +974,9 @@ PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fix
 | PostgreSQL 15 (suites,modules) | 3.12 | `postgres:15` |
 | PostgreSQL 18 (suites,modules) | 3.12 | `postgres:18` |
 | PostgreSQL 19 (suites,modules) | 3.12 | `postgres:19` |
-| MySQL 8.4 (suites,modules) | 3.12 | `mysql:8.4` |
-| MySQL 9.7 (suites,modules) | 3.12 | `mysql:9.7` |
+| MySQL 8.4 (suites) | 3.12 | `mysql:8.4` |
+| MySQL 8.4 (modules) | 3.12 | `mysql:8.4` |
+| MySQL 9.7 (suites+modules) | 3.12 | `mysql:9.7` |
 | MariaDB 10.11 LTS (suites+modules) | 3.12 | `mariadb:10.11` |
 | MariaDB 11.8 LTS (suites) | 3.12 | `mariadb:11.8` |
 | MariaDB 11.8 LTS (modules) | 3.12 | `mariadb:11.8` |
@@ -1093,6 +1095,26 @@ drivers](docs/internal-api.md#transactions-and-drivers).
   and the tables matview creates are always `ENGINE=InnoDB` whatever the
   session's `default_storage_engine`. A table the view does not read is not
   looked at.
+- **`TIMESTAMP` columns** are converted to the zone of each session. A view
+  that passes them on, compares two of them, orders or groups them, or
+  measures a distance between them in a fixed unit is maintained. A view that
+  turns one into a wall time or text (`DATE(c)`, a comparison with a literal,
+  `c = datetime_column`, `c + INTERVAL 1 HOUR` in the result, `CAST`) is
+  refused (`NONDETERMINISTIC_EXPR`); use `UNIX_TIMESTAMP(c)`. Around an
+  aggregate of a grouped view (`DATE(MAX(c))`, `HAVING MAX(c) > '...'`) the
+  view computes the expression when it is read, so it is maintained.
+  In a zone with a DST fold two instants of the repeated hour share a wall
+  time, and in one with a DST gap an hour of wall time does not exist. A view
+  that only copies `TIMESTAMP`s (projection, `COALESCE`, `CASE`, `UNION ALL`,
+  `IS NULL`, `UNIX_TIMESTAMP`, `MICROSECOND`) and nothing else that may read
+  the session's zone (a literal with an offset, `CONVERT_TZ`, `SECOND`, any
+  other function) is filled and maintained with the session in UTC, which
+  keeps every instant, and the session's `time_zone` is restored. Any other
+  view (it compares, groups or orders them, measures a distance with
+  `TIMESTAMPDIFF`, adds an `INTERVAL`, or has such a call beside the copy) is
+  maintained in the writer's zone, as MySQL evaluates it there, so it equals
+  the live view for readers of that zone; readers in a zone with a different
+  fold or gap can differ.
 - **Settings frozen by the triggers** (the creating session's `sql_mode`,
   character set and collation, and the scale of `AVG`) cannot make a view
   differ from the original, whichever session writes. `lc_time_names` and
@@ -1803,19 +1825,29 @@ views, each key value is mapped to a canonical text by a per-view function
   source table with the view's own aggregate. A group holding any non-INTEGER
   value therefore costs O(rows in the group) per write with an index on the
   group key, and O(rows in the table) without one; join, `UNION ALL` and
-  `DISTINCT` forms always recompute. Native `SUM` raises `integer overflow`
+  `TOTAL`/`AVG(DISTINCT ...)` forms always recompute. Native `SUM` raises `integer overflow`
   when its integer running sum leaves the 64-bit range in scan order; like the
   original view, the materialized view raises it when it is read, never when
   the source tables are written (including multi-row statements whose
   intermediate states would overflow). Where the stored value is not certain
   (TEXT/BLOB values, or integers whose magnitudes add up to 2^62 or more) the
   maintenance replays `SUM` over the group in its scan order, one more pass
-  over that group. Exclusions, rejected with `integer overflow` instead:
-  `SUM(DISTINCT ...)` keeps the native aggregate (a write after which it
-  overflows is rejected), and registering a join or `UNION ALL` view while its
-  `SUM` overflows fails. An integer fold that never overflowed in trigger order
-  is not re-checked in the view's scan order:
-  [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
+  over that group. Tier 1 `SUM(DISTINCT ...)` is folded too (a value is added when
+  it becomes distinct in its group and subtracted when its last row leaves) and
+  uses the same non-raising replay when the guards below fail (fast-pathed in
+  initial population when distinct positive and negative partial sums stay below
+  `2^52`); single-table integer folds are guarded by
+  `__mv_sumpos_* < 2^63 - 1` and `__mv_sumneg_* < 2^63 - 1` so trigger-order
+  cancellation cannot hide a scan-order overflow; an `UPDATE` of the rowid, the
+  primary key or an indexed column (which reorders a table or covering-index scan
+  without touching a column the view reads) also reaches the trigger, and
+  rewrites the stored group only when its partial sums, approximate-value
+  counters or floating-point accumulators can depend on that order. Remaining
+  exclusions,
+  rejected with `integer overflow` at write/registration time: registering a
+  join or `UNION ALL` view while its `SUM` overflows fails, and Tier 2
+  group-scoped recompute and Tier 3 full refresh still evaluate native `SUM`
+  inside the trigger: [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
   their own plan-order limitation:
   [Support SQLite floating-point `SUM`/`TOTAL`/`AVG` over joins (refused today, `FLOAT_PLAN_DEPENDENT_REFUSED`)](TODO.md).
 - Group keys follow the grouped expression's collation: values the engine groups

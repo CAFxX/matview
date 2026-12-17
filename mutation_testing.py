@@ -653,6 +653,46 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-scan-order-update-keys-dropped",
+        source_path="matview/maintenance/single.py",
+        original="            sqlite_scan_order_columns=self._sqlite_scan_order_key_columns(),",
+        replacement="            sqlite_scan_order_columns=[],",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-keys-omit-the-primary-key",
+        source_path="matview/maintenance/single.py",
+        original="        cols = [c.name for c in ts.columns.values() if c.primary_key]",
+        replacement="        cols = []",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-keys-omit-indexed-columns",
+        source_path="matview/maintenance/single.py",
+        original="        cols += [col for ix in ts.indexes for entry in ix.columns for col in self._sqlite_index_entry_columns(entry, ts)]",
+        replacement="        cols += []",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-schema-sql-drops-the-live-indexes",
+        source_path="matview/manager.py",
+        original="                    declared = replace(declared, indexes=(*live.indexes, *extra))",
+        replacement="                    pass",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
         name="zset-backfill-trigger-omits-watermark-rowid-key",
         source_path="matview/maintenance/zset.py",
         original=(
@@ -673,8 +713,7 @@ MUTANTS = (
         name="emitters-sqlite-implicit-rowid-omits-unchanged-guard",
         source_path="matview/dialects/emitters.py",
         original=(
-            "            for rowid_alias in implicit_rowid_aliases:\n"
-            "                unchanged_conds.append(f\"OLD.{rowid_alias} = NEW.{rowid_alias}\")"
+            "            conds.extend(f\"OLD.{rowid_alias} = NEW.{rowid_alias}\" for rowid_alias in rowid_aliases)"
         ),
         replacement="            pass",
         target_test=(
@@ -3134,6 +3173,375 @@ MUTANTS = (
         original="        unpinned = self._unpinned_rowid_tables()\n",
         replacement="        unpinned = ()\n",
         target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_vacuum_renumbering_is_healed_by_the_next_write",
+    ),
+    Mutant(
+        name="sqlite-sumpn-guard-disabled",
+        source_path="matview/maintenance/single.py",
+        original='            sumpn_guard = f" AND {pn_cond}"',
+        replacement='            sumpn_guard = ""',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_scan_order_overflow_after_cancelling_inserts_updates_and_chunks"
+        ),
+    ),
+    Mutant(
+        name="sqlite-sumpn-same-group-guard-disabled",
+        source_path="matview/maintenance/single.py",
+        original='                    sumpn_guard = f" AND {p_safe} AND {n_safe}"',
+        replacement='                    sumpn_guard = ""',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_scan_order_overflow_after_cancelling_inserts_updates_and_chunks"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-nonraising-disabled",
+        source_path="matview/maintenance/single.py",
+        original="            if item.is_distinct:\n                return self._sqlite_nonraising_distinct_sum_sql(eff)",
+        replacement='            if item.is_distinct:\n                return f"SUM(DISTINCT {eff})"',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_distinct_sum_overflow_raises_on_read_not_write"
+        ),
+    ),
+    Mutant(
+        name="sqlite-schema-sql-declared-unique-hides-the-live-indexes",
+        source_path="matview/manager.py",
+        original="                if live is not None and live.indexes:",
+        replacement="                if live is not None and not declared.indexes and live.indexes:",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_a_declared_unique_constraint_does_not_hide_the_live_indexes"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-index-expression-columns-ignored",
+        source_path="matview/maintenance/single.py",
+        original="        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]",
+        replacement="        return []",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_expression_index_columns_move_the_scan"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-guard-never-maintains",
+        source_path="matview/maintenance/single.py",
+        original="""        return f"EXISTS (SELECT 1 FROM {mv_table} WHERE {grp_pred} AND ({' OR '.join(terms)}))\"""",
+        replacement="""        return "0\"""",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-guard-always-maintains",
+        source_path="matview/maintenance/single.py",
+        original="""        return f"EXISTS (SELECT 1 FROM {mv_table} WHERE {grp_pred} AND ({' OR '.join(terms)}))\"""",
+        replacement="        return None",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_changes_nothing_the_view_reads_rewrites_no_backing_row"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-replay-always-reads-select-distinct",
+        source_path="matview/maintenance/single.py",
+        original="        if self._sqlite_distinct_aggregate_wants_value_order():",
+        replacement="        if True:",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_distinct_sum_follows_the_scan_of_the_original_aggregate"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-replay-never-reads-select-distinct",
+        source_path="matview/maintenance/single.py",
+        original="        if self._sqlite_distinct_aggregate_wants_value_order():",
+        replacement="        if False:",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_ungrouped_distinct_sum_follows_the_index_on_its_argument"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-population-bound-removed",
+        source_path="matview/maintenance/single.py",
+        original=(
+            '            f"AND {pos_sum} < {self._SQLITE_EXACT_FLOAT_LIMIT} "\n'
+            '            f"AND {neg_sum} < {self._SQLITE_EXACT_FLOAT_LIMIT} "\n'
+        ),
+        replacement='            "AND 1 "\n',
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_distinct_sum_of_values_above_two_to_the_52_is_exact_at_registration"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-bound-keeps-a-removed-repeat-out",
+        source_path="matview/maintenance/single.py",
+        original="                if it.is_distinct:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    dec = ",
+        replacement="                if False:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    dec = ",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_distinct_sum_bounds_count_each_value_once"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-bound-counts-every-repeat",
+        source_path="matview/maintenance/single.py",
+        original="                if it.is_distinct:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    inc = ",
+        replacement="                if False:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    inc = ",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestPerformanceSurface."
+            "test_distinct_sum_writes_cost_does_not_grow_with_the_table"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-recompute-bounds-over-rows",
+        source_path="matview/maintenance/single.py",
+        original="            distinct = ekey_to_item[ekey].is_distinct\n",
+        replacement="            distinct = False\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestPerformanceSurface."
+            "test_distinct_sum_writes_cost_does_not_grow_with_the_table"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-guard-skips-distinct-sum",
+        source_path="matview/maintenance/single.py",
+        original="            and not self._sqlite_folds_aggregate(it)\n            for it in self._working_select_items\n",
+        replacement="            and (it.is_distinct or not self._sqlite_folds_aggregate(it))\n            for it in self._working_select_items\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestPerformanceSurface."
+            "test_distinct_sum_writes_cost_does_not_grow_with_the_table"
+        ),
+    ),
+    Mutant(
+        name="tier2-right-join-delta-not-inner",
+        source_path="matview/maintenance/tier2.py",
+        original='                elif idx > target_idx and j.on_condition and "RIGHT" in jt_up:',
+        replacement="                elif False:",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_right_join_writes_stay_o1_and_exact"
+        ),
+    ),
+    Mutant(
+        name="tier2-sargable-in-disabled",
+        source_path="matview/maintenance/tier2.py",
+        original="        if self.dialect not in (Dialect.SQLITE, Dialect.MYSQL):\n            return None",
+        replacement="        return None",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_tier2_join_writes_stay_o1_index_driven"
+        ),
+    ),
+    Mutant(
+        name="sqlite-sargable-in-coalesce-dropped",
+        source_path="matview/maintenance/tier2.py",
+        original=(
+            '            proj_g = (\n'
+            '                f"COALESCE(({remapped_g}), NULL)"\n'
+            '                if self.dialect == Dialect.SQLITE and lhs_table_alias is not None\n'
+            '                else f"({remapped_g})"\n'
+            '            )'
+        ),
+        replacement='            proj_g = f"({remapped_g})"',
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_tier2_join_writes_stay_o1_index_driven"
+        ),
+    ),
+    Mutant(
+        name="tier2-sargable-null-key-arm-dropped",
+        source_path="matview/maintenance/tier2.py",
+        original=(
+            '                    stmts = [\n'
+            '                        del_non_null,\n'
+            '                        f"DELETE FROM {mv_table} WHERE {mv_null};",\n'
+            '                    ]'
+        ),
+        replacement='                    stmts = [del_non_null]',
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_right_and_full_outer_join_scoping"
+        ),
+    ),
+    Mutant(
+        name="tier2-sargable-unmatched-outer-key-arm-dropped",
+        source_path="matview/maintenance/tier2.py",
+        original="            if unmatched_g is not None and unmatched_g != remapped_g:",
+        replacement="            if False and unmatched_g is not None and unmatched_g != remapped_g:",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_right_and_full_outer_join_scoping"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-row-affinity-arm-dropped",
+        source_path="matview/dialects/base.py",
+        original=(
+            '            row = (\n'
+            '                f"{row} UNION ALL SELECT {cols} FROM {self._q_source(ts.name)} AS __mv_never "\n'
+            '                f"WHERE {self._sqlite_never_matches(ts, \'__mv_never\')}"\n'
+            '            )'
+        ),
+        replacement="            pass",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_join_key_affinity_mix_matches_live_view"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-row-arm-scans-table",
+        source_path="matview/dialects/base.py",
+        original='        return " AND ".join(f"{alias}.{k} = NULL" for k in keys if k) or "0"',
+        replacement='        return "0"',
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_tier2_join_writes_stay_o1_index_driven"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-row-arm-without-rowid-uses-rowid",
+        source_path="matview/dialects/base.py",
+        original="        if ts.without_rowid:\n",
+        replacement="        if False:\n",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_trigger_row_join_with_without_rowid_and_shadowed_rowid_tables"
+        ),
+    ),
+    Mutant(
+        name="tier2-sargable-mixed-collations-allowed",
+        source_path="matview/maintenance/tier2.py",
+        original="        return len(collations) <= 1\n",
+        replacement="        return True\n",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_join_key_collation_mix_matches_live_view"
+        ),
+    ),
+    Mutant(
+        name="mysql-zone-dependent-timestamp-not-refused",
+        source_path="matview/compiler.py",
+        original="mode_limitations = tuple(stage5._timestamp_zone_limitations(pre_strategy, limitations))",
+        replacement="mode_limitations = ()",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
+    Mutant(
+        name="mysql-reader-view-expressions-taken-as-stored",
+        source_path="matview/nondeterminism.py",
+        original="    if aggregates_read_later and isinstance(root, sqlglot_exp.Select):",
+        replacement="    if False:",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-comparing-view-maintained-in-utc",
+        source_path="matview/planner.py",
+        original="            and copies_timestamps_only(self.view.raw_select_sql, self._schemas_lower)\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
+    Mutant(
+        name="mysql-compared-timestamp-taken-as-copied",
+        source_path="matview/nondeterminism.py",
+        original="        else:\n            return False\n\n\n# --- SQLite date and time functions",
+        replacement="        else:\n            return True\n\n\n# --- SQLite date and time functions",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-reads-virtual-generated-column",
+        source_path="matview/nondeterminism.py",
+        original="    if _reads_the_zone(root) or _may_read_virtual_generated_column(root, schemas):\n",
+        replacement="    if _reads_the_zone(root):\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-star-skips-virtual-generated-column",
+        source_path="matview/nondeterminism.py",
+        original="    if root.find(sqlglot_exp.Star) is not None:\n        return True\n    return any(column.name.lower() in virtual",
+        replacement="    return any(column.name.lower() in virtual",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-stored-generated-column-taken-as-virtual",
+        source_path="matview/sql_frontend.py",
+        original='if eff_dialect == Dialect.MYSQL and not c.kind.args.get("persisted"):',
+        replacement="if eff_dialect == Dialect.MYSQL:",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-column-matched-by-name",
+        source_path="matview/nondeterminism.py",
+        original="    if found.ok and found.column is not None:\n        return is_timestamp(found.column)\n    if found.expr is not None:\n        leaves",
+        replacement="    if found.ok and found.column is not None:\n        return True\n    if found.expr is not None:\n        leaves",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-derived-expression-column-matched-by-name",
+        source_path="matview/nondeterminism.py",
+        original="        if found.expr is not None:  # a derived table's or CTE's column that is an expression: what it holds\n            return self._visit(found.expr)\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-zone-reading-call-beside-a-copy-not-seen",
+        source_path="matview/nondeterminism.py",
+        original="    return any(not _is_zone_blind_call(call) for call in root.find_all(sqlglot_exp.Func))\n",
+        replacement="    return False\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-offset-literal-beside-a-copy-not-seen",
+        source_path="matview/nondeterminism.py",
+        original="    if any(literal.is_string and _names_a_utc_offset(literal.this) for literal in root.find_all(sqlglot_exp.Literal)):\n",
+        replacement="    if False:\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-offset-literal-compared-with-timestamp-admitted",
+        source_path="matview/nondeterminism.py",
+        original="            if kind is None and not stable:\n",
+        replacement="            if kind is None and not stable and not _names_a_utc_offset(str(getattr(operand, 'this', ''))):\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-timestamp-trigger-not-pinned",
+        source_path="matview/dialects/templates.py",
+        original="        SET SESSION time_zone = '+00:00';\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
     ),
 )
 

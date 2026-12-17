@@ -35,14 +35,17 @@ import uuid
 import warnings
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
-from matview.engines import Dialect
-from matview.nondeterminism import SQLITE_KEYWORD_GUARD, first_nondeterministic_use
+from matview.engines import Dialect, parse_engine_version
+from matview.nondeterminism import (
+    SQLITE_KEYWORD_GUARD, copies_timestamps_only, first_nondeterministic_use, first_zone_dependent_timestamp_use,
+)
 from matview_sync import (
     EngineLimitationError,
     MaintenanceStrategy,
     MaterializedViewManager,
     UnsupportedMaterializedViewError,
     detect_engine_version,
+    generate_materialized_view,
 )
 from matview.sql_frontend import parse_table_schema
 from test_matview_sync import engine_independent
@@ -1742,6 +1745,386 @@ class MysqlTests(unittest.TestCase):
         finally:
             cur.execute("SET time_zone = DEFAULT")
 
+    # Views that only copy a TIMESTAMP: the same in every zone, one with a DST fold included.
+    _ZONE_COPY_VIEWS = (
+        "SELECT id, ts FROM ev",
+        "SELECT * FROM ev",
+        "SELECT id, COALESCE(ts2, ts) AS c, IF(g > 1, ts, ts2) AS i FROM ev WHERE ts2 IS NOT NULL",
+        "SELECT d.id, d.x FROM (SELECT id, ts AS x FROM ev) AS d",
+        "SELECT id, ts FROM ev UNION ALL SELECT id, ts2 FROM ev",
+    )
+    # Uses of a TIMESTAMP that give one answer in every fixed time zone; each was compared with the live view on
+    # MySQL 8.4 and MariaDB 11.8 before the rule was written.
+    _ZONE_FREE_VIEWS = (
+        "SELECT g, MAX(ts) AS m, MIN(ts) AS n, COUNT(ts) AS c FROM ev GROUP BY g",
+        "SELECT ts, COUNT(*) AS n FROM ev GROUP BY ts",
+        "SELECT DISTINCT ts FROM ev",
+        "SELECT g, COUNT(DISTINCT ts) AS n FROM ev GROUP BY g",
+        "SELECT id, COALESCE(ts2, ts) AS c, GREATEST(ts, ts2) AS h, IF(g > 1, ts, ts2) AS i FROM ev",
+        "SELECT id, TIMESTAMPDIFF(DAY, ts, ts2) AS d, SECOND(ts) AS s, ISNULL(ts) AS u, LENGTH(ts) AS l FROM ev",
+        "SELECT id FROM ev WHERE ts < ts2 OR ts + INTERVAL 1 HOUR > ts2 OR ts > DATE_SUB(ts2, INTERVAL 1 DAY)",
+        # The reader view computes these from the stored aggregates, in the reader's own zone.
+        "SELECT g, DATE(MAX(ts)) AS d, HOUR(MIN(ts)) + COUNT(*) AS h FROM ev GROUP BY g",
+        "SELECT g, COUNT(*) AS n FROM ev GROUP BY g HAVING MAX(ts) > '2024-07-01 10:00:00'",
+    )
+    # The rewrites the refusal names.
+    _ZONE_REMEDY_VIEWS = (
+        "SELECT id FROM ev WHERE UNIX_TIMESTAMP(ts) > 1719828000",
+        "SELECT id, DATE(TIMESTAMP('1970-01-01 00:00:00') + INTERVAL UNIX_TIMESTAMP(ts) SECOND) AS d FROM ev",
+    )
+    # Each of these registered and differed from the live view before the rule.
+    _ZONE_DEPENDENT_VIEWS = (
+        "SELECT id, DATE(ts) AS d FROM ev",
+        "SELECT id, HOUR(ts) AS h FROM ev",
+        "SELECT id, MINUTE(ts) AS h FROM ev",
+        "SELECT id, CAST(ts AS CHAR) AS c FROM ev",
+        "SELECT id, ts + 0 AS c FROM ev",
+        "SELECT id, ts + INTERVAL 1 HOUR AS c FROM ev",
+        "SELECT id, COALESCE(ts2, at) AS c FROM ev",
+        "SELECT id, TIMESTAMPDIFF(MONTH, ts, ts2) AS d FROM ev",
+        "SELECT id, DATEDIFF(ts, ts2) AS d FROM ev",
+        "SELECT id FROM ev WHERE ts > '2024-07-01 10:00:00'",
+        "SELECT id FROM ev WHERE ts = at",
+        "SELECT id FROM ev WHERE ts + INTERVAL 1 MONTH > ts2",
+        "SELECT DATE(ts) AS d, COUNT(*) AS n FROM ev GROUP BY DATE(ts)",
+        "SELECT ts, DATE(ts) AS d, COUNT(*) AS n FROM ev GROUP BY ts",
+        "SELECT g, MAX(DATE(ts)) AS m FROM ev GROUP BY g",
+        "SELECT g, GROUP_CONCAT(ts ORDER BY id) AS c FROM ev GROUP BY g",
+        "SELECT d.id, DATE(d.x) AS y FROM (SELECT id, ts AS x FROM ev) AS d",
+        "SELECT id, ts FROM ev UNION ALL SELECT id, at FROM ev",
+    )
+
+    def test_timestamp_views_match_every_fixed_zone_or_are_refused_with_a_rewrite(self) -> None:
+        # Written through fixed zones only: a view that compares rows follows a DST writer's wall time.
+        self._check_timestamp_views(self._ZONE_FREE_VIEWS, "+02:00", ("+00:00", "+05:45", "-07:00"))
+
+    def test_views_that_copy_timestamps_and_the_named_rewrites_match_through_a_dst_fold(self) -> None:
+        views = self._ZONE_COPY_VIEWS + self._ZONE_REMEDY_VIEWS
+        self._check_timestamp_views(views, "Europe/Berlin", ("+00:00", "+05:45", "-07:00", "Europe/Berlin"))
+
+    def _check_timestamp_views(self, views: Sequence[str], dst: str, readers: Sequence[str]) -> None:
+        """``views``, registered and filled in zone ``dst`` and written through several zones, equal the live view
+        in every ``readers`` zone; the zone-dependent ones are refused."""
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, ts2 TIMESTAMP NULL, at DATETIME)")
+        cur.execute("CREATE INDEX ev_g ON ev (g)")
+        cur.execute("CREATE INDEX ev_ts ON ev (ts)")
+        cur.execute("SET time_zone = '+00:00'")
+        first, second = self._FALL_BACK
+        cur.execute(
+            f"INSERT INTO ev VALUES (1, 1, '{first}', '{first}', '{first}'), (2, 1, '{second}', '{second}', '{first}'), "
+            "(3, 2, '2024-01-30 23:00:00', '2024-02-29 23:30:00', NULL), "
+            "(4, 2, '2024-01-29 23:00:00', '2024-02-29 20:00:00', '2024-01-29 23:00:00'), "
+            "(5, 3, '2024-07-01 08:00:00', NULL, '2024-07-01 08:00:00')"
+        )
+        self.conn.commit()
+        try:
+            cur.execute(f"SET time_zone = '{dst}'")  # registration and backfill
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                strict = MaterializedViewManager(self.conn)
+                for sql in self._ZONE_DEPENDENT_VIEWS:
+                    with self.assertRaises(EngineLimitationError, msg=sql) as refused:
+                        strict.register_view(f"CREATE VIEW bad_mv AS {sql}")
+                    self.assertIn("NONDETERMINISTIC_EXPR", {lim.code for lim in refused.exception.limitations}, sql)
+                    for text in ("converted to the zone of the session", "UNIX_TIMESTAMP(c)"):
+                        self.assertIn(text, str(refused.exception), sql)
+                    self.conn.rollback()
+                manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                for i, sql in enumerate(views):
+                    plan = manager.register_view(f"CREATE VIEW ok_mv{i} AS {sql}")
+                    self.assertNotIn("NONDETERMINISTIC_EXPR", [lim.code for lim in plan.limitations], sql)
+            self.conn.commit()
+
+            def session_zone() -> str:
+                cur.execute("SELECT @@SESSION.time_zone")
+                return str(cur.fetchone()[0])
+
+            self.assertEqual(session_zone(), dst, "registration restores the caller's zone")
+
+            def compare(context: str) -> None:
+                for zone in readers:
+                    cur.execute(f"SET time_zone = '{zone}'")
+                    for i, sql in enumerate(views):
+                        cur.execute(f"SELECT * FROM ok_mv{i}")
+                        stored = sorted(map(repr, cur.fetchall()))
+                        cur.execute(sql)
+                        self.assertEqual(stored, sorted(map(repr, cur.fetchall())), f"{sql}\n{zone} after {context}")
+                    self.conn.commit()
+
+            compare("population")
+            writer = self._second_session()
+            try:
+                wc = writer.cursor()
+                for zone, statement in (
+                    (dst, "UPDATE ev SET g = 2 WHERE id = 2"),
+                    (dst, "UPDATE ev SET ts2 = ts WHERE id = 2"),
+                    ("+05:45", f"INSERT INTO ev VALUES (6, 1, '2024-07-01 16:00:00', NULL, NULL)"),
+                    ("-07:00", "UPDATE ev SET id = 7 WHERE id = 6"),
+                    (dst, "UPDATE ev SET g = 3"),
+                    ("+05:00", "DELETE FROM ev WHERE id = 1"),
+                ):
+                    wc.execute(f"SET time_zone = '{zone}'")
+                    wc.execute(statement)
+                    wc.execute("SELECT @@SESSION.time_zone")
+                    self.assertEqual(wc.fetchone()[0], zone, f"the trigger restores the writer's zone: {statement}")
+                    compare(f"{statement} written in {zone}")
+                # A failing maintenance statement restores it too.
+                wc.execute("SET time_zone = '+05:00'")
+                wc.execute("DROP TABLE __matview_store_ok_mv0")
+                with self.assertRaises(Exception):  # a change of a column the view reads: its body runs
+                    wc.execute("UPDATE ev SET ts = ts + INTERVAL 1 SECOND")
+                wc.execute("SELECT @@SESSION.time_zone")
+                self.assertEqual(wc.fetchone()[0], "+05:00")
+            finally:
+                writer.close()
+        finally:
+            cur.execute("SET time_zone = DEFAULT")
+
+    # In a DST session zone MySQL compares two instants of the repeated hour by their wall time.
+    _WALL_TIME_VIEWS = (
+        "SELECT id FROM f WHERE a = b",
+        "SELECT id FROM f WHERE a < b",
+        "SELECT g, COUNT(DISTINCT a) AS n FROM f GROUP BY g",
+        "SELECT g, MIN(b) AS m FROM f GROUP BY g",
+    )
+
+    def test_a_dst_zone_compares_the_timestamps_of_a_view_by_wall_time(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE f (id INT PRIMARY KEY, a TIMESTAMP NULL, b TIMESTAMP NULL, g INT)")
+
+        def write(*statements: str) -> None:
+            # MariaDB rejects an offset in a literal, so only a UTC session can name the second 01:30.
+            cur.execute("SET time_zone = '+00:00'" if self.mariadb else "SET time_zone = 'America/New_York'")
+            offset = "" if self.mariadb else "+00:00"
+            for statement in statements:
+                cur.execute(statement.replace("{z}", offset))
+            self.conn.commit()
+            cur.execute("SET time_zone = 'America/New_York'")
+
+        def register(prefix: str) -> None:
+            cur.execute("SET time_zone = 'America/New_York'")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                for i, sql in enumerate(self._WALL_TIME_VIEWS):
+                    manager.register_view(f"CREATE VIEW {prefix}{i} AS {sql}")
+            self.conn.commit()
+
+        def compare(context: str, prefixes: Sequence[str]) -> None:
+            for prefix in prefixes:
+                for i, sql in enumerate(self._WALL_TIME_VIEWS):
+                    cur.execute(f"SELECT * FROM {prefix}{i}")
+                    stored = sorted(map(repr, cur.fetchall()))
+                    cur.execute(sql)
+                    self.assertEqual(stored, sorted(map(repr, cur.fetchall())), f"{sql}\n{prefix} after {context}")
+            self.conn.commit()
+
+        try:
+            register("by_trigger")
+            write(
+                "INSERT INTO f VALUES (1, '2024-11-03 05:30:00{z}', '2024-11-03 06:30:00{z}', 1), "
+                "(2, '2024-11-03 06:30:00{z}', '2024-11-03 06:30:00{z}', 1)"
+            )
+            register("by_population")
+            prefixes = ("by_trigger", "by_population")
+            compare("the insert", prefixes)
+            if not self.mariadb:
+                # 01:50 then 01:10 on the wall. MariaDB's MIN over these differs from the live view (TODO.md).
+                write(
+                    "INSERT INTO f VALUES (3, '2024-11-03 05:50:00{z}', '2024-11-03 05:50:00{z}', 2), "
+                    "(4, '2024-11-03 06:10:00{z}', '2024-11-03 06:10:00{z}', 2)"
+                )
+                compare("instants whose wall times are reversed", prefixes)
+            for statement in ("UPDATE f SET g = 3 WHERE id = 1", "DELETE FROM f WHERE id = 2"):
+                cur.execute(statement)
+                self.conn.commit()
+                compare(statement, prefixes)
+        finally:
+            cur.execute("SET time_zone = DEFAULT")
+
+    def test_bulk_changes_and_repair_copy_timestamps_across_a_dst_fold(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE ev (id INT PRIMARY KEY, ts TIMESTAMP NULL)")
+        sql = "SELECT id, ts FROM ev"
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                manager.register_view(f"CREATE VIEW fold_mv AS {sql}")
+                cur.execute("SET time_zone = '+00:00'")
+                first, second = self._FALL_BACK
+                with manager.bulk_changes(["fold_mv"]):
+                    cur.execute(f"INSERT INTO ev VALUES (1, '{first}'), (2, '{second}')")
+                    cur.execute("SET time_zone = 'Europe/Berlin'")
+
+                def check(context: str) -> None:
+                    cur.execute("SELECT @@SESSION.time_zone")
+                    self.assertEqual(cur.fetchone()[0], "Europe/Berlin", context)
+                    cur.execute("SET time_zone = '+00:00'")
+                    cur.execute("SELECT * FROM fold_mv ORDER BY id")
+                    stored = cur.fetchall()
+                    cur.execute(f"{sql} ORDER BY id")
+                    self.assertEqual(stored, cur.fetchall(), context)
+                    self.conn.commit()
+                    cur.execute("SET time_zone = 'Europe/Berlin'")
+
+                check("bulk_changes")
+                manager.repair_view("fold_mv")
+                check("repair_view")
+        finally:
+            cur.execute("SET time_zone = DEFAULT")
+
+    def _check_views_in_one_zone(
+        self, zone: str, tables: Sequence[str], views: Sequence[str], before: Sequence[str], after: Sequence[str]
+    ) -> None:
+        """``views`` equal the live view, read in ``zone``, when every session is in ``zone``: filled by the
+        triggers (registered before ``before`` ran), filled by the population (registered after it), and after each
+        of the ``after`` statements, which a second session runs."""
+        cur = self.conn.cursor()
+        for ddl in tables:
+            cur.execute(ddl)
+        self.conn.commit()
+        try:
+            cur.execute(f"SET time_zone = '{zone}'")
+
+            def register(prefix: str) -> None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    manager = MaterializedViewManager(self.conn, ignore_limitations=True)
+                    for i, sql in enumerate(views):
+                        plan = manager.register_view(f"CREATE VIEW {prefix}{i} AS {sql}")
+                        self.assertNotIn("NONDETERMINISTIC_EXPR", [lim.code for lim in plan.limitations], sql)
+                self.conn.commit()
+
+            def compare(context: str) -> None:
+                for prefix in ("by_trigger", "by_population"):
+                    for i, sql in enumerate(views):
+                        cur.execute(f"SELECT * FROM {prefix}{i}")
+                        stored = sorted(map(repr, cur.fetchall()))
+                        cur.execute(sql)
+                        self.assertEqual(stored, sorted(map(repr, cur.fetchall())), f"{sql}\n{prefix} after {context}")
+                self.conn.commit()
+
+            register("by_trigger")
+            for statement in before:
+                cur.execute(statement)
+            self.conn.commit()
+            register("by_population")
+            compare("the first rows")
+            writer = self._second_session()
+            try:
+                wc = writer.cursor()
+                wc.execute(f"SET time_zone = '{zone}'")
+                for statement in after:
+                    wc.execute(statement)
+                    compare(statement)
+            finally:
+                writer.close()
+        finally:
+            cur.execute("SET time_zone = DEFAULT")
+
+    def test_a_view_reading_the_seconds_of_a_timestamp_is_exact_in_a_zone_with_second_offsets(self) -> None:
+        """Africa/Monrovia was 44 minutes 30 seconds behind UTC until 1972: SECOND(ts) is not the same in UTC."""
+        self._check_views_in_one_zone(
+            "Africa/Monrovia", ["CREATE TABLE a (id INT PRIMARY KEY, ts TIMESTAMP NULL)"],
+            [
+                "SELECT id, ts, SECOND(ts) AS s FROM a",
+                "SELECT id, ts, EXTRACT(SECOND FROM ts) AS s FROM a",
+                "SELECT id, ts, EXTRACT(MICROSECOND FROM ts) AS u, UNIX_TIMESTAMP(ts) AS e FROM a",
+            ],
+            ["INSERT INTO a VALUES (1, '1971-01-01 00:00:00')"],
+            [
+                "INSERT INTO a VALUES (2, '1971-06-01 12:00:30'), (3, NULL)",
+                "UPDATE a SET ts = '1972-03-01 00:00:00' WHERE id = 1",
+                "UPDATE a SET ts = '1970-06-05 05:05:05' WHERE id = 3",
+                "DELETE FROM a WHERE id = 2",
+            ],
+        )
+
+    def test_a_zone_read_beside_a_timestamp_copy_keeps_the_writers_zone(self) -> None:
+        """A view that copies a TIMESTAMP is maintained in UTC only when nothing else in it reads the session's
+        zone: a literal with an offset (MariaDB rejects one), CONVERT_TZ from the session's zone."""
+        views = [
+            "SELECT id, ts, CONVERT_TZ(at, 'SYSTEM', '+00:00') AS utc FROM c",
+            "SELECT id, ts, at + INTERVAL 1 HOUR AS later FROM c",
+        ]
+        if not self.mariadb:
+            views.append("SELECT id, ts, CAST('2024-07-01 10:00:00+00:00' AS DATETIME) AS k FROM c")
+        self._check_views_in_one_zone(
+            "Europe/Berlin", ["CREATE TABLE c (id INT PRIMARY KEY, ts TIMESTAMP NULL, at DATETIME)"], views,
+            ["INSERT INTO c VALUES (1, '2024-07-01 00:00:00', '2024-07-01 11:00:00')"],
+            [
+                "INSERT INTO c VALUES (2, '2024-01-15 08:00:00', '2024-01-15 09:00:00')",
+                "UPDATE c SET at = '2024-10-27 02:30:00' WHERE id = 1",
+                "DELETE FROM c WHERE id = 2",
+            ],
+        )
+
+    def test_a_virtual_generated_column_over_a_timestamp_is_read_in_the_writers_zone(self) -> None:
+        """A VIRTUAL generated column is evaluated where it is read: a trigger pinned to UTC would compute
+        ``CAST(ts AS CHAR)`` and ``HOUR(ts)`` in UTC while the live view computes them in the session's zone. A
+        STORED one is a value written with the row, and a view that copies it is still maintained in UTC."""
+        views = [
+            "SELECT id, ts, g FROM vg",
+            "SELECT * FROM vg",
+            "SELECT id, ts FROM vg WHERE h = 12",
+            "SELECT vg.id, ts, vu.k FROM vg JOIN vu ON vu.k = vg.g",
+            "SELECT id, ts, s FROM vg",  # the STORED control
+        ]
+        self._check_views_in_one_zone(
+            "Europe/Berlin",
+            [
+                "CREATE TABLE vg (id INT PRIMARY KEY, ts TIMESTAMP NULL, g VARCHAR(40) AS (CAST(ts AS CHAR)) VIRTUAL, "
+                "h INT AS (HOUR(ts)) VIRTUAL, s INT AS (HOUR(ts)) STORED)",
+                "CREATE TABLE vu (id INT PRIMARY KEY, k VARCHAR(40))",
+            ],
+            views,
+            ["INSERT INTO vg (id, ts) VALUES (1, '2024-07-01 12:00:00')",
+             "INSERT INTO vu VALUES (1, '2024-07-01 12:00:00'), (2, '2024-01-15 08:00:00')"],
+            [
+                "INSERT INTO vg (id, ts) VALUES (2, '2024-01-15 08:00:00'), (3, NULL)",
+                "UPDATE vg SET ts = '2024-10-27 02:30:00' WHERE id = 1",
+                "UPDATE vg SET ts = '2024-07-01 12:00:00' WHERE id = 3",
+                "DELETE FROM vg WHERE id = 2",
+            ],
+        )
+
+    def test_a_derived_column_is_a_timestamp_by_its_source_not_by_its_name(self) -> None:
+        """``created`` is a TIMESTAMP of tm and a DATE of the derived table x: x.created compares like a DATE."""
+        self._check_views_in_one_zone(
+            "Europe/Berlin",
+            [
+                "CREATE TABLE u (id INT PRIMARY KEY, dt DATETIME)",
+                "CREATE TABLE tm (id INT PRIMARY KEY, ts TIMESTAMP NULL, created TIMESTAMP NULL)",
+            ],
+            [
+                "SELECT x.id, tm.ts FROM (SELECT id, DATE(dt) AS created FROM u) x JOIN tm ON tm.id = x.id "
+                "WHERE x.created > '2024-01-01'",
+                "WITH x AS (SELECT id, dt + INTERVAL 1 DAY AS created FROM u) "
+                "SELECT x.id, tm.ts FROM x JOIN tm ON tm.id = x.id WHERE x.created > '2024-01-01'",
+            ],
+            ["INSERT INTO u VALUES (1, '2024-02-01 00:00:00'), (2, '2023-02-01 00:00:00')",
+             "INSERT INTO tm VALUES (1, '2024-07-01 00:00:00', NULL), (2, '2024-07-01 00:00:00', NULL)"],
+            ["UPDATE u SET dt = '2023-12-31 23:00:00' WHERE id = 1", "UPDATE u SET dt = '2024-03-01 00:00:00' WHERE id = 2",
+             "UPDATE tm SET ts = '2024-10-27 01:30:00' WHERE id = 2"],
+        )
+
+    def test_distances_and_order_of_timestamps_match_in_one_zone_across_a_dst_gap(self) -> None:
+        """The views the refusal admits, with a pair of instants on both sides of the spring-forward hour."""
+        self._check_views_in_one_zone(
+            "Europe/Berlin", ["CREATE TABLE g (id INT PRIMARY KEY, ts TIMESTAMP NULL, ts2 TIMESTAMP NULL)"],
+            [
+                "SELECT id, TIMESTAMPDIFF(HOUR, ts, ts2) AS h, TIMESTAMPDIFF(MINUTE, ts, ts2) AS m FROM g",
+                "SELECT id, TIMESTAMPDIFF(SECOND, ts, ts2) AS s FROM g",
+                "SELECT id FROM g WHERE ts + INTERVAL 1 HOUR > ts2",
+            ],
+            ["INSERT INTO g VALUES (1, '2024-03-31 01:30:00', '2024-03-31 03:30:00'), "
+             "(2, '2024-03-30 12:00:00', '2024-03-31 12:00:00')"],
+            ["INSERT INTO g VALUES (3, '2024-03-31 01:59:00', '2024-03-31 03:01:00'), (4, '2024-03-30 02:30:00', NULL)",
+             "UPDATE g SET ts2 = '2024-03-31 05:00:00' WHERE id = 4", "UPDATE g SET ts = '2024-03-31 03:00:00' WHERE id = 1"],
+        )
+
     def _restricted_user(self) -> None:
         """A user with only GRANT ALL ON <db>.* cannot read the server-wide
         function catalogs (MySQL performance_schema.user_defined_functions,
@@ -1810,6 +2193,164 @@ class OfflineTests(unittest.TestCase):
     """Offline generation has no catalog: a call of a function that is
     neither modelled nor a known built-in gets the exact full refresh; its
     type needs a CAST where the engine has typed columns."""
+
+    def test_uses_of_a_timestamp_that_depend_on_the_session_zone(self) -> None:
+        schemas = parse_table_schema(
+            "CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, ts2 TIMESTAMP(6) NULL, at DATETIME); "
+            "CREATE TABLE u (id INT PRIMARY KEY, ts DATETIME)",
+            dialect=Dialect.MYSQL,
+        )
+
+        def use(sql: str, mariadb: bool = False, later: bool = False) -> Optional[str]:
+            engine = parse_engine_version("mariadb:11.8" if mariadb else "mysql:8.4")
+            found = first_zone_dependent_timestamp_use(sql, schemas, engine, later)
+            return None if found is None else found.text
+
+        taken = MysqlTests._ZONE_COPY_VIEWS + MysqlTests._ZONE_FREE_VIEWS[:-2] + MysqlTests._ZONE_REMEDY_VIEWS + (
+            "SELECT id, ts FROM u WHERE ts > '2024-01-01'",
+            "SELECT u.ts FROM u JOIN ev ON ev.id = u.id WHERE ev.ts IS NOT NULL",
+            "SELECT id FROM ev WHERE ts IN (SELECT ts2 FROM ev) AND ts BETWEEN ts2 AND ts2 + INTERVAL 1 DAY",
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY ts) AS r, LAG(ts) OVER (ORDER BY id) AS p FROM ev",
+            "WITH c AS (SELECT g, MAX(ts) AS m FROM ev GROUP BY g) SELECT g, m FROM c",
+            "SELECT id, CASE WHEN ts IS NULL THEN ts2 ELSE ts END AS c, EXTRACT(SECOND FROM ts) AS s FROM ev",
+            "SELECT TIMESTAMP '2024-01-01 00:00:00' AS c, id FROM ev",
+            # A derived column is judged by what it holds, not by a TIMESTAMP column of another table that shares its name.
+            "SELECT x.id, ev.ts FROM (SELECT id, DATE(at) AS ts2 FROM ev) AS x JOIN ev ON ev.id = x.id "
+            "WHERE x.ts2 > '2024-01-01'",
+            "WITH x AS (SELECT id, at + INTERVAL 1 DAY AS ts FROM ev) SELECT id FROM x WHERE x.ts > '2024-01-01'",
+        )
+        for sql in taken:
+            for mariadb in (False, True):
+                with self.subTest(taken=sql, mariadb=mariadb):
+                    self.assertIsNone(use(sql, mariadb))
+        dependent = MysqlTests._ZONE_DEPENDENT_VIEWS + (
+            "SELECT * FROM (SELECT ts + INTERVAL 1 HOUR AS x FROM ev) AS d",
+            "WITH c (x) AS (SELECT ts FROM ev) SELECT YEAR(x) AS y FROM c",
+            "SELECT id FROM ev WHERE ts IN ('2024-01-01 00:00:00', ts2)",
+            "SELECT id, CASE ts WHEN at THEN 1 ELSE 0 END AS c FROM ev",
+            "SELECT id, IFNULL(ts, '2024-01-01 00:00:00') AS c FROM ev",
+            "SELECT id, CONCAT(ts, '') AS c FROM ev",
+            "SELECT g, SUM(ts) AS s FROM ev GROUP BY g",
+            "SELECT id, DATE_ADD(ts, INTERVAL 1 DAY) AS c FROM ev",
+            "SELECT id, TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', ts) AS c FROM ev",
+            "SELECT ev.id FROM ev JOIN u USING (ts)",
+            "SELECT g, DATE(MAX(ts)) AS d FROM ev GROUP BY g",  # computed when stored, unless read later
+            "SELECT d.id FROM (SELECT id, ts + INTERVAL 1 HOUR AS w FROM ev) AS d WHERE d.w > '2024-01-01'",
+            "SELECT d.id FROM (SELECT id, ts AS w FROM ev) AS d WHERE d.w > '2024-01-01'",
+        )
+        for sql in dependent:
+            with self.subTest(dependent=sql):
+                self.assertIsNotNone(use(sql))
+        # Read later: the reader view computes what surrounds an aggregate, not the aggregate's argument.
+        for sql in MysqlTests._ZONE_FREE_VIEWS[-2:]:
+            with self.subTest(read_later=sql):
+                self.assertIsNone(use(sql, later=True))
+        for sql in ("SELECT g, MAX(DATE(ts)) AS m FROM ev GROUP BY g", "SELECT DATE(ts) AS d FROM ev GROUP BY DATE(ts)",
+                    "SELECT g, MAX(ts + INTERVAL 1 HOUR) AS m FROM ev GROUP BY g"):
+            with self.subTest(stored=sql):
+                self.assertIsNotNone(use(sql, later=True))
+        # MariaDB types NULLIF of two TIMESTAMPs as TIMESTAMP; MySQL does not.
+        nullif = "SELECT id, NULLIF(ts, ts2) AS c FROM ev"
+        self.assertEqual((use(nullif) is None, use(nullif, mariadb=True) is None), (False, True))
+        # A literal with an offset against a TIMESTAMP: a trigger does not read it as the live view does (TODO.md).
+        offset = "SELECT id FROM ev WHERE ts > '2024-07-01 10:00:00+00:00'"
+        for mariadb in (False, True):
+            self.assertIsNotNone(use(offset, mariadb))
+
+    def test_the_planner_reports_a_zone_dependent_timestamp(self) -> None:
+        ddl = "CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL)"
+        for sql, refused, utc in (
+            ("SELECT id, DATE(ts) AS d FROM ev", True, False),
+            ("SELECT g, DATE(MAX(ts)) AS d FROM ev GROUP BY g", False, False),
+            ("SELECT id FROM ev WHERE ts < ts", False, False),
+            ("SELECT id, ts FROM ev", False, True),
+            ("SELECT id, g FROM ev", False, False),
+        ):
+            with self.subTest(sql=sql), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    ddl, f"CREATE VIEW mv AS {sql}", dialect=Dialect.MYSQL, engine_version="mysql:8.4",
+                    ignore_limitations=True,
+                )
+                self.assertEqual("NONDETERMINISTIC_EXPR" in [lim.code for lim in plan.limitations], refused)
+                pinned = any("SET SESSION time_zone = '+00:00';" in ddl for ddl in plan.trigger_ddls)
+                self.assertEqual((plan.utc_maintenance, pinned), (utc, utc))
+
+    def test_only_a_view_that_copies_timestamps_is_maintained_in_utc(self) -> None:
+        schemas = parse_table_schema(
+            "CREATE TABLE ev (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, ts2 TIMESTAMP NULL, at DATETIME)",
+            dialect=Dialect.MYSQL,
+        )
+        copies = MysqlTests._ZONE_COPY_VIEWS + MysqlTests._ZONE_REMEDY_VIEWS[:1] + (
+            "SELECT id, ts FROM ev WHERE ts IS NOT NULL AND g > 1",
+            "SELECT id, CASE WHEN g > 1 THEN ts ELSE ts2 END AS c, IFNULL(ts, ts2) AS n FROM ev",
+            "SELECT id, (ts) AS p, EXTRACT(MICROSECOND FROM ts) AS u, MICROSECOND(ts) AS m FROM ev",
+            "SELECT id, ts, CAST('2024-01-01 00:00:00' AS DATETIME) AS k, at FROM ev WHERE at > '2024-01-01'",
+            "SELECT d.id FROM (SELECT id, g AS ts2 FROM ev) AS d WHERE d.ts2 > 1",  # ts2 is a TIMESTAMP of ev, not of d
+            "WITH c (x) AS (SELECT ts FROM ev) SELECT x AS y FROM c",
+            "SELECT id, (SELECT e.ts FROM ev AS e WHERE e.id = ev.id) AS c FROM ev",
+        )
+        compares = tuple(
+            sql for sql in MysqlTests._ZONE_FREE_VIEWS if "ts" in sql
+        ) + (
+            "SELECT id FROM ev WHERE ts = ts2",
+            "SELECT id FROM ev WHERE ts IN (SELECT ts2 FROM ev)",
+            "SELECT id, ts FROM ev ORDER BY ts LIMIT 1",
+            "SELECT id, ts FROM ev ORDER BY 2 LIMIT 1",
+            "SELECT DISTINCT ts AS x FROM ev",
+            "SELECT ts AS x FROM ev UNION SELECT ts2 FROM ev",
+            "SELECT ev.id FROM ev JOIN ev AS e USING (ts)",
+            "SELECT ev.id FROM ev NATURAL JOIN ev AS e",
+            "SELECT id, NULLIF(ts, ts2) AS c FROM ev",
+            "SELECT id, CASE ts WHEN ts2 THEN 1 ELSE 0 END AS c FROM ev",
+            "SELECT id FROM (SELECT id, ts AS x, ts2 AS y FROM ev) AS d WHERE x < y",
+            "SELECT id FROM (SELECT g AS id, ts AS x FROM ev UNION ALL SELECT id, ts2 FROM ev) AS d WHERE x > x",
+            "WITH c (p, q) AS (SELECT id, ts FROM ev) SELECT p FROM c WHERE q = q",
+            "SELECT id, (SELECT e.ts FROM ev AS e WHERE e.id = ev.id) < ts AS c FROM ev",
+            # Seconds differ in a zone with a historic offset of a fraction of a minute (Africa/Monrovia until 1972).
+            "SELECT id, ts, SECOND(ts) AS s FROM ev",
+            "SELECT id, ts, EXTRACT(SECOND FROM ts) AS s FROM ev",
+            # Something else that reads the session's zone: the writer's zone is the one a reader of it computes.
+            "SELECT id, ts, CAST('2024-07-01 10:00:00+00:00' AS DATETIME) AS k FROM ev",
+            "SELECT id, ts FROM ev WHERE at < '2024-07-01 10:00:00+00:00'",
+            "SELECT id, ts, CONVERT_TZ(at, 'SYSTEM', '+00:00') AS u FROM ev",
+            "SELECT id, ts, UNIX_TIMESTAMP('2024-01-01 00:00:00') AS u FROM ev",
+            "SELECT id, ts, UNIX_TIMESTAMP(ts + 0) AS u FROM ev",
+            "SELECT id, ts, ABS(g) AS a FROM ev",
+        )
+        for sql in copies:
+            with self.subTest(copies=sql):
+                self.assertTrue(copies_timestamps_only(sql, schemas))
+        for sql in compares:
+            with self.subTest(compares=sql):
+                self.assertFalse(copies_timestamps_only(sql, schemas))
+
+    def test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin(self) -> None:
+        """The pin is refused on the view's own text: by the name of a VIRTUAL column, through a ``*`` or a derived
+        table; a STORED column, a VIRTUAL one the view does not read and a table the view does not name keep it."""
+        schemas = parse_table_schema(
+            "CREATE TABLE vg (id INT PRIMARY KEY, ts TIMESTAMP NULL, g VARCHAR(40) AS (CAST(ts AS CHAR)) VIRTUAL, "
+            "h INT AS (HOUR(ts)) STORED, k INT AS (id + 1)); CREATE TABLE pl (id INT PRIMARY KEY, ts TIMESTAMP NULL)",
+            dialect=Dialect.MYSQL,
+        )
+        pinned = (
+            "SELECT id, ts, h FROM vg", "SELECT id, ts FROM vg", "SELECT vg.id, ts FROM vg WHERE h = 12",
+            "SELECT id, ts FROM pl", "SELECT * FROM pl",
+            "SELECT pl.id, pl.ts FROM pl JOIN vg ON vg.h = pl.id", "SELECT pl.id, pl.ts FROM pl, vg",
+        )
+        left = (
+            "SELECT id, ts, g FROM vg", "SELECT * FROM vg", "SELECT vg.* FROM vg", "SELECT id, ts, K FROM vg",
+            "SELECT id, ts FROM vg WHERE g IS NOT NULL", "SELECT d.x, d.ts FROM (SELECT g AS x, ts FROM vg) AS d",
+            "WITH c AS (SELECT id, ts, g FROM vg) SELECT id, ts FROM c",
+            "SELECT pl.id, pl.ts FROM pl JOIN vg ON vg.g = pl.id", "SELECT pl.id, pl.ts, (SELECT g FROM vg LIMIT 1) FROM pl",
+            "SELECT * FROM pl JOIN vg ON vg.id = pl.id",
+        )
+        for sql in pinned:
+            with self.subTest(pinned=sql):
+                self.assertTrue(copies_timestamps_only(sql, schemas))
+        for sql in left:
+            with self.subTest(left=sql):
+                self.assertFalse(copies_timestamps_only(sql, schemas))
 
     def test_unix_timestamp_is_taken_only_of_a_timestamp_column_read_from_its_table(self) -> None:
         schemas = parse_table_schema(

@@ -625,9 +625,29 @@ class DialectBaseMixin(MixinHost):
         tt = parse_type_text(data_type, self.dialect)
         return tt is None or tt.head_words[0] in self._MARIADB_TRIGGER_ROW_CRASH_TYPES
 
+    def _sqlite_never_matches(self, ts: TableSchema, alias: str) -> str:
+        """A ``WHERE`` condition on ``ts`` (read as ``alias``) that no row satisfies: an equality
+        with NULL on a unique key, so that SQLite plans one key probe and estimates one row, not
+        a table scan. Qualified by ``alias``: an unqualified ``rowid`` could bind to a table of
+        an enclosing statement."""
+        if ts.without_rowid:
+            keys = [self._q(c) for c in ts.effective_pk_columns()]
+        else:
+            taken = {c.lower() for c in ts.columns}
+            keys = [next((a for a in ("rowid", "_rowid_", "oid") if a not in taken), "")]
+        return " AND ".join(f"{alias}.{k} = NULL" for k in keys if k) or "0"
+
     def _trigger_row_derived_table(self, ts: TableSchema, record_prefix: str, alias: str) -> str:
         """The single-row derived table ``(SELECT <prefix>.<col> AS <col>, ...) AS <alias>``
         that presents the trigger row (``OLD``/``NEW``) of ``ts`` as a table.
+
+        On SQLite the row is the first arm of a ``UNION ALL`` whose second arm reads no row of
+        ``ts``. A trigger row reference has no column affinity, so a join on the bare row
+        compares differently from the table (an INTEGER column against an ``ANY`` column
+        misses its match); the arm gives every column its declared affinity. The compound is
+        also never flattened into the joining query, whose constant propagation otherwise
+        drops a column collation. The arm's one-key probe keeps the planner's one-row
+        estimate for the row, so the row stays the outer loop (O(1) per write).
 
         On MariaDB a column of a type in `_MARIADB_TRIGGER_ROW_CRASH_TYPES` is projected as
         ``COALESCE(<prefix>.<col>, NULL)``, which returns the value, its type, charset,
@@ -642,7 +662,14 @@ class DialectBaseMixin(MixinHost):
                 ref = f"COALESCE({ref}, NULL)"
             items.append(f"{ref} AS {self._q(name)}")
         from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
-        return f"(SELECT {', '.join(items)}{from_dual}) AS {alias}"
+        row = f"SELECT {', '.join(items)}{from_dual}"
+        if self.dialect == Dialect.SQLITE:
+            cols = ", ".join(self._q(name) for name in ts.columns)
+            row = (
+                f"{row} UNION ALL SELECT {cols} FROM {self._q_source(ts.name)} AS __mv_never "
+                f"WHERE {self._sqlite_never_matches(ts, '__mv_never')}"
+            )
+        return f"({row}) AS {alias}"
 
     def _engine_trigger_sources(self) -> Dict[str, str]:
         """Key -> relation SQL of each table the engine reports the view names

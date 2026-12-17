@@ -27,6 +27,11 @@ in parallel inside one job without letting them interfere:
   reported, tasks never started are listed as "not run". The exit status is
   non-zero whenever a task failed, so a stopped run is never green.
 
+After the task table the summary prints the host's CPU count and model and the CPU
+use (busy, iowait, idle, steal) of the parallel and of the serial phase, read from
+/proc/stat: it shows whether ``--jobs`` saturates the runner and whether the runner
+was slowed by its neighbours. It is advisory and never changes the exit status.
+
 Each task's output is buffered and printed as one block when the task ends, so
 logs never interleave. The script fails if any task fails. A task is never
 retried: only the database create/drop around it (infrastructure, not code
@@ -369,6 +374,58 @@ def run_parallel_phase(
         th.join()
 
 
+# Host probe (advisory, printed in the summary): how busy the runner's CPUs were during
+# the parallel and the serial phase, so a job's task wall time can be told apart from
+# the work it did. `steal` is time the hypervisor gave to other guests: a runner that
+# runs the same tasks slower than its peers shows it there. Never affects the result.
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+
+
+def read_cpu_times(path: str = "/proc/stat") -> Optional[Dict[str, int]]:
+    """Cumulative CPU jiffies of the aggregate ``cpu`` line, or None where unavailable."""
+    try:
+        with open(path, encoding="ascii") as fh:
+            parts = fh.readline().split()
+    except OSError:
+        return None
+    if not parts or parts[0] != "cpu" or len(parts) < 1 + len(CPU_FIELDS):
+        return None
+    try:
+        return dict(zip(CPU_FIELDS, (int(x) for x in parts[1:1 + len(CPU_FIELDS)])))
+    except ValueError:
+        return None
+
+
+def describe_cpu_use(before: Optional[Dict[str, int]], after: Optional[Dict[str, int]]) -> str:
+    """Percent of the CPU time between two snapshots spent busy and, of it, per kind."""
+    if before is None or after is None:
+        return "CPU use unavailable"
+    delta = {k: after[k] - before[k] for k in CPU_FIELDS}
+    total = sum(delta.values())
+    if total <= 0 or min(delta.values()) < 0:
+        return "CPU use unavailable"
+    pct = {k: 100.0 * v / total for k, v in delta.items()}
+    user = pct["user"] + pct["nice"]
+    system = pct["system"] + pct["irq"] + pct["softirq"]  # busy = user + system: neither idle, iowait nor steal
+    return (f"CPU {user + system:.0f}% busy (user {user:.0f}%, system {system:.0f}%), "
+            f"{pct['iowait']:.0f}% iowait, {pct['idle']:.0f}% idle, {pct['steal']:.0f}% steal")
+
+
+def describe_host() -> str:
+    """CPU count, model and load average of the host, for the summary."""
+    model = ""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+            model = next((line.split(":", 1)[1].strip() for line in fh if line.startswith("model name")), "")
+    except OSError:
+        pass
+    try:
+        load = " ".join(f"{x:.2f}" for x in os.getloadavg())
+    except OSError:
+        load = "?"
+    return f"{os.cpu_count() or '?'} CPUs ({model or 'model unknown'}), load average at start {load}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, required=True, help="tasks run concurrently in the parallel phase")
@@ -424,6 +481,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     servers = _servers()
     lock = threading.Lock()
     t0 = time.monotonic()
+    host = describe_host()
+    cpu_start = read_cpu_times()
     log(f"{len(args.task)} parallel task(s) with --jobs {args.jobs}, then {len(args.serial)} serial task(s); "
         f"per-task databases on: {', '.join(s.env_var for s in servers) or 'none (SQLite only)'}")
     exclusive = re.compile(args.one_at_a_time) if args.one_at_a_time else None
@@ -448,8 +507,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_one,
         stop.is_set,
     )
+    cpu_parallel_end = read_cpu_times()
     for task in (t for t in tasks if t.serial and not stop.is_set()):
         run_one(task)
+    cpu_end = read_cpu_times()
     wall = time.monotonic() - t0
     if args.durations:
         save_durations(args.durations, durations, tasks)
@@ -460,6 +521,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  {mark} {task.seconds:7.1f}s  {'[serial] ' if task.serial else ''}{task.command}")
     busy = sum(t.seconds for t in tasks)
     print(f"Wall {wall:.1f}s for {busy:.1f}s of task time (x{busy / wall if wall else 0:.2f}).")
+    print(f"Host: {host}")
+    print(f"Host, parallel phase (--jobs {args.jobs}): {describe_cpu_use(cpu_start, cpu_parallel_end)}")
+    if args.serial:
+        print(f"Host, serial phase: {describe_cpu_use(cpu_parallel_end, cpu_end)}")
     failed = [t for t in tasks if t.rc is not None and t.rc != 0]
     not_run = [t for t in tasks if t.rc is None]
     if not_run:

@@ -1287,7 +1287,11 @@ def gate_job_inventory_errors(workflows: Dict[str, Dict[str, Any]], root: Path =
 # GitHub runs at most this many jobs at once for this repository (measured: the
 # maximum over 26 full runs is exactly 20). The jobs of a run beyond it only
 # queue behind the first finishers: the 21st gate job started 4.6 minutes late.
+# The gate stays one job below the cap: `lint` (seconds, uncounted below) and other
+# workflows' jobs share it, and in run 49997343259 (20 gate jobs) two gate jobs
+# waited 5.4 and 6.8 minutes while the longest job ran 12.5.
 CONCURRENT_JOB_CAP = 20
+GATE_JOB_LIMIT = CONCURRENT_JOB_CAP - 1
 NOT_RUNNER_GATE_JOBS = ("classify", "docs-only")
 # `lint` gates the merge but holds a runner for seconds, beside the matrix: not counted while it has
 # no `needs` and a timeout of at most this.
@@ -1314,9 +1318,10 @@ def gate_job_count_errors(workflow: Dict[str, Any]) -> List[str]:
             and not (j == "lint" and not jobs[j].get("needs")
                      and int(jobs[j].get("timeout-minutes") or 360) <= SHORT_GATE_JOB_MINUTES)]
     total = sum(gate_job_cells(jobs[j]) for j in gate)
-    if total > CONCURRENT_JOB_CAP:
-        return [f"ci.yml expands to {total} gate jobs, above the {CONCURRENT_JOB_CAP} that can run at once: "
-                f"the surplus jobs queue behind the first finishers; repack jobs by recorded duration instead"]
+    if total > GATE_JOB_LIMIT:
+        return [f"ci.yml expands to {total} gate jobs, above the {GATE_JOB_LIMIT} the gate may use (at most "
+                f"{CONCURRENT_JOB_CAP} run at once, lint and other workflows share them): the surplus jobs queue "
+                f"behind the first finishers; repack jobs by recorded duration instead"]
     return []
 
 
@@ -1802,12 +1807,12 @@ class TestWorkflowHygiene(unittest.TestCase):
         # The count is the real matrix expansion: one more cell is one more job.
         self.assertEqual({j: gate_job_cells(ci["jobs"][j]) for j in ("sqlite", "sqlite-mutation", "sqlite-compat",
                                                                       "postgres", "mysql", "mysql-compat")},
-                         {"sqlite": 2, "sqlite-mutation": 2, "sqlite-compat": 1, "postgres": 6, "mysql": 4,
+                         {"sqlite": 2, "sqlite-mutation": 2, "sqlite-compat": 1, "postgres": 6, "mysql": 3,
                           "mysql-compat": 5})
         wf = copy.deepcopy(ci)
         wf["jobs"]["mysql-compat"]["strategy"]["matrix"]["include"].append(
             {"mariadb-version": "99.0", "part": "suites+modules", "suites": "yes", "modules": "yes"})
-        self.assertTrue(any("21 gate jobs" in e for e in gate_job_count_errors(wf)), gate_job_count_errors(wf))
+        self.assertTrue(any("20 gate jobs" in e for e in gate_job_count_errors(wf)), gate_job_count_errors(wf))
 
     def test_sqlite_job_reports_a_red_run_before_its_pool(self) -> None:
         """The cheap meta checks come before the pool, and the pool stops starting tasks after a failure."""
@@ -2756,6 +2761,35 @@ class TestCiParallelRunner(unittest.TestCase):
                          "postgresql://u:p@127.0.0.1:5432/mvw_task03")
         self.assertEqual(self.cp._replace_db("mysql://root:pw@127.0.0.1:3306/matview_test", "mvw_task00"),
                          "mysql://root:pw@127.0.0.1:3306/mvw_task00")
+
+    def test_host_probe_reports_cpu_use_per_phase_and_never_affects_the_result(self) -> None:
+        import tempfile
+
+        def line(**jiffies: int) -> str:
+            return "cpu  " + " ".join(str(jiffies.get(k, 0)) for k in self.cp.CPU_FIELDS) + " 0 0 0\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stat = Path(tmp) / "stat"
+            stat.write_text(line(user=100, system=50, idle=800, iowait=40, steal=10) + "cpu0 1 2 3\n")
+            before = self.cp.read_cpu_times(str(stat))
+            self.assertEqual(before["user"], 100)
+            stat.write_text(line(user=400, system=150, idle=1000, iowait=40, steal=110))
+            after = self.cp.read_cpu_times(str(stat))
+            # delta: user 300, system 100, idle 200, steal 100 -> 700 jiffies; busy = 400/700 (steal is not busy)
+            self.assertEqual(self.cp.describe_cpu_use(before, after),
+                             "CPU 57% busy (user 43%, system 14%), 0% iowait, 29% idle, 14% steal")
+            for bad in ("", "cpu 1 2 3\n", "intr 1 2 3 4 5 6 7 8 9\n", "cpu a b c d e f g h\n"):
+                stat.write_text(bad)
+                self.assertIsNone(self.cp.read_cpu_times(str(stat)), bad)
+            self.assertIsNone(self.cp.read_cpu_times(str(Path(tmp) / "missing")))
+        self.assertEqual(self.cp.describe_cpu_use(None, after), "CPU use unavailable")
+        self.assertEqual(self.cp.describe_cpu_use(after, before), "CPU use unavailable")  # counters never go back
+        self.assertEqual(self.cp.describe_cpu_use(after, after), "CPU use unavailable")  # empty interval
+        rc, out = self._main("--jobs", "2", "--task", f"{sys.executable} -c pass", "--serial", f"{sys.executable} -c pass")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^Host: .* CPUs \(.*\), load average at start ")
+        self.assertRegex(out, r"(?m)^Host, parallel phase \(--jobs 2\): CPU ")
+        self.assertRegex(out, r"(?m)^Host, serial phase: CPU ")
 
 
 def _release_watch() -> Any:
