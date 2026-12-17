@@ -92,11 +92,45 @@ class ApplySchemaDdlTests(SchemaLifecycleCase):
         self.assertEqual(rows(self.conn, self.select)[1], [repr(("z", 1, 9))])
         self.assert_maintained("after DROP and CREATE")
 
+    def test_a_column_added_under_select_star_reaches_the_view(self) -> None:
+        self.register("SELECT * FROM t")
+        self.manager.apply_schema_ddl("ALTER TABLE t ADD COLUMN x INTEGER")
+        self.assertEqual(rows(self.conn, "SELECT * FROM mv")[0], ["id", "g", "v", "x"])
+        self.assert_maintained("after ADD COLUMN")
+
     def test_an_unfinished_backfill_is_not_completed_by_unrelated_ddl(self) -> None:
         self.manager.register_view(f"CREATE VIEW mv AS {GROUPED}", populate=False)
         self.manager.apply_schema_ddl("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
         self.assertEqual(self.manager.check_schema_drift(), {"mv": "backfill_incomplete"})
         self.assertEqual(rows(self.conn, "SELECT * FROM mv")[1], [])
+
+
+class SelectStarFollowsAddColumnTests(SchemaLifecycleCase):
+    """SQLite re-expands ``*`` at every read of the original view."""
+
+    STARS = (
+        "SELECT * FROM t",
+        "SELECT t.* FROM t",
+        "SELECT x.* FROM t AS x WHERE x.g IS NOT NULL",
+        "SELECT DISTINCT * FROM t",
+    )
+
+    def test_repair_view_expands_the_star_again(self) -> None:
+        for select in self.STARS:
+            with self.subTest(select=select):
+                self.setUp()
+                self.register(select)
+                self.conn.execute("ALTER TABLE t ADD COLUMN x INTEGER DEFAULT 7")
+                self.assertEqual(self.manager.check_schema_drift(), {"mv": "drifted"})
+                self.assertEqual(self.manager.repair_view("mv"), {"mv": "rebuilt"})
+                self.assertEqual(rows(self.conn, "SELECT * FROM mv")[0], ["id", "g", "v", "x"])
+                self.assert_maintained("after repair_view")
+
+    def test_the_stored_definition_is_the_one_written(self) -> None:
+        self.register("SELECT * FROM t")
+        stored = self.manager.get_catalog()["mv"]["view_sql"]
+        self.assertIn("*", stored)
+        self.assertNotIn("AS id", stored)
 
 
 if __name__ == "__main__":
