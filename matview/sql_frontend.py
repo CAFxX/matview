@@ -3133,6 +3133,52 @@ def _parse_single_agg_expr(
     )
 
 
+def _is_non_pg_catalog_qualified_fn(node: sqlglot_exp.Expr, dialect: Dialect) -> bool:
+    """Whether ``node`` is a call qualified with a schema other than pg_catalog
+    (a user function that merely shares a built-in's name)."""
+    parent = node.parent
+    if isinstance(parent, sqlglot_exp.Filter) and parent.this is node:
+        gp = parent.parent
+        if isinstance(gp, sqlglot_exp.Column) and gp.this is parent and gp.args.get("table") is not None:
+            if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(gp.args.get("table")):
+                return True
+            return _is_quoted_non_lowercase_call(node)
+        parent = gp
+    if isinstance(parent, sqlglot_exp.Dot) and parent.expression is node:
+        if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(parent.this):
+            return True
+        return _is_quoted_non_lowercase_call(node)
+    return False
+
+
+def _is_aggregate_call_node(
+    node: sqlglot_exp.Expr,
+    dialect: Dialect = Dialect.SQLITE,
+    extra_names: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether ``node`` itself is a call of a built-in (or catalog-classified)
+    aggregate. Window and subquery context is the caller's concern."""
+    if isinstance(node, sqlglot_exp.AggFunc):
+        return not is_sqlite_scalar_minmax_node(node, _sqlglot_dialect(dialect)) and not _is_non_pg_catalog_qualified_fn(
+            node, dialect
+        )
+    if not isinstance(node, sqlglot_exp.Anonymous):
+        return False
+    name_up = node.name.upper()
+    if name_up in extra_names:
+        return True  # catalog-classified aggregate, qualified or not
+    if _is_non_pg_catalog_qualified_fn(node, dialect):
+        return False
+    if dialect == Dialect.SQLITE and name_up in ("MIN", "MAX") and len(node.expressions) >= 2:
+        return False
+    return (
+        name_up in _FN_TO_AGG_ENUM
+        or name_up in _STATISTICAL_ALIAS_NAMES
+        or name_up == "COUNT"
+        or name_up in known_aggregate_names(_sqlglot_dialect(dialect))
+    )
+
+
 def _contains_aggregate_call(
     expr: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -3145,44 +3191,10 @@ def _contains_aggregate_call(
         return False
     if ast_node.find(sqlglot_exp.Window) or ast_node.find(sqlglot_exp.Subquery, sqlglot_exp.Select):
         return False
-    def _is_non_pg_catalog_qualified_fn(node: sqlglot_exp.Expr) -> bool:
-        parent = node.parent
-        if isinstance(parent, sqlglot_exp.Filter) and parent.this is node:
-            gp = parent.parent
-            if isinstance(gp, sqlglot_exp.Column) and gp.this is parent and gp.args.get("table") is not None:
-                if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(gp.args.get("table")):
-                    return True
-                return _is_quoted_non_lowercase_call(node)
-            parent = gp
-        if isinstance(parent, sqlglot_exp.Dot) and parent.expression is node:
-            if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(parent.this):
-                return True
-            return _is_quoted_non_lowercase_call(node)
-        return False
-
-    sg_d_name = _sqlglot_dialect(dialect)
-    for agg_n in ast_node.find_all(sqlglot_exp.AggFunc):
-        if is_sqlite_scalar_minmax_node(agg_n, sg_d_name):
-            continue
-        if not _is_non_pg_catalog_qualified_fn(agg_n):
-            return True
-    for anon_node in ast_node.find_all(sqlglot_exp.Anonymous):
-        if anon_node.name.upper() in extra_names:
-            return True  # catalog-classified aggregate, qualified or not
-        if _is_non_pg_catalog_qualified_fn(anon_node):
-            continue
-        name_up = anon_node.name.upper()
-        if dialect == Dialect.SQLITE and name_up in ("MIN", "MAX") and len(anon_node.expressions) >= 2:
-            continue
-        if (
-            name_up in _FN_TO_AGG_ENUM
-            or name_up in _STATISTICAL_ALIAS_NAMES
-            or name_up == "COUNT"
-            or name_up in known_aggregate_names(_sqlglot_dialect(dialect))
-            or name_up in extra_names
-        ):
-            return True
-    return False
+    return any(
+        _is_aggregate_call_node(n, dialect, extra_names)
+        for n in ast_node.find_all(sqlglot_exp.AggFunc, sqlglot_exp.Anonymous)
+    )
 
 
 _PG_NON_FN_HEADS = frozenset({
