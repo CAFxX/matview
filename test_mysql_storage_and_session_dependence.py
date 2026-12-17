@@ -545,3 +545,74 @@ def test_a_null_group_key_registers_and_equals_the_live_view(make_env, target: T
         env.execute(sql)
         env.commit()
         _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
+
+
+# HAVING over a group key the view does not select: the store holds it in a hidden or aliased column, and the
+# reader (a view over the store) filters on that column. Every engine reads the same planner rewrite, so SQLite
+# runs it natively too; ``5`` is MySQL-invalid (it names a source column that is only inside the grouped
+# expression).
+_HAVING_SCHEMA = {
+    "mysql": "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, s VARCHAR(20)) ENGINE=InnoDB",
+    "sqlite": "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, x INTEGER, s TEXT)",
+}
+_HAVING_DML = (
+    "INSERT INTO t VALUES (1, 1, 5, 'a'), (2, 2, 6, 'b'), (3, 2, 7, NULL), (4, NULL, 8, 'c'), (5, 3, 9, 'a'), (6, 3, NULL, NULL)",
+    "INSERT INTO t VALUES (7, 1, 1, 'a'), (8, 4, 2, 'b')",
+    "UPDATE t SET g = 3 WHERE id = 1",
+    "UPDATE t SET g = NULL, x = 100 WHERE id IN (2, 5)",
+    "UPDATE t SET g = g + 1",
+    "DELETE FROM t WHERE id IN (3, 8)",
+    "DELETE FROM t",
+    "INSERT INTO t VALUES (9, 5, 1, 'z')",
+)
+_HAVING_VIEWS = [
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING t.g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING t.g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING g > 1",
+    "SELECT COUNT(*) AS c, MAX(x) AS m FROM t GROUP BY g, s HAVING g > 1 AND s IS NOT NULL",
+    "SELECT g AS key_g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1 AND SUM(x) > 5",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g IS NULL OR COUNT(*) > 1",
+    "SELECT s, COUNT(*) AS c FROM t GROUP BY s, g HAVING g <> 3",
+    # An aggregate whose alias is the name of a group key's source column: HAVING g is the key, COUNT(*) the count.
+    "SELECT g AS k, COUNT(*) AS g FROM t GROUP BY g HAVING COUNT(*) > 1 OR g > 2",
+    "SELECT g AS k, SUM(x) AS g FROM t GROUP BY g HAVING SUM(x) > 5",
+]
+
+
+@pytest.mark.parametrize("target", _params(("mysql", "sqlite")))
+@pytest.mark.parametrize("select", _HAVING_VIEWS)
+def test_having_on_a_group_key_the_view_does_not_select(make_env, target: Target, select: str) -> None:
+    """TODO.md (HAVING on a column that is not selected): the reader filtered on the source column name, which the
+    store does not have (error 1054 / no such column), so every read of the view failed."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_HAVING_SCHEMA[target.family]])
+    vd = ViewDef("v_having", select)
+    env.views = [vd]
+    env.execute(_HAVING_DML[0])
+    env.commit()
+    env.register(vd)
+    env.check("registered")
+    for sql in _HAVING_DML[1:]:
+        env.execute(sql)
+        env.rollback()
+        env.check(f"rolled back: {sql}")
+        env.execute(sql)
+        env.commit()
+        env.check(sql)
+
+
+@pytest.mark.parametrize("target", _params(("sqlite",)))
+def test_having_on_an_expression_group_key_the_view_does_not_select(make_env, target: Target) -> None:
+    """The same for a grouped expression (MySQL does not accept ``g`` inside it, SQLite does)."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_HAVING_SCHEMA["sqlite"]])
+    vd = ViewDef("v_having_expr", "SELECT COUNT(*) AS c FROM t GROUP BY g + 1 HAVING g + 1 > 2")
+    env.views = [vd]
+    env.execute(_HAVING_DML[0])
+    env.commit()
+    env.register(vd)
+    env.check("registered")
+    for sql in _HAVING_DML[1:]:
+        env.execute(sql)
+        env.commit()
+        env.check(sql)

@@ -2894,6 +2894,27 @@ MUTANTS = (
         target_test="test_mysql_refusal_rules.GroupByTrue.test_mariadb_groups_by_the_first_select_item",
     ),
     Mutant(
+        name="having-reads-a-group-key-from-its-source-column-name",
+        source_path="matview/planner.py",
+        original="else _extract_agg_calls_from_expr(self._having_over_stored_group_keys(v.having_clause))",
+        replacement="else _extract_agg_calls_from_expr(v.having_clause)",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
+    ),
+    Mutant(
+        name="having-reads-group-keys-after-the-aggregates-became-store-columns",
+        source_path="matview/planner.py",
+        original="else _extract_agg_calls_from_expr(self._having_over_stored_group_keys(v.having_clause))",
+        replacement="else (lambda r: (self._having_over_stored_group_keys(r[0]), r[1]))(_extract_agg_calls_from_expr(v.having_clause))",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_an_aggregate_named_like_a_key_column_is_not_a_key_reference",
+    ),
+    Mutant(
+        name="having-key-match-keeps-the-table-qualifier",
+        source_path="matview/planner.py",
+        original="                    if single_source:\n                        col.set(\"table\", None)\n",
+        replacement="",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',

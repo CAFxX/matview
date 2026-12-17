@@ -2883,10 +2883,12 @@ class PlannerMixin(MixinHost):
 
         rewritten_having: Optional[str] = None
         if v.having_clause:
+            # The group keys are read before the aggregates become store columns: a store column of an aggregate
+            # may carry the name of a group key's source column.
             rh, ok_h = (
                 (v.having_clause, False)
                 if v.having_clause in subquery_agg_texts
-                else _extract_agg_calls_from_expr(v.having_clause)
+                else _extract_agg_calls_from_expr(self._having_over_stored_group_keys(v.having_clause))
             )
             if ok_h:
                 # Also strip table qualifiers on group columns in HAVING if they match group aliases
@@ -2935,6 +2937,51 @@ class PlannerMixin(MixinHost):
                 rewritten_having = v.having_clause
 
         return work_items, reader_exprs, extra_having_items, rewritten_having, all_ok
+
+    def _having_over_stored_group_keys(self, having: str) -> str:
+        """``having`` with each reference to a group key (outside aggregates and subqueries) replaced by the store
+        column that holds the key: the reader filters the store, whose key column carries the select alias or,
+        when the key is not selected, the hidden ``__mv_grp_*`` name, never the source column's."""
+        sg_d = _sqlglot_dialect(self.dialect)
+        single_source = len(self.view.joins) <= 1
+
+        def key_of(node: sqlglot_exp.Expr) -> str:
+            node = node.copy()
+            for col in [node, *node.find_all(sqlglot_exp.Column)]:
+                if isinstance(col, sqlglot_exp.Column):
+                    if single_source:
+                        col.set("table", None)
+                    col.set("this", sqlglot_exp.Identifier(this=col.name.lower(), quoted=False))
+            return node.sql(sg_d)
+
+        stored: Dict[str, str] = {}
+        for group_expr in self._resolve_effective_group_by_exprs():
+            try:
+                stored[key_of(parse_sql_ast(group_expr, dialect=self.dialect))] = self._group_col_alias(group_expr)
+            except sqlglot.errors.SqlglotError:
+                continue
+        if not stored:
+            return having
+        try:
+            root = parse_sql_ast(having, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return having
+        changed = False
+
+        def to_stored(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            nonlocal changed
+            if isinstance(node, (sqlglot_exp.Literal, sqlglot_exp.Boolean, sqlglot_exp.Null)):
+                return node
+            if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:
+                return node
+            column = stored.get(key_of(node))
+            if column is None or (isinstance(node, sqlglot_exp.Column) and not node.table and node.name == column):
+                return node
+            changed = True
+            return parse_sql_ast(self._q(column), dialect=self.dialect)
+
+        rewritten = root.transform(to_stored)
+        return rewritten.sql(sg_d) if changed else having
 
     def _resolve_effective_group_by_exprs(self) -> Tuple[str, ...]:
         if not self.view.group_by_cols:
