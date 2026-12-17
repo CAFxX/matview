@@ -132,5 +132,40 @@ class KeywordColumnTests(unittest.TestCase):
                 )
 
 
+CASE_SCHEMA = (
+    "CREATE TABLE Tt (Id INTEGER PRIMARY KEY, G INTEGER, V INTEGER) STRICT;"
+    "CREATE TABLE UU (id INTEGER PRIMARY KEY, tid INTEGER, W INTEGER) STRICT;"
+)
+CASE_ROWS = ["INSERT INTO Tt VALUES (1, 1, 10)", "INSERT INTO UU VALUES (1, 1, 5)"]
+CASE_DML = [
+    "INSERT INTO Tt VALUES (2, 1, 20)",
+    "INSERT INTO uu VALUES (2, 2, 7)",
+    "UPDATE TT SET v = 11, g = 2 WHERE id = 1",
+    "UPDATE Uu SET w = 8 WHERE id = 1",
+    "DELETE FROM tT WHERE id = 2",
+    "DELETE FROM UU",
+    "INSERT INTO tt VALUES (3, 3, 30)",
+]
+# SQLite folds ASCII case in table and column names: every spelling names the same object.
+CASE_VIEWS = [
+    "SELECT id, v FROM Tt",
+    "SELECT id, v FROM tt",
+    "SELECT id, v FROM tT",
+    "SELECT ID, V FROM TT",
+    "SELECT g, SUM(v) AS s, COUNT(*) AS n FROM tt GROUP BY g",
+    "SELECT G, MAX(V) AS m FROM Tt GROUP BY G",
+    "SELECT tt.id, uu.w FROM tt JOIN uu ON uu.tid = tt.id",
+    "SELECT a.id, b.W FROM TT a JOIN Uu b ON b.TID = a.ID",
+    "SELECT t.g, COUNT(*) AS n FROM main.tt t GROUP BY t.g",
+]
+
+
+class AsciiCaseTests(unittest.TestCase):
+    def test_every_ascii_spelling_of_a_table_or_column_registers_and_matches_the_live_view(self) -> None:
+        for select in CASE_VIEWS:
+            with self.subTest(select=select):
+                assert_exact_through_dml(self, CASE_SCHEMA, CASE_ROWS, select, CASE_DML)
+
+
 if __name__ == "__main__":
     unittest.main()

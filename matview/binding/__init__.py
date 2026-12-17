@@ -495,8 +495,12 @@ def trigger_relations(
     try:
         if engine == "sqlite":
             marks = ", ".join("?" for _ in names)
-            cur.execute(f"SELECT 'main', tbl_name FROM main.sqlite_schema WHERE type = 'trigger' AND name IN ({marks}) "
-                        f"UNION SELECT 'temp', tbl_name FROM temp.sqlite_schema WHERE type = 'trigger' AND name IN ({marks})",
+            # A trigger records its table as written in CREATE TRIGGER; SQLite names the table whatever the
+            # ASCII case (NOCASE folds ASCII only, like SQLite's own identifier matching).
+            spelled = ("COALESCE((SELECT r.name FROM main.sqlite_schema r WHERE r.type IN ('table', 'view') "
+                       "AND r.name = tr.tbl_name COLLATE NOCASE), tr.tbl_name)")
+            cur.execute(f"SELECT 'main', {spelled} FROM main.sqlite_schema tr WHERE tr.type = 'trigger' AND tr.name IN ({marks}) "
+                        f"UNION SELECT 'temp', {spelled} FROM temp.sqlite_schema tr WHERE tr.type = 'trigger' AND tr.name IN ({marks})",
                         tuple(names + names))  # a tuple: libSQL rejects any other sequence
         elif engine == "postgres":
             assert function_schema is not None, "PostgreSQL trigger names are unique per table only"

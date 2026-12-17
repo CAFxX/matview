@@ -3568,6 +3568,13 @@ MUTANTS = (
         replacement="""out.append(f'"{text}"' if False and""",
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
     ),
+    Mutant(
+        name="sqlite-trigger-table-matched-by-exact-spelling",
+        source_path="matview/binding/__init__.py",
+        original="AND r.name = tr.tbl_name COLLATE NOCASE)",
+        replacement="AND r.name = tr.tbl_name)",
+        target_test="test_sqlite_name_resolution.AsciiCaseTests.test_every_ascii_spelling_of_a_table_or_column_registers_and_matches_the_live_view",
+    ),
 )
 
 
