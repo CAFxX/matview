@@ -1429,6 +1429,16 @@ that sets and verifies the recursive-triggers pragma (no CLI;
 PRAGMA recursive_triggers = ON;   -- on every connection that writes source tables
 ```
 
+A view that calls a function SQLite does not have built in (an application
+function registered with `create_function(..., deterministic=True)`, or one from
+a loaded extension) needs that function on every writer connection as well, with
+the definition of the connection that registered the view: the maintenance
+triggers call it inside the writer's own statement. A connection without it
+fails every write to the source tables with `no such function`, and one with
+another definition stores values the live view does not return. Registration
+announces this with the note `SQLITE_APPLICATION_FUNCTION` (a function not
+registered `deterministic=True` is refused: `NONDETERMINISTIC_EXPR`).
+
 Because recursive triggers are enabled, a user trigger that updates its own
 source table fires again for its own UPDATE. Under SQLite's default it would
 fire once; with the setting on, an unguarded self-update recurses until SQLite's

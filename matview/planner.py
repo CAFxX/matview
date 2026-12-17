@@ -23,6 +23,7 @@ from .aggregate_semantics import is_sqlite_scalar_minmax_node
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
+    SQLITE_APPLICATION_FUNCTION,
     SQLITE_STRICT_RECOMMENDED,
     Diagnostic,
     DiagnosticSeverity,
@@ -4501,6 +4502,12 @@ class PlannerMixin(MixinHost):
         "STRICT needs SQLite 3.37 or newer."
     )
 
+    _DIAGNOSTIC_STRATEGY = {
+        MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
+        MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
+        MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
+    }
+
     def _sqlite_strict_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """NOTE (never a warning) when a non-STRICT SQLite source table costs this view something.
 
@@ -4510,11 +4517,6 @@ class PlannerMixin(MixinHost):
         exactness never depends on it."""
         if self.dialect != Dialect.SQLITE:
             return ()
-        strategy_map = {
-            MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
-            MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
-            MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
-        }
         ps = self.primary_schema
         if ps is None or not ps.columns or ps.strict:
             return ()
@@ -4578,7 +4580,7 @@ class PlannerMixin(MixinHost):
                     code=SQLITE_STRICT_RECOMMENDED,
                     severity=DiagnosticSeverity.NOTE,
                     view=self.logical_view_name,
-                    strategy=strategy_map[strategy],
+                    strategy=self._DIAGNOSTIC_STRATEGY[strategy],
                     columns=cols,
                     expressions=(),
                     message=(
@@ -4590,6 +4592,35 @@ class PlannerMixin(MixinHost):
                 )
             )
         return tuple(out)
+
+    def _sqlite_application_function_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """The note that every connection writing the source tables must define the functions the view calls
+        that SQLite does not have built in (``raw_view.application_functions``): the maintenance triggers run
+        them inside the writer's statement."""
+        functions = self.raw_view.application_functions
+        if self.dialect != Dialect.SQLITE or not functions:
+            return ()
+        names = ", ".join(functions)
+        tables = ", ".join(sorted(self.raw_view.referenced_tables))
+        return (
+            Diagnostic(
+                code=SQLITE_APPLICATION_FUNCTION,
+                severity=DiagnosticSeverity.NOTE,
+                view=self.logical_view_name,
+                strategy=self._DIAGNOSTIC_STRATEGY[strategy],
+                columns=(),
+                expressions=functions,
+                message=(
+                    f"{NOTE_LEAD} define {names} on every connection that writes {tables}, with the definition of the "
+                    f"connection that registered the view. Why: the maintenance triggers call the function inside the "
+                    f"writer's own statement, so a connection without it fails every write with 'no such function', and "
+                    f"one with another definition stores other values than the live view returns. To change it: select a "
+                    f"column of the base table that the writer fills in, or register the function on every connection "
+                    f"before it writes (sqlite3: create_function(name, narg, func, deterministic=True))."
+                ),
+                details={"functions": list(functions), "tables": sorted(self.raw_view.referenced_tables)},
+            ),
+        )
 
     def _mysql_generated_index_key_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Warn when a MySQL source table has an index on a generated column
@@ -4719,11 +4750,6 @@ class PlannerMixin(MixinHost):
         if not indexed_gen:
             return ()
 
-        strategy_map = {
-            MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
-            MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
-            MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
-        }
         out: List[Diagnostic] = []
         seen_matches: Set[Tuple[str, str, str, str]] = set()
         for item in self.view.select_items:
@@ -4750,7 +4776,7 @@ class PlannerMixin(MixinHost):
                         code=MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
                         severity=DiagnosticSeverity.INFO,
                         view=self.logical_view_name,
-                        strategy=strategy_map[strategy],
+                        strategy=self._DIAGNOSTIC_STRATEGY[strategy],
                         columns=(item.alias,),
                         expressions=(item.raw_expr.strip(),),
                         message=(
@@ -5129,7 +5155,10 @@ class PlannerMixin(MixinHost):
         )
         strategy_diagnostics = list(self._fallback_diagnostics(raw_plan.strategy))
         strategy_diagnostics.extend(self._mysql_generated_index_key_diagnostics(raw_plan.strategy))
-        strict_notes = self._sqlite_strict_notes(raw_plan.strategy)
+        strict_notes = (
+            *self._sqlite_strict_notes(raw_plan.strategy),
+            *self._sqlite_application_function_notes(raw_plan.strategy),
+        )
         strategy_diagnostics.extend(strict_notes)
         if strict_notes and diagnostics is not None:
             # Plan diagnostics are immutable; create a new value with the
