@@ -6039,3 +6039,48 @@ def test_pg_nested_user_triggers_and_self_reentrancy(make_env) -> None:
     assert {k: v.status for k, v in mgr.diff_views(view_sqls).items()} == {vn: "NOOP" for vn, _ in views}
     assert mgr.repair_view("mv_nt_alg") == {"mv_nt_alg": "repaired"}
     _assert_all_exact("after repair_view")
+
+
+# Grouping by the primary key lets the select list carry columns, and
+# expressions over columns, that the key only determines (PostgreSQL's
+# functional dependency rule). Their value changes with the row while the key
+# stays, so the algebraic delta (one entry per key and expression value) wrote
+# two rows for one key ("ON CONFLICT DO UPDATE command cannot affect row a
+# second time") or kept the stale value. Such views must match the live view
+# after every kind of write: value change under a stable key, key change,
+# insert, delete, bulk, rolled back.
+PK_GROUPED = (
+    ViewDef("v_pkg_concat", "SELECT t.id, COUNT(*) AS c, concat(t.g, t.v) AS d FROM t GROUP BY 1"),
+    ViewDef(
+        "v_pkg_mixed",
+        "SELECT t.id, SUM(t.w) AS sw, t.v AS bare, upper(concat(t.g, t.m)) AS e, MAX(t.v) AS mv FROM t GROUP BY t.id",
+    ),
+    ViewDef(
+        "v_pkg_join",
+        "SELECT t.id, d.name, COUNT(*) AS c, concat(t.g, d.name) AS x FROM t JOIN d ON t.g = d.g GROUP BY t.id, d.name",
+        join=True,
+    ),
+)
+PK_GROUPED_DML = (
+    "UPDATE t SET v = v + 1 WHERE id % 7 = 0",
+    "UPDATE t SET g = g + 1, m = m + 1 WHERE id % 5 = 0",
+    "UPDATE t SET id = id + 100000 WHERE id % 11 = 0",
+    "INSERT INTO t (id, g, v, w, m) VALUES (900001, 1, 5, 6, 7.5), (900002, 2, NULL, NULL, NULL)",
+    "UPDATE d SET name = name || 'x' WHERE g % 2 = 0",
+    "DELETE FROM t WHERE id % 13 = 0",
+    "UPDATE t SET w = w + 1",
+)
+
+
+@pytest.mark.parametrize("view", PK_GROUPED, ids=lambda v: v.name)
+def test_group_by_primary_key_with_expressions_over_non_key_columns(make_env, view: ViewDef) -> None:
+    env = make_env(views=[view], seed=True)
+    assert _strategy(env, view.name) != "algebraic_delta", _strategy(env, view.name)
+    env.check("after registration")
+    for stmt in PK_GROUPED_DML:
+        env.execute(stmt)
+        env.commit()
+        env.check(stmt)
+    env.execute("UPDATE t SET v = 123456, g = g + 1")
+    env.rollback()
+    env.check("after a rolled-back bulk UPDATE")
