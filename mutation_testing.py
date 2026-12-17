@@ -3687,6 +3687,27 @@ MUTANTS = (
         replacement="return trigger_drift.get(view_name)",
         target_test="test_sqlite_schema_lifecycle.RepairAfterTableSwapTests.test_repair_view_moves_the_triggers_to_the_table_now_named_as_the_source",
     ),
+    Mutant(
+        name="sync-views-ignores-triggers-on-a-renamed-table",
+        source_path="matview/manager.py",
+        original="elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:\n                # Same definition",
+        replacement="elif (drift := trigger_drift.get(v_name)) is not None:\n                # Same definition",
+        target_test="test_sqlite_schema_lifecycle.RepairAfterTableSwapTests.test_sync_views_reports_the_swap_like_check_schema_drift",
+    ),
+    Mutant(
+        name="apply-schema-ddl-leaves-drifted-views-unrepaired",
+        source_path="matview/manager.py",
+        original="if view_status not in self._SYNC_OUTCOMES:",
+        replacement="if False:",
+        target_test="test_sqlite_schema_lifecycle.ApplySchemaDdlTests.test_a_table_swap_is_resynchronized",
+    ),
+    Mutant(
+        name="apply-schema-ddl-repairs-an-unfinished-backfill",
+        source_path="matview/manager.py",
+        original='"unchanged", "dropped", "backfill_incomplete"})',
+        replacement='"unchanged", "dropped"})',
+        target_test="test_sqlite_schema_lifecycle.ApplySchemaDdlTests.test_an_unfinished_backfill_is_not_completed_by_unrelated_ddl",
+    ),
 )
 
 

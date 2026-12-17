@@ -1305,8 +1305,15 @@ class MaterializedViewManager:
             self._commit()
         if auto_sync_views:
             catalog = self.get_catalog()
-            if catalog:
-                self.sync_views([entry["view_sql"] for entry in catalog.values()])
+            if not catalog:
+                return
+            status = self.sync_views([entry["view_sql"] for entry in catalog.values()])
+            # sync_views leaves a view whose definition is unchanged but whose maintenance the DDL broke
+            # (a table dropped and recreated or swapped by renames: its triggers are gone or on the old
+            # table) as reported; repair rebuilds it.
+            for view_name, view_status in status.items():
+                if view_status not in self._SYNC_OUTCOMES:
+                    self.repair_view(view_name)
 
     def _views_affected_by_ddl(self, statements: Sequence[str]) -> List[str]:
         """Registered complete views a DDL script could force to be replaced.
@@ -3568,6 +3575,10 @@ class MaterializedViewManager:
             utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
         )
 
+    # ``sync_views`` statuses that are not drift: the view was brought to the definition, or is unchanged and
+    # maintained (an unfinished backfill is running elsewhere, not broken by DDL).
+    _SYNC_OUTCOMES = frozenset({"created", "updated", "unchanged", "dropped", "backfill_incomplete"})
+
     @_manager_owned_operation("sync_views")
     def sync_views(
         self,
@@ -3686,12 +3697,12 @@ class MaterializedViewManager:
                     compiled_plan=plan,
                 )
                 status[v_name] = "updated"
-            elif v_name in trigger_drift:
+            elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:
                 # Same definition, but maintenance triggers are gone (e.g. a
-                # failed bulk_changes() recovery) or misplaced (PostgreSQL
-                # partitions attached/detached later): writes are not
-                # maintained exactly.
-                status[v_name] = trigger_drift[v_name]
+                # failed bulk_changes() recovery), misplaced (PostgreSQL
+                # partitions attached/detached later) or on a table renamed
+                # away from the source: writes are not maintained exactly.
+                status[v_name] = drift
             elif self._is_backfill_incomplete(catalog[v_name]):
                 # Same definition, but a pk-range backfill is running elsewhere
                 # or was interrupted: not "unchanged" (not complete).
