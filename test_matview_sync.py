@@ -3327,20 +3327,6 @@ class TranspiledConnectionAdapter:
             # job covers the real catalog reads, including an unreadable one.
             return [], 0
 
-        if self.dialect == Dialect.MYSQL and re.match(
-            r"^CREATE\s+ALGORITHM\s*=\s*TEMPTABLE\s+VIEW\s+([A-Za-z0-9_]+)", s, flags=re.I
-        ):
-            m_v = re.match(r"^CREATE\s+ALGORITHM\s*=\s*TEMPTABLE\s+VIEW\s+([A-Za-z0-9_]+)", s, flags=re.I)
-            assert m_v is not None
-            v_name = m_v.group(1)
-            s_v = self._convert_mysql_dml_to_sqlite(s)
-            self._sq_conn.execute(s_v)
-            for op, suf in (("INSERT", "ins"), ("UPDATE", "upd"), ("DELETE", "del")):
-                self._sq_conn.execute(
-                    f"CREATE TRIGGER __ro_my_{v_name}_{suf} INSTEAD OF {op} ON {v_name} BEGIN SELECT RAISE(ABORT, 'read-only'); END;"
-                )
-            return [], 0
-
         if s_up.startswith("CREATE TABLE"):
             if self.dialect == Dialect.MYSQL:
                 s = _strip_mysql_engine_option(s)
