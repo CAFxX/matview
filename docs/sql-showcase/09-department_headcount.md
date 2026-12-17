@@ -2234,10 +2234,10 @@ CREATE TABLE __matview_store_department_headcount (
 <summary>reader view: CREATE VIEW <code>department_headcount</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW department_headcount AS
+CREATE VIEW department_headcount AS
 SELECT department_id, paid_staff, top_salary
-FROM __matview_store_department_headcount
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_department_headcount)
+    AS __matview_store_department_headcount;
 ```
 
 </details>

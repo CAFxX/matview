@@ -1797,10 +1797,10 @@ CREATE INDEX __matview_idx_customer_order_rows__customer_id__auto
 <summary>reader view: CREATE VIEW <code>customer_order_rows</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW customer_order_rows AS
+CREATE VIEW customer_order_rows AS
 SELECT customer_id, name, order_id, amount
-FROM __matview_store_customer_order_rows
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_customer_order_rows)
+    AS __matview_store_customer_order_rows;
 ```
 
 </details>

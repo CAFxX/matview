@@ -2691,10 +2691,9 @@ CREATE INDEX __matview_idx_views_per_day__bucket__g2 ON __matview_store_views_pe
 <summary>reader view: CREATE VIEW <code>views_per_day</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW views_per_day AS
+CREATE VIEW views_per_day AS
 SELECT page, bucket, views
-FROM __matview_store_views_per_day
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_views_per_day) AS __matview_store_views_per_day;
 ```
 
 </details>

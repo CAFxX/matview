@@ -8325,10 +8325,9 @@ CREATE TABLE __matview_store_account_totals (
 <summary>reader view: CREATE VIEW <code>account_totals</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW account_totals AS
+CREATE VIEW account_totals AS
 SELECT account, payments, total
-FROM __matview_store_account_totals
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_account_totals) AS __matview_store_account_totals;
 ```
 
 </details>

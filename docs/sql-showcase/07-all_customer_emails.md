@@ -2531,10 +2531,10 @@ CREATE TABLE __matview_store_all_customer_emails (
 <summary>reader view: CREATE VIEW <code>all_customer_emails</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW all_customer_emails AS
+CREATE VIEW all_customer_emails AS
 SELECT email
-FROM __matview_store_all_customer_emails
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_all_customer_emails)
+    AS __matview_store_all_customer_emails;
 ```
 
 </details>

@@ -103,6 +103,25 @@ def _has_multi_source_scope(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.
 
 
 class DialectEmitMixin(MixinHost):
+    @property
+    def _mysql_reader_reads_derived_store(self) -> bool:
+        """Whether the MySQL reader view reads its store through a derived table.
+
+        The reader view must refuse INSERT/UPDATE/DELETE/REPLACE (1471/1288)
+        yet let the optimizer reach the store's indexes. `ALGORITHM = TEMPTABLE`
+        refuses writes but materializes the whole store for every query the
+        optimizer cannot push a predicate into (a join on the view, ORDER BY ..
+        LIMIT, count, MAX: measured 100x slower at 200k rows on MySQL 8.4).
+        `SELECT .. FROM (SELECT * FROM store) AS store` is merged (index access)
+        and a MySQL view over a derived table is neither updatable nor
+        insertable: the same refusals on MySQL 8.4, 9.7 and 26.10. MariaDB keeps
+        TEMPTABLE: its optimizer skips the updatability check for a UPDATE that
+        becomes a multi-table update (WHERE .. IN (subquery), JOIN) on every
+        merged non-updatable view, and 11.8 and 12.3 crash (signal 11) on a
+        multi-table UPDATE whose target is a view over a derived table.
+        """
+        return not self.engine_version.is_mariadb
+
     def _build_readonly_view_and_triggers(
         self,
         view_name: str,
@@ -150,8 +169,12 @@ class DialectEmitMixin(MixinHost):
                     f"WHERE {base_where};"
                 )
             elif self.dialect == Dialect.MYSQL:
+                if self._mysql_reader_reads_derived_store:
+                    create_head, source, guard = "CREATE VIEW", f"(SELECT * FROM {q_mv_table}) AS {q_mv_table}", ""
+                else:
+                    create_head, source, guard = "CREATE ALGORITHM = TEMPTABLE VIEW", q_mv_table, " AND EXISTS (SELECT 1)"
                 reader_view_ddl = (
-                    f"CREATE ALGORITHM = TEMPTABLE VIEW {q_db_view} AS\n"
+                    f"{create_head} {q_db_view} AS\n"
                     f"WITH RECURSIVE __mv_bits(__mv_b) AS (\n"
                     f"    SELECT 0 UNION ALL SELECT 1\n"
                     f"), __mv_seq(__mv_n, __mv_max) AS (\n"
@@ -163,9 +186,9 @@ class DialectEmitMixin(MixinHost):
                     f"    WHERE __mv_seq.__mv_n * 2 + __mv_bits.__mv_b <= __mv_seq.__mv_max\n"
                     f")\n"
                     f"SELECT {proj_csv}\n"
-                    f"FROM {q_mv_table}\n"
+                    f"FROM {source}\n"
                     f"JOIN __mv_seq ON __mv_seq.__mv_n <= {q_mv_table}.{q_rep}\n"
-                    f"WHERE {base_where} AND EXISTS (SELECT 1);"
+                    f"WHERE {base_where}{guard};"
                 )
                 return reader_view_ddl, [], [], []
             else:
@@ -187,18 +210,20 @@ class DialectEmitMixin(MixinHost):
                     f"WHERE {base_where};"
                 )
         elif self.dialect == Dialect.MYSQL:
-            where_cond = (
-                f"({extra_where_filter}) AND EXISTS (SELECT 1)"
-                if extra_where_filter
-                else "EXISTS (SELECT 1)"
-            )
+            derived = self._mysql_reader_reads_derived_store
+            where_cond = extra_where_filter
+            if not derived:
+                where_cond = (
+                    f"({extra_where_filter}) AND EXISTS (SELECT 1)" if extra_where_filter else "EXISTS (SELECT 1)"
+                )
             reader_view_ddl = build_create_view_sql(
                 db_view,
                 mv_table,
                 proj_exprs,
                 where_sql=where_cond,
                 dialect=self.dialect,
-                algorithm="TEMPTABLE",
+                algorithm=None if derived else "TEMPTABLE",
+                derived_source=derived,
                 allow_qualified_view=False,
             )
             return reader_view_ddl, [], [], []

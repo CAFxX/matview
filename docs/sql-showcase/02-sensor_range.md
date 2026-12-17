@@ -2182,10 +2182,9 @@ CREATE TABLE __matview_store_sensor_range (
 <summary>reader view: CREATE VIEW <code>sensor_range</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW sensor_range AS
+CREATE VIEW sensor_range AS
 SELECT sensor, readings, valued, lowest, highest
-FROM __matview_store_sensor_range
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_sensor_range) AS __matview_store_sensor_range;
 ```
 
 </details>

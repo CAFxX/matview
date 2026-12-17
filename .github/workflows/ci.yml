@@ -416,6 +416,7 @@ jobs:
             --task "pytest -v -rxXs test_m4_census.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
             --task "pytest -v -rxXs test_mysql_storage_and_session_dependence.py" \
+            --task "pytest -v -rxXs test_mysql_reader_view_guard.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "pytest -v -rxXs test_mariadb_fresh_refresh.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
@@ -1035,6 +1036,7 @@ jobs:
             --task "pytest -v -rxXs test_m4_census.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
             --task "pytest -v -rxXs test_mysql_storage_and_session_dependence.py" \
+            --task "pytest -v -rxXs test_mysql_reader_view_guard.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "pytest -v -rxXs test_mariadb_fresh_refresh.py" \
             --task "python3 test_query_ast_materialization.py" \
@@ -1247,6 +1249,7 @@ jobs:
             --task "pytest -v -rxXs test_m4_census.py" \
             --task "pytest -v -rxXs test_mariadb_lob_trigger_rows.py" \
             --task "pytest -v -rxXs test_mysql_storage_and_session_dependence.py" \
+            --task "pytest -v -rxXs test_mysql_reader_view_guard.py" \
             --task "pytest -v -rxXs test_mariadb_correlated_subquery_cache.py" \
             --task "pytest -v -rxXs test_mariadb_fresh_refresh.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
