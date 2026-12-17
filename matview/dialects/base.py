@@ -258,7 +258,13 @@ class DialectBaseMixin(MixinHost):
         return name.upper() in cls._PG_PSEUDOTYPE_BASE_NAMES
 
     def _bounded_ident(self, prefix: str, stem: str, suffix: str = "", max_len: int = 62) -> str:
-        needs_sanitize = not stem or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
+        # PostgreSQL folds an unquoted name, so a generated object name never
+        # carries an upper-case letter (the hash keeps "UP" and "up" apart).
+        needs_sanitize = (
+            not stem
+            or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
+            or (self.dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in stem))
+        )
         safe_stem = _ascii_ident_runs(stem).strip("_").lower() if needs_sanitize else stem
         if needs_sanitize and not safe_stem:
             safe_stem = "v"
