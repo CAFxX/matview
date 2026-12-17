@@ -292,5 +292,81 @@ class StateReadingSourceTests(unittest.TestCase):
         )
 
 
+QUOTED_SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, x INTEGER) STRICT;"
+QUOTED_ROWS = ["INSERT INTO t VALUES (1, 'a', 1)", "INSERT INTO t VALUES (2, 'b', 2)"]
+QUOTED_DML = [
+    "INSERT INTO t VALUES (3, 'a', 3)", "UPDATE t SET g = 'a' WHERE id = 2", "UPDATE t SET x = 9 WHERE id = 1",
+    "DELETE FROM t WHERE id = 3", "INSERT INTO t VALUES (4, 'hello', 4)",
+]
+# SQLite reads a double-quoted word that names no column as a string literal ("DQS"); sqlglot reads a column,
+# and the maintenance SQL then fails on every write.
+DOUBLE_QUOTED_STRINGS = [
+    # (view, the first double-quoted word it refuses, the view with every such word single-quoted)
+    ('SELECT id FROM t WHERE g = "a"', "a", "SELECT id FROM t WHERE g = 'a'"),
+    ('SELECT "hello" AS s FROM t', "hello", "SELECT 'hello' AS s FROM t"),
+    ('SELECT id, "n/a" AS label FROM t', "n/a", "SELECT id, 'n/a' AS label FROM t"),
+    ('SELECT g, COUNT(*) AS n FROM t WHERE g IN ("a", "b") GROUP BY g', "a",
+     "SELECT g, COUNT(*) AS n FROM t WHERE g IN ('a', 'b') GROUP BY g"),
+    ('SELECT g, COUNT(CASE WHEN g = "a" THEN 1 END) AS c FROM t GROUP BY g', "a",
+     "SELECT g, COUNT(CASE WHEN g = 'a' THEN 1 END) AS c FROM t GROUP BY g"),
+    ('WITH c AS (SELECT id, g FROM t) SELECT id FROM c WHERE g = "zzz"', "zzz",
+     "WITH c AS (SELECT id, g FROM t) SELECT id FROM c WHERE g = 'zzz'"),
+]
+# Double-quoted names that do name something stay identifiers.
+DOUBLE_QUOTED_NAMES = [
+    'SELECT id, "g" FROM t',
+    'SELECT "id", "x" AS "y" FROM t WHERE "g" = \'a\'',
+    'SELECT t."g", COUNT(*) AS "n" FROM t GROUP BY t."g"',
+    'SELECT "d"."g" FROM (SELECT g FROM t) AS "d"',
+    'SELECT s, COUNT(*) AS n FROM (SELECT g AS s FROM t) GROUP BY "s"',
+    'WITH c(k) AS (SELECT g FROM t) SELECT "k", COUNT(*) AS n FROM c GROUP BY "k"',
+    'WITH c AS (SELECT id, g FROM t) SELECT "id", "g" FROM c',
+    'SELECT id, g FROM t WHERE "rowid" > 0',
+]
+
+
+class DoubleQuotedStringTests(unittest.TestCase):
+    def test_a_double_quoted_string_literal_is_refused_with_the_single_quoted_remedy(self) -> None:
+        for select, word, _fixed in DOUBLE_QUOTED_STRINGS:
+            with self.subTest(select=select):
+                conn = _connect(QUOTED_SCHEMA, QUOTED_ROWS)
+                try:
+                    with self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                        _install(conn, QUOTED_SCHEMA, select)
+                    message = str(caught.exception)
+                    self.assertIn(f"\"{word}\"", message)
+                    self.assertIn(f"'{word}'", message)  # the remedy
+                finally:
+                    conn.close()
+
+    def test_the_single_quoted_remedy_registers_and_matches_the_live_view(self) -> None:
+        for _select, _word, fixed in DOUBLE_QUOTED_STRINGS:
+            with self.subTest(select=fixed):
+                assert_exact_through_dml(self, QUOTED_SCHEMA, QUOTED_ROWS, fixed, QUOTED_DML)
+
+    def test_double_quoted_names_stay_identifiers(self) -> None:
+        for select in DOUBLE_QUOTED_NAMES:
+            with self.subTest(select=select):
+                assert_exact_through_dml(self, QUOTED_SCHEMA, QUOTED_ROWS, select, QUOTED_DML)
+
+    def test_a_qualified_double_quoted_name_is_never_a_string(self) -> None:
+        conn = _connect(QUOTED_SCHEMA, QUOTED_ROWS)
+        try:
+            with self.assertRaises((UnsupportedMaterializedViewError, ValueError, sqlite3.Error)) as caught:
+                _install(conn, QUOTED_SCHEMA, 'SELECT t."zzz" FROM t')
+            self.assertNotIn("string literal", str(caught.exception))
+        finally:
+            conn.close()
+
+    def test_an_unquoted_keyword_naming_no_column_is_not_turned_into_a_string(self) -> None:
+        # `fetch` is quoted by the keyword rule; with no such column SQLite fails the live view, so must matview.
+        conn = _connect(QUOTED_SCHEMA, QUOTED_ROWS)
+        try:
+            with self.assertRaises((UnsupportedMaterializedViewError, ValueError, sqlite3.Error)):
+                _install(conn, QUOTED_SCHEMA, "SELECT id, fetch FROM t")
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

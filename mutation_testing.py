@@ -3624,6 +3624,41 @@ MUTANTS = (
         replacement="if t is not None and _reads_database_state(str(t))",
         target_test="test_sqlite_name_resolution.StateReadingSourceTests.test_a_table_named_like_a_pragma_function_is_an_ordinary_source",
     ),
+    Mutant(
+        name="sqlite-double-quoted-string-not-refused",
+        source_path="matview/dialects/sqlite.py",
+        original='word.args.get("quoted") and word.name.lower() not in named:',
+        replacement='word.args.get("quoted") and False:',
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_string_literal_is_refused_with_the_single_quoted_remedy",
+    ),
+    Mutant(
+        name="sqlite-double-quoted-alias-refused",
+        source_path="matview/dialects/sqlite.py",
+        original='        named.update(alias.alias.lower() for alias in root.find_all(sqlglot_exp.Alias))\n',
+        replacement='',
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_double_quoted_names_stay_identifiers",
+    ),
+    Mutant(
+        name="sqlite-double-quoted-cte-column-list-refused",
+        source_path="matview/dialects/sqlite.py",
+        original='        named.update(\n            column.name.lower() for table_alias in root.find_all(sqlglot_exp.TableAlias) for column in table_alias.columns\n        )\n',
+        replacement='',
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_double_quoted_names_stay_identifiers",
+    ),
+    Mutant(
+        name="sqlite-double-quoted-implicit-rowid-refused",
+        source_path="matview/dialects/sqlite.py",
+        original='        named = {"rowid", "oid", "_rowid_"}\n',
+        replacement='        named = set()\n',
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_double_quoted_names_stay_identifiers",
+    ),
+    Mutant(
+        name="sqlite-double-quoted-string-over-a-cte-not-refused",
+        source_path="matview/dialects/sqlite.py",
+        original='            if table.name.lower() in cte_names:\n                continue\n',
+        replacement='',
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_string_literal_is_refused_with_the_single_quoted_remedy",
+    ),
 )
 
 
