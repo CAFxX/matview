@@ -2529,10 +2529,9 @@ CREATE INDEX __matview_idx_customer_totals__grp ON __matview_store_customer_tota
 <summary>reader view: CREATE VIEW <code>customer_totals</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW customer_totals AS
+CREATE VIEW customer_totals AS
 SELECT customer_id, order_count, total
-FROM __matview_store_customer_totals
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_customer_totals) AS __matview_store_customer_totals;
 ```
 
 </details>

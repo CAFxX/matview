@@ -1054,10 +1054,9 @@ CREATE TABLE __matview_store_event_sequence (
 <summary>reader view: CREATE VIEW <code>event_sequence</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW event_sequence AS
+CREATE VIEW event_sequence AS
 SELECT id, happened_at, position
-FROM __matview_store_event_sequence
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_event_sequence) AS __matview_store_event_sequence;
 ```
 
 </details>

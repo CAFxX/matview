@@ -1654,10 +1654,9 @@ CREATE INDEX __matview_idx_team_scores__grp ON __matview_store_team_scores (team
 <summary>reader view: CREATE VIEW <code>team_scores</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW team_scores AS
+CREATE VIEW team_scores AS
 SELECT id, team, score, position, running_total
-FROM __matview_store_team_scores
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_team_scores) AS __matview_store_team_scores;
 ```
 
 </details>

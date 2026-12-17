@@ -2029,10 +2029,11 @@ CREATE INDEX __matview_idx_customer_order_stats__dist_currencies__val
 <summary>reader view: CREATE VIEW <code>customer_order_stats</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW customer_order_stats AS
+CREATE VIEW customer_order_stats AS
 SELECT customer_id, order_count, paid_orders, currencies
-FROM __matview_store_customer_order_stats
-WHERE (order_count >= 2) AND EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_customer_order_stats)
+    AS __matview_store_customer_order_stats
+WHERE order_count >= 2;
 ```
 
 </details>

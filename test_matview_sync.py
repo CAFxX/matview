@@ -5886,7 +5886,18 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             plan = generate_materialized_view(schema, view, dialect="mysql", ignore_limitations=True, accept_limitations=FLOAT_OPT_IN)
             self.assertGreaterEqual(len(plan.limitations), 1)
             self.assertGreaterEqual(len(w_rec), 1)
-            self.assertIn("CREATE ALGORITHM = TEMPTABLE VIEW", plan.reader_view_ddl)
+            # MySQL reads the store through a derived table (merged, so the store's indexes
+            # stay usable; a view over a derived table refuses writes); MariaDB keeps TEMPTABLE.
+            self.assertIn("CREATE VIEW", plan.reader_view_ddl)
+            self.assertIn("FROM (SELECT * FROM __matview_store_", plan.reader_view_ddl)
+            self.assertNotIn("TEMPTABLE", plan.reader_view_ddl)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", EngineLimitationWarning)
+            maria_plan = generate_materialized_view(
+                schema, view, dialect="mariadb", ignore_limitations=True, accept_limitations=FLOAT_OPT_IN
+            )
+        self.assertIn("CREATE ALGORITHM = TEMPTABLE VIEW", maria_plan.reader_view_ddl)
+        self.assertNotIn("(SELECT * FROM", maria_plan.reader_view_ddl)
 
     def test_05_non_deterministic_functions_and_right_full_join_lowering(self) -> None:
         schema = """

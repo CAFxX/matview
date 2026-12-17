@@ -1662,10 +1662,10 @@ CREATE TABLE __matview_store_active_customer_labels (
 <summary>reader view: CREATE VIEW <code>active_customer_labels</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW active_customer_labels AS
+CREATE VIEW active_customer_labels AS
 SELECT id, display_name, region
-FROM __matview_store_active_customer_labels
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_active_customer_labels)
+    AS __matview_store_active_customer_labels;
 ```
 
 </details>

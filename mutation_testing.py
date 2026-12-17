@@ -3764,6 +3764,37 @@ MUTANTS = (
         replacement='{"s": "scalar", "a": "scalar", "w": "window"}',
         target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_remedy_names_the_registration_call_of_each_kind_of_function",
     ),
+    # MySQL reader view: a merged derived-table read (index access, writes refused); MariaDB keeps TEMPTABLE.
+    Mutant(
+        name="emitters-mysql-reader-view-materializes-the-store",
+        source_path="matview/dialects/emitters.py",
+        original="        return not self.engine_version.is_mariadb\n",
+        replacement="        return False\n",
+        target_test="test_matview_sync.TestGeneratorAndManagerCodePaths.test_04_engine_limitations_warnings_and_errors",
+    ),
+    Mutant(
+        name="emitters-mariadb-reader-view-reads-a-derived-table",
+        source_path="matview/dialects/emitters.py",
+        original="        return not self.engine_version.is_mariadb\n",
+        replacement="        return True\n",
+        target_test="test_matview_sync.TestGeneratorAndManagerCodePaths.test_04_engine_limitations_warnings_and_errors",
+    ),
+    Mutant(
+        name="emitters-mysql-bag-reader-view-reads-the-plain-store",
+        source_path="matview/dialects/emitters.py",
+        original=(
+            'create_head, source, guard = "CREATE VIEW", f"(SELECT * FROM {q_mv_table}) AS {q_mv_table}", ""'
+        ),
+        replacement='create_head, source, guard = "CREATE VIEW", q_mv_table, ""',
+        target_test="test_p0_pk_swap_and_collation.TestFinding6PkSwapAndShift.test_bag_projection_reader_view_codegen_postgres_and_mysql",
+    ),
+    Mutant(
+        name="sql-frontend-derived-source-reads-the-plain-table",
+        source_path="matview/sql_frontend.py",
+        original="    if derived_source:\n",
+        replacement="    if derived_source and False:\n",
+        target_test="test_matview_sync.TestGeneratorAndManagerCodePaths.test_04_engine_limitations_warnings_and_errors",
+    ),
 )
 
 

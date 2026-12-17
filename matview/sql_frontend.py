@@ -842,11 +842,21 @@ def build_create_view_sql(
     replace: bool = False,
     algorithm: Optional[str] = None,
     allow_qualified_view: bool = True,
+    derived_source: bool = False,
 ) -> str:
-    """Builds a `CREATE [OR REPLACE] [ALGORITHM=...] VIEW` statement via `sqlglot.exp.Create`."""
+    """Builds a `CREATE [OR REPLACE] [ALGORITHM=...] VIEW` statement via `sqlglot.exp.Create`.
+
+    `derived_source` reads `(SELECT * FROM from_table) AS from_table` instead of
+    the table: the select list and `where_sql` still name the table's columns,
+    and the optimizer merges the derived table away, but a MySQL view over a
+    derived table is not updatable or insertable.
+    """
     sg_dialect = _sqlglot_dialect(dialect)
     proj_nodes = [parse_sql_ast(expr, dialect=dialect) for expr in select_exprs]
-    query = sqlglot_exp.select(*proj_nodes).from_(_ast_table_expr(from_table, dialect))
+    source: sqlglot_exp.Expr = _ast_table_expr(from_table, dialect)
+    if derived_source:
+        source = sqlglot_exp.select(sqlglot_exp.Star()).from_(source).subquery(alias=source.this.copy())
+    query = sqlglot_exp.select(*proj_nodes).from_(source)
     if where_sql:
         query = query.where(parse_sql_ast(where_sql, dialect=dialect))
     props = None

@@ -3736,10 +3736,9 @@ CREATE TABLE __matview_store_category_sales (
 <summary>reader view: CREATE VIEW <code>category_sales</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW category_sales AS
+CREATE VIEW category_sales AS
 SELECT category, sale_count, units
-FROM __matview_store_category_sales
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_category_sales) AS __matview_store_category_sales;
 ```
 
 </details>
