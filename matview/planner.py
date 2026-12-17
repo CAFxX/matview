@@ -3414,6 +3414,7 @@ class PlannerMixin(MixinHost):
     def _validate_schema_and_view(self) -> None:
         v = self.view
         self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
+        self._refuse_sqlite_double_quoted_strings()  # before the checks below read the word as a column
         if not v.referenced_tables:
             raise ValueError(f"View '{self.logical_view_name}' does not reference any known base tables.")
         for t_name in v.referenced_tables:
