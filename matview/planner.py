@@ -854,20 +854,61 @@ class PlannerMixin(MixinHost):
         "MAX": (sqlglot_exp.Max, sqlglot_exp.Greatest),
     }
 
+    @classmethod
+    def _sqlite_trusted_call_tokens(cls, sql: str) -> Dict[str, int]:
+        """How many times each name of ``_SQLITE_BUILTIN_CALLS`` is written as a call (a plain word before a
+        parenthesis) in ``sql``; {} when it cannot be tokenized."""
+        try:
+            tokens = sqlglot.tokens.Tokenizer().tokenize(sql)
+        except sqlglot.errors.SqlglotError:
+            return {}
+        counts: Dict[str, int] = {}
+        for token, following in zip(tokens, tokens[1:]):
+            name = token.text.upper()
+            if (
+                following.token_type == SQLGlotTokenType.L_PAREN
+                and token.token_type not in (SQLGlotTokenType.STRING, SQLGlotTokenType.IDENTIFIER)
+                and name in cls._SQLITE_BUILTIN_CALLS
+            ):
+                counts[name] = counts.get(name, 0) + 1
+        return counts
+
+    def _sqlite_text_names_the_users_calls(self) -> bool:
+        """Whether the text the view is maintained from still names its calls as the user wrote them. matview
+        rewrites that text (a plain view inlined, a CTE or derived table inlined) and sqlglot renames functions when
+        it renders (``char_length`` -> ``LENGTH``, ``nvl`` -> ``COALESCE``), which would make an application function
+        look like the built-in. Never when a plain view was inlined; otherwise only when every trusted name is
+        written as often as in the user's own text (a rename moves a call from one name to another, a duplicated or
+        dropped call changes a count), whichever way the text was rewritten."""
+        if self.raw_view.referenced_plain_views:
+            return False
+        user_sql = self.raw_view.original_select_sql or self.raw_view.raw_select_sql
+        return self._sqlite_trusted_call_tokens(self.view.raw_select_sql) == self._sqlite_trusted_call_tokens(user_sql)
+
     @staticmethod
-    def _sqlite_written_name(node: Any) -> Optional[str]:
+    def _sqlite_user_source(node: Any) -> Optional[str]:
+        """The SQL text, as the user wrote it, that ``node`` was parsed from; None when the text is not the user's
+        own (matview regenerated it: a plain view inlined, a generated column's expression rendered by sqlglot),
+        since sqlglot renames functions (``char_length`` -> ``LENGTH``, ``nvl`` -> ``COALESCE``) and CAST types when it
+        renders. Only the trees parsed from the user's own text carry a ``source_sql``."""
+        while node is not None:
+            if "source_sql" in node.meta:
+                return node.meta["source_sql"]
+            node = node.parent
+        return None
+
+    @classmethod
+    def _sqlite_written_name(cls, node: Any) -> Optional[str]:
         """UPPER name a call is written with in the SQL, read back from the source text at the position sqlglot
         recorded for the call (its ``start`` / ``end`` meta), or None when that cannot be recovered: the call came
         from other syntax, or the position or text is not that of a plain unquoted name. sqlglot reads many names
         into one class (``CHAR_LENGTH``, ``LEN`` into Length, ``NVL`` into Coalesce, ``GREATEST`` into Greatest);
         what SQLite calls is what is written."""
         start, end = node.meta.get("start"), node.meta.get("end")
-        anchor = node
-        while anchor is not None and "source_sql" not in anchor.meta:
-            anchor = anchor.parent
-        if start is None or end is None or anchor is None:
+        source = cls._sqlite_user_source(node)
+        if start is None or end is None or source is None:
             return None
-        text = anchor.meta["source_sql"][start:end + 1]
+        text = source[start:end + 1]
         return text.upper() if text.isascii() and text.isidentifier() else None
 
     def _sqlite_builtin_runs(self, node: Any) -> bool:
@@ -877,9 +918,9 @@ class PlannerMixin(MixinHost):
         call when the connection's function catalog was not read or is empty. This is the single decision point for
         trusting a built-in by name."""
         builtins = self.view.sqlite_builtin_functions
-        if not builtins:
+        if not builtins or self._sqlite_user_source(node) is None:
             return False
-        written = self._sqlite_written_name(node)
+        written = self._sqlite_written_name(node)  # None unless the text is the user's own
         if type(node) in self._SQLITE_OPERATOR_FUNCTIONS:
             # ``x LIKE y`` has no position of its own; ``LIKE(y, x)`` is written as the function.
             operator = self._SQLITE_OPERATOR_FUNCTIONS[type(node)]
@@ -996,7 +1037,7 @@ class PlannerMixin(MixinHost):
             expr = parse_sql_ast(column.generation_expr, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return False
-        expr.meta["source_sql"] = column.generation_expr
+        # (the stored expression is rendered by sqlglot, not the user's text: no call is trusted by name in it)
         scope = sqlglot_exp.select(expr).from_(sqlglot_exp.Table(this=sqlglot_exp.to_identifier(table.name, quoted=True)))
         return self._sqlite_provably_integer(scope.expressions[0], scope, seen | {id(column)})
 
@@ -1042,8 +1083,8 @@ class PlannerMixin(MixinHost):
         out: Dict[int, str] = {}
         self._sqlite_cast_texts = out
         root = getattr(self, "_sqlite_float_root", None)
-        if root is None:
-            return out
+        if root is None or self._sqlite_user_source(root) is None:
+            return out  # a CAST type of regenerated text is not what the user wrote
         try:
             tokens = sqlglot.tokens.Tokenizer().tokenize(self.view.raw_select_sql)
         except sqlglot.errors.SqlglotError:
@@ -1160,7 +1201,8 @@ class PlannerMixin(MixinHost):
             root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return out
-        root.meta["source_sql"] = self.view.raw_select_sql  # the text the calls' positions refer to
+        if self._sqlite_text_names_the_users_calls():
+            root.meta["source_sql"] = self.view.raw_select_sql  # the text the calls' positions refer to
         self._sqlite_float_root = root
         for fn in root.find_all(sqlglot_exp.Func):
             name = (fn.name if isinstance(fn, sqlglot_exp.Anonymous) else fn.sql_name()).upper()

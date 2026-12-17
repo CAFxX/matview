@@ -175,7 +175,7 @@ class TestProvablyIntegerArgumentsRegister(IntegerProvabilityBase):
 GENERATED_DDL = (
     "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT, "
     "n INTEGER AS (LENGTH(s)), m INTEGER GENERATED ALWAYS AS (CASE WHEN v > 1 THEN 1 ELSE 0 END) STORED, "
-    "q INTEGER AS (n + 1), r INTEGER AS (n), rr REAL AS (n), f INTEGER AS (w * 2), x TEXT AS (CAST(LENGTH(s) AS TEXT))){strict}"
+    "q INTEGER AS (n + 1), r INTEGER AS (n), rr REAL AS (m), f INTEGER AS (w * 2), x TEXT AS (CAST(LENGTH(s) AS TEXT))){strict}"
 )
 
 
@@ -183,7 +183,7 @@ class TestGeneratedColumns(IntegerProvabilityBase):
     def test_generated_column_is_an_integer_when_its_expression_is(self) -> None:
         for strict in ("", " STRICT") if STRICT_OK else ("",):
             for select in (
-                "SELECT g, SUM(n) AS a, SUM(m) AS b, AVG(r) AS c FROM t GROUP BY g",
+                "SELECT g, SUM(m) AS b, AVG(m) AS c FROM t GROUP BY g",
                 "SELECT g, TOTAL(m) AS a FROM t GROUP BY g",
             ):
                 with self.subTest(strict=strict, select=select):
@@ -191,7 +191,9 @@ class TestGeneratedColumns(IntegerProvabilityBase):
 
     def test_generated_column_with_an_unprovable_expression_or_another_affinity_is_refused(self) -> None:
         for strict in ("", " STRICT") if STRICT_OK else ("",):
-            for column in ("q", "f", "x", "rr"):
+            # n and r call LENGTH: a generated column's stored expression is rendered by sqlglot, which renames
+            # application functions (char_length -> LENGTH), so no call in it is trusted by name
+            for column in ("q", "f", "x", "rr", "n", "r"):
                 with self.subTest(strict=strict, column=column):
                     self.assert_refused_as_float(
                         GENERATED_DDL.format(strict=strict), f"SELECT g, SUM({column}) AS a FROM t GROUP BY g"
@@ -564,6 +566,87 @@ class TestApplicationFunctionsUnderEveryName(IntegerProvabilityBase):
         ):
             with self.subTest(expression=expression):
                 self.assert_refused_or_exact(f"SELECT g, SUM({expression}) AS s FROM t GROUP BY g", setup)
+
+    def test_a_call_inside_a_generated_column_is_not_trusted_by_name(self) -> None:
+        for strict in ("", " STRICT") if STRICT_OK else ("",):
+            with self.subTest(strict=strict):
+                conn = sqlite3.connect(":memory:")
+                self.addCleanup(conn.close)
+                conn.create_function("char_length", 1, lambda a: a, deterministic=True)
+                conn.execute(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, w REAL, n INTEGER AS (char_length(w)))" + strict
+                )
+                conn.execute("INSERT INTO t (id, g, w) VALUES (1, 'a', 1e308), (3, 'a', 1e308)")
+                conn.commit()
+                refusal = _refusal(conn, "SELECT g, SUM(n) AS s FROM t GROUP BY g")
+                self.assertIsNotNone(refusal)
+
+    def test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted(self) -> None:
+        for views, select in (
+            (("CREATE VIEW v0 AS SELECT g, char_length(w) AS n FROM t",), "SELECT g, SUM(n) AS s FROM v0 GROUP BY g"),
+            (
+                ("CREATE VIEW v0 AS SELECT g, char_length(w) AS n FROM t", "CREATE VIEW v1 AS SELECT g, n FROM v0"),
+                "SELECT g, SUM(n) AS s FROM v1 GROUP BY g",
+            ),
+            (("CREATE VIEW v0 AS SELECT g, nvl(w, 1) AS n FROM t",), "SELECT g, SUM(n) AS s FROM v0 GROUP BY g"),
+            (("CREATE VIEW v0 AS SELECT g, w AS n FROM t",), "SELECT g, SUM(char_length(n)) AS s FROM v0 GROUP BY g"),
+            # sqlglot renders the CAST type LONG (NUMERIC affinity in SQLite) as BIGINT (INTEGER affinity)
+            (("CREATE VIEW v0 AS SELECT g, CAST(w AS LONG) AS n FROM t",), "SELECT g, SUM(n) AS s FROM v0 GROUP BY g"),
+        ):
+            with self.subTest(select=select, views=views):
+                def setup(conn: sqlite3.Connection, views: Any = views) -> None:
+                    conn.create_function("char_length", 1, lambda a: a, deterministic=True)
+                    conn.create_function("nvl", 2, lambda a, b: a, deterministic=True)
+                    for view in views:
+                        conn.execute(view)
+                    conn.commit()
+
+                self.assert_refused_or_exact(select, setup)
+
+    def test_a_plain_view_over_built_ins_registers_when_nothing_is_replaced_but_is_not_trusted(self) -> None:
+        # the inlined text is sqlglot's rendering, never the user's: its calls are not trusted, whatever they are
+        conn = self.conn(PLAIN, "CREATE VIEW v0 AS SELECT g, LENGTH(s) AS n FROM t")
+        refusal = _refusal(conn, "SELECT g, SUM(n) AS s FROM v0 GROUP BY g")
+        self.assertIsNotNone(refusal)
+
+    def test_a_cte_or_derived_table_keeps_the_spelling_of_the_calls_it_inlines(self) -> None:
+        # the planner rewrites these into one SELECT: a call is trusted only while it is written as often as in
+        # the user's text (a duplicated or dropped call, or a rename, breaks that)
+        for select in (
+            "WITH c AS (SELECT g, char_length(w) AS n FROM t) SELECT g, SUM(n) AS s FROM c GROUP BY g",
+            "SELECT g, SUM(n) AS s FROM (SELECT g, char_length(w) AS n FROM t) GROUP BY g",
+            "WITH c AS (SELECT g, char_length(w) AS n FROM t) SELECT g, SUM(n) AS s, AVG(n) AS a FROM c GROUP BY g",
+            "WITH c AS (SELECT g, nvl(w, 1) AS n FROM t) SELECT g, SUM(n) AS s FROM c GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                def setup(conn: sqlite3.Connection) -> None:
+                    conn.create_function("char_length", 1, lambda a: a, deterministic=True)
+                    conn.create_function("nvl", 2, lambda a, b: a, deterministic=True)
+
+                self.assert_refused_or_exact(select, setup)
+
+    def test_text_that_matview_rewrote_names_the_users_calls_only_while_every_trusted_name_keeps_its_count(self) -> None:
+        from types import SimpleNamespace
+
+        from matview.planner import PlannerMixin
+
+        class Rewritten(PlannerMixin):
+            def __init__(self, user_sql: str, maintained_sql: str) -> None:
+                self.raw_view = SimpleNamespace(
+                    referenced_plain_views=(), original_select_sql=None, raw_select_sql=user_sql
+                )
+                self.view = SimpleNamespace(raw_select_sql=maintained_sql)
+
+        user = "WITH c AS (SELECT g, char_length(w) AS n, LENGTH(s) AS k FROM t) SELECT g, SUM(n), SUM(k) FROM c"
+        for maintained, expected in (
+            (user, True),
+            ("SELECT g, SUM((char_length(w))), SUM((LENGTH(s))) FROM t", True),  # restructured, calls as written
+            ("SELECT g, SUM((LENGTH(w))), SUM((LENGTH(s))) FROM t", False),  # char_length rendered as LENGTH
+            ("SELECT g, SUM((char_length(w))) FROM t", False),  # a trusted call dropped
+            ("SELECT g, SUM((char_length(w))), SUM((LENGTH(s))), SUM((LENGTH(s))) FROM t", False),  # one duplicated
+        ):
+            with self.subTest(maintained=maintained):
+                self.assertEqual(Rewritten(user, maintained)._sqlite_text_names_the_users_calls(), expected)
 
     def test_an_unreadable_function_catalog_is_refused(self) -> None:
         # an authorizer that IGNOREs the pragma makes it return no row: registration stops there, and the
