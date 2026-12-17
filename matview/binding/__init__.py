@@ -124,8 +124,9 @@ _REMEDIES = {
     BindFailure.UNSTORABLE_TYPE: "cast the column to a type a table can store",
     BindFailure.CLEANUP_FAILED: "drop the named bind view by hand, then retry",
     BindFailure.UNSUPPORTED_READ: (
-        "read the table's current rows (drop the FOR SYSTEM_TIME clause); a view over its history cannot be "
-        "maintained by writes to the table"
+        "read the current rows of tables and views only: drop the FOR SYSTEM_TIME clause (MariaDB history), or "
+        "the PRAGMA table function or catalog table (SQLite); writes to the base tables cannot maintain a view "
+        "over anything else"
     ),
     BindFailure.ROW_LEVEL_SECURITY: (
         "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above, which remove the security "
