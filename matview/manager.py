@@ -72,6 +72,7 @@ from .logical_ir import (
 from . import binding, view_drop
 from .view_drop import DropObject, UnsafeDropError
 from .sql_frontend import (
+    _ASCII_FOLD,
     _extract_created_object,
     _split_top_level,
     _strip_outer_ident_quotes,
@@ -1209,6 +1210,28 @@ class MaterializedViewManager:
                 pass
             self._owned_sa_engine = None
 
+    def view_reference(self, catalog_name: str) -> str:
+        """The user-facing name that resolves to exactly the view registered as
+        ``catalog_name`` (PostgreSQL: quoted, because an unquoted name folds)."""
+        if self.dialect != Dialect.POSTGRES:
+            return catalog_name
+        return '"' + catalog_name.replace('"', '""') + '"'
+
+    def _resolve_user_view_name(self, name: str, catalog: Dict[str, Dict[str, Any]]) -> str:
+        """Catalog name of a view the USER names (drop, repair, diagnostics, CLI).
+
+        PostgreSQL reads a name the way the server does: ``"MixedView"`` (quoted)
+        is exactly that spelling, while an unquoted ``MixedView`` is
+        ``mixedview``. An unquoted name no view is registered under by its folded
+        spelling still matches a view registered with exactly that spelling (the
+        catalog spelling a listing shows). Other engines: exact."""
+        if self.dialect != Dialect.POSTGRES:
+            return self._resolve_catalog_name(name, catalog)
+        if len(name) >= 2 and name[0] == name[-1] == '"':
+            return self._resolve_catalog_name(name[1:-1].replace('""', '"'), catalog)
+        folded = self._resolve_catalog_name(name.translate(_ASCII_FOLD), catalog)
+        return folded if folded in catalog else self._resolve_catalog_name(name, catalog)
+
     def _resolve_catalog_name(self, name: str, catalog: Dict[str, Dict[str, Any]]) -> str:
         if name in catalog:
             return name
@@ -1705,7 +1728,7 @@ class MaterializedViewManager:
         read and UnsafeDropError when ``drop_view()`` would refuse.
         """
         catalog = self._read_catalog(required=True)
-        resolved_name = self._resolve_catalog_name(view_name, catalog)
+        resolved_name = self._resolve_user_view_name(view_name, catalog)
         entry = catalog.get(resolved_name)
         if entry is None:
             return None
@@ -1755,7 +1778,7 @@ class MaterializedViewManager:
             locked = self._acquire_drop_lock(cur)
             try:
                 catalog = self._read_catalog(required=True)
-                resolved_name = self._resolve_catalog_name(view_name, catalog)
+                resolved_name = self._resolve_user_view_name(view_name, catalog)
                 entry = catalog.get(resolved_name)
                 if entry is None:
                     return False
@@ -3246,7 +3269,7 @@ class MaterializedViewManager:
 
         schemas = self.fetch_schema()
         catalog = self.get_catalog()
-        names = [self._resolve_catalog_name(view_name, catalog)] if view_name else list(catalog)
+        names = [self._resolve_user_view_name(view_name, catalog)] if view_name else list(catalog)
         out: Dict[str, List[Any]] = {}
         for name in names:
             entry = catalog.get(name)
@@ -4849,7 +4872,7 @@ class MaterializedViewManager:
         """
         catalog = self.get_catalog()
         if view_name:
-            resolved = self._resolve_catalog_name(view_name, catalog)
+            resolved = self._resolve_user_view_name(view_name, catalog)
             if resolved not in catalog:
                 raise KeyError(f"View {view_name!r} is not registered in {self.catalog_table}")
             target_names = [resolved]
@@ -5554,7 +5577,7 @@ class MaterializedViewManager:
                 # nothing, so it needs no catalog lock.
                 catalog = self._read_catalog(catalog_lock, required=True)
                 if view_names:
-                    resolved = [self._resolve_catalog_name(n, catalog) for n in view_names]
+                    resolved = [self._resolve_user_view_name(n, catalog) for n in view_names]
                     unknown = [n for n, r in zip(view_names, resolved) if r not in catalog]
                     if unknown:
                         raise KeyError(f"bulk_changes(): views not registered in {self.catalog_table}: {unknown}")
