@@ -5816,14 +5816,19 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
                 )
 
     def test_operator_results_are_typed_by_the_server(self) -> None:
-        for select in (
+        cur = self.conn.cursor()
+        cur.execute("SHOW server_version_num")
+        pg_ver = int(cur.fetchone()[0])
+        self.conn.commit()
+        selects = [
             "SELECT id, x ^ 2 AS p FROM t",
             "SELECT id, 2 ^ x AS p FROM t",
             "SELECT id, @ x AS a FROM t",
-            "SELECT id, 0x1F + id AS h FROM t",
-            "SELECT id, 0x1F + x AS h FROM t",
             "SELECT id, x ^ 2 + @ x AS m FROM t",
-        ):
+        ]
+        if pg_ver >= 160000:  # hexadecimal integer literals are PostgreSQL 16+
+            selects += ["SELECT id, 0x1F + id AS h FROM t", "SELECT id, 0x1F + x AS h FROM t"]
+        for select in selects:
             with self.subTest(select=select):
                 self.tearDown()
                 self.setUp()
