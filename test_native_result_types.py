@@ -37,7 +37,7 @@ from matview_sync import (
     UnsupportedMaterializedViewError,
     generate_materialized_view,
 )
-from test_p1_quote_identifiers import (  # the one list of mixed-case views, shared with its offline guard
+from mixed_case_sweep import (
     SWEEP_DML as SWEEP_PG_DML,
     SWEEP_NAMINGS,
     SWEEP_VIEWS as SWEEP_PG_VIEWS,
