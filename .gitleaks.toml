@@ -1,0 +1,10 @@
+# gitleaks configuration for the `lint` job (.github/workflows/ci.yml).
+title = "matview gitleaks"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Environment-variable NAMES that look like keys to the generic-api-key rule"
+regexTarget = "line"
+regexes = ['''"dsn_env_key": "[A-Z0-9_]+_DSN"''']

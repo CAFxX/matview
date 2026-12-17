@@ -1,0 +1,17 @@
+# Bug-class lint gate (`make lint`). Deliberately narrow: pyright covers the
+# type-level checks of matview/ and scripts/; this adds what it does not see
+# (the root test_*.py files are outside pyrightconfig.json) and a few
+# pyflakes bug classes. Style rules (E/W/I, F401) are NOT enabled: the code
+# base is not formatter-managed, and F401 flags intentional re-exports.
+target-version = "py311"
+extend-exclude = ["fixtures", "docs/reviews"]
+
+[lint]
+select = [
+    "E9",    # syntax / IO errors
+    "F63",   # invalid comparisons / assert-on-tuple
+    "F7",    # misplaced break/continue/return/yield
+    "F811",  # redefinition of an unused name
+    "F821",  # undefined name
+    "F841",  # local variable assigned but never used
+]

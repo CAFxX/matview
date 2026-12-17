@@ -1,0 +1,3492 @@
+#!/usr/bin/env python3
+"""Run curated, test-specific source mutants to verify regression sensitivity.
+
+Manual invocation:
+    python mutation_testing.py              # every curated mutant
+    python mutation_testing.py NAME [...]   # selected mutants by name
+    python mutation_testing.py --list       # list mutants and their targets
+    python mutation_testing.py --jobs 4     # same, four mutants at a time
+    python mutation_testing.py --shard 1/3  # the second of three disjoint shards
+
+CI runs this diagnostic in every PR-gate SQLite job (Python 3.11 and 3.15),
+as ``--shard i/n`` tasks of the job's parallel pool (scripts/ci_parallel.py).
+Mutants are independent (each runs in its own temporary copy of the tree), so
+``--jobs N`` runs N of them at once and ``--shard i/n`` selects every n-th
+mutant of the catalogue; every mutant belongs to exactly one shard.
+
+Production code lives in the modular ``matview`` package; ``matview_sync.py``
+is only a re-exporting facade. Each mutant therefore names the package module
+that contains its mutation site. Before any test runs, every mutant's source
+file must exist and its original text must occur exactly once in that file;
+otherwise the run fails loudly instead of silently testing nothing.
+
+Each mutant is applied to an isolated temporary copy of the ``matview``
+package, the facade, and the test module. The run verifies that the copy (not
+an installed or repository package) is what gets imported. The target
+regression must pass unchanged and fail by assertion for the mutant. Syntax,
+import, and setup failures are not counted as killed mutants.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import py_compile
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+ROOT = Path(__file__).resolve().parent
+PACKAGE_DIR = "matview"
+COPIED_FILES: Tuple[str, ...] = (
+    "matview_sync.py",
+    "test_matview_sync.py",
+    "test_native_statistical_aggregates.py",
+    "test_comparison_class.py",
+    "test_query_ast_fuzzer.py",
+    "scripts/ci_lookup.py",
+)
+TARGET_TEST = (
+    "test_matview_sync.TestGeneratorAndManagerCodePaths."
+    "test_25_join_aggregate_decrement_and_group_key_invariants"
+)
+
+
+@dataclass(frozen=True)
+class Mutant:
+    name: str
+    source_path: str
+    original: str
+    replacement: str
+    target_test: str = TARGET_TEST
+
+
+MUTANTS = (
+    # scripts/ci_lookup.py: the master-push tree lookup must fail closed (see CONTRIBUTING.md "CI organization").
+    Mutant(
+        name="ci-lookup-searches-the-tested-commit-name-instead-of-matching-it-exactly",
+        source_path="scripts/ci_lookup.py",
+        original="_TESTED_STEP_RE.fullmatch(",
+        replacement="_TESTED_STEP_RE.search(",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-tree-the-run-tested",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(_sha(tested_tree, "tested tree") == tip_tree,',
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestRetargetedPullRequest."
+            "test_a_run_that_tested_another_base_is_not_evidence_for_the_pushed_tree"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-base-the-run-tested",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(base == TRUNK,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestRetargetedPullRequest."
+            "test_a_run_that_tested_another_base_is_not_evidence_for_the_pushed_tree"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-pull-request-the-run-tested",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(int(number) == pr_number,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-tested-commit-without-the-head-as-parent",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(head in parents,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-rerun-as-evidence",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(attempt == 1,",
+        replacement="    _need(attempt >= 1,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-branch-of-the-run",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(run.get("head_branch") == pr["head"]["ref"],',
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-the-documentation-only-run",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(outcome.get(DOCS_ONLY_JOB_NAME) == Counter({"skipped": 1}),',
+        replacement='    _need(True or outcome.get(DOCS_ONLY_JOB_NAME) == Counter({"skipped": 1}),',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_the_documentation_only_run_of_a_real_pr_is_rejected"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-counts-skipped-gate-jobs-as-successful",
+        source_path="scripts/ci_lookup.py",
+        original='        done = outcome.get(name, Counter())["success"]',
+        replacement='        done = outcome.get(name, Counter())["success"] + outcome.get(name, Counter())["skipped"]',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-check-run-app-id",
+        source_path="scripts/ci_lookup.py",
+        original='and app.get("id") == GITHUB_ACTIONS_APP_ID and app.get("slug") == GITHUB_ACTIONS_APP_SLUG):',
+        replacement='and app.get("slug") == GITHUB_ACTIONS_APP_SLUG):',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-skips-the-tree-comparison",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(_sha(head_tree, "head tree") == tip_tree,',
+        replacement='    _need(_sha(head_tree, "head tree") == head_tree,',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-fails-open-on-an-unexpected-error",
+        source_path="scripts/ci_lookup.py",
+        original="out.write(f\"tree_verified={'true' if evidence else 'false'}\\n\")",
+        replacement="out.write(f\"tree_verified={'true' if evidence or verdict.reason.startswith('unexpected') else 'false'}\\n\")",
+        target_test=(
+            "scripts.test_ci_lookup.TestMain."
+            "test_an_unexpected_error_fails_closed_and_still_exits_zero"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-check-run-outside-the-window",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(-CLOCK_SKEW <= age <= WINDOW,",
+        replacement="    _need(-CLOCK_SKEW <= age,",
+        target_test="scripts.test_ci_lookup.TestWindow.test_age_boundaries",
+    ),
+    Mutant(
+        name="ci-lookup-accepts-a-fork-head",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(_repo_name(head_repo, f"{where} head repo") == repo, f"{where}: head is from a fork")',
+        replacement='    _need(True, f"{where}: head is from a fork")',
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-accepts-several-merged-pull-requests",
+        source_path="scripts/ci_lookup.py",
+        original="    _need(len(numbers) == 1,",
+        replacement="    _need(len(numbers) >= 1,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-the-event-of-the-run",
+        source_path="scripts/ci_lookup.py",
+        original='run.get("event") == "pull_request" and ',
+        replacement="",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-which-commits-landed",
+        source_path="scripts/ci_lookup.py",
+        original="    _need([c.message.rstrip() for c in landed] == messages,",
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-trusts-an-incomplete-listing",
+        source_path="scripts/ci_lookup.py",
+        original="        _need(total is None or total == len(items),",
+        replacement="        _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestPagination."
+            "test_a_listing_that_disagrees_with_its_total_fails_closed"
+        ),
+    ),
+    Mutant(
+        name="ci-lookup-ignores-freshness-of-the-pull-request-head",
+        source_path="scripts/ci_lookup.py",
+        original='    _need(cmp.get("status") in ("ahead", "identical") and cmp.get("behind_by") == 0,',
+        replacement="    _need(True,",
+        target_test=(
+            "scripts.test_ci_lookup.TestEvidenceChecks."
+            "test_every_single_fault_fails_closed_with_its_own_reason"
+        ),
+    ),
+    Mutant(
+        name="mysql-const-table-ignores-a-not-equal-under-a-not",
+        source_path="matview/dialects/mysql.py",
+        original='    return isinstance(node, sqlglot_exp.NEQ) and node.find_ancestor(sqlglot_exp.Not) is not None\n',
+        replacement='    return False\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
+        ),
+    ),
+    Mutant(
+        name="mariadb-engine-is-not-told-to-the-refusal",
+        source_path="matview/dialects/mysql.py",
+        original='            self.subdialect == EngineSubdialect.MARIADB,\n            fresh_refresh=',
+        replacement='            False,\n            fresh_refresh=',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
+        ),
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-admits-having",
+        source_path="matview/dialects/mysql.py",
+        original='            if parent.args.get("having"):\n                return None\n',
+        replacement='',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_admits_by_position",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-admits-window-subqueries",
+        source_path="matview/dialects/mysql.py",
+        original='    if position is not None and not any(isinstance(inner, sqlglot_exp.Window) for inner in subquery.walk()):\n',
+        replacement='    if position is not None:\n',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_admits_by_position",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-admits-unmeasured-positions",
+        source_path="matview/dialects/mysql.py",
+        original='        if isinstance(parent, (sqlglot_exp.Having, sqlglot_exp.Group, sqlglot_exp.Order, sqlglot_exp.Window, sqlglot_exp.Filter)):\n',
+        replacement='        if isinstance(parent, sqlglot_exp.Having):\n',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_admits_by_position",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-on-every-series",
+        source_path="matview/dialects/mysql.py",
+        original='    return tuple(version[:2]) in MARIADB_FRESH_REFRESH_SERIES\n',
+        replacement='    return version[0] >= 11\n',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-keeps-the-null-guard",
+        source_path="matview/maintenance/tier3.py",
+        original='guard_in_subqueries=not fresh',
+        replacement='guard_in_subqueries=True',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-skips-the-privilege-probe-field",
+        source_path="matview/maintenance/tier3.py",
+        original='            temporary_tables.append(q_fresh)\n',
+        replacement='',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-drops-the-users-temporary-table",
+        source_path="matview/name_binding.py",
+        original='f"matview: TEMPORARY table {table} exists; drop or rename it", f"NOT COALESCE(FIND_IN_SET({database}, {owned}), 0) AND "',
+        replacement='f"matview: TEMPORARY table {table} exists; drop or rename it", "FALSE AND "',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-fresh-refresh-marker-forgets-other-databases",
+        source_path="matview/name_binding.py",
+        original="""f"SET {owned} = IF(FIND_IN_SET({database}, {owned}), {owned}, CONCAT_WS(',', {owned}, {database}));",""",
+        replacement='f"SET {owned} = {database};",',
+        target_test="test_query_ast_materialization.MembershipPredicateTests.test_mariadb_fresh_refresh_by_series",
+    ),
+    Mutant(
+        name="mariadb-subquery-left-side-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if filtering and not subquery_left:\n',
+        replacement='    if filtering:\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-all-comparison-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    filtering = not universal and _is_filter_term(node)\n',
+        replacement='    filtering = _is_filter_term(node)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-predicate-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    filtering = not universal and _is_filter_term(node)\n',
+        replacement='    filtering = not universal\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-predicate-under-if-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        replacement='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren, sqlglot_exp.If, sqlglot_exp.EQ)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-predicate-under-a-not-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        replacement='while isinstance(parent, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren, sqlglot_exp.Not)):\n        child, parent = parent, parent.parent\n    if isinstance(parent, sqlglot_exp.Where):\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-not-predicate-in-derived-or-cte-column-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    column = node.find_ancestor(sqlglot_exp.Alias)\n    if isinstance(parent, sqlglot_exp.Not) and column is not None and isinstance(column.parent.parent, (sqlglot_exp.Subquery, sqlglot_exp.CTE)):\n        return True\n    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-predicate-in-select-list-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    if isinstance(parent, (sqlglot_exp.Select, sqlglot_exp.Alias)):\n        return True\n    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-having-term-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    if isinstance(parent, (sqlglot_exp.Where, sqlglot_exp.Having)):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-filter-clause-is-admitted",
+        source_path="matview/dialects/mysql.py",
+        original='    if isinstance(parent, sqlglot_exp.Where):\n        return isinstance(parent.parent, sqlglot_exp.Select)\n',
+        replacement='    if isinstance(parent, sqlglot_exp.Where):\n        return True\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-refuses-ordering-comparisons-only",
+        source_path="matview/dialects/mysql.py",
+        original='    universal = _quantifier_all(node, _COMPARISON_NODES)\n',
+        replacement='    universal = _quantifier_all(node, _ORDERING_NODES)\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_is_decided_by_the_shape_of_the_comparison'
+        ),
+    ),
+    Mutant(
+        name="mariadb-stacked-nots-remedy-is-not-offered",
+        source_path="matview/dialects/mysql.py",
+        original='    if _stacked_nots(node):\n',
+        replacement='    if False:\n',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-remedy-reads-an-aggregate-inside-the-subquery",
+        source_path="matview/dialects/mysql.py",
+        original='remedy = step + _mariadb_remedy(node, operator, bool(universal))',
+        replacement='remedy = _mariadb_remedy(node, operator, bool(universal))',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refuses_predicates_it_reads_or_bounds_differently'
+        ),
+    ),
+    Mutant(
+        name="mariadb-derived-in-filter-remedy-is-not-offered",
+        source_path="matview/dialects/mysql.py",
+        original='if step and not universal and context is not None and context[1] and context[0] % 2 == 0:',
+        replacement='if False:',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-all-in-a-function-call-is-not-read",
+        source_path="matview/dialects/mysql.py",
+        original='if isinstance(right, sqlglot_exp.Anonymous) and str(right.this).upper() in _QUANTIFIERS:',
+        replacement='if False and str(right.this).upper() in _QUANTIFIERS:',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_quantified_comparisons_the_server_keeps_stale_are_refused'
+        ),
+    ),
+    Mutant(
+        name="mariadb-exists-form-keeps-unknown-rows",
+        source_path="matview/dialects/mysql.py",
+        original='(True, 1): ("NOT EXISTS", "IS FALSE")',
+        replacement='(True, 1): ("NOT EXISTS", "IS NOT TRUE")',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-exists-form-of-a-negated-any-drops-unknown-rows",
+        source_path="matview/dialects/mysql.py",
+        original='(False, 1): ("EXISTS", "IS NOT FALSE")',
+        replacement='(False, 1): ("EXISTS", "IS TRUE")',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-form-reports-unknown-as-false",
+        source_path="matview/dialects/mysql.py",
+        original='decided, other = ("IS FALSE", "0") if universal else ("IS TRUE", "1")',
+        replacement='decided, other = ("IS NOT TRUE", "0") if universal else ("IS TRUE", "1")',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-form-drops-the-unknown-branch",
+        source_path="matview/dialects/mysql.py",
+        original='THEN NULL ELSE {undecided} END',
+        replacement='THEN {undecided} ELSE {undecided} END',
+        target_test=(
+            'test_query_ast_materialization.MembershipPredicateTests.test_mariadb_refusal_names_the_exists_form_that_keeps_the_rows'
+        ),
+    ),
+    Mutant(
+        name="comparison-class-takes-a-digit-string-rounding-scale-as-an-integer",
+        source_path="matview/dialects/comparison_class.py",
+        original="and not scale.is_string and scale.name.isdigit() and int(scale.name) < 2**63",
+        replacement="and scale.name.isdigit()",
+        target_test="test_comparison_class.MariaDBRefusalDecisionTests.test_refusals",
+    ),
+    Mutant(
+        name="filtered-projection-uses-new-predicate-for-old-row-retraction",
+        source_path="matview/maintenance/zset.py",
+        original="            upd_old_stmts=upd_old_list,\n            upd_new_stmts=[plus_stmt],\n            upd_cleanup_old_stmts=upd_clean_list,\n            trunc_stmts=trunc_stmts,\n            where_new=where_new,\n            where_old=where_old,",
+        replacement="            upd_old_stmts=upd_old_list,\n            upd_new_stmts=[plus_stmt],\n            upd_cleanup_old_stmts=upd_clean_list,\n            trunc_stmts=trunc_stmts,\n            where_new=where_new,\n            where_old=where_new,",
+        target_test=(
+            "test_matview_sync.TestGeneratorAndManagerCodePaths."
+            "test_filtered_projection_retracts_old_membership_on_update_and_delete"
+        ),
+    ),
+    # SQLite maintains SUM/TOTAL/AVG over joins by recomputing the affected
+    # group natively (exact storage-class semantics), so the retraction site
+    # exercised by the SQLite target test is the native recompute assignment.
+    # The PostgreSQL/MySQL delta fold (_delta_sum_minus) is not reachable from
+    # this SQLite-only runner; see TODO.md (mutation testing) for that gap.
+    Mutant(
+        name="sqlite-join-sum-retraction-keeps-stale-value",
+        source_path="matview/maintenance/join.py",
+        original='minus_assignments.append(f"{c} = {_build_join_recompute_subquery(item)}")',
+        replacement='minus_assignments.append(f"{c} = {mv_table}.{c}")',
+    ),
+    Mutant(
+        name="sqlite-join-sum-retraction-coalesces-all-null-group-to-zero",
+        source_path="matview/maintenance/join.py",
+        original='minus_assignments.append(f"{c} = {_build_join_recompute_subquery(item)}")',
+        replacement='minus_assignments.append(f"{c} = COALESCE({_build_join_recompute_subquery(item)}, 0)")',
+    ),
+    Mutant(
+        name="distinct-auxiliary-retraction-increments-reference-count",
+        source_path="matview/maintenance/single.py",
+        original="f\"    SET {self._q('__ref_cnt')} = {aux_tbl}.{self._q('__ref_cnt')} - 1\\n\"",
+        replacement="f\"    SET {self._q('__ref_cnt')} = {aux_tbl}.{self._q('__ref_cnt')} + 1\\n\"",
+        target_test=(
+            "test_matview_sync.TestGeneratorAndManagerCodePaths."
+            "test_24_metamorphic_mv_invariants_and_rebuild_consistency"
+        ),
+    ),
+    Mutant(
+        name="join-count-retraction-adds-instead-of-subtracting",
+        source_path="matview/maintenance/join.py",
+        original='minus_assignments.append(f"{c} = {mv_table}.{c} - __mv_delta.{c}")',
+        replacement='minus_assignments.append(f"{c} = {mv_table}.{c} + __mv_delta.{c}")',
+    ),
+    Mutant(
+        name="join-update-omits-old-row-retraction",
+        source_path="matview/maintenance/join.py",
+        original="upd_old_stmts=[minus_stmt],",
+        replacement="upd_old_stmts=[],",
+    ),
+    Mutant(
+        name="backfill-watermark-skips-update-at-inclusive-cursor",
+        source_path="matview/maintenance/single.py",
+        original="NEW.{q_pk} > backfill_cursor_pk",
+        replacement="NEW.{q_pk} >= backfill_cursor_pk",
+        target_test=(
+            "test_matview_sync.TestGeneratorAndManagerCodePaths."
+            "test_backfill_watermark_includes_cursor_row_update"
+        ),
+    ),
+    Mutant(
+        name="join-retraction-reads-new-row-instead-of-old-row",
+        source_path="matview/maintenance/join.py",
+        original="upd_old_stmts=[minus_stmt],",
+        replacement='upd_old_stmts=[minus_stmt.replace("OLD.", "NEW.")],',
+    ),
+    Mutant(
+        name="pk-swap-native-projection-drops-not-exists-guard",
+        source_path="matview/maintenance/zset.py",
+        original='f"    AND NOT EXISTS (SELECT 1 FROM {q_base_t} WHERE {base_pk_eq_old}{and_base_where});"',
+        replacement='";"',
+        target_test=(
+            "test_p0_pk_swap_and_collation.TestFinding6PkSwapAndShift."
+            "test_pk_swap_execution_data_loss_prevention"
+        ),
+    ),
+    Mutant(
+        name="pk-swap-native-projection-drops-where-from-not-exists-guard",
+        source_path="matview/maintenance/zset.py",
+        original='f"    AND NOT EXISTS (SELECT 1 FROM {q_base_t} WHERE {base_pk_eq_old}{and_base_where});"',
+        replacement='f"    AND NOT EXISTS (SELECT 1 FROM {q_base_t} WHERE {base_pk_eq_old});"',
+        target_test=(
+            "test_p0_pk_swap_and_collation.TestFinding6PkSwapAndShift."
+            "test_filtered_native_pk_projection_where_exit_and_swap_live_equivalence"
+        ),
+    ),
+    Mutant(
+        name="pk-swap-refcount-projection-drops-row-count-guard",
+        source_path="matview/maintenance/zset.py",
+        original='f"    WHERE ({mv_table}.__mv_pk = ({pk_old})) AND {mv_table}.__mv_row_count <= 0;"',
+        replacement='f"    WHERE ({mv_table}.__mv_pk = ({pk_old}));"',
+        target_test=(
+            "test_p0_pk_swap_and_collation.TestFinding6PkSwapAndShift."
+            "test_refcount_projection_pk_swap_live_equivalence"
+        ),
+    ),
+    Mutant(
+        name="pk-swap-refcount-projection-update-omits-old-decrement",
+        source_path="matview/maintenance/zset.py",
+        original=(
+            "            del_stmts_list = [minus_stmt, clean_stmt]\n"
+            "            upd_old_list = [minus_stmt]\n"
+            "            upd_clean_list = [clean_stmt]"
+        ),
+        replacement=(
+            "            del_stmts_list = [minus_stmt, clean_stmt]\n"
+            "            upd_old_list = []\n"
+            "            upd_clean_list = [clean_stmt]"
+        ),
+        target_test=(
+            "test_p0_pk_swap_and_collation.TestFinding6PkSwapAndShift."
+            "test_refcount_projection_pk_swap_live_equivalence"
+        ),
+    ),
+    Mutant(
+        name="zset-watermark-new-skips-update-at-inclusive-cursor",
+        source_path="matview/maintenance/zset.py",
+        original='                f"AND (backfill_cursor_pk IS NULL OR (NEW.{q_pk} > backfill_cursor_pk AND NEW.{q_pk} <= backfill_max_pk)))"',
+        replacement='                f"AND (backfill_cursor_pk IS NULL OR (NEW.{q_pk} >= backfill_cursor_pk AND NEW.{q_pk} <= backfill_max_pk)))"',
+        target_test=(
+            "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
+            "test_projection_watermark_updates_exact_inclusive_cursor_row"
+        ),
+    ),
+    Mutant(
+        name="zset-watermark-old-skips-retraction-at-inclusive-cursor",
+        source_path="matview/maintenance/zset.py",
+        original='                f"AND (backfill_cursor_pk IS NULL OR (OLD.{q_pk} > backfill_cursor_pk AND OLD.{q_pk} <= backfill_max_pk)))"',
+        replacement='                f"AND (backfill_cursor_pk IS NULL OR (OLD.{q_pk} >= backfill_cursor_pk AND OLD.{q_pk} <= backfill_max_pk)))"',
+        target_test=(
+            "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
+            "test_projection_watermark_deletes_exact_inclusive_cursor_row"
+        ),
+    ),
+    Mutant(
+        name="single-watermark-drops-unclaimed-null-cursor-gate",
+        source_path="matview/maintenance/single.py",
+        original='                f"AND (backfill_cursor_pk IS NULL OR (NEW.{q_pk} > backfill_cursor_pk AND NEW.{q_pk} <= backfill_max_pk)))"',
+        replacement='                f"AND NEW.{q_pk} > backfill_cursor_pk AND NEW.{q_pk} <= backfill_max_pk)"',
+        target_test=(
+            "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
+            "test_populate_false_gates_writes_until_backfill_claims_and_reports_incomplete"
+        ),
+    ),
+    Mutant(
+        name="single-backfill-trigger-omits-unreferenced-pk-update-key",
+        source_path="matview/maintenance/single.py",
+        original="            update_key_columns=[wm_pk_col] if wm_pk_col else None,",
+        replacement="            update_key_columns=None,",
+        target_test=(
+            "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
+            "test_backfill_unreferenced_pk_update_across_watermark_boundaries"
+        ),
+    ),
+    Mutant(
+        name="zset-backfill-trigger-omits-watermark-rowid-key",
+        source_path="matview/maintenance/zset.py",
+        original=(
+            "        if (\n"
+            "            self.watermark_catalog_table\n"
+            "            and wm_pk_col\n"
+            "            and wm_pk_col.lower() not in {c.lower() for c in upd_key_cols}\n"
+            "        ):\n"
+            "            upd_key_cols.append(wm_pk_col)"
+        ),
+        replacement="        pass",
+        target_test=(
+            "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
+            "test_backfill_unreferenced_rowid_update_on_text_pk_table"
+        ),
+    ),
+    Mutant(
+        name="emitters-sqlite-implicit-rowid-omits-unchanged-guard",
+        source_path="matview/dialects/emitters.py",
+        original=(
+            "            for rowid_alias in implicit_rowid_aliases:\n"
+            "                unchanged_conds.append(f\"OLD.{rowid_alias} = NEW.{rowid_alias}\")"
+        ),
+        replacement="            pass",
+        target_test=(
+            "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
+            "test_backfill_unreferenced_rowid_update_on_text_pk_table"
+        ),
+    ),
+    Mutant(
+        name="pg-stage3-join-omits-inclusion-exclusion-correction",
+        source_path="matview/maintenance/join.py",
+        original="                for subset_size in range(1, n_joins + 1):",
+        replacement="                for subset_size in range(1, 2):",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_stage3_multi_source_inclusion_exclusion_codegen"
+        ),
+    ),
+    Mutant(
+        name="stage4-join-empty-group-delete-falls-back-to-full-table-scan",
+        source_path="matview/maintenance/join.py",
+        original=(
+            "                    del_zero_stmt = (\n"
+            "                        f\"DELETE FROM {mv_table}\\n\"\n"
+            "                        f\"    WHERE {pk_in_lhs} IN (\\n\"\n"
+            "                        f\"        SELECT {', '.join(pk_sel_old)}\\n\"\n"
+            "                        f\"        FROM {from_old_eff}{where_old_eff}\\n\"\n"
+            "                        f\"    ) AND {mv_table}.{self._q(row_count_col)} <= 0;\"\n"
+            "                    )"
+        ),
+        replacement=(
+            "                    del_zero_stmt = (\n"
+            "                        f\"DELETE FROM {mv_table} WHERE {mv_table}.{self._q(row_count_col)} <= 0;\"\n"
+            "                    )"
+        ),
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_stage4_lean_row_triggers_codegen_sqlite_and_mysql"
+        ),
+    ),
+    Mutant(
+        name="stage4-one-row-sqlite-sum-drops-scalar-subquery-scope",
+        source_path="matview/maintenance/join.py",
+        original="f\"THEN ({eff_s}) ELSE (SELECT SUM(__v) FROM (SELECT ({eff_s}) AS __v)) END)\"",
+        replacement="f\"THEN ({eff_s}) ELSE (SELECT SUM({eff_s})) END)\"",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_stage4_lean_row_triggers_codegen_sqlite_and_mysql"
+        ),
+    ),
+    Mutant(
+        name="pg-repair-fence-omits-repeatable-read-check",
+        source_path="matview/dialects/pg_statement.py",
+        original="\"    IF pg_catalog.current_setting('transaction_isolation') IN ('repeatable read', 'serializable') THEN\\n\"",
+        replacement="\"    IF pg_catalog.current_setting('transaction_isolation') IN ('serializable') THEN\\n\"",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_repair_snapshot_fence_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-repair-fence-weakens-for-share-to-for-key-share",
+        source_path="matview/dialects/pg_statement.py",
+        original="f\"        PERFORM 1 FROM {self.repair_fence_catalog_table} WHERE view_name = '{view_lit}' FOR SHARE;\\n\"",
+        replacement="f\"        PERFORM 1 FROM {self.repair_fence_catalog_table} WHERE view_name = '{view_lit}' FOR KEY SHARE;\\n\"",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_repair_snapshot_fence_codegen"
+        ),
+    ),
+    Mutant(
+        name="plain-view-inliner-skips-cycle-check",
+        source_path="matview/sql_frontend.py",
+        original="                if stack_key in active_stack or (not tbl_db and t_low in active_stack):\n                    chain = \" -> \".join([*active_stack, canon_name])\n                    raise ValueError(f\"Cyclic plain SQL view reference detected: {chain}\")",
+        replacement="                if False:\n                    chain = \" -> \".join([*active_stack, canon_name])\n                    raise ValueError(f\"Cyclic plain SQL view reference detected: {chain}\")",
+        target_test=(
+            "test_p1_manager_safety.TestPlainViewAsSource."
+            "test_cte_shadowing_cycle_depth_and_registered_mv_refusal"
+        ),
+    ),
+    Mutant(
+        name="pg-minmax-drops-collation-on-varchar",
+        source_path="matview/dialects/base.py",
+        original="        type_part, coll_tail = split_trailing_collate(arg_type, Dialect.POSTGRES)",
+        replacement="        type_part, coll_tail = arg_type.strip(), \"\"",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-numeric-group-key-skips-rep-refresh",
+        source_path="matview/dialects/pg_statement.py",
+        original="        if (has_old or force_recompute_extremes) and spec.recompute_group_keys is not None and grp_exprs:",
+        replacement="        if False and (has_old or force_recompute_extremes) and spec.recompute_group_keys is not None and grp_exprs:",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-agg-group-update-skips-same-scale-ctid-move",
+        source_path="matview/dialects/pg_statement.py",
+        original=(
+            "                        rep_conds.append(\n"
+            "                            f\"({mv}.{col} IS DISTINCT FROM NULL AND (\"\n"
+            "                            f\"ROW({mv}.{col})::pg_catalog.text = ANY(__mv_r.{dcol}) OR \"\n"
+            "                            f\"(__mv_r.{icol} IS NOT NULL AND \"\n"
+            "                            f\"NOT (ARRAY[ROW({mv}.{col})::pg_catalog.text] @> __mv_r.{icol}))))\"\n"
+            "                        )"
+        ),
+        replacement=(
+            "                        rep_conds.append(\n"
+            "                            f\"({mv}.{col} IS DISTINCT FROM NULL AND \"\n"
+            "                            f\"ROW({mv}.{col})::pg_catalog.text = ANY(__mv_r.{dcol}) AND \"\n"
+            "                            f\"NOT (ROW({mv}.{col})::pg_catalog.text = ANY(COALESCE(__mv_r.{icol}, ARRAY[]::pg_catalog.text[]))))\"\n"
+            "                        )"
+        ),
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-agg-group-insert-skips-diff-scale-rep-refresh",
+        source_path="matview/dialects/pg_statement.py",
+        original="        elif not has_old and not force_recompute_extremes and spec.recompute_group_keys is not None and grp_exprs:",
+        replacement="        elif False and not has_old and not force_recompute_extremes and spec.recompute_group_keys is not None and grp_exprs:",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-counted-rows-update-skips-same-scale-ctid-move",
+        source_path="matview/dialects/pg_statement.py",
+        original=(
+            "                        rec_conds.append(\n"
+            "                            f\"({mv_table}.{qc} IS DISTINCT FROM NULL AND (\"\n"
+            "                            f\"ROW({mv_table}.{qc})::pg_catalog.text = ANY(__mv_r.{dcol}) OR \"\n"
+            "                            f\"(__mv_r.{icol} IS NOT NULL AND \"\n"
+            "                            f\"NOT (ARRAY[ROW({mv_table}.{qc})::pg_catalog.text] @> __mv_r.{icol}))))\"\n"
+            "                        )"
+        ),
+        replacement=(
+            "                        rec_conds.append(\n"
+            "                            f\"({mv_table}.{qc} IS DISTINCT FROM NULL AND \"\n"
+            "                            f\"ROW({mv_table}.{qc})::pg_catalog.text = ANY(__mv_r.{dcol}) AND \"\n"
+            "                            f\"NOT (ROW({mv_table}.{qc})::pg_catalog.text = ANY(COALESCE(__mv_r.{icol}, ARRAY[]::pg_catalog.text[]))))\"\n"
+            "                        )"
+        ),
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-counted-rows-insert-skips-diff-scale-rep-refresh",
+        source_path="matview/dialects/pg_statement.py",
+        original=(
+            "                        ins_conds.append(\n"
+            "                            f\"({mv_table}.{qc} IS DISTINCT FROM NULL AND __mv_r.{icol} IS NOT NULL AND \"\n"
+            "                            f\"NOT (ARRAY[ROW({mv_table}.{qc})::pg_catalog.text] @> __mv_r.{icol}))\"\n"
+            "                        )"
+        ),
+        replacement=(
+            "                        ins_conds.append(\"FALSE\")"
+        ),
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_minmax_varchar_collation_name_and_numeric_group_rep_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-drop-partition-drift-ignored",
+        source_path="matview/manager.py",
+        original="                                if not tbl_exists or live_parts != recorded_parts:\n                                    status = _merge(status, \"partitions_changed\")",
+        replacement="                                if False:\n                                    status = _merge(status, \"partitions_changed\")",
+        target_test=(
+            "test_p1_manager_safety.TestPgPartitionDropAndTruncateTriggerDrift."
+            "test_pg_partition_drop_and_truncate_trigger_drift_detection"
+        ),
+    ),
+    Mutant(
+        name="pg-live-trigger-names-uses-information-schema",
+        source_path="matview/manager.py",
+        original="                \"SELECT t.tgname FROM pg_catalog.pg_trigger t \"",
+        replacement="                \"SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = current_schema(); -- \"",
+        target_test=(
+            "test_p1_manager_safety.TestPgPartitionDropAndTruncateTriggerDrift."
+            "test_pg_partition_drop_and_truncate_trigger_drift_detection"
+        ),
+    ),
+    Mutant(
+        name="pg-expr-probe-skips-dedup-setop-output-cols",
+        source_path="matview/dialects/pg_statement.py",
+        original="        if has_dedup_setop:\n            resolved_cols: Optional[List[str]] = None",
+        replacement="        if False and has_dedup_setop:\n            resolved_cols: Optional[List[str]] = None",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_registration_expr_type_probing_complex_shapes_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-expr-probe-drops-with-prefix",
+        source_path="matview/dialects/pg_statement.py",
+        original="            prefix = raw_sql[toks[lo].start : toks[i].start].strip() + \"\\n\"",
+        replacement="            prefix = \"\"",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_registration_expr_type_probing_complex_shapes_codegen"
+        ),
+    ),
+    Mutant(
+        name="dotted-base-table-q-splits-known-ident",
+        source_path="matview/dialects/base.py",
+        original="        if \".\" in s and self._is_known_single_ident(s):",
+        replacement="        if False and \".\" in s and self._is_known_single_ident(s):",
+        target_test=(
+            "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
+            "test_dotted_base_tables_and_special_char_user_indexes"
+        ),
+    ),
+    Mutant(
+        name="backfill-dotted-table-splits-qualified",
+        source_path="matview/manager.py",
+        original="            base_t = quote_sql_identifier(plan.view_spec.base_table, self.dialect, allow_qualified=False)",
+        replacement="            base_t = quote_sql_identifier(plan.view_spec.base_table, self.dialect)",
+        target_test=(
+            "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
+            "test_dotted_base_tables_and_special_char_user_indexes"
+        ),
+    ),
+    Mutant(
+        name="user-index-backing-col-map-drops-special-alias",
+        source_path="matview/maintenance/single.py",
+        original="                r'\\s+AS\\s+(?:\"(?:\"\"|[^\"])+\"|`(?:``|[^`])+`|\\[[^\\]]+\\]|[A-Za-z0-9_]+)\\s*$',",
+        replacement="                r'\\s+AS\\s+[A-Za-z0-9_\"`\\[\\]]+\\s*$',",
+        target_test=(
+            "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
+            "test_dotted_base_tables_and_special_char_user_indexes"
+        ),
+    ),
+    Mutant(
+        name="user-index-bare-compound-root-replace",
+        source_path="matview/planner.py",
+        original="            if isinstance(copied, sqlglot_exp.Column) and copied.name and not copied.table:",
+        replacement="            if False and isinstance(copied, sqlglot_exp.Column) and copied.name and not copied.table:",
+        target_test=(
+            "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
+            "test_dotted_base_tables_and_special_char_user_indexes"
+        ),
+    ),
+    Mutant(
+        name="zset-union-populate-unquoted-cols",
+        source_path="matview/maintenance/zset.py",
+        original="                pk_u = self._canonical_group_pk_expr(q_user_columns, key_types=setop_key_types)\n                grp_u = \", \".join(\n                    self._group_by_exprs_for_query(q_user_columns, include_canonical_pk=True, key_types=setop_key_types)\n                )\n                initial_populate_sqls.append(\n                    f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
+        replacement="                pk_u = self._canonical_group_pk_expr(user_columns, key_types=setop_key_types)\n                grp_u = \", \".join(\n                    self._group_by_exprs_for_query(user_columns, include_canonical_pk=True, key_types=setop_key_types)\n                )\n                initial_populate_sqls.append(\n                    f\"INSERT INTO {mv_table} (__mv_pk, {', '.join(q_user_columns)}, __mv_row_count)\\n\"",
+        target_test=(
+            "test_p1_sqlglot_builders.TestSqlglotExpBuilders."
+            "test_dotted_base_tables_and_special_char_user_indexes"
+        ),
+    ),
+    Mutant(
+        name="mysql-repair-skips-repeatable-read-base-locks",
+        source_path="matview/manager.py",
+        original="                    self._run_lock_probes(cur, mysql_lock_stmts)\n                    self._clear_view_contents(cur, plan)",
+        replacement="                    self._clear_view_contents(cur, plan)",
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_repair_view_contents_sets_repeatable_read_locks_base_tables_and_retries_on_deadlock"
+        ),
+    ),
+    Mutant(
+        name="mysql-lock-planner-locks-another-databases-table-unqualified",
+        source_path="matview/manager.py",
+        original='                db_key = "" if current_db is None or schema == current_db else schema',
+        replacement='                db_key = ""',
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
+        ),
+    ),
+    Mutant(
+        name="mysql-lock-planner-dedup-drops-db-qualifier",
+        source_path="matview/manager.py",
+        original="                targets_by_key.setdefault((db_key, name), (name, q_ref))",
+        replacement='                targets_by_key.setdefault(("", name), (name, q_ref))',
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
+        ),
+    ),
+    Mutant(
+        name="mysql-lock-planner-dedup-casefolds-table-name",
+        source_path="matview/manager.py",
+        original="                targets_by_key.setdefault((db_key, name), (name, q_ref))",
+        replacement="                targets_by_key.setdefault((db_key, name.lower()), (name, q_ref))",
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
+        ),
+    ),
+    Mutant(
+        name="mysql-lock-planner-locks-internal-objects",
+        source_path="matview/manager.py",
+        original="            if leaf.lower().startswith(internal_prefixes):\n                continue",
+        replacement="            if False and leaf.lower().startswith(internal_prefixes):\n                continue",
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
+        ),
+    ),
+    Mutant(
+        name="mysql-lock-planner-self-qualified-table-not-merged",
+        source_path="matview/manager.py",
+        original='            if current_db is not None and db_key == current_db:',
+        replacement='            if False and current_db is not None and db_key == current_db:',
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
+        ),
+    ),
+    Mutant(
+        name="mysql-lock-planner-ignores-foreign-db-schema-lookup",
+        source_path="matview/manager.py",
+        original='            ts = foreign_schema(db_key, leaf_name) if foreign_schema is not None else None',
+        replacement='            ts = None',
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_lock_planner_dedups_by_exact_db_and_name_and_skips_internal_objects"
+        ),
+    ),
+    Mutant(
+        name="mysql-recompute-subquery-skips-lock-in-share-mode",
+        source_path="matview/maintenance/single.py",
+        original="            lock_part = \" LOCK IN SHARE MODE\" if self.dialect == Dialect.MYSQL else \"\"",
+        replacement="            lock_part = \"\"",
+        target_test=(
+            "test_concurrent_backfill.TestMySqlRepairViewLockingOffline."
+            "test_mysql_minmax_and_bitwise_recompute_subqueries_emit_lock_in_share_mode"
+        ),
+    ),
+    Mutant(
+        name="sqlite-var-distinct-drops-deduplication",
+        source_path="matview/dialects/sqlite.py",
+        original="                if is_distinct and fn_up in (",
+        replacement="                if False and is_distinct and fn_up in (",
+        target_test=(
+            "test_sqlite_distinct_filtered_aggregates.TestDistinctAndFilteredStatBitBool."
+            "test_exact_differential_deterministic_scenarios"
+        ),
+    ),
+    Mutant(
+        name="pg-union-array-skips-mixed-dimensions",
+        source_path="matview/dialects/base.py",
+        original="            if all(m is not None for m in arr_matches):\n                elems = [m.group(1).strip() for m in arr_matches if m is not None]",
+        replacement="            if all(m is not None for m in arr_matches) and len({m.group(2) for m in arr_matches if m is not None}) == 1:\n                elems = [m.group(1).strip() for m in arr_matches if m is not None]",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_cross_branch_union_array_scalar_and_collation_widening_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-drops-nondefault-collation-with-default-branch",
+        source_path="matview/dialects/base.py",
+        original="                nonempty_imp = [c for c in implicit_colls if c]\n                if nonempty_imp:",
+        replacement="                nonempty_imp = [c for c in implicit_colls if c]\n                if nonempty_imp and all(implicit_colls):",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_cross_branch_union_array_scalar_and_collation_widening_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-tier3-setop-quantifier-left-on-arm",
+        source_path="matview/maintenance/tier3.py",
+        original="                if bi > 0:\n                    # The token splitter leaves",
+        replacement="                if False and bi > 0:\n                    # The token splitter leaves",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_set_operation_quantifiers_nested_collation_and_arm_chain_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-nested-explicit-collation-ignored",
+        source_path="matview/dialects/base.py",
+        original="        coll, explicit = self._infer_pg_expr_collation_and_strength(expr)\n        return coll if explicit else None",
+        replacement="        coll, explicit = self._infer_pg_expr_collation_and_strength(expr)\n        return None",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_set_operation_quantifiers_nested_collation_and_arm_chain_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-arm-chain-through-real-not-refused",
+        source_path="matview/dialects/base.py",
+        original="                if rank == 5 and wide and not is_root:",
+        replacement="                if False and rank == 5 and wide and not is_root:",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_set_operation_pairwise_tree_type_resolution_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-arm-chain-ignores-set-operation-tree",
+        source_path="matview/dialects/base.py",
+        original="        tree = arm_tree\n        if tree is None:",
+        replacement="        tree = None\n        if tree is None:",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_set_operation_pairwise_tree_type_resolution_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-nested-arms-typed-by-first-select",
+        source_path="matview/maintenance/tier3.py",
+        original="            if len(leaf_nodes) != len(b_sqls):",
+        replacement="            if False and len(leaf_nodes) != len(b_sqls):",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_set_operation_pairwise_tree_type_resolution_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-trigger-qualifies-collation-name",
+        source_path="matview/maintenance/zset.py",
+        original="not is_after_dot and not is_before_dot and not is_fn_call and not is_collation_name:",
+        replacement="not is_after_dot and not is_before_dot and not is_fn_call:",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_array_scalar_inference_collation_and_unmodelled_arms_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-arm-typed-from-base-table-through-cte-output-name",
+        source_path="matview/dialects/base.py",
+        original="                    and not (bs.has_cte or bs.has_subquery_in_from)\n",
+        replacement="",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_set_operation_pairwise_tree_type_resolution_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-star-over-setop-relation-accepted",
+        source_path="matview/planner.py",
+        original="            if isinstance(star_ast, sqlglot_exp.Select) and any(\n                n is not None",
+        replacement="            if False and isinstance(star_ast, sqlglot_exp.Select) and any(\n                n is not None",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_array_scalar_inference_collation_and_unmodelled_arms_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-citext-mixed-with-char-varchar-widens-to-text",
+        source_path="matview/dialects/base.py",
+        original='                if any(b != "CITEXT" and b != "TEXT" for b in bases):',
+        replacement='                if False and any(b != "CITEXT" and b != "TEXT" for b in bases):',
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_array_scalar_inference_collation_and_unmodelled_arms_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-union-zset-skips-branch-cast",
+        source_path="matview/maintenance/zset.py",
+        original="                if col_i < len(col_types) and self._pg_branch_expr_needs_cast(it, b_ctx, col_types[col_i]):",
+        replacement="                if False and col_i < len(col_types) and self._pg_branch_expr_needs_cast(it, b_ctx, col_types[col_i]):",
+        target_test=(
+            "test_native_result_types.SetopCommonTypesPgCatalogAndNameTests."
+            "test_postgres_cross_branch_union_array_scalar_and_collation_widening_offline"
+        ),
+    ),
+    Mutant(
+        name="window-cte-truncates-to-int",
+        source_path="matview/dialects/base.py",
+        original=(
+            "            if isinstance(inner, sqlglot_exp.Window):\n"
+            "                win_sql = inner.sql(_sqlglot_dialect(self.dialect))"
+        ),
+        replacement=(
+            "            if isinstance(inner, sqlglot_exp.Window):\n"
+            "                return self._int_type()\n"
+            "                win_sql = inner.sql(_sqlglot_dialect(self.dialect))"
+        ),
+        target_test=(
+            "test_native_result_types.ExactWindowExpressionTypesTests."
+            "test_exact_window_expression_types_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="window-filter-skips-float-refusal",
+        source_path="matview/planner.py",
+        # The scope-resolver audit (_float_audit_nodes) is the classification
+        # that decides the float refusal; the legacy window list only adds.
+        original="                if isinstance(fn, sqlglot_exp.Filter):\n                    fn = fn.this",
+        replacement="                if False and isinstance(fn, sqlglot_exp.Filter):\n                    fn = fn.this",
+        target_test=(
+            "test_native_result_types.ExactWindowExpressionTypesTests."
+            "test_exact_window_expression_types_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-bracket-omits-reentrant-flag",
+        source_path="matview/dialects/templates.py",
+        original="    __mv_overlap BOOLEAN := ((__mv_m & (__mv_m - 1)) <> 0) OR (__mv_re >= 2) OR (__mv_re <> 0 AND __mv_nd > 0);",
+        replacement="    __mv_overlap BOOLEAN := (__mv_m & (__mv_m - 1)) <> 0;",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_reentrant_nested_trigger_bracket_codegen"
+        ),
+    ),
+    Mutant(
+        name="pg-single-table-omits-reentrant-bracket",
+        source_path="matview/maintenance/single.py",
+        original="            pg_bracket = PgStatementBracket(\n                lock_table=mv_table,\n                source_bit=1,",
+        replacement="            pg_bracket = None\n            if False:\n                pg_bracket = PgStatementBracket(\n                lock_table=mv_table,\n                source_bit=1,",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_reentrant_nested_trigger_bracket_codegen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-var-pop-misclassified-as-unrecognized",
+        source_path="matview/planner_exact_routing.py",
+        original='        "VAR_POP", "VARIANCE", "VARIANCE_POP", "VAR_SAMP", "VARIANCE_SAMP",',
+        replacement='        "VAR_POP", "VARIANCE", "VAR_SAMP",',
+        target_test=(
+            "test_sqlite_distinct_filtered_aggregates.TestDistinctAndFilteredStatBitBool."
+            "test_distinct_group_recompute_diagnostics_consistent_across_aggregates_and_dialects"
+        ),
+    ),
+    Mutant(
+        name="distinct-group-recompute-fallback-omitted",
+        source_path="matview/planner_exact_routing.py",
+        original="            return (\n                self._unrecognized_aggregate_group_fallback()\n                or self._distinct_aggregate_group_fallback()\n            )",
+        replacement="            return self._unrecognized_aggregate_group_fallback()",
+        target_test=(
+            "test_sqlite_distinct_filtered_aggregates.TestDistinctAndFilteredStatBitBool."
+            "test_distinct_group_recompute_diagnostics_consistent_across_aggregates_and_dialects"
+        ),
+    ),
+    Mutant(
+        name="mysql-sa-format-drops-temporal-fsp",
+        source_path="matview/connectivity.py",
+        original='    elif dialect == Dialect.MYSQL and raw_str in ("TIME", "DATETIME", "TIMESTAMP"):\n        # SQLAlchemy prints MySQL TIME(fsp=n)/DATETIME(fsp=n)/TIMESTAMP(fsp=n)\n        # without their fractional-seconds precision, silently truncating or\n        # rounding sub-second values in backing columns and MIN/MAX deltas.\n        fsp = getattr(col_type, "fsp", None)\n        if fsp is not None and int(fsp) > 0:\n            raw_str = f"{raw_str}({int(fsp)})"',
+        replacement='    elif False and dialect == Dialect.MYSQL and raw_str in ("TIME", "DATETIME", "TIMESTAMP"):\n        fsp = getattr(col_type, "fsp", None)\n        if fsp is not None and int(fsp) > 0:\n            raw_str = f"{raw_str}({int(fsp)})"',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_temporal_precision_introspection_and_expression_types"
+        ),
+    ),
+    Mutant(
+        name="mysql-dbapi-introspect-drops-temporal-fsp",
+        source_path="matview/connectivity.py",
+        original='                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",\n                "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",',
+        replacement='                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_temporal_precision_introspection_and_expression_types"
+        ),
+    ),
+    Mutant(
+        name="mysql-ast-expr-drops-temporal-fsp",
+        source_path="matview/dialects/base.py",
+        original='            if self.dialect == Dialect.MYSQL:\n                my_tt = parse_type_text(bare, Dialect.MYSQL)',
+        replacement='            if False and self.dialect == Dialect.MYSQL:\n                my_tt = parse_type_text(bare, Dialect.MYSQL)',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_temporal_precision_introspection_and_expression_types"
+        ),
+    ),
+    Mutant(
+        name="mysql-backing-timestamp-omits-explicit-null",
+        source_path="matview/dialects/base.py",
+        original='                        elif not re.search(r"\\bNULL\\b", tail_up):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        replacement='                        elif False and not re.search(r"\\bNULL\\b", tail_up):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_temporal_precision_introspection_and_expression_types"
+        ),
+    ),
+    Mutant(
+        name="pg-row-pseudotype-output-not-refused",
+        source_path="matview/planner.py",
+        original="        if self.dialect == Dialect.POSTGRES:\n            self._enforce_pg_no_pseudotype_outputs()",
+        replacement="        if False and self.dialect == Dialect.POSTGRES:\n            self._enforce_pg_no_pseudotype_outputs()",
+        target_test=(
+            "test_native_result_types.PostgresPseudotypeOutputRefusalTests."
+            "test_postgres_row_and_pseudotype_outputs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-tuple-row-constructor-not-record",
+        source_path="matview/dialects/base.py",
+        original='                if kind == "Tuple":\n                    return "RECORD"',
+        replacement='                if False and kind == "Tuple":\n                    return "RECORD"',
+        target_test=(
+            "test_native_result_types.PostgresPseudotypeOutputRefusalTests."
+            "test_postgres_row_and_pseudotype_outputs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="sql-frontend-unwrap-parens-strips-tuple",
+        source_path="matview/sql_frontend.py",
+        original="        if closes_at_end and not has_top_level_comma:",
+        replacement="        if closes_at_end:",
+        target_test=(
+            "test_native_result_types.PostgresPseudotypeOutputRefusalTests."
+            "test_postgres_row_and_pseudotype_outputs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-setop-pseudotype-output-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original="            if isinstance(q_node, sqlglot_exp.SetOperation):",
+        replacement="            if False and isinstance(q_node, sqlglot_exp.SetOperation):",
+        target_test=(
+            "test_native_result_types.PostgresPseudotypeOutputRefusalTests."
+            "test_postgres_row_and_pseudotype_outputs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-whole-row-and-syscol-guard-omitted",
+        source_path="matview/planner.py",
+        original="        if self.dialect == Dialect.POSTGRES:\n            self._enforce_pg_no_whole_row_or_system_columns()",
+        replacement="        if False and self.dialect == Dialect.POSTGRES:\n            self._enforce_pg_no_whole_row_or_system_columns()",
+        target_test=(
+            "test_native_result_types.PostgresWholeRowAndSystemColumnRefusalTests."
+            "test_postgres_whole_row_and_system_columns_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-whole-row-star-arg-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original="                        if any(tbl_key in rels for rels, _ in scope_stack):\n                            raise UnsupportedMaterializedViewError(\n                                f\"PostgreSQL materialized view references whole-row value \"",
+        replacement="                        if False and any(tbl_key in rels for rels, _ in scope_stack):\n                            raise UnsupportedMaterializedViewError(\n                                f\"PostgreSQL materialized view references whole-row value \"",
+        target_test=(
+            "test_native_result_types.PostgresWholeRowAndSystemColumnRefusalTests."
+            "test_postgres_whole_row_and_system_columns_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-qualified-system-col-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original="                    if _is_sys_col_ident(col_ident):\n                        tbl_key = _ident_key(tbl_id)",
+        replacement="                    if False and _is_sys_col_ident(col_ident):\n                        tbl_key = _ident_key(tbl_id)",
+        target_test=(
+            "test_native_result_types.PostgresWholeRowAndSystemColumnRefusalTests."
+            "test_postgres_whole_row_and_system_columns_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-lateral-source-skips-whole-row-walk",
+        source_path="matview/dialects/postgres.py",
+        original="                # Bare table-valued expression (e.g. `UNNEST(...)`, `LATERAL jsonb_each(...)`).\n                _walk_expr(src, query_node, cur_stack, local_ctes, set())",
+        replacement="                # Bare table-valued expression (e.g. `UNNEST(...)`, `LATERAL jsonb_each(...)`).\n                pass",
+        target_test=(
+            "test_native_result_types.PostgresWholeRowAndSystemColumnRefusalTests."
+            "test_postgres_whole_row_and_system_columns_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-inner-scope-syscol-masked-by-outer-cte",
+        source_path="matview/dialects/postgres.py",
+        original="                        for rels, bases in reversed(scope_stack):\n                            if any(_has_user_col(cs, col_ident) for cs in rels.values()):",
+        replacement="                        for rels, bases in scope_stack:\n                            if any(_has_user_col(cs, col_ident) for cs in rels.values()):",
+        target_test=(
+            "test_native_result_types.PostgresWholeRowAndSystemColumnRefusalTests."
+            "test_postgres_whole_row_and_system_columns_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-stable-expr-guard-omitted",
+        source_path="matview/planner.py",
+        original="            self._enforce_pg_no_stable_or_session_dependent_exprs()",
+        replacement="            pass",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-timestamptz-to-date-cast-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original='            if src_type == "TIMESTAMPTZ" and dst_type in ("DATE", "TIMESTAMP", "TIME", "TIMETZ"):',
+        replacement='            if src_type == "TIMESTAMPTZ" and dst_type in ("TIMESTAMP", "TIME", "TIMETZ"):',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-timestamptz-to-text-cast-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original='            if dst_type == "STRING" and _pg_type_has_session_output(src_type, for_json=False):',
+        replacement='            if False and dst_type == "STRING" and _pg_type_has_session_output(src_type, for_json=False):',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-date-trunc-2arg-timestamptz-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original='                if x_t == "TIMESTAMPTZ" and zone_arg is None:',
+        replacement='                if False and x_t == "TIMESTAMPTZ" and zone_arg is None:',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-mixed-tz-coercion-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original='            if "TIMESTAMPTZ" in present and (present & {"TIMESTAMP", "DATE"}):',
+        replacement='            if False and "TIMESTAMPTZ" in present and (present & {"TIMESTAMP", "DATE"}):',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-array-cast-unwrap-omitted",
+        source_path="matview/dialects/postgres.py",
+        original='            while src_type.startswith("ARRAY:") and dst_type.startswith("ARRAY:"):',
+        replacement='            while False and src_type.startswith("ARRAY:") and dst_type.startswith("ARRAY:"):',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-date-trunc-on-date-not-refused",
+        source_path="matview/dialects/postgres.py",
+        original='                if x_t == "DATE":\n                    _refuse(\n                        node,\n                        "DATE_TRUNC on DATE implicitly casts DATE to TIMESTAMPTZ using session TimeZone",',
+        replacement='                if False and x_t == "DATE":\n                    _refuse(\n                        node,\n                        "DATE_TRUNC on DATE implicitly casts DATE to TIMESTAMPTZ using session TimeZone",',
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_postgres_stable_and_session_dependent_exprs_refused_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-unaliased-fn-colname-disabled",
+        source_path="matview/sql_frontend.py",
+        original="                _pg_default_function_col_name(inner_node, expr)\n                if dialect == Dialect.POSTGRES and isinstance(inner_node, sqlglot_exp.Expr)\n                else None",
+        replacement="                None",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_pg_json_and_array_agg_types_aliases_windows_and_backfill"
+        ),
+    ),
+    Mutant(
+        name="pg-window-json-agg-falls-back-to-text",
+        source_path="matview/dialects/base.py",
+        original="            if self.dialect == Dialect.POSTGRES and isinstance(inner_node, sqlglot_exp.Expr):\n                return self._aggregate_call_storage_type(inner_node)",
+        replacement="            if False and self.dialect == Dialect.POSTGRES and isinstance(inner_node, sqlglot_exp.Expr):\n                return self._aggregate_call_storage_type(inner_node)",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_pg_json_and_array_agg_types_aliases_windows_and_backfill"
+        ),
+    ),
+    Mutant(
+        name="pg-array-length-and-to-string-type-omitted",
+        source_path="matview/dialects/base.py",
+        original='                if kind in ("ArraySize", "ArrayPosition"):\n                    return "INTEGER"\n                if kind == "ArrayToString":\n                    return "TEXT"',
+        replacement='                if kind in ("ArraySize", "ArrayPosition", "ArrayToString"):\n                    return "DOUBLE PRECISION"',
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_pg_json_and_array_agg_types_aliases_windows_and_backfill"
+        ),
+    ),
+    Mutant(
+        name="pg-array-agg-unmodelled-compound-guesses-float",
+        source_path="matview/dialects/base.py",
+        original="                if has_array_agg_call:",
+        replacement="                if False and has_array_agg_call:",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_pg_json_and_array_agg_types_aliases_windows_and_backfill"
+        ),
+    ),
+    Mutant(
+        name="pg-array-agg-collation-dropped",
+        source_path="matview/planner_exact_routing.py",
+        original="            if first is not None and self._pg_type_supports_collation(arr_t):",
+        replacement="            if False and first is not None and self._pg_type_supports_collation(arr_t):",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_pg_json_and_array_agg_types_aliases_windows_and_backfill"
+        ),
+    ),
+    Mutant(
+        name="pg-json-offset-backfill-order-by-uncast",
+        source_path="matview/dialects/base.py",
+        original='        if base in (\n            "JSON",\n            "XML",\n            "POINT",',
+        replacement='        if False and base in (\n            "JSON",\n            "XML",\n            "POINT",',
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_pg_json_and_array_agg_types_aliases_windows_and_backfill"
+        ),
+    ),
+    Mutant(
+        name="mariadb-nullable-unique-skips-before-count",
+        source_path="matview/dialects/emitters.py",
+        original="            if not mysql_prelock and not bu_count_stmt:\n                return [trig_ins, trig_del, trig_upd], t_names, []",
+        replacement="            if not mysql_prelock:\n                return [trig_ins, trig_del, trig_upd], t_names, []",
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="mariadb-nullable-unique-applies-null-unconditionally",
+        source_path="matview/dialects/emitters.py",
+        original="                            else_expr = f\"(({new_all_have_null}) OR {after_count_lt})\"",
+        replacement="                            else_expr = \"TRUE\"",
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="mariadb-second-nullable-unique-ignored",
+        source_path="matview/dialects/emitters.py",
+        original="                        for uq in nullable_uniques:",
+        replacement="                        for uq in nullable_uniques[:1]:",
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="window-tie-dependent-funcs-not-routed",
+        source_path="matview/planner_exact_routing.py",
+        original="                if not (is_tie_dep_win_fn or has_rows_frame or is_order_sensitive_win_agg):",
+        replacement="                if not (has_rows_frame or is_order_sensitive_win_agg):",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_window_aggregates_need_a_total_window_order"
+        ),
+    ),
+    Mutant(
+        name="window-rows-frame-ties-not-routed",
+        source_path="matview/planner_exact_routing.py",
+        original="                    has_rows_frame = not is_whole_part",
+        replacement="                    has_rows_frame = False",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_window_aggregates_need_a_total_window_order"
+        ),
+    ),
+    Mutant(
+        name="window-partition-pk-omitted-from-total-order",
+        source_path="matview/planner_exact_routing.py",
+        original="                total_keys = [*part_keys, *order_keys]",
+        replacement="                total_keys = list(order_keys)",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_window_aggregates_need_a_total_window_order"
+        ),
+    ),
+    Mutant(
+        name="window-pg-catalog-unwrap-omitted",
+        source_path="matview/planner_exact_routing.py",
+        original="                    unwrapped_pg = _unwrap_pg_catalog_agg_node(func, self.dialect)",
+        replacement="                    unwrapped_pg = None",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_window_aggregates_need_a_total_window_order"
+        ),
+    ),
+    Mutant(
+        name="window-ineligible-partition-hijacks-fallback",
+        source_path="matview/planner_exact_routing.py",
+        original="        if not self.view.has_window_func or self._extract_window_partition_keys() is None:",
+        replacement="        if not self.view.has_window_func:",
+        target_test=(
+            "test_unrecognized_aggregates.OfflineRoutingTests."
+            "test_window_aggregates_need_a_total_window_order"
+        ),
+    ),
+    Mutant(
+        name="mariadb-keyless-fk-guard-omitted",
+        source_path="matview/dialects/emitters.py",
+        original="                elif nullable_uniques or has_nonkey_skip:",
+        replacement="                elif nullable_uniques:",
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="mysql-pk-range-batch-omits-repeatable-read",
+        source_path="matview/manager.py",
+        original='                self._rollback()\n                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")\n                cur.execute("START TRANSACTION;")',
+        replacement='                cur.execute("START TRANSACTION;")',
+        target_test=(
+            "test_concurrent_backfill.TestMySqlChunkedBackfillConcurrency."
+            "test_mysql_pk_range_batch_sets_repeatable_read_and_fails_closed_on_for_update_error"
+        ),
+    ),
+    Mutant(
+        name="mysql-pk-range-batch-swallows-for-update-error",
+        source_path="matview/manager.py",
+        original='                self._execute_param(\n                    cur,\n                    bound_sql(\n                        f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ", Slot.NEXT, f" AND {pk_col} <= ", Slot.NEXT, " FOR UPDATE"\n                    ),\n                    (cursor_pk, upper_pk),\n                )\n                cur.fetchall()',
+        replacement='                try:\n                    self._execute_param(\n                        cur,\n                        bound_sql(\n                            f"SELECT {pk_col} FROM {base_t} WHERE {pk_col} > ", Slot.NEXT, f" AND {pk_col} <= ", Slot.NEXT, " FOR UPDATE"\n                        ),\n                        (cursor_pk, upper_pk),\n                    )\n                    cur.fetchall()\n                except Exception as exc:\n                    if self._is_transient_lock_error(exc):\n                        raise',
+        target_test=(
+            "test_concurrent_backfill.TestMySqlChunkedBackfillConcurrency."
+            "test_mysql_pk_range_batch_sets_repeatable_read_and_fails_closed_on_for_update_error"
+        ),
+    ),
+    Mutant(
+        name="mysql-pk-range-batch-omits-1020-retry",
+        source_path="matview/manager.py",
+        original="                                or self._is_snapshot_row_changed_error(exc)",
+        replacement="                                or False",
+        target_test=(
+            "test_concurrent_backfill.TestMySqlChunkedBackfillConcurrency."
+            "test_mysql_pk_range_batch_retries_1020_on_chunk_but_fails_closed_on_catalog_takeover"
+        ),
+    ),
+    Mutant(
+        name="mysql-single-shot-claim-drops-tx-on-retry",
+        source_path="matview/manager.py",
+        original="                if on_retry_begin is not None:\n                    on_retry_begin()",
+        replacement="                if False and on_retry_begin is not None:\n                    on_retry_begin()",
+        target_test=(
+            "test_concurrent_backfill.TestMySqlChunkedBackfillConcurrency."
+            "test_mysql_pk_range_batch_sets_repeatable_read_and_fails_closed_on_for_update_error"
+        ),
+    ),
+    Mutant(
+        name="sqlite-fk-cascade-join-routing-omitted",
+        source_path="matview/planner.py",
+        original=(
+            "        if self._sqlite_fk_cascade_join_reason(strategy, mode) and not self._sqlite_fk_cascade_rebuild_supported(\n"
+            "            strategy, mode\n"
+            "        ):\n"
+        ),
+        replacement="        if False:\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        # The cascade parent's AFTER DELETE trigger applies the algebraic join
+        # delta (computed against the already-cascaded children) instead of
+        # rebuilding.
+        name="sqlite-fk-cascade-parent-delete-rebuild-omitted",
+        source_path="matview/dialects/emitters.py",
+        original="                    when_clause=where_old,\n                    body=rebuild_body,",
+        replacement="                    when_clause=where_old,\n                    body=\"\\n    \".join(del_stmts),",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_hybrid_randomized_differential"
+        ),
+    ),
+    Mutant(
+        # Same for the cascade parent's AFTER UPDATE trigger.
+        name="sqlite-fk-cascade-parent-update-rebuild-omitted",
+        source_path="matview/dialects/emitters.py",
+        original="                    when_clause=changed_guard,\n                    body=rebuild_body,",
+        replacement=(
+            "                    when_clause=changed_guard,\n"
+            "                    body=\"\\n    \".join([*upd_old_stmts, *upd_new_stmts, *cleanup_stmts]),"
+        ),
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_hybrid_randomized_differential"
+        ),
+    ),
+    Mutant(
+        name="sqlite-fk-cascade-transitive-hops-omitted",
+        source_path="matview/planner.py",
+        original="                            queue.append((nxt_low, nxt_ev, nxt_path))",
+        replacement="                            pass",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        # Every cascading action fires on both parent events: an ON DELETE-only
+        # parent also rebuilds on UPDATE (exact but needlessly O(view)).
+        name="sqlite-fk-cascade-event-filter-ignored",
+        source_path="matview/planner.py",
+        original="                elif fired[0] == event:\n",
+        replacement="                elif True:\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        # Only UPDATE events propagate: an ON DELETE-only parent does not
+        # rebuild on DELETE and keeps the algebraic delete delta.
+        name="sqlite-fk-cascade-delete-only-parent-not-rebuilt",
+        source_path="matview/planner.py",
+        original="                elif fired[0] == event:\n",
+        replacement="                elif fired[0] == event == \"UPDATE\":\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_event_aware_rebuild_randomized_differential"
+        ),
+    ),
+    Mutant(
+        # ON DELETE SET NULL treated as deleting the child rows: a parent
+        # DELETE no longer follows the child's ON UPDATE CASCADE onward.
+        name="sqlite-fk-cascade-set-null-child-event-wrong",
+        source_path="matview/planner.py",
+        original='    "ON DELETE SET NULL": ("DELETE", "UPDATE"),\n',
+        replacement='    "ON DELETE SET NULL": ("DELETE", "DELETE"),\n',
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_event_aware_rebuild_randomized_differential"
+        ),
+    ),
+    Mutant(
+        # The drift signature ignores cascading FK edges on tables off the view.
+        name="sqlite-fk-cascade-drift-closure-omitted",
+        source_path="matview/manager.py",
+        original="            for ts in self._fk_cascade_closure(low_map, ref_low):\n",
+        replacement="            for ts in ():\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_intermediate_table_edge_change_is_drift"
+        ),
+    ),
+    Mutant(
+        # Quoted identifiers / literals spelling DEFERRABLE or ON CONFLICT
+        # words are stripped like the clauses themselves.
+        name="sqlite-ddl-constraint-clause-strip-ignores-quoting",
+        source_path="matview/sql_frontend.py",
+        original="    return src.upper() if src == tok.text and src.replace(\"_\", \"\").isalnum() else \"\"\n",
+        replacement="    return tok.text.upper()\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_constraint_clause_stripping_is_token_based"
+        ),
+    ),
+    Mutant(
+        name="sqlite-fk-cascade-targets-not-extracted",
+        source_path="matview/sql_frontend.py",
+        original="                    if ref_target_low:\n                        fk_edges_map.setdefault(ref_target_low, set()).add(opt_s)",
+        replacement="                    pass",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_fk_cascade_targets_and_routing_contracts"
+        ),
+    ),
+    Mutant(
+        name="sqlite-pragma-fk-edges-not-extracted",
+        source_path="matview/connectivity.py",
+        original="            fk_edges = tuple(sorted((t, tuple(sorted(acts))) for t, acts in fk_edges_map.items()))\n            return fk_list, fk_edges, bool(fk_rows)",
+        replacement="            return fk_list, (), bool(fk_rows)",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteFkCascadeJoinExactness."
+            "test_sqlite_pragma_and_sqlalchemy_fk_edge_introspection"
+        ),
+    ),
+    Mutant(
+        name="mariadb-partitioned-guard-omitted",
+        source_path="matview/dialects/emitters.py",
+        original='            or getattr(t_schema, "is_partitioned", False)',
+        replacement="            or False",
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="mariadb-nullable-unique-nonkey-skip-shortcircuit-not-disabled",
+        source_path="matview/dialects/emitters.py",
+        original="                        if not has_nonkey_skip:",
+        replacement="                        if True:",
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="mariadb-timestamp-binary-cast-bug-reintroduced",
+        source_path="matview/dialects/emitters.py",
+        original='                if dt_head in ("TIMESTAMP", "DATETIME", "TIME", "DATE", "YEAR"):',
+        replacement='                if dt_head in ("DATETIME", "TIME", "DATE", "YEAR"):',
+        target_test=(
+            "test_p1_engine_codegen.TestMariaDBUpdateIgnoreGuard."
+            "test_mariadb_update_ignore_guard_codegen_shapes"
+        ),
+    ),
+    Mutant(
+        name="mysql-group-key-drops-mixed-signed-unsigned-rule",
+        source_path="matview/dialects/base.py",
+        original="                u = ua or ub\n                return (\"INT\", d, d if u else d + 1, u, 5)\n            if kind == \"IntDiv\":",
+        replacement="                u = ua and ub\n                return (\"INT\", d, d if u else d + 1, u, 5)\n            if kind == \"IntDiv\":",
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_grouped_integer_arithmetic_follows_the_length_rule"
+        ),
+    ),
+    Mutant(
+        name="mysql-group-key-drops-null-arith-double",
+        source_path="matview/dialects/base.py",
+        original='                if a[0] in ("NULL", "DOUBLE") or b[0] in ("NULL", "DOUBLE"):\n                    return ("DOUBLE", 0, 0, False, 0)',
+        replacement='                if a[0] == "DOUBLE" or b[0] == "DOUBLE":\n                    return ("DOUBLE", 0, 0, False, 0)',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_grouped_integer_arithmetic_follows_the_length_rule"
+        ),
+    ),
+    Mutant(
+        name="mysql-generated-index-key-diagnostic-omitted",
+        source_path="matview/planner.py",
+        original="        strategy_diagnostics.extend(self._mysql_generated_index_key_diagnostics(raw_plan.strategy))",
+        replacement="        pass",
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_mysql_generated_index_key_diagnostic_offline"
+        ),
+    ),
+    Mutant(
+        name="mysql-positive-literal-omits-sign-width",
+        source_path="matview/dialects/base.py",
+        original='                    return ("INT", d, d if is_u else d + 1, is_u, 5)',
+        replacement='                    return ("INT", d, d, is_u, 5)',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_grouped_integer_arithmetic_follows_the_length_rule"
+        ),
+    ),
+    Mutant(
+        name="mysql-inline-fulltext-index-not-filtered",
+        source_path="matview/sql_frontend.py",
+        original='            if ix_kind in ("FULLTEXT", "SPATIAL"):\n                continue',
+        replacement='            if False and ix_kind in ("FULLTEXT", "SPATIAL"):\n                continue',
+        target_test=(
+            "test_native_result_types.MySQLPlannedResultTypeTests."
+            "test_mysql_generated_index_key_diagnostic_offline"
+        ),
+    ),
+    Mutant(
+        name="mysql-join-delta-match-uses-eq-instead-of-nullsafe-eq",
+        source_path="matview/maintenance/join.py",
+        original='                "<=>"\n                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)',
+        replacement='                "="\n                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
+        ),
+    ),
+    Mutant(
+        name="mariadb-join-delta-match-uses-nullsafe-eq-causing-table-scan",
+        source_path="matview/maintenance/join.py",
+        original='                if (self.dialect == Dialect.MYSQL and self.subdialect != EngineSubdialect.MARIADB)',
+        replacement='                if (self.dialect == Dialect.MYSQL)',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
+        ),
+    ),
+    Mutant(
+        name="mysql-join-direct-pk-match-uses-eq-instead-of-nullsafe-eq",
+        source_path="matview/maintenance/join.py",
+        original='                direct_pk_match_old = " AND ".join(\n                    f"{mv_table}.{self._q(c)} {delta_eq} ({one_row_map_old[self._q(c)]})"\n                    for c in pk_cols\n                )',
+        replacement='                direct_pk_match_old = " AND ".join(\n                    f"{mv_table}.{self._q(c)} = ({one_row_map_old[self._q(c)]})"\n                    for c in pk_cols\n                )',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_mysql_join_delta_match_uses_nullsafe_eq_only_on_mysql_proper"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-round-to-even-tie-break",
+        source_path="matview/dialects/sqlite.py",
+        original='            f"AND (({sticky_cond}) OR (({q_final} >> 1) & 1) = 1) THEN 1 ELSE 0 END)) AS REAL)"',
+        replacement='            f"AND ({sticky_cond}) THEN 1 ELSE 0 END)) AS REAL)"',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-subnormal-prescale",
+        source_path="matview/dialects/sqlite.py",
+        original='            f"CASE WHEN ABS(1.0 * {c}v) < 1e-280 THEN ABS(1.0 * {c}v) * {p64} ELSE ABS(1.0 * {c}v) END, "',
+        replacement='            f"ABS(1.0 * {c}v), "',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-ladder-start-too-short",
+        source_path="matview/dialects/sqlite.py",
+        original='                f"WHEN {av} >= 1.0 / {p64} AND {av} < {p64} THEN {r64} "',
+        replacement='                f"WHEN {av} >= 1.0 / {p64} AND {av} < {p64} THEN {r16} "',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-stat-probe-ignores-two-pass-input",
+        source_path="matview/engines.py",
+        original="                two_pass[0],",
+        replacement="                expected_two_pass,",
+        target_test=(
+            "test_p1_engine_codegen.TestNonstandardSqliteStatisticsRefusal."
+            "test_probe_flags_the_textbook_two_pass_evaluation"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-stddev-isqrt-remainder-sticky",
+        source_path="matview/dialects/sqlite.py",
+        original='            sticky_cond = f"{c}r > 0 OR {c}di = 1"',
+        replacement='            sticky_cond = f"{c}di = 1"',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-single-row-insert-ignores-infinity",
+        source_path="matview/maintenance/single.py",
+        original='                        f"OR (typeof({val_e}) <> \'integer\' AND ((1.0 * ({val_e})) - (1.0 * ({val_e}))) IS NULL) "',
+        replacement='                        f""',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-subnormal-var-floor-too-low",
+        source_path="matview/dialects/sqlite.py",
+        original="            floor_stop = -1075",
+        replacement="            floor_stop = -1076",
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-drops-constant-expr-fast-path",
+        source_path="matview/dialects/sqlite.py",
+        original=(
+            '        const_group_when = (\n'
+            '            f"WHEN MIN(({val_expr}) COLLATE BINARY) = MAX(({val_expr}) COLLATE BINARY) "\n'
+            '            f"AND MIN(CASE WHEN ({val_expr}) IS NOT NULL THEN typeof({val_expr}) END) = "\n'
+            '            f"MAX(CASE WHEN ({val_expr}) IS NOT NULL THEN typeof({val_expr}) END) "\n'
+            '            f"THEN 0.0 "\n'
+            '        )'
+        ),
+        replacement='        const_group_when = ""',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_exact_rounding_decimals_extremes_ties_double_rounding_and_infinities"
+        ),
+    ),
+    Mutant(
+        name="sqlite-exact-stat-chunk-merge-reads-unprocessed-rows",
+        source_path="matview/maintenance/single.py",
+        original='                        rows_filter=sqlite_chunk_filter,',
+        replacement='                        rows_filter=None,',
+        target_test=(
+            "test_oracle_adversarial_boundaries.SqliteStatisticsExactReferenceTests."
+            "test_chunked_backfill_concurrent_delete_does_not_corrupt_sqlite_statistics"
+        ),
+    ),
+    Mutant(
+        name="join-group-col-alias-ignores-qualifier",
+        source_path="matview/dialects/base.py",
+        original="        if len(self.view.joins) <= 1 and self._is_simple_col_ref(g_expr):",
+        replacement="        if self._is_simple_col_ref(g_expr):",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
+            "test_join_group_keys_with_same_column_name_on_two_tables"
+        ),
+    ),
+    Mutant(
+        name="sqlite-join-spelling-refresh-left-collate-precedence",
+        source_path="matview/maintenance/join.py",
+        original='f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)"',
+        replacement='f"({e}) IS {mv_table}.{qc} COLLATE BINARY"',
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
+            "test_join_nocase_group_key_spelling_follows_parent_update"
+        ),
+    ),
+    Mutant(
+        name="sqlite-single-spelling-refresh-left-collate-precedence",
+        source_path="matview/maintenance/single.py",
+        original='                f"(({e}) COLLATE BINARY) IS (({mv_table}.{qc}) COLLATE BINARY)" for qc, e in zip(q_cols, sel_es)',
+        replacement='                f"({e}) IS {mv_table}.{qc} COLLATE BINARY" for qc, e in zip(q_cols, sel_es)',
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
+            "test_join_nocase_group_key_spelling_follows_parent_update"
+        ),
+    ),
+    Mutant(
+        name="sqlite-join-groupby-only-collate-skips-spelling-refresh",
+        source_path="matview/maintenance/join.py",
+        original="                self._spelled_group_aliases(grp_exprs)\n",
+        replacement="                set()\n",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
+            "test_join_nocase_group_key_spelling_follows_parent_update"
+        ),
+    ),
+    Mutant(
+        name="sqlite-single-groupby-only-collate-skips-spelling-refresh",
+        source_path="matview/maintenance/single.py",
+        original="spelled_grp_aliases = self._spelled_group_aliases(self._effective_group_by_exprs)",
+        replacement="spelled_grp_aliases = set()",
+        target_test=(
+            "test_p1_engine_codegen.TestSqliteJoinGroupKeys."
+            "test_join_nocase_group_key_spelling_follows_parent_update"
+        ),
+    ),
+    Mutant(
+        name="mysql-join-recompute-drops-locking-read",
+        source_path="matview/maintenance/join.py",
+        original="            return f\"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)), locking_read=(self.dialect == Dialect.MYSQL))})\"",
+        replacement="            return f\"({_build_join_subquery(lambda r: r(self._sql_backfill_agg_expr(item)), locking_read=False)})\"",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-union-all-recompute-drops-locking-read",
+        source_path="matview/maintenance/single.py",
+        original="        if getattr(self, \"_alg_mode\", None) == \"union_all_agg\":\n            inner_u = getattr(self, \"_union_all_inner_sql\", \"\")\n            if self.dialect == Dialect.MYSQL:\n                inner_u = self._mysql_apply_locking_read(inner_u)",
+        replacement="        if getattr(self, \"_alg_mode\", None) == \"union_all_agg\":\n            inner_u = getattr(self, \"_union_all_inner_sql\", \"\")",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-apply-locking-read-noop",
+        source_path="matview/dialects/base.py",
+        original="        if self.dialect != Dialect.MYSQL or not sql or not sql.strip():\n            return sql",
+        replacement="        return sql",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_apply_locking_read_rewriter_edge_cases"
+        ),
+    ),
+    Mutant(
+        name="mysql-tier2-exists-predicate-drops-locking-read",
+        source_path="matview/maintenance/tier2.py",
+        original="        if pred_mv_new:\n            pred_mv_new = self._mysql_apply_locking_read(pred_mv_new)",
+        replacement="        if False and pred_mv_new:\n            pred_mv_new = self._mysql_apply_locking_read(pred_mv_new)",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-definition-digest-ignores-dialect",
+        source_path="matview/manager.py",
+        original='    norm = re.sub(\n        r"\\s+", " ", _strip_sql_comments(select_sql or "", dialect=dialect)\n    ).strip().rstrip(";").strip()',
+        replacement='    norm = re.sub(\n        r"\\s+", " ", _strip_sql_comments(select_sql or "")\n    ).strip().rstrip(";").strip()',
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_mysql_backslash_escaped_string_digest_and_ddl_extraction"
+        ),
+    ),
+    Mutant(
+        name="mysql-extract-created-object-ignores-dialect",
+        source_path="matview/sql_frontend.py",
+        original="    toks = _tokenize_sql(stmt, read=_sqlglot_dialect(dialect))",
+        replacement='    toks = _tokenize_sql(stmt, read="sqlite")',
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_mysql_backslash_escaped_string_digest_and_ddl_extraction"
+        ),
+    ),
+    Mutant(
+        name="mysql-tier3-refresh-drops-locking-read",
+        source_path="matview/maintenance/tier3.py",
+        original="        refresh_query = self._mysql_apply_locking_read(raw_query)",
+        replacement="        refresh_query = raw_query",
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_join_union_tier2_tier3_triggers_use_locking_reads"
+        ),
+    ),
+    Mutant(
+        name="mysql-table-arm-lock-before-order-limit-tail",
+        source_path="matview/dialects/base.py",
+        original='                edits.append((tail_end, tail_end, 1, " LOCK IN SHARE MODE"))',
+        replacement=(
+            '                edits.append((toks[tbl_end_idx].end + 1, toks[tbl_end_idx].end + 1, 1, " LOCK IN SHARE MODE"))'
+        ),
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_apply_locking_read_rewriter_edge_cases"
+        ),
+    ),
+    Mutant(
+        name="mysql-locking-read-skips-nested-scopes",
+        source_path="matview/dialects/base.py",
+        original='            else:\n                edits.append((end_pos, end_pos, 1, " LOCK IN SHARE MODE"))',
+        replacement='            elif d == 0:\n                edits.append((end_pos, end_pos, 1, " LOCK IN SHARE MODE"))',
+        target_test=(
+            "test_avg_concurrent_maintenance.MySQLRecomputeLockingReadTests."
+            "test_mysql_apply_locking_read_generated_shapes_have_one_lock_per_table_scope"
+        ),
+    ),
+    Mutant(
+        name="binary-string-key-carries-no-bytes",
+        source_path="matview/key_collation.py",
+        original="        return col if col is not None and mysql_column_is_binary_string(col) else None",
+        replacement="        return None",
+        target_test=(
+            "test_group_key_collation.TestPlanOffline.test_binary_string_keys_fall_back_to_a_full_refresh"
+        ),
+    ),
+    Mutant(
+        name="pg-nondet-collation-drops-unique-nnd",
+        source_path="matview/dialects/base.py",
+        original="        return self._pg_group_keys_have_nondet_collation(grp_exprs)",
+        replacement="        return False",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-nondet-collation-pg14-no-fallback",
+        source_path="matview/dialects/base.py",
+        original="            if not self.engine_version.at_least((15, 0)):",
+        replacement="            if False and not self.engine_version.at_least((15, 0)):",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-nnd-key-match-not-index-usable",
+        source_path="matview/dialects/base.py",
+        original='        return f"(({lhs} = {rhs} OR ({lhs} IS NULL AND {rhs} IS NULL)) AND {lhs} IS NOT DISTINCT FROM {rhs})"',
+        replacement='        return f"{lhs} IS NOT DISTINCT FROM {rhs}"',
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-var-rep-key-extras-grouped-per-spelling",
+        source_path="matview/dialects/pg_statement.py",
+        original="        if var_rep_keys and extra_of_alias:",
+        replacement="        if False:",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-var-rep-key-leaving-spelling-read-through-window",
+        source_path="matview/dialects/pg_statement.py",
+        original='                raw_of[f"__mv_p.__mv_k{i}"] = f"__mv_p.__mv_rk{i}"',
+        replacement="                pass",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-var-rep-key-extras-not-refreshed",
+        source_path="matview/dialects/pg_statement.py",
+        original="            key_rep = bool(rep_targets)",
+        replacement="            key_rep = False",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="pg-nondet-collation-guard-omits-pg-collation-for",
+        source_path="matview/dialects/pg_statement.py",
+        original="            nondet_check_block = \"\"\n            if any(chk_coll for *_, chk_coll in probe_queries):",
+        replacement="            nondet_check_block = \"\"\n            if False and any(chk_coll for *_, chk_coll in probe_queries):",
+        target_test=(
+            "test_p1_engine_codegen.TestNativeEngineCodegenExecution."
+            "test_postgres_nondeterministic_collation_codegen_and_pg14_fallback"
+        ),
+    ),
+    Mutant(
+        name="mysql-db-qualified-columns-not-stripped",
+        source_path="matview/compiler.py",
+        original="        elif resolved_dialect == Dialect.MYSQL:\n            view_spec = strip_mysql_qualified_columns(view_spec)",
+        replacement="        elif False and resolved_dialect == Dialect.MYSQL:\n            view_spec = strip_mysql_qualified_columns(view_spec)",
+        target_test=(
+            "test_generated_code_environment.TestMysqlDbQualifiedColumnsOffline."
+            "test_codegen_and_refusals"
+        ),
+    ),
+    Mutant(
+        name="mysql-db-qualified-columns-drops-shadow-refusal",
+        source_path="matview/name_binding.py",
+        original="        _refuse_shadowed_mysql_qualified_columns(root)\n        raw = _strip_mysql_column_dbs(view.raw_select_sql)",
+        replacement="        raw = _strip_mysql_column_dbs(view.raw_select_sql)",
+        target_test=(
+            "test_generated_code_environment.TestMysqlDbQualifiedColumnsOffline."
+            "test_codegen_and_refusals"
+        ),
+    ),
+    Mutant(
+        name="pg-drop-function-splits-dotted-schema",
+        source_path="matview/view_drop.py",
+        original=(
+            '                f"{_ident(schema).sql(dialect=\'postgres\')}."\n'
+            '                f"{_ident(str(row[1])).sql(dialect=\'postgres\')}({row[2]})"'
+        ),
+        replacement=(
+            '                f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."\n'
+            '                f"{quote_sql_identifier(str(row[1]), Dialect.POSTGRES, force=True)}({row[2]})"'
+        ),
+        target_test=(
+            "test_drop_view.PostgresDottedSchemaDropOfflineTest."
+            "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
+        ),
+    ),
+    Mutant(
+        name="pg-drop-function-unquoted-regprocedure",
+        source_path="matview/view_drop.py",
+        original='                "WHERE n.nspname = ", Slot.NEXT, " AND p.oid = pg_catalog.to_regprocedure("\n                "pg_catalog.quote_ident(", Slot.NEXT, ") || \'.\' || pg_catalog.quote_ident(", Slot.NEXT, ") || ", Slot.NEXT, ")"',
+        replacement='                "WHERE n.nspname = ", Slot.NEXT, " AND p.oid = pg_catalog.to_regprocedure("\n                "", Slot.NEXT, " || \'.\' || ", Slot.NEXT, " || ", Slot.NEXT, ")"',
+        target_test=(
+            "test_drop_view.PostgresDottedSchemaDropOfflineTest."
+            "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
+        ),
+    ),
+    Mutant(
+        name="pg-schema-catalog-splits-dotted-schema",
+        source_path="matview/view_drop.py",
+        original=(
+            '        f"{_ident(schema).sql(dialect=\'postgres\')}."\n'
+            '        f"{_ident(catalog_table).sql(dialect=\'postgres\')}"'
+        ),
+        replacement=(
+            '        f"{quote_sql_identifier(schema, Dialect.POSTGRES, force=True)}."\n'
+            '        f"{quote_sql_identifier(catalog_table, Dialect.POSTGRES, force=True)}"'
+        ),
+        target_test=(
+            "test_drop_view.PostgresDottedSchemaDropOfflineTest."
+            "test_plan_postgres_and_schema_catalog_preserve_dotted_identifiers"
+        ),
+    ),
+    Mutant(
+        name="pg-join-using-alias-not-refused",
+        source_path="matview/sql_frontend.py",
+        original="def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:\n    \"\"\"Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that",
+        replacement="def _refuse_pg_join_using_alias(sql: str, dialect: Dialect) -> None:\n    return\n    \"\"\"Refuse PostgreSQL 14+ ``JOIN ... USING (...) AS <alias>`` clauses that",
+        target_test=(
+            "test_generated_code_environment.TestPgJoinUsingAliasRefusalOffline."
+            "test_refuses_join_using_alias_and_allows_non_alias_shapes"
+        ),
+    ),
+    Mutant(
+        name="mysql-executable-comments-not-refused",
+        source_path="matview/sql_frontend.py",
+        original="        if dialect == Dialect.MYSQL:\n            _refuse_mysql_executable_comments(item)",
+        replacement="        if False and dialect == Dialect.MYSQL:\n            _refuse_mysql_executable_comments(item)",
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_refuses_executable_comments_and_allows_non_executable"
+        ),
+    ),
+    Mutant(
+        name="mysql-executable-comments-ignores-mariadb-M-bang",
+        source_path="matview/sql_frontend.py",
+        original='                    or (sql[i + 2] == "M" and i + 3 < g_end and sql[i + 3] == "!")\n',
+        replacement='                    or (False and sql[i + 2] == "M" and i + 3 < g_end and sql[i + 3] == "!")\n',
+        target_test=(
+            "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
+            "test_refuses_executable_comments_and_allows_non_executable"
+        ),
+    ),
+    Mutant(
+        name="pg-distinct-on-skips-on-clause-disabled",
+        source_path="matview/sql_frontend.py",
+        original="            if (\n                is_dist_tok\n                and p_start_i + 1 < len(fb_toks)\n                and fb_toks[p_start_i].token_type == SQLGlotTokenType.ON\n                and fb_toks[p_start_i + 1].token_type == SQLGlotTokenType.L_PAREN\n            ):",
+        replacement="            if False and (\n                is_dist_tok\n                and p_start_i + 1 < len(fb_toks)\n                and fb_toks[p_start_i].token_type == SQLGlotTokenType.ON\n                and fb_toks[p_start_i + 1].token_type == SQLGlotTokenType.L_PAREN\n            ):",
+        target_test=(
+            "test_generated_code_environment.TestPgDistinctOnOffline."
+            "test_distinct_on_parses_projections_and_routes_to_full_refresh"
+        ),
+    ),
+    Mutant(
+        name="pg-distinct-on-not-routed-to-full-refresh",
+        source_path="matview/planner.py",
+        original="        if self.view.has_distinct_on:\n            return MaintenanceStrategy.ATOMIC_QUERY_SYNC, \"single\"",
+        replacement="        if False and self.view.has_distinct_on:\n            return MaintenanceStrategy.ATOMIC_QUERY_SYNC, \"single\"",
+        target_test=(
+            "test_generated_code_environment.TestPgDistinctOnOffline."
+            "test_distinct_on_parses_projections_and_routes_to_full_refresh"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scalar-minmax-parsed-as-aggregate",
+        source_path="matview/sql_frontend.py",
+        original="    if dialect == Dialect.SQLITE and fn_raw in (\"MIN\", \"MAX\") and len(arg_parts) >= 2:\n        return None",
+        replacement="    if False and dialect == Dialect.SQLITE and fn_raw in (\"MIN\", \"MAX\") and len(arg_parts) >= 2:\n        return None",
+        target_test=(
+            "test_generated_code_environment.TestSqliteScalarMinMax."
+            "test_multi_arg_scalar_min_max_live_sqlite_matches_view"
+        ),
+    ),
+    Mutant(
+        name="sqlite-compound-extract-treats-scalar-minmax-as-agg",
+        source_path="matview/planner.py",
+        original="                    if self.dialect == Dialect.SQLITE and fn_up in (\"MIN\", \"MAX\") and has_top_level_comma:",
+        replacement="                    if False and self.dialect == Dialect.SQLITE and fn_up in (\"MIN\", \"MAX\") and has_top_level_comma:",
+        target_test=(
+            "test_generated_code_environment.TestSqliteScalarMinMax."
+            "test_multi_arg_scalar_min_max_live_sqlite_matches_view"
+        ),
+    ),
+    Mutant(
+        name="pg-plain-view-outer-capture-check-skipped",
+        source_path="matview/sql_frontend.py",
+        original="        _refuse_shadowed_qualified_columns(root_ast, select_sql, pg_source_schemas)",
+        replacement="        pass",
+        target_test=(
+            "test_generated_code_environment.TestPgPlainViewAliasCapture."
+            "test_offline_refuses_outer_and_inner_plain_view_capture_allows_aliased_remedy"
+        ),
+    ),
+    Mutant(
+        name="pg-plain-view-inner-capture-check-skipped",
+        source_path="matview/sql_frontend.py",
+        original="            _refuse_shadowed_qualified_columns(body, cleaned, pg_source_schemas)",
+        replacement="            pass",
+        target_test=(
+            "test_generated_code_environment.TestPgPlainViewAliasCapture."
+            "test_offline_refuses_outer_and_inner_plain_view_capture_allows_aliased_remedy"
+        ),
+    ),
+    Mutant(
+        name="mysql-values-fn-kept-incremental",
+        source_path="matview/planner_exact_routing.py",
+        original="        values_calls = self._mysql_values_calls()\n        if values_calls:",
+        replacement="        values_calls = self._mysql_values_calls()\n        if False and values_calls:",
+        target_test=(
+            "test_generated_code_environment.TestMysqlValuesFunctionFullRefresh."
+            "test_offline_announces_full_refresh_only_for_the_function_call"
+        ),
+    ),
+    Mutant(
+        name="mariadb-value-fn-not-detected",
+        source_path="matview/planner_exact_routing.py",
+        original="        names = {\"VALUES\", \"VALUE\"} if self.subdialect == EngineSubdialect.MARIADB else {\"VALUES\"}",
+        replacement="        names = {\"VALUES\"}",
+        target_test=(
+            "test_generated_code_environment.TestMysqlValuesFunctionFullRefresh."
+            "test_offline_announces_full_refresh_only_for_the_function_call"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-ignores-partial-revokes",
+        source_path="matview/view_drop.py",
+        original="    return privs - revoked",
+        replacement="    return privs",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_dependents_mysql_refuses_missing_global_privileges_offline"
+        ),
+    ),
+    Mutant(
+        name="engine-read-column-of-a-join-not-watched",
+        source_path="matview/dialects/base.py",
+        original="        found = [c for c in ts.columns if read is not None and c.lower() in read]",
+        replacement="        found = [c for c in ts.columns if read is not None and c.lower() in read][1:]",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_using_and_natural_join_columns_are_watched"
+        ),
+    ),
+    Mutant(
+        name="reader-view-reads-not-recognised",
+        source_path="matview/manager.py",
+        original="    if not plan.reader_view_ddl:\n        return set()",
+        replacement="    if True:\n        return set()",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_a_table_read_only_when_the_view_is_queried_needs_no_trigger"
+        ),
+    ),
+    Mutant(
+        name="trigger-relations-postcondition-skipped",
+        source_path="matview/manager.py",
+        original="            if missing := expected - installed:",
+        replacement="            if missing := set():",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_installed_triggers_must_equal_the_engine_dependencies"
+        ),
+    ),
+    Mutant(
+        name="text-deps-table-function-taken-for-a-relation",
+        source_path="matview/binding/_text_deps.py",
+        original="    return isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)",
+        replacement="    return isinstance(source, exp.Table)",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_text_reading_does_not_take_a_table_function_for_a_relation"
+        ),
+    ),
+    Mutant(
+        name="sqlite-private-database-opened-with-another-library",
+        source_path="matview/binding/_common.py",
+        original="    if package is not None:\n        return _sqlite_private_connector(package)",
+        replacement="    if package is not None:\n        return None",
+        target_test="test_binding.SQLiteDriverLibraryTests.test_private_database_is_opened_with_the_callers_driver",
+    ),
+    Mutant(
+        name="sqlite-private-database-accepted-whatever-it-holds",
+        source_path="matview/binding/_sqlite.py",
+        original="        if _main_objects(conn) != session.fresh_objects:",
+        replacement="        if False:",
+        target_test=(
+            "test_binding.SQLiteDriverLibraryTests."
+            "test_a_private_database_with_other_objects_than_a_fresh_one_is_refused"
+        ),
+    ),
+    Mutant(
+        name="sqlite-drivers-own-objects-replayed-into-the-private-database",
+        source_path="matview/binding/_sqlite.py",
+        original="            tuple(stmt for stmt in session.schema_ddl if stmt not in driver_owned)",
+        replacement="            tuple(stmt for stmt in session.schema_ddl)",
+        target_test=(
+            "test_binding.SQLiteDriverLibraryTests."
+            "test_objects_every_fresh_connection_of_the_driver_has_are_not_foreign"
+        ),
+    ),
+    Mutant(
+        name="trigger-catalog-read-passes-a-list-of-parameters",
+        source_path="matview/binding/__init__.py",
+        original="                        tuple(names + names))  # a tuple: libSQL rejects any other sequence",
+        replacement="                        names + names)",
+        target_test="test_binding.TupleOnlyParametersTests.test_catalog_reads_pass_tuples",
+    ),
+    Mutant(
+        name="mysql-stored-function-declared-no-sql-trusted-to-read-no-table",
+        source_path="matview/binding/_mysql.py",
+        original="    return (_CAVEAT_FUNCTIONS,) if functions else ()",
+        replacement="    return (_CAVEAT_FUNCTIONS,) if any(f.volatility != \"deterministic\" for f in functions) else ()",
+        target_test=(
+            "test_engine_dependencies.EngineDependencyTests."
+            "test_every_stored_function_makes_the_relations_incomplete"
+        ),
+    ),
+    Mutant(
+        name="mariadb-qualified-stored-function-call-not-listed",
+        source_path="matview/binding/_text_deps.py",
+        original="            calls.add((tokens[i - 2].text if qualified else None, name.text))",
+        replacement="            if not qualified:\n                calls.add((None, name.text))",
+        target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_lists_the_quoted_calls",
+    ),
+    Mutant(
+        name="mariadb-history-read-not-flagged",
+        source_path="matview/binding/_text_deps.py",
+        original="    return any(tok.token_type == TokenType.FOR and nxt.text.upper() == \"SYSTEM_TIME\" for tok, nxt in zip(tokens, tokens[1:]))",
+        replacement="    return False",
+        target_test="test_engine_dependencies.EngineDependencyTests.test_text_reading_flags_history_reads",
+    ),
+    Mutant(
+        name="postgres-row-security-table-not-collected",
+        source_path="matview/binding/_postgres.py",
+        original="            if rls:\n                row_security.add(relation)",
+        replacement="            if False:\n                row_security.add(relation)",
+        target_test=(
+            "test_binding.PostgresRowSecurityBindTests."
+            "test_a_table_with_row_security_is_refused_with_the_statement_that_removes_it"
+        ),
+    ),
+    Mutant(
+        name="postgres-row-security-refusal-dropped",
+        source_path="matview/binding/_postgres.py",
+        original="    if deps.row_security:\n        return CannotBind(",
+        replacement="    if False:\n        return CannotBind(",
+        target_test=(
+            "test_binding.PostgresRowSecurityBindTests."
+            "test_a_table_with_row_security_is_refused_with_the_statement_that_removes_it"
+        ),
+    ),
+    Mutant(
+        name="postgres-row-security-table-always-collected",
+        source_path="matview/binding/_postgres.py",
+        original="            if rls:\n                row_security.add(relation)",
+        replacement="            if True:\n                row_security.add(relation)",
+        target_test="test_binding.PostgresRowSecurityBindTests.test_a_table_without_row_security_binds",
+    ),
+    Mutant(
+        name="postgres-creatable-schema-check-dropped",
+        source_path="matview/binding/_postgres.py",
+        original='    refused = [s for s in needed if s in creators]',
+        replacement='    refused: List[str] = []',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause"
+        ),
+    ),
+    Mutant(
+        name="postgres-public-create-grant-not-counted",
+        source_path="matview/binding/_postgres.py",
+        original='        if public or who:\n',
+        replacement='        if who:\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause"
+        ),
+    ),
+    Mutant(
+        name="postgres-creatable-schema-kept-in-function-path",
+        source_path="matview/binding/_postgres.py",
+        original='    return tuple(s for s in effective if s not in creators)',
+        replacement='    return tuple(effective)',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_creatable_schema_nothing_needs_is_left_out"
+        ),
+    ),
+    Mutant(
+        name="postgres-named-objects-do-not-need-their-schema",
+        source_path="matview/binding/_postgres.py",
+        original='        if schema != "pg_catalog":\n            needed.setdefault(schema, []).append(',
+        replacement='        if False:\n            needed.setdefault(schema, []).append(',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_creatable_schema_that_holds_something_the_view_resolved_by_name_refuses_it"
+        ),
+    ),
+    Mutant(
+        name="postgres-named-object-off-the-path-needs-no-check",
+        source_path="matview/binding/_postgres.py",
+        original='        if schema != "pg_catalog":\n            needed.setdefault(schema, []).append(',
+        replacement='        if schema in searched:\n            needed.setdefault(schema, []).append(',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_schema_outside_the_path_that_holds_something_the_view_names_is_checked_too"
+        ),
+    ),
+    Mutant(
+        name="postgres-unpinned-function-body-needs-no-schema",
+        source_path="matview/binding/_postgres.py",
+        original='    for signature in deps.unpinned_functions:\n        for schema in searched:',
+        replacement='    for signature in ():\n        for schema in searched:',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_function_whose_body_uses_the_callers_path_is_refused_when_a_schema_would_be_left_out"
+        ),
+    ),
+    Mutant(
+        name="postgres-function-pinned-path-needs-no-trusted-schema",
+        source_path="matview/binding/_postgres.py",
+        original='    for what, setting in deps.pinned_paths:\n',
+        replacement='    for what, setting in ():\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_function_that_pins_a_path_with_a_creatable_schema_is_refused_whatever_the_sessions_path"
+        ),
+    ),
+    Mutant(
+        name="postgres-function-remedy-keeps-the-creatable-schema",
+        source_path="matview/binding/_postgres.py",
+        original='                [s for s in searched if s not in creators],\n',
+        replacement='                list(searched),\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_a_function_whose_body_uses_the_callers_path_is_refused_when_a_schema_would_be_left_out"
+        ),
+    ),
+    Mutant(
+        name="postgres-schema-owner-revoked-instead-of-replaced",
+        source_path="matview/binding/_postgres.py",
+        original='            elif c.owner:\n',
+        replacement='            elif False:\n',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_the_schema_the_objects_are_created_in_cannot_be_creatable_and_the_statements_name_the_cause"
+        ),
+    ),
+    Mutant(
+        name="postgres-function-path-without-pg-catalog-first",
+        source_path="matview/name_binding.py",
+        original='    return ", ".join([*([] if "pg_catalog" in schemas else ["pg_catalog"]), *quoted, "pg_temp"])',
+        replacement='    return ", ".join([*quoted, "pg_temp"])',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_generated_functions_record_the_path_and_an_offline_plan_the_applying_sessions"
+        ),
+    ),
+    Mutant(
+        name="postgres-functions-keep-the-applying-sessions-path",
+        source_path="matview/dialects/pg_statement.py",
+        original='        if not self.view.code_search_path:\n            return "SET search_path FROM CURRENT"',
+        replacement='        if True:\n            return "SET search_path FROM CURRENT"',
+        target_test=(
+            "test_binding.PostgresCodeSearchPathTests."
+            "test_generated_functions_record_the_path_and_an_offline_plan_the_applying_sessions"
+        ),
+    ),
+    Mutant(
+        name='sqlite-ungrouped-primary-key-group-determines-no-column',
+        source_path='matview/aggregate_semantics.py',
+        original='        if col.table in determined:\n            return maintained_through_join(col)\n',
+        replacement='        if False:\n            return True\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-aggregate-arguments-count-as-bare',
+        source_path='matview/aggregate_semantics.py',
+        original='            if is_aggregate_call(node, extra_names, dialect) and not windowed(node) and binds_here(node):\n                return True\n',
+        replacement='            if False:\n                return True\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-group-key-expressions-count-as-bare',
+        source_path='matview/aggregate_semantics.py',
+        original='            if any(node == k for k in key_exprs):\n',
+        replacement='            if any(node == k for k in key_exprs if not isinstance(k, exp.Column)):\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-having-not-checked',
+        source_path='matview/aggregate_semantics.py',
+        original='    checked = ["expressions", "having"]',
+        replacement='    checked = ["expressions"]',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-refusal-offers-no-rewrite',
+        source_path='matview/dialects/sqlite.py',
+        original='            if view_sql is not None and self._sqlite_remedy_registers(view_sql):',
+        replacement='            if view_sql is None:',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-windowed-aggregate-counts-as-grouped-aggregate',
+        source_path='matview/aggregate_semantics.py',
+        original='is_aggregate_call(node, extra_names, dialect) and not windowed(node) and binds_here(node)',
+        replacement='is_aggregate_call(node, extra_names, dialect) and binds_here(node)',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-subquery-aggregate-always-covers-outer-column',
+        source_path='matview/aggregate_semantics.py',
+        original='        return inner is None or inner is scope or not any(c.table in inner.sources for c in call.find_all(exp.Column))',
+        replacement='        return True',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-collated-key-identifies-its-column',
+        source_path='matview/aggregate_semantics.py',
+        original='if isinstance(k, exp.Column) and not coarser}',
+        replacement='if isinstance(k, exp.Column)}',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-binary-collation-key-is-coarser',
+        source_path='matview/aggregate_semantics.py',
+        original='key.expression.name.upper() != "BINARY"',
+        replacement='True',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-join-on-primary-key-does-not-follow-the-key',
+        source_path='matview/aggregate_semantics.py',
+        original='mine not in key_columns and info is not None and info.rowid_alias == mine[1]',
+        replacement='False and mine not in key_columns',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-key-column-matched-by-name-only',
+        source_path='matview/aggregate_semantics.py',
+        original='all((alias, c) in key_columns for c in ident)',
+        replacement='all(any(c == k[1] for k in key_columns) for c in ident)',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-key-expression-matched-without-its-qualifier',
+        source_path='matview/aggregate_semantics.py',
+        original='            if any(node == k for k in key_exprs):\n',
+        replacement="            if any(node.sql().split('.')[-1] == k.sql().split('.')[-1] for k in key_exprs):\n",
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-correlated-column-binds-to-the-innermost-select',
+        source_path='matview/aggregate_semantics.py',
+        original='(col.table in sc.sources if col.table else',
+        replacement='(True if col.table else',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-grouped-derived-table-has-no-identity',
+        source_path='matview/aggregate_semantics.py',
+        original='    return BaseTableInfo(frozenset(n for n, _ in outputs), (tuple(n for n in names if n),))',
+        replacement='    return None',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-unique-not-null-index-is-no-identity',
+        source_path='matview/dialects/sqlite.py',
+        original='                for index in schema.indexes if index.unique and not index.where_clause',
+        replacement='                for index in schema.indexes if False',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-partial-unique-index-is-an-identity',
+        source_path='matview/dialects/sqlite.py',
+        original='                for index in schema.indexes if index.unique and not index.where_clause',
+        replacement='                for index in schema.indexes if index.unique',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-nullable-unique-index-is-an-identity',
+        source_path='matview/dialects/sqlite.py',
+        original='                    c in columns and (columns[c].not_null or columns[c].is_rowid_alias or (schema.without_rowid and c in pk))',
+        replacement='                    c in columns',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-remedy-is-offered-unverified',
+        source_path='matview/dialects/sqlite.py',
+        original='        except Exception:  # any failure means the rewrite is not a verified remedy\n            return False',
+        replacement='        except Exception:  # any failure means the rewrite is not a verified remedy\n            return True',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-determined-bare-column-through-a-join-is-maintained',
+        source_path='matview/aggregate_semantics.py',
+        original='        return not aggregates\n',
+        replacement='        return True\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_every_offered_remedy_of_a_refused_corpus_registers_and_equals_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-determined-bare-column-through-a-join-is-maintained-in-tests',
+        source_path='matview/aggregate_semantics.py',
+        original='        return not aggregates\n',
+        replacement='        return True\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-without-rowid-unique-columns-are-not-null',
+        source_path='matview/dialects/sqlite.py',
+        original='(schema.without_rowid and c in pk)',
+        replacement='schema.without_rowid',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-left-join-does-not-propagate-the-identity',
+        source_path='matview/aggregate_semantics.py',
+        original='(joined is not None and other[0] in determined)',
+        replacement='False',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-inner-join-propagates-the-identity-of-a-determined-source',
+        source_path='matview/aggregate_semantics.py',
+        original='(joined is not None and other[0] in determined)',
+        replacement='other[0] in determined',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-using-key-is-not-a-key-of-both-tables',
+        source_path='matview/aggregate_semantics.py',
+        original='            if all(not j.side for j in select.args.get("joins") or ()):\n',
+        replacement='            if False:\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-main-schema-is-another-schema',
+        source_path='matview/aggregate_semantics.py',
+        original='node.args["db"].name.lower() == "main"',
+        replacement='node.args["db"].name.lower() == "mainx"',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
+    ),
+    Mutant(
+        name='sqlite-ungrouped-remedy-ignores-the-engines-nondeterministic-calls',
+        source_path='matview/dialects/sqlite.py',
+        original='        if self.raw_view.nondeterministic_calls:\n',
+        replacement='        if False:\n',
+        target_test='test_sqlite_ungrouped_columns.UngroupedColumnWithNondeterministicCallTests.test_no_remedy_is_offered_for_a_view_calling_a_nondeterministic_function',
+    ),
+    Mutant(
+        name="sqlean-variance-accumulator-not-a-float-policy-function",
+        source_path="matview/planner.py",
+        original='"STATS_VAR", "STATS_VAR_POP", "STATS_VAR_SAMP", "STATS_STDDEV", "STATS_STDDEV_POP", "STATS_STDDEV_SAMP",',
+        replacement='"STATS_VAR", "STATS_VAR_POP", "STATS_VAR_SAMP", "STATS_STDDEV", "STATS_STDDEV_POP",',
+        target_test="test_sqlite_exact_float_aggregates.TestOpaqueFloatAccumulators.test_accumulators_are_refused_by_default_whatever_the_opt_out",
+    ),
+    Mutant(
+        name="sqlean-accumulator-name-taken-for-a-scalar-of-that-name",
+        source_path="matview/planner.py",
+        original="        return not self.view.functions_classified or upper_name in {n.upper() for n in self._native_aggregate_names()}",
+        replacement="        return True",
+        target_test="test_sqlite_exact_float_aggregates.TestOpaqueFloatAccumulators.test_a_function_of_that_name_that_is_a_scalar_is_not_an_accumulator",
+    ),
+    Mutant(
+        name="mysql-refusal-accepts-a-myisam-base-table-only-by-name",
+        source_path="matview/manager.py",
+        original='(r.storage_engine or "").lower() != "innodb"',
+        replacement='(r.storage_engine or "").lower() == "memory"',
+        target_test="test_mysql_refusal_rules.StorageEngineAndFunctionRefusals.test_every_other_engine_and_an_unreported_one_is_refused",
+    ),
+    Mutant(
+        name="mysql-refusal-skips-not-deterministic-functions",
+        source_path="matview/manager.py",
+        original='f.volatility == "volatile"',
+        replacement='f.volatility == "volatile-never"',
+        target_test="test_mysql_refusal_rules.StorageEngineAndFunctionRefusals.test_a_not_deterministic_function_is_refused_and_a_deterministic_one_is_not",
+    ),
+    Mutant(
+        name="mysql-date-format-name-specifiers-miss-abbreviations",
+        source_path="matview/nondeterminism.py",
+        original='_NAME_SPECIFIERS = frozenset("abAB")',
+        replacement='_NAME_SPECIFIERS = frozenset("AB")',
+        target_test="test_mysql_refusal_rules.SessionSettingClassification.test_calls_the_settings_reach",
+    ),
+    Mutant(
+        name="mysql-dayname-is-taken-as-session-independent",
+        source_path="matview/nondeterminism.py",
+        original='    "DAYNAME", "TIMETOSTR", "TIME_TO_STR", "WEEK", "EXTRACT",\n})',
+        replacement='    "TIMETOSTR", "TIME_TO_STR", "WEEK", "EXTRACT",\n})',
+        target_test="test_mysql_refusal_rules.SessionSettingClassification.test_calls_the_settings_reach",
+    ),
+    Mutant(
+        name="mysql-group-key-is-null-test-loses-parentheses",
+        source_path="matview/dialects/base.py",
+        original='return f"({expr})" if isinstance(node, (sqlglot_exp.Binary, sqlglot_exp.Unary, sqlglot_exp.Predicate)) else expr',
+        replacement='return expr',
+        target_test="test_mysql_refusal_rules.GeneratedCode.test_a_low_precedence_group_key_is_parenthesized_before_is_null",
+    ),
+    Mutant(
+        name="mysql-maintenance-tables-take-the-default-storage-engine",
+        source_path="matview/dialects/base.py",
+        original='table_options.append("ENGINE=InnoDB")',
+        replacement='pass',
+        target_test="test_mysql_refusal_rules.GeneratedCode.test_maintenance_tables_are_innodb_whatever_the_default_engine",
+    ),
+    Mutant(
+        name="mysql-update-skip-comparison-loses-operand-parentheses",
+        source_path="matview/dialects/emitters.py",
+        original='AND {self._operand(old)} <=> {self._operand(new)})"',
+        replacement='AND {old} <=> {new})"',
+        target_test="test_mysql_refusal_rules.GeneratedCode.test_the_update_skip_comparison_parenthesizes_low_precedence_expressions",
+    ),
+    Mutant(
+        name="mysql-date-format-introducer-format-taken-as-converted",
+        source_path="matview/nondeterminism.py",
+        original='names, fmt = names | frozenset("MW"), fmt.args.get("expression")',
+        replacement='fmt = fmt.args.get("expression")',
+        target_test="test_mysql_refusal_rules.SessionSettingClassification.test_calls_the_settings_reach",
+    ),
+    Mutant(
+        name="sqlite-determinism-flag-ignored",
+        source_path="matview/native_functions.py",
+        original='        if any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):',
+        replacement='        if False and any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_function_not_registered_deterministic_is_refused_in_every_position"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-judges-aggregates-by-the-flag",
+        source_path="matview/native_functions.py",
+        original='if str(r[2]) == "s"]\n        if any(not int(',
+        replacement='if True]\n        if any(not int(',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_aggregates_and_windows_carry_no_flag_and_are_not_refused"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-ignores-the-exact-arity",
+        source_path="matview/native_functions.py",
+        original='    return exact or cands\n',
+        replacement='    return cands\n',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_arity_the_engine_would_pick_decides"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-prefers-built-ins-over-application-functions",
+        source_path="matview/native_functions.py",
+        original="    if user:\n        cands = user\n    exact = [r for r in cands if int(r[4]) == arity]",
+        replacement="    exact = [r for r in cands if int(r[4]) == arity]",
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
+            "test_a_deterministic_application_function_replaces_a_non_deterministic_built_in"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-operator-calls-ignored",
+        source_path="matview/native_functions.py",
+        original='    sqlglot_exp.Glob: "GLOB",\n',
+        replacement='',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_operators_that_call_an_application_function_are_judged_by_its_flag"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-escape-like-counted-as-two-arguments",
+        source_path="matview/native_functions.py",
+        original="            arity = 3 if isinstance(node.parent, sqlglot_exp.Escape) else 2\n",
+        replacement="            arity = 2\n",
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
+            "test_the_escape_clause_makes_like_a_three_argument_call"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-calls-by-sqlglot-name",
+        source_path="matview/native_functions.py",
+        original='FUNCTION_PARSERS.items() if k == "CAST"}',
+        replacement='FUNCTION_PARSERS.items()}',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_call_is_resolved_by_the_name_and_count_as_written"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-generate-materialized-view-unchecked",
+        source_path="matview/manager.py",
+        original='        view_spec = with_sqlite_nondeterministic_calls(schema_sql_or_dict, view_spec)\n',
+        replacement='        pass\n',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_generate_materialized_view_with_a_connection_refuses_too"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-trusts-calls-without-a-function-list",
+        source_path="matview/native_functions.py",
+        original='    if problem:\n        raise UnsupportedMaterializedViewError(',
+        replacement='    if problem:\n        return ()\n        raise UnsupportedMaterializedViewError(',
+        target_test=(
+            "test_native_function_classification.SqliteWithoutFunctionListTests.test_a_view_with_a_call_is_refused_with_the_remedy"
+        ),
+    ),
+    Mutant(
+        name="sqlite-nondeterministic-calls-not-recorded",
+        source_path="matview/native_functions.py",
+        original='    return replace(spec, nondeterministic_calls=found) if found else spec',
+        replacement='    return spec',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
+            "test_a_function_not_registered_deterministic_is_refused_in_every_position"
+        ),
+    ),
+    Mutant(
+        name="sqlite-nondeterministic-calls-not-refused-by-the-planner",
+        source_path="matview/planner.py",
+        original='        if use is None and self.raw_view.nondeterministic_calls:',
+        replacement='        if False and use is None and self.raw_view.nondeterministic_calls:',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_function_not_registered_deterministic_is_refused_in_every_position"
+        ),
+    ),
+    Mutant(
+        name="sqlite-determinism-remedy-omits-the-deterministic-registration",
+        source_path="matview/nondeterminism.py",
+        original='                f"deterministic (sqlite3: create_function(name, narg, func, deterministic=True); APSW: "\n                f"create_scalar_function(..., deterministic=True))."',
+        replacement='                f"deterministic."',
+        target_test=(
+            "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_named_remedies_register_and_equal_the_live_view"
+        ),
+    ),
+    Mutant(
+        name="pg-numeric-underscores-misses-octal",
+        source_path="matview/sql_frontend.py",
+        original="            if (\n                tok.text == \"0\"\n                and len(nxt.text) > 1",
+        replacement="            if False and (\n                tok.text == \"0\"\n                and len(nxt.text) > 1",
+        target_test=(
+            "test_generated_code_environment.TestPgNumericUnderscoreLiterals."
+            "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
+        ),
+    ),
+    Mutant(
+        name="pg-numeric-underscores-check-skipped",
+        source_path="matview/sql_frontend.py",
+        original="    that sqlglot cannot parse (or silently misparses as ``1 AS _000``).\"\"\"\n    if dialect != Dialect.POSTGRES:\n        return",
+        replacement="    that sqlglot cannot parse (or silently misparses as ``1 AS _000``).\"\"\"\n    return",
+        target_test=(
+            "test_generated_code_environment.TestPgNumericUnderscoreLiterals."
+            "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
+        ),
+    ),
+    Mutant(
+        name="pg-object-prefix-uppercase-not-folded",
+        source_path="matview/engines.py",
+        original="    return pg_ascii_fold(object_prefix)\n",
+        replacement="    return object_prefix\n",
+        target_test=(
+            "test_generated_code_environment.TestPgCustomObjectPrefix."
+            "test_offline_pg_object_prefix_folds_uppercase_while_sqlite_preserves_case"
+        ),
+    ),
+    Mutant(
+        name="pg-object-prefix-rule-applied-to-every-engine",
+        source_path="matview/engines.py",
+        original="    if dialect != Dialect.POSTGRES or not object_prefix:\n        return object_prefix\n",
+        replacement="    if not object_prefix:\n        return object_prefix\n",
+        target_test=(
+            "test_generated_code_environment.TestPgCustomObjectPrefix."
+            "test_offline_pg_object_prefix_folds_uppercase_while_sqlite_preserves_case"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-skips-select-reparse",
+        source_path="matview/sql_frontend.py",
+        original='                wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)\n',
+        replacement="                wrapped_stmts = []\n",
+        target_test=(
+            "test_generated_code_environment.TestUnparsedCommandRefusal."
+            "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-bare-word-read-as-command",
+        source_path="matview/sql_frontend.py",
+        original="            if sql.strip().isidentifier():\n",
+        replacement="            if False:\n",
+        target_test=(
+            "test_generated_code_environment.TestUnparsedCommandRefusal."
+            "test_sqlite_column_named_fetch_registers_under_default_settings"
+        ),
+    ),
+    Mutant(
+        name="pg-numeric-underscores-drops-leading-dot",
+        source_path="matview/sql_frontend.py",
+        original="            lit_start = tokens[i - 1].start\n",
+        replacement="            lit_start = tok.start\n",
+        target_test=(
+            "test_generated_code_environment.TestPgNumericUnderscoreLiterals."
+            "test_offline_refuses_pg_numeric_underscores_allows_aliases_and_strings"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-allows-unparsed-command",
+        source_path="matview/sql_frontend.py",
+        original="        if cmd is not None:\n            raise UnsupportedMaterializedViewError(",
+        replacement="        if False and cmd is not None:\n            raise UnsupportedMaterializedViewError(",
+        target_test=(
+            "test_generated_code_environment.TestUnparsedCommandRefusal."
+            "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-probe-drops-select-list",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="        [e.copy() for e in (enclosing_select.expressions if grouped else ())]\n",
+        replacement="        []\n",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_probe_keeps_group_by_referents_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-unprobeable-allowed",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="            if a_oid is None:\n                return (",
+        replacement="            if a_oid is None:\n                continue\n                return (",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-unsafe-type-allowed",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="            if not is_safe:\n                fmt_kind = \"JSON\" if for_json else \"text/XML\"",
+        replacement="            if False and not is_safe:\n                fmt_kind = \"JSON\" if for_json else \"text/XML\"",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-parse-error-fail-open",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="    except sqlglot.errors.SqlglotError as exc:\n        return (",
+        replacement="    except sqlglot.errors.SqlglotError as exc:\n        return None\n        return (",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="pg-guc-output-swallows-timeout",
+        source_path="matview/binding/_pg_guc_output.py",
+        original="            if reason != BindFailure.REJECTED:\n                # Propagate timeouts",
+        replacement="            if False and reason != BindFailure.REJECTED:\n                # Propagate timeouts",
+        target_test=(
+            "test_native_result_types.PostgresStableAndSessionDependentExprRefusalTests."
+            "test_pg_guc_output_server_classifier_and_fail_closed_offline"
+        ),
+    ),
+    Mutant(
+        name="create-view-column-list-raw-value-error",
+        source_path="matview/sql_frontend.py",
+        original="        isinstance(view_tbl, sqlglot_exp.Schema)\n        and isinstance(view_tbl.this, sqlglot_exp.Table)",
+        replacement="        False and isinstance(view_tbl, sqlglot_exp.Schema)\n        and isinstance(view_tbl.this, sqlglot_exp.Table)",
+        target_test=(
+            "test_generated_code_environment.TestCreateViewColumnListRefusal."
+            "test_refuses_create_view_column_list_with_remedy_and_matches_native_view"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-ignores-sql-mode",
+        source_path="matview/view_drop.py",
+        original="    ansi = \"ANSI_QUOTES\" in modes or \"ANSI\" in modes",
+        replacement="    ansi = False",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-ignores-exec-comments",
+        source_path="matview/view_drop.py",
+        original="        if rules.dialect == Dialect.MYSQL and _depth < 3 and tok.comments:",
+        replacement="        if False and rules.dialect == Dialect.MYSQL and _depth < 3 and tok.comments:",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_mysql_mentions_backticks_escapes_sql_modes_and_exec_comments"
+        ),
+    ),
+    Mutant(
+        name="mysql-drop-skips-global-priv-check",
+        source_path="matview/view_drop.py",
+        original="        if not (has_all or \"TRIGGER\" in global_privs):",
+        replacement="        if False and not (has_all or \"TRIGGER\" in global_privs):",
+        target_test=(
+            "test_drop_view.MySQLDropDependencyOfflineTests."
+            "test_dependents_mysql_refuses_missing_global_privileges_offline"
+        ),
+    ),
+    Mutant(
+        name="sqlite-implicit-rowid-not-bound-to-the-row-written",
+        source_path="matview/dialects/base.py",
+        original=" or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):",
+        replacement=":",
+        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
+    ),
+    Mutant(
+        name="sqlite-rowid-only-update-not-maintained",
+        source_path="matview/dialects/emitters.py",
+        original="for key_col in [*(update_key_columns or ()), *named_rowids]:",
+        replacement="for key_col in update_key_columns or ():",
+        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
+    ),
+    Mutant(
+        name="sqlite-unpinned-rowid-maintained-incrementally",
+        source_path="matview/planner_exact_routing.py",
+        original="        unpinned = self._unpinned_rowid_tables()\n",
+        replacement="        unpinned = ()\n",
+        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_vacuum_renumbering_is_healed_by_the_next_write",
+    ),
+)
+
+
+def _target_test_module(target_test: str) -> str:
+    """Dotted module path of ``target_test`` (``pkg.module.TestClass.test_method``)."""
+    parts = [p.strip() for p in target_test.split(".")]
+    if len(parts) < 3 or any(not p or not p.isidentifier() for p in parts):
+        raise RuntimeError(
+            f"invalid target_test {target_test!r}: expected 'module.TestClass.test_method'"
+        )
+    return ".".join(parts[:-2])
+
+
+def _module_file(module: str) -> str:
+    return module.replace(".", "/") + ".py"
+
+
+def _resolve_source(root: Path, mutant: Mutant) -> Path:
+    relative = Path(mutant.source_path)
+    if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+        raise RuntimeError(f"{mutant.name}: source path must be a non-empty repository-relative path")
+    if relative.parts[0] != PACKAGE_DIR and relative.as_posix() not in COPIED_FILES:
+        raise RuntimeError(
+            f"{mutant.name}: {mutant.source_path} is not part of the copied mutation tree"
+        )
+    source = root / relative
+    if not source.is_file():
+        raise RuntimeError(f"{mutant.name}: mutation source {mutant.source_path} does not exist")
+    return source
+
+
+def _require_single_site(root: Path, mutant: Mutant) -> str:
+    source = _resolve_source(root, mutant)
+    contents = source.read_text(encoding="utf-8")
+    occurrences = contents.count(mutant.original)
+    if occurrences != 1:
+        raise RuntimeError(
+            f"{mutant.name}: expected exactly one mutation site in "
+            f"{mutant.source_path}, found {occurrences}"
+        )
+    if mutant.original == mutant.replacement:
+        raise RuntimeError(f"{mutant.name}: replacement is identical to the original")
+    return contents
+
+
+def validate_catalog(mutants: Sequence[Mutant]) -> None:
+    names = [m.name for m in mutants]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise RuntimeError(f"duplicate mutant names: {', '.join(duplicates)}")
+    for mutant in mutants:
+        _require_single_site(ROOT, mutant)
+        target_mod = _target_test_module(mutant.target_test)
+        if not (ROOT / _module_file(target_mod)).is_file():
+            raise RuntimeError(
+                f"{mutant.name}: target test module {_module_file(target_mod)} does not exist"
+            )
+
+
+_BYTECODE_LOCK = threading.Lock()
+_BYTECODE: dict[Path, Path] = {}
+_BYTECODE_DIR: Optional[tempfile.TemporaryDirectory[str]] = None
+
+
+def _pristine_bytecode(source: Path) -> Path:
+    """Bytecode of an unmodified repository file, compiled once per process."""
+    global _BYTECODE_DIR
+    with _BYTECODE_LOCK:
+        compiled = _BYTECODE.get(source)
+        if compiled is None:
+            if _BYTECODE_DIR is None:
+                _BYTECODE_DIR = tempfile.TemporaryDirectory(prefix="matview-bytecode-")
+            compiled = Path(_BYTECODE_DIR.name) / f"{len(_BYTECODE)}.pyc"
+            py_compile.compile(
+                str(source), cfile=str(compiled), doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+            )
+            _BYTECODE[source] = compiled
+        return compiled
+
+
+def _install_bytecode(root: Path, worktree: Path, relative: Path) -> None:
+    """Give a pristine copy (made with copy2, so with the source's mtime) its
+    bytecode: the test processes run with ``-B`` and would otherwise compile the
+    whole tree again, twice per mutant."""
+    cached = Path(importlib.util.cache_from_source(str(worktree / relative)))
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(_pristine_bytecode(root / relative), cached)
+
+
+def _write_mutant(source: Path, contents: str) -> None:
+    """Replace a copied source with its mutant. Its pristine bytecode is removed:
+    a timestamp check alone must never decide whether the mutant is what runs."""
+    Path(importlib.util.cache_from_source(str(source))).unlink(missing_ok=True)
+    source.write_text(contents, encoding="utf-8")
+
+
+def _copy_tree(worktree: Path, target_module: str) -> None:
+    shutil.copytree(
+        ROOT / PACKAGE_DIR,
+        worktree / PACKAGE_DIR,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    files_to_copy: List[str] = list(COPIED_FILES)
+    target_file = _module_file(target_module)
+    if target_file not in files_to_copy:
+        files_to_copy.append(target_file)
+    for filename in files_to_copy:
+        (worktree / filename).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / filename, worktree / filename)
+    sources = [p.relative_to(worktree) for p in sorted((worktree / PACKAGE_DIR).rglob("*.py"))]
+    for relative in [*sources, *map(Path, files_to_copy)]:
+        _install_bytecode(ROOT, worktree, relative)
+
+
+def _run(root: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
+    # A mutant's compiles are not the corpus: the M4 census recorder (m4_census.py)
+    # stays off in the mutated copy, which must not import this checkout, so neither
+    # its switch nor the sitecustomize directory that starts it may reach the child.
+    census_site = str(ROOT / "scripts" / "census_site")
+    env = {k: v for k, v in os.environ.items() if k != "MATVIEW_CENSUS_DIR"}
+    kept = [d for d in env.get("PYTHONPATH", "").split(os.pathsep) if d and d != census_site]
+    if kept:
+        env["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        env.pop("PYTHONPATH", None)
+    return subprocess.run(
+        [sys.executable, "-B", *args],
+        cwd=root,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+
+
+def _require_isolated_import(worktree: Path, label: str, target_module: str) -> None:
+    expected = worktree.resolve()
+    repo_root = ROOT.resolve()
+    probe = _run(
+        worktree,
+        [
+            "-c",
+            "import importlib, pathlib, sys; "
+            f"mods = [importlib.import_module(m) for m in ('matview', 'matview_sync', {target_module!r})]; "
+            f"wt = pathlib.Path({str(expected)!r}).resolve(); "
+            f"repo = pathlib.Path({str(repo_root)!r}).resolve(); "
+            "leaked = ["
+            "  (name, str(pathlib.Path(getattr(mod, '__file__', '')).resolve())) "
+            "  for name, mod in list(sys.modules.items()) "
+            "  if getattr(mod, '__file__', None) "
+            "  and repo in pathlib.Path(mod.__file__).resolve().parents "
+            "  and wt not in pathlib.Path(mod.__file__).resolve().parents"
+            "]; "
+            "assert not leaked, f'leaked repo imports: {leaked}'; "
+            "print('\\n'.join(str(pathlib.Path(m.__file__).resolve()) for m in mods))",
+        ],
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(
+            f"{label}: isolated import probe failed.\n{probe.stdout}"
+        )
+    lines = probe.stdout.strip().splitlines()
+    paths = [Path(line).resolve() for line in lines[-3:]] if len(lines) >= 3 else []
+    if len(paths) != 3 or any(expected not in p.parents for p in paths):
+        raise RuntimeError(
+            f"{label}: mutation copy is not the imported implementation "
+            f"(expected modules under {expected}).\n{probe.stdout}"
+        )
+
+
+def _run_test(root: Path, target: str) -> subprocess.CompletedProcess[str]:
+    return _run(root, ["-m", "unittest", target, "-v"])
+
+
+def _require_baseline_pass(result: subprocess.CompletedProcess[str], label: str) -> None:
+    if result.returncode != 0 or "Ran 1 test" not in result.stdout or "\nOK" not in result.stdout:
+        raise RuntimeError(
+            f"{label}: baseline regression did not pass cleanly; invalid mutation run.\n"
+            f"{result.stdout}"
+        )
+
+
+def _is_assertion_kill(result: subprocess.CompletedProcess[str]) -> bool:
+    output = result.stdout
+    return (
+        result.returncode != 0
+        and "Ran 1 test" in output
+        and "FAILED (failures=" in output
+        and "Traceback (most recent call last)" in output
+        and "AssertionError" in output
+    )
+
+
+class _Baselines:
+    """Run each distinct target test's pristine baseline once, not once per mutant.
+
+    A baseline is the target test run, unmutated, in an isolated copy of the
+    tree. Mutants sharing a target test share byte-identical pristine copies,
+    so one passing baseline per target proves "the regression passes
+    unchanged" for all of them (the check that guards against a test that
+    cannot pass at all, which would make every kill vacuous). The first mutant
+    of a target runs the baseline; the others wait for its result.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._futures: dict[str, Future[None]] = {}
+
+    def require(self, mutant: Mutant) -> None:
+        with self._lock:
+            fut = self._futures.get(mutant.target_test)
+            owner = fut is None
+            if fut is None:
+                fut = self._futures[mutant.target_test] = Future()
+        if owner:
+            try:
+                self._run(mutant)
+                fut.set_result(None)
+            except BaseException as exc:  # reported once per waiting mutant
+                fut.set_exception(exc)
+        fut.result()
+
+    @staticmethod
+    def _run(mutant: Mutant) -> None:
+        target_module = _target_test_module(mutant.target_test)
+        with tempfile.TemporaryDirectory(prefix="matview-mutant-") as temp:
+            worktree = Path(temp)
+            _copy_tree(worktree, target_module)
+            _require_isolated_import(worktree, mutant.name, target_module)
+            _require_single_site(worktree, mutant)
+            baseline = _run_test(worktree, mutant.target_test)
+            _require_baseline_pass(baseline, f"{mutant.target_test} baseline")
+
+
+def run_mutation(mutant: Mutant, baselines: Optional[_Baselines] = None) -> None:
+    target_module = _target_test_module(mutant.target_test)
+    with tempfile.TemporaryDirectory(prefix="matview-mutant-") as temp:
+        worktree = Path(temp)
+        _copy_tree(worktree, target_module)
+        _require_isolated_import(worktree, mutant.name, target_module)
+
+        contents = _require_single_site(worktree, mutant)
+        source = _resolve_source(worktree, mutant)
+
+        if baselines is None:
+            baseline = _run_test(worktree, mutant.target_test)
+            _require_baseline_pass(baseline, f"{mutant.name} baseline")
+        else:
+            baselines.require(mutant)
+
+        _write_mutant(source, contents.replace(mutant.original, mutant.replacement, 1))
+        mutated = _run_test(worktree, mutant.target_test)
+        if not _is_assertion_kill(mutated):
+            raise RuntimeError(
+                f"{mutant.name}: mutant survived or failed for a non-assertion reason.\n"
+                f"{mutated.stdout}"
+            )
+        print(f"KILLED {mutant.name} [{mutant.source_path}] by {mutant.target_test}", flush=True)
+
+
+def _select(names: Iterable[str]) -> List[Mutant]:
+    wanted = list(names)
+    if not wanted:
+        return list(MUTANTS)
+    by_name = {m.name: m for m in MUTANTS}
+    unknown = [n for n in wanted if n not in by_name]
+    if unknown:
+        raise RuntimeError(f"unknown mutant(s): {', '.join(unknown)}")
+    return [by_name[n] for n in wanted]
+
+
+def _parse_shard(text: str) -> Tuple[int, int]:
+    try:
+        index_s, count_s = text.split("/")
+        index, count = int(index_s), int(count_s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected INDEX/COUNT, got {text!r}") from None
+    if count < 1 or not 0 <= index < count:
+        raise argparse.ArgumentTypeError(f"shard {text!r}: need 0 <= INDEX < COUNT")
+    return index, count
+
+
+def shard_of(mutants: Sequence[Mutant], index: int, count: int) -> List[Mutant]:
+    """The ``index``-th of ``count`` disjoint shards of ``mutants``.
+
+    Mutants that share a target test stay together, so each target's pristine
+    baseline runs in exactly one shard. Target groups are dealt greedily (the
+    heaviest first, one baseline plus one run per mutant) to the least loaded
+    shard, which keeps the shards balanced. The partition depends only on the
+    catalogue, so every mutant belongs to exactly one shard.
+    """
+    groups: dict[str, List[Mutant]] = {}
+    for mutant in mutants:
+        groups.setdefault(mutant.target_test, []).append(mutant)
+    load = [0] * count
+    owner: dict[str, int] = {}
+    for target, members in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        shard = min(range(count), key=lambda i: (load[i], i))
+        owner[target] = shard
+        load[shard] += 1 + len(members)
+    return [m for m in mutants if owner[m.target_test] == index]
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("names", nargs="*", metavar="NAME", help="run only these mutants (default: all)")
+    ap.add_argument("--list", action="store_true", help="list mutants and their target tests")
+    ap.add_argument("--jobs", type=int, default=1, help="mutants run at the same time (default 1)")
+    ap.add_argument("--shard", type=_parse_shard, metavar="I/N", default=None,
+                    help="run only the I-th of N disjoint shards of the selected mutants (0-based)")
+    args = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
+    if args.jobs < 1:
+        ap.error("--jobs must be >= 1")
+    if args.list:
+        for mutant in MUTANTS:
+            print(f"{mutant.name}\t{mutant.source_path}\t{mutant.target_test}")
+        return 0
+    try:
+        validate_catalog(MUTANTS)
+        selected = _select(args.names)
+    except RuntimeError as exc:
+        print(f"MUTATION TESTING FAILED: {exc}", file=sys.stderr)
+        return 1
+    if args.shard is not None:
+        selected = shard_of(selected, *args.shard)
+
+    failures: List[str] = []
+    baselines = _Baselines()
+
+    def one(mutant: Mutant) -> Optional[str]:
+        try:
+            run_mutation(mutant, baselines)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"NOT KILLED {mutant.name}: {exc}", file=sys.stderr, flush=True)
+            return mutant.name
+        return None
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        failures = [name for name in pool.map(one, selected) if name is not None]
+    killed = len(selected) - len(failures)
+    if failures:
+        print(
+            f"MUTATION TESTING FAILED: {killed}/{len(selected)} curated mutants killed; "
+            f"not killed: {', '.join(failures)}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Mutation testing passed: {killed}/{len(selected)} curated mutants killed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

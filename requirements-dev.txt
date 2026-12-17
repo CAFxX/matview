@@ -1,0 +1,10 @@
+# Development and CI tooling dependencies (not needed to use matview).
+# scripts/presubmit.py parses .github/workflows/ci.yml with PyYAML; the CI
+# SQLite jobs install this file to run scripts/test_presubmit.py.
+pyyaml>=6.0
+# The type-check gate (pyrightconfig.json; one step of the CI sqlite job). Pinned
+# with an upper bound because each pyright release can add diagnostics; bump it
+# deliberately together with any new findings.
+pyright>=1.1.414,<1.1.415
+# Bug-class lint (`make lint`, .ruff.toml): pinned like pyright so a release cannot add findings unreviewed.
+ruff>=0.17.6,<0.18

@@ -1,0 +1,6 @@
+# yamllint configuration for the `lint` job (.github/workflows/ci.yml).
+extends: relaxed
+rules:
+  line-length: disable        # workflow `run:` scripts and long names are intentional
+  truthy:
+    check-keys: false         # GitHub workflows use the bare key `on:`

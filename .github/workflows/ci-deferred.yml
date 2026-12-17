@@ -1,0 +1,869 @@
+name: CI — Deferred Compatibility Sweep
+
+# This workflow owns the compatibility dimensions intentionally removed from
+# the per-PR gate. It is not a required branch check.
+#
+# Schedule (measured job wall times from the 2026-11-09/16/18 runs in brackets):
+# - Nightly (Mon-Sat 03:17 UTC): python-deferred [9-20 min], compatibility-sweep
+#   [11-30 min] and dependency-minimum (14 jobs, ~290 runner-minutes on the
+#   2026-11-18 dispatch, a little more than one PR-gate run before stage 1).
+# - Weekly (Sunday 03:17 UTC) and on demand: everything above plus the
+#   scale-3 fuzz-stress campaign, split into one job per (target, seed shard):
+#   6 targets x 11 shards. Unsharded, one job per target took 50-63 min on
+#   SQLite/MySQL/MariaDB and over 90 min on PostgreSQL (2026-11-29/30: ~9 min
+#   per seed, 11 seeds), so the PostgreSQL jobs timed out. Each shard job runs
+#   one seed (owner budget: every job within 15 minutes).
+# - Full-suite jobs (python-deferred, compatibility-sweep, dependency-minimum)
+#   run test_matview_sync.py split over 4 jobs per engine cell (matrix axis
+#   `part`, scripts/suite_parts.py): part i runs Suite 12 (the fuzzer, 8 seeds
+#   at scale 2) as seed shard i/4 plus a share of the other suites, through the
+#   scripts/ci_parallel.py pool (one database per task), so every job stays near
+#   the 15 min budget. As one serial process the suite took 28-60 min depending
+#   on the runner (MariaDB 13.0: 30 min on 2026-12-03, 47 min on 12-06,
+#   cancelled at the 60 min timeout on 12-05 while still progressing, every
+#   suite ~2x slower). A single job with a 4-task pool was tried and measured
+#   14-28 min (MariaDB 13.0 and Percona 8.4 exceeded the 20 min task timeout):
+#   the engine server and four test processes share 4 vCPUs. Emulated
+#   (transpiled) batches still run in every job: unlike the gate's live jobs
+#   this workflow does not skip them.
+# - Runners: the sweep gates nothing, so the max-parallel bounds of its matrix
+#   jobs add up to at most 6 runners (pull requests share the account's ~20).
+#   Every job still runs; the sweep takes longer (the weekly fuzz campaign, one
+#   job at a time, about 8 h).
+# - Timeouts: 30 min for sweep jobs, 20 min for a scale-3 fuzz shard, 10 min
+#   for the bookkeeping jobs.
+#
+# Ownership: a failing scheduled run opens, or comments on, ONE GitHub issue
+# (label ci-deferred, scripts/ci_failure_issue.js, shared with ci-extended.yml).
+# If repository Issues are disabled, that job fails with the report in its job
+# summary instead (the failure stays visible).
+# Scale-3 fuzz jobs upload fuzz-campaign.json and a failing-seed report with a
+# replay command (scripts/fuzz_failure_report.py), as ci-extended.yml does.
+#
+# Deferred dimensions:
+# - CPython 3.13 and 3.14 on standard SQLite. Python 3.11/3.15 are gate endpoints;
+#   Python 3.12 is the runtime for all live-engine gate jobs.
+# - PostgreSQL 16 and 17; one Percona Distribution for PostgreSQL 18 representative.
+#   PostgreSQL 14 is retired because upstream support ends 2026-11-12.
+# - MySQL 26.10 Innovation; MariaDB 11.4 LTS and 13.1 rolling; Percona Server for
+#   MySQL 8.4 and 9.7. Gate coverage remains MySQL 8.4/9.7 LTS and MariaDB
+#   10.11/11.8/12.3 LTS. The rolling row follows the newest GA tag
+#   (`mariadb:13.1`, 13.1.2 on 2026-12-02; it replaced 13.0 when 13.1 became GA).
+#   Release candidates are not support claims.
+# - The sweep rows above run test_matview_sync.py only (every suite, split in 4
+#   parts). The native test modules of the gate (everything the gate's
+#   `modules` part runs: the engine-specific native suites) run here only on
+#   the newest upstream releases (job newest-engine-modules: MySQL 26.10 and
+#   MariaDB 13.1, with the gate's own command line taken from ci.yml by
+#   scripts/gate_commands.py so that the two cannot drift). PostgreSQL 19 is a
+#   gate row (ci.yml).
+# - Release watch (job release-watch, scripts/release_watch.py): fails when
+#   Docker Hub (postgres, mysql incl. Innovation, mariadb incl. rolling) or
+#   sqlite.org lists a GA release newer than the highest one the workflows
+#   test, unless .github/release-watch-waivers.json waives that exact version
+#   with a reason and a date. A lookup that fails after retries is a warning
+#   ("unknown"), never a red run.
+# - SQLite3MC and sqlean are periodic SQLite-build smoke checks. The current
+#   suite does not verify cipher correctness or sqlean-specific extension APIs.
+#   Both rows must pass: no row is allowed to fail. sqlean's bundled stats
+#   extension defines its own VAR_*/STDDEV_* (streaming Welford accumulation;
+#   before sqlean.py 3.54 also 0.0, not NULL, for a single-row sample statistic),
+#   which differ from the engine-neutral exact definition matview maintains on
+#   SQLite. A view using them on a connection that really exposes them (detected
+#   by probing the functions on known values, including a rounding-sensitive input)
+#   is REFUSED at registration, not bypassable by ignore_limitations. The lane
+#   verifies the refusal natively (the harness skips such views after asserting
+#   the refusal and that the override does not bypass it) and
+#   SqleanStatisticsRefusalNativeTests pins the divergence behind it, so the
+#   lane FAILS when sqlean aligns with the standard (drop the refusal then).
+#   See TODO.md, "sqlean Native Statistical Aggregates".
+# - Minimum declared Python dependency versions are tested on Python 3.11 against
+#   live PostgreSQL and MySQL. The pins are derived from requirements.txt at run
+#   time (every `>=` floor becomes `==`), so the lane cannot drift from the
+#   declared floors. Undeclared transitive dependencies resolve to their newest
+#   compatible releases. The PR gate installs latest compatible versions.
+# - Optional SQLite drivers have no declared minimum versions; this workflow
+#   tests the latest installable releases, not a lower-bound compatibility claim.
+# - Scale-3 fuzz campaigns run weekly. Every PR-gate full-suite job still runs
+#   the ordinary deterministic suite and the fixed-seed fuzz campaign; the
+#   random-seed scale-2 campaign runs in ci-extended.yml (push to master,
+#   nightly, on demand).
+#
+# Excluded, not deferred: TimescaleDB, PostGIS, and pgvector images. Restore them
+# only alongside tests that CREATE EXTENSION and exercise their respective APIs.
+
+# One group per event and ref; never cancel a running sweep (a manual dispatch
+# must not discard the nightly run, and vice versa).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+on:
+  schedule:
+    # Nightly sweep without scale-3 fuzz (Monday-Saturday).
+    - cron: "17 3 * * 1-6"
+    # Weekly full sweep including scale-3 fuzz (Sunday). Keep this string in
+    # sync with the fuzz-stress `if:` and the deferred-success script.
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  python-deferred:
+    name: CPython ${{ matrix.python-version }} / SQLite / suite part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+        part: [0, 1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run suite part ${{ matrix.part }}
+        run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  compatibility-sweep:
+    name: ${{ matrix.name }} / suite part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        target: [sqlite3mc, sqlean, pg16, pg17, percona-pg18, mysql2610, mariadb114, mariadb131, percona84, percona97]
+        part: [0, 1, 2, 3]
+        include:
+          - name: "SQLite3 Multiple Ciphers"
+            target: sqlite3mc
+            kind: sqlite
+            sqlite-engine: sqlite3mc
+            driver-package: apsw-sqlite3mc
+          - name: "sqlean SQLite"
+            target: sqlean
+            kind: sqlite
+            sqlite-engine: sqlean
+            driver-package: sqlean.py
+          - name: "PostgreSQL 16"
+            target: pg16
+            kind: postgres
+            image: postgres:16
+            expected-pg-major: "16"
+          - name: "PostgreSQL 17"
+            target: pg17
+            kind: postgres
+            image: postgres:17
+            expected-pg-major: "17"
+          - name: "Percona PostgreSQL 18"
+            target: percona-pg18
+            kind: postgres
+            image: percona/percona-distribution-postgresql:18
+            expected-pg-major: "18"
+          - name: "MySQL 26.10 Innovation"
+            target: mysql2610
+            kind: mysql
+            image: mysql:26.10
+            expected-product: "mysql"
+            expected-version: "26.10"
+          - name: "MariaDB 11.4 LTS"
+            target: mariadb114
+            kind: mysql
+            image: mariadb:11.4
+            expected-product: "mariadb"
+            expected-version: "11.4"
+          - name: "MariaDB 13.1 Rolling"
+            target: mariadb131
+            kind: mysql
+            image: mariadb:13.1
+            expected-product: "mariadb"
+            expected-version: "13.1"
+          - name: "Percona Server for MySQL 8.4"
+            target: percona84
+            kind: mysql
+            image: percona/percona-server:8.4
+            expected-product: "percona"
+            expected-version: "8.4"
+          - name: "Percona Server for MySQL 9.7"
+            target: percona97
+            kind: mysql
+            image: percona/percona-server:9.7
+            expected-product: "percona"
+            expected-version: "9.7"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies and optional SQLite driver
+        env:
+          KIND: ${{ matrix.kind }}
+          DRIVER_PACKAGE: ${{ matrix.driver-package }}
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          if [ "$KIND" = "sqlite" ]; then
+            python3 -m pip install "$DRIVER_PACKAGE"
+          fi
+
+      - name: Start live database
+        if: ${{ matrix.kind != 'sqlite' }}
+        env:
+          KIND: ${{ matrix.kind }}
+          IMAGE: ${{ matrix.image }}
+          LABEL: ${{ matrix.name }}
+        run: |
+          . scripts/ci_retry.sh
+          docker_pull_retry "$IMAGE"
+          if [ "$KIND" = "postgres" ]; then
+            docker run -d --name pg-srv \
+              -e POSTGRES_USER=postgres \
+              -e POSTGRES_PASSWORD=password \
+              -e POSTGRES_DB=matview_test \
+              -p 5432:5432 \
+              "$IMAGE"
+            for i in $(seq 1 60); do
+              if docker exec pg-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
+                echo "$LABEL is ready!"
+                exit 0
+              fi
+              sleep 2
+            done
+            docker logs pg-srv
+            exit 1
+          else
+            docker run -d --name mysql-srv \
+              -e MYSQL_ROOT_PASSWORD=password \
+              -e MARIADB_ROOT_PASSWORD=password \
+              -e MYSQL_DATABASE=matview_test \
+              -e MARIADB_DATABASE=matview_test \
+              -p 3306:3306 \
+              "$IMAGE" \
+              --character-set-server=utf8mb4 \
+              --collation-server=utf8mb4_unicode_ci \
+              --innodb-flush-log-at-trx-commit=0 \
+              --sync-binlog=0 \
+              --skip-log-bin
+            for i in $(seq 1 60); do
+              if docker exec mysql-srv sh -c "mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent || mariadb-admin ping -h 127.0.0.1 -uroot -ppassword --silent" 2>/dev/null; then
+                echo "$LABEL is ready!"
+                exit 0
+              fi
+              sleep 2
+            done
+            docker logs mysql-srv
+            exit 1
+          fi
+
+      - name: Verify actual PostgreSQL/MySQL/MariaDB server version
+        if: ${{ matrix.kind != 'sqlite' }}
+        env:
+          POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
+          MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
+          EXPECTED_PG_MAJOR: ${{ matrix.expected-pg-major }}
+          EXPECTED_PG_LABEL: ${{ matrix.name }}
+          EXPECTED_MYSQL_PRODUCT: ${{ matrix.expected-product }}
+          EXPECTED_MYSQL_VERSION: ${{ matrix.expected-version }}
+          EXPECTED_MYSQL_LABEL: ${{ matrix.name }}
+          MATVIEW_CI_REQUESTED_IMAGE: ${{ matrix.image }}
+          MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.image }}
+        run: python3 verify_engine_matrix.py
+
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run suite part ${{ matrix.part }} (one database per task)
+        env:
+          POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
+          MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
+          SQLITE_COMPAT_ENGINE: ${{ matrix.sqlite-engine || '' }}
+          MATVIEW_BINDING_SHADOW_FULL: "1"
+        run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  dependency-minimum:
+    name: Minimum declared dependencies / ${{ matrix.name }} / suite part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        target: [pg18, mysql97]
+        part: [0, 1, 2, 3]
+        include:
+          - name: "PostgreSQL 18"
+            target: pg18
+            kind: postgres
+            image: postgres:18
+            expected-pg-major: "18"
+          - name: "MySQL 9.7"
+            target: mysql97
+            kind: mysql
+            image: mysql:9.7
+            expected-product: "mysql"
+            expected-version: "9.7"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Start live database
+        env:
+          KIND: ${{ matrix.kind }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          . scripts/ci_retry.sh
+          docker_pull_retry "$IMAGE"
+          if [ "$KIND" = "postgres" ]; then
+            docker run -d --name db-srv \
+              -e POSTGRES_USER=postgres \
+              -e POSTGRES_PASSWORD=password \
+              -e POSTGRES_DB=matview_test \
+              -p 5432:5432 \
+              "$IMAGE"
+            for i in $(seq 1 60); do
+              if docker exec db-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
+                exit 0
+              fi
+              sleep 2
+            done
+          else
+            docker run -d --name db-srv \
+              -e MYSQL_ROOT_PASSWORD=password \
+              -e MYSQL_DATABASE=matview_test \
+              -p 3306:3306 \
+              "$IMAGE" \
+              --character-set-server=utf8mb4 \
+              --collation-server=utf8mb4_unicode_ci \
+              --innodb-flush-log-at-trx-commit=0 \
+              --sync-binlog=0 \
+              --skip-log-bin
+            for i in $(seq 1 60); do
+              if docker exec db-srv mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent; then
+                exit 0
+              fi
+              sleep 2
+            done
+          fi
+          docker logs db-srv
+          exit 1
+
+      - name: Set up minimum supported Python dependency versions
+        run: |
+          python3 -m pip install --upgrade pip
+          # Pin every declared floor exactly; fail if a requirement has none.
+          if grep -vE '^\s*(#|$)' requirements.txt | grep -v '>='; then
+            echo "::error::every requirements.txt entry needs a >= floor for this lane"
+            exit 1
+          fi
+          sed -E 's/>=/==/' requirements.txt > min-requirements.txt
+          cat min-requirements.txt
+          python3 -m pip install -r min-requirements.txt
+          python3 -m pip check
+          python3 -m pip freeze
+
+      - name: Verify actual PostgreSQL/MySQL/MariaDB server version
+        env:
+          POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
+          MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
+          EXPECTED_PG_MAJOR: ${{ matrix.expected-pg-major }}
+          EXPECTED_PG_LABEL: ${{ matrix.name }}
+          EXPECTED_MYSQL_PRODUCT: ${{ matrix.expected-product }}
+          EXPECTED_MYSQL_VERSION: ${{ matrix.expected-version }}
+          EXPECTED_MYSQL_LABEL: ${{ matrix.name }}
+          MATVIEW_CI_REQUESTED_IMAGE: ${{ matrix.image }}
+          MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.image }}
+        run: python3 verify_engine_matrix.py
+
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run suite part ${{ matrix.part }} with minimum dependencies (one database per task)
+        env:
+          POSTGRES_DSN: ${{ matrix.kind == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
+          MYSQL_DSN: ${{ matrix.kind == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
+        run: python3 scripts/suite_parts.py --part ${{ matrix.part }} --jobs 2 --durations ci-durations.json --task-timeout 1500
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # The gate's native modules on the newest MySQL and MariaDB releases. The
+  # sweep rows run test_matview_sync.py only; the gate runs the native module
+  # pool (`modules` part of ci.yml `mysql` / `mysql-compat`) on its own rows.
+  # This job runs that same pool, taken from ci.yml, on the newest releases.
+  newest-engine-modules:
+    name: Native modules / ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - name: "MySQL 26.10 Innovation"
+            gate-job: mysql
+            image: mysql:26.10
+            expected-product: "mysql"
+            expected-version: "26.10"
+          - name: "MariaDB 13.1 Rolling"
+            gate-job: mysql-compat
+            image: mariadb:13.1
+            expected-product: "mariadb"
+            expected-version: "13.1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start live database
+        env:
+          IMAGE: ${{ matrix.image }}
+          GATE_JOB: ${{ matrix.gate-job }}
+        run: |
+          . scripts/ci_retry.sh
+          docker_pull_retry "$IMAGE"
+          # The allocator settings of the gate's server start (ci.yml): glibc
+          # arenas for MySQL, jemalloc for MariaDB; allocator only, no SQL semantics.
+          if [ "$GATE_JOB" = mysql ]; then
+            alloc=(-e MALLOC_ARENA_MAX=2)
+          else
+            alloc=(-e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2)
+          fi
+          docker run -d --name mysql-srv "${alloc[@]}" \
+            -e MYSQL_ROOT_PASSWORD=password \
+            -e MARIADB_ROOT_PASSWORD=password \
+            -e MYSQL_DATABASE=matview_test \
+            -e MARIADB_DATABASE=matview_test \
+            -p 3306:3306 \
+            --tmpfs /var/lib/mysql:rw,size=4g \
+            "$IMAGE" \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_unicode_ci \
+            --innodb-flush-log-at-trx-commit=0 \
+            --sync-binlog=0 \
+            --skip-log-bin
+          for _ in $(seq 1 60); do
+            if docker exec mysql-srv sh -c "mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent || mariadb-admin ping -h 127.0.0.1 -uroot -ppassword --silent" 2>/dev/null; then
+              if [ "$GATE_JOB" = mysql-compat ]; then
+                malloc=$(docker exec mysql-srv mariadb -h 127.0.0.1 -uroot -ppassword -N -e "SELECT @@version_malloc_library")
+                echo "malloc library: $malloc"
+                case "$malloc" in jemalloc*) ;; *) echo "expected jemalloc"; exit 1 ;; esac
+              fi
+              docker cp scripts/ci_server_watch.sh mysql-srv:/var/tmp/watch.sh
+              docker exec -d mysql-srv sh -c 'sh /var/tmp/watch.sh > /var/tmp/server-watch.log 2>&1'
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs mysql-srv
+          exit 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt pyyaml
+
+      - name: Verify actual MySQL/MariaDB server product and version
+        env:
+          MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
+          EXPECTED_MYSQL_PRODUCT: ${{ matrix.expected-product }}
+          EXPECTED_MYSQL_VERSION: ${{ matrix.expected-version }}
+          EXPECTED_MYSQL_LABEL: ${{ matrix.name }}
+          MATVIEW_CI_REQUESTED_IMAGE: ${{ matrix.image }}
+          MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.image }}
+        run: python3 verify_engine_matrix.py
+
+      # Wall time per pool task from earlier runs: the pool starts the longest
+      # task first. Advisory only (start order, never the set of tasks).
+      - name: Restore recorded task durations
+        uses: actions/cache/restore@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
+      - name: Run the gate's native modules (one database per task)
+        env:
+          MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
+          MATVIEW_FUZZ_TARGET: ${{ matrix.name }}
+          MATVIEW_EMULATED_BACKENDS: skip
+          GATE_JOB: ${{ matrix.gate-job }}
+          GATE_ENGINE_VERSION: ${{ matrix.expected-version }}
+        run: |
+          gate_command=$(python3 scripts/gate_commands.py "$GATE_JOB" modules)
+          bash -ec "$gate_command"
+      - name: Save recorded task durations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-durations.json
+          key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Dump the database server log on failure
+        if: failure()
+        run: |
+          docker inspect -f 'OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}} Status={{.State.Status}}' mysql-srv
+          docker stats --no-stream mysql-srv || true
+          free -m || true
+          docker logs --tail 120 mysql-srv
+          docker cp mysql-srv:/var/tmp/server-watch.log - | tar -xO | tail -n 120
+
+  # Fails when upstream has a GA release newer than the highest the workflows
+  # test (scripts/release_watch.py); waivers: .github/release-watch-waivers.json.
+  release-watch:
+    name: Release watch (PostgreSQL, MySQL, MariaDB, SQLite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # apsw bundles its own SQLite: the newest library the SQLite jobs can load.
+      - name: Install dependencies
+        run: python3 -m pip install pyyaml apsw
+
+      - name: Compare upstream releases with the tested versions
+        run: python3 scripts/release_watch.py
+
+  fuzz-stress:
+    name: Scale-3 differential fuzz / ${{ matrix.label }} / seed shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    # Owner budget: every job within 15 minutes. One seed per job measured
+    # 5-10 min of fuzzing (PostgreSQL slowest) plus ~1-2 min of setup.
+    timeout-minutes: 20
+    # Weekly schedule and manual runs only; the nightly schedule skips it.
+    if: ${{ github.event_name != 'schedule' || github.event.schedule == '17 3 * * 0' }}
+    env:
+      # The campaign is split by --seed-shard i/SEED_SHARDS (seeds[i::n]), so
+      # the shards of one target together run every seed of the scale-3
+      # campaign exactly once. Scale 3 has 11 seeds (5 fixed + 6 random), so
+      # each shard runs one seed; each shard draws its own random seeds and
+      # keeps only its slot, so the campaign still has 6 random seeds. Keep
+      # SEED_SHARDS equal to the length of the shard list below.
+      SEED_SHARDS: "11"
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        target: [sqlite, apsw, pg17, pg18, mysql84, mariadb114]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        include:
+          - target: sqlite
+            label: "SQLite 3 + transpiled PostgreSQL/MySQL"
+            backend: sqlite
+            replay-env: ""
+          - target: apsw
+            label: "APSW SQLite"
+            backend: apsw
+            replay-env: "SQLITE_COMPAT_ENGINE=apsw"
+          - target: pg17
+            label: "PostgreSQL 17"
+            backend: postgres
+            pg-image: postgres:17
+            expected-pg-major: "17"
+            replay-env: "POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/matview_test"
+          - target: pg18
+            label: "PostgreSQL 18"
+            backend: postgres
+            pg-image: postgres:18
+            expected-pg-major: "18"
+            replay-env: "POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/matview_test"
+          - target: mysql84
+            label: "MySQL 8.4"
+            backend: mysql
+            mysql-image: mysql:8.4
+            expected-product: "mysql"
+            expected-version: "8.4"
+            replay-env: "MYSQL_DSN=mysql://root:password@127.0.0.1:3306/matview_test"
+          - target: mariadb114
+            label: "MariaDB 11.4"
+            backend: mysql
+            mysql-image: mariadb:11.4
+            expected-product: "mariadb"
+            expected-version: "11.4"
+            replay-env: "MYSQL_DSN=mysql://root:password@127.0.0.1:3306/matview_test"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies and APSW when selected
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          if [ "$BACKEND" = "apsw" ]; then
+            python3 -m pip install apsw
+          fi
+
+      - name: Start fuzz database
+        if: ${{ matrix.backend == 'postgres' || matrix.backend == 'mysql' }}
+        env:
+          BACKEND: ${{ matrix.backend }}
+          PG_IMAGE: ${{ matrix.pg-image }}
+          MYSQL_IMAGE: ${{ matrix.mysql-image }}
+        run: |
+          if [ "$BACKEND" = "postgres" ]; then
+            . scripts/ci_retry.sh
+            docker_pull_retry "$PG_IMAGE"
+            docker run -d --name fuzz-srv \
+              -e POSTGRES_USER=postgres \
+              -e POSTGRES_PASSWORD=password \
+              -e POSTGRES_DB=matview_test \
+              -p 5432:5432 \
+              "$PG_IMAGE"
+            for i in $(seq 1 60); do
+              if docker exec fuzz-srv pg_isready -h 127.0.0.1 -U postgres -d matview_test; then
+                exit 0
+              fi
+              sleep 2
+            done
+          else
+            . scripts/ci_retry.sh
+            docker_pull_retry "$MYSQL_IMAGE"
+            docker run -d --name fuzz-srv \
+              -e MYSQL_ROOT_PASSWORD=password \
+              -e MARIADB_ROOT_PASSWORD=password \
+              -e MYSQL_DATABASE=matview_test \
+              -e MARIADB_DATABASE=matview_test \
+              -p 3306:3306 \
+              "$MYSQL_IMAGE" \
+              --character-set-server=utf8mb4 \
+              --collation-server=utf8mb4_unicode_ci \
+              --innodb-flush-log-at-trx-commit=0 \
+              --sync-binlog=0 \
+              --skip-log-bin
+            for i in $(seq 1 60); do
+              if docker exec fuzz-srv sh -c "mysqladmin ping -h 127.0.0.1 -uroot -ppassword --silent || mariadb-admin ping -h 127.0.0.1 -uroot -ppassword --silent" 2>/dev/null; then
+                exit 0
+              fi
+              sleep 2
+            done
+          fi
+          docker logs fuzz-srv
+          exit 1
+
+      - name: Verify actual PostgreSQL/MySQL/MariaDB server version
+        if: ${{ matrix.backend == 'postgres' || matrix.backend == 'mysql' }}
+        env:
+          POSTGRES_DSN: ${{ matrix.backend == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
+          MYSQL_DSN: ${{ matrix.backend == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
+          EXPECTED_PG_MAJOR: ${{ matrix.expected-pg-major }}
+          EXPECTED_PG_LABEL: ${{ matrix.label }}
+          EXPECTED_MYSQL_PRODUCT: ${{ matrix.expected-product }}
+          EXPECTED_MYSQL_VERSION: ${{ matrix.expected-version }}
+          EXPECTED_MYSQL_LABEL: ${{ matrix.label }}
+          MATVIEW_CI_REQUESTED_IMAGE: ${{ matrix.pg-image || matrix.mysql-image }}
+          MATVIEW_CI_ACTUAL_IMAGE: ${{ matrix.pg-image || matrix.mysql-image }}
+        run: python3 verify_engine_matrix.py
+
+      - name: Run scale-3 differential fuzzer (one seed shard)
+        env:
+          BACKEND: ${{ matrix.backend }}
+          SHARD: ${{ matrix.shard }}
+          MATVIEW_FUZZ_TARGET: "Scale-3 / ${{ matrix.label }} / seed shard ${{ matrix.shard }}"
+          POSTGRES_DSN: ${{ matrix.backend == 'postgres' && 'postgresql://postgres:password@127.0.0.1:5432/matview_test' || '' }}
+          MYSQL_DSN: ${{ matrix.backend == 'mysql' && 'mysql://root:password@127.0.0.1:3306/matview_test' || '' }}
+        run: |
+          # Suite 12 for this shard's seeds; the shard-independent Suite 13
+          # regression corpus runs once per target, in shard 0.
+          suites=12
+          if [ "$SHARD" = "0" ]; then
+            suites=12,13
+          fi
+          if [ "$BACKEND" = "apsw" ]; then
+            export SQLITE_COMPAT_ENGINE=apsw
+          fi
+          python3 test_matview_sync.py --suites "$suites" --fuzz-scale 3 --seed-shard "$SHARD/$SEED_SHARDS"
+
+      - name: Report failing seeds with replay commands
+        if: always()
+        env:
+          TARGET: "Scale-3 / ${{ matrix.label }} (${{ matrix.pg-image || matrix.mysql-image || matrix.backend }}) / seed shard ${{ matrix.shard }}"
+          REPLAY_ENV: ${{ matrix.replay-env }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 scripts/fuzz_failure_report.py \
+          --target "$TARGET" \
+          --engine-env "$REPLAY_ENV" \
+          --run-url "$RUN_URL"
+
+      - name: Archive fuzz manifest and failure report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-deferred-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: |
+            fuzz-campaign.json
+            fuzz-report/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deferred-success:
+    name: Deferred CI success
+    if: ${{ always() }}
+    needs:
+      - python-deferred
+      - compatibility-sweep
+      - dependency-minimum
+      - newest-engine-modules
+      - release-watch
+      - fuzz-stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require every deferred job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          results = json.loads(os.environ["NEEDS_JSON"])
+          # Only the nightly schedule skips the weekly scale-3 fuzz jobs; any
+          # other skip (or a skip of another job) is a failure.
+          nightly = os.environ["EVENT_NAME"] == "schedule" and os.environ["EVENT_SCHEDULE"] != "17 3 * * 0"
+          may_skip = {"fuzz-stress"} if nightly else set()
+          unsuccessful = {
+              name: result["result"]
+              for name, result in results.items()
+              if result["result"] != "success"
+              and not (result["result"] == "skipped" and name in may_skip)
+          }
+          if unsuccessful:
+              for name, result in sorted(unsuccessful.items()):
+                  print(f"::error::{name} did not succeed (result: {result})")
+              sys.exit(1)
+
+          print(f"All {len(results)} deferred CI jobs succeeded.")
+          PY
+
+  # Owned failure signal: one open issue (label ci-deferred), commented on by
+  # every later failing scheduled run. Manual runs report only in the run.
+  report-failure:
+    name: Open or update the deferred-sweep failure issue
+    needs:
+      - python-deferred
+      - compatibility-sweep
+      - dependency-minimum
+      - newest-engine-modules
+      - release-watch
+      - fuzz-stress
+      - deferred-success
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download fuzz reports
+        # A job that failed before uploading leaves nothing to download; the
+        # issue must still be opened (it then points at the run log).
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fuzz-deferred-*
+          path: fuzz-reports
+
+      - name: Open or update the failure issue
+        uses: actions/github-script@v8
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        with:
+          script: |
+            const reportFailure = require("./scripts/ci_failure_issue.js");
+            await reportFailure({ github, context, core }, {
+              title: "CI deferred: compatibility sweep failure",
+              label: "ci-deferred",
+              labelDescription: "Failure in the non-required ci-deferred.yml compatibility sweep",
+              intro: [
+                "The non-required deferred compatibility sweep (`.github/workflows/ci-deferred.yml`) failed.",
+                "Fix the failing lane (or record an explicit, documented exclusion), then close this issue.",
+                "Scale-3 fuzz failures list each failing seed with a replay command; add a minimized",
+                "reproduction to the Suite 13 permanent corpus in the fix PR. Later failing runs comment",
+                "here while this issue is open.",
+              ].join("\n"),
+              reportsDir: "fuzz-reports",
+              reportName: "fuzz-failures.md",
+              noReport: "No fuzz report artifact was found (no scale-3 fuzz failure, or it failed before uploading); see the run log.",
+            });
