@@ -768,12 +768,19 @@ class TestHavingOverStoredGroupKeys(unittest.TestCase):
                 "SELECT g AS key_g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
                 "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1 AND COUNT(*) > 2",
                 "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+                # An aggregate over the key's source column keeps that column; a key spelled in another letter case.
+                "SELECT g AS k, COUNT(*) AS n FROM t GROUP BY g HAVING g > 0 AND MAX(g) > 2",
+                "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
             ):
                 with self.subTest(dialect=dialect, select=select), warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    plan = generate_materialized_view(
-                        self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
-                    )
+                    try:
+                        plan = generate_materialized_view(
+                            self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                        )
+                    except Exception as refused:  # a reader filtering on a missing column is refused when bound
+                        self.fail(f"the view was refused: {refused}")
                     store = {c.name.lower() for c in sqlglot.parse_one(plan.backing_table_ddl, read=read).find_all(exp.ColumnDef)}
                     reader = sqlglot.parse_one(plan.reader_view_ddl, read=read)
                     where = reader.find(exp.Where)

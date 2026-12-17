@@ -602,6 +602,12 @@ _HAVING_VIEWS = [
     # An aggregate whose alias is the name of a group key's source column: HAVING g is the key, COUNT(*) the count.
     "SELECT g AS k, COUNT(*) AS g FROM t GROUP BY g HAVING COUNT(*) > 1 OR g > 2",
     "SELECT g AS k, SUM(x) AS g FROM t GROUP BY g HAVING SUM(x) > 5",
+    # An aggregate over the key's source column keeps that column as its own argument: only the key reference is
+    # redirected to the store.
+    "SELECT g AS k, COUNT(*) AS n FROM t GROUP BY g HAVING g > 0 AND SUM(g) > 2",
+    # A reference differing from the key only in letter case is the key.
+    "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
 ]
 
 
@@ -637,6 +643,70 @@ def test_having_on_an_expression_group_key_the_view_does_not_select(make_env, ta
     env.register(vd)
     env.check("registered")
     for sql in _HAVING_DML[1:]:
+        env.execute(sql)
+        env.commit()
+        env.check(sql)
+
+
+# HAVING over a group key whose collation merges distinct values into one group. The group's stored key is one
+# spelling, but MariaDB evaluates a HAVING without aggregates on each row of a top-level SELECT (and on the
+# group's first row when the same query fills a table), so a predicate that tells the spellings apart cannot be
+# reproduced there and is refused with a remedy. MySQL evaluates it on the group in every context and keeps the
+# view. A predicate that only compares the key under its own collation gives one answer per group on both.
+_COLLATED_KEY_SCHEMA = (
+    "CREATE TABLE t (id INT PRIMARY KEY, cs VARCHAR(20) COLLATE utf8mb4_unicode_ci, "
+    "d DECIMAL(10,2), b VARBINARY(10), f DOUBLE, x INT) ENGINE=InnoDB"
+)
+_COLLATED_KEY_DML = (
+    "INSERT INTO t VALUES (1, 'a', 1.0, 'a', 0, 1), (2, 'A', 1.00, 'a ', -0e0, 2), (3, 'a ', 1.5, 'b', 1, 3), "
+    "(4, 'b', NULL, NULL, NULL, 4)",
+    "INSERT INTO t VALUES (5, 'B', 2.5, 'b', 1, 5), (6, 'a', 1.0, 'a', 0, 6)",
+    "UPDATE t SET cs = 'A ' WHERE id = 1",
+    "DELETE FROM t WHERE id IN (3, 5)",
+    "DELETE FROM t",
+    "INSERT INTO t VALUES (7, 'a ', 1, 'c', -0e0, 7)",
+)
+# (view, MariaDB refuses it)
+_COLLATED_KEY_VIEWS = [
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '", True),
+    ("SELECT cs, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING LENGTH(cs) > 1", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs LIKE 'a'", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a' COLLATE utf8mb4_bin", True),
+    ("SELECT COUNT(*) AS n, SUM(x) AS sx FROM t GROUP BY cs HAVING BINARY cs = 'a ' AND SUM(x) > 2", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a'", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs <> 'b' AND cs IS NOT NULL", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING 'a' = cs OR cs IN ('b', 'c') OR cs BETWEEN 'x' AND 'z'", False),
+    ("SELECT COUNT(*) AS n, SUM(x) AS sx FROM t GROUP BY cs HAVING cs = 'a' AND SUM(x) > 2", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING COUNT(*) > 1 AND MAX(LENGTH(cs)) > 1", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY b HAVING b = 'a '", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY b HAVING LENGTH(b) = 1", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY d HAVING CAST(d AS CHAR) = '1.00'", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY f HAVING CAST(f AS CHAR) = '0'", False),
+]
+
+
+@pytest.mark.parametrize("target", _params(("mysql",)))
+@pytest.mark.parametrize("select, mariadb_refuses", _COLLATED_KEY_VIEWS)
+def test_having_on_a_collated_group_key_equals_the_live_view(
+    make_env, target: Target, select: str, mariadb_refuses: bool
+) -> None:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_COLLATED_KEY_SCHEMA])
+    vd = ViewDef("v_collated_having", select)
+    env.views = [vd]
+    env.execute(_COLLATED_KEY_DML[0])
+    env.commit()
+    if mariadb_refuses and env.product == "mariadb":
+        with pytest.raises(UnsupportedMaterializedViewError) as refused:
+            env.register(vd)
+        assert "utf8mb4_nopad_bin" in str(refused.value)  # the remedy
+        return
+    env.register(vd)
+    env.check("registered")
+    for sql in _COLLATED_KEY_DML[1:]:
+        env.execute(sql)
+        env.rollback()
+        env.check(f"rolled back: {sql}")
         env.execute(sql)
         env.commit()
         env.check(sql)
