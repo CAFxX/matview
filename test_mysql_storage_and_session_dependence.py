@@ -487,6 +487,30 @@ def test_a_query_synced_group_by_over_a_timestamp_table_carries_a_valid_big_resu
 
 
 @pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    r"SELECT id, 'a\'b' AS lit, 'x\\y' AS bs, s FROM t WHERE s <> 'it\'s' OR s IS NULL",
+    r"SELECT g, COUNT(*) AS n, MAX(CONCAT(s, '\'')) AS m FROM t WHERE s <> 'a\\b' OR s IS NULL GROUP BY g",
+    r"SELECT id, CASE WHEN s = 'it\'s' THEN 'q\'' ELSE 'a\\' END AS c FROM t",
+], ids=["projection", "aggregate", "case"])
+def test_a_backslash_escaped_literal_registers_and_is_maintained(make_env, target: Target, select: str) -> None:
+    """TODO.md (MySQL: a backslash-escaped quote in a literal): some path read the text without the engine's
+    escape rules (a raw sqlglot TokenError); fixed on master since 3d30451a, pinned here on both servers."""
+    _register_and_exercise(make_env, target, select)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    "SELECT id, _utf8mb4'/* y */' AS c FROM t",
+    "SELECT id, _latin1'abc' AS c, _utf8mb4'-- q' AS d, _binary'ab' AS e, s FROM t",
+    "SELECT id, CONCAT(_utf8mb4'/*', s, _utf8mb4'*/') AS c FROM t",
+], ids=["comment_text", "mixed", "concat"])
+def test_a_character_set_introducer_literal_column_registers_and_is_maintained(make_env, target: Target, select: str) -> None:
+    """TODO.md (MySQL ``_utf8mb4'..'`` column): the stored column was too narrow for the text and the population
+    failed with DataError 1265; no longer reproduces on MySQL 8.4 and MariaDB 11.8, pinned here."""
+    _register_and_exercise(make_env, target, select)
+
+
+@pytest.mark.parametrize("target", MYSQL)
 @pytest.mark.parametrize("select, product", [
     ("SELECT g, COUNT(*) AS n FROM t GROUP BY g, NULL", ""),
     ("SELECT COUNT(*) AS n, MAX(x) AS m FROM t GROUP BY NULL", ""),
