@@ -652,11 +652,8 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         )
 
     def _special_names(self) -> List[str]:
-        # "SalesSummary" is a simple identifier: the generated objects are unquoted, so PostgreSQL folds them.
+        # Quoted names keep their case ("SalesSummary" is not salessummary), so every one is a distinct view.
         return ["sales summary", "Sales Summary", "sales_summary", "SalesSummary", "sales-summary", 'sales"summary']
-
-    def _read_name(self, name: str) -> str:
-        return name.lower() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else name
 
     def _session_id(self, conn: Any) -> int:
         with conn.cursor() as cur:

@@ -5764,7 +5764,7 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
         dml = ('INSERT INTO "Foo" VALUES (3, 30)', 'UPDATE "Foo" SET "Val" = "Val" + 1', 'DELETE FROM "Foo" WHERE "Id" = 1')
         self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, 'UPDATE "Foo" SET "Val" = 0')
 
-    def test_user_index_on_an_unquoted_upper_case_column_and_drop_by_unquoted_name(self) -> None:
+    def test_user_index_on_an_unquoted_upper_case_column(self) -> None:
         cur = self.conn.cursor()
         cur.execute("CREATE TABLE foo (id INTEGER PRIMARY KEY, n INTEGER)")
         cur.execute("INSERT INTO foo VALUES (1, 1), (2, 2)")
@@ -5778,7 +5778,7 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
             self.conn.commit()
             self._assert_equal("mv", "SELECT id, SUM(n) AS tot FROM foo GROUP BY id", stmt)
         self.conn.commit()
-        self.manager.drop_view("Mv")  # PostgreSQL folds the registered name to mv
+        self.manager.drop_view("mv")  # `CREATE VIEW Mv` registered the folded name
         cur.execute("SELECT to_regclass('mv')")
         self.assertIsNone(cur.fetchone()[0])
 

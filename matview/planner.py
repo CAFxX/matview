@@ -19,7 +19,7 @@ from .nondeterminism import (
 )
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
-from .aggregate_semantics import is_sqlite_scalar_minmax_node
+from .aggregate_semantics import is_sqlite_scalar_minmax_node, known_aggregate_names
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
@@ -241,6 +241,14 @@ def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
     return dt is not None and dt.this in (
         sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL, sqlglot_exp.DataType.Type.BIGDECIMAL,
     )
+
+
+def _is_aggregate_call_name(name: str, anonymous_aggregates: FrozenSet[str]) -> bool:
+    """Whether a call sqlglot left anonymous (``pg_catalog.sum(x)``, a built-in
+    the dialect models only unqualified) names an aggregate."""
+    bare = name.strip('"').lower()
+    modelled = sqlglot_exp.FUNCTION_BY_NAME.get(bare.upper())
+    return bare in anonymous_aggregates or (modelled is not None and issubclass(modelled, sqlglot_exp.AggFunc))
 
 
 def _column_refs(node: sqlglot_exp.Expr) -> Set[Tuple[str, str]]:
@@ -3269,6 +3277,7 @@ class PlannerMixin(MixinHost):
         is not determined by the key either. Such views are recomputed per
         group. Columns are compared by name, and by qualifier too when both
         sides have one (an unqualified column of a valid view is unambiguous)."""
+        aggregate_names = known_aggregate_names(_sqlglot_dialect(self.dialect))
         group_asts = []
         group_cols: Set[Tuple[str, str]] = set()
         for g in self._effective_group_by_exprs:
@@ -3277,6 +3286,11 @@ class PlannerMixin(MixinHost):
             except sqlglot.errors.SqlglotError:
                 return False
             group_asts.append(node)
+            # A collated or parenthesised column is still the column: the key's
+            # equal spellings (COLLATE NOCASE, NUMERIC scale) are handled where
+            # the delta is merged, not by the item's dependence on the key.
+            while isinstance(node, (sqlglot_exp.Collate, sqlglot_exp.Paren)):
+                node = node.this
             if isinstance(node, sqlglot_exp.Column):
                 group_cols.update(_column_refs(node))
         for it in (*self.view.select_items, *self._working_select_items):
@@ -3285,12 +3299,18 @@ class PlannerMixin(MixinHost):
             except sqlglot.errors.SqlglotError:
                 return False
             for col in item.find_all(sqlglot_exp.Column):
+                if not isinstance(col.this, sqlglot_exp.Identifier):
+                    continue  # a schema-qualified call sqlglot wraps as a column, or a star
                 chain: List[sqlglot_exp.Expr] = []
                 node: Optional[sqlglot_exp.Expr] = col
                 while node is not None:
                     chain.append(node)
                     node = node.parent
-                if any(isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Filter)) for n in chain):
+                if any(
+                    isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Filter))
+                    or (isinstance(n, sqlglot_exp.Anonymous) and _is_aggregate_call_name(n.name, aggregate_names))
+                    for n in chain
+                ):
                     continue  # inside an aggregate call
                 if any(n == g for n in chain for g in group_asts):
                     continue  # inside a GROUP BY expression

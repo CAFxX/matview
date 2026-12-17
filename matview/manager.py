@@ -72,7 +72,6 @@ from .logical_ir import (
 from . import binding, view_drop
 from .view_drop import DropObject, UnsafeDropError
 from .sql_frontend import (
-    _ASCII_FOLD,
     _extract_created_object,
     _split_top_level,
     _strip_outer_ident_quotes,
@@ -1213,9 +1212,6 @@ class MaterializedViewManager:
     def _resolve_catalog_name(self, name: str, catalog: Dict[str, Dict[str, Any]]) -> str:
         if name in catalog:
             return name
-        if self.dialect == Dialect.POSTGRES and name.translate(_ASCII_FOLD) in catalog:
-            # Registered as `CREATE VIEW Mv`, which PostgreSQL folds to `mv`.
-            return name.translate(_ASCII_FOLD)
         if self.object_prefix:
             prefixed = (
                 name
