@@ -179,9 +179,9 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   mutation-sensitivity, executable-documentation, presubmit self-test and
   pyright steps), `sqlite-mutation` (the curated mutants on the same two
   CPythons), `sqlite-compat` (APSW, SQLCipher and libSQL on Python 3.12, one pool each, in one job;
-  at most 20 gate jobs run per workflow run, the repository's concurrent-job cap),
+  at most 19 gate jobs run per workflow run: the repository's concurrent-job cap is 20),
   `postgres` (15, 18, each split into a `suites` and a `modules` cell),
-  `mysql` (8.4, 9.7) and `mysql-compat` (MariaDB 10.11,
+  `mysql` (8.4 in a `suites` and a `modules` cell, 9.7 in one) and `mysql-compat` (MariaDB 10.11,
   11.8, 12.3), preceded by a `classify` job. `CI success` always runs, requires
   `classify` plus either `docs-only`, every matrix job, or (push to master only)
   evidence of a verified tree (below) to have succeeded, and

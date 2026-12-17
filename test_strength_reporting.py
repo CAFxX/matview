@@ -686,7 +686,8 @@ def verify_ci_and_docs_consistency(repo_root: Optional[Path | str] = None) -> Li
 
             # Check mysql matrix covers 8.4 and 9.7
             mysql_matrix = jobs.get("mysql", {}).get("strategy", {}).get("matrix", {})
-            mysql_versions = set(mysql_matrix.get("mysql-version", []))
+            mysql_versions = set(mysql_matrix.get("mysql-version", [])) | {
+                row["mysql-version"] for row in mysql_matrix.get("include", []) if "mysql-version" in row}
             if not ({"8.4", "9.7"} <= mysql_versions):
                 errors.append(f"ci.yml mysql job must test MySQL 8.4 and 9.7, got: {mysql_versions}")
 
