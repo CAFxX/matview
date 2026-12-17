@@ -87,6 +87,7 @@ REGRESSION_TESTS = \
 	test_sqlite_table_shapes.py \
 	test_sqlite_name_resolution.py \
 	test_sqlite_implicit_rowid.py \
+	test_sqlite_schema_lifecycle.py \
 	test_sqlite_distinct_filtered_aggregates.py \
 	test_float_refresh_fail_closed.py
 
