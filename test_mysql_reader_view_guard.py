@@ -28,7 +28,8 @@ make_env = bulk.make_env  # the shared environment fixture
 MYSQL = _params(("mysql",))
 
 # One view per reader-view shape: keyed projection (no multiplicity), filtered projection with an
-# expression, keyless bag projection (multiplicity column: the recursive number sequence), aggregate, join.
+# expression, keyless bag projection (the store keeps a repeat count per distinct row and the reader view
+# expands it by joining a recursive number sequence), aggregate, join.
 SHAPES = [
     ViewDef("v_keyed", "SELECT id, g, v FROM t"),
     ViewDef("v_expr", "SELECT id, v * 2 + 1 AS v2, g FROM t WHERE w > 0"),

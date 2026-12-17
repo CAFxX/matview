@@ -444,8 +444,6 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
                     if "CREATE TRIGGER" in sql.upper():
                         raise sqlite3.OperationalError("Simulated MySQL trigger error (e.g. syntax or permission)")
                     # If simulating MySQL on SQLite, adjust MySQL-specific clauses so DDL succeeds in SQLite
-                    if "CREATE ALGORITHM" in sql:
-                        sql = sql.replace("ALGORITHM = TEMPTABLE ", "")
                     sql = sql.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
                     if sql.lstrip().upper().startswith("CREATE TABLE"):
                         sql = _strip_mysql_engine_option(sql)
