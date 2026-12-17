@@ -645,11 +645,51 @@ MUTANTS = (
     Mutant(
         name="single-backfill-trigger-omits-unreferenced-pk-update-key",
         source_path="matview/maintenance/single.py",
-        original="            update_key_columns=[wm_pk_col] if wm_pk_col else None,",
-        replacement="            update_key_columns=None,",
+        original="            *([wm_pk_col] if wm_pk_col else []),",
+        replacement="            *[],",
         target_test=(
             "test_p0_backfill_watermark_safety.BackfillWatermarkSafetyTests."
             "test_backfill_unreferenced_pk_update_across_watermark_boundaries"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-keys-dropped",
+        source_path="matview/maintenance/single.py",
+        original="            *self._sqlite_scan_order_key_columns(),",
+        replacement="            *[],",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-keys-omit-the-primary-key",
+        source_path="matview/maintenance/single.py",
+        original="        cols = [c.name for c in ts.columns.values() if c.primary_key]",
+        replacement="        cols = []",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-update-keys-omit-indexed-columns",
+        source_path="matview/maintenance/single.py",
+        original="        cols += [col for ix in ts.indexes for col in ix.columns]",
+        replacement="        cols += []",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
+        ),
+    ),
+    Mutant(
+        name="sqlite-schema-sql-drops-the-live-indexes",
+        source_path="matview/manager.py",
+        original="                    declared = replace(declared, indexes=live.indexes)",
+        replacement="                    pass",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestScanOrderIndexDifferential."
+            "test_an_update_that_only_reorders_the_scan_is_seen"
         ),
     ),
     Mutant(
