@@ -789,6 +789,41 @@ class TestIntegerOverflow(ExactAssertions):
                 self.assertEqual(self.assertSameOutcome(conn, "v", view, f"chunk recover batch={batch_size}")[0], "rows")
                 conn.close()
 
+    def test_distinct_sum_bounds_count_each_value_once(self) -> None:
+        # The (sumpos, sumneg) bounds of SUM(DISTINCT x) cover the group's
+        # DISTINCT values: a repeated value neither adds to them nor, when one
+        # of its rows leaves, takes away from them. 2**62 and 2**62 - 1 reach
+        # 2**63 - 1, so the scan 2**62, 2**62 - 1, 1, -2**62 overflows on the
+        # third value although the sum fits; a bound that forgot the 2**62 kept
+        # by the surviving row would fold the 1 and miss the overflow.
+        for strict_kw in ("", " STRICT"):
+            schema = f"CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER){strict_kw};"
+            for view in (
+                "SELECT g, SUM(DISTINCT x) AS s FROM t GROUP BY g",
+                "SELECT SUM(DISTINCT x) AS s FROM t",
+            ):
+                with self.subTest(strict=bool(strict_kw), view=view):
+                    conn = sqlite3.connect(":memory:")
+                    conn.execute(schema)
+                    _install(conn, "v", view, schema)
+                    for stmt, params in (
+                        ("INSERT INTO t VALUES (1, 1, ?)", (2**62,)),
+                        ("INSERT INTO t VALUES (2, 1, ?)", (2**62,)),  # a repeat: no new distinct value
+                        ("DELETE FROM t WHERE id = 2", ()),  # the surviving row still holds 2**62
+                        ("INSERT INTO t VALUES (4, 1, ?)", (2**62 - 1,)),
+                        ("INSERT INTO t VALUES (6, 1, ?)", (-(2**62),)),
+                    ):
+                        conn.execute(stmt, params)
+                        self.assertEqual(self.assertSameOutcome(conn, "v", view, stmt)[0], "rows")
+                    conn.execute("INSERT INTO t VALUES (5, 1, 1)")  # scan order 2**62, 2**62 - 1, 1: overflow
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, "overflowing scan order")[0], "error")
+                    conn.execute("INSERT INTO t VALUES (7, 1, 1)")  # a repeat of 1, after the -2**62
+                    conn.execute("DELETE FROM t WHERE id = 5")  # the 1 moves behind the -2**62: no overflow
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, "repeat keeps the value")[0], "rows")
+                    conn.execute("INSERT INTO t VALUES (3, 1, 1)")  # in front of 2**62 - 1 again: overflow
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, "moved in front")[0], "error")
+                    conn.close()
+
     def test_distinct_sum_overflow_raises_on_read_not_write(self) -> None:
         # SUM(DISTINCT) resolves without raising at write time, stores TOTAL +
         # raise flag on overflow, raises "integer overflow" on read, and
@@ -1056,9 +1091,9 @@ class TestScanOrderIndexDifferential(ExactAssertions):
     untyped columns where x also holds REAL and NULL (opt-in); zero to two
     indexes drawn from 13 key shapes (ASC/DESC, covering, with and without the
     group key, with the unreferenced column y between the keys), or a single
-    expression-key or partial index; five view shapes (grouped, grouped
-    with COUNT, ungrouped, grouped SUM(DISTINCT), grouped with a WHERE on the
-    unreferenced y); x from int64 extremes,
+    expression-key or partial index; six view shapes (grouped, grouped
+    with COUNT, ungrouped, grouped and ungrouped SUM(DISTINCT), grouped with a
+    WHERE on the unreferenced y); x from int64 extremes,
     +-2**62, +-2**61 and small integers; statements: single-row INSERT with a
     shuffled id, UPDATE of x, g, y or id, DELETE, and multi-row
     INSERT .. SELECT .. ORDER BY. Not covered: UNION ALL/join sources,
@@ -1085,6 +1120,7 @@ class TestScanOrderIndexDifferential(ExactAssertions):
         "SELECT g, SUM(x) AS s, COUNT(*) AS n FROM t GROUP BY g",
         "SELECT SUM(x) AS s FROM t",
         "SELECT g, SUM(DISTINCT x) AS sd FROM t GROUP BY g",
+        "SELECT SUM(DISTINCT x) AS sd FROM t",
         "SELECT g, SUM(x) AS s FROM t WHERE y > 1 GROUP BY g",
     )
     INT_POOL = (2**63 - 1, -(2**63), 2**62, -(2**62), 2**62 - 1, 2**61, -(2**61), 1, -1, 0, 7, -7)
@@ -1911,6 +1947,68 @@ class TestPerformanceSurface(unittest.TestCase):
         self.assertIn("CREATE INDEX __matview_base_idx_t__g ON t (g);", plan.recommended_base_indexes)
         notes = plan.diagnostics.details["performance_notes"]
         self.assertTrue(any(n.startswith("sqlite_sum_total_avg_native_recompute_on_real") for n in notes), notes)
+
+    def test_distinct_sum_writes_cost_does_not_grow_with_the_table(self) -> None:
+        # Per-write cost of SUM(DISTINCT x) (VM steps, rows written) must not
+        # depend on the table size: the fold adds a value when it becomes
+        # distinct in its group and subtracts it when its last row leaves, and
+        # the scan-order replay (which reads the whole group) runs only when
+        # the saturated bounds or the approximate-value counter say the fold
+        # may differ from the native aggregate. An UPDATE that changes no
+        # column the view reads (the rowid, here) rewrites no backing row.
+        schema = "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT; CREATE INDEX b_k ON b(k);"
+        writes = (
+            "UPDATE b SET x = x + 1 WHERE id = 1",
+            "UPDATE b SET id = id + 1000000 WHERE id = 21",
+            "INSERT INTO b VALUES (2000000, 3, 77)",
+            "DELETE FROM b WHERE id = 2000000",
+            # Six more repeats of 2**61: summed over the rows they would pass int64 again.
+            *(f"INSERT INTO b VALUES ({3_100_000 + j}, 3, {2**61})" for j in range(6)),
+        )
+
+        def measure(n: int, view: str) -> List[Tuple[int, int]]:
+            conn = sqlite3.connect(":memory:")
+            conn.executescript(schema)
+            conn.executemany("INSERT INTO b VALUES (?, ?, ?)", [(i, i % 10, i) for i in range(1, n + 1)])
+            # Repeats of one large value: their rows alone sum past int64, their one
+            # distinct value does not. Registration bounds the group by its rows
+            # (saturated here); the first write recomputes the bounds from the
+            # distinct values, and later repeats add nothing.
+            conn.executemany("INSERT INTO b VALUES (?, 3, ?)", [(3_000_000 + j, 2**61) for j in range(8)])
+            conn.commit()
+            install_materialized_view_sqlite(conn, f"CREATE VIEW v AS {view};", schema_sql=schema)
+            conn.execute("INSERT INTO b VALUES (2500000, 3, 5)")
+            conn.commit()
+            out = []
+            for stmt in writes:
+                steps = [0]
+
+                def tick() -> int:
+                    steps[0] += 1
+                    return 0
+
+                changes = conn.total_changes
+                conn.set_progress_handler(tick, 1)
+                conn.execute(stmt)
+                conn.set_progress_handler(None, 0)
+                conn.commit()
+                out.append((steps[0], conn.total_changes - changes))
+            self.assertEqual(
+                sorted(conn.execute("SELECT * FROM v").fetchall()), sorted(conn.execute(view).fetchall()), view
+            )
+            conn.close()
+            return out
+
+        for view in ("SELECT k, SUM(DISTINCT x) AS s FROM b GROUP BY k", "SELECT SUM(DISTINCT x) AS s FROM b"):
+            small, large = measure(1_000, view), measure(10_000, view)
+            for stmt, (steps_small, changes_small), (steps_large, changes_large) in zip(writes, small, large):
+                with self.subTest(view=view, stmt=stmt):
+                    # Measured: 180-1300 steps at either size (a replay costs 140k at 1000 rows).
+                    self.assertLess(steps_large, 3_000)
+                    self.assertLessEqual(steps_large, steps_small * 1.2 + 50)
+                    self.assertEqual(changes_small, changes_large)
+            # The rowid update changes the base row only (no backing row, no side-table row).
+            self.assertEqual(large[1][1], 1, view)
 
     def test_integer_writes_issue_no_base_table_scan(self) -> None:
         # Measured bound (SQLite 3.46.1, 100k rows, 2000 inserts): integer-only
