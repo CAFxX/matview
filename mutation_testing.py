@@ -3886,6 +3886,48 @@ MUTANTS = (
         replacement='_SQLITE_WRITER_REFUSAL = "matview: write refused: run configure_sqlite_connection() (REPLACE conflicts)"\n',
         target_test='test_sqlite_writer_connections.WriterInitializerTests.test_uninitialized_writer_is_refused_on_every_conflict_path',
     ),
+    Mutant(
+        name='sqlite-cte-name-shadows-a-schema-qualified-table',
+        source_path='matview/sql_frontend.py',
+        original='scope_ctes=frozenset() if node.args.get("db") else scope_ctes)',
+        replacement='scope_ctes=scope_ctes)',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_schema_qualified_table_inside_a_cte_of_the_same_name_is_the_table',
+    ),
+    Mutant(
+        name='sqlite-parenthesized-plain-view-keeps-its-parentheses',
+        source_path='matview/sql_frontend.py',
+        original='if isinstance(wrapper, sqlglot_exp.Subquery) and wrapper.this is node and not wrapper.args.get("alias"):',
+        replacement='if False:',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_parenthesized_plain_view_is_inlined_like_a_bare_one',
+    ),
+    Mutant(
+        name='sqlite-qualified-star-over-a-join-not-refused',
+        source_path='matview/dialects/sqlite.py',
+        original='        if any(isinstance(s, sqlglot_exp.Column) for s in stars):\n',
+        replacement='        if False:\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_that_cannot_be_stored_is_refused_and_the_listed_columns_register',
+    ),
+    Mutant(
+        name='sqlite-star-over-a-non-table-source-not-refused',
+        source_path='matview/dialects/sqlite.py',
+        original='        elif any(ts is None for ts in schemas):\n',
+        replacement='        elif False:\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_that_cannot_be_stored_is_refused_and_the_listed_columns_register',
+    ),
+    Mutant(
+        name='sqlite-star-over-tables-sharing-a-column-name-not-refused',
+        source_path='matview/dialects/sqlite.py',
+        original='            shared = sorted(n for n, k in counts.items() if k > 1)\n',
+        replacement='            shared = []\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_that_cannot_be_stored_is_refused_and_the_listed_columns_register',
+    ),
+    Mutant(
+        name='sqlite-view-without-a-base-table-not-refused',
+        source_path='matview/planner.py',
+        original='        if not v.referenced_tables:\n            raise UnsupportedMaterializedViewError(\n',
+        replacement='        if False:\n            raise UnsupportedMaterializedViewError(\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_view_that_reads_no_base_table_is_refused_with_a_remedy_that_registers',
+    ),
 )
 
 

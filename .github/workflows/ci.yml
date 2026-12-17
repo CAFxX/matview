@@ -446,6 +446,7 @@ jobs:
             --task "python3 test_p0_compiler_alias_aux_pk_safety.py" \
             --task "python3 test_sqlite_strict_integer_aggregates.py" \
             --task "python3 test_sqlite_integer_provability.py" \
+            --task "python3 test_sqlite_from_shapes.py" \
             --task "python3 test_oracle_mutation_sensitivity.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_mysql_stored_function_dependencies.py" \
