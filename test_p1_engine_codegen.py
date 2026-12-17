@@ -5623,5 +5623,83 @@ class TestSqliteJoinGroupKeysDifferential(unittest.TestCase):
                     conn.close()
 
 
+class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
+    """A select item over columns outside the GROUP BY (legal when the grouped
+    columns are the table's primary key, which determines them) is not a
+    function of the key's columns: the algebraic delta cannot carry it. Such
+    views are maintained per group instead; an item over the key's own columns
+    (``upper(s)`` grouped by ``s``) stays algebraic. SQLite runs natively (the
+    original view is the oracle); the PostgreSQL native run is in
+    test_pg_statement_maintenance.py."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, v TEXT, n INTEGER);"
+    JOIN_SCHEMA = SCHEMA + " CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT);"
+
+    def _strategy(self, dialect: str, select: str, schema: Optional[str] = None) -> str:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                schema or self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect,
+                accept_limitations=SQLITE_FLOAT_OPT_IN if dialect == "sqlite" else None,
+            )
+        return plan.strategy.value
+
+    def test_routing_follows_the_key_columns(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            with self.subTest(dialect=dialect):
+                for select in (
+                    "SELECT t.id, COUNT(*) AS c, concat(s, v) AS d FROM t GROUP BY 1",
+                    "SELECT t.id, SUM(n) AS c, s AS d FROM t GROUP BY t.id",
+                    "SELECT t.id, SUM(n) AS c, s || v AS d FROM t GROUP BY t.id",
+                    "SELECT t.id, d.name, COUNT(*) AS c, t.s || d.name AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.name",
+                ):
+                    schema = self.JOIN_SCHEMA if " JOIN " in select else None
+                    if dialect == "sqlite" and "concat" in select:
+                        continue
+                    with self.subTest(select=select):
+                        self.assertNotEqual(self._strategy(dialect, select, schema), "algebraic_delta")
+                for select in (
+                    "SELECT s, COUNT(*) AS c, upper(s) AS d FROM t GROUP BY s",
+                    "SELECT t.id, SUM(n) AS c, t.id + 1 AS d FROM t GROUP BY t.id",
+                    "SELECT t.s, COUNT(*) AS c, length(t.s) AS d FROM t GROUP BY t.s",
+                ):
+                    with self.subTest(select=select):
+                        self.assertEqual(self._strategy(dialect, select), "algebraic_delta")
+
+    def test_sqlite_primary_key_grouped_view_matches_the_original_view(self) -> None:
+        queries = (
+            "SELECT id, s, s || v AS sv, COUNT(*) AS c, SUM(n) AS sn FROM t GROUP BY id",
+            "SELECT t.id, MAX(n) AS m, upper(s) || coalesce(v, '-') AS d FROM t GROUP BY t.id",
+        )
+        dml = (
+            "UPDATE t SET s = s || 'x' WHERE id % 2 = 0",
+            "UPDATE t SET v = 'q', n = n + 1",
+            "UPDATE t SET id = id + 10 WHERE id = 3",
+            "INSERT INTO t VALUES (20, 'new', NULL, 5), (21, 'also', 'v', NULL)",
+            "DELETE FROM t WHERE id = 1",
+        )
+        for query in queries:
+            with self.subTest(query=query):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(self.SCHEMA)
+                    conn.executemany(
+                        "INSERT INTO t VALUES (?,?,?,?)", [(i, f"s{i}", None if i == 2 else f"v{i}", i) for i in range(1, 6)]
+                    )
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW v AS {query};")
+                    for tag, stmt in (("initial", None), *((d, d) for d in dml)):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        got = sorted(map(repr, conn.execute("SELECT * FROM v")))
+                        self.assertEqual(got, sorted(map(repr, conn.execute(query))), f"{tag}: {query}")
+                finally:
+                    conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

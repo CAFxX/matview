@@ -242,6 +242,11 @@ def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
         sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL, sqlglot_exp.DataType.Type.BIGDECIMAL,
     )
 
+
+def _column_refs(node: sqlglot_exp.Expr) -> Set[Tuple[str, str]]:
+    """The ``(qualifier, name)`` pairs, lower-cased, of every column ``node`` reads."""
+    return {(c.table.lower(), c.name.lower()) for c in node.find_all(sqlglot_exp.Column)}
+
 class PlannerMixin(MixinHost):
     """Planner methods for view unwrapping, decomposition, validation, strategy selection, and indexing."""
 
@@ -3191,6 +3196,8 @@ class PlannerMixin(MixinHost):
             return False
         if v.where_clause and _has_subquery_ast(v.where_clause, dialect=self.dialect):
             return False
+        if not self._non_aggregate_items_follow_group_columns():
+            return False
 
         allowed_aggs = {
             AggFunc.COUNT_STAR,
@@ -3245,6 +3252,38 @@ class PlannerMixin(MixinHost):
                     return True
         return False
 
+    def _non_aggregate_items_follow_group_columns(self) -> bool:
+        """Whether every non-aggregate select item reads only columns that the
+        GROUP BY expressions read.
+
+        The algebraic delta keeps such an item next to the group key and merges
+        delta rows per key, which is exact only when the item is a function of
+        the key's columns (``upper(s)`` grouped by ``s``). An item over other
+        columns is legal when the key determines them (PostgreSQL and MySQL
+        accept ``concat(s, v)`` grouped by the primary key): its value changes
+        with the row while the key stays, so the delta rows of one key disagree
+        (``ON CONFLICT DO UPDATE command cannot affect row a second time``) and
+        the stored value would go stale. Those views are recomputed per group.
+        Columns are compared by name, and by qualifier too when both sides have
+        one (an unqualified column of a valid view is unambiguous)."""
+        group_cols: Set[Tuple[str, str]] = set()
+        for g in self._effective_group_by_exprs:
+            try:
+                group_cols.update(_column_refs(parse_sql_ast(g, dialect=self.dialect)))
+            except sqlglot.errors.SqlglotError:
+                return False
+        for it in self._working_select_items:
+            if it.is_aggregate:
+                continue
+            try:
+                refs = _column_refs(parse_sql_ast(it.raw_expr, dialect=self.dialect))
+            except sqlglot.errors.SqlglotError:
+                return False
+            for qual, name in refs:
+                if not any(n == name and (not qual or not q or q == qual) for q, n in group_cols):
+                    return False
+        return True
+
     def _can_use_join_algebraic(self) -> bool:
         v = self.view
         has_any_agg = any(it.is_aggregate for it in v.select_items)
@@ -3266,6 +3305,8 @@ class PlannerMixin(MixinHost):
         if any(f and _has_subquery_ast(f, dialect=self.dialect) for f in filters):
             return False  # writes to the subquery's tables would go unseen
         if self._having_subquery_could_capture_group_column():
+            return False
+        if not self._non_aggregate_items_follow_group_columns():
             return False
 
         # Only INNER JOIN and CROSS JOIN are algebraically linear
@@ -3895,6 +3936,10 @@ class PlannerMixin(MixinHost):
             grp_exprs_lower = {g.strip().lower() for g in self._effective_group_by_exprs}
             grp_cols_lower = {_unquote_ident(g, dialect=self.dialect).lower() for g in self._effective_group_by_exprs}
             has_any_agg = any(it.is_aggregate for it in self._working_select_items)
+            # A column outside the GROUP BY is well defined when the grouped
+            # columns include the table's whole primary key: one row per group.
+            pk_cols = {c.lower() for c in self.primary_schema.effective_pk_columns()}
+            key_determines_row = bool(pk_cols) and pk_cols <= grp_cols_lower
             for item in self._working_select_items:
                 if not item.is_aggregate:
                     if item.source_col is not None and _is_simple_column_expr(item.raw_expr.strip(), dialect=self.dialect):
@@ -3904,6 +3949,7 @@ class PlannerMixin(MixinHost):
                             )
                         if (
                             has_any_agg
+                            and not key_determines_row
                             and not self._view_has_grouping_sets()
                             and item.source_col.lower() not in grp_cols_lower
                             and item.raw_expr.strip().lower() not in grp_exprs_lower
