@@ -2896,12 +2896,50 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="mysql-renamed-timestamp-not-followed",
+        name="mysql-pinned-view-column-matched-by-name",
         source_path="matview/nondeterminism.py",
-        original="            names.update(p.alias_or_name.lower() for p in first.expressions[position : position + 1])\n",
-        replacement="",
+        original="    if found.ok and found.column is not None:\n        return is_timestamp(found.column)\n    if found.expr is not None:\n        leaves",
+        replacement="    if found.ok and found.column is not None:\n        return True\n    if found.expr is not None:\n        leaves",
         target_test=(
             "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-derived-expression-column-matched-by-name",
+        source_path="matview/nondeterminism.py",
+        original="        if found.expr is not None:  # a derived table's or CTE's column that is an expression: what it holds\n            return self._visit(found.expr)\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-zone-reading-call-beside-a-copy-not-seen",
+        source_path="matview/nondeterminism.py",
+        original="    return any(not _is_zone_blind_call(call) for call in root.find_all(sqlglot_exp.Func))\n",
+        replacement="    return False\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-offset-literal-beside-a-copy-not-seen",
+        source_path="matview/nondeterminism.py",
+        original="    if any(literal.is_string and _names_a_utc_offset(literal.this) for literal in root.find_all(sqlglot_exp.Literal)):\n",
+        replacement="    if False:\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-offset-literal-compared-with-timestamp-admitted",
+        source_path="matview/nondeterminism.py",
+        original="            if kind is None and not stable:\n",
+        replacement="            if kind is None and not stable and not _names_a_utc_offset(str(getattr(operand, 'this', ''))):\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
         ),
     ),
     Mutant(

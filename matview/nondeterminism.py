@@ -415,9 +415,23 @@ def _stored_part(select: sqlglot_exp.Select) -> sqlglot_exp.Select:
 # --- MySQL/MariaDB TIMESTAMP and the session's time zone ----------------------
 
 
+def _is_timestamp_type(data_type: str) -> bool:
+    return norm_type(data_type).partition("(")[0].strip() == "TIMESTAMP"
+
+
 def is_timestamp(column: Any) -> bool:
     """Whether the schema column is a TIMESTAMP (of any precision)."""
-    return norm_type(column.data_type).partition("(")[0].strip() == "TIMESTAMP"
+    return _is_timestamp_type(column.data_type)
+
+
+def _timestamp_resolver(root: sqlglot_exp.Expr, schemas: Mapping[str, Any]) -> ScopeResolver:
+    """Resolves a column through its scopes, derived tables and CTEs to the declared column it reads. A column of a
+    set operation is taken as a TIMESTAMP when any arm's is (the arms of one that mixes types are judged apart)."""
+
+    def common_type(types: List[str], has_null: bool) -> str:
+        return next((t for t in types if _is_timestamp_type(t)), types[0])
+
+    return ScopeResolver(root, {name.lower(): table for name, table in schemas.items()}, common_type=common_type)
 
 
 class _Temporal(enum.IntEnum):
@@ -475,10 +489,12 @@ class _TimestampZoneAnalysis:
             column.name.lower() for table in self.tables.values() for column in table.columns.values()
             if is_timestamp(column)
         }
-        self.resolver = ScopeResolver(root, schemas)
-        # Names that derived tables and CTEs give to temporal values; matched by name, so it over-approximates.
+        self.resolver = _timestamp_resolver(root, schemas)
+        # Names that derived tables and CTEs give to temporal values where the resolver cannot follow a column
+        # (a ``*``, a recursive CTE): matched by name, so it over-approximates.
         self.aliases: Dict[str, _Temporal] = {}
         self._seen: Dict[int, Optional[_Temporal]] = {}
+        self._active: Set[int] = set()
 
     def first_use(self) -> Optional[NondeterministicUse]:
         if not self.timestamp_names:
@@ -523,25 +539,14 @@ class _TimestampZoneAnalysis:
                     self.aliases[name.lower()] = max(kind, self.aliases.get(name.lower(), kind))
 
     def _column(self, column: sqlglot_exp.Column) -> Optional[_Temporal]:
-        name = column.name.lower()
         found = self.resolver.resolve(column)
         if found.ok and found.column is not None:
             return _Temporal.INSTANT if is_timestamp(found.column) else None
+        if found.expr is not None:  # a derived table's or CTE's column that is an expression: what it holds
+            return self._visit(found.expr)
+        name = column.name.lower()
         fallback = _Temporal.INSTANT if name in self.timestamp_names else None
         return self.aliases.get(name, fallback)
-
-    def _is_offset_literal(self, node: sqlglot_exp.Expr) -> bool:
-        """``'2024-07-01 10:00:00+00:00'``: MySQL converts it to the session's zone, so it names an instant
-        (MariaDB rejects it)."""
-        if isinstance(node, sqlglot_exp.Cast):
-            node = node.this
-        if self.mariadb or not isinstance(node, sqlglot_exp.Literal) or not node.is_string:
-            return False
-        try:
-            parsed = datetime.fromisoformat(node.this)
-        except ValueError:
-            return False
-        return parsed.tzinfo is not None and node.this[-6] in "+-" and node.this[-3] == ":"
 
     def _compare(self, node: sqlglot_exp.Expr, operands: Iterable[sqlglot_exp.Expr]) -> None:
         """Instants compare alike in every zone; an instant against anything else is converted first."""
@@ -551,7 +556,7 @@ class _TimestampZoneAnalysis:
             return
         for operand, kind in zip(operands, kinds):
             stable = isinstance(operand, (sqlglot_exp.Null, sqlglot_exp.Boolean))
-            if kind is None and not stable and not self._is_offset_literal(operand):
+            if kind is None and not stable:
                 raise _ZoneDependent(node)
 
     def _value(self, node: sqlglot_exp.Expr, values: Iterable[sqlglot_exp.Expr]) -> Optional[_Temporal]:
@@ -572,7 +577,13 @@ class _TimestampZoneAnalysis:
 
     def _visit(self, node: sqlglot_exp.Expr) -> Optional[_Temporal]:
         if id(node) not in self._seen:
-            self._seen[id(node)] = self._classify_node(node)
+            if id(node) in self._active:  # an expression that reads itself: judge it zone-dependent
+                raise _ZoneDependent(node)
+            self._active.add(id(node))
+            try:
+                self._seen[id(node)] = self._classify_node(node)
+            finally:
+                self._active.discard(id(node))
         return self._seen[id(node)]
 
     def _classify_node(self, node: sqlglot_exp.Expr) -> Optional[_Temporal]:
@@ -690,13 +701,20 @@ class _TimestampZoneAnalysis:
 # The query clauses that compare rows; the value wrappers that hand a TIMESTAMP on unchanged.
 _ROW_COMPARING_CLAUSES = ("distinct", "group", "having", "order", "limit", "offset", "qualify", "windows")
 _COPYING_NODES = (sqlglot_exp.Alias, sqlglot_exp.Paren, sqlglot_exp.Coalesce)
+# Calls that take no part in a conversion by the session's zone, whatever their arguments: they choose a value or
+# combine truth values.
+_VALUE_CHOOSING_CALLS = (
+    sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Coalesce, sqlglot_exp.Exists, sqlglot_exp.And, sqlglot_exp.Or,
+    sqlglot_exp.Xor,
+)
 
 
 def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
-    """Whether ``sql`` (MySQL dialect) takes its TIMESTAMPs only as instants, so that it gives the same rows in
-    every zone, one with a DST fold included: it copies them, tests them for NULL or reads UNIX_TIMESTAMP,
-    and no clause compares rows. In a fold two instants share a wall time and compare equal, so a view that
-    compares, groups or orders them is not one. Matches columns by name and rejects what it does not know."""
+    """Whether ``sql`` (MySQL dialect) can be maintained in UTC and give the same rows as in the zone of any reader,
+    one with a DST fold included. Its TIMESTAMPs are only copied, tested for NULL or read as UNIX_TIMESTAMP, no
+    clause compares rows (in a fold two instants share a wall time and compare equal), and nothing else in it
+    reads the session's zone (``_reads_the_zone``). It is an allow-list: what it does not know is rejected, and
+    a view it rejects is maintained in the writer's zone, which is exact for a reader of that zone."""
     root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
     if root.find(sqlglot_exp.AggFunc, sqlglot_exp.Window) is not None:
         return False
@@ -710,20 +728,58 @@ def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
     for join in root.find_all(sqlglot_exp.Join):
         if join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL":
             return False
-    names = {c.name.lower() for table in schemas.values() for c in table.columns.values() if is_timestamp(c)}
-    # A derived table or CTE renames a value: repeat until no new name turns up.
-    while True:
-        known = set(names)
-        for column in root.find_all(sqlglot_exp.Column):
-            if column.name.lower() in known and not _is_copied(column, names):
-                return False
-        if names == known:
-            return True
+    if _reads_the_zone(root):
+        return False
+    resolver = _timestamp_resolver(root, schemas)
+    return all(
+        not _may_hold_timestamp(column, resolver) or _is_copied(column) for column in root.find_all(sqlglot_exp.Column)
+    )
 
 
-def _is_copied(node: sqlglot_exp.Expr, names: Set[str]) -> bool:
-    """Whether the TIMESTAMP in ``node`` reaches the result, or a test that no zone changes, as it is. Adds to
-    ``names`` what a derived table or CTE calls it."""
+def _may_hold_timestamp(column: sqlglot_exp.Column, resolver: ScopeResolver) -> bool:
+    """Whether ``column`` is, or may be, a TIMESTAMP: resolved by its source, not by its name."""
+    found = resolver.resolve(column)
+    if found.ok and found.column is not None:
+        return is_timestamp(found.column)
+    if found.expr is not None:
+        leaves = resolver.leaf_columns(found.expr)
+        return leaves is None or any(is_timestamp(leaf) for leaf in leaves)
+    return True  # a ``*`` or a source the resolver cannot follow
+
+
+def _names_a_utc_offset(text: str) -> bool:
+    """``'2024-07-01 10:00:00+00:00'``: MySQL converts a literal with an offset to the session's zone."""
+    try:
+        return datetime.fromisoformat(text).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _reads_the_zone(root: sqlglot_exp.Expr) -> bool:
+    """Whether anything but the TIMESTAMP copies of ``root`` may read the session's time zone: a literal with an
+    offset, or a call other than those that choose a value, UNIX_TIMESTAMP of a column, MICROSECOND and a cast of a
+    literal."""
+    if any(literal.is_string and _names_a_utc_offset(literal.this) for literal in root.find_all(sqlglot_exp.Literal)):
+        return True
+    return any(not _is_zone_blind_call(call) for call in root.find_all(sqlglot_exp.Func))
+
+
+def _is_zone_blind_call(call: sqlglot_exp.Func) -> bool:
+    if isinstance(call, _VALUE_CHOOSING_CALLS):
+        return True
+    if isinstance(call, sqlglot_exp.Anonymous):
+        name = str(call.name).upper()
+        return name == "MICROSECOND" or (
+            name == "UNIX_TIMESTAMP" and len(call.expressions) == 1 and isinstance(call.expressions[0], sqlglot_exp.Column)
+        )
+    if isinstance(call, sqlglot_exp.Extract):
+        return str(call.this).upper() == "MICROSECOND"
+    return isinstance(call, sqlglot_exp.Cast) and isinstance(call.this, sqlglot_exp.Literal) and call.this.is_string
+
+
+def _is_copied(node: sqlglot_exp.Expr) -> bool:
+    """Whether the TIMESTAMP in ``node`` reaches the result, or a test that no zone changes, as it is. Only for a
+    view that passed ``_reads_the_zone``."""
     while True:
         parent = node.parent
         if isinstance(parent, _COPYING_NODES):
@@ -735,37 +791,20 @@ def _is_copied(node: sqlglot_exp.Expr, names: Set[str]) -> bool:
             node = case if parent.arg_key == "ifs" and isinstance(case, sqlglot_exp.Case) else parent
         elif isinstance(parent, sqlglot_exp.Is):
             return isinstance(parent.expression, sqlglot_exp.Null)
-        elif isinstance(parent, sqlglot_exp.Anonymous):
-            return str(parent.name).upper() in ("UNIX_TIMESTAMP", "MICROSECOND")
-        elif isinstance(parent, sqlglot_exp.Second):
-            return True
-        elif isinstance(parent, sqlglot_exp.Extract):
-            return str(parent.this).upper() in ("SECOND", "MICROSECOND")
+        elif isinstance(parent, (sqlglot_exp.Anonymous, sqlglot_exp.Extract)):
+            return True  # UNIX_TIMESTAMP or MICROSECOND: ``_reads_the_zone`` has admitted no other call
         elif isinstance(parent, sqlglot_exp.Select) and node.arg_key == "expressions":
-            position = next(i for i, projection in enumerate(parent.expressions) if projection is node)
             query: sqlglot_exp.Expr = parent
             while isinstance(query.parent, sqlglot_exp.SetOperation):
                 query = query.parent
             outer = query.parent
-            if outer is None:
+            if outer is None or isinstance(outer, sqlglot_exp.CTE):
                 return True
-            source = isinstance(outer, sqlglot_exp.CTE) or (
-                isinstance(outer, sqlglot_exp.Subquery)
-                and isinstance(outer.parent, (sqlglot_exp.From, sqlglot_exp.Join))
-            )
-            if not source:
-                if not isinstance(outer, sqlglot_exp.Subquery):
-                    return False
-                node = outer  # a scalar subquery is the value it selects
-                continue
-            first = query
-            while isinstance(first, sqlglot_exp.SetOperation):
-                first = first.this
-            names.update(p.alias_or_name.lower() for p in first.expressions[position : position + 1])
-            alias = outer.args.get("alias")
-            if isinstance(alias, sqlglot_exp.TableAlias):
-                names.update(column.name.lower() for column in alias.columns)
-            return True
+            if not isinstance(outer, sqlglot_exp.Subquery):
+                return False
+            if isinstance(outer.parent, (sqlglot_exp.From, sqlglot_exp.Join)):
+                return True  # a derived table: where its column is used is judged there
+            node = outer  # a scalar subquery is the value it selects
         else:
             return False
 
