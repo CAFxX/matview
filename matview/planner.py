@@ -45,6 +45,7 @@ from .scope_resolver import (
 )
 from .engines import (
     AggFunc,
+    ascii_fold,
     Dialect,
     EngineLimitationError,
     EngineLimitationWarning,
@@ -826,35 +827,69 @@ class PlannerMixin(MixinHost):
     })
 
     _SQLITE_ROWID_NAMES = frozenset({"rowid", "_rowid_", "oid"})
-    # Operators and built-ins whose SQLite value is an INTEGER (or NULL) whatever their operands: comparisons and
-    # boolean operators yield 0/1, LENGTH counts characters, INSTR is a position, UNICODE a code point, COUNT and the
-    # ranking window functions count rows.
-    _SQLITE_INTEGER_VALUED = (
+    # Operators whose SQLite value is an INTEGER (or NULL) whatever their operands: comparisons and boolean operators
+    # yield 0/1. Nothing can replace them.
+    _SQLITE_INTEGER_OPERATORS = (
         sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
         sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ, sqlglot_exp.Is, sqlglot_exp.In, sqlglot_exp.Between,
-        sqlglot_exp.Like, sqlglot_exp.Glob, sqlglot_exp.Not, sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Exists,
-        sqlglot_exp.Boolean,
+        sqlglot_exp.Not, sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Exists,
     )
+    # Operators SQLite implements by calling a function of that name, which an application may replace:
+    # ``x LIKE y`` is like(y, x), ``x GLOB y`` is glob(y, x).
+    _SQLITE_OPERATOR_FUNCTIONS = {sqlglot_exp.Like: "LIKE", sqlglot_exp.Glob: "GLOB"}
+    # Built-ins whose value is an INTEGER (or NULL) whatever their operands: LENGTH counts characters, INSTR is a
+    # position, UNICODE a code point, COUNT and the ranking window functions count rows.
     _SQLITE_INTEGER_FUNCTIONS = (
         sqlglot_exp.Length, sqlglot_exp.StrPosition, sqlglot_exp.Unicode, sqlglot_exp.Count,
         sqlglot_exp.RowNumber, sqlglot_exp.Rank, sqlglot_exp.DenseRank, sqlglot_exp.Ntile,
     )
+    # The names SQLite knows a call by where they differ from sqlglot's (``sql_name``).
+    _SQLITE_CALL_SPELLINGS = {
+        sqlglot_exp.StrPosition: ("INSTR",),
+        sqlglot_exp.If: ("IIF",),
+        sqlglot_exp.Coalesce: ("COALESCE", "IFNULL"),
+        sqlglot_exp.Least: ("MIN",),
+        sqlglot_exp.Greatest: ("MAX",),
+    }
+
+    def _sqlite_builtin_runs(self, node: Any) -> bool:
+        """Whether the call or operator ``node`` runs SQLite's own implementation. False when the connection has an
+        application-defined function (scalar, aggregate or window, of any arity) of the name of one of its spellings,
+        or when the connection's function catalog was not read (nothing can be assumed then). This is the single
+        decision point for trusting a built-in by name."""
+        shadowing = self.view.sqlite_shadowing_functions
+        if shadowing is None:
+            return False
+        names = {self._SQLITE_OPERATOR_FUNCTIONS[type(node)]} if type(node) in self._SQLITE_OPERATOR_FUNCTIONS else set()
+        if isinstance(node, sqlglot_exp.Func):
+            names.add(node.sql_name().upper())
+            names.update(self._SQLITE_CALL_SPELLINGS.get(type(node), ()))
+        return not names & set(shadowing)
+
+    def _sqlite_boolean_is_literal(self, root: Any) -> bool:
+        """Whether a bare TRUE / FALSE is the literal: SQLite reads a column of that name instead, wherever one is
+        visible, so the literal is trusted only when no column of any table, alias, CTE or derived table of the
+        view is named TRUE or FALSE (ASCII case folded)."""
+        keywords = {"true", "false"}
+        if any(ascii_fold(c) in keywords for ts in self.schemas.values() for c in ts.columns):
+            return False
+        named = [ascii_fold(a.alias) for a in root.find_all(sqlglot_exp.Alias)]
+        named += [ascii_fold(c.name) for ta in root.find_all(sqlglot_exp.TableAlias) for c in ta.columns]
+        return not keywords & set(named)
 
     def _sqlite_provably_integer(self, arg: Any, root: Any, seen: FrozenSet[int] = frozenset()) -> bool:
-        """SQLite: whether every value of ``arg`` is an INTEGER or NULL (never
-        REAL, TEXT or BLOB), so that a SUM over it is exact whatever the row
-        order. Provable: an integer literal, ``CAST(... AS INTEGER)`` (fractions
-        truncated, TEXT converted), a comparison or boolean operator, LENGTH,
-        INSTR, UNICODE, COUNT and the ranking window functions, COALESCE /
-        NULLIF / IIF / MIN / MAX of provable operands, a CASE whose every
-        result is provable, an INTEGER PRIMARY KEY rowid alias or the implicit
-        rowid, a bare non-generated INT/INTEGER column of a STRICT table, and a
-        column of a subquery or CTE whose defining expression is provable.
-        Arithmetic is unprovable (an int64 overflow yields REAL), and so are ABS and SUM
-        (they raise "integer overflow" on INT64_MIN or an overflowing total, in the
-        trigger that evaluates them rather than on a read of the live view), and any
-        other column (a non-STRICT column stores 1.5 as REAL whatever its
-        declared type). ``seen`` guards a recursive CTE."""
+        """SQLite: whether every value of ``arg`` is an INTEGER or NULL (never REAL, TEXT or BLOB), so that a SUM
+        over it is exact whatever the row order. Provable BY CONSTRUCTION: only the forms listed here are, and
+        anything else is not. An integer literal (TRUE / FALSE where no column has that name), ``CAST(... AS
+        INTEGER)`` (fractions truncated, TEXT converted), a comparison or boolean operator (LIKE and GLOB while no
+        application function replaces them), LENGTH, INSTR, UNICODE, COUNT and the ranking window functions,
+        COALESCE / NULLIF / IIF / MIN / MAX of provable operands (each only while its built-in runs: see
+        _sqlite_builtin_runs), a CASE whose every result is provable, an INTEGER PRIMARY KEY rowid alias or the
+        implicit rowid, a bare non-generated INT/INTEGER column of a STRICT table, and a column of a subquery or CTE
+        whose defining expression is provable. Arithmetic is unprovable (an int64 overflow yields REAL), and so are
+        ABS and SUM (they raise "integer overflow" in the trigger that evaluates them rather than on a read of the
+        live view), and any other column (a non-STRICT column stores 1.5 as REAL whatever its declared type).
+        ``seen`` guards a recursive CTE."""
         while isinstance(arg, (sqlglot_exp.Paren, sqlglot_exp.Alias)):
             arg = arg.this
         limit = 2 ** 63 - 1
@@ -864,8 +899,12 @@ class PlannerMixin(MixinHost):
             text = str(arg.this)
             # SQLite reads a literal outside int64 as REAL.
             return not arg.args.get("is_string") and is_unsigned_int_literal(text) and int(text) <= limit
-        if isinstance(arg, self._SQLITE_INTEGER_VALUED):
+        if isinstance(arg, sqlglot_exp.Boolean):
+            return self._sqlite_boolean_is_literal(root)
+        if isinstance(arg, self._SQLITE_INTEGER_OPERATORS):
             return True
+        if type(arg) in self._SQLITE_OPERATOR_FUNCTIONS:
+            return self._sqlite_builtin_runs(arg)
         if isinstance(arg, sqlglot_exp.Cast):
             # CAST applies the affinity of the type name AS WRITTEN (sqlglot
             # normalizes LONG to BIGINT, but SQLite gives LONG NUMERIC affinity):
@@ -881,15 +920,12 @@ class PlannerMixin(MixinHost):
                 r is None or isinstance(r, sqlglot_exp.Null) or self._sqlite_provably_integer(r, root, seen)
                 for r in results
             )
-        # An application-defined function of a built-in's name shadows it: no call is provable then.
-        if not isinstance(arg, sqlglot_exp.Func) or self.view.unclassified_functions:
+        if isinstance(arg, (sqlglot_exp.Window, sqlglot_exp.Filter)):
+            return self._sqlite_provably_integer(arg.this, root, seen)
+        if not isinstance(arg, sqlglot_exp.Func) or not self._sqlite_builtin_runs(arg):
             return False
         if isinstance(arg, self._SQLITE_INTEGER_FUNCTIONS):
             return True
-        if isinstance(arg, sqlglot_exp.Window):
-            return self._sqlite_provably_integer(arg.this, root, seen)
-        if isinstance(arg, sqlglot_exp.Filter):
-            return self._sqlite_provably_integer(arg.this, root, seen)
         operands: List[Any]
         if isinstance(arg, (sqlglot_exp.Least, sqlglot_exp.Greatest, sqlglot_exp.Coalesce)):
             operands = [arg.this, *arg.expressions]
@@ -908,10 +944,10 @@ class PlannerMixin(MixinHost):
         """Whether every value of a column reference is an INTEGER or NULL (see _sqlite_provably_integer)."""
         source = self._sqlite_column_source(col, root)
         if isinstance(source, TableSchema):
-            declared = {c.lower(): d for c, d in source.columns.items()}.get(col.name.lower())
+            declared = {ascii_fold(c): d for c, d in source.columns.items()}.get(ascii_fold(col.name))
             if declared is None:
                 # No declared column of that name: the implicit rowid of a table that has one.
-                return col.name.lower() in self._SQLITE_ROWID_NAMES and not source.without_rowid
+                return ascii_fold(col.name) in self._SQLITE_ROWID_NAMES and not source.without_rowid
             # An INTEGER PRIMARY KEY is the rowid itself: always an integer, STRICT or not.
             if declared.is_rowid_alias:
                 return True
@@ -965,10 +1001,10 @@ class PlannerMixin(MixinHost):
             for p in b.expressions
         ):  # `*` or `alias.*` (not COUNT(*)) hides the names
             return None
-        names = [p.alias_or_name.lower() for p in first.expressions]
-        if names.count(name.lower()) != 1:
+        names = [ascii_fold(p.alias_or_name) for p in first.expressions]
+        if names.count(ascii_fold(name)) != 1:
             return None
-        at = names.index(name.lower())
+        at = names.index(ascii_fold(name))
         if any(len(b.expressions) != len(names) for b in branches):
             return None
         return [b.expressions[at] for b in branches]
@@ -1027,12 +1063,12 @@ class PlannerMixin(MixinHost):
         other CTEs of the same WITH (before or after), and to nothing outside. The innermost declaration wins.
         ``(None,)`` when the name cannot be told apart by name (declared twice in one WITH, given a column list,
         or recursive); None when it names no CTE at all, so the name is a base table."""
-        name = table.name.lower()
+        name = ascii_fold(table.name)
         node = table.parent
         while node is not None:
             with_node = node.args.get("with_") or node.args.get("with")
             if isinstance(with_node, sqlglot_exp.With):
-                found = [c for c in with_node.expressions if isinstance(c, sqlglot_exp.CTE) and (c.alias or "").lower() == name]
+                found = [c for c in with_node.expressions if isinstance(c, sqlglot_exp.CTE) and ascii_fold(c.alias or "") == name]
                 if found:
                     unusable = len(found) > 1 or found[0].args["alias"].columns or with_node.args.get("recursive")
                     return (None,) if unusable else (found[0].this,)
@@ -1046,29 +1082,31 @@ class PlannerMixin(MixinHost):
         sel = col.find_ancestor(sqlglot_exp.Select)
         if sel is None:
             return None
+        schemas = {ascii_fold(k): ts for k, ts in self.schemas.items()}  # SQLite folds ASCII case only
         sources: Dict[str, Any] = {}
         from_ = sel.args.get("from_") or sel.args.get("from")
         nodes = ([from_.this] if from_ is not None else []) + [j.this for j in sel.args.get("joins") or []]
         for n in nodes:
             src: Any = None
             if isinstance(n, sqlglot_exp.Table):
-                name = n.name.lower()
                 db = n.args.get("db")
                 visible = self._sqlite_visible_cte(n) if not db else None
                 if visible is not None:
                     src = visible[0]
-                elif db is None or db.name.lower() == "main":
-                    src = self._schemas_lower.get(name)
+                elif db is None or ascii_fold(db.name) == "main":
+                    src = schemas.get(ascii_fold(n.name))
             elif isinstance(n, sqlglot_exp.Subquery):
-                src = n.this
-            sources[(getattr(n, "alias_or_name", "") or "").lower()] = src
+                alias = n.args.get("alias")
+                # A column list renames the body's columns by position: not resolvable by name.
+                src = None if alias is not None and alias.columns else n.this
+            sources[ascii_fold(getattr(n, "alias_or_name", "") or "")] = src
         if col.table:
-            return sources.get(col.table.lower())
-        name = col.name.lower()
+            return sources.get(ascii_fold(col.table))
+        name = ascii_fold(col.name)
 
         def has(src: Any) -> bool:
             if isinstance(src, TableSchema):
-                return name in {c.lower() for c in src.columns} or (
+                return name in {ascii_fold(c) for c in src.columns} or (
                     name in self._SQLITE_ROWID_NAMES and not src.without_rowid
                 )
             return True  # a derived body may expose the name (a `*` hides it): an unresolved candidate
@@ -2245,6 +2283,7 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
+            sqlite_shadowing_functions=v.sqlite_shadowing_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
@@ -2587,6 +2626,7 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
+            sqlite_shadowing_functions=v.sqlite_shadowing_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
