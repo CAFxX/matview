@@ -1,7 +1,7 @@
 """Tests for scripts/ci_retry.sh and for its use by every workflow.
 
 Fake ``docker``, ``sudo`` and ``apt-get`` on PATH; backoff is zeroed through
-CI_RETRY_DELAYS (the real 5/15/45 s schedule is asserted textually). The real
+CI_RETRY_DELAYS (the real 5/15/45/120/240 s schedule is asserted textually). The real
 apt-get, where present, checks which sources the passed options make it read.
 """
 import os
@@ -105,8 +105,8 @@ class HelperTest(unittest.TestCase):
         self.assertIn("giving up", err)
         self.assertEqual(err.count("retrying in"), 3)
 
-    def test_default_backoff_is_5_15_45_seconds(self) -> None:
-        self.assertIn('CI_RETRY_DELAYS-"5 15 45"', HELPER.read_text())
+    def test_default_backoff_is_5_15_45_120_240_seconds(self) -> None:
+        self.assertIn('CI_RETRY_DELAYS-"5 15 45 120 240"', HELPER.read_text())
 
 
 class AptInstallTest(unittest.TestCase):
