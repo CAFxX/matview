@@ -4093,7 +4093,7 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
         allowed = (
             ("SELECT id, ROW(v, g)::my_pair AS r FROM t", "r my_pair"),
             ("SELECT id, (v, g)::my_pair AS r FROM t", "r my_pair"),
-            ("SELECT id, CASE WHEN g > 0 THEN v::my_pair ELSE v::MY_PAIR END AS r FROM t", "r MY_PAIR"),
+            ("SELECT id, CASE WHEN g > 0 THEN v::my_pair ELSE v::MY_PAIR END AS r FROM t", "r my_pair"),
             ("SELECT id, ROW(v, g)::text AS r FROM t", "r TEXT"),
             ("SELECT id, (ROW(v, g) = ROW('a', 1)) AS r FROM t", "r BOOLEAN"),
             ("SELECT id, ((v, g) IN (('a', 1), ('b', 2))) AS r FROM t", "r BOOLEAN"),
@@ -5723,7 +5723,7 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
             self._assert_equal("up", "SELECT id, v * 2 AS v FROM t", stmt)
             self._assert_equal("mixed", "SELECT id FROM t", stmt)
         self.conn.commit()
-        for name in ("UP", "up", "mixed"):
+        for name in ("UP", "up", "Mixed"):
             self.manager.drop_view(name)
 
     def test_columns_differing_only_in_case_are_refused_with_a_remedy(self) -> None:
@@ -5737,7 +5737,6 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
             "SELECT * FROM tw",
             'SELECT id, "val", "Val" AS v2 FROM tw',
             'SELECT "G", SUM(val) AS s FROM tw GROUP BY "G"',
-            "SELECT id FROM tw",
         ):
             with self.subTest(select=select):
                 with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
@@ -5746,8 +5745,42 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
                 message = str(ctx.exception)
                 self.assertIn("case", message)
                 self.assertTrue("Rename" in message or "Remedy" in message, message)
+        # A view that reads neither spelling is unaffected, whatever happens to them.
+        self._differential(
+            (), "CREATE VIEW mt AS SELECT id FROM tw", "mt", "SELECT id FROM tw",
+            ('UPDATE tw SET "G" = 1, g = 2', "INSERT INTO tw VALUES (2, 1, 2, 3, 4)", 'UPDATE tw SET "Val" = 9, val = 8'),
+            'UPDATE tw SET "G" = 100',
+        )
         # A view that does not read the table is unaffected.
         self._differential((), "CREATE VIEW mo AS SELECT id, v FROM other", "mo", "SELECT id, v FROM other", ("INSERT INTO other VALUES (1, 1)",))
+
+    def test_plain_view_with_quoted_mixed_case_names_is_inlined_exactly(self) -> None:
+        ddls = (
+            'CREATE TABLE "Foo" ("Id" INTEGER PRIMARY KEY, "Val" INTEGER)',
+            "INSERT INTO \"Foo\" VALUES (1, 10), (2, 20)",
+            'CREATE VIEW "Pv"("K", "V") AS SELECT "Id", "Val" FROM "Foo" ORDER BY "Val"',
+        )
+        select = 'SELECT "K", "V" FROM "Pv"'
+        dml = ('INSERT INTO "Foo" VALUES (3, 30)', 'UPDATE "Foo" SET "Val" = "Val" + 1', 'DELETE FROM "Foo" WHERE "Id" = 1')
+        self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, 'UPDATE "Foo" SET "Val" = 0')
+
+    def test_user_index_on_an_unquoted_upper_case_column_and_drop_by_unquoted_name(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE foo (id INTEGER PRIMARY KEY, n INTEGER)")
+        cur.execute("INSERT INTO foo VALUES (1, 1), (2, 2)")
+        self.conn.commit()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.manager.register_view("CREATE VIEW Mv AS SELECT Id, SUM(N) AS Tot FROM Foo GROUP BY Id", indexes=["Tot"])
+        self.conn.commit()
+        for stmt in ("INSERT INTO foo VALUES (3, 3)", "UPDATE foo SET n = n + 1"):
+            cur.execute(stmt)
+            self.conn.commit()
+            self._assert_equal("mv", "SELECT id, SUM(n) AS tot FROM foo GROUP BY id", stmt)
+        self.conn.commit()
+        self.manager.drop_view("Mv")  # PostgreSQL folds the registered name to mv
+        cur.execute("SELECT to_regclass('mv')")
+        self.assertIsNone(cur.fetchone()[0])
 
     # -- stored types ---------------------------------------------------------
     TYPED = (

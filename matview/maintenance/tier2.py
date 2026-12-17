@@ -28,6 +28,7 @@ from ..logical_ir import (
     TableSchema,
 )
 from ..sql_frontend import (
+    _identifier_needs_quotes,
     pg_type_ref,
     _find_top_level_token,
     _has_subquery_ast,
@@ -111,11 +112,7 @@ class Tier2Mixin(MixinHost):
     ) -> sqlglot_exp.Identifier:
         if isinstance(original_ident, sqlglot_exp.Identifier) and original_ident.quoted:
             return sqlglot_exp.to_identifier(original_ident.name, quoted=True)
-        needs_q = (
-            name.upper() in _SQL_RESERVED_KEYWORDS
-            or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name)
-        )
-        return sqlglot_exp.to_identifier(name, quoted=needs_q)
+        return sqlglot_exp.to_identifier(name, quoted=_identifier_needs_quotes(name, self.dialect))
 
     def _tier2_raw_join_metadata(
         self,

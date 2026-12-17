@@ -457,21 +457,41 @@ class TestPostgresIdentifierCase(unittest.TestCase):
         self.assertNotIn('"ID"', "\n".join(folded.all_statements()))
         self.assertNotIn('"Name"', "\n".join(folded.all_statements()))
 
+    def test_user_index_specs_fold_unquoted_names_like_the_view_text(self) -> None:
+        from matview.sql_frontend import parse_view_index_spec
+
+        pg = Dialect.POSTGRES
+        for spec in (
+            "Tot",
+            ["Tot"],
+            {"columns": ["Tot"]},
+            "CREATE INDEX Ix ON Mv (Tot)",
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(parse_view_index_spec(spec, dialect=pg).columns, ("tot",))
+        self.assertEqual(parse_view_index_spec("CREATE INDEX Ix ON Mv (Tot)", dialect=pg).target_view, "mv")
+        self.assertEqual(parse_view_index_spec('"Tot", Lower(Other)', dialect=pg).columns, ('"Tot"', "Lower(other)"))
+        self.assertEqual(parse_view_index_spec("Tot, Other WHERE Tot > 1 AND X = 'Y'", dialect=pg).where_clause, "tot > 1 AND x = 'Y'")
+        self.assertEqual(parse_view_index_spec("Tot", dialect=Dialect.SQLITE).columns, ("Tot",))
+
     def test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them(self) -> None:
         schema = (
             'CREATE TABLE tw (id INTEGER PRIMARY KEY, "G" INTEGER, g INTEGER);'
             'CREATE TABLE ok (id INTEGER PRIMARY KEY, "G" INTEGER, h INTEGER);'
             "CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER);"
         )
-        for select in ('SELECT id, "G" AS a, g AS b FROM tw', "SELECT id FROM tw", "SELECT x.id FROM tw AS x"):
+        for select in ('SELECT id, "G" AS a, g AS b FROM tw', "SELECT x.g FROM tw AS x", "SELECT * FROM tw", "SELECT id, COUNT(*) FROM tw WHERE \"G\" > 0 GROUP BY id"):
             with self.subTest(select=select):
                 with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
                     generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
                 self.assertIn("differ only in case", str(ctx.exception))
                 self.assertIn("RENAME COLUMN", str(ctx.exception))
-        for select in ('SELECT id, "G" FROM ok', "SELECT id, v FROM other"):
+        for select in ('SELECT id, "G" FROM ok', "SELECT id, v FROM other", "SELECT id FROM tw"):
             with self.subTest(select=select):
-                generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
+                try:
+                    generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"{select}: {exc}")
 
 
 if __name__ == "__main__":
