@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 from matview_sync import MaterializedViewManager
 
@@ -73,6 +73,30 @@ class RepairAfterTableSwapTests(SchemaLifecycleCase):
                 before = rows(self.conn, "SELECT * FROM mv")
                 self.conn.execute("INSERT INTO t_old VALUES (500, 'z', 5)")
                 self.assertEqual(rows(self.conn, "SELECT * FROM mv"), before, "the renamed old table is not a source")
+
+    def test_sync_views_reports_the_swap_like_check_schema_drift(self) -> None:
+        self.register()
+        self.swap_tables(False)
+        self.assertEqual(self.manager.sync_views(f"CREATE VIEW mv AS {GROUPED}"), {"mv": "triggers_missing"})
+
+
+class ApplySchemaDdlTests(SchemaLifecycleCase):
+    def test_a_table_swap_is_resynchronized(self) -> None:
+        self.register()
+        self.manager.apply_schema_ddl(SWAP)
+        self.assert_maintained("after the swap")
+
+    def test_a_dropped_and_recreated_table_is_resynchronized(self) -> None:
+        self.register()
+        self.manager.apply_schema_ddl(DROP_AND_CREATE)
+        self.assertEqual(rows(self.conn, self.select)[1], [repr(("z", 1, 9))])
+        self.assert_maintained("after DROP and CREATE")
+
+    def test_an_unfinished_backfill_is_not_completed_by_unrelated_ddl(self) -> None:
+        self.manager.register_view(f"CREATE VIEW mv AS {GROUPED}", populate=False)
+        self.manager.apply_schema_ddl("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
+        self.assertEqual(self.manager.check_schema_drift(), {"mv": "backfill_incomplete"})
+        self.assertEqual(rows(self.conn, "SELECT * FROM mv")[1], [])
 
 
 if __name__ == "__main__":
