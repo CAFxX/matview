@@ -2747,13 +2747,6 @@ MUTANTS = (
         target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
     ),
     Mutant(
-        name='sqlite-ungrouped-determined-bare-column-through-a-join-is-maintained',
-        source_path='matview/aggregate_semantics.py',
-        original='        return not aggregates\n',
-        replacement='        return True\n',
-        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_every_offered_remedy_of_a_refused_corpus_registers_and_equals_the_live_view',
-    ),
-    Mutant(
         name='sqlite-ungrouped-determined-bare-column-through-a-join-is-maintained-in-tests',
         source_path='matview/aggregate_semantics.py',
         original='        return not aggregates\n',
