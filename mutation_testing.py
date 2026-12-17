@@ -3697,8 +3697,8 @@ MUTANTS = (
     Mutant(
         name="apply-schema-ddl-leaves-drifted-views-unrepaired",
         source_path="matview/manager.py",
-        original="if view_status not in self._SYNC_OUTCOMES:",
-        replacement="if False:",
+        original="if view_status in self._SYNC_OUTCOMES:",
+        replacement="if True:",
         target_test="test_sqlite_schema_lifecycle.ApplySchemaDdlTests.test_a_table_swap_is_resynchronized",
     ),
     Mutant(
@@ -3725,8 +3725,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-built-in-function-announced-as-application-function",
         source_path="matview/native_functions.py",
-        original="if any(int(r[1]) == 0 for r in resolved)",
-        replacement="if any(True for r in resolved)",
+        original="        if int(r[1]) == 0\n    }))",
+        replacement="        if True\n    }))",
         target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_view_over_built_in_functions_only_announces_nothing",
     ),
     Mutant(
@@ -3735,6 +3735,34 @@ MUTANTS = (
         original="            application_functions=view_sql_or_spec.application_functions,\n",
         replacement="",
         target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_classified_spec_compiled_offline_with_indexes_keeps_its_application_functions",
+    ),
+    Mutant(
+        name="apply-schema-ddl-stops-at-the-first-failed-repair",
+        source_path="matview/manager.py",
+        original='                    f"call repair_view({view_name!r})"\n                )\n',
+        replacement='                    f"call repair_view({view_name!r})"\n                )\n                break\n',
+        target_test="test_sqlite_schema_lifecycle.FailingRepairTests.test_every_view_is_attempted_and_the_error_names_the_ones_still_drifted",
+    ),
+    Mutant(
+        name="apply-schema-ddl-repairs-a-drifted-unfinished-backfill",
+        source_path="matview/manager.py",
+        original="        if self._is_backfill_incomplete(entry):\n            return (\n                f\"its backfill is unfinished",
+        replacement="        if False:\n            return (\n                f\"its backfill is unfinished",
+        target_test="test_sqlite_schema_lifecycle.ApplySchemaDdlTests.test_an_unfinished_backfill_the_ddl_also_drifted_is_left_unpopulated_and_reported",
+    ),
+    Mutant(
+        name="sqlite-application-aggregate-remedy-names-create-function",
+        source_path="matview/planner.py",
+        original='"aggregate": "create_aggregate(name, narg, aggregate_class)",',
+        replacement='"aggregate": "create_function(name, narg, func, deterministic=True)",',
+        target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_remedy_names_the_registration_call_of_each_kind_of_function",
+    ),
+    Mutant(
+        name="sqlite-application-aggregate-classified-as-scalar",
+        source_path="matview/native_functions.py",
+        original='{"s": "scalar", "a": "aggregate", "w": "window"}',
+        replacement='{"s": "scalar", "a": "scalar", "w": "window"}',
+        target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_the_remedy_names_the_registration_call_of_each_kind_of_function",
     ),
 )
 

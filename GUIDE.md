@@ -1436,8 +1436,11 @@ the definition of the connection that registered the view: the maintenance
 triggers call it inside the writer's own statement. A connection without it
 fails every write to the source tables with `no such function`, and one with
 another definition stores values the live view does not return. Registration
-announces this with the note `SQLITE_APPLICATION_FUNCTION` (a function not
-registered `deterministic=True` is refused: `NONDETERMINISTIC_EXPR`).
+announces this with the note `SQLITE_APPLICATION_FUNCTION`, which names the
+registration call for each scalar (`create_function`), aggregate
+(`create_aggregate`) and window function and, for a loaded extension, says to
+load it on every writer connection (a function not registered
+`deterministic=True` is refused: `NONDETERMINISTIC_EXPR`).
 
 Because recursive triggers are enabled, a user trigger that updates its own
 source table fires again for its own UPDATE. Under SQLite's default it would

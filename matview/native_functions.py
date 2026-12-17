@@ -846,12 +846,20 @@ def sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str,
     return tuple(dict.fromkeys(found))
 
 
-def sqlite_application_functions(conn: Any, spec: ViewSpec) -> Tuple[str, ...]:
-    """The lower-case names of the functions ``spec``'s query calls that are not built into SQLite (registered
-    by the connection: an application function or a loaded extension). Every connection that writes a source
-    table runs them inside the maintenance triggers, so each must define them."""
+# ``PRAGMA function_list`` type column -> the kind of an application function.
+_SQLITE_FUNCTION_KINDS = {"s": "scalar", "a": "aggregate", "w": "window"}
+
+
+def sqlite_application_functions(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str, str], ...]:
+    """(lower-case name, kind: ``scalar``, ``aggregate`` or ``window``) of the functions ``spec``'s query calls
+    that are not built into SQLite (registered by the connection: an application function or a loaded
+    extension; ``PRAGMA function_list`` does not say which). Every connection that writes a source table runs
+    them inside the maintenance triggers, so each must define them."""
     return tuple(sorted({
-        name.lower() for _, name, resolved in _sqlite_resolved_calls(conn, spec) if any(int(r[1]) == 0 for r in resolved)
+        (name.lower(), _SQLITE_FUNCTION_KINDS.get(str(r[2]), str(r[2])))
+        for _, name, resolved in _sqlite_resolved_calls(conn, spec)
+        for r in resolved
+        if int(r[1]) == 0
     }))
 
 
