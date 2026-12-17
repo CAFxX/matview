@@ -2774,7 +2774,8 @@ class DialectBaseMixin(MixinHost):
                 if ident.lower() in hdr_cols:
                     col_pos = hdr_cols.index(ident.lower())
             if col_pos is None:
-                for p_i, proj in enumerate(branches[0].expressions):
+                first_branch: sqlglot_exp.Select = branches[0]
+                for p_i, proj in enumerate(first_branch.expressions):
                     c_name = proj.alias or (proj.this.name if isinstance(proj, sqlglot_exp.Alias) else proj.name)
                     if c_name.lower() == ident.lower():
                         col_pos = p_i

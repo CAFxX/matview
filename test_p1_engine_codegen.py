@@ -4243,7 +4243,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                             sql.startswith("UPDATE") or sql == "DELETE FROM d WHERE g = 3"
                         )
                         if refused:
-                            with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, "PRAGMA recursive_triggers = ON"):
                                 conn.execute(sql)
                         else:
                             conn.execute(sql)
@@ -5374,7 +5374,7 @@ class TestSQLiteWriterConnectionGuards(unittest.TestCase):
             self.assertEqual(len(matching), 1, event)
         probes = [ddl for ddl in plan.trigger_ddls if "RAISE(ABORT" in ddl and "RAISE(IGNORE)" in ddl]
         self.assertEqual(len(probes), 1)
-        self.assertIn("configure_sqlite_connection", probes[0])
+        self.assertIn("PRAGMA recursive_triggers = ON", probes[0])
         # DELETE never takes the REPLACE path, so it is not refused.
         self.assertFalse(any("BEFORE DELETE ON" in ddl.upper() for ddl in plan.trigger_ddls))
         for suffix in ("_bi", "_bu", "_bp"):

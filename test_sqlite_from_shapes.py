@@ -26,10 +26,12 @@ SETUP = (
     "CREATE TABLE x (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
     "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER)",
     "CREATE TABLE w (wid INTEGER PRIMARY KEY, z INTEGER)",
+    "CREATE TABLE y (id INTEGER PRIMARY KEY, g INTEGER, q INTEGER)",
     "CREATE VIEW pv AS SELECT id, g FROM x",
     "INSERT INTO x VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)",
     "INSERT INTO u VALUES (1, 100), (2, 200), (4, 400)",
     "INSERT INTO w VALUES (1, 7), (3, 9)",
+    "INSERT INTO y VALUES (1, 1, 5), (2, 2, 6), (4, 2, 7)",
 )
 MUTATIONS = (
     "INSERT INTO x VALUES (4, 2, 40), (5, 3, NULL)",
@@ -39,6 +41,8 @@ MUTATIONS = (
     "INSERT INTO w VALUES (4, 11)",
     "DELETE FROM x WHERE id = 1",
     "DELETE FROM u WHERE id = 2",
+    "UPDATE y SET g = 1 WHERE id = 2",
+    "INSERT INTO y VALUES (5, 3, 8)",
 )
 
 
@@ -130,6 +134,32 @@ class SqliteFromShapeTests(unittest.TestCase):
                 self.assertIn("`SELECT *` over a join cannot be stored", message)
                 self.assertIn("Remedy: list the output columns", message)
                 self.assert_registers_and_equals_live_view(listed)
+
+    def test_star_over_a_join_collapses_the_using_and_natural_columns_and_registers(self) -> None:
+        joins = ["JOIN", "LEFT JOIN", "NATURAL JOIN", "NATURAL LEFT JOIN"]
+        if sqlite3.sqlite_version_info >= (3, 39, 0):
+            joins += ["RIGHT JOIN", "FULL JOIN", "NATURAL RIGHT JOIN", "NATURAL FULL JOIN"]
+        selects = []
+        for join in joins:
+            on = "" if join.startswith("NATURAL") else " USING (id)"
+            selects.append(f"SELECT * FROM x {join} u{on}")
+            on2 = "" if join.startswith("NATURAL") else " USING (id, g)"
+            selects.append(f"SELECT * FROM x {join} y{on2}")
+        selects.append("SELECT * FROM x JOIN u USING (id) JOIN y USING (id, g)")
+        selects.append("SELECT * FROM x JOIN u USING (id) JOIN w ON w.wid = x.id")
+        for select in selects:
+            with self.subTest(select=select):
+                self.assert_registers_and_equals_live_view(select)
+
+    def test_star_over_a_join_still_refuses_the_shared_names_that_using_does_not_collapse(self) -> None:
+        for select, shared in (
+            ("SELECT * FROM x JOIN y USING (id)", "g"),
+            ("SELECT * FROM x JOIN y ON x.id = y.id", "g, id"),
+            ("SELECT * FROM x JOIN u USING (id) JOIN y ON y.id = u.id", "g, id"),
+            ("SELECT * FROM x JOIN u USING (id) JOIN y USING (id)", "g"),
+        ):
+            with self.subTest(select=select):
+                self.assertIn(f"share the column name(s) {shared}", str(self.refusal(select)))
 
     def test_star_over_a_join_of_base_tables_with_distinct_names_still_registers(self) -> None:
         for select in (

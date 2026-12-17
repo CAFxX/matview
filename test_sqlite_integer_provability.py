@@ -232,6 +232,10 @@ class TestUnprovableArgumentsStayRefused(IntegerProvabilityBase):
             (PLAIN, "SELECT g, SUM(w) AS n FROM t GROUP BY g"),
             (PLAIN, "SELECT g, SUM(v) AS n FROM t GROUP BY g"),
             (PLAIN, "SELECT g, SUM(LENGTH(s) + 1) AS n FROM t GROUP BY g"),
+            # ABS raises "integer overflow" on INT64_MIN in the trigger that evaluates it, not on a read
+            (PLAIN, "SELECT g, SUM(ABS(id)) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(ABS(LENGTH(s))) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT SUM(a) AS n FROM (SELECT g, SUM(id) AS a FROM t GROUP BY g)"),
             (PLAIN, "SELECT g, SUM(COALESCE(LENGTH(s), w)) AS n FROM t GROUP BY g"),
             (NO_ALIAS, "SELECT g, SUM(id) AS n FROM t GROUP BY g"),
             (NO_ROWID, "SELECT g, SUM(id) AS n FROM t GROUP BY g"),
@@ -245,6 +249,81 @@ class TestUnprovableArgumentsStayRefused(IntegerProvabilityBase):
         for ddl, select in cases:
             with self.subTest(select=select, ddl=ddl[:60]):
                 self.assert_refused_as_float(ddl, select)
+
+
+class TestLexicalCteScope(IntegerProvabilityBase):
+    """A CTE name hides a table only where the CTE is visible: in the statement that declares it and below."""
+
+    SEED_REAL = "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 1e308, 'x'), (3, 'a', 2, 1e308, 'y')"
+
+    def assert_refused_or_exact(self, select: str) -> None:
+        """Refusing the view is right and so is an exact result; a registered view that diverges from the live
+        view (a REAL column read as an integer: its sum is order-dependent) is the bug. 1e308 + 1e308 - 1e308
+        is inf or 1e308 depending on the order the plan reads the rows (an index changes it)."""
+        conn = self.conn(PLAIN, seed=self.SEED_REAL)
+        try:
+            plan = _register(conn, select)
+        except DiagnosedRefusal as exc:
+            self.assertEqual(exc.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, select)
+            return
+        for statement in ("INSERT INTO t (id, g, v, w, s) VALUES (2, 'a', 3, -1e308, 'z')", "CREATE INDEX ix ON t (g, w DESC)"):
+            conn.execute(statement)
+            conn.commit()
+        self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select), select)
+
+    def test_cte_declared_in_a_nested_scope_does_not_hide_the_table_outside_it(self) -> None:
+        for select in (
+            "SELECT g, SUM(t.w) AS s FROM t WHERE EXISTS (WITH t AS (SELECT 1 AS w) SELECT 1 FROM t) GROUP BY g",
+            "SELECT g, SUM(w) AS s, (WITH t AS (SELECT 1 AS w) SELECT w FROM t) AS k FROM t GROUP BY g",
+            "SELECT g, SUM(w) AS s FROM t WHERE v IN (WITH t AS (SELECT 1 AS v) SELECT v FROM t) GROUP BY g",
+            "SELECT g, SUM(w) AS s FROM t JOIN (WITH t AS (SELECT 1 AS q) SELECT q FROM t) AS d ON d.q = t.v GROUP BY g",
+            # a sibling CTE of another name hides nothing
+            "WITH a AS (SELECT 1 AS w) SELECT g, SUM(t.w) AS s FROM t GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                self.assert_refused_as_float(PLAIN, select)
+
+    def test_a_cte_is_visible_to_every_cte_of_its_with_even_a_later_one(self) -> None:
+        # SQLite resolves `t` inside `a` to the later CTE: a column of it is the integer literal
+        self.assert_registers_and_equals_live_view(
+            PLAIN,
+            "WITH a AS (SELECT w FROM t), t AS (SELECT 1 AS w) SELECT SUM(a.w) AS n FROM a, main.t AS r",
+        )
+
+    def test_cte_visible_in_its_own_scope_still_resolves_to_the_cte(self) -> None:
+        # the CTE `t` (not the table) is read here: its column is an integer, so the sum registers and is exact
+        self.assert_registers_and_equals_live_view(
+            PLAIN,
+            "WITH c AS (SELECT g, LENGTH(s) AS x FROM t) SELECT g, SUM(x) AS n FROM c GROUP BY g",
+        )
+        self.assert_registers_and_equals_live_view(
+            PLAIN,
+            "SELECT g, SUM(c.x) AS n FROM (WITH c AS (SELECT g, LENGTH(s) AS x FROM t) SELECT g, x FROM c) AS c GROUP BY g",
+        )
+
+    def test_star_projecting_set_operation_body_does_not_hide_a_real_column(self) -> None:
+        # a set operation is not inlined: the classifier reads the body, whose `t.*` lists the REAL column `w`
+        # before the literal `1 AS w`, so the outer `w` is the REAL one
+        for select in (
+            "SELECT g, SUM(w) AS s FROM (SELECT t.*, 1 AS w FROM t UNION ALL SELECT t.*, 1 FROM t) GROUP BY g",
+            "WITH c AS (SELECT t.*, 1 AS w FROM t UNION ALL SELECT t.*, 1 FROM t) SELECT g, SUM(w) AS s FROM c GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                self.assert_refused_as_float(PLAIN, select)
+
+    @unittest.expectedFailure
+    def test_star_projecting_cte_or_derived_table_inlined_with_a_repeated_name(self) -> None:
+        """Known pre-existing divergence (master too, in the CTE / derived-table inlining, not the classifier):
+        the outer `w` is the REAL column of `t.*`, the inlined view reads the literal. Recorded, not fixed here."""
+        self.assert_refused_or_exact("WITH c AS (SELECT t.*, 1 AS w FROM t) SELECT g, SUM(w) AS s FROM c GROUP BY g")
+
+    @unittest.expectedFailure
+    def test_table_alias_shadowing_a_cte_name_is_read_as_the_table(self) -> None:
+        """Known pre-existing divergence (master too, not a classifier matter): the population reads the CTE
+        `c` where the live view reads the aliased table `t AS c`. Recorded, not fixed here."""
+        self.assert_refused_or_exact(
+            "WITH c AS (SELECT g, 1 AS w FROM t) SELECT c.g, SUM(c.w) AS s FROM t AS c GROUP BY c.g"
+        )
 
 
 class TestRefusalWording(IntegerProvabilityBase):
