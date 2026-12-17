@@ -3567,7 +3567,8 @@ def _extract_all_referenced_tables(
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
                 was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
-                _add_candidate(node.name, was_quoted=was_q, scope_ctes=scope_ctes)
+                # A schema-qualified name is never a CTE reference: `main.u` is the table even inside `WITH U AS (...)`.
+                _add_candidate(node.name, was_quoted=was_q, scope_ctes=frozenset() if node.args.get("db") else scope_ctes)
                 return
             for val in node.args.values():
                 if isinstance(val, sqlglot_exp.Expr):
@@ -4202,6 +4203,13 @@ def inline_plain_views(
                 subq = sqlglot_exp.Subquery(this=body, alias=sub_alias)
                 if isinstance(node_joins, list) and node_joins:
                     subq.set("joins", node_joins)
+                    node.replace(subq)
+                    return
+                # `JOIN (pv)`: the parentheses around a lone table name are redundant, and SQLite does not resolve
+                # the alias of a derived table nested in them (`JOIN ((SELECT ..) AS pv) ON pv.id = ..`).
+                wrapper = node.parent
+                if isinstance(wrapper, sqlglot_exp.Subquery) and wrapper.this is node and not wrapper.args.get("alias"):
+                    node = wrapper
                 node.replace(subq)
                 return
 

@@ -3578,8 +3578,14 @@ class PlannerMixin(MixinHost):
         v = self.view
         self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
         self._refuse_sqlite_double_quoted_strings()  # before the checks below read the word as a column
+        self._refuse_sqlite_unnamed_star_columns()
         if not v.referenced_tables:
-            raise ValueError(f"View '{self.logical_view_name}' does not reference any known base tables.")
+            raise UnsupportedMaterializedViewError(
+                f"View '{self.logical_view_name}' does not reference any known base tables: its FROM clause has no "
+                f"table, or only table-valued functions of constants or materialized views, so there is nothing to "
+                f"maintain. Remedy: keep it a plain VIEW, or read at least one base table (for example join the "
+                f"function to a table)."
+            )
         for t_name in v.referenced_tables:
             if t_name.lower() not in self._schemas_lower:
                 raise ValueError(
