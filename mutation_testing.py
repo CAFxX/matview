@@ -2859,6 +2859,13 @@ MUTANTS = (
         target_test="test_mysql_refusal_rules.SqlBigResultHint.test_the_hint_is_spliced_after_the_whole_select_keyword",
     ),
     Mutant(
+        name="mysql-values-function-reads-only-a-bare-identifier",
+        source_path="matview/sql_frontend.py",
+        original='sqlglot_exp.Anonymous(this="VALUES", expressions=[self._parse_column()])',
+        replacement='sqlglot_exp.Anonymous(this="VALUES", expressions=[self._parse_id_var()])',
+        target_test="test_generated_code_environment.TestMysqlValuesFunctionFullRefresh.test_the_call_reads_one_column_qualified_or_not",
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',
