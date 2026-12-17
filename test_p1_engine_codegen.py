@@ -752,6 +752,49 @@ class TestKeywordValueGroupKeys(unittest.TestCase):
                     self.assertEqual(quoted, [])
 
 
+class TestHavingOverStoredGroupKeys(unittest.TestCase):
+    """The reader view filters the store: a HAVING reference to a group key reads the store column that holds it."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, s VARCHAR(10));"
+
+    def test_the_reader_filter_names_only_columns_of_the_store(self) -> None:
+        for dialect, read in (("mysql:8.4", "mysql"), ("postgres:18", "postgres"), ("sqlite", "sqlite")):
+            for select in (
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING t.g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING t.g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING g > 1",
+                "SELECT COUNT(*) AS c, MAX(x) AS m FROM t GROUP BY g, s HAVING g > 1 AND s IS NOT NULL",
+                "SELECT g AS key_g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1 AND COUNT(*) > 2",
+                "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+            ):
+                with self.subTest(dialect=dialect, select=select), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    plan = generate_materialized_view(
+                        self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                    )
+                    store = {c.name.lower() for c in sqlglot.parse_one(plan.backing_table_ddl, read=read).find_all(exp.ColumnDef)}
+                    reader = sqlglot.parse_one(plan.reader_view_ddl, read=read)
+                    where = reader.find(exp.Where)
+                    self.assertIsNotNone(where)
+                    self.assertEqual(
+                        sorted({c.name.lower() for c in where.find_all(exp.Column)} - store), []
+                    )
+
+    def test_an_aggregate_named_like_a_key_column_is_not_a_key_reference(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                self._SCHEMA, "CREATE VIEW mv AS SELECT g AS k, COUNT(*) AS g FROM t GROUP BY g HAVING COUNT(*) > 1",
+                dialect="sqlite", ignore_limitations=True,
+            )
+        where = sqlglot.parse_one(plan.reader_view_ddl, read="sqlite").find(exp.Where)
+        assert where is not None
+        self.assertEqual([c.name for c in where.find_all(exp.Column)], ["g"])
+        self.assertNotIn("k", [c.name for c in where.find_all(exp.Column)])
+
+
 class TestNativeEngineCodegenExecution(unittest.TestCase):
     """Live PostgreSQL & MySQL/MariaDB native codegen verification when DSN env vars are set."""
 
