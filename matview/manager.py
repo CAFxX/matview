@@ -48,7 +48,7 @@ from .name_binding import mysql_creates_temporary_table, pg_pinned_search_path
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
     normalize_object_prefix,
-    pg_ascii_fold,
+    ascii_fold,
     Dialect,
     EngineSubdialect,
     EngineVersion,
@@ -3802,7 +3802,7 @@ class MaterializedViewManager:
         s = ident.strip()
         if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
             return s[1:-1].replace('""', '"')
-        return pg_ascii_fold(s)
+        return ascii_fold(s)
 
     @classmethod
     def _pg_parse_expected_functions(
