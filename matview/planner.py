@@ -4593,15 +4593,30 @@ class PlannerMixin(MixinHost):
             )
         return tuple(out)
 
+    _SQLITE_REGISTRATION_CALLS = {
+        "scalar": "create_function(name, narg, func, deterministic=True)",
+        "aggregate": "create_aggregate(name, narg, aggregate_class)",
+        "window": "create_window_function(name, num_params, aggregate_class)",
+    }
+
     def _sqlite_application_function_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """The note that every connection writing the source tables must define the functions the view calls
         that SQLite does not have built in (``raw_view.application_functions``): the maintenance triggers run
-        them inside the writer's statement."""
+        them inside the writer's statement. The remedy names the registration call of each kind present
+        (``PRAGMA function_list`` tells scalar, aggregate and window apart, but not an application function
+        from one a loaded extension provides, so the extension remedy is always given)."""
         functions = self.raw_view.application_functions
         if self.dialect != Dialect.SQLITE or not functions:
             return ()
-        names = ", ".join(functions)
+        names = sorted({name for name, _ in functions})
+        kinds = sorted({kind for _, kind in functions}, key=list(self._SQLITE_REGISTRATION_CALLS).index)
         tables = ", ".join(sorted(self.raw_view.referenced_tables))
+        registration = "; ".join(
+            f"{self._SQLITE_REGISTRATION_CALLS[kind]} for the {kind} function"
+            f"{'s' if sum(k == kind for _, k in functions) > 1 else ''} "
+            f"{', '.join(name for name, k in functions if k == kind)}"
+            for kind in kinds
+        )
         return (
             Diagnostic(
                 code=SQLITE_APPLICATION_FUNCTION,
@@ -4609,16 +4624,21 @@ class PlannerMixin(MixinHost):
                 view=self.logical_view_name,
                 strategy=self._DIAGNOSTIC_STRATEGY[strategy],
                 columns=(),
-                expressions=functions,
+                expressions=tuple(names),
                 message=(
-                    f"{NOTE_LEAD} define {names} on every connection that writes {tables}, with the definition of the "
-                    f"connection that registered the view. Why: the maintenance triggers call the function inside the "
-                    f"writer's own statement, so a connection without it fails every write with 'no such function', and "
-                    f"one with another definition stores other values than the live view returns. To change it: select a "
-                    f"column of the base table that the writer fills in, or register the function on every connection "
-                    f"before it writes (sqlite3: create_function(name, narg, func, deterministic=True))."
+                    f"{NOTE_LEAD} define {', '.join(names)} on every connection that writes {tables}, with the "
+                    f"definition of the connection that registered the view. Why: the maintenance triggers call the "
+                    f"function inside the writer's own statement, so a connection without it fails every write with "
+                    f"'no such function', and one with another definition stores other values than the live view "
+                    f"returns. To change it: select a column of the base table that the writer fills in, or register "
+                    f"the function on every connection before it writes (sqlite3: {registration}), or, for a function "
+                    f"that a loaded extension provides, load that extension on every writer connection."
                 ),
-                details={"functions": list(functions), "tables": sorted(self.raw_view.referenced_tables)},
+                details={
+                    "functions": names,
+                    "kinds": {name: sorted(k for n, k in functions if n == name) for name in names},
+                    "tables": sorted(self.raw_view.referenced_tables),
+                },
             ),
         )
 

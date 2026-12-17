@@ -466,6 +466,15 @@ class UnsafeReplacementError(RuntimeError):
     """
 
 
+class DriftAfterDdlError(RuntimeError):
+    """``apply_schema_ddl()`` applied (and committed) the DDL, but registered views are still drifted.
+
+    Unlike ``UnsafeReplacementError`` raised before the DDL runs, nothing here is undone: retrying the
+    DDL fails (the objects exist). The message names every view that is still drifted, why it was not
+    repaired, and the statement that does repair it.
+    """
+
+
 class BulkChangesConnectionError(RuntimeError):
     """``bulk_changes()`` could not restore its connection's state.
 
@@ -1264,12 +1273,20 @@ class MaterializedViewManager:
         automatically refreshes any registered materialized views whose underlying
         base table schema changed.
 
-        On MySQL/MariaDB the affected views cannot be replaced atomically (see
-        UnsafeReplacementError), so with ``auto_sync_views=True`` the DDL is
-        refused before any statement runs when it touches a base table of a
-        registered, complete view; the error names the views. Supported
-        recipe: ``drop_view()`` each named view, apply the DDL, then
-        ``register_view()`` them again.
+        Refused before anything runs (``UnsafeReplacementError``, nothing executed): on
+        MySQL/MariaDB, with ``auto_sync_views=True``, DDL that touches a base table of a
+        registered, complete view (such a view cannot be replaced atomically; the error
+        names the views). Supported recipe: ``drop_view()`` each named view, apply the
+        DDL, then ``register_view()`` them again.
+
+        Reported after the DDL ran (``DriftAfterDdlError``; the DDL is committed and is
+        not undone, so do not run it again): registered views that are still drifted
+        once the DDL is applied, including views the DDL did not touch. Every drifted
+        view whose definition is unchanged is repaired (``repair_view()``) and every one
+        is attempted, so a failing repair does not stop the others. The error names each
+        view that stays drifted and the statement that repairs it: a failed repair, a
+        view with an unfinished backfill (left as registered) and, on MySQL/MariaDB, a
+        complete view (``drop_view()`` then ``register_view()``).
         """
         statements = [
             stmt
@@ -1304,16 +1321,75 @@ class MaterializedViewManager:
                 )
             self._commit()
         if auto_sync_views:
-            catalog = self.get_catalog()
-            if not catalog:
-                return
+            self._synchronize_views_after_ddl()
+
+    def _synchronize_views_after_ddl(self) -> None:
+        """Bring every registered view up to the schema the (already committed) DDL left, then repair what
+        the DDL broke without changing a definition, or say precisely what remains.
+
+        ``sync_views`` leaves a view whose definition is unchanged but whose maintenance is broken (a table
+        dropped and recreated or swapped by renames: its triggers are gone or on the old table) reported;
+        each such view is repaired on its own, every one is attempted, and the ones that stay drifted are
+        reported together in one ``DriftAfterDdlError``. Not repaired, and reported: a view with an
+        unfinished backfill (it is left as the caller registered it, e.g. with ``populate=False``) and, on
+        MySQL/MariaDB, a complete view (its replacement cannot be atomic: ``UnsafeReplacementError``).
+        """
+        catalog = self.get_catalog()
+        if not catalog:
+            return
+        try:
             status = self.sync_views([entry["view_sql"] for entry in catalog.values()])
-            # sync_views leaves a view whose definition is unchanged but whose maintenance the DDL broke
-            # (a table dropped and recreated or swapped by renames: its triggers are gone or on the old
-            # table) as reported; repair rebuilds it.
-            for view_name, view_status in status.items():
-                if view_status not in self._SYNC_OUTCOMES:
-                    self.repair_view(view_name)
+        except UnsafeReplacementError as exc:
+            # MySQL/MariaDB: a view the DDL did not touch is drifted by an earlier out-of-band change.
+            raise DriftAfterDdlError(
+                f"The schema DDL was applied and committed, but a registered view could not be brought up to "
+                f"date: {exc} Do not run the DDL again."
+            ) from exc
+        # Close what sync_views left open: a failed repair is rolled back alone.
+        self._commit()
+        remaining: Dict[str, str] = {}
+        first_failure: Optional[Exception] = None
+        for view_name, view_status in status.items():
+            if view_status in self._SYNC_OUTCOMES:
+                continue
+            refusal = self._ddl_repair_refusal(catalog[view_name])
+            if refusal is not None:
+                remaining[view_name] = f"{view_status}; {refusal}"
+                continue
+            try:
+                self._lock_catalog_for_change()
+                self.repair_view(view_name)
+                self._commit()
+            except Exception as exc:  # every other view is still repaired; all are reported below
+                self._rollback()
+                first_failure = first_failure or exc
+                remaining[view_name] = (
+                    f"{view_status}; its repair failed ({type(exc).__name__}: {exc}); fix the cause, then "
+                    f"call repair_view({view_name!r})"
+                )
+        if remaining:
+            raise DriftAfterDdlError(
+                f"The schema DDL was applied and committed (do not run it again), but "
+                f"{len(remaining)} registered view(s) are still drifted, so writes to their source tables "
+                f"are not maintained exactly: "
+                + "; ".join(f"{name!r}: {why}" for name, why in remaining.items())
+                + "."
+            ) from first_failure
+
+    def _ddl_repair_refusal(self, entry: Dict[str, Any]) -> Optional[str]:
+        """Why ``apply_schema_ddl`` does not repair the drifted view ``entry`` (and what does), or None."""
+        name = entry["view_name"]
+        if self._is_backfill_incomplete(entry):
+            return (
+                f"its backfill is unfinished and is left as registered; run repair_view({name!r}) to "
+                f"populate and rebuild it"
+            )
+        if self.dialect == Dialect.MYSQL:
+            return (
+                f"MySQL/MariaDB cannot rebuild a complete view in place (UnsafeReplacementError); run "
+                f"drop_view({name!r}) and then register_view() with its definition"
+            )
+        return None
 
     def _views_affected_by_ddl(self, statements: Sequence[str]) -> List[str]:
         """Registered complete views a DDL script could force to be replaced.

@@ -470,7 +470,14 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   executing anything) DDL that touches a source table of a registered view;
   there, `drop_view()` each named view, apply the DDL, and register again. Any
   change to a referenced table currently counts, even to a column the view
-  does not use.
+  does not use. After the DDL has run (and is committed), a registered view
+  that is still drifted, one the DDL did not touch included, is repaired when
+  its definition is unchanged (every one is attempted); `DriftAfterDdlError`
+  then says the DDL was applied (do not run it again) and names each view that
+  stays drifted with its remedy: a failed repair (`repair_view()` after the
+  cause is fixed), a view with an unfinished backfill (left as registered:
+  `repair_view()`), and on MySQL/MariaDB a complete view (`drop_view()` then
+  `register_view()`).
 - `check_schema_drift()` (`--check-drift`) compares each registered view with
   the live schema: `ok`, `drifted`, `invalid`, `backfill_incomplete`, or
   `triggers_missing`, `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE

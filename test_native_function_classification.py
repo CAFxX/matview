@@ -472,6 +472,7 @@ class SqliteApplicationFunctionDeterminismTests(unittest.TestCase):
                     self.assertIn("every connection that writes", note.message)
                     self.assertEqual(list(note.details["functions"]), ["twice"])
                     self.assertEqual(note.expressions, ("twice",))
+                    self.assertEqual({k: list(v) for k, v in note.details["kinds"].items()}, {"twice": ["scalar"]})
                     recommended = plan.diagnostics.details["recommendations"]
                     self.assertIn(SQLITE_APPLICATION_FUNCTION, [r["code"] for r in recommended])
         finally:
@@ -495,6 +496,40 @@ class SqliteApplicationFunctionDeterminismTests(unittest.TestCase):
             self.assertEqual(len(self._notes(plan)), 1, plan.strategy_diagnostics)
         finally:
             conn.close()
+
+    def test_the_remedy_names_the_registration_call_of_each_kind_of_function(self) -> None:
+        class Total:
+            def __init__(self) -> None:
+                self.total = 0
+
+            def step(self, x: Any) -> None:
+                self.total += x or 0
+
+            def finalize(self) -> int:
+                return self.total
+
+        conn = self._conn()
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        conn.create_aggregate("myagg", 1, Total)
+        try:
+            manager = MaterializedViewManager(conn)
+            scalar = self._notes(self._registers(manager, "mv_s", "SELECT id, twice(v) AS d FROM t"))[0].message
+            aggregate = self._notes(self._registers(manager, "mv_a", "SELECT g, myagg(v) AS a FROM t GROUP BY g"))[0].message
+            both = self._notes(
+                self._registers(manager, "mv_b", "SELECT g, myagg(twice(v)) AS a FROM t GROUP BY g")
+            )[0]
+        finally:
+            conn.close()
+        self.assertIn("create_function(name, narg, func, deterministic=True) for the scalar function twice", scalar)
+        self.assertNotIn("create_aggregate", scalar)
+        self.assertIn("create_aggregate(name, narg, aggregate_class) for the aggregate function myagg", aggregate)
+        self.assertNotIn("create_function", aggregate)
+        self.assertEqual({k: list(v) for k, v in both.details["kinds"].items()}, {"myagg": ["aggregate"], "twice": ["scalar"]})
+        for message in (scalar, aggregate, both.message):
+            # The engine cannot tell an application function from a loaded extension's: both remedies are given.
+            self.assertIn("load that extension on every writer connection", message)
+        self.assertIn("for the scalar function twice", both.message)
+        self.assertIn("for the aggregate function myagg", both.message)
 
     def test_a_view_over_built_in_functions_only_announces_nothing(self) -> None:
         conn = self._conn()
