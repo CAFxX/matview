@@ -3680,6 +3680,13 @@ MUTANTS = (
         replacement='',
         target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_string_literal_is_refused_with_the_single_quoted_remedy",
     ),
+    Mutant(
+        name="drift-ignores-triggers-on-a-renamed-table",
+        source_path="matview/manager.py",
+        original="return trigger_drift.get(view_name) or self._trigger_relation_mismatch(plan)",
+        replacement="return trigger_drift.get(view_name)",
+        target_test="test_sqlite_schema_lifecycle.RepairAfterTableSwapTests.test_repair_view_moves_the_triggers_to_the_table_now_named_as_the_source",
+    ),
 )
 
 

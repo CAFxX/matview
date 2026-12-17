@@ -3057,6 +3057,17 @@ class MaterializedViewManager:
                 return "triggers_orphaned"
         return None
 
+    def _trigger_drift_of(
+        self, view_name: str, plan: MaterializedViewPlan, trigger_drift: Mapping[str, str]
+    ) -> Optional[str]:
+        """Why the maintenance triggers of the installed view ``view_name`` (``plan`` recompiled under
+        the current schemas) are not where and how they must be, or None. The one definition of trigger
+        drift that ``check_schema_drift``, ``sync_views`` and ``repair_view`` share: ``trigger_drift`` (from
+        ``_views_trigger_drift``: a recorded trigger or function is absent or altered) first, then a trigger
+        carried by a table the engine does not report as a dependency of the view (a renamed table keeps
+        its triggers under their names)."""
+        return trigger_drift.get(view_name) or self._trigger_relation_mismatch(plan)
+
     def _check_trigger_relations(self, plan: MaterializedViewPlan) -> None:
         """Postcondition of installing ``plan``: its maintenance triggers are
         on exactly the tables the engine reports the view depends on. A
@@ -3702,15 +3713,6 @@ class MaterializedViewManager:
         Dialect.POSTGRES: "SELECT tgname FROM pg_catalog.pg_trigger WHERE NOT tgisinternal",
         Dialect.MYSQL: "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE()",
     }
-
-    def _views_missing_triggers(
-        self,
-        catalog: Dict[str, Dict[str, Any]],
-        extra_ddls_by_view: Optional[Mapping[str, Sequence[str]]] = None,
-    ) -> Set[str]:
-        """Registered views whose maintenance triggers or functions are not
-        exactly where and how they must be (see ``_views_trigger_drift``)."""
-        return set(self._views_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view))
 
     def _pg_subscription_targets(self, tables: Iterable[str]) -> List[str]:
         """The given source tables that are logical-replication subscription
@@ -4687,11 +4689,8 @@ class MaterializedViewManager:
                 sig = self._compute_signature(plan, schemas)
                 if sig != entry["signature_hash"]:
                     report[v_name] = "drifted"
-                elif v_name in trigger_drift:
-                    report[v_name] = trigger_drift[v_name]
-                elif (relation_drift := self._trigger_relation_mismatch(plan)) is not None:
-                    # The installed triggers are not on the engine's dependencies.
-                    report[v_name] = relation_drift
+                elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:
+                    report[v_name] = drift
                 elif self._is_backfill_incomplete(entry):
                     report[v_name] = "backfill_incomplete"
                 else:
@@ -4798,9 +4797,11 @@ class MaterializedViewManager:
             drift_catalog = (
                 {target_name: entry} if self.dialect == Dialect.POSTGRES else catalog
             )
-            has_trigger_drift = target_name in self._views_missing_triggers(
-                drift_catalog, extra_ddls_by_view=extra_ddls
-            )
+            has_trigger_drift = self._trigger_drift_of(
+                target_name,
+                plan,
+                self._views_trigger_drift(drift_catalog, extra_ddls_by_view=extra_ddls),
+            ) is not None
             if rebuild_on_schema_drift and (sig != entry["signature_hash"] or has_trigger_drift):
                 # Rebuilt under exactly the acceptance stored with the view
                 # (never a blanket override of per-code limitations).
