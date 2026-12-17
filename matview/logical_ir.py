@@ -314,6 +314,10 @@ class ViewSpec:
     # matview.native_functions.sqlite_nondeterministic_calls): the planner refuses the view
     # (NONDETERMINISTIC_EXPR), since the live view runs such a call again at every read.
     nondeterministic_calls: Tuple[Tuple[str, str], ...] = ()
+    # Lower-case names of the functions the view calls that SQLite does not have built in (registered by the
+    # connection: application functions, loaded extensions; matview.native_functions.sqlite_application_functions).
+    # The maintenance triggers call them in every writer's statement.
+    application_functions: Tuple[str, ...] = ()
     # The engine's dependencies (matview.binding), set at registration on a
     # live connection, empty offline: (schema, name, kind) of every base
     # table a write to which can change the view, PostgreSQL partitions
@@ -342,7 +346,8 @@ class ViewSpec:
             "joins", "referenced_tables", "select_items", "group_by_cols",
             "user_indexes", "additional_views", "referenced_plain_views",
             "native_aggregates", "native_scalar_types", "native_result_types",
-            "unclassified_functions", "catalog_set_returning", "nondeterministic_calls", "engine_tables",
+            "unclassified_functions", "catalog_set_returning", "nondeterministic_calls", "application_functions",
+            "engine_tables",
             "engine_read_columns", "code_search_path",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))

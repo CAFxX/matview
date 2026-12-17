@@ -70,6 +70,8 @@ FLOAT_RELAXED_MAINTENANCE = "FLOAT_RELAXED_MAINTENANCE"
 # SQLite reads a column outside every aggregate and GROUP BY key of a grouped SELECT from an arbitrary row of the group.
 SQLITE_UNGROUPED_COLUMN_REFUSED = "SQLITE_UNGROUPED_COLUMN_REFUSED"
 SQLITE_STRICT_RECOMMENDED = "SQLITE_STRICT_RECOMMENDED"
+# SQLite: the view calls a function that is not built in; every connection that writes its source tables must define it.
+SQLITE_APPLICATION_FUNCTION = "SQLITE_APPLICATION_FUNCTION"
 MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT = "MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT"
 
 

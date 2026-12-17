@@ -2940,7 +2940,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-determinism-generate-materialized-view-unchecked",
         source_path="matview/manager.py",
-        original='        view_spec = with_sqlite_nondeterministic_calls(schema_sql_or_dict, view_spec)\n',
+        original='        view_spec = with_sqlite_function_classes(schema_sql_or_dict, view_spec)\n',
         replacement='        pass\n',
         target_test=(
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_generate_materialized_view_with_a_connection_refuses_too"
@@ -2958,8 +2958,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-nondeterministic-calls-not-recorded",
         source_path="matview/native_functions.py",
-        original='    return replace(spec, nondeterministic_calls=found) if found else spec',
-        replacement='    return spec',
+        original='    if not (nondeterministic or application):\n        return spec\n',
+        replacement='    return spec\n',
         target_test=(
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests."
             "test_a_function_not_registered_deterministic_is_refused_in_every_position"
@@ -3714,6 +3714,27 @@ MUTANTS = (
         original="(v.original_select_sql or v.raw_select_sql) if self.dialect == Dialect.SQLITE else v.original_select_sql",
         replacement="v.original_select_sql",
         target_test="test_sqlite_schema_lifecycle.SelectStarFollowsAddColumnTests.test_repair_view_expands_the_star_again",
+    ),
+    Mutant(
+        name="sqlite-application-function-note-not-emitted",
+        source_path="matview/planner.py",
+        original="if self.dialect != Dialect.SQLITE or not functions:",
+        replacement="if True:",
+        target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_every_writer_connection_must_define_the_application_functions_a_view_calls",
+    ),
+    Mutant(
+        name="sqlite-built-in-function-announced-as-application-function",
+        source_path="matview/native_functions.py",
+        original="if any(int(r[1]) == 0 for r in resolved)",
+        replacement="if any(True for r in resolved)",
+        target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_view_over_built_in_functions_only_announces_nothing",
+    ),
+    Mutant(
+        name="sqlite-application-functions-lost-on-the-spec-copy",
+        source_path="matview/manager.py",
+        original="            application_functions=view_sql_or_spec.application_functions,\n",
+        replacement="",
+        target_test="test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_a_classified_spec_compiled_offline_with_indexes_keeps_its_application_functions",
     ),
 )
 
