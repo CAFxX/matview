@@ -26,6 +26,17 @@ PLAIN = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TE
 STRICT = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT) STRICT"
 NO_ALIAS = "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT)"
 NO_ROWID = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT) WITHOUT ROWID"
+SEED_INT = (
+    "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 2, 'xx'), (2, 'a', 2, 3, 'yyy'), (3, 'b', NULL, NULL, NULL),"
+    " (4, 'b', 5, 7, ''), (5, 'c', 9007199254740993, 9, 'zzzz')"
+)
+MUTATIONS_INT = (
+    "INSERT INTO t (id, g, v, w, s) VALUES (6, 'a', 7, 4, 'q'), (7, 'd', NULL, NULL, 'r')",
+    "UPDATE t SET v = NULL, s = 'longer text' WHERE id = 2",
+    "UPDATE t SET g = 'b', v = 4, w = 1 WHERE id = 1",
+    "DELETE FROM t WHERE id = 6",
+    "DELETE FROM t WHERE g = 'c'",
+)
 SEED = (
     "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 0.5, 'xx'), (2, 'a', 2, 1.5, 'yyy'), (3, 'b', NULL, NULL, NULL),"
     " (4, 'b', 5, 2.25, ''), (5, 'c', 9007199254740993, 1e16, 'zzzz')"
@@ -164,6 +175,52 @@ class TestGeneratedColumns(IntegerProvabilityBase):
                     self.assert_refused_as_float(
                         GENERATED_DDL.format(strict=strict), f"SELECT g, SUM({column}) AS a FROM t GROUP BY g"
                     )
+
+REMEDY_SELECTS = [
+    "SELECT g, SUM(v) AS n FROM t GROUP BY g",
+    "SELECT g, SUM(w) AS n, AVG(v) AS a FROM t GROUP BY g",
+    "SELECT SUM(DISTINCT v) AS n FROM t",
+    "SELECT g, SUM(v) OVER (PARTITION BY g) AS n FROM t",
+    "SELECT g, TOTAL(w) AS n FROM t GROUP BY g",
+    "SELECT g, SUM(v + 1) AS n FROM t GROUP BY g",
+    "SELECT g, SUM(v) FILTER (WHERE w > 1) AS n FROM t GROUP BY g",
+    "SELECT g, SUM(v) AS n, SUM(w) AS m FROM t GROUP BY g",
+    "SELECT g, SUM(v) AS n, SUM(v + 1) AS m FROM t GROUP BY g",
+    "SELECT SUM(a) AS n FROM (SELECT g, SUM(v) AS a FROM t GROUP BY g)",
+    "WITH x AS (SELECT g, v FROM t) SELECT g, AVG(v) AS a FROM x GROUP BY g",
+]
+
+
+class TestPrintedRemediesRegister(IntegerProvabilityBase):
+    """Every remedy a SQLite float refusal prints is itself accepted, and they are ordered by fidelity."""
+
+    def test_every_printed_remedy_registers_and_equals_the_live_view(self) -> None:
+        for select in REMEDY_SELECTS:
+            refusal = _refusal(self.conn(PLAIN), select)
+            assert refusal is not None, select
+            kinds = [r["kind"] for r in refusal.diagnostic.remedies]
+            for remedy in refusal.diagnostic.remedies:
+                with self.subTest(select=select, kind=remedy["kind"], replacement=remedy.get("replacement")):
+                    if remedy["kind"] == "accept_limitation":
+                        try:
+                            _register(self.conn(PLAIN), select, accept_limitations=[remedy["code"]])
+                        except ValueError as exc:
+                            self.fail(f"printed remedy refused in turn: {remedy['code']}: {exc}")
+                    elif remedy["kind"] == "rewrite":
+                        self.assertIn("view_sql", remedy, "a rewrite of one call of several must say what remains")
+                        self.assert_registers_and_equals_live_view(PLAIN, remedy["view_sql"])
+                    elif STRICT_OK:
+                        self.assertEqual(remedy["kind"], "schema_change")
+                        # the remedy declares every offending column INTEGER: the data must fit
+                        self.assert_registers_and_equals_live_view(
+                            STRICT.replace("w REAL", "w INTEGER"), select, MUTATIONS_INT, SEED_INT
+                        )
+            # schema change (view unchanged), then definition rewrites, then the opt-ins that relax the guarantee
+            rank = {"schema_change": 0, "rewrite": 1, "accept_limitation": 2}
+            self.assertEqual(kinds, sorted(kinds, key=rank.__getitem__), select)
+            if "schema_change" in kinds:
+                self.assertEqual(kinds[0], "schema_change", select)
+
 
 class TestUnprovableArgumentsStayRefused(IntegerProvabilityBase):
     def test_unprovable_arguments_are_still_refused_as_float(self) -> None:
