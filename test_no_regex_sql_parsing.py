@@ -421,7 +421,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/maintenance/single.py', 'Tier1SingleMixin._compile_tier1_algebraic', 'str'): (1, SQL, ''),
     ('matview/maintenance/single.py', 'Tier1SingleMixin._pg_numeric_scale_is_fixed.fixed', 're'): (3, SQL, ''),
     # matview/maintenance/tier2.py
-    ('matview/maintenance/tier2.py', 'Tier2Mixin._tier2_ident_expr', 're'): (1, SQL, ''),
     ('matview/maintenance/tier2.py', 'Tier2Mixin._tier2_typed_null_node', 're'): (1, SQL, ''),
     # matview/maintenance/tier3.py
     ('matview/maintenance/tier3.py', 'Tier3Mixin._compile_tier3_atomic_sync', 'str'): (1, SQL, ''),
