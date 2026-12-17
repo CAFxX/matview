@@ -1817,10 +1817,8 @@ class DialectBaseMixin(MixinHost):
         tok_sel = _find_top_level_token(sql, (SQLGlotTokenType.SELECT,), dialect=self.dialect)
         if tok_sel is None:
             return sql
-        tail = sql[tok_sel.end:]
-        if re.match(r"^\s*SQL_BIG_RESULT\b", tail, flags=re.IGNORECASE):
-            return sql
-        return f"{sql[:tok_sel.end]} SQL_BIG_RESULT{tail}"
+        after_select = tok_sel.end + 1  # a token's ``end`` is its last character
+        return f"{sql[:after_select]} SQL_BIG_RESULT{sql[after_select:]}"
 
     def _mysql_apply_locking_read(self, sql: str) -> str:
         """Append ``LOCK IN SHARE MODE`` to every table-reading ``SELECT`` scope

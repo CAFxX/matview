@@ -127,5 +127,49 @@ class GeneratedCode(unittest.TestCase):
             self.assertIn("ENGINE=InnoDB", ddl)
 
 
+class SqlBigResultHint(unittest.TestCase):
+    """``SELECT SQL_BIG_RESULT`` (the sort-based GROUP BY that avoids MySQL's broken TempTable path for MIN/MAX over
+    a TIMESTAMP) is spliced into the view's own text: it must land right after the ``SELECT`` keyword."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, ts TIMESTAMP NULL);"
+
+    @staticmethod
+    def _statements(select: str):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                SqlBigResultHint._SCHEMA, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", ignore_limitations=True
+            )
+        for field, value in vars(plan).items():
+            for item in value if isinstance(value, (list, tuple)) else [value]:
+                if isinstance(item, str):
+                    yield field, item
+
+    def _assert_hint_follows_select(self, select: str) -> int:
+        from sqlglot import TokenType, tokenize
+
+        hints = 0
+        for field, sql in self._statements(select):
+            tokens = tokenize(sql, read="mysql")
+            for before, token in zip(tokens, tokens[1:]):
+                if token.text.upper() == "SQL_BIG_RESULT":
+                    hints += 1
+                    self.assertEqual(before.token_type, TokenType.SELECT, (field, sql))
+                    self.assertEqual(before.text.upper(), "SELECT", (field, sql))
+        return hints
+
+    def test_the_hint_is_spliced_after_the_whole_select_keyword(self) -> None:
+        # The table has a TIMESTAMP column, so every MIN/MAX under GROUP BY of a query-synced view is hinted.
+        for select in (
+            "SELECT g, ANY_VALUE(x) AS a, MIN(id) AS m FROM t GROUP BY g, id",
+            "SELECT g, MAX(x) AS m, MAX(ts) AS mt FROM t GROUP BY g",
+            "select g, any_value(x) as a, min(id) as m from t group by g, id",
+            "SELECT g, MIN(x) AS m, ROW_NUMBER() OVER (ORDER BY g) AS r FROM t GROUP BY g",
+            "SELECT g, MIN(x) AS m FROM t GROUP BY g ORDER BY m LIMIT 3",
+        ):
+            with self.subTest(select=select):
+                self.assertGreater(self._assert_hint_follows_select(select), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
