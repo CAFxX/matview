@@ -243,5 +243,54 @@ class NonAsciiCaseTests(unittest.TestCase):
                 assert_exact_through_dml(self, renamed, rows, select, dml)
 
 
+STATE_SCHEMA = (
+    "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER) STRICT;"
+    "CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER) STRICT;"
+)
+# (view, the source it reads that no write to a table reports)
+STATE_READERS = [
+    ("SELECT u.id, p.page_count FROM u, pragma_page_count() p", "pragma_page_count"),
+    ("SELECT u.id, p.name FROM u, pragma_table_info('w') p", "pragma_table_info"),
+    ("SELECT u.id FROM u WHERE u.v IN (SELECT cid FROM pragma_table_info('w'))", "pragma_table_info"),
+    ("SELECT u.id, (SELECT COUNT(*) FROM sqlite_master) AS n FROM u", "sqlite_master"),
+    ("SELECT u.id, (SELECT COUNT(*) FROM sqlite_schema) AS n FROM u", "sqlite_schema"),
+]
+
+
+class StateReadingSourceTests(unittest.TestCase):
+    """The page count and the catalog change with writes to other tables or with DDL, and no trigger sees
+    them: a view over them goes stale (the view read 31 pages where the live view read 7), so it is refused."""
+
+    def test_pragma_table_functions_and_the_catalog_are_refused_with_a_remedy(self) -> None:
+        for select, source in STATE_READERS:
+            with self.subTest(select=select):
+                conn = _connect(STATE_SCHEMA, ["INSERT INTO u VALUES (1, 1)"])
+                try:
+                    with self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                        _install(conn, STATE_SCHEMA, select)
+                    self.assertIn(source, str(caught.exception))
+                    self.assertIn("Remedy", str(caught.exception))
+                    leftovers = [
+                        name for (name,) in conn.execute("SELECT name FROM sqlite_schema WHERE name LIKE '%matview%' OR name = 'v'")
+                        if "matview_catalog" not in name
+                    ]
+                    self.assertEqual(leftovers, [], "the refusal left objects behind")
+                finally:
+                    conn.close()
+
+    def test_the_view_without_the_state_reader_registers_and_matches_the_live_view(self) -> None:
+        assert_exact_through_dml(
+            self, STATE_SCHEMA, ["INSERT INTO u VALUES (1, 1)"], "SELECT u.id, u.v FROM u",
+            ["INSERT INTO w VALUES (1, 1)", "UPDATE u SET v = 2", "INSERT INTO u VALUES (2, 3)"],
+        )
+
+    def test_a_table_named_like_a_pragma_function_is_an_ordinary_source(self) -> None:
+        schema = "CREATE TABLE pragma_notes (id INTEGER PRIMARY KEY, v INTEGER) STRICT;"
+        assert_exact_through_dml(
+            self, schema, ["INSERT INTO pragma_notes VALUES (1, 1)"], "SELECT id, v FROM pragma_notes",
+            ["INSERT INTO pragma_notes VALUES (2, 2)", "UPDATE pragma_notes SET v = 3", "DELETE FROM pragma_notes WHERE id = 1"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3603,6 +3603,27 @@ MUTANTS = (
         replacement="True",
         target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_not_naming_the_twins_registers_and_matches_the_live_view",
     ),
+    Mutant(
+        name="sqlite-pragma-table-function-read-not-refused",
+        source_path="matview/binding/_sqlite.py",
+        original='    return table.lower().startswith(("pragma_", "sqlite_"))',
+        replacement='    return table.lower().startswith(("sqlite_",))',
+        target_test="test_sqlite_name_resolution.StateReadingSourceTests.test_pragma_table_functions_and_the_catalog_are_refused_with_a_remedy",
+    ),
+    Mutant(
+        name="sqlite-catalog-table-read-not-refused",
+        source_path="matview/binding/_sqlite.py",
+        original='    return table.lower().startswith(("pragma_", "sqlite_"))',
+        replacement='    return table.lower().startswith(("pragma_",))',
+        target_test="test_sqlite_name_resolution.StateReadingSourceTests.test_pragma_table_functions_and_the_catalog_are_refused_with_a_remedy",
+    ),
+    Mutant(
+        name="sqlite-real-table-named-like-a-pragma-function-refused",
+        source_path="matview/binding/_sqlite.py",
+        original="if t is not None and str(t).lower() not in kinds and _reads_database_state(str(t))",
+        replacement="if t is not None and _reads_database_state(str(t))",
+        target_test="test_sqlite_name_resolution.StateReadingSourceTests.test_a_table_named_like_a_pragma_function_is_an_ordinary_source",
+    ),
 )
 
 

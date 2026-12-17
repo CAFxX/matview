@@ -633,7 +633,7 @@ class EngineDependencyTests(unittest.TestCase):
                         s.register()
                     message = str(raised.exception)
                     self.assertIn("FOR SYSTEM_TIME", message)
-                    self.assertIn("Remedy: read the table's current rows", message)
+                    self.assertIn("Remedy: read the current rows of tables and views only", message)
                     s.commit()
                     # Nothing of the refused registration is left behind.
                     self.assertEqual(_rows(s.conn, "SHOW TABLES LIKE 'm3_mv%'"), [])
