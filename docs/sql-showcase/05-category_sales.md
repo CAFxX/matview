@@ -242,8 +242,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -407,8 +421,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -601,8 +629,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -770,8 +812,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -969,7 +1025,20 @@ BEGIN
                 WHEN 0
                 THEN (
                     CASE
-                        WHEN TOTAL(ABS(1.0 * (s.quantity))) >= 4611686018427387904.0
+                        WHEN (
+                            TOTAL(
+                                CASE
+                                    WHEN (s.quantity) > 0 THEN 1.0 * (s.quantity)
+                                    ELSE 0.0
+                                END
+                            ) >= 4611686018427387904.0
+                            OR TOTAL(
+                                CASE
+                                    WHEN (s.quantity) < 0 THEN -1.0 * (s.quantity)
+                                    ELSE 0.0
+                                END
+                            ) >= 4611686018427387904.0
+                        )
                         THEN SUM(s.quantity)
                         ELSE (
                             (
@@ -1007,8 +1076,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -1172,8 +1255,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -1323,7 +1420,20 @@ BEGIN
                     WHEN 0
                     THEN (
                         CASE
-                            WHEN TOTAL(ABS(1.0 * (s.quantity))) >= 4611686018427387904.0
+                            WHEN (
+                                TOTAL(
+                                    CASE
+                                        WHEN (s.quantity) > 0 THEN 1.0 * (s.quantity)
+                                        ELSE 0.0
+                                    END
+                                ) >= 4611686018427387904.0
+                                OR TOTAL(
+                                    CASE
+                                        WHEN (s.quantity) < 0 THEN -1.0 * (s.quantity)
+                                        ELSE 0.0
+                                    END
+                                ) >= 4611686018427387904.0
+                            )
                             THEN SUM(s.quantity)
                             ELSE (
                                 (
@@ -1393,8 +1503,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -1544,7 +1668,20 @@ BEGIN
                     WHEN 0
                     THEN (
                         CASE
-                            WHEN TOTAL(ABS(1.0 * (s.quantity))) >= 4611686018427387904.0
+                            WHEN (
+                                TOTAL(
+                                    CASE
+                                        WHEN (s.quantity) > 0 THEN 1.0 * (s.quantity)
+                                        ELSE 0.0
+                                    END
+                                ) >= 4611686018427387904.0
+                                OR TOTAL(
+                                    CASE
+                                        WHEN (s.quantity) < 0 THEN -1.0 * (s.quantity)
+                                        ELSE 0.0
+                                    END
+                                ) >= 4611686018427387904.0
+                            )
                             THEN SUM(s.quantity)
                             ELSE (
                                 (
@@ -1582,7 +1719,20 @@ BEGIN
                 WHEN 0
                 THEN (
                     CASE
-                        WHEN TOTAL(ABS(1.0 * (s.quantity))) >= 4611686018427387904.0
+                        WHEN (
+                            TOTAL(
+                                CASE
+                                    WHEN (s.quantity) > 0 THEN 1.0 * (s.quantity)
+                                    ELSE 0.0
+                                END
+                            ) >= 4611686018427387904.0
+                            OR TOTAL(
+                                CASE
+                                    WHEN (s.quantity) < 0 THEN -1.0 * (s.quantity)
+                                    ELSE 0.0
+                                END
+                            ) >= 4611686018427387904.0
+                        )
                         THEN SUM(s.quantity)
                         ELSE (
                             (
@@ -1620,8 +1770,22 @@ BEGIN
                                 WHEN 0
                                 THEN (
                                     CASE
-                                        WHEN TOTAL(ABS(1.0 * (__mv_j_0.quantity)))
-                                                >= 4611686018427387904.0
+                                        WHEN (
+                                            TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) > 0
+                                                    THEN 1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                            OR TOTAL(
+                                                CASE
+                                                    WHEN (__mv_j_0.quantity) < 0
+                                                    THEN -1.0 * (__mv_j_0.quantity)
+                                                    ELSE 0.0
+                                                END
+                                            ) >= 4611686018427387904.0
+                                        )
                                         THEN X'01'
                                         ELSE (
                                             (
@@ -1809,7 +1973,20 @@ SELECT
             WHEN 0
             THEN (
                 CASE
-                    WHEN TOTAL(ABS(1.0 * (s.quantity))) >= 4611686018427387904.0
+                    WHEN (
+                        TOTAL(
+                            CASE
+                                WHEN (s.quantity) > 0 THEN 1.0 * (s.quantity)
+                                ELSE 0.0
+                            END
+                        ) >= 4611686018427387904.0
+                        OR TOTAL(
+                            CASE
+                                WHEN (s.quantity) < 0 THEN -1.0 * (s.quantity)
+                                ELSE 0.0
+                            END
+                        ) >= 4611686018427387904.0
+                    )
                     THEN SUM(s.quantity)
                     ELSE (
                         (
@@ -1862,8 +2039,22 @@ WITH
                         WHEN 0
                         THEN (
                             CASE
-                                WHEN TOTAL(ABS(1.0 * (s.quantity)))
-                                        >= 4611686018427387904.0
+                                WHEN (
+                                    TOTAL(
+                                        CASE
+                                            WHEN (s.quantity) > 0
+                                            THEN 1.0 * (s.quantity)
+                                            ELSE 0.0
+                                        END
+                                    ) >= 4611686018427387904.0
+                                    OR TOTAL(
+                                        CASE
+                                            WHEN (s.quantity) < 0
+                                            THEN -1.0 * (s.quantity)
+                                            ELSE 0.0
+                                        END
+                                    ) >= 4611686018427387904.0
+                                )
                                 THEN SUM(s.quantity)
                                 ELSE (
                                     (

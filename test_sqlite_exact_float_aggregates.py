@@ -24,6 +24,7 @@ it always tested) and still compares exactly against the live view.
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import random
@@ -93,6 +94,12 @@ class ExactAssertions(unittest.TestCase):
             _same_rows(mv, live),
             f"{context}\n  MV   {sorted(mv, key=repr)}\n  LIVE {sorted(live, key=repr)}",
         )
+
+    def assertSameOutcome(self, conn: Any, name: str, view: str, context: str = "") -> Tuple[str, Any]:
+        mv = _outcome(conn, f"SELECT * FROM {name}")
+        live = _outcome(conn, view)
+        self.assertTrue(_same_outcome(mv, live), f"{context}\n  MV   {mv}\n  LIVE {live}")
+        return live
 
 
 class TestFuzzRegression(ExactAssertions):
@@ -297,7 +304,7 @@ class TestRandomizedDifferential(ExactAssertions):
     base table accepts every statement); a materialized view must raise
     "integer overflow" on read exactly when its original view does, and
     otherwise return the same rows (see TestIntegerOverflow). Only y takes
-    int64 extremes: SUM(DISTINCT x) still rejects an overflowing write."""
+    int64 extremes; TestScanOrderIndexDifferential covers them in x."""
 
     SEEDS = range(int(os.environ.get("MATVIEW_EXACT_FLOAT_SEEDS", "40")))
 
@@ -448,12 +455,6 @@ class TestIntegerOverflow(ExactAssertions):
     is rejected, and reading it raises exactly when reading the original view
     raises (otherwise it returns the same values). Every check compares the
     materialized reader with the original view on the same database state."""
-
-    def assertSameOutcome(self, conn: Any, name: str, view: str, context: str = "") -> Tuple[str, Any]:
-        mv = _outcome(conn, f"SELECT * FROM {name}")
-        live = _outcome(conn, view)
-        self.assertTrue(_same_outcome(mv, live), f"{context}\n  MV   {mv}\n  LIVE {live}")
-        return live
 
     def test_write_that_overflows_native_sum_succeeds_and_the_read_raises(self) -> None:
         # Formerly the write was rejected; the base table accepts it, so the
@@ -1039,6 +1040,186 @@ class TestIntegerOverflow(ExactAssertions):
 
 TWO53 = 2**53
 
+
+class TestScanOrderIndexDifferential(ExactAssertions):
+    """Randomized differential for the scan order of SQLite integer SUM.
+
+    Native SUM raises "integer overflow" when a prefix of its scan order
+    overflows int64, and the scan order depends on the plan: the table's rowid
+    order, or the order of an index the planner picks for the view (ASC, DESC,
+    covering). The materialized view must raise on read exactly when the
+    original view does and otherwise return the same value and storage class,
+    after every INSERT, UPDATE and DELETE, whatever indexes exist. The oracle
+    is the original view on the same database state.
+
+    Grammar: one table t(id, g, x, y), STRICT INTEGER (default settings) or
+    untyped columns where x also holds REAL and NULL (opt-in); zero to two
+    indexes drawn from 13 key shapes (ASC/DESC, covering, with and without the
+    group key, with the unreferenced column y between the keys); three view
+    shapes (grouped, grouped with COUNT, ungrouped); x from int64 extremes,
+    +-2**62, +-2**61 and small integers; statements: single-row INSERT with a
+    shuffled id, UPDATE of x, g, y or id, DELETE, and multi-row
+    INSERT .. SELECT .. ORDER BY. Not covered: UNION ALL/join sources,
+    expression arguments, ANALYZE (see test_analyzed_table_...) and CREATE
+    INDEX after registration (the plan then changes under a stored value).
+    Seeds: MATVIEW_SCAN_ORDER_SEEDS (default 40)."""
+
+    SEEDS = range(int(os.environ.get("MATVIEW_SCAN_ORDER_SEEDS", "40")))
+    INDEXES = (
+        "x", "x DESC", "g", "g, x", "g, x DESC", "g DESC, x", "x, g", "x DESC, g", "g DESC, x DESC",
+        "g, y, x", "y, g, x", "y DESC, x", "g, y DESC, x DESC",
+    )
+    VIEWS = (
+        "SELECT g, SUM(x) AS s FROM t GROUP BY g",
+        "SELECT g, SUM(x) AS s, COUNT(*) AS n FROM t GROUP BY g",
+        "SELECT SUM(x) AS s FROM t",
+    )
+    INT_POOL = (2**63 - 1, -(2**63), 2**62, -(2**62), 2**62 - 1, 2**61, -(2**61), 1, -1, 0, 7, -7)
+    STRICT_SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER, y INTEGER) STRICT;"
+    # Untyped x: any storage class is allowed; REAL and NULL join the mix.
+    UNTYPED_SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x, y);"
+
+    @classmethod
+    def scenario(cls, seed: int) -> dict[str, Any]:
+        """The seed's schema kind, indexes, initial rows and statements, as plain
+        data (the generator never reads the database)."""
+        rng = random.Random(seed)
+        strict = rng.random() < 0.6
+
+        def value() -> Any:
+            if not strict and rng.random() < 0.15:
+                return rng.choice((None, 0.5, -0.5, 1e300, 2.0**62))
+            return rng.choice(cls.INT_POOL)
+
+        used: set[int] = set()
+
+        def new_id() -> Optional[int]:
+            free = [n for n in range(1, 25) if n not in used]
+            if not free:
+                return None
+            used.add(i := rng.choice(free))
+            return i
+
+        indexes = rng.sample(cls.INDEXES, rng.randint(0, 2))
+        initial = [(i, rng.randint(1, 2), value(), rng.randint(0, 3)) for i in map(lambda _: new_id(), range(rng.randint(0, 5))) if i]
+        statements: List[Tuple[str, Tuple[Any, ...]]] = []
+        for _ in range(30):
+            k = rng.random()
+            if k < 0.40 or not used:
+                if (i := new_id()) is not None:
+                    statements.append(("INSERT INTO t VALUES (?, ?, ?, ?)", (i, rng.randint(1, 2), value(), rng.randint(0, 3))))
+            elif k < 0.60:
+                statements.append(("UPDATE t SET x = ? WHERE id = ?", (value(), rng.choice(sorted(used)))))
+            elif k < 0.66:
+                statements.append(("UPDATE t SET g = ? WHERE id = ?", (rng.randint(1, 2), rng.choice(sorted(used)))))
+            elif k < 0.72:
+                # An unreferenced indexed column reorders a covering-index scan.
+                statements.append(("UPDATE t SET y = ? WHERE id = ?", (rng.randint(0, 3), rng.choice(sorted(used)))))
+            elif k < 0.76 and (moved := new_id()) is not None:
+                # A rowid change reorders the table scan without touching x.
+                old_id = rng.choice(sorted(used - {moved}) or [moved])
+                used.discard(old_id)
+                statements.append(("UPDATE t SET id = ? WHERE id = ?", (moved, old_id)))
+            elif k < 0.90:
+                used.discard(victim := rng.choice(sorted(used)))
+                statements.append(("DELETE FROM t WHERE id = ?", (victim,)))
+            else:
+                fresh = [i for i in (new_id() for _ in range(rng.randint(1, 3))) if i is not None]
+                if fresh:
+                    # Rows reach the triggers in descending id order.
+                    values = ", ".join("(?, ?, ?, ?)" for _ in fresh)
+                    statements.append((
+                        f"WITH incoming(id, g, x, y) AS (VALUES {values}) "
+                        "INSERT INTO t SELECT id, g, x, y FROM incoming ORDER BY id DESC",
+                        tuple(p for i in fresh for p in (i, rng.randint(1, 2), value(), rng.randint(0, 3))),
+                    ))
+        return {"strict": strict, "indexes": indexes, "initial": initial, "statements": statements}
+
+    def play(self, sc: dict[str, Any]) -> Optional[str]:
+        """Run a scenario; a description of the first divergence, or None."""
+        schema = self.STRICT_SCHEMA if sc["strict"] else self.UNTYPED_SCHEMA
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        for i, cols in enumerate(sc["indexes"]):
+            conn.execute(f"CREATE INDEX t_i{i} ON t({cols})")
+        conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", sc["initial"])
+        conn.commit()
+        for n, v in enumerate(self.VIEWS):
+            if sc["strict"]:  # default settings: no opt-in
+                install_materialized_view_sqlite(conn, f"CREATE VIEW v{n} AS {v};", schema_sql=schema)
+            else:
+                _install(conn, f"v{n}", v, schema)
+        try:
+            for step, stmt in enumerate(sc["statements"]):
+                conn.execute(*stmt)
+                conn.commit()
+                for n, v in enumerate(self.VIEWS):
+                    live, mv = _outcome(conn, v), _outcome(conn, f"SELECT * FROM v{n}")
+                    if not _same_outcome(mv, live):
+                        return f"step {step} {stmt}\n  {v}\n  MV   {mv}\n  LIVE {live}"
+                    self.outcome_kinds.add(live[0])
+            return None
+        finally:
+            conn.close()
+
+    def test_random_seeds(self) -> None:
+        self.outcome_kinds: set[str] = set()
+        for seed in self.SEEDS:
+            with self.subTest(seed=seed):
+                sc = self.scenario(seed)
+                failure = self.play(sc)
+                self.assertIsNone(failure, f"seed={seed} {sc}\n{failure}")
+        if len(self.SEEDS) >= 40:
+            self.assertEqual(self.outcome_kinds, {"rows", "error"})
+
+    def test_an_update_that_only_reorders_the_scan_is_seen(self) -> None:
+        # (-2**63, 1, -1) in scan order sums to -2**63 and never overflows;
+        # moving the -1 row ahead of the 1 row (a rowid change, or a change of
+        # an indexed column the view does not read) makes the original view
+        # raise although no referenced column changed.
+        min64 = -(2**63)
+        for strict_kw, index in itertools.product(("", " STRICT"), ("", "CREATE INDEX t_gyx ON t(g, y, x)")):
+            schema = f"CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x INTEGER, y INTEGER){strict_kw};"
+            view = "SELECT g, SUM(x) AS s FROM t GROUP BY g"
+            with self.subTest(strict=bool(strict_kw), index=index):
+                conn = sqlite3.connect(":memory:")
+                conn.execute(schema)
+                if index:
+                    conn.execute(index)
+                conn.executemany("INSERT INTO t VALUES (?, 1, ?, ?)", [(1, min64, 1), (2, 1, 2), (3, -1, 3)])
+                _install(conn, "v", view, schema)
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "initial")[0], "rows")
+                conn.execute("UPDATE t SET id = 4 WHERE id = 2")  # -2**63, -1, 1: overflows
+                live = self.assertSameOutcome(conn, "v", view, "rowid update")
+                # The covering index orders by (g, y, x): the rowid does not matter.
+                self.assertEqual(live[0], "rows" if index else "error")
+                conn.execute("UPDATE t SET id = 2 WHERE id = 4")
+                self.assertEqual(self.assertSameOutcome(conn, "v", view, "rowid update back")[0], "rows")
+                if index:
+                    conn.execute("UPDATE t SET y = 0 WHERE id = 3")  # index order: -1 before 1
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, "indexed column update")[0], "error")
+                    conn.execute("UPDATE t SET y = 9 WHERE id = 3")
+                    self.assertEqual(self.assertSameOutcome(conn, "v", view, "indexed column update back")[0], "rows")
+                conn.close()
+
+    @unittest.expectedFailure
+    def test_analyzed_table_recompute_plan_differs_from_the_view_plan(self) -> None:
+        # Known limit (TODO.md, "Resolve SQLite SUM Overflow Edge Cases"): after
+        # ANALYZE the planner scans the table for the recompute's
+        # `WHERE g = ?` (the statistics say the key is not selective) but the
+        # original view scans the covering index (g, x): in index order
+        # -2**63, -2**62 overflows; in rowid order -2**63, 2**62, -2**62 does not.
+        # (A wider table makes the planner pick the index for both.)
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, x);"
+        view = "SELECT g, SUM(x) AS s FROM t GROUP BY g"
+        conn = sqlite3.connect(":memory:")
+        conn.execute(schema)
+        conn.execute("CREATE INDEX t_gx ON t(g, x)")
+        conn.executemany("INSERT INTO t VALUES (?, 2, ?)", [(6, -7), (1, -(2**63)), (2, 2**62)])
+        conn.execute("ANALYZE")
+        _install(conn, "v", view, schema)
+        conn.execute("UPDATE t SET x = ? WHERE id = 6", (-(2**62),))
+        self.assertSameOutcome(conn, "v", view)
 
 class TestBinary64IntegerLimit(ExactAssertions):
     """Integer folds into REAL accumulators (TOTAL, hidden AVG sums) are exact
