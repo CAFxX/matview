@@ -3708,6 +3708,13 @@ MUTANTS = (
         replacement='"unchanged", "dropped"})',
         target_test="test_sqlite_schema_lifecycle.ApplySchemaDdlTests.test_an_unfinished_backfill_is_not_completed_by_unrelated_ddl",
     ),
+    Mutant(
+        name="sqlite-select-star-stored-expanded",
+        source_path="matview/planner.py",
+        original="(v.original_select_sql or v.raw_select_sql) if self.dialect == Dialect.SQLITE else v.original_select_sql",
+        replacement="v.original_select_sql",
+        target_test="test_sqlite_schema_lifecycle.SelectStarFollowsAddColumnTests.test_repair_view_expands_the_star_again",
+    ),
 )
 
 

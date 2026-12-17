@@ -2035,6 +2035,11 @@ class PlannerMixin(MixinHost):
             rebuilt_sql += f" GROUP BY {', '.join(v.group_by_cols)}"
         if v.having_clause:
             rebuilt_sql += f" HAVING {v.having_clause}"
+        # SQLite expands ``*`` at every read of the original view (PostgreSQL and MySQL/MariaDB freeze the
+        # columns when the view is created), so the definition kept for a rebuild stays as written there.
+        original_select_sql = (
+            (v.original_select_sql or v.raw_select_sql) if self.dialect == Dialect.SQLITE else v.original_select_sql
+        )
         return ViewSpec(
             view_name=v.view_name,
             raw_select_sql=rebuilt_sql,
@@ -2053,7 +2058,7 @@ class PlannerMixin(MixinHost):
             has_subquery_in_from=v.has_subquery_in_from,
             user_indexes=v.user_indexes,
             additional_views=v.additional_views,
-            original_select_sql=v.original_select_sql,
+            original_select_sql=original_select_sql,
             referenced_plain_views=v.referenced_plain_views,
             native_aggregates=v.native_aggregates,
             native_scalar_types=v.native_scalar_types,
