@@ -1482,11 +1482,29 @@ def introspect_sqlite_schemas(
                         continue
                     ix_q = ix_name.replace('"', '""')
                     cur.execute(f'PRAGMA index_info("{ix_q}")')
-                    ii_rows = sorted(
-                        (r for r in (cur.fetchall() or []) if len(r) > 2 and r[2] is not None),
+                    info_rows = sorted(
+                        (r for r in (cur.fetchall() or []) if len(r) > 2),
                         key=lambda r: int(r[0]),
                     )
-                    ix_cols = tuple(str(r[2]) for r in ii_rows)
+                    ix_cols = tuple(str(r[2]) for r in info_rows if r[2] is not None)
+                    ix_where: Optional[str] = None
+                    if any(r[2] is None for r in info_rows):
+                        # An expression key has no column name in the pragma: the
+                        # columns it reads are only in the index definition.
+                        cur.execute(
+                            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (ix_name,)
+                        )
+                        sql_row = cur.fetchone()
+                        parsed = (
+                            parse_table_index_def(str(sql_row[0]), Dialect.SQLITE)
+                            if sql_row and sql_row[0]
+                            else None
+                        )
+                        if parsed is not None:
+                            ix_cols, ix_where = parsed.columns, parsed.where_clause
+                        else:
+                            # Unparsable definition: any column may be read by the key.
+                            ix_cols = ix_cols + tuple(cols)
                     if ix_cols:
                         sq_idx_defs.append(
                             TableIndexDef(
@@ -1494,6 +1512,7 @@ def introspect_sqlite_schemas(
                                 table_name=t_str,
                                 columns=ix_cols,
                                 unique=ix_unique,
+                                where_clause=ix_where,
                             )
                         )
             except Exception:
