@@ -777,6 +777,8 @@ class DialectEmitMixin(MixinHost):
         where_new: Optional[str] = None,
         where_old: Optional[str] = None,
         update_key_columns: Optional[Sequence[str]] = None,
+        sqlite_scan_order_columns: Optional[Sequence[str]] = None,
+        sqlite_scan_order_guard: Optional[str] = None,
         pg_ai_body: Optional[str] = None,
         pg_ad_body: Optional[str] = None,
         pg_au_body: Optional[str] = None,
@@ -794,7 +796,14 @@ class DialectEmitMixin(MixinHost):
         ``sqlite_rebuild_stmts`` (SQLite) resets and repopulates every table of
         the plan from the base tables; it replaces the ``AFTER DELETE`` and
         ``AFTER UPDATE`` bodies of a cascade-parent source (see
-        ``_sqlite_fk_cascade_rebuild_supported``) and is required for one."""
+        ``_sqlite_fk_cascade_rebuild_supported``) and is required for one.
+
+        ``sqlite_scan_order_columns`` (SQLite) are columns the view does not read
+        whose UPDATE only reorders a scan (the primary key, indexed columns). The
+        trigger runs for such an UPDATE only when ``sqlite_scan_order_guard`` (a
+        boolean over the new row) holds: the stored group may depend on the scan
+        order. Otherwise the UPDATE changes nothing the view returns and writes
+        no backing row."""
         self.compile_usage.trigger_tables.append(base_t)
         if self.dialect == Dialect.POSTGRES:
             # Statement-level transition-table triggers are the only
@@ -836,22 +845,31 @@ class DialectEmitMixin(MixinHost):
         seen_ref_cols = {c.lower() for c in ref_cols}
         # A view that names the implicit rowid reads it, so an UPDATE of the rowid alone must maintain it too.
         named_rowids = () if t_schema and t_schema.without_rowid else self._named_implicit_rowids()
-        for key_col in [*(update_key_columns or ()), *named_rowids]:
+        order_cols: List[str] = []
+        order_rowid_aliases: List[str] = []
+
+        def _add_key_column(key_col: str, cols: List[str], rowid_aliases: List[str]) -> None:
             k_low = key_col.lower()
-            if k_low not in seen_ref_cols:
-                if (
-                    self.dialect == Dialect.SQLITE
-                    and k_low in ("rowid", "_rowid_", "oid")
-                    and k_low not in schema_cols_by_lower
-                ):
-                    # SQLite forbids `AFTER UPDATE OF rowid` (or `_rowid_`/`oid`)
-                    # when it is an implicit pseudo-column; omit the OF list and
-                    # guard via `OLD.<alias> = NEW.<alias>` in the WHEN clause.
-                    if k_low not in implicit_rowid_aliases:
-                        implicit_rowid_aliases.append(k_low)
-                else:
-                    ref_cols.append(key_col)
-                    seen_ref_cols.add(k_low)
+            if k_low in seen_ref_cols:
+                return
+            if (
+                self.dialect == Dialect.SQLITE
+                and k_low in ("rowid", "_rowid_", "oid")
+                and k_low not in schema_cols_by_lower
+            ):
+                # SQLite forbids `AFTER UPDATE OF rowid` (or `_rowid_`/`oid`)
+                # when it is an implicit pseudo-column; omit the OF list and
+                # guard via `OLD.<alias> = NEW.<alias>` in the WHEN clause.
+                if k_low not in rowid_aliases:
+                    rowid_aliases.append(k_low)
+            else:
+                cols.append(key_col)
+                seen_ref_cols.add(k_low)
+
+        for key_col in [*(update_key_columns or ()), *named_rowids]:
+            _add_key_column(key_col, ref_cols, implicit_rowid_aliases)
+        for key_col in sqlite_scan_order_columns or ():
+            _add_key_column(key_col, order_cols, order_rowid_aliases)
         # SQLite fires "AFTER UPDATE OF cols" only when a listed column is in
         # the SET list; a referenced generated column changes when the columns
         # it is computed from do, so it disables the column filter (the WHEN
@@ -860,24 +878,36 @@ class DialectEmitMixin(MixinHost):
             (cd := schema_cols_by_lower.get(c.lower())) is not None and cd.generated for c in ref_cols
         )
         upd_of_clause = (
-            f" OF {', '.join(self._q(c) for c in ref_cols)}"
-            if ref_cols and self.dialect == Dialect.SQLITE and not refs_generated and not implicit_rowid_aliases
+            f" OF {', '.join(self._q(c) for c in [*ref_cols, *order_cols])}"
+            if ref_cols
+            and self.dialect == Dialect.SQLITE
+            and not refs_generated
+            and not implicit_rowid_aliases
+            and not order_rowid_aliases
             else ""
         )
 
-        unchanged_conds: List[str] = []
-        if t_schema and ref_cols:
-            for c_name in ref_cols:
+        def _unchanged_conds(cols: Sequence[str], rowid_aliases: Sequence[str]) -> List[str]:
+            conds: List[str] = []
+            if not t_schema:
+                return conds
+            for c_name in cols:
                 c_def = schema_cols_by_lower.get(c_name.lower())
                 is_null = not (c_def.not_null if c_def else False)
                 c_dt = c_def.data_type if c_def else None
                 qc = self._q(c_name)
-                unchanged_conds.append(
-                    self._identical_row_values_sql(f"OLD.{qc}", f"NEW.{qc}", is_null, col_type=c_dt)
-                )
-            for rowid_alias in implicit_rowid_aliases:
-                unchanged_conds.append(f"OLD.{rowid_alias} = NEW.{rowid_alias}")
+                conds.append(self._identical_row_values_sql(f"OLD.{qc}", f"NEW.{qc}", is_null, col_type=c_dt))
+            conds.extend(f"OLD.{rowid_alias} = NEW.{rowid_alias}" for rowid_alias in rowid_aliases)
+            return conds
+
+        unchanged_conds = _unchanged_conds(ref_cols, implicit_rowid_aliases) if ref_cols else []
         changed_guard = f"NOT ({' AND '.join(unchanged_conds)})" if unchanged_conds else None
+        order_unchanged_conds = _unchanged_conds(order_cols, order_rowid_aliases)
+        if changed_guard and order_unchanged_conds:
+            order_changed = f"NOT ({' AND '.join(order_unchanged_conds)})"
+            if sqlite_scan_order_guard:
+                order_changed = f"({order_changed} AND {sqlite_scan_order_guard})"
+            changed_guard = f"{changed_guard} OR {order_changed}"
         if (
             self.dialect == Dialect.POSTGRES
             and getattr(self, "_alg_mode", None) == "single"

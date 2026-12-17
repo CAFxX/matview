@@ -1211,9 +1211,13 @@ class MaterializedViewManager:
         if extra_schema_sql:
             for name, declared in parse_table_schema(extra_schema_sql, dialect=self.dialect).items():
                 live = schemas.get(name)
-                # The DDL text does not carry the live table's CREATE INDEX statements.
-                if live is not None and not declared.indexes and live.indexes:
-                    declared = replace(declared, indexes=live.indexes)
+                # The DDL text does not carry the live table's CREATE INDEX statements
+                # (it declares only its UNIQUE constraints): the live indexes are the
+                # table's, plus any declared index the live table does not have yet.
+                if live is not None and live.indexes:
+                    live_keys = {(ix.columns, ix.unique) for ix in live.indexes}
+                    extra = tuple(ix for ix in declared.indexes if (ix.columns, ix.unique) not in live_keys)
+                    declared = replace(declared, indexes=(*live.indexes, *extra))
                 schemas[name] = declared
         return schemas
 

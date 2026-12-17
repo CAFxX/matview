@@ -23,6 +23,7 @@ from ..logical_ir import (
     IncrementalBackfillSpec,
     MaterializedViewPlan,
     SelectItem,
+    TableSchema,
 )
 from ..sql_frontend import (
     _find_top_level_token,
@@ -179,6 +180,22 @@ class Tier1SingleMixin(MixinHost):
     def _sqlite_exact_sum_enabled(self) -> bool:
         return self.dialect == Dialect.SQLITE and self._alg_mode in ("single", "distinct")
 
+    def _sqlite_distinct_aggregate_wants_value_order(self) -> bool:
+        """Whether the original view's ``agg(DISTINCT x)`` loop may read the rows
+        in the order of an index on ``x``. SQLite asks the planner for that only
+        when the query has no GROUP BY and a single aggregate function (it then
+        feeds the DISTINCT from the index); with a GROUP BY or a second
+        aggregate the loop is the plain scan. (Aggregates only in a HAVING clause
+        are not counted.)"""
+        if self._effective_group_by_exprs:
+            return False
+        calls = {
+            (it.agg_func, it.arg_expr, it.is_distinct, it.filter_where)
+            for it in self.view.select_items
+            if it.is_aggregate
+        }
+        return len(calls) == 1
+
     def _sqlite_distinct_sum_resolved_sql(
         self,
         item: SelectItem,
@@ -187,24 +204,38 @@ class Tier1SingleMixin(MixinHost):
         processed_only: bool,
         stored_keys: bool = False,
     ) -> str:
-        """Exact non-raising SQLite ``SUM(DISTINCT ...)`` over one group.
+        """Exact non-raising ``SUM(DISTINCT ...)`` over one group.
 
-        SQLite evaluates ``SUM(DISTINCT expr)`` in first-seen scan order and
-        preserves the first-seen storage class for equal numeric values
-        (e.g. ``1`` vs ``1.0``), which matches ``SELECT DISTINCT (eff) AS __mv_d``
-        over the same rows. Replaying ``_sqlite_sum_resolver_sql`` over those
-        distinct values returns the exact native sum or ``_SQLITE_SUM_RAISE``
-        without raising at write time.
+        SQLite adds the first occurrence of each value, in the scan order of
+        the aggregate's own loop, and keeps the storage class of that first
+        occurrence (``1`` vs ``1.0``). The replay reads the rows the way that
+        loop does (`_sqlite_distinct_aggregate_wants_value_order`: ``SELECT
+        DISTINCT`` takes the same index, a plain read does not), numbers them in
+        arrival order, blanks every repeat of a value (a NULL adds nothing) and
+        hands the rows, still in arrival order, to the resolver of the plain SUM.
         """
         eff = self._effective_agg_value_expr(item, record_prefix=None)
-        distinct_rows = self._build_native_group_recompute(
-            f"DISTINCT ({eff}) AS __mv_d",
-            corr_ref,
-            processed_only=processed_only,
-            stored_keys=stored_keys,
+        if self._sqlite_distinct_aggregate_wants_value_order():
+            read = self._build_native_group_recompute(
+                f"DISTINCT ({eff}) AS __mv_raw", corr_ref, processed_only=processed_only, stored_keys=stored_keys
+            )
+            arrival = f"(SELECT __mv_raw, ROW_NUMBER() OVER () AS __mv_rn FROM {read})"
+        else:
+            arrival = self._build_native_group_recompute(
+                f"({eff}) AS __mv_raw, ROW_NUMBER() OVER () AS __mv_rn",
+                corr_ref,
+                processed_only=processed_only,
+                stored_keys=stored_keys,
+            )
+        firsts = (
+            "(SELECT __mv_raw, __mv_rn, "
+            "ROW_NUMBER() OVER (PARTITION BY __mv_raw ORDER BY __mv_rn) AS __mv_k "
+            f"FROM {arrival})"
         )
+        first_only = "(CASE WHEN __mv_k = 1 THEN __mv_raw END)"
         return self._sqlite_sum_resolver_sql(
-            f"(SELECT {self._sqlite_sum_resolver_input('__mv_d')} FROM {distinct_rows})"
+            f"(SELECT {self._sqlite_sum_resolver_input(first_only)}, __mv_rn FROM {firsts})",
+            order_by="__mv_rn",
         )
 
     def _sqlite_distinct_sum_recompute(self, item: SelectItem, col_alias: str, record_prefix: str) -> str:
@@ -241,6 +272,20 @@ class Tier1SingleMixin(MixinHost):
             return {}
         return getattr(self, "_sqlite_sumpn_cols", {})
 
+    @staticmethod
+    def _sqlite_index_entry_columns(entry: str, ts: TableSchema) -> List[str]:
+        """Table columns an index key entry reads: a plain column is itself, an
+        expression (``y + 0``, ``abs(y)``, ``x COLLATE NOCASE``) is the columns
+        it references. An entry that does not parse may read any column."""
+        by_lower = {name.lower(): name for name in ts.columns}
+        if entry.lower() in by_lower:
+            return [by_lower[entry.lower()]]
+        try:
+            node = parse_sql_ast(entry, dialect=Dialect.SQLITE)
+        except SqlglotError:
+            return list(ts.columns)
+        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]
+
     def _sqlite_scan_order_key_columns(self) -> List[str]:
         """Columns whose UPDATE reorders the table's native scan without
         touching a referenced column: the rowid (its alias, or the implicit
@@ -258,11 +303,46 @@ class Tier1SingleMixin(MixinHost):
         ):
             return []
         cols = [c.name for c in ts.columns.values() if c.primary_key]
-        cols += [col for ix in ts.indexes for col in ix.columns]
+        cols += [col for ix in ts.indexes for entry in ix.columns for col in self._sqlite_index_entry_columns(entry, ts)]
         if not ts.without_rowid and not any(c.is_rowid_alias for c in ts.columns.values()):
             user_cols = {c.lower() for c in ts.columns}
             cols += [a for a in ("rowid", "_rowid_", "oid") if a not in user_cols][:1]
         return list(dict.fromkeys(cols))
+
+    def _sqlite_scan_order_guard(self, mv_table: str, col_sum_map: Dict[str, str]) -> Optional[str]:
+        """Boolean over the stored group of the UPDATEd row: its SUM/TOTAL/AVG
+        may depend on the scan order (None: no such aggregate, no guard).
+
+        An UPDATE that changes no column the view reads (see
+        `_sqlite_scan_order_key_columns`) only matters then. It does not when
+        both saturated partial sums of every SUM are below 2**63 - 1 and no
+        SUM raises (no scan order can overflow), no value is approximate and
+        every floating-point accumulator is below 2**52 (exact in any order).
+        No guard (every such UPDATE reaches the trigger) when the guard cannot
+        be decided from the stored group alone."""
+        if not self._sqlite_scan_order_key_columns() or any(
+            it.is_aggregate and it.is_distinct and it.agg_func in (AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG)
+            for it in self._working_select_items
+        ):
+            return None  # a DISTINCT aggregate keeps no bounds: every such UPDATE recomputes
+        sat = self._SQLITE_SUM_PN_SAT
+        limit = self._SQLITE_EXACT_FLOAT_LIMIT
+        terms: List[str] = []
+        for pos_col, neg_col in self._sqlite_sumpn_map().values():
+            terms += [f"{mv_table}.{self._q(c)} >= {sat}" for c in (pos_col, neg_col)]
+        terms += [f"{mv_table}.{self._q(f)} <> 0" for f in getattr(self, "_sqlite_sum_raise_cols", {}).values()]
+        terms += [f"{mv_table}.{self._q(c)} <> 0" for c in self._sqlite_acnt_map().values()]
+        accumulators = dict.fromkeys(
+            [it.alias for it in self._working_select_items if it.is_aggregate and it.agg_func == AggFunc.TOTAL]
+            + list(col_sum_map.values())
+        )
+        for col in accumulators:
+            q_col = f"{mv_table}.{self._q(col)}"
+            terms.append(f"(typeof({q_col}) = 'real' AND ({q_col} >= {limit} OR {q_col} <= -{limit}))")
+        if not terms:
+            return None
+        grp_pred = self._group_match_predicate_tier1(mv_table, "NEW")
+        return f"EXISTS (SELECT 1 FROM {mv_table} WHERE {grp_pred} AND ({' OR '.join(terms)}))"
 
     # Separate saturated partial sums of positive integers (P) and negative
     # integer magnitudes (M), both in [0, SAT] where SAT = 2**63 - 1.
@@ -295,24 +375,38 @@ class Tier1SingleMixin(MixinHost):
         )
 
     @classmethod
-    def _sqlite_sum_part_agg_sql(cls, eff: str, *, positive: bool) -> str:
-        """Exact non-raising aggregate ``MIN(SAT, SUM(pos or neg_mag int values))``."""
+    def _sqlite_sum_part_terms(cls, eff: str, *, positive: bool) -> Tuple[str, str, str]:
+        """Aggregates ``(large, hi, lo)`` of one partial sum: whether a value
+        reaches ``SAT``, and the sums of the 32-bit halves of the others (which
+        cannot overflow below 2**31 rows)."""
         sat = cls._SQLITE_SUM_PN_SAT
-        hi_sat = cls._SQLITE_SUM_PN_HI_SAT
         e = f"({eff})"
         if positive:
             safe_v = f"(CASE WHEN typeof({e}) = 'integer' AND {e} > 0 AND {e} < {sat} THEN {e} ELSE 0 END)"
-            has_large = f"COALESCE(MAX(CASE WHEN typeof({e}) = 'integer' AND {e} >= {sat} THEN 1 ELSE 0 END), 0)"
+            large = f"COALESCE(MAX(CASE WHEN typeof({e}) = 'integer' AND {e} >= {sat} THEN 1 ELSE 0 END), 0)"
         else:
             safe_v = f"(CASE WHEN typeof({e}) = 'integer' AND {e} < 0 AND {e} > -{sat} THEN -{e} ELSE 0 END)"
-            has_large = f"COALESCE(MAX(CASE WHEN typeof({e}) = 'integer' AND {e} <= -{sat} THEN 1 ELSE 0 END), 0)"
-        hi = f"COALESCE(SUM({safe_v} >> 32), 0)"
-        lo = f"COALESCE(SUM({safe_v} & 4294967295), 0)"
+            large = f"COALESCE(MAX(CASE WHEN typeof({e}) = 'integer' AND {e} <= -{sat} THEN 1 ELSE 0 END), 0)"
+        return (
+            large,
+            f"COALESCE(SUM({safe_v} >> 32), 0)",
+            f"COALESCE(SUM({safe_v} & 4294967295), 0)",
+        )
+
+    @classmethod
+    def _sqlite_sum_part_value_sql(cls, large: str, hi: str, lo: str) -> str:
+        """``MIN(SAT, sum)`` from the `_sqlite_sum_part_terms` values."""
+        sat = cls._SQLITE_SUM_PN_SAT
         tot_hi = f"({hi} + ({lo} >> 32))"
         return (
-            f"(CASE WHEN {has_large} = 1 OR {tot_hi} >= {hi_sat} THEN {sat} "
+            f"(CASE WHEN {large} = 1 OR {tot_hi} >= {cls._SQLITE_SUM_PN_HI_SAT} THEN {sat} "
             f"ELSE ({tot_hi} * 4294967296 + ({lo} & 4294967295)) END)"
         )
+
+    @classmethod
+    def _sqlite_sum_part_agg_sql(cls, eff: str, *, positive: bool) -> str:
+        """Exact non-raising aggregate ``MIN(SAT, SUM(pos or neg_mag int values))``."""
+        return cls._sqlite_sum_part_value_sql(*cls._sqlite_sum_part_terms(eff, positive=positive))
 
     @classmethod
     def _sqlite_sat_add_safe_cond(cls, a: str, b: str) -> str:
@@ -670,16 +764,18 @@ class Tier1SingleMixin(MixinHost):
             f"ELSE {e} END) AS __mv_n"
         )
 
-    def _sqlite_sum_resolver_sql(self, group_rows: str) -> str:
+    def _sqlite_sum_resolver_sql(self, group_rows: str, *, order_by: Optional[str] = None) -> str:
         """Exact native SUM of one group, or the RAISE marker; never raises.
 
         ``group_rows`` is the parenthesized subquery
         ``(SELECT <_sqlite_sum_resolver_input(eff)> FROM <the group's rows>)``
         built exactly like the recompute it resolves, so the rows arrive in the
         same scan order (a window without ORDER BY consumes them in arrival
-        order)."""
+        order). ``order_by`` names a column of ``group_rows`` that records that
+        order when the rows were reshuffled on the way."""
         rows = group_rows
-        w = "OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+        order = f"ORDER BY {order_by} " if order_by else ""
+        w = f"OVER ({order}ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
         is_int = "typeof(__mv_n) = 'integer'"
         prefixes = (
             f"SELECT __mv_n, "
@@ -811,7 +907,6 @@ class Tier1SingleMixin(MixinHost):
         locking_read: bool = False,
         order_by: Optional[str] = None,
         stored_keys: bool = False,
-        not_indexed: bool = False,
     ) -> str:
         """Native aggregate over the record's group, optionally restricted to the
         rows the triggers have already folded (rows inside an active backfill
@@ -819,8 +914,6 @@ class Tier1SingleMixin(MixinHost):
         ``record_prefix`` names the backing table, or (``stored_keys``) any
         relation exposing the backing table's group-key columns."""
         from_sql, q_ref = self._single_base_table_ref()
-        if not_indexed and self.dialect == Dialect.SQLITE:
-            from_sql = f"{from_sql} NOT INDEXED"
         conds: List[str] = []
         if self.view.where_clause:
             conds.append(f"({self._rewrite_expr_for_record(self.view.where_clause, q_ref)})")
@@ -1560,20 +1653,26 @@ class Tier1SingleMixin(MixinHost):
             )
         for ekey, (sumpos_col, sumneg_col) in self._sqlite_sumpn_map().items():
             eff = self._effective_agg_value_expr(ekey_to_item[ekey], record_prefix=None)
-            for col_name, is_pos in ((sumpos_col, True), (sumneg_col, False)):
-                q_sp = self._q(col_name)
-                if q_sp in seen:
-                    continue
-                seen.add(q_sp)
-                assignments.append(
-                    f"{q_sp} = "
-                    + self._build_native_group_recompute(
-                        self._sqlite_sum_part_agg_sql(eff, positive=is_pos),
-                        mv_table,
-                        processed_only=processed_only,
-                        rows_filter=rows_filter,
-                    )
-                )
+            q_pos, q_neg = self._q(sumpos_col), self._q(sumneg_col)
+            if q_pos in seen:
+                continue
+            seen.update((q_pos, q_neg))
+            # One pass over the group sets both partial sums.
+            parts = {
+                f"__mv_{name}_{kind}": term
+                for name, positive in (("p", True), ("n", False))
+                for kind, term in zip(("large", "hi", "lo"), self._sqlite_sum_part_terms(eff, positive=positive))
+            }
+            rows = self._build_native_group_recompute(
+                ", ".join(f"{term} AS {alias}" for alias, term in parts.items()),
+                mv_table,
+                processed_only=processed_only,
+                rows_filter=rows_filter,
+            )
+            values = ", ".join(
+                self._sqlite_sum_part_value_sql(f"__mv_{n}_large", f"__mv_{n}_hi", f"__mv_{n}_lo") for n in ("p", "n")
+            )
+            assignments.append(f"({q_pos}, {q_neg}) = (SELECT {values} FROM {rows})")
         q_dirty = self._q(self._SQLITE_DIRTY_COL)
         assignments.append(f"{q_dirty} = 0")
         where = f"{mv_table}.{q_dirty} = 1"
@@ -4624,10 +4723,6 @@ class Tier1SingleMixin(MixinHost):
 
         mysql_prelock = self._mysql_group_prelock(mv_table, row_count_col)
 
-        update_key_columns = [
-            *([wm_pk_col] if wm_pk_col else []),
-            *self._sqlite_scan_order_key_columns(),
-        ]
 
         return self._emit_dialect_triggers_for_table(
             view_name=view_name,
@@ -4645,7 +4740,9 @@ class Tier1SingleMixin(MixinHost):
             trunc_stmts=trunc_stmts,
             where_new=where_new,
             where_old=where_old,
-            update_key_columns=update_key_columns or None,
+            update_key_columns=[wm_pk_col] if wm_pk_col else None,
+            sqlite_scan_order_columns=self._sqlite_scan_order_key_columns(),
+            sqlite_scan_order_guard=self._sqlite_scan_order_guard(mv_table, col_sum_map),
             pg_ai_body=pg_ai_body,
             pg_ad_body=pg_ad_body,
             pg_au_body=pg_au_body,

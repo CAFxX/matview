@@ -598,209 +598,115 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
-                            )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -1204,209 +1110,115 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
-                            )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -2027,209 +1839,115 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
-                            )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -2427,209 +2145,115 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
-                            )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -3192,209 +2816,115 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
-                            )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE (payments.account) = (__matview_store_account_totals.account)
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE (payments.account) = (__matview_store_account_totals.account)
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -4312,239 +3842,130 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
                                 )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
                             )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
+                    )
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -5003,239 +4424,130 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
                                 )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
                             )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
+                    )
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -5927,239 +5239,130 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
                                 )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
                             )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
+                    )
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -6426,239 +5629,130 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
                                 )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
                             )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
+                    )
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
@@ -7291,239 +6385,130 @@ BEGIN
                     ) AS __mv_r
             )
         ),
-        __mv_sumpos_total_2 = (
+        (__mv_sumpos_total_2, __mv_sumneg_total_3) = (
             SELECT
                 (
                     CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) >= 9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
+                        WHEN __mv_p_large = 1
+                            OR (__mv_p_hi + (__mv_p_lo >> 32)) >= 2147483647
                         THEN 9223372036854775807
                         ELSE (
-                            (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) > 0
-                                                        AND (amount)
-                                                            < 9223372036854775807
-                                                    THEN (amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) > 0
-                                                    AND (amount) < 9223372036854775807
-                                                THEN (amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
+                            (__mv_p_hi + (__mv_p_lo >> 32)) * 4294967296 + (
+                                __mv_p_lo & 4294967295
+                            )
+                        )
+                    END
+                ),
+                (
+                    CASE
+                        WHEN __mv_n_large = 1
+                            OR (__mv_n_hi + (__mv_n_lo >> 32)) >= 2147483647
+                        THEN 9223372036854775807
+                        ELSE (
+                            (__mv_n_hi + (__mv_n_lo >> 32)) * 4294967296 + (
+                                __mv_n_lo & 4294967295
                             )
                         )
                     END
                 )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
-        ),
-        __mv_sumneg_total_3 = (
-            SELECT
-                (
-                    CASE
-                        WHEN COALESCE(
-                                MAX(
-                                    CASE
-                                        WHEN typeof((amount)) = 'integer'
-                                            AND (amount) <= -9223372036854775807
-                                        THEN 1
-                                        ELSE 0
-                                    END
-                                ),
-                                0
-                            ) = 1
-                            OR (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
-                                )
-                            ) >= 2147483647
-                        THEN 9223372036854775807
-                        ELSE (
+            FROM (
+                SELECT
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) >= 9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_p_large,
+                    COALESCE(
+                        SUM(
                             (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) >> 32
-                                    ),
-                                    0
-                                ) + (
-                                    COALESCE(
-                                        SUM(
-                                            (
-                                                CASE
-                                                    WHEN typeof((amount)) = 'integer'
-                                                        AND (amount) < 0
-                                                        AND (amount)
-                                                            > -9223372036854775807
-                                                    THEN -(amount)
-                                                    ELSE 0
-                                                END
-                                            ) & 4294967295
-                                        ),
-                                        0
-                                    ) >> 32
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_p_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) > 0
+                                        AND (amount) < 9223372036854775807
+                                    THEN (amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_p_lo,
+                    COALESCE(
+                        MAX(
+                            CASE
+                                WHEN typeof((amount)) = 'integer'
+                                    AND (amount) <= -9223372036854775807
+                                THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS __mv_n_large,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) >> 32
+                        ),
+                        0
+                    ) AS __mv_n_hi,
+                    COALESCE(
+                        SUM(
+                            (
+                                CASE
+                                    WHEN typeof((amount)) = 'integer'
+                                        AND (amount) < 0
+                                        AND (amount) > -9223372036854775807
+                                    THEN -(amount)
+                                    ELSE 0
+                                END
+                            ) & 4294967295
+                        ),
+                        0
+                    ) AS __mv_n_lo
+                FROM payments
+                WHERE
+                    (payments.account) = (__matview_store_account_totals.account)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM __matview_catalog
+                        WHERE
+                            view_name = 'account_totals'
+                            AND backfill_active = 1
+                            AND (
+                                backfill_cursor_pk IS NULL
+                                OR (
+                                    payments.id > backfill_cursor_pk
+                                    AND payments.id <= backfill_max_pk
                                 )
-                            ) * 4294967296 + (
-                                COALESCE(
-                                    SUM(
-                                        (
-                                            CASE
-                                                WHEN typeof((amount)) = 'integer'
-                                                    AND (amount) < 0
-                                                    AND (amount) > -9223372036854775807
-                                                THEN -(amount)
-                                                ELSE 0
-                                            END
-                                        ) & 4294967295
-                                    ),
-                                    0
-                                ) & 4294967295
                             )
-                        )
-                    END
-                )
-            FROM payments
-            WHERE
-                (payments.account) = (__matview_store_account_totals.account)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM __matview_catalog
-                    WHERE
-                        view_name = 'account_totals'
-                        AND backfill_active = 1
-                        AND (
-                            backfill_cursor_pk IS NULL
-                            OR (
-                                payments.id > backfill_cursor_pk
-                                AND payments.id <= backfill_max_pk
-                            )
-                        )
-                )
+                    )
+            )
         ),
         __mv_fold_dirty = 0
     WHERE
