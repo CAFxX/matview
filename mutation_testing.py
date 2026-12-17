@@ -3865,6 +3865,20 @@ MUTANTS = (
         replacement='            "accumulate(s) floating-point values" if True else\n',
         target_test='test_sqlite_integer_provability.TestRefusalWording.test_refusal_message_names_the_missing_proof_and_leads_with_strict',
     ),
+    Mutant(
+        name='sqlite-float-remedy-schema-change-printed-when-it-covers-only-some-calls',
+        source_path='matview/planner.py',
+        original='            if ts is None or not self._sqlite_sum_call(fn):\n                return out\n',
+        replacement='            if ts is None or not self._sqlite_sum_call(fn):\n                continue\n',
+        target_test='test_sqlite_integer_provability.TestPrintedRemediesRegister.test_every_printed_remedy_registers_and_equals_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-float-remedies-not-ordered-by-fidelity',
+        source_path='matview/planner.py',
+        original='            return [r for r in own if r["kind"] == "schema_change"] + [\n                r for r in own if r["kind"] != "schema_change"\n            ] + remedies\n',
+        replacement='            return remedies + own\n',
+        target_test='test_sqlite_integer_provability.TestPrintedRemediesRegister.test_every_printed_remedy_registers_and_equals_the_live_view',
+    ),
 )
 
 

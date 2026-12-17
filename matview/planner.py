@@ -1615,7 +1615,12 @@ class PlannerMixin(MixinHost):
             },
         ]
         if self.dialect == Dialect.SQLITE:
-            return remedies + self._sqlite_float_remedies()
+            # Ordered by fidelity: the schema change leaves the view as written, a CAST rewrite changes the
+            # definition (maintained exactly), the opt-ins relax the guarantee.
+            own = self._sqlite_float_remedies()
+            return [r for r in own if r["kind"] == "schema_change"] + [
+                r for r in own if r["kind"] != "schema_change"
+            ] + remedies
         sg = _sqlglot_dialect(self.dialect)
         if not self._remedy_text_is_the_definition():
             return remedies  # the definition was rewritten (inlined views, flattened derived tables)
@@ -1783,19 +1788,34 @@ class PlannerMixin(MixinHost):
             self._attach_view_sql(batch, sql, left_out)
             out += batch
         root = getattr(self, "_sqlite_float_root", None)
-        for sql, fn in nodes:
+        # One remedy for the whole view: a schema change that leaves any flagged call unproven would be refused
+        # in turn, so it is printed only when it covers every call (a bare column of a base table each).
+        declare: Dict[str, List[str]] = {}
+        for _, fn in nodes:
             arg = fn.expressions[0] if isinstance(fn, sqlglot_exp.Anonymous) and fn.expressions else fn.this
             if isinstance(arg, sqlglot_exp.Distinct):
                 arg = arg.expressions[0] if arg.expressions else None
             ts = self._sqlite_column_table(arg, root) if isinstance(arg, sqlglot_exp.Column) and root is not None else None
-            if ts is not None:
-                out.append({
-                    "kind": "schema_change", "target": sql,
-                    "replacement": f"declare table {ts.name} STRICT with column {arg.name} INTEGER",
-                    "note": "a schema change you choose: STRICT INTEGER rejects non-integer values, "
-                            "and the aggregate is then exact under the default",
-                })
+            if ts is None or not self._sqlite_sum_call(fn):
+                return out
+            columns = declare.setdefault(ts.name, [])
+            if arg.name not in columns:
+                columns.append(arg.name)
+        out.append({
+            "kind": "schema_change", "target": ", ".join(dict.fromkeys(sql for sql, _ in nodes)),
+            "replacement": "; ".join(
+                f"declare table {t} STRICT with column{'s' if len(c) > 1 else ''} {', '.join(c)} INTEGER"
+                for t, c in declare.items()
+            ),
+            "note": "a schema change you choose: STRICT INTEGER rejects non-integer values, "
+                    "and the aggregate is then exact under the default",
+        })
         return out
+
+    def _sqlite_sum_call(self, fn: Any) -> bool:
+        """Whether ``fn`` is a SUM/AVG/TOTAL call (not a floating-point variance or deviation)."""
+        name = (fn.name if isinstance(fn, sqlglot_exp.Anonymous) else fn.sql_name()).upper()
+        return name in self._SQLITE_SUM_FN_NAMES
 
     def _refuse_plan_dependent_float_by_default(self) -> None:
         """Default: an order-sensitive floating-point aggregate is refused. Its
