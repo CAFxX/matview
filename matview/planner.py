@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -19,7 +19,7 @@ from .nondeterminism import (
 )
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
 from ._host import MixinHost
-from .aggregate_semantics import is_sqlite_scalar_minmax_node, known_aggregate_names
+from .aggregate_semantics import is_sqlite_scalar_minmax_node
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
@@ -74,6 +74,7 @@ from .sql_frontend import (
     _FN_TO_AGG_ENUM,
     _STATISTICAL_ALIAS_NAMES,
     _contains_aggregate_call,
+    _is_aggregate_call_node,
     _extract_cte_names_and_strip_with,
     _extract_set_op_branches_from_ast,
     _extract_verbatim_cte_or_subquery_sql,
@@ -241,14 +242,6 @@ def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
     return dt is not None and dt.this in (
         sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL, sqlglot_exp.DataType.Type.BIGDECIMAL,
     )
-
-
-def _is_aggregate_call_name(name: str, anonymous_aggregates: FrozenSet[str]) -> bool:
-    """Whether a call sqlglot left anonymous (``pg_catalog.sum(x)``, a built-in
-    the dialect models only unqualified) names an aggregate."""
-    bare = name.strip('"').lower()
-    modelled = sqlglot_exp.FUNCTION_BY_NAME.get(bare.upper())
-    return bare in anonymous_aggregates or (modelled is not None and issubclass(modelled, sqlglot_exp.AggFunc))
 
 
 def _column_refs(node: sqlglot_exp.Expr) -> Set[Tuple[str, str]]:
@@ -3277,7 +3270,7 @@ class PlannerMixin(MixinHost):
         is not determined by the key either. Such views are recomputed per
         group. Columns are compared by name, and by qualifier too when both
         sides have one (an unqualified column of a valid view is unambiguous)."""
-        aggregate_names = known_aggregate_names(_sqlglot_dialect(self.dialect))
+        native_aggregate_names = frozenset(n for n, _ in self.view.native_aggregates)
         group_asts = []
         group_cols: Set[Tuple[str, str]] = set()
         for g in self._effective_group_by_exprs:
@@ -3307,8 +3300,8 @@ class PlannerMixin(MixinHost):
                     chain.append(node)
                     node = node.parent
                 if any(
-                    isinstance(n, (sqlglot_exp.AggFunc, sqlglot_exp.Filter))
-                    or (isinstance(n, sqlglot_exp.Anonymous) and _is_aggregate_call_name(n.name, aggregate_names))
+                    isinstance(n, sqlglot_exp.Filter)
+                    or _is_aggregate_call_node(n, self.dialect, native_aggregate_names)
                     for n in chain
                 ):
                     continue  # inside an aggregate call
