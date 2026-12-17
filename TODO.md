@@ -398,6 +398,7 @@ SQLite costs are VM instructions (`progress_handler` at 1) and `total_changes`, 
 - [ ] **H15-10 DIVERGENCE, SQLite 3.54.1: identifiers that differ only in non-ASCII case are conflated.** SQLite folds ASCII case only, while matview folds with `str.lower()`.
   - Column case: `CREATE TABLE t(id INTEGER PRIMARY KEY, "é" INTEGER, "É" INTEGER) STRICT; INSERT INTO t VALUES(1,1,10)`, then register `SELECT SUM("é") AS s FROM t`. The view shows `10` and the live view `1`, from registration on.
   - Table case: tables `"äb"` and `"ÄB"` both exist, and a view over `"äb"` gets its triggers on `"ÄB"`. After `INSERT INTO "äb"` the view shows `(1, 1)` and the live view `(2, 6)`.
+  - Residual (SQLite): the GROUP BY select-alias substitution (`matview/dialects/sqlite.py`) and the ungrouped-column check (`matview/aggregate_semantics.py`) still match names with `str.lower()`. Where it matters the view is over-refused, never maintained wrongly (`SELECT g AS "é", COUNT(*) FROM d GROUP BY "é"` over a column `"É"` reports `g` as ungrouped); fold ASCII only (`ascii_fold`) in both, with a test that registers such a view.
 - [ ] **H15-11 INEFFICIENCY, SQLite 3.54.1: every row written to the joined table recomputes the group of an inner-join `SUM` by re-joining its base rows.**
   - View: `SELECT u.name, COUNT(*) AS n, SUM(t.v) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.name` over STRICT INTEGER `v`, with `t.g` indexed. It registers as `algebraic_delta`.
 

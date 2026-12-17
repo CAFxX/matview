@@ -3006,7 +3006,7 @@ MUTANTS = (
     Mutant(
         name="pg-object-prefix-uppercase-not-folded",
         source_path="matview/engines.py",
-        original="    return pg_ascii_fold(object_prefix)\n",
+        original="    return ascii_fold(object_prefix)\n",
         replacement="    return object_prefix\n",
         target_test=(
             "test_generated_code_environment.TestPgCustomObjectPrefix."
@@ -3604,6 +3604,13 @@ MUTANTS = (
         target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_not_naming_the_twins_registers_and_matches_the_live_view",
     ),
     Mutant(
+        name="sqlite-non-ascii-case-twin-columns-read-by-qualified-star-not-refused",
+        source_path="matview/compiler.py",
+        original="isinstance(star.parent, (sqlglot_exp.Select, sqlglot_exp.Column))",
+        replacement="isinstance(star.parent, (sqlglot_exp.Select,))",
+        target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_naming_non_ascii_case_twins_is_refused_with_the_remedy",
+    ),
+    Mutant(
         name="sqlite-pragma-table-function-read-not-refused",
         source_path="matview/binding/_sqlite.py",
         original='    return table.lower().startswith(("pragma_", "sqlite_"))',
@@ -3627,21 +3634,35 @@ MUTANTS = (
     Mutant(
         name="sqlite-double-quoted-string-not-refused",
         source_path="matview/dialects/sqlite.py",
-        original='word.args.get("quoted") and word.name.lower() not in named:',
+        original='word.args.get("quoted") and ascii_fold(word.name) not in named:',
         replacement='word.args.get("quoted") and False:',
         target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_string_literal_is_refused_with_the_single_quoted_remedy",
     ),
     Mutant(
+        name="sqlite-double-quoted-word-matches-a-column-by-unicode-case",
+        source_path="matview/dialects/sqlite.py",
+        original="            named.update(ascii_fold(column) for column in read.columns)\n",
+        replacement="            named.update(column.lower() for column in read.columns)\n",
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_word_differing_only_in_non_ascii_case_from_a_column_is_a_string",
+    ),
+    Mutant(
+        name="sqlite-double-quoted-word-folded-by-unicode-case",
+        source_path="matview/dialects/sqlite.py",
+        original='word.args.get("quoted") and ascii_fold(word.name) not in named:',
+        replacement='word.args.get("quoted") and word.name.lower() not in named:',
+        target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_word_differing_only_in_non_ascii_case_from_a_column_is_a_string",
+    ),
+    Mutant(
         name="sqlite-double-quoted-alias-refused",
         source_path="matview/dialects/sqlite.py",
-        original='        named.update(alias.alias.lower() for alias in root.find_all(sqlglot_exp.Alias))\n',
+        original='        named.update(ascii_fold(alias.alias) for alias in root.find_all(sqlglot_exp.Alias))\n',
         replacement='',
         target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_double_quoted_names_stay_identifiers",
     ),
     Mutant(
         name="sqlite-double-quoted-cte-column-list-refused",
         source_path="matview/dialects/sqlite.py",
-        original='        named.update(\n            column.name.lower() for table_alias in root.find_all(sqlglot_exp.TableAlias) for column in table_alias.columns\n        )\n',
+        original='        named.update(\n            ascii_fold(column.name) for table_alias in root.find_all(sqlglot_exp.TableAlias) for column in table_alias.columns\n        )\n',
         replacement='',
         target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_double_quoted_names_stay_identifiers",
     ),
@@ -3655,7 +3676,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-double-quoted-string-over-a-cte-not-refused",
         source_path="matview/dialects/sqlite.py",
-        original='            if table.name.lower() in cte_names:\n                continue\n',
+        original='            if ascii_fold(table.name) in cte_names:\n                continue\n',
         replacement='',
         target_test="test_sqlite_name_resolution.DoubleQuotedStringTests.test_a_double_quoted_string_literal_is_refused_with_the_single_quoted_remedy",
     ),

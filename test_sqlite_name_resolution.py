@@ -189,6 +189,7 @@ UNICODE_VIEWS = [
     'SELECT g, SUM("é") AS s, MAX("É") AS m FROM t GROUP BY g',
     'SELECT id, "é", "É" FROM t',
     'SELECT * FROM t',
+    'SELECT t.* FROM t',
     'SELECT id, v FROM "äb"',
     'SELECT id, v FROM "ÄB"',
     'SELECT COUNT(*) AS n, SUM(v) AS s FROM "äb"',
@@ -338,6 +339,31 @@ class DoubleQuotedStringTests(unittest.TestCase):
                     self.assertIn(f"'{word}'", message)  # the remedy
                 finally:
                     conn.close()
+
+    def test_a_double_quoted_word_differing_only_in_non_ascii_case_from_a_column_is_a_string(self) -> None:
+        # SQLite folds ASCII case only: with a column `É` and no `é`, `"é"` is the string 'é' (the live view
+        # reads 'é' where matview read the column).
+        schema = 'CREATE TABLE d (id INTEGER PRIMARY KEY, "É" INTEGER, g INTEGER) STRICT;'
+        rows = ["INSERT INTO d VALUES (1, 10, 1)", "INSERT INTO d VALUES (2, 20, 1)"]
+        dml = ["INSERT INTO d VALUES (3, 30, 1)", 'UPDATE d SET "É" = 5 WHERE id = 1', "DELETE FROM d WHERE id = 2"]
+        for select, word, fixed in [
+            ("SELECT id FROM d WHERE \"é\" = 'é'", "é", "SELECT id FROM d WHERE 'é' = 'é'"),
+            ('SELECT id, "é" AS c FROM d', "é", "SELECT id, 'é' AS c FROM d"),
+            ('SELECT id, "É" AS c FROM d WHERE "é" IS NOT NULL', "é", 'SELECT id, "É" AS c FROM d WHERE \'é\' IS NOT NULL'),
+        ]:
+            with self.subTest(select=select):
+                conn = _connect(schema, rows)
+                try:
+                    with self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                        _install(conn, schema, select)
+                    self.assertIn(f"\"{word}\"", str(caught.exception))
+                finally:
+                    conn.close()
+                assert_exact_through_dml(self, schema, rows, fixed, dml)
+        # The same word spelled as the column (`"É"`, or ASCII-case-folded `"Id"`) stays an identifier.
+        for select in ('SELECT id, "É" AS c FROM d', 'SELECT "Id", "É" FROM d'):
+            with self.subTest(select=select):
+                assert_exact_through_dml(self, schema, rows, select, dml)
 
     def test_the_single_quoted_remedy_registers_and_matches_the_live_view(self) -> None:
         for _select, _word, fixed in DOUBLE_QUOTED_STRINGS:

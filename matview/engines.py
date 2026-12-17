@@ -14,14 +14,13 @@ from typing import Any, Optional, Sequence, Tuple, Union
 from packaging.version import InvalidVersion, Version
 
 DEFAULT_OBJECT_PREFIX = "__matview_"
-_PG_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def pg_ascii_fold(name: str) -> str:
-    """Fold ASCII uppercase letters to lowercase, matching PostgreSQL's unquoted
-    identifier folding (which leaves non-ASCII uppercase letters such as ``Ä``
-    unchanged)."""
-    return name.translate(_PG_ASCII_LOWER)
+def ascii_fold(name: str) -> str:
+    """Fold ASCII uppercase letters to lowercase, matching PostgreSQL's unquoted identifier folding and
+    SQLite's identifier matching (both leave non-ASCII uppercase letters such as ``Ä`` unchanged)."""
+    return name.translate(_ASCII_LOWER)
 
 
 def normalize_object_prefix(object_prefix: str, dialect: "Dialect") -> str:
@@ -42,7 +41,7 @@ def normalize_object_prefix(object_prefix: str, dialect: "Dialect") -> str:
             f"Invalid object_prefix {object_prefix!r}: PostgreSQL needs a letter or '_' first, "
             f"then letters, digits, '_' or '$' (for example '__matview_' or 'mv_')."
         )
-    return pg_ascii_fold(object_prefix)
+    return ascii_fold(object_prefix)
 
 
 class Dialect(str, Enum):
