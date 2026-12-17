@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -162,6 +162,39 @@ def _projects_subquery(sql_text: str, dialect: Dialect) -> bool:
     except sqlglot.errors.SqlglotError:
         return True
     return any(sub is not node for sub in node.find_all(sqlglot_exp.Subquery, sqlglot_exp.Select))
+
+
+_COLLATION_INVARIANT_COMPARISONS = (
+    sqlglot_exp.EQ,
+    sqlglot_exp.NEQ,
+    sqlglot_exp.LT,
+    sqlglot_exp.LTE,
+    sqlglot_exp.GT,
+    sqlglot_exp.GTE,
+    sqlglot_exp.NullSafeEQ,
+    sqlglot_exp.NullSafeNEQ,
+)
+
+
+def _is_collation_invariant_key_use(node: sqlglot_exp.Expr) -> bool:
+    """True when ``node`` (a reference to a group key) is only compared with string literals or NULL, or tested for
+    NULL: the key's own collation decides the comparison, so every spelling the collation merges (case, trailing
+    spaces) gives the same answer. Anything else (``BINARY k``, ``LENGTH(k)``, ``k LIKE ...``, a comparison with
+    another column or with an explicit ``COLLATE``) can tell the spellings apart."""
+    parent = node.parent
+    if isinstance(parent, sqlglot_exp.Is):
+        return parent.this is node and isinstance(parent.expression, sqlglot_exp.Null)
+
+    def constant(other: Optional[sqlglot_exp.Expr]) -> bool:
+        return isinstance(other, sqlglot_exp.Null) or (isinstance(other, sqlglot_exp.Literal) and other.is_string)
+
+    if isinstance(parent, _COLLATION_INVARIANT_COMPARISONS):
+        return constant(parent.expression if parent.this is node else parent.this)
+    if isinstance(parent, sqlglot_exp.In):
+        return parent.this is node and not parent.args.get("query") and all(constant(e) for e in parent.expressions)
+    if isinstance(parent, sqlglot_exp.Between):
+        return parent.this is node and constant(parent.args.get("low")) and constant(parent.args.get("high"))
+    return False
 
 
 def _has_subquery_aggregate(sql_text: str, dialect: Dialect) -> bool:
@@ -2938,10 +2971,10 @@ class PlannerMixin(MixinHost):
 
         return work_items, reader_exprs, extra_having_items, rewritten_having, all_ok
 
-    def _having_over_stored_group_keys(self, having: str) -> str:
-        """``having`` with each reference to a group key (outside aggregates and subqueries) replaced by the store
-        column that holds the key: the reader filters the store, whose key column carries the select alias or,
-        when the key is not selected, the hidden ``__mv_grp_*`` name, never the source column's."""
+    def _having_group_key_lookup(self) -> Callable[[sqlglot_exp.Expr], Optional[Tuple[str, str]]]:
+        """``lookup(node)``: ``(group expression, store column)`` when ``node`` is a group key of the view that a
+        HAVING reads outside aggregates, windows and subqueries (matched on the key's spelling, whatever the
+        letter case of its identifiers and, for a single source, its table qualifier), else None."""
         sg_d = _sqlglot_dialect(self.dialect)
         single_source = len(self.view.joins) <= 1
 
@@ -2954,14 +2987,27 @@ class PlannerMixin(MixinHost):
                     col.set("this", sqlglot_exp.Identifier(this=col.name.lower(), quoted=False))
             return node.sql(sg_d)
 
-        stored: Dict[str, str] = {}
+        keys: Dict[str, Tuple[str, str]] = {}
         for group_expr in self._resolve_effective_group_by_exprs():
             try:
-                stored[key_of(parse_sql_ast(group_expr, dialect=self.dialect))] = self._group_col_alias(group_expr)
+                keys[key_of(parse_sql_ast(group_expr, dialect=self.dialect))] = (group_expr, self._group_col_alias(group_expr))
             except sqlglot.errors.SqlglotError:
                 continue
-        if not stored:
-            return having
+
+        def lookup(node: sqlglot_exp.Expr) -> Optional[Tuple[str, str]]:
+            if isinstance(node, (sqlglot_exp.Literal, sqlglot_exp.Boolean, sqlglot_exp.Null, sqlglot_exp.Identifier)):
+                return None
+            if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:
+                return None
+            return keys.get(key_of(node))
+
+        return lookup
+
+    def _having_over_stored_group_keys(self, having: str) -> str:
+        """``having`` with each reference to a group key (outside aggregates and subqueries) replaced by the store
+        column that holds the key: the reader filters the store, whose key column carries the select alias or,
+        when the key is not selected, the hidden ``__mv_grp_*`` name, never the source column's."""
+        lookup = self._having_group_key_lookup()
         try:
             root = parse_sql_ast(having, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
@@ -2970,18 +3016,52 @@ class PlannerMixin(MixinHost):
 
         def to_stored(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
             nonlocal changed
-            if isinstance(node, (sqlglot_exp.Literal, sqlglot_exp.Boolean, sqlglot_exp.Null)):
-                return node
-            if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:
-                return node
-            column = stored.get(key_of(node))
-            if column is None or (isinstance(node, sqlglot_exp.Column) and not node.table and node.name == column):
+            found = lookup(node)
+            if found is None or (isinstance(node, sqlglot_exp.Column) and not node.table and node.name == found[1]):
                 return node
             changed = True
-            return parse_sql_ast(self._q(column), dialect=self.dialect)
+            return parse_sql_ast(self._q(found[1]), dialect=self.dialect)
 
         rewritten = root.transform(to_stored)
-        return rewritten.sql(sg_d) if changed else having
+        return rewritten.sql(_sqlglot_dialect(self.dialect)) if changed else having
+
+    def _refuse_having_on_spelling_variant_key(self) -> None:
+        """MariaDB: refuse a HAVING that reads a group key whose rows can differ in spelling.
+
+        MariaDB moves the part of a top-level SELECT's HAVING that holds no aggregate in front of the grouping and
+        evaluates it on each row; the same query as an INSERT..SELECT, a derived table or a CREATE TABLE ... AS
+        evaluates it on the group's first row (measured on MariaDB 11.8: ``GROUP BY cs HAVING BINARY cs = 'a '``
+        over 'a', 'A', 'a ' under utf8mb4_unicode_ci returns one group of one row for the SELECT and none for the
+        others). That is the same thing while every row of a group has the key's value; it is not under a
+        collation that merges spellings. A view read as a SELECT cannot then be refreshed from its own query nor
+        recomputed per group, and the store holds one spelling per group: no strategy is exact, so it is refused.
+        MySQL evaluates the HAVING on the group in every context and keeps the view supported."""
+        if self.subdialect != EngineSubdialect.MARIADB or not self.view.having_clause:
+            return
+        lookup = self._having_group_key_lookup()
+        try:
+            root = parse_sql_ast(self.view.having_clause, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return
+        for node in root.walk():
+            found = lookup(node)
+            if found is None:
+                continue
+            if _is_collation_invariant_key_use(node):
+                continue
+            try:
+                spelling_variant = self._key_spelling_sensitive(self._key_class_for_key(found[0]))
+            except UnsupportedMaterializedViewError:
+                spelling_variant = True  # a key whose collation cannot be derived is not known to be spelled alike
+            if spelling_variant:
+                raise UnsupportedMaterializedViewError(
+                    f"View '{self.logical_view_name}' reads the group key {found[0].strip()} in HAVING, and rows of "
+                    "one group can differ in its spelling (case, trailing spaces) under its collation: MariaDB "
+                    "evaluates a HAVING without aggregates on each row of a SELECT, but on the first row of a "
+                    "group when the same query fills a table, so no maintenance strategy can reproduce the "
+                    "SELECT. Filter on the key when reading the view instead of in HAVING, or give the key a "
+                    "binary NO PAD collation (utf8mb4_nopad_bin), under which every row of a group is spelled alike."
+                )
 
     def _resolve_effective_group_by_exprs(self) -> Tuple[str, ...]:
         if not self.view.group_by_cols:
@@ -3755,6 +3835,7 @@ class PlannerMixin(MixinHost):
         self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
         self._refuse_sqlite_double_quoted_strings()  # before the checks below read the word as a column
         self._refuse_sqlite_unnamed_star_columns()
+        self._refuse_having_on_spelling_variant_key()
         if not v.referenced_tables:
             raise UnsupportedMaterializedViewError(
                 f"View '{self.logical_view_name}' does not reference any known base tables: its FROM clause has no "

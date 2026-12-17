@@ -156,6 +156,70 @@ class GroupByTrue(unittest.TestCase):
         self.assertTrue([c for c in columns if c.startswith("__mv_grp_")], columns)
 
 
+class HavingOnSpellingVariantKey(unittest.TestCase):
+    """MariaDB evaluates a HAVING without aggregates on each row of a SELECT but on the first row of a group when
+    the query fills a table (measured on 11.8), so a predicate telling the spellings of a collation-merged key
+    apart cannot be reproduced; MySQL keeps such views. Native counterpart: test_mysql_storage_and_session_dependence."""
+
+    _SCHEMA = (
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, cs VARCHAR(20) COLLATE utf8mb4_unicode_ci, "
+        "cs2 VARCHAR(20) COLLATE utf8mb4_unicode_ci, nb VARCHAR(20) COLLATE utf8mb4_nopad_bin, b VARBINARY(10));"
+    )
+    _TELLING_APART = (
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '",
+        "SELECT cs, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING LENGTH(cs) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs LIKE 'a'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a' COLLATE utf8mb4_bin",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs, cs2 HAVING cs = cs2",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = CONCAT('a', '')",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs IN (SELECT 'a')",
+        "SELECT COUNT(*) AS n FROM t GROUP BY t.cs HAVING BINARY t.cs = 'a '",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING (BINARY cs = 'a ' OR g > 1) AND COUNT(*) > 0",
+        "SELECT COUNT(*) AS n FROM t GROUP BY LOWER(cs) HAVING LENGTH(LOWER(cs)) > 1",
+    )
+    _SAME_FOR_EVERY_SPELLING = (
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING 'a' < cs AND cs IS NOT NULL AND cs <> 'b'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs IN ('a', 'b') OR cs BETWEEN 'x' AND 'z'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING COUNT(*) > 1 AND MAX(LENGTH(cs)) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs",
+        "SELECT COUNT(*) AS n FROM t GROUP BY LOWER(cs) HAVING LOWER(cs) = 'a '",
+        # Every row of a group is spelled alike: NO PAD binary collation, byte strings, numbers.
+        "SELECT COUNT(*) AS n FROM t GROUP BY nb HAVING BINARY nb = 'a ' AND LENGTH(nb) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY b HAVING b = 'a ' AND LENGTH(b) = 2",
+        "SELECT COUNT(*) AS n FROM t GROUP BY g HAVING g + 0 > 1 AND CAST(g AS CHAR) = '2'",
+    )
+
+    def _compile(self, dialect: str, select: str) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            generate_materialized_view(self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True)
+
+    def _assert_registers(self, dialect: str, select: str) -> None:
+        try:
+            self._compile(dialect, select)
+        except UnsupportedMaterializedViewError as refused:
+            self.fail(f"{select!r} was refused on {dialect}: {refused}")
+
+    def test_mariadb_refuses_a_predicate_that_tells_spellings_apart_and_names_the_remedy(self) -> None:
+        for select in self._TELLING_APART:
+            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as refused:
+                self._compile("mariadb:11.8", select)
+            self.assertIn("utf8mb4_nopad_bin", str(refused.exception))
+            self.assertIn("reading the view instead of in HAVING", str(refused.exception))
+
+    def test_mariadb_keeps_a_predicate_every_spelling_answers_alike(self) -> None:
+        for select in self._SAME_FOR_EVERY_SPELLING:
+            with self.subTest(select=select):
+                self._assert_registers("mariadb:11.8", select)
+
+    def test_mysql_keeps_every_one_of_them(self) -> None:
+        for select in self._TELLING_APART + self._SAME_FOR_EVERY_SPELLING:
+            with self.subTest(select=select):
+                self._assert_registers("mysql:8.4", select)
+
+
 class ZeroWidthGroupKey(unittest.TestCase):
     """The server reports the literal NULL as VARBINARY(0); no index can hold a zero-width column (error 1167)."""
 
