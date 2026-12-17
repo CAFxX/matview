@@ -396,6 +396,62 @@ def test_postgres_and_mysql_transpiled_quoting():
         assert '`order`' in t_sql or '`user`' in t_sql
 
 
+# --- PostgreSQL identifier case: fold what the user wrote once, then quote exactly ---------
+
+
+@pytest.mark.parametrize(
+    "written, folded",
+    [
+        ('SELECT ID, "ID", Id FROM T', 'SELECT id, "ID", id FROM t'),
+        ("SELECT COUNT(*) AS N, 'AbC' FROM S.T WHERE X = 'Y'", "SELECT COUNT(*) AS n, 'AbC' FROM s.t WHERE x = 'Y'"),
+        ('SELECT T."Mixed", T.Other FROM "Tab" AS T', 'SELECT t."Mixed", t.other FROM "Tab" AS t'),
+        ("SELECT a, b FROM t -- Keep THIS\nWHERE a > 1", "SELECT a, b FROM t -- Keep THIS\nWHERE a > 1"),
+        ("SELECT * FROM (SELECT Q AS Z FROM W) AS D ORDER BY Z", "SELECT * FROM (SELECT q AS z FROM w) AS d ORDER BY z"),
+        ("this is not SQL (", "this is not SQL ("),
+    ],
+)
+def test_postgres_unquoted_identifiers_fold_and_everything_else_is_kept(written, folded):
+    from matview.sql_frontend import fold_postgres_unquoted_identifiers
+
+    assert fold_postgres_unquoted_identifiers(written) == folded
+    assert fold_postgres_unquoted_identifiers(folded) == folded
+
+
+def test_postgres_names_with_upper_case_are_quoted_and_other_dialects_are_unchanged():
+    assert quote_sql_identifier("UP", Dialect.POSTGRES) == '"UP"'
+    assert quote_sql_identifier("mixedCase", Dialect.POSTGRES) == '"mixedCase"'
+    assert quote_sql_identifier('"UP"', Dialect.POSTGRES) == '"UP"'
+    assert quote_sql_identifier("up", Dialect.POSTGRES) == "up"
+    assert quote_sql_identifier("up_2", Dialect.POSTGRES) == "up_2"
+    # Case-insensitive engines keep the spelling the catalog reports.
+    assert quote_sql_identifier("UP", Dialect.SQLITE) == "UP"
+    assert quote_sql_identifier("UP", Dialect.MYSQL) == "UP"
+
+
+def test_postgres_view_and_column_case_reach_the_generated_code_exactly():
+    schema = 'CREATE TABLE tab (id INTEGER PRIMARY KEY, "G" INTEGER, g2 INTEGER, "Name" TEXT);'
+    plan = generate_materialized_view(
+        schema, 'CREATE VIEW "UP" AS SELECT id, "G" + g2 AS s, "Name" AS "Out" FROM tab;', dialect=Dialect.POSTGRES
+    )
+    assert plan.db_view_name == "UP"
+    assert 'CREATE VIEW "UP" AS' in "\n".join(plan.create_structure_statements())
+    # Generated objects are folded names: none carries an upper-case letter.
+    names = [plan.backing_table_name, *plan.auxiliary_table_names]
+    assert names and not any(n != n.lower() for n in names), names
+    assert '"Out"' in plan.backing_table_ddl and '"G"' not in plan.backing_table_ddl
+    # Two views that differ only in case keep distinct generated objects.
+    other = generate_materialized_view(schema, "CREATE VIEW up AS SELECT id FROM tab;", dialect=Dialect.POSTGRES)
+    assert set(names).isdisjoint({other.backing_table_name, *other.auxiliary_table_names})
+    # An unquoted name folds exactly as PostgreSQL does.
+    folded = generate_materialized_view(
+        "CREATE TABLE lc (id INTEGER PRIMARY KEY, name TEXT);",
+        "CREATE VIEW Mixed AS SELECT ID, NAME FROM LC;",
+        dialect=Dialect.POSTGRES,
+    )
+    assert folded.db_view_name == "mixed"
+    assert list(folded.user_columns) == ["id", "name"]
+
+
 if __name__ == "__main__":
     # Propagate the result: CI runs this file as `python3 test_p1_quote_identifiers.py`.
     sys.exit(pytest.main(["-v", __file__]))

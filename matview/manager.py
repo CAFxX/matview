@@ -6437,8 +6437,8 @@ def _with_bound_view(
     if len(set(names)) != len(names):
         raise UnsupportedMaterializedViewError(
             f"View {spec.view_name!r}: its output columns ({', '.join(o.name for o in bound.outputs)}) do not have "
-            f"distinct names, so the stored columns cannot be typed. Remedy: give every output column a distinct "
-            f"alias."
+            f"distinct names (compared case-insensitively), so the stored columns cannot be typed. Remedy: give "
+            f"every output column a distinct alias, one that differs in more than case."
         )
     return replace(
         spec,

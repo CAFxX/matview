@@ -5575,5 +5575,178 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
 
 
 
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
+    """PostgreSQL: names keep their catalog spelling.
+
+    Oracle: the original SELECT executed on the same connection, compared with
+    the materialized view by result column names, type OIDs and exact rows
+    (Python type and value) after population and after each DML statement and a
+    rolled-back statement.
+
+    * Identifiers (TODO "CREATE VIEW "UP" creates relation up", "quoted column
+      "G" next to g", "columns with upper-case or case-differing names"):
+      PostgreSQL folds an unquoted name to lower case and keeps a quoted one,
+      so the view, its columns and the generated code use the catalog spelling
+      and quote every name that is not lower case. Columns that differ only in
+      case cannot be told apart by matview's case-insensitive lookups: a view
+      over such a table is refused with a remedy, never maintained from the
+      wrong column.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.conn = _connect(Dialect.POSTGRES, os.environ["POSTGRES_DSN"])
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.conn.close()
+
+    def setUp(self) -> None:
+        self.schema = f"nt_{uuid.uuid4().hex[:10]}"
+        cur = self.conn.cursor()
+        cur.execute(f'CREATE SCHEMA "{self.schema}"')
+        cur.execute(f'SET search_path TO "{self.schema}"')
+        self.conn.commit()
+        self.manager = MaterializedViewManager(self.conn, dialect=Dialect.POSTGRES)
+
+    def tearDown(self) -> None:
+        self.conn.rollback()
+        cur = self.conn.cursor()
+        cur.execute("RESET search_path")
+        cur.execute(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE')
+        self.conn.commit()
+
+    def _register(self, view_sql: str) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = self.manager.register_view(view_sql)
+        self.conn.commit()
+        return plan
+
+    def _snapshot(self, sql: str) -> Tuple[Any, Any]:
+        cur = self.conn.cursor()
+        cur.execute(sql)
+        shape = [(c[0], c[1]) for c in cur.description]
+        rows = sorted((tuple(_exact(x) for x in r) for r in cur.fetchall()), key=repr)
+        return shape, rows
+
+    def _assert_equal(self, relation: str, select: str, label: str) -> None:
+        got, want = self._snapshot(f"SELECT * FROM {relation}"), self._snapshot(select)
+        self.assertEqual(got[0], want[0], f"{label}: result columns of {relation} for {select}")
+        self.assertEqual(got[1], want[1], f"{label}: rows of {relation} for {select}")
+
+    def _differential(
+        self, ddls: Sequence[str], create_view: str, relation: str, select: str, dml: Sequence[str],
+        rolled_back: str = "",
+    ) -> None:
+        cur = self.conn.cursor()
+        for ddl in ddls:
+            cur.execute(ddl)
+        self.conn.commit()
+        self._register(create_view)
+        self._assert_equal(relation, select, "after registration")
+        for stmt in dml:
+            cur.execute(stmt)
+            self.conn.commit()
+            self._assert_equal(relation, select, stmt)
+        if rolled_back:
+            cur.execute(rolled_back)
+            self.conn.rollback()
+            self._assert_equal(relation, select, "after a rolled-back " + rolled_back)
+
+    # -- identifiers --------------------------------------------------------
+    CASED = (
+        'CREATE TABLE tab (id INTEGER PRIMARY KEY, "G" INTEGER, "Name" TEXT, v INTEGER)',
+        "INSERT INTO tab VALUES (1, 1, 'a', 10), (2, 1, 'b', 20), (3, 2, 'a', 30)",
+    )
+    CASED_DML = (
+        "INSERT INTO tab VALUES (4, 2, 'c', 40), (5, 3, 'a', NULL)",
+        "UPDATE tab SET \"Name\" = 'z' WHERE id = 1",
+        'UPDATE tab SET "G" = "G" + 1, v = v + 1 WHERE id % 2 = 1',
+        "UPDATE tab SET id = id + 10 WHERE id = 3",
+        "DELETE FROM tab WHERE id = 2",
+    )
+
+    def test_quoted_mixed_case_columns_are_exact(self) -> None:
+        for select in (
+            'SELECT id, "G", "Name" FROM tab',
+            'SELECT id, "Name" AS "Out", "G" + v AS s FROM tab',
+            'SELECT "G", SUM(v) AS s, COUNT(*) AS c FROM tab GROUP BY "G"',
+            'SELECT "Name", MIN(v) AS lo, MAX(v) AS hi FROM tab GROUP BY "Name"',
+            'SELECT id, SUM(v) OVER (PARTITION BY "G") AS w FROM tab',
+            'SELECT id, "G" AS x FROM tab UNION ALL SELECT id, v FROM tab',
+            'SELECT DISTINCT "Name" FROM tab',
+            'SELECT a.id, b."Name" FROM tab a JOIN tab b ON a."G" = b."G" AND a.id < b.id',
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(
+                    self.CASED, f"CREATE VIEW mv AS {select}", "mv", select, self.CASED_DML,
+                    'UPDATE tab SET v = v + 1000, "Name" = \'rb\'',
+                )
+
+    def test_unquoted_upper_case_names_fold_to_lower_case(self) -> None:
+        ddls = (
+            "CREATE TABLE lc (id INTEGER PRIMARY KEY, name TEXT, v INTEGER)",
+            "INSERT INTO lc VALUES (1, 'a', 1), (2, 'b', 2)",
+        )
+        dml = ("INSERT INTO lc VALUES (3, 'c', 3)", "UPDATE lc SET name = 'z', v = v * 2 WHERE id = 1", "DELETE FROM lc WHERE id = 2")
+        select = "SELECT ID, NAME AS Nm, SUM(V) OVER (PARTITION BY NAME) AS W FROM LC"
+        self._differential(ddls, f"CREATE VIEW Mv AS {select}", "mv", select, dml, "UPDATE lc SET name = 'rb'")
+        self.assertEqual([c[0] for c in self._snapshot("SELECT * FROM mv")[0]], ["id", "nm", "w"])
+
+    def test_quoted_view_name_keeps_its_case(self) -> None:
+        ddls = ("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", "INSERT INTO t VALUES (1, 1)")
+        dml = ("INSERT INTO t VALUES (2, 2)", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1")
+        select = "SELECT id, v FROM t"
+        self._differential(ddls, f'CREATE VIEW "UP" AS {select}', '"UP"', select, dml, "UPDATE t SET v = 99")
+        cur = self.conn.cursor()
+        cur.execute("SELECT relname FROM pg_class WHERE relnamespace = %s::regnamespace AND relkind = 'v'", (self.schema,))
+        self.assertEqual([r[0] for r in cur.fetchall()], ["UP"])
+
+    def test_views_named_apart_only_by_case_coexist(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+        cur.execute("INSERT INTO t VALUES (1, 1)")
+        self.conn.commit()
+        self._register('CREATE VIEW "UP" AS SELECT id, v FROM t')
+        self._register("CREATE VIEW up AS SELECT id, v * 2 AS v FROM t")
+        self._register("CREATE VIEW Mixed AS SELECT id FROM t")
+        for stmt in ("INSERT INTO t VALUES (2, 5)", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1"):
+            cur.execute(stmt)
+            self.conn.commit()
+            self._assert_equal('"UP"', "SELECT id, v FROM t", stmt)
+            self._assert_equal("up", "SELECT id, v * 2 AS v FROM t", stmt)
+            self._assert_equal("mixed", "SELECT id FROM t", stmt)
+        self.conn.commit()
+        for name in ("UP", "up", "mixed"):
+            self.manager.drop_view(name)
+
+    def test_columns_differing_only_in_case_are_refused_with_a_remedy(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute('CREATE TABLE tw (id INTEGER PRIMARY KEY, "G" INTEGER, g INTEGER, "Val" INTEGER, val INTEGER)')
+        cur.execute("CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER)")
+        cur.execute("INSERT INTO tw VALUES (1, 10, 20, 30, 40)")
+        self.conn.commit()
+        for select in (
+            'SELECT id, "G" AS a, g AS b FROM tw',
+            "SELECT * FROM tw",
+            'SELECT id, "val", "Val" AS v2 FROM tw',
+            'SELECT "G", SUM(val) AS s FROM tw GROUP BY "G"',
+            "SELECT id FROM tw",
+        ):
+            with self.subTest(select=select):
+                with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                    self._register(f"CREATE VIEW mv AS {select}")
+                self.conn.rollback()
+                message = str(ctx.exception)
+                self.assertIn("case", message)
+                self.assertTrue("Rename" in message or "Remedy" in message, message)
+        # A view that does not read the table is unaffected.
+        self._differential((), "CREATE VIEW mo AS SELECT id, v FROM other", "mo", "SELECT id, v FROM other", ("INSERT INTO other VALUES (1, 1)",))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

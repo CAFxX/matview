@@ -142,6 +142,7 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         cls._refuse_sources_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)
         if resolved_dialect == Dialect.SQLITE:
             cls._refuse_sqlite_names_differing_only_in_non_ascii_case(view_spec, schemas_ro)
+        cls._refuse_columns_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)
         bound_sources: Tuple[Tuple[str, str], ...] = ()
         if resolved_dialect == Dialect.POSTGRES:
             object_prefix = normalize_object_prefix(object_prefix, resolved_dialect)
@@ -366,6 +367,40 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
                         f"matches names with Unicode case folding, so it could maintain the view from the wrong "
                         f"one. Rename all but one of them (ALTER TABLE \"{ts.name}\" RENAME COLUMN {shown.split(', ')[0]} "
                         f"TO a name that differs in more than case)."
+                    )
+
+    @staticmethod
+    def _refuse_columns_differing_only_in_case(
+        view_spec: ViewSpec, schemas: Mapping[str, TableSchema], dialect: Dialect
+    ) -> None:
+        """A PostgreSQL table can hold columns that differ only in case (`"G"`
+        and `g`). Names are emitted with their catalog spelling, but maintenance
+        resolves a column of a source case-insensitively, so it could read or
+        write the other one: refused, never maintained from the wrong column.
+        (MySQL/MariaDB and SQLite columns are case-insensitive: the catalog
+        itself rejects such a table.)"""
+        if dialect != Dialect.POSTGRES or not view_spec.raw_select_sql:
+            return
+        try:
+            read = view_relations(view_spec.raw_select_sql, dialect)
+        except Exception:
+            return  # Unparseable here: compilation reports it.
+        wanted = {rel.lower() for rel in read}
+        for ts in schemas.values():
+            if ts.name.lower() not in wanted:
+                continue
+            by_fold: Dict[str, List[str]] = {}
+            for col in ts.columns.values():
+                by_fold.setdefault(col.name.lower(), []).append(col.name)
+            for twins in by_fold.values():
+                if len(twins) > 1:
+                    shown = ", ".join('"' + n.replace('"', '""') + '"' for n in sorted(twins))
+                    raise UnsupportedMaterializedViewError(
+                        f"View '{view_spec.view_name}' reads \"{ts.name}\", whose columns {shown} differ only in "
+                        f"case: matview identifies columns case-insensitively, so it could maintain the view from "
+                        f"the wrong one. Rename all but one of them (ALTER TABLE \"{ts.name}\" RENAME COLUMN "
+                        f"\"{sorted(twins)[0]}\" TO \"{sorted(twins)[0].lower()}_{len(twins)}\", or another name "
+                        f"differing in more than case)."
                     )
 
     # Read-only accessors backed by immutable CompilationContext / LogicalIR

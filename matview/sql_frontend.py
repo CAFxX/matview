@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import string
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -534,6 +535,42 @@ def parse_sql_ast(
     return ast
 
 
+_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _has_ascii_upper(name: str) -> bool:
+    return any("A" <= ch <= "Z" for ch in name)
+
+
+def fold_postgres_unquoted_identifiers(sql: str) -> str:
+    """Returns PostgreSQL `sql` with every unquoted identifier folded to lower case.
+
+    PostgreSQL folds unquoted identifiers to lower case and keeps quoted ones
+    exactly, so after this fold an identifier spelled with an upper-case letter
+    is always a quoted one, and every name matview derives from the text is the
+    catalog spelling. That makes the one emission rule sound: a PostgreSQL name
+    that is not already lower case is quoted (``quote_sql_identifier``), never
+    folded. Only identifier spans are rewritten (keywords, function names,
+    literals and comments are untouched); text that does not parse is returned
+    unchanged (its error is reported where the statement is compiled).
+    """
+    try:
+        tree = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.POSTGRES))
+    except sqlglot.errors.SqlglotError:
+        return sql
+    spans = []
+    for ident in tree.find_all(sqlglot_exp.Identifier):
+        start, end = ident.meta.get("start"), ident.meta.get("end")
+        name = ident.name
+        if ident.args.get("quoted") or start is None or end is None or not _has_ascii_upper(name):
+            continue
+        if sql[start : end + 1] == name:
+            spans.append((start, end + 1))
+    for start, end in sorted(set(spans), reverse=True):
+        sql = sql[:start] + sql[start:end].translate(_ASCII_FOLD) + sql[end:]
+    return sql
+
+
 def tokenize_sql(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -628,12 +665,7 @@ def quote_sql_identifier(
     if not s:
         return s
     raw = _unquote_ident(s, dialect=dialect) if allow_qualified else _strip_outer_ident_quotes(s)
-    needs_q = (
-        force
-        or raw.upper() in _SQL_RESERVED_KEYWORDS
-        or not _is_plain_ascii_identifier(raw)
-    )
-    if not needs_q:
+    if not (force or _identifier_needs_quotes(raw, dialect)):
         return raw
     sg_id = sqlglot_exp.to_identifier(raw, quoted=True)
     return sg_id.sql(dialect=_sqlglot_dialect(dialect))
@@ -666,12 +698,27 @@ def format_sql(
     return sql.strip()
 
 
-def _ast_needs_quotes(raw_ident: str, original_ident: str) -> bool:
+def _identifier_needs_quotes(raw: str, dialect: Dialect) -> bool:
+    """True when the identifier `raw` (its exact catalog spelling) must be quoted.
+
+    A reserved word or a name outside the plain ASCII lexeme class always is.
+    PostgreSQL also folds an unquoted name to lower case, so a name with an
+    upper-case letter is only itself when quoted (see
+    `fold_postgres_unquoted_identifiers`).
+    """
+    return (
+        raw.upper() in _SQL_RESERVED_KEYWORDS
+        or not _is_plain_ascii_identifier(raw)
+        or (dialect == Dialect.POSTGRES and _has_ascii_upper(raw))
+    )
+
+
+def _ast_needs_quotes(raw_ident: str, original_ident: str, dialect: Dialect = Dialect.SQLITE) -> bool:
     """Returns True if an identifier was already quoted or requires dialect quoting."""
     orig = original_ident.strip()
     if (orig.startswith('"') and orig.endswith('"')) or (orig.startswith("`") and orig.endswith("`")):
         return True
-    return raw_ident.upper() in _SQL_RESERVED_KEYWORDS or not _is_plain_ascii_identifier(raw_ident)
+    return _identifier_needs_quotes(raw_ident, dialect)
 
 
 def _ast_ident_expr(
@@ -683,7 +730,7 @@ def _ast_ident_expr(
     """Builds a `sqlglot.exp.Identifier` preserving dialect quoting requirements."""
     s = ident.strip()
     raw = _unquote_ident(s, dialect=dialect) if allow_qualified else _strip_outer_ident_quotes(s)
-    return sqlglot_exp.to_identifier(raw, quoted=_ast_needs_quotes(raw, s))
+    return sqlglot_exp.to_identifier(raw, quoted=_ast_needs_quotes(raw, s, dialect))
 
 
 def _ast_table_expr(
@@ -2166,6 +2213,8 @@ def parse_table_schema(
         raw_stmt_s = raw_stmt.strip()
         if not raw_stmt_s:
             continue
+        if eff_dialect == Dialect.POSTGRES:
+            raw_stmt_s = fold_postgres_unquoted_identifiers(raw_stmt_s)
         _refuse_unreadable_unicode_identifiers(raw_stmt_s, eff_dialect)
         parsed_idx = parse_table_index_def(raw_stmt_s, dialect=eff_dialect)
         if parsed_idx is not None:
@@ -4250,6 +4299,8 @@ def _parse_single_create_view_stmt(
     if dialect == Dialect.MYSQL:
         _refuse_mysql_executable_comments(stmt_sql)
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
+    if dialect == Dialect.POSTGRES:
+        clean = fold_postgres_unquoted_identifiers(clean)
     _refuse_pg_join_using_alias(clean, dialect)
     _refuse_pg_numeric_underscores(clean, dialect)
     try:
