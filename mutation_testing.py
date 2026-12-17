@@ -2623,7 +2623,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-ungrouped-primary-key-group-determines-no-column',
         source_path='matview/aggregate_semantics.py',
-        original='        if col.table in determined:\n            return maintained_through_join(col)\n',
+        original='        if col.table in determined:\n            return True\n',
         replacement='        if False:\n            return True\n',
         target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
     ),
