@@ -78,6 +78,15 @@ try:
             IDENTIFIERS = ["`", '"']
             QUOTES = ["'"]
 
+        class Parser(_SQLGlotMySQL.Parser):
+            FUNCTION_PARSERS = {
+                **_SQLGlotMySQL.Parser.FUNCTION_PARSERS,
+                # ``VALUES(col)`` reads one column, qualified or not (sqlglot's reads one bare identifier).
+                "VALUES": lambda self: self.expression(
+                    sqlglot_exp.Anonymous(this="VALUES", expressions=[self._parse_column()])
+                ),
+            }
+
     _SQLGlotDialectBase.classes["mysql"] = _MySQLDialect
     _SQLGlotDialectBase.classes["mariadb"] = _MySQLDialect
 except Exception:
