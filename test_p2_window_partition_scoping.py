@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import random
 import re
 import sqlite3
 import unittest
@@ -1224,6 +1225,182 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
                     conn.execute("SELECT * FROM v").fetchall(), conn.execute(view).fetchall()
                 )
                 conn.close()
+
+    def _assert_sqlite_join_matches_live(
+        self, label: str, tables: list[str], view: str, seed: list[str], steps: list[str]
+    ) -> ms.MaterializedViewPlan:
+        """Register ``view`` on SQLite and compare it with the live view (exact values and
+        types) after the seed and every step; return the plan."""
+        conn = sqlite3.connect(":memory:")
+        try:
+            ms.MaterializedViewManager.configure_sqlite_connection(conn)
+            for ddl in tables + seed:
+                conn.execute(ddl)
+            conn.commit()
+            plan = ms.MaterializedViewManager(conn).register_view(f"CREATE VIEW v AS {view};")
+            for step in [""] + steps:
+                if step:
+                    try:
+                        conn.execute(step)
+                    except sqlite3.Error as exc:
+                        self.fail(f"{label}: {step}: {exc}")
+                    conn.commit()
+                self.assertEqual(
+                    sorted(conn.execute("SELECT * FROM v").fetchall(), key=repr),
+                    sorted(conn.execute(view).fetchall(), key=repr),
+                    f"{label}: after {step or 'registration'}",
+                )
+            return plan
+        finally:
+            conn.close()
+
+    def test_sqlite_join_key_collation_mix_matches_live_view(self) -> None:
+        """A column compared under two collations (a.k = b.k binary, b.k = c.k NOCASE) must
+        not let SQLite probe an automatic index under the wrong one."""
+        tables = [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k TEXT) STRICT",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE) STRICT",
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, k TEXT) STRICT",
+        ]
+        seed = ["INSERT INTO a VALUES (1, 'B')", "INSERT INTO b VALUES (1, 'B')", "INSERT INTO c VALUES (1, 'b')"]
+        steps = ["UPDATE c SET k = 'a'", "UPDATE c SET k = 'b'", "INSERT INTO c VALUES (2, 'B')", "DELETE FROM c WHERE id = 1"]
+        view = (
+            "SELECT COALESCE(a.k, b.k) AS gk, COUNT(*) AS n FROM a LEFT JOIN b ON a.k = b.k "
+            "INNER JOIN c ON b.k = c.k GROUP BY COALESCE(a.k, b.k)"
+        )
+        plan = self._assert_sqlite_join_matches_live("collation_mix", tables, view, seed, steps)
+        self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        self.assertFalse(any("__mv_k" in t for t in plan.trigger_ddls), "mixed collations must keep the correlated predicate")
+
+    def test_sqlite_join_key_affinity_mix_matches_live_view(self) -> None:
+        """The trigger row joins with its table's column affinity: an INTEGER column matches
+        the text '1' stored in an ANY column, on either side of an outer join (inner-only joins
+        are maintained by the algebraic strategy; see TODO.md "SQLite trigger-row affinity")."""
+        tables = [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, k ANY, g TEXT) STRICT",
+        ]
+        seed = ["INSERT INTO b VALUES (1, '1', 'x'), (2, 1, 'y'), (3, 1.0, 'z')"]
+        steps = [
+            "INSERT INTO a VALUES (1, 1, 5)",
+            "UPDATE a SET k = 2 WHERE id = 1",
+            "UPDATE a SET k = 1 WHERE id = 1",
+            "INSERT INTO b VALUES (4, '1', 'x')",
+            "UPDATE b SET k = '2' WHERE id = 4",
+            "DELETE FROM a WHERE id = 1",
+        ]
+        for join in ("a RIGHT JOIN b", "b LEFT JOIN a", "a LEFT JOIN b"):
+            with self.subTest(join=join):
+                view = f"SELECT b.g, COUNT(a.x) AS n FROM {join} ON a.k = b.k GROUP BY b.g"
+                plan = self._assert_sqlite_join_matches_live(join, tables, view, seed, steps)
+                self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+
+    def test_sqlite_trigger_row_join_with_without_rowid_and_shadowed_rowid_tables(self) -> None:
+        """The trigger row keeps its table's affinity for a WITHOUT ROWID table (composite key)
+        and for a table whose columns shadow every rowid alias."""
+        steps = [
+            "INSERT INTO a VALUES (1, 1, 5)",
+            "UPDATE a SET k = 2 WHERE id = 1",
+            "UPDATE a SET k = 1 WHERE id = 1",
+            "INSERT INTO b VALUES (4, '1', 'x', 0, 0, 0)",
+            "DELETE FROM a WHERE id = 1",
+        ]
+        seed = ["INSERT INTO b VALUES (1, '1', 'x', 1, 2, 3), (2, 1, 'y', 4, 5, 6)"]
+        for label, a_ddl in (
+            ("rowid table", "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT"),
+            (
+                "without rowid",
+                "CREATE TABLE a (id INTEGER, k INTEGER, x INTEGER, PRIMARY KEY (id, x)) STRICT, WITHOUT ROWID",
+            ),
+        ):
+            for view in (
+                "SELECT b.g, COUNT(a.x) AS n FROM a RIGHT JOIN b ON a.k = b.k GROUP BY b.g",
+                "SELECT b.g, COUNT(a.x) AS n FROM b LEFT JOIN a ON a.k = b.k GROUP BY b.g",
+            ):
+                with self.subTest(a=label, view=view):
+                    tables = [
+                        a_ddl,
+                        "CREATE TABLE b (id INTEGER PRIMARY KEY, k ANY, g TEXT, "
+                        '"rowid" INTEGER, "_rowid_" INTEGER, "oid" INTEGER) STRICT',
+                    ]
+                    plan = self._assert_sqlite_join_matches_live(label, tables, view, seed, steps)
+                    self.assertEqual(plan.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+
+    def test_sqlite_random_join_key_collation_and_affinity_mixes_match_live_view(self) -> None:
+        """Random 2- and 3-table joins whose key columns mix declared types and collations,
+        under random inserts, updates and deletes of values that collide only under some
+        affinity or collation (seeded: a failing case reruns by its seed)."""
+        if sqlite3.sqlite_version_info < (3, 39, 0):
+            self.skipTest("RIGHT JOIN requires SQLite >= 3.39.0")
+        # Few values per type, so that rows on both sides collide under some affinity or collation.
+        key_types = {
+            "TEXT": ("a", "A", "1", "a ", None),
+            "TEXT COLLATE NOCASE": ("a", "A", "1", None),
+            "TEXT COLLATE RTRIM": ("a", "a ", "A", None),
+            "INTEGER": (1, 2, None),
+            "REAL": (1.0, 2.5, None),
+            "ANY": (1, "1", 1.0, "a", "A", None),
+            "ANY COLLATE NOCASE": (1, "1", "a", "A", None),
+        }
+        type_names = sorted(key_types)
+        accepted = fast = 0
+        for seed in range(80):
+            rng = random.Random(seed)
+            n_tables = rng.choice((2, 3))
+            types = [rng.choice(type_names) for _ in range(n_tables)]
+            tables = [
+                f"CREATE TABLE t{i} (id INTEGER PRIMARY KEY, k {types[i]}, g TEXT) STRICT" for i in range(n_tables)
+            ]
+            join_types = [rng.choice(("JOIN", "LEFT JOIN", "RIGHT JOIN")) for _ in range(1, n_tables)]
+            if set(join_types) == {"JOIN"}:
+                # Inner-only joins use the algebraic strategy, which inlines the trigger row
+                # without its affinity (TODO.md "SQLite trigger-row affinity"): not yet exact.
+                join_types[-1] = "LEFT JOIN"
+            joins = ["t0"]
+            for i in range(1, n_tables):
+                a, b = rng.sample((f"t{rng.randrange(i)}.k", f"t{i}.k"), 2)
+                joins.append(f"{join_types[i - 1]} t{i} ON {a} = {b}")
+            group = rng.choice(("t0.g", f"t{n_tables - 1}.g", "t0.k", f"t{n_tables - 1}.k", "COALESCE(t0.k, t1.k)"))
+            view = (
+                f"SELECT {group} AS gk, COUNT(t{n_tables - 1}.id) AS n, COUNT(t0.id) AS m "
+                f"FROM {' '.join(joins)} GROUP BY {group}"
+            )
+            next_id = [100]
+
+            def _value(i: int) -> str:
+                v = rng.choice(key_types[types[i]])
+                return "NULL" if v is None else repr(v)
+
+            seed_stmts = [
+                f"INSERT INTO t{i} VALUES ({10 * i + r}, {_value(i)}, {rng.choice(('NULL', repr('x'), repr('y')))})"
+                for i in range(n_tables)
+                for r in range(3)
+            ]
+            steps: list[str] = []
+            for _ in range(12):
+                i = rng.randrange(n_tables)
+                row = 10 * i + rng.randrange(3)
+                op = rng.choice(("insert", "update_k", "update_g", "delete"))
+                if op == "insert":
+                    next_id[0] += 1
+                    steps.append(f"INSERT INTO t{i} VALUES ({next_id[0]}, {_value(i)}, 'x')")
+                elif op == "update_k":
+                    steps.append(f"UPDATE t{i} SET k = {_value(i)} WHERE id = {row}")
+                elif op == "update_g":
+                    steps.append(f"UPDATE t{i} SET g = {rng.choice(('NULL', repr('x'), repr('y')))} WHERE id = {row}")
+                else:
+                    steps.append(f"DELETE FROM t{i} WHERE id = {row}")
+            try:
+                plan = self._assert_sqlite_join_matches_live(f"seed {seed}: {view}", tables, view, seed_stmts, steps)
+            except ms.UnsupportedMaterializedViewError:
+                continue
+            if plan.strategy != ms.MaintenanceStrategy.GROUP_SCOPED_DELTA:
+                continue
+            accepted += 1
+            fast += any("__mv_k" in t for t in plan.trigger_ddls)
+        self.assertGreaterEqual(accepted, 20, "too few shapes registered to exercise the join keys")
+        self.assertGreater(fast, 0, "no shape used the key-set predicates")
+        self.assertLess(fast, accepted, "no shape fell back to the correlated predicates")
 
     def test_native_postgres_right_join_writes_stay_o1(self) -> None:
         dsn = os.environ.get("POSTGRES_DSN")

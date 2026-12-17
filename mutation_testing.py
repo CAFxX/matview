@@ -3338,6 +3338,51 @@ MUTANTS = (
             "test_sqlite_right_and_full_outer_join_scoping"
         ),
     ),
+    Mutant(
+        name="sqlite-trigger-row-affinity-arm-dropped",
+        source_path="matview/dialects/base.py",
+        original=(
+            '            row = (\n'
+            '                f"{row} UNION ALL SELECT {cols} FROM {self._q_source(ts.name)} AS __mv_never "\n'
+            '                f"WHERE {self._sqlite_never_matches(ts, \'__mv_never\')}"\n'
+            '            )'
+        ),
+        replacement="            pass",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_join_key_affinity_mix_matches_live_view"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-row-arm-scans-table",
+        source_path="matview/dialects/base.py",
+        original='        return " AND ".join(f"{alias}.{k} = NULL" for k in keys if k) or "0"',
+        replacement='        return "0"',
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_tier2_join_writes_stay_o1_index_driven"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-row-arm-without-rowid-uses-rowid",
+        source_path="matview/dialects/base.py",
+        original="        if ts.without_rowid:\n",
+        replacement="        if False:\n",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_trigger_row_join_with_without_rowid_and_shadowed_rowid_tables"
+        ),
+    ),
+    Mutant(
+        name="tier2-sargable-mixed-collations-allowed",
+        source_path="matview/maintenance/tier2.py",
+        original="        return len(collations) <= 1\n",
+        replacement="        return True\n",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
+            "test_sqlite_join_key_collation_mix_matches_live_view"
+        ),
+    ),
 )
 
 
