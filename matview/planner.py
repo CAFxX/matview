@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -63,6 +63,7 @@ from .logical_ir import (
     MaterializedViewPlan,
     PlanDiagnostics,
     SelectItem,
+    TableSchema,
     ViewSpec,
 )
 from .sql_type_text import parse_type_text, type_head_word
@@ -824,14 +825,35 @@ class PlannerMixin(MixinHost):
         "STATS_VAR", "STATS_VAR_POP", "STATS_VAR_SAMP", "STATS_STDDEV", "STATS_STDDEV_POP", "STATS_STDDEV_SAMP",
     })
 
-    def _sqlite_provably_integer(self, arg: Any, root: Any) -> bool:
-        """SQLite: whether every value of ``arg`` is an INTEGER (never REAL):
-        an integer literal, ``CAST(... AS INTEGER)`` (always an integer:
-        fractions truncated, TEXT converted), or a bare non-generated column of
-        a STRICT table declared INT/INTEGER. Any arithmetic is unprovable (an int64
-        overflow yields REAL), and so is a column of a non-STRICT table (any
-        declared type stores 1.5 as REAL) or of a derived table / CTE."""
-        while isinstance(arg, sqlglot_exp.Paren):
+    _SQLITE_ROWID_NAMES = frozenset({"rowid", "_rowid_", "oid"})
+    # Operators and built-ins whose SQLite value is an INTEGER (or NULL) whatever their operands: comparisons and
+    # boolean operators yield 0/1, LENGTH counts characters, INSTR is a position, UNICODE a code point, COUNT and the
+    # ranking window functions count rows.
+    _SQLITE_INTEGER_VALUED = (
+        sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
+        sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ, sqlglot_exp.Is, sqlglot_exp.In, sqlglot_exp.Between,
+        sqlglot_exp.Like, sqlglot_exp.Glob, sqlglot_exp.Not, sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Exists,
+        sqlglot_exp.Boolean,
+    )
+    _SQLITE_INTEGER_FUNCTIONS = (
+        sqlglot_exp.Length, sqlglot_exp.StrPosition, sqlglot_exp.Unicode, sqlglot_exp.Count,
+        sqlglot_exp.RowNumber, sqlglot_exp.Rank, sqlglot_exp.DenseRank, sqlglot_exp.Ntile,
+    )
+
+    def _sqlite_provably_integer(self, arg: Any, root: Any, seen: FrozenSet[int] = frozenset()) -> bool:
+        """SQLite: whether every value of ``arg`` is an INTEGER or NULL (never
+        REAL, TEXT or BLOB), so that a SUM over it is exact whatever the row
+        order. Provable: an integer literal, ``CAST(... AS INTEGER)`` (fractions
+        truncated, TEXT converted), a comparison or boolean operator, LENGTH,
+        INSTR, UNICODE, COUNT and the ranking window functions, ABS / COALESCE /
+        NULLIF / IIF / MIN / MAX / SUM of provable operands, a CASE whose every
+        result is provable, an INTEGER PRIMARY KEY rowid alias or the implicit
+        rowid, a bare non-generated INT/INTEGER column of a STRICT table, and a
+        column of a subquery or CTE whose defining expression is provable.
+        Arithmetic is unprovable (an int64 overflow yields REAL), and so is any
+        other column (a non-STRICT column stores 1.5 as REAL whatever its
+        declared type). ``seen`` guards a recursive CTE."""
+        while isinstance(arg, (sqlglot_exp.Paren, sqlglot_exp.Alias)):
             arg = arg.this
         limit = 2 ** 63 - 1
         if isinstance(arg, sqlglot_exp.Neg) and isinstance(arg.this, sqlglot_exp.Literal):
@@ -840,25 +862,109 @@ class PlannerMixin(MixinHost):
             text = str(arg.this)
             # SQLite reads a literal outside int64 as REAL.
             return not arg.args.get("is_string") and is_unsigned_int_literal(text) and int(text) <= limit
+        if isinstance(arg, self._SQLITE_INTEGER_VALUED):
+            return True
         if isinstance(arg, sqlglot_exp.Cast):
             # CAST applies the affinity of the type name AS WRITTEN (sqlglot
             # normalizes LONG to BIGINT, but SQLite gives LONG NUMERIC affinity):
             # INTEGER affinity, the only one that always yields an integer, is a
             # type name containing "INT".
             return "INT" in self._sqlite_cast_type_texts().get(id(arg), "").upper()
-        if isinstance(arg, (sqlglot_exp.Least, sqlglot_exp.Greatest)) and arg.this is not None:
-            return self._sqlite_provably_integer(arg.this, root) and all(
-                self._sqlite_provably_integer(x, root) for x in arg.expressions
+        if isinstance(arg, sqlglot_exp.Column):
+            return self._sqlite_column_is_integer(arg, root, seen)
+        if isinstance(arg, sqlglot_exp.Case):
+            results = [i.args.get("true") for i in arg.args.get("ifs") or []] + [arg.args.get("default")]
+            # A missing ELSE and a literal NULL result are NULL: no value of another storage class.
+            return all(
+                r is None or isinstance(r, sqlglot_exp.Null) or self._sqlite_provably_integer(r, root, seen)
+                for r in results
             )
-        if not isinstance(arg, sqlglot_exp.Column) or not arg.name:
+        # An application-defined function of a built-in's name shadows it: no call is provable then.
+        if not isinstance(arg, sqlglot_exp.Func) or self.view.unclassified_functions:
             return False
-        ts = self._sqlite_column_table(arg, root)
-        if ts is None or not ts.strict:
+        if isinstance(arg, self._SQLITE_INTEGER_FUNCTIONS):
+            return True
+        if isinstance(arg, sqlglot_exp.Window):
+            return self._sqlite_provably_integer(arg.this, root, seen)
+        if isinstance(arg, sqlglot_exp.Filter):
+            return self._sqlite_provably_integer(arg.this, root, seen)
+        operands: List[Any]
+        if isinstance(arg, (sqlglot_exp.Least, sqlglot_exp.Greatest, sqlglot_exp.Coalesce)):
+            operands = [arg.this, *arg.expressions]
+        elif isinstance(arg, sqlglot_exp.If):
+            operands = [arg.args.get("true"), arg.args.get("false")]
+        elif isinstance(arg, (sqlglot_exp.Abs, sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max, sqlglot_exp.Sum)):
+            operands = [arg.this]
+        else:
             return False
-        col = {c.lower(): d for c, d in ts.columns.items()}.get(arg.name.lower())
-        # STRICT does not type-check generated columns (SQLite 3.46 and older
-        # store REAL in a GENERATED INTEGER column).
-        return col is not None and not col.generated and norm_type(col.data_type) in ("INT", "INTEGER")
+        return all(
+            o is None or self._sqlite_provably_integer(o.expressions[0] if isinstance(o, sqlglot_exp.Distinct) else o, root, seen)
+            for o in operands
+        )
+
+    def _sqlite_column_is_integer(self, col: Any, root: Any, seen: FrozenSet[int]) -> bool:
+        """Whether every value of a column reference is an INTEGER or NULL (see _sqlite_provably_integer)."""
+        source = self._sqlite_column_source(col, root)
+        if isinstance(source, TableSchema):
+            declared = {c.lower(): d for c, d in source.columns.items()}.get(col.name.lower())
+            if declared is None:
+                # No declared column of that name: the implicit rowid of a table that has one.
+                return col.name.lower() in self._SQLITE_ROWID_NAMES and not source.without_rowid
+            # An INTEGER PRIMARY KEY is the rowid itself: always an integer, STRICT or not.
+            if declared.is_rowid_alias:
+                return True
+            if norm_type(declared.data_type) not in ("INT", "INTEGER"):
+                return False  # another affinity converts an integer (REAL, TEXT) or none is applied
+            if declared.generated:
+                # STRICT does not type-check generated columns (SQLite 3.46 and older store REAL in a GENERATED
+                # INTEGER column): it is an integer when its expression is, in STRICT and plain tables alike.
+                return id(declared) not in seen and self._sqlite_generated_is_integer(source, declared, seen)
+            return source.strict
+        if source is None or id(source) in seen:
+            return False
+        outputs = self._sqlite_derived_outputs(source, col.name)
+        return outputs is not None and all(
+            self._sqlite_provably_integer(o, root, seen | {id(source)}) for o in outputs
+        )
+
+    def _sqlite_generated_is_integer(self, table: TableSchema, column: ColumnDef, seen: FrozenSet[int]) -> bool:
+        """Whether the expression of a generated column of ``table`` is provably an integer (see
+        _sqlite_provably_integer), judged over the table it belongs to."""
+        if not column.generation_expr:
+            return False
+        try:
+            expr = parse_sql_ast(column.generation_expr, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return False
+        scope = sqlglot_exp.select(expr).from_(sqlglot_exp.Table(this=sqlglot_exp.to_identifier(table.name, quoted=True)))
+        return self._sqlite_provably_integer(scope.expressions[0], scope, seen | {id(column)})
+
+    @staticmethod
+    def _sqlite_derived_outputs(body: Any, name: str) -> Optional[List[Any]]:
+        """The expression(s) a subquery or CTE body (a SELECT, or a set operation of SELECTs) produces for its
+        output column ``name``, one per branch; None when the column cannot be located (a ``*``, a repeated name)."""
+        branches: List[Any] = []
+        stack = [body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, sqlglot_exp.Subquery):
+                node = node.this
+            if isinstance(node, sqlglot_exp.SetOperation):
+                stack += [node.expression, node.this]
+            elif isinstance(node, sqlglot_exp.Select):
+                branches.append(node)
+            else:
+                return None
+        first = branches[0]  # the left-most branch names the columns
+        if any(isinstance(p, sqlglot_exp.Star) or isinstance(p.unalias(), sqlglot_exp.Star) for b in branches for p in b.expressions):
+            return None
+        names = [p.alias_or_name.lower() for p in first.expressions]
+        if names.count(name.lower()) != 1:
+            return None
+        at = names.index(name.lower())
+        if any(len(b.expressions) != len(names) for b in branches):
+            return None
+        return [b.expressions[at] for b in branches]
 
     def _sqlite_cast_type_texts(self) -> Dict[int, str]:
         """id(Cast node of the classification tree) -> the CAST's type name as
@@ -904,23 +1010,48 @@ class PlannerMixin(MixinHost):
     def _sqlite_column_table(self, col: Any, root: Any) -> Any:
         """The base TableSchema a column of ``root`` reads, or None (derived
         table, CTE, ambiguous or unknown)."""
+        source = self._sqlite_column_source(col, root)
+        return source if isinstance(source, TableSchema) else None
+
+    def _sqlite_column_source(self, col: Any, root: Any) -> Any:
+        """What a column of ``root`` reads: the base TableSchema (a table of the
+        main schema), the body (SELECT or set operation) of the derived table
+        or CTE it comes from, or None (ambiguous, another schema, unknown)."""
         sel = col.find_ancestor(sqlglot_exp.Select)
         if sel is None:
             return None
-        ctes = {c.alias.lower() for c in root.find_all(sqlglot_exp.CTE) if c.alias}
+        ctes: Dict[str, Any] = {}
+        for c in root.find_all(sqlglot_exp.CTE):
+            if c.alias:
+                # A name defined twice, or with a column list, cannot be told apart by name.
+                ctes[c.alias.lower()] = None if c.alias.lower() in ctes or c.args["alias"].columns else c.this
         sources: Dict[str, Any] = {}
         from_ = sel.args.get("from_") or sel.args.get("from")
         nodes = ([from_.this] if from_ is not None else []) + [j.this for j in sel.args.get("joins") or []]
         for n in nodes:
+            src: Any = None
             if isinstance(n, sqlglot_exp.Table):
                 name = n.name.lower()
-                ts = None if name in ctes or n.args.get("db") else self._schemas_lower.get(name)
-                sources[(n.alias_or_name or "").lower()] = ts
-            else:
-                sources[(getattr(n, "alias_or_name", "") or "").lower()] = None
+                db = n.args.get("db")
+                if name in ctes and not db:
+                    src = ctes[name]
+                elif db is None or db.name.lower() == "main":
+                    src = self._schemas_lower.get(name)
+            elif isinstance(n, sqlglot_exp.Subquery):
+                src = n.this
+            sources[(getattr(n, "alias_or_name", "") or "").lower()] = src
         if col.table:
             return sources.get(col.table.lower())
-        hits = [ts for ts in sources.values() if ts is None or col.name.lower() in {c.lower() for c in ts.columns}]
+        name = col.name.lower()
+
+        def has(src: Any) -> bool:
+            if isinstance(src, TableSchema):
+                return name in {c.lower() for c in src.columns} or (
+                    name in self._SQLITE_ROWID_NAMES and not src.without_rowid
+                )
+            return True  # a derived body may expose the name (a `*` hides it): an unresolved candidate
+
+        hits = [src for src in sources.values() if src is None or has(src)]
         return hits[0] if len(hits) == 1 else None
 
     def _is_sqlite_float_accumulator(self, upper_name: str) -> bool:
@@ -1684,8 +1815,14 @@ class PlannerMixin(MixinHost):
             else "SQLite" if self.dialect == Dialect.SQLITE
             else ("MariaDB" if self.subdialect == EngineSubdialect.MARIADB else "MySQL")
         )
+        accumulated = (
+            "accumulate(s) floating-point values" if self.dialect != Dialect.SQLITE else
+            "may accumulate floating-point values (SQLite cannot prove the argument is always an integer: a column "
+            "of a table that is not STRICT is not type-enforced, and arithmetic or REAL values are not exact; "
+            "declaring the table STRICT with an INTEGER column is the first remedy)"
+        )
         message = (
-            f"View '{self.logical_view_name}' refused: {', '.join(exprs)} accumulate(s) floating-point values, "
+            f"View '{self.logical_view_name}' refused: {', '.join(exprs)} {accumulated}, "
             f"and the live view's result depends on the order its plan reads the rows (floating-point addition "
             f"is not associative: 1e16 + 1.5 - 1e16 is 2.0 or 1.5). On {engine} that plan can change with no "
             f"write (ANALYZE or auto-analyze statistics, planner settings, a parallel read), changing the live "
@@ -3470,7 +3607,7 @@ class PlannerMixin(MixinHost):
                             )
                 elif item.arg_expr and _is_simple_column_expr(item.arg_expr.strip(), dialect=self.dialect):
                     col_ident = _unquote_ident(item.arg_expr, dialect=self.dialect)
-                    if col_ident.lower() not in col_map:
+                    if col_ident.lower() not in col_map and not self._is_implicit_sqlite_rowid(col_ident):
                         raise ValueError(
                             f"Aggregate argument column {col_ident!r} does not exist on table {self.primary_schema.name!r}"
                         )

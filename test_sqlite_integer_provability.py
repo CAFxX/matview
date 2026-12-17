@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""SQLite: SUM/AVG/TOTAL over an argument that is provably an INTEGER registers by default.
+
+SQLite adds floating-point values in the plan's row order, so a SUM over REAL values is refused by default
+(FLOAT_PLAN_DEPENDENT_REFUSED). An argument that is an integer in every row (an integer-only CASE, a
+comparison, LENGTH, COUNT, a rowid, a column derived from those through a subquery or CTE, a STRICT INTEGER
+column read through a `main.` qualifier) has an exact, order-independent sum: refusing it is a false refusal.
+
+The oracle is the original view run on the same database: after the initial population and after every
+INSERT/UPDATE/DELETE and a rollback, the maintained table equals it exactly (values and storage classes).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import unittest
+from collections import Counter
+from typing import Any, List, Optional, Sequence, Tuple
+
+from matview import Dialect, MaterializedViewManager
+from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, DiagnosedRefusal
+
+STRICT_OK = sqlite3.sqlite_version_info >= (3, 37, 0)
+
+PLAIN = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT)"
+STRICT = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT) STRICT"
+NO_ALIAS = "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT)"
+NO_ROWID = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT) WITHOUT ROWID"
+SEED = (
+    "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 0.5, 'xx'), (2, 'a', 2, 1.5, 'yyy'), (3, 'b', NULL, NULL, NULL),"
+    " (4, 'b', 5, 2.25, ''), (5, 'c', 9007199254740993, 1e16, 'zzzz')"
+)
+MUTATIONS = (
+    "INSERT INTO t (id, g, v, w, s) VALUES (6, 'a', 7, 3.5, 'q'), (7, 'd', NULL, NULL, 'r')",
+    "UPDATE t SET v = NULL, s = 'longer text' WHERE id = 2",
+    "UPDATE t SET g = 'b', v = 4, w = 0.25 WHERE id = 1",
+    "DELETE FROM t WHERE id = 6",
+    "DELETE FROM t WHERE g = 'c'",
+)
+
+
+def _cell(value: Any) -> Tuple[Any, ...]:
+    if isinstance(value, float):
+        return ("float", value.hex() if value == value else "nan")
+    return (type(value).__name__, value)
+
+
+def _rows(conn: sqlite3.Connection, sql: str) -> Counter[Tuple[Any, ...]]:
+    return Counter(tuple(_cell(c) for c in row) for row in conn.execute(sql).fetchall())
+
+
+def _register(conn: sqlite3.Connection, select: str, **kw: Any) -> Any:
+    return MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(
+        f"CREATE VIEW mv AS {select}", **kw
+    )
+
+
+def _refusal(conn: sqlite3.Connection, select: str) -> Optional[DiagnosedRefusal]:
+    try:
+        _register(conn, select)
+    except DiagnosedRefusal as exc:
+        return exc
+    return None
+
+
+class IntegerProvabilityBase(unittest.TestCase):
+    def conn(self, ddl: str, *extra_ddl: str, seed: str = "") -> sqlite3.Connection:
+        c = sqlite3.connect(":memory:")
+        self.addCleanup(c.close)
+        c.execute(ddl)
+        for statement in extra_ddl:
+            c.execute(statement)
+        c.execute(seed or SEED)
+        c.commit()
+        return c
+
+    def assert_registers_and_equals_live_view(
+        self, ddl: str, select: str, mutations: Sequence[str] = MUTATIONS, seed: str = ""
+    ) -> None:
+        conn = self.conn(ddl, seed=seed)
+        try:
+            plan = _register(conn, select)
+        except Exception as exc:  # a refusal (DiagnosedRefusal, UnsupportedMaterializedViewError) or a raw engine error
+            self.fail(f"not registered: {select}: {type(exc).__name__}: {exc}")
+
+        def check(stage: str) -> None:
+            self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select), stage)
+
+        check("initial population")
+        for statement in mutations:
+            conn.execute(statement)
+            conn.commit()
+            check(statement)
+        conn.execute("INSERT INTO t (id, g, v, w, s) VALUES (90, 'a', 11, 9, 'rolled back')")
+        conn.execute("UPDATE t SET v = 99 WHERE id = 4")
+        conn.rollback()
+        check("rollback")
+
+    def assert_refused_as_float(self, ddl: str, select: str) -> None:
+        refusal = _refusal(self.conn(ddl), select)
+        self.assertIsNotNone(refusal, select)
+        assert refusal is not None
+        self.assertEqual(refusal.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, select)
+
+
+PROVABLE_SELECTS: List[Tuple[str, str]] = [
+    ("integer-only CASE", "SELECT g, SUM(CASE WHEN v > 1 THEN 1 ELSE 0 END) AS n FROM t GROUP BY g"),
+    ("CASE without ELSE", "SELECT g, SUM(CASE WHEN v IS NULL THEN 1 END) AS n, TOTAL(CASE WHEN g = 'a' THEN 2 END) AS m FROM t GROUP BY g"),
+    ("CASE with a NULL result", "SELECT g, SUM(CASE WHEN v > 1 THEN NULL ELSE 1 END) AS n FROM t GROUP BY g"),
+    ("nested CASE", "SELECT g, AVG(CASE WHEN v > 1 THEN CASE WHEN v > 4 THEN 3 ELSE -2 END ELSE NULL END) AS a FROM t GROUP BY g"),
+    ("comparison", "SELECT g, SUM(v > 1) AS n, SUM(s LIKE 'y%') AS m, SUM(w IS NULL) AS k FROM t GROUP BY g"),
+    ("LENGTH", "SELECT g, SUM(LENGTH(s)) AS n, TOTAL(LENGTH(s)) AS m FROM t GROUP BY g"),
+    ("INSTR/UNICODE", "SELECT g, SUM(INSTR(s, 'y')) AS n, SUM(UNICODE(s)) AS m FROM t GROUP BY g"),
+    ("COALESCE of integers", "SELECT g, SUM(COALESCE(LENGTH(s), 0)) AS n FROM t GROUP BY g"),
+    ("rowid alias", "SELECT g, SUM(id) AS n, AVG(id) AS a FROM t GROUP BY g"),
+    ("implicit rowid", "SELECT g, SUM(rowid) AS n FROM t GROUP BY g"),
+    ("qualified implicit rowid", "SELECT x.g, SUM(x._rowid_) AS n FROM t AS x GROUP BY x.g"),
+    ("COUNT in a derived table", "SELECT SUM(c) AS n FROM (SELECT g, COUNT(*) AS c FROM t GROUP BY g)"),
+    ("COUNT in a CTE", "WITH x AS (SELECT g, COUNT(v) AS c FROM t GROUP BY g) SELECT SUM(c) AS n, AVG(c) AS a FROM x"),
+    ("derived CASE through two levels", "SELECT SUM(k) AS n FROM (SELECT j AS k FROM (SELECT CASE WHEN v > 1 THEN 1 ELSE 0 END AS j FROM t))"),
+    ("UNION ALL of integers", "SELECT SUM(c) AS n FROM (SELECT COUNT(*) AS c FROM t UNION ALL SELECT LENGTH(s) FROM t)"),
+]
+
+
+class TestProvablyIntegerArgumentsRegister(IntegerProvabilityBase):
+    def test_provably_integer_arguments_register_and_equal_the_live_view(self) -> None:
+        for label, select in PROVABLE_SELECTS:
+            for ddl in (PLAIN,) + ((STRICT,) if STRICT_OK else ()):
+                with self.subTest(label=label, strict=ddl is STRICT):
+                    if label == "implicit rowid" or label == "qualified implicit rowid":
+                        if ddl is STRICT:
+                            continue
+                    self.assert_registers_and_equals_live_view(ddl, select)
+
+    def test_strict_table_with_schema_qualifier_keeps_its_integer_typing(self) -> None:
+        if not STRICT_OK:
+            self.skipTest("STRICT tables need SQLite >= 3.37")
+        for qualifier in ("main.t", "MAIN.t", "main.t AS x", "main.t AS x JOIN main.t AS y ON y.id = x.id"):
+            select = f"SELECT {'x.' if ' x' in qualifier else ''}g, SUM({'x.' if ' x' in qualifier else ''}v) AS s FROM {qualifier} GROUP BY 1"
+            with self.subTest(qualifier=qualifier):
+                self.assert_registers_and_equals_live_view(STRICT, select)
+
+GENERATED_DDL = (
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT, "
+    "n INTEGER AS (LENGTH(s)), m INTEGER GENERATED ALWAYS AS (CASE WHEN v > 1 THEN 1 ELSE 0 END) STORED, "
+    "q INTEGER AS (n + 1), r INTEGER AS (n), rr REAL AS (n), f INTEGER AS (w * 2), x TEXT AS (CAST(LENGTH(s) AS TEXT))){strict}"
+)
+
+
+class TestGeneratedColumns(IntegerProvabilityBase):
+    def test_generated_column_is_an_integer_when_its_expression_is(self) -> None:
+        for strict in ("", " STRICT") if STRICT_OK else ("",):
+            for select in (
+                "SELECT g, SUM(n) AS a, SUM(m) AS b, AVG(r) AS c FROM t GROUP BY g",
+                "SELECT g, TOTAL(m) AS a FROM t GROUP BY g",
+            ):
+                with self.subTest(strict=strict, select=select):
+                    self.assert_registers_and_equals_live_view(GENERATED_DDL.format(strict=strict), select)
+
+    def test_generated_column_with_an_unprovable_expression_or_another_affinity_is_refused(self) -> None:
+        for strict in ("", " STRICT") if STRICT_OK else ("",):
+            for column in ("q", "f", "x", "rr"):
+                with self.subTest(strict=strict, column=column):
+                    self.assert_refused_as_float(
+                        GENERATED_DDL.format(strict=strict), f"SELECT g, SUM({column}) AS a FROM t GROUP BY g"
+                    )
+
+class TestUnprovableArgumentsStayRefused(IntegerProvabilityBase):
+    def test_unprovable_arguments_are_still_refused_as_float(self) -> None:
+        cases = [
+            (PLAIN, "SELECT g, SUM(CASE WHEN v > 1 THEN v ELSE 0 END) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(CASE WHEN v > 1 THEN 1 ELSE 0.5 END) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(CASE WHEN v > 1 THEN 1.0 ELSE 0 END) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(CASE WHEN v > 1 THEN 1 ELSE w END) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(w) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(v) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(LENGTH(s) + 1) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT g, SUM(COALESCE(LENGTH(s), w)) AS n FROM t GROUP BY g"),
+            (NO_ALIAS, "SELECT g, SUM(id) AS n FROM t GROUP BY g"),
+            (NO_ROWID, "SELECT g, SUM(id) AS n FROM t GROUP BY g"),
+            (PLAIN, "SELECT SUM(a) AS n FROM (SELECT g, AVG(v) AS a FROM t GROUP BY g)"),
+            (PLAIN, "SELECT SUM(a) AS n FROM (SELECT g, SUM(v) AS a FROM t GROUP BY g)"),
+            (PLAIN, "SELECT SUM(a) AS n FROM (SELECT COUNT(*) AS a FROM t UNION ALL SELECT w FROM t)"),
+            (PLAIN, "SELECT SUM(v) AS n FROM (SELECT * FROM t LIMIT 100)"),
+            (PLAIN, "SELECT SUM(v) AS n FROM (SELECT * FROM t UNION ALL SELECT * FROM t)"),
+            (PLAIN, "WITH RECURSIVE r AS (SELECT id AS a FROM t UNION SELECT a FROM r WHERE a < 0) SELECT SUM(a) AS n FROM r"),
+        ]
+        for ddl, select in cases:
+            with self.subTest(select=select, ddl=ddl[:60]):
+                self.assert_refused_as_float(ddl, select)
+
+
+class TestRefusalWording(IntegerProvabilityBase):
+    def test_refusal_message_names_the_missing_proof_and_leads_with_strict(self) -> None:
+        refusal = _refusal(self.conn(PLAIN), "SELECT g, SUM(v) AS n FROM t GROUP BY g")
+        assert refusal is not None
+        self.assertIn("cannot prove the argument is always an integer", str(refusal))
+        self.assertIn("STRICT", str(refusal).split("Remedies:")[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
