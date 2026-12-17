@@ -3038,10 +3038,7 @@ MUTANTS = (
         source_path="matview/sql_frontend.py",
         original="            if sql.strip().isidentifier():\n",
         replacement="            if False:\n",
-        target_test=(
-            "test_generated_code_environment.TestUnparsedCommandRefusal."
-            "test_sqlite_column_named_fetch_registers_under_default_settings"
-        ),
+        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_unquoted_fetch_is_a_column_name",
     ),
     Mutant(
         name="pg-numeric-underscores-drops-leading-dot",
@@ -3542,6 +3539,34 @@ MUTANTS = (
         target_test=(
             "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
         ),
+    ),
+    Mutant(
+        name="sqlite-unquoted-fetch-is-a-clause",
+        source_path="matview/sql_frontend.py",
+        original="    if token_type == SQLGlotTokenType.FETCH:\n        return True\n",
+        replacement="    if token_type == SQLGlotTokenType.FETCH:\n        return False\n",
+        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_unquoted_fetch_is_a_column_name",
+    ),
+    Mutant(
+        name="sqlite-offset-after-operand-position-is-a-clause",
+        source_path="matview/sql_frontend.py",
+        original="        and tokens[index - 1].token_type in _OPERAND_EXPECTED_AFTER\n",
+        replacement="        and False\n",
+        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_keywords_that_sqlite_reads_as_column_names_match_the_live_view",
+    ),
+    Mutant(
+        name="sqlite-group-by-offset-is-a-clause",
+        source_path="matview/sql_frontend.py",
+        original="SQLGlotTokenType.WHERE, SQLGlotTokenType.GROUP_BY, SQLGlotTokenType.HAVING,",
+        replacement="SQLGlotTokenType.WHERE, SQLGlotTokenType.HAVING,",
+        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_keywords_that_sqlite_reads_as_column_names_match_the_live_view",
+    ),
+    Mutant(
+        name="sqlite-keyword-names-left-unquoted",
+        source_path="matview/sql_frontend.py",
+        original="""out.append(f'"{text}"' if dialect == Dialect.SQLITE and""",
+        replacement="""out.append(f'"{text}"' if False and""",
+        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
     ),
 )
 
