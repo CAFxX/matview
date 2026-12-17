@@ -157,9 +157,17 @@ class SQLiteDialectMixin(MixinHost):
             why = "a source it reads is not a base table (a subquery, CTE or function)"
         else:
             counts: Dict[str, int] = {}
-            for ts in schemas:
+            for position, ts in enumerate(schemas):
                 assert ts is not None
-                for name in {c.lower() for c in ts.columns}:
+                # `*` lists a column named by USING (or shared by a NATURAL join) once: it is not a collision.
+                collapsed: Set[str] = set()
+                if position:
+                    join = root.args["joins"][position - 1]
+                    if join.args.get("using"):
+                        collapsed = {u.name.lower() for u in join.args["using"]}
+                    elif str(join.args.get("method") or "").upper() == "NATURAL":
+                        collapsed = set(counts)
+                for name in {c.lower() for c in ts.columns} - collapsed:
                     counts[name] = counts.get(name, 0) + 1
             shared = sorted(n for n, k in counts.items() if k > 1)
             if shared:

@@ -845,12 +845,14 @@ class PlannerMixin(MixinHost):
         REAL, TEXT or BLOB), so that a SUM over it is exact whatever the row
         order. Provable: an integer literal, ``CAST(... AS INTEGER)`` (fractions
         truncated, TEXT converted), a comparison or boolean operator, LENGTH,
-        INSTR, UNICODE, COUNT and the ranking window functions, ABS / COALESCE /
-        NULLIF / IIF / MIN / MAX / SUM of provable operands, a CASE whose every
+        INSTR, UNICODE, COUNT and the ranking window functions, COALESCE /
+        NULLIF / IIF / MIN / MAX of provable operands, a CASE whose every
         result is provable, an INTEGER PRIMARY KEY rowid alias or the implicit
         rowid, a bare non-generated INT/INTEGER column of a STRICT table, and a
         column of a subquery or CTE whose defining expression is provable.
-        Arithmetic is unprovable (an int64 overflow yields REAL), and so is any
+        Arithmetic is unprovable (an int64 overflow yields REAL), and so are ABS and SUM
+        (they raise "integer overflow" on INT64_MIN or an overflowing total, in the
+        trigger that evaluates them rather than on a read of the live view), and any
         other column (a non-STRICT column stores 1.5 as REAL whatever its
         declared type). ``seen`` guards a recursive CTE."""
         while isinstance(arg, (sqlglot_exp.Paren, sqlglot_exp.Alias)):
@@ -893,7 +895,7 @@ class PlannerMixin(MixinHost):
             operands = [arg.this, *arg.expressions]
         elif isinstance(arg, sqlglot_exp.If):
             operands = [arg.args.get("true"), arg.args.get("false")]
-        elif isinstance(arg, (sqlglot_exp.Abs, sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max, sqlglot_exp.Sum)):
+        elif isinstance(arg, (sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max)):
             operands = [arg.this]
         else:
             return False
@@ -956,7 +958,12 @@ class PlannerMixin(MixinHost):
             else:
                 return None
         first = branches[0]  # the left-most branch names the columns
-        if any(isinstance(p, sqlglot_exp.Star) or isinstance(p.unalias(), sqlglot_exp.Star) for b in branches for p in b.expressions):
+        if any(
+            isinstance(p.unalias(), sqlglot_exp.Star)
+            or (isinstance(p.unalias(), sqlglot_exp.Column) and isinstance(p.unalias().this, sqlglot_exp.Star))
+            for b in branches
+            for p in b.expressions
+        ):  # `*` or `alias.*` (not COUNT(*)) hides the names
             return None
         names = [p.alias_or_name.lower() for p in first.expressions]
         if names.count(name.lower()) != 1:
@@ -1013,6 +1020,25 @@ class PlannerMixin(MixinHost):
         source = self._sqlite_column_source(col, root)
         return source if isinstance(source, TableSchema) else None
 
+    @staticmethod
+    def _sqlite_visible_cte(table: Any) -> Optional[Tuple[Any]]:
+        """``(body,)`` of the CTE an unqualified table reference names, resolved by lexical scope: SQLite makes
+        every CTE of a WITH visible to the statement that owns it, to that statement's nested scopes and to the
+        other CTEs of the same WITH (before or after), and to nothing outside. The innermost declaration wins.
+        ``(None,)`` when the name cannot be told apart by name (declared twice in one WITH, given a column list,
+        or recursive); None when it names no CTE at all, so the name is a base table."""
+        name = table.name.lower()
+        node = table.parent
+        while node is not None:
+            with_node = node.args.get("with_") or node.args.get("with")
+            if isinstance(with_node, sqlglot_exp.With):
+                found = [c for c in with_node.expressions if isinstance(c, sqlglot_exp.CTE) and (c.alias or "").lower() == name]
+                if found:
+                    unusable = len(found) > 1 or found[0].args["alias"].columns or with_node.args.get("recursive")
+                    return (None,) if unusable else (found[0].this,)
+            node = node.parent
+        return None
+
     def _sqlite_column_source(self, col: Any, root: Any) -> Any:
         """What a column of ``root`` reads: the base TableSchema (a table of the
         main schema), the body (SELECT or set operation) of the derived table
@@ -1020,11 +1046,6 @@ class PlannerMixin(MixinHost):
         sel = col.find_ancestor(sqlglot_exp.Select)
         if sel is None:
             return None
-        ctes: Dict[str, Any] = {}
-        for c in root.find_all(sqlglot_exp.CTE):
-            if c.alias:
-                # A name defined twice, or with a column list, cannot be told apart by name.
-                ctes[c.alias.lower()] = None if c.alias.lower() in ctes or c.args["alias"].columns else c.this
         sources: Dict[str, Any] = {}
         from_ = sel.args.get("from_") or sel.args.get("from")
         nodes = ([from_.this] if from_ is not None else []) + [j.this for j in sel.args.get("joins") or []]
@@ -1033,8 +1054,9 @@ class PlannerMixin(MixinHost):
             if isinstance(n, sqlglot_exp.Table):
                 name = n.name.lower()
                 db = n.args.get("db")
-                if name in ctes and not db:
-                    src = ctes[name]
+                visible = self._sqlite_visible_cte(n) if not db else None
+                if visible is not None:
+                    src = visible[0]
                 elif db is None or db.name.lower() == "main":
                     src = self._schemas_lower.get(name)
             elif isinstance(n, sqlglot_exp.Subquery):
