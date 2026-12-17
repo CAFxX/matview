@@ -1,16 +1,17 @@
 # Source this file, then call `docker_pull_retry IMAGE` or `apt_install PKG...`.
 #
-# Bounded retries, so a transient registry or mirror outage (e.g. a 504 from
-# auth.docker.io) does not fail a CI job: up to four attempts, sleeping 5, 15 and
-# 45 seconds between them. Every failed attempt is printed; after the last one
-# the call returns 1. Sourced (not executed) so that it calls whatever `docker`
-# and `sudo` the caller sees, including the shell functions scripts/presubmit.py
-# defines to run the workflow steps locally.
+# Bounded retries, so a transient registry or mirror outage (e.g. a 504 or an auth
+# error from auth.docker.io, which lasted several minutes on 2026-12-16) does not
+# fail a CI job: up to six attempts, sleeping 5, 15, 45, 120 and 240 seconds
+# between them (about 7 minutes in all). Every failed attempt is printed; after the
+# last one the call returns 1. Sourced (not executed) so that it calls whatever
+# `docker` and `sudo` the caller sees, including the shell functions
+# scripts/presubmit.py defines to run the workflow steps locally.
 #
 # CI_RETRY_DELAYS overrides the backoff (space-separated seconds; the attempt
 # count is one more than the number of delays). Tests set it to "0 0 0".
 ci_retry() {
-  _cr_delays=${CI_RETRY_DELAYS-"5 15 45"}
+  _cr_delays=${CI_RETRY_DELAYS-"5 15 45 120 240"}
   _cr_attempt=1
   until "$@"; do
     if [ -z "$_cr_delays" ]; then
