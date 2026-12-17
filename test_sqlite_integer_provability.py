@@ -17,7 +17,7 @@ import unittest
 from collections import Counter
 from typing import Any, List, Optional, Sequence, Tuple
 
-from matview import Dialect, MaterializedViewManager
+from matview import Dialect, MaterializedViewManager, generate_materialized_view, parse_table_schema
 from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, DiagnosedRefusal
 
 STRICT_OK = sqlite3.sqlite_version_info >= (3, 37, 0)
@@ -324,6 +324,155 @@ class TestLexicalCteScope(IntegerProvabilityBase):
         self.assert_refused_or_exact(
             "WITH c AS (SELECT g, 1 AS w FROM t) SELECT c.g, SUM(c.w) AS s FROM t AS c GROUP BY c.g"
         )
+
+
+class TestNameAndFunctionResolution(IntegerProvabilityBase):
+    """Every name-based trust decision of the classifier is resolved the way SQLite resolves it: identifiers fold
+    ASCII case only, a built-in replaced by an application function is not the built-in, and a keyword-like word is
+    a literal only where no column has that name. All the views below sum a REAL column, so they stay refused."""
+
+    def refused(self, conn: sqlite3.Connection, select: str) -> None:
+        refusal = _refusal(conn, select)
+        self.assertIsNotNone(refusal, select)
+        assert refusal is not None
+        self.assertEqual(refusal.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, select)
+
+    def test_a_cte_named_like_a_table_up_to_non_ascii_case_is_not_the_table(self) -> None:
+        # SQLite folds ASCII case only: the CTE "Ä" and the table "ä" are different names.
+        conn = self.conn(
+            'CREATE TABLE "ä" (id INTEGER PRIMARY KEY, g TEXT, x REAL)',
+            "CREATE TABLE t2 (g TEXT PRIMARY KEY)",
+            seed="INSERT INTO t2 VALUES ('a')",
+        )
+        conn.execute('INSERT INTO "ä" VALUES (1, \'a\', 1e308), (3, \'a\', 1e308)')
+        conn.commit()
+        self.refused(
+            conn,
+            'WITH "Ä" AS (SELECT 1 AS x) SELECT "ä".g, SUM("ä".x) AS s FROM "ä" JOIN t2 ON t2.g = "ä".g GROUP BY "ä".g',
+        )
+
+    def test_tables_named_alike_up_to_non_ascii_case_keep_their_own_schemas(self) -> None:
+        real = 'CREATE TABLE "ä" (id INTEGER PRIMARY KEY, g TEXT, x REAL)'
+        strict = 'CREATE TABLE "Ä" (id INTEGER PRIMARY KEY, g TEXT, x INTEGER) STRICT'
+        for ddls in ((real, strict), (strict, real)):
+            with self.subTest(order=ddls[0][:16]):
+                conn = self.conn(ddls[0], ddls[1], seed='INSERT INTO "ä" VALUES (1, \'a\', 1e308), (3, \'a\', 1e308)')
+                self.refused(conn, 'SELECT g, SUM(x) AS s FROM "ä" GROUP BY g')
+
+    def test_ascii_case_variants_of_a_cte_name_are_the_cte(self) -> None:
+        self.assert_registers_and_equals_live_view(
+            PLAIN, "WITH A AS (SELECT 1 AS w) SELECT SUM(a.w) AS n FROM a, main.t AS r"
+        )
+
+    def test_application_function_replacing_a_built_in_is_not_trusted(self) -> None:
+        class MaxOfArgument:
+            def __init__(self) -> None:
+                self.best: Any = None
+
+            def step(self, value: Any) -> None:
+                self.best = value if self.best is None or (value is not None and value > self.best) else self.best
+
+            def finalize(self) -> Any:
+                return self.best
+
+        scalars = [
+            ("like", 2, "SELECT g, SUM(g LIKE w) AS s FROM t GROUP BY g"),
+            ("glob", 2, "SELECT g, SUM(g GLOB w) AS s FROM t GROUP BY g"),
+            ("regexp", 2, "SELECT g, SUM(g REGEXP w) AS s FROM t GROUP BY g"),
+            ("length", 1, "SELECT g, SUM(LENGTH(w)) AS s FROM t GROUP BY g"),
+            ("instr", 2, "SELECT g, SUM(INSTR(s, g)) AS n FROM t GROUP BY g"),
+            ("unicode", 1, "SELECT g, SUM(UNICODE(s)) AS n FROM t GROUP BY g"),
+            ("coalesce", 2, "SELECT g, SUM(COALESCE(v, 1)) AS n FROM t GROUP BY g"),
+            ("ifnull", 2, "SELECT g, SUM(IFNULL(v, 1)) AS n FROM t GROUP BY g"),
+            ("iif", 3, "SELECT g, SUM(IIF(v > 1, 1, 2)) AS n FROM t GROUP BY g"),
+            ("nullif", 2, "SELECT g, SUM(NULLIF(1, v)) AS n FROM t GROUP BY g"),
+            ("min", 2, "SELECT g, SUM(MIN(1, 2)) AS n FROM t GROUP BY g"),
+            ("max", 2, "SELECT g, SUM(MAX(1, 2)) AS n FROM t GROUP BY g"),
+        ]
+        for name, narg, select in scalars:
+            with self.subTest(function=name, arity=narg, select=select):
+                conn = self.conn(PLAIN)
+                conn.create_function(name, narg, lambda *a: 1.5, deterministic=True)
+                self.refused(conn, select)
+        aggregates = [
+            ("count", 1, "SELECT SUM(c) AS s FROM (SELECT g, COUNT(w) AS c FROM t GROUP BY g)"),
+            ("count", 1, "WITH x AS (SELECT g, COUNT(w) AS c FROM t GROUP BY g) SELECT SUM(c) AS s FROM x"),
+            ("max", 1, "SELECT SUM(m) AS s FROM (SELECT g, MAX(w) AS m FROM t GROUP BY g)"),
+        ]
+        for name, narg, select in aggregates:
+            with self.subTest(aggregate=name, select=select):
+                conn = self.conn(PLAIN)
+                conn.create_aggregate(name, narg, MaxOfArgument)
+                self.refused(conn, select)
+
+    def test_like_with_an_escape_clause_is_implemented_by_the_three_argument_function_and_not_provable(self) -> None:
+        # like(y, x, z) can be replaced as well (a 3-argument replacement also breaks the engine's own catalog
+        # queries, so the replacement itself cannot be exercised): the form is never trusted.
+        self.refused(self.conn(PLAIN), "SELECT g, SUM(g LIKE w ESCAPE 'x') AS s FROM t GROUP BY g")
+
+    def test_application_functions_that_replace_other_built_ins_do_not_block_the_view(self) -> None:
+        select = "SELECT g, SUM(g LIKE 'a%') AS n, SUM(LENGTH(s)) AS m FROM t GROUP BY g"
+        conn = self.conn(PLAIN)
+        conn.create_function("upper", 1, lambda a: a, deterministic=True)  # replaces a built-in the view never calls
+        conn.create_function("my_fn", 1, lambda a: a, deterministic=True)  # a name that is no built-in's
+        try:
+            plan = _register(conn, select)
+        except Exception as exc:
+            self.fail(f"not registered: {type(exc).__name__}: {exc}")
+        self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select))
+
+    def test_true_and_false_are_literals_only_where_no_column_has_that_name(self) -> None:
+        ddl = 'CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, "true" REAL, "False" REAL, v INTEGER)'
+        seed = "INSERT INTO t VALUES (1, 'a', 1e308, 1e308, 1), (3, 'a', 1e308, 1e308, 2)"
+        for select in (
+            "SELECT g, SUM(true) AS s FROM t GROUP BY g",
+            "SELECT g, SUM(TRUE) AS s FROM t GROUP BY g",
+            "SELECT g, SUM(false) AS s FROM t GROUP BY g",
+            "SELECT g, SUM(CASE WHEN v > 1 THEN true ELSE 1 END) AS s FROM t GROUP BY g",
+            "SELECT g, SUM(COALESCE(false, 1)) AS s FROM t GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                self.refused(self.conn(ddl, seed=seed), select)
+
+    def test_true_and_false_stay_literals_when_a_column_is_named_otherwise(self) -> None:
+        self.assert_registers_and_equals_live_view(
+            PLAIN, "SELECT g, SUM(true) AS a, SUM(CASE WHEN v > 1 THEN FALSE ELSE true END) AS b FROM t GROUP BY g"
+        )
+
+    def test_a_column_list_renames_the_columns_of_a_cte_by_position(self) -> None:
+        for select in (
+            # b is the second column of the body (the REAL w), whichever name the body gives its columns; the
+            # set operations keep the CTE from being inlined
+            "WITH c(a, b) AS (SELECT 1 AS b, w AS a FROM t UNION ALL SELECT 2, w FROM t) SELECT SUM(b) AS s FROM c",
+            "WITH c(a, b) AS (SELECT 1 AS b, w AS a FROM t UNION ALL SELECT 2, w FROM t) SELECT SUM(c.b) AS s FROM c",
+            "WITH c(a, b) AS (SELECT 1 AS b, w AS a FROM t) SELECT SUM(b) AS s FROM c",
+        ):
+            with self.subTest(select=select):
+                self.refused(self.conn(PLAIN), select)
+
+    def test_true_and_false_are_columns_where_an_alias_or_a_column_list_names_them(self) -> None:
+        for select in (
+            'SELECT g, SUM(true) AS s FROM (SELECT g, w AS "true" FROM t UNION ALL SELECT g, w FROM t) GROUP BY g',
+            'WITH c("false", g) AS (SELECT w, g FROM t UNION ALL SELECT w, g FROM t) SELECT g, SUM(false) AS s FROM c GROUP BY g',
+        ):
+            with self.subTest(select=select):
+                self.refused(self.conn(PLAIN), select)
+
+    def test_offline_generation_assumes_no_built_in_to_be_the_one_that_runs(self) -> None:
+        # without a connection the function catalog is unknown: an application function may replace any built-in
+        for select in (
+            "SELECT g, SUM(LENGTH(s)) AS n FROM t GROUP BY g",
+            "SELECT g, SUM(g LIKE 'a%') AS n FROM t GROUP BY g",
+            "SELECT g, SUM(COALESCE(v, 1)) AS n FROM t GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                with self.assertRaises(DiagnosedRefusal) as caught:
+                    generate_materialized_view(
+                        parse_table_schema(PLAIN, dialect=Dialect.SQLITE),
+                        f"CREATE VIEW v AS {select};",
+                        dialect=Dialect.SQLITE,
+                    )
+                self.assertEqual(caught.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
 
 
 class TestRefusalWording(IntegerProvabilityBase):

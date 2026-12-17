@@ -873,6 +873,24 @@ def with_sqlite_function_classes(conn: Any, spec: ViewSpec) -> ViewSpec:
     return replace(spec, nondeterministic_calls=nondeterministic, application_functions=application)
 
 
+def sqlite_shadowing_functions(conn: Any) -> Optional[Tuple[str, ...]]:
+    """UPPER names of the application-defined functions of ``conn`` (scalar, aggregate or window) whose name is
+    also a built-in's: an unqualified call of such a name, or the LIKE / GLOB operator for ``like`` / ``glob``,
+    runs the application's code. None when ``PRAGMA function_list`` cannot be read."""
+    try:
+        rows = _rows(conn, "PRAGMA function_list")
+    except Exception:
+        return None
+    builtin = {str(r[0]).upper() for r in rows if int(r[1]) == 1}
+    application = {str(r[0]).upper() for r in rows if int(r[1]) == 0}
+    return tuple(sorted(application & builtin))
+
+
+def with_sqlite_shadowing_functions(conn: Any, spec: ViewSpec) -> ViewSpec:
+    """``spec`` with ``sqlite_shadowing_functions`` recorded from ``conn``."""
+    return replace(spec, sqlite_shadowing_functions=sqlite_shadowing_functions(conn))
+
+
 def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -> List[Tuple[str, str]]:
     """Built-in functions that sqlglot models (min, max, abs, lower, md5, ...)
     for which the engine also has a user-defined function of the same name

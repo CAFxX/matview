@@ -142,12 +142,15 @@ class SQLiteDialectMixin(MixinHost):
         ]
         if not stars:
             return
-        ctes = {c.alias.lower() for c in root.find_all(sqlglot_exp.CTE) if c.alias}
+        # SQLite folds ASCII case only. A CTE of the name anywhere in the statement makes the source count as a
+        # CTE: only ever a refusal, never a registration.
+        ctes = {ascii_fold(c.alias) for c in root.find_all(sqlglot_exp.CTE) if c.alias}
+        by_name = {ascii_fold(k): ts for k, ts in self.schemas.items()}
         sources = [root.args["from_"].this, *(j.this for j in root.args["joins"])]
         schemas = [
-            self._schemas_lower.get(s.name.lower())
-            if isinstance(s, sqlglot_exp.Table) and s.name.lower() not in ctes
-            and (not s.args.get("db") or s.args["db"].name.lower() == "main") else None
+            by_name.get(ascii_fold(s.name))
+            if isinstance(s, sqlglot_exp.Table) and ascii_fold(s.name) not in ctes
+            and (not s.args.get("db") or ascii_fold(s.args["db"].name) == "main") else None
             for s in sources
         ]
         why: Optional[str] = None
@@ -164,10 +167,10 @@ class SQLiteDialectMixin(MixinHost):
                 if position:
                     join = root.args["joins"][position - 1]
                     if join.args.get("using"):
-                        collapsed = {u.name.lower() for u in join.args["using"]}
+                        collapsed = {ascii_fold(u.name) for u in join.args["using"]}
                     elif str(join.args.get("method") or "").upper() == "NATURAL":
                         collapsed = set(counts)
-                for name in {c.lower() for c in ts.columns} - collapsed:
+                for name in {ascii_fold(c) for c in ts.columns} - collapsed:
                     counts[name] = counts.get(name, 0) + 1
             shared = sorted(n for n, k in counts.items() if k > 1)
             if shared:
