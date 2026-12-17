@@ -721,6 +721,37 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
         self.assertNotIn("VALUES(", pop_sql)
 
 
+class TestKeywordValueGroupKeys(unittest.TestCase):
+    """``GROUP BY g, NULL`` / ``GROUP BY TRUE``: a keyword value is a constant, never a column to quote."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT);"
+    _KEYWORD_VALUES = frozenset({"NULL", "TRUE", "FALSE"})
+
+    def test_no_generated_statement_quotes_a_keyword_value_as_an_identifier(self) -> None:
+        from sqlglot import TokenType, tokenize
+
+        for dialect, read in (("mysql:8.4", "mysql"), ("postgres:18", "postgres"), ("sqlite", "sqlite")):
+            for select in (
+                "SELECT g, COUNT(*) AS n FROM t GROUP BY g, NULL",
+                "SELECT g, COUNT(x) AS s FROM t GROUP BY TRUE, g",
+                "SELECT COUNT(*) AS n FROM t GROUP BY FALSE",
+            ):
+                with self.subTest(dialect=dialect, select=select), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    plan = generate_materialized_view(
+                        self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                    )
+                    statements = [
+                        item for value in vars(plan).values() for item in (value if isinstance(value, (list, tuple)) else [value])
+                        if isinstance(item, str)
+                    ]
+                    quoted = [
+                        token.text for sql in statements for token in tokenize(sql, read=read)
+                        if token.token_type == TokenType.IDENTIFIER and token.text.upper() in self._KEYWORD_VALUES
+                    ]
+                    self.assertEqual(quoted, [])
+
+
 class TestNativeEngineCodegenExecution(unittest.TestCase):
     """Live PostgreSQL & MySQL/MariaDB native codegen verification when DSN env vars are set."""
 

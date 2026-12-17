@@ -26,6 +26,7 @@ from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, Sco
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
+    _is_plain_ascii_identifier,
     _is_simple_column_expr,
     _is_untyped_null_expr,
     _is_word_or_ident_token,
@@ -7230,18 +7231,7 @@ class DialectBaseMixin(MixinHost):
         the view-output types of the keys, used to give equal non-character values
         one text across all the expressions that feed a key (see
         ``_mysql_typed_key_value``)."""
-        def _clean_pk_arg(e: str) -> str:
-            s = e.strip()
-            if not s:
-                return s
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
-                return self._q(s)
-            m_dot = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", s)
-            if m_dot:
-                return f"{m_dot.group(1)}.{self._q(m_dot.group(2))}"
-            return s
-
-        cleaned_exprs = [_clean_pk_arg(e) for e in group_exprs]
+        cleaned_exprs = [self._quote_column_operand(e, quote_table=False) for e in group_exprs]
         if self.dialect == Dialect.SQLITE:
             return " || '|' || ".join(
                 self._sqlite_canonical_pk_term(self._sqlite_collation_folded(e) if collation_aware else e)
@@ -7292,6 +7282,36 @@ class DialectBaseMixin(MixinHost):
             return f"CONCAT_WS('|', {', '.join(parts)}) COLLATE utf8mb4_bin"
         return " || '|' || ".join(self._sqlite_canonical_pk_term(e) for e in cleaned_exprs)
 
+    def _quote_column_operand(self, expr: str, *, quote_table: bool) -> str:
+        """``expr`` with its column name (and, when ``quote_table``, its table qualifier) quoted if it is a bare,
+        optionally table-qualified column reference; any other expression stays as written.
+
+        NULL and TRUE/FALSE read as bare words but are keyword values, and CURRENT_DATE is a niladic function: quoting
+        them would name a column that does not exist.
+        """
+        text = expr.strip()
+        try:
+            node = parse_sql_ast(text, dialect=self.dialect) if text else None
+        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
+            node = None
+        if isinstance(node, sqlglot_exp.Column):
+            name, table = node.this, node.args.get("table")
+            if not (isinstance(name, sqlglot_exp.Identifier) and not name.quoted and _is_plain_ascii_identifier(name.name)):
+                return text
+            if table is None:
+                return self._q(name.name)
+            if (
+                isinstance(table, sqlglot_exp.Identifier) and not table.quoted and _is_plain_ascii_identifier(table.name)
+                and not node.args.get("db")
+            ):
+                return f"{self._q(table.name) if quote_table else table.name}.{self._q(name.name)}"
+            return text
+        # A word the parser does not read as a column (``set``, ``end``) is still one, except a keyword value or a
+        # niladic function.
+        if _is_plain_ascii_identifier(text) and not isinstance(node, (sqlglot_exp.Null, sqlglot_exp.Boolean, sqlglot_exp.Func)):
+            return self._q(text)
+        return text
+
     def _group_by_exprs_for_query(
         self,
         group_exprs: Sequence[str],
@@ -7299,16 +7319,7 @@ class DialectBaseMixin(MixinHost):
         *,
         key_types: Optional[Sequence[Optional[str]]] = None,
     ) -> List[str]:
-        def _clean_grp(g: str) -> str:
-            s = g.strip()
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
-                return self._q(s)
-            m_dot = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", s)
-            if m_dot:
-                return f"{self._q(m_dot.group(1))}.{self._q(m_dot.group(2))}"
-            return s
-
-        cleaned = [_clean_grp(g) for g in group_exprs]
+        cleaned = [self._quote_column_operand(g, quote_table=True) for g in group_exprs]
         if (
             include_canonical_pk
             and self.dialect == Dialect.MYSQL

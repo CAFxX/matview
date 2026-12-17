@@ -2954,8 +2954,9 @@ class PlannerMixin(MixinHost):
         sg_dialect = _sqlglot_dialect(self.dialect)
         for g in self.view.group_by_cols:
             gs = g.strip()
-            if _is_positional_ref(gs, self.dialect):
-                pos = int(gs) - 1
+            position = _group_by_position(gs, self.dialect, self.subdialect)
+            if position is not None:
+                pos = position - 1
                 if 0 <= pos < len(self.view.select_items):
                     resolved.append(self.view.select_items[pos].raw_expr.strip())
                     continue
@@ -3882,6 +3883,18 @@ class PlannerMixin(MixinHost):
             return None
         return f"{self._q(column)}({self._MYSQL_KEY_PREFIX_CHARS})"
 
+    def _mysql_zero_width_column(self, column: str) -> bool:
+        """True for a MySQL/MariaDB output column of a zero-length string type (``VARBINARY(0)``, what the
+        server reports for the literal NULL): it cannot be indexed (error 1167)."""
+        if self.dialect != Dialect.MYSQL:
+            return False
+        bound = self._bound_output_type(column)
+        tt = parse_type_text(bound, Dialect.MYSQL) if bound else None
+        return (
+            tt is not None and tt.params is not None and len(tt.params) == 1 and tt.params_are_ints
+            and tt.head_words in _MYSQL_ZERO_WIDTH_TYPE_WORDS and tt.param_int(0) == 0
+        )
+
     def _indexed_column_names_lower(self, auto_group_cols: Sequence[str] = ()) -> Set[str]:
         out: Set[str] = {c.lower() for c in auto_group_cols}
         for idx_spec in self.user_indexes:
@@ -4072,6 +4085,8 @@ class PlannerMixin(MixinHost):
         p = self.object_prefix if self.object_prefix else "__matview_"
         log_vname = self.logical_view_name
         covered_leading_low: Set[str] = set()
+        # A group key the engine reports as the literal NULL is stored zero-width: it holds no value to look up.
+        auto_group_cols = [c for c in auto_group_cols if not self._mysql_zero_width_column(c)]
         if auto_group_cols and has_pk_on_group_cols:
             covered_leading_low.add(auto_group_cols[0].lower())
         elif auto_group_cols:
@@ -5731,16 +5746,21 @@ def _star_qualifier(select_expr: str, dialect: Dialect) -> Optional[str]:
     return None
 
 
-def _is_positional_ref(expr: str, dialect: Dialect) -> bool:
-    """True when a GROUP BY term is a select-list position (an unsigned integer literal)."""
+def _group_by_position(expr: str, dialect: Dialect, subdialect: EngineSubdialect) -> Optional[int]:
+    """The 1-based select-list position a GROUP BY term names (an unsigned integer literal; on MariaDB also
+    ``TRUE``, which it reads as position 1 where MySQL reads a constant), else None."""
     try:
         toks = _tokenize_sql(expr, read=_sqlglot_dialect(dialect), commands=False)
     except sqlglot.errors.SqlglotError:
-        return False
-    if len(toks) != 1 or toks[0].token_type != SQLGlotTokenType.NUMBER:
-        return False
+        return None
+    if len(toks) != 1:
+        return None
+    if toks[0].token_type == SQLGlotTokenType.TRUE and subdialect == EngineSubdialect.MARIADB:
+        return 1
     lexeme = toks[0].text
-    return lexeme.isascii() and lexeme.isdigit()
+    if toks[0].token_type != SQLGlotTokenType.NUMBER or not (lexeme.isascii() and lexeme.isdigit()):
+        return None
+    return int(lexeme)
 
 
 def _strip_key_ordering_and_collation(key_spec: str, dialect: Dialect) -> str:
@@ -5855,6 +5875,7 @@ _MYSQL_COLLATED_TYPES = frozenset({
     "ENUM", "SET", "JSON",
 })
 _MYSQL_PREFIX_ONLY_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "GEOMETRY", "POINT"})
+_MYSQL_ZERO_WIDTH_TYPE_WORDS = frozenset({("CHAR",), ("VARCHAR",), ("BINARY",), ("VARBINARY",)})
 
 
 def _mysql_key_bytes(data_type: str) -> Optional[int]:

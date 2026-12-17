@@ -450,10 +450,13 @@ _SHAPE_DML = (
 )
 
 
-def _register_and_exercise(make_env, target: Target, select: str, *, seed: bool = True) -> Env:
+def _register_and_exercise(make_env, target: Target, select: str, *, seed: bool = True, product: str = "") -> Env:
     """Register ``select`` (over rows that already exist when ``seed``), then compare it with the live view after
-    every statement of a script that inserts, updates (key and non-key columns), deletes, rolls back and empties."""
+    every statement of a script that inserts, updates (key and non-key columns), deletes, rolls back and empties.
+    ``product`` ("mysql" or "mariadb") skips the case on the other server."""
     env: Env = make_env(target, views=[], seed=False, schema_sql=_SHAPE_SCHEMA)
+    if product and env.product != product:
+        pytest.skip(f"a {product} case, run on {env.product}")
     if seed:
         env.execute(_SHAPE_SEED)
         env.commit()
@@ -481,3 +484,64 @@ def test_a_query_synced_group_by_over_a_timestamp_table_carries_a_valid_big_resu
     """TODO.md (MySQL, seen while testing ``UNIX_TIMESTAMP(ts)``): the hint was spliced one character early
     (``SELEC SQL_BIG_RESULTT``), so every statement of the view failed with error 1064."""
     _register_and_exercise(make_env, target, select)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select, product", [
+    ("SELECT g, COUNT(*) AS n FROM t GROUP BY g, NULL", ""),
+    ("SELECT COUNT(*) AS n, MAX(x) AS m FROM t GROUP BY NULL", ""),
+    ("SELECT g, COUNT(*) AS n, SUM(x) AS s FROM t GROUP BY g, TRUE", ""),
+    ("SELECT g, COUNT(*) AS n FROM t WHERE x > 5 GROUP BY g, NULL, g", ""),
+    # TRUE is a constant on MySQL (and FALSE a syntax-valid one); on MariaDB TRUE is select-list position 1 and
+    # FALSE (position 0) is an error.
+    ("SELECT g, COUNT(*) AS n FROM t GROUP BY FALSE, g", "mysql"),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY TRUE", "mysql"),
+    ("SELECT x, COUNT(*) AS n FROM t GROUP BY TRUE", "mariadb"),
+    ("SELECT x, g, COUNT(*) AS n FROM t GROUP BY g, TRUE", "mariadb"),
+], ids=["g_null", "only_null", "g_true", "dup", "false_g", "true_mysql", "true_mariadb", "g_true_mariadb"])
+def test_a_keyword_literal_group_key_is_not_read_as_a_column(make_env, target: Target, select: str, product: str) -> None:
+    """TODO.md (grouping by a NULL column): the key text of the group read ``NULL``/``TRUE`` as a column name and
+    quoted it, so the population failed with error 1054. A grouped query over no rows has no row, whatever the keys."""
+    _register_and_exercise(make_env, target, select, product=product)
+
+
+def _assert_equal_but_for_null_pseudo_type(env: Env, vd: ViewDef, null_columns: Sequence[str]) -> None:
+    """The view equals the live view in names, values, multiplicities and result types, except that a column the
+    live query declares as the literal NULL carries the server's NULL pseudo-type (6), which no stored column
+    (or view column) can: there the type is not compared, and every value on both sides must be NULL."""
+    cur = env.conn.cursor()
+    mv_cols, mv_rows = bulk._relation(cur, f"SELECT * FROM {vd.name}")
+    live_cols, live_rows = bulk._relation(cur, vd.select)
+    env.commit()
+    assert [n for n, _ in mv_cols] == [n for n, _ in live_cols]
+    for (name, mv_type), (_, live_type) in zip(mv_cols, live_cols):
+        assert name in null_columns or mv_type == live_type, (name, mv_type, live_type)
+    positions = [i for i, (n, _) in enumerate(live_cols) if n in null_columns]
+    for rows in (mv_rows, live_rows):
+        assert all(row[i] == bulk._exact(None) for row in rows for i in positions), rows
+    assert mv_rows == live_rows
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select, null_columns", [
+    ("SELECT NULL AS k, COUNT(*) AS n FROM t GROUP BY k", ("k",)),
+    ("SELECT g, NULL AS k, SUM(x) AS s FROM t GROUP BY g, k", ("k",)),
+    ("SELECT DISTINCT NULL AS k, g FROM t", ("k",)),
+], ids=["only_key", "beside_g", "distinct"])
+def test_a_null_group_key_registers_and_equals_the_live_view(make_env, target: Target, select: str, null_columns: Sequence[str]) -> None:
+    """TODO.md (grouping by a NULL column): the store column of a NULL literal is zero-width (VARBINARY(0)), which
+    the server cannot index, so the lookup index of the group key failed registration with error 1167."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SHAPE_SCHEMA)
+    env.execute(_SHAPE_SEED)
+    env.commit()
+    vd = ViewDef("v_null_key", select)
+    env.views = [vd]
+    env.register(vd)
+    _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
+    for sql in _SHAPE_DML:
+        env.execute(sql)
+        env.rollback()
+        _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
+        env.execute(sql)
+        env.commit()
+        _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
