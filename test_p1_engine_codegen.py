@@ -5721,5 +5721,104 @@ class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
                     conn.close()
 
 
+class TestDistinctOverGroupedQueries(unittest.TestCase):
+    """``SELECT DISTINCT`` over a GROUP BY de-duplicates the rows of different
+    groups. Per-group recompute cannot (a group's rows are replaced, never
+    compared with the other groups'), so such a view is evaluated in full,
+    unless the select list keeps the whole group key (then no two groups yield
+    equal rows and DISTINCT removes nothing). Oracle: the original view."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER);"
+    # (select, whether DISTINCT can remove a row: i.e. a per-group recompute would diverge)
+    COLLIDING = (
+        "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id",
+        "SELECT DISTINCT COUNT(*) AS c FROM t GROUP BY id",
+        "SELECT DISTINCT g, COUNT(*) AS c FROM t GROUP BY id, g",
+        "SELECT DISTINCT SUM(v) AS c FROM t GROUP BY g",
+        "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c",
+        "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c LIMIT 2",
+    )
+    KEY_KEPT = (
+        "SELECT DISTINCT g, SUM(v) AS c FROM t GROUP BY g",
+        "SELECT DISTINCT t.id, v, COUNT(*) AS c FROM t GROUP BY t.id, v",
+        "SELECT DISTINCT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+    )
+    DML = (
+        "INSERT INTO t VALUES (10, 1, 1, 5), (11, 3, 7, 5), (12, 3, 7, NULL)",
+        "UPDATE t SET v = 2 WHERE id IN (1, 11)",
+        "UPDATE t SET g = g + 1 WHERE id % 2 = 0",
+        "DELETE FROM t WHERE id IN (2, 12)",
+        "DELETE FROM t",
+        "INSERT INTO t VALUES (1, 1, 1, 1), (2, 1, 1, 1), (3, 2, 2, 1)",
+    )
+    ROWS = [(1, 1, 1, 1), (2, 1, 1, 2), (3, 2, 1, 3), (4, 2, 2, 4), (5, None, None, None)]
+
+    def _plan(self, dialect: str, select: str) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect, accept_limitations=SQLITE_FLOAT_OPT_IN
+            )
+
+    def test_routing(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            for select in self.COLLIDING:
+                with self.subTest(dialect=dialect, select=select):
+                    self.assertEqual(self._plan(dialect, select).strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+            for select in self.KEY_KEPT:
+                with self.subTest(dialect=dialect, select=select):
+                    self.assertEqual(self._plan(dialect, select).strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        # DISTINCT ON picks one row per key: evaluated in full as well.
+        self.assertEqual(
+            self._plan("postgres", "SELECT DISTINCT ON (g) g, COUNT(*) AS c FROM t GROUP BY g, id ORDER BY g, c").strategy,
+            MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+        )
+
+    def test_sqlite_views_equal_the_original_through_dml(self) -> None:
+        for select in (*self.COLLIDING, *self.KEY_KEPT):
+            with self.subTest(select=select):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(self.SCHEMA)
+                    conn.executemany("INSERT INTO t VALUES (?,?,?,?)", self.ROWS)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv AS {select};")
+                    for tag, stmt in (("initial", None), *((d, d) for d in self.DML)):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        got = sorted(map(repr, conn.execute("SELECT * FROM mv")))
+                        self.assertEqual(got, sorted(map(repr, conn.execute(select))), f"{tag}: {select}")
+                finally:
+                    conn.close()
+
+
+class TestGroupExpressionSpelling(unittest.TestCase):
+    """A select item equal to its GROUP BY expression is a function of the key
+    however the group expression is parenthesised or collated: the algebraic
+    delta keeps it (one UPDATE on 100k rows costs 0.03 s there, 0.21 s as a
+    per-group recompute)."""
+
+    def test_parenthesised_and_collated_group_expressions_stay_algebraic(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            for select in (
+                "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY (g + w)",
+                "SELECT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+                "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY ((g + w))",
+                "SELECT lower(s) AS k, COUNT(*) AS c FROM t GROUP BY (lower(s))",
+            ):
+                with self.subTest(dialect=dialect, select=select):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        plan = generate_materialized_view(
+                            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, w INTEGER, s TEXT);",
+                            f"CREATE VIEW mv AS {select};", dialect=dialect, accept_limitations=SQLITE_FLOAT_OPT_IN,
+                        )
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+
+
 if __name__ == "__main__":
     unittest.main()

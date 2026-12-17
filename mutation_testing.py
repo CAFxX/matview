@@ -4287,6 +4287,27 @@ MUTANTS = (
         replacement='    return cleaned.strip("_") or "col"\n',
         target_test="test_p1_quote_identifiers.TestMixedCaseAliasesAcrossStrategies.test_generated_postgres_names_are_lower_case_and_spelled_one_way",
     ),
+    Mutant(
+        name="distinct-over-a-grouped-query-recomputed-per-group",
+        source_path="matview/planner.py",
+        original='            # Per-group recompute does not de-duplicate rows of different groups.\n            and (not v.has_top_level_distinct or self._distinct_keeps_group_key())\n',
+        replacement='',
+        target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_routing",
+    ),
+    Mutant(
+        name="distinct-group-key-check-accepts-any-select-list",
+        source_path="matview/planner.py",
+        original='            if not any(_same_group_expr(group, item) for item in items):\n                return False\n',
+        replacement='',
+        target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_routing",
+    ),
+    Mutant(
+        name="group-expression-parentheses-not-unwrapped",
+        source_path="matview/planner.py",
+        original='    while isinstance(node, (sqlglot_exp.Collate, sqlglot_exp.Paren)):\n        node = node.this\n    return node\n',
+        replacement='    while isinstance(node, sqlglot_exp.Collate):\n        node = node.this\n    return node\n',
+        target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
+    ),
 )
 
 

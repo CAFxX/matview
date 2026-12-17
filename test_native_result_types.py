@@ -5822,6 +5822,34 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
                         "UPDATE {T} SET {V} = {V} + 1, {G} = {G} + 1".format(**names),
                     )
 
+    def test_distinct_over_a_grouped_query_equals_the_live_view(self) -> None:
+        ddls = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER)",
+            "INSERT INTO t VALUES (1, 1, 1, 1), (2, 1, 1, 2), (3, 2, 1, 3), (4, 2, 2, 4), (5, NULL, NULL, NULL)",
+        )
+        dml = (
+            "INSERT INTO t VALUES (10, 1, 1, 5), (11, 3, 7, 5), (12, 3, 7, NULL)",
+            "UPDATE t SET v = 2 WHERE id IN (1, 11)",
+            "UPDATE t SET g = g + 1 WHERE id % 2 = 0",
+            "DELETE FROM t WHERE id IN (2, 12)",
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (1, 1, 1, 1), (2, 1, 1, 1), (3, 2, 2, 1)",
+        )
+        for select in (
+            "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id",
+            "SELECT DISTINCT COUNT(*) AS c FROM t GROUP BY id",
+            "SELECT DISTINCT g, COUNT(*) AS c FROM t GROUP BY id, g",
+            "SELECT DISTINCT SUM(v) AS c FROM t GROUP BY g",
+            "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c LIMIT 2",
+            "SELECT DISTINCT ON (g) g, COUNT(*) AS c FROM t GROUP BY g, id ORDER BY g, c",
+            "SELECT DISTINCT g, SUM(v) AS c FROM t GROUP BY g",
+            "SELECT DISTINCT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, "UPDATE t SET v = v + 1")
+
     def test_function_items_in_from_are_typed_by_the_server(self) -> None:
         for select in (
             "SELECT t.id, generate_series FROM t, generate_series(1, 2)",

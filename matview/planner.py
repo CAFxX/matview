@@ -244,6 +244,22 @@ def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
     )
 
 
+def _unwrap_group_expr(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+    """``(g + w)`` and ``g + w COLLATE NOCASE`` group by what ``g + w`` groups by."""
+    while isinstance(node, (sqlglot_exp.Collate, sqlglot_exp.Paren)):
+        node = node.this
+    return node
+
+
+def _same_group_expr(a: sqlglot_exp.Expr, b: sqlglot_exp.Expr) -> bool:
+    """Whether two expressions are one GROUP BY expression; columns match by name,
+    and by qualifier too when both have one."""
+    a, b = _unwrap_group_expr(a), _unwrap_group_expr(b)
+    if isinstance(a, sqlglot_exp.Column) and isinstance(b, sqlglot_exp.Column):
+        return a.name.lower() == b.name.lower() and (not a.table or not b.table or a.table.lower() == b.table.lower())
+    return a == b
+
+
 def _column_refs(node: sqlglot_exp.Expr) -> Set[Tuple[str, str]]:
     """The ``(qualifier, name)`` pairs, lower-cased, of every column ``node`` reads."""
     return {(c.table.lower(), c.name.lower()) for c in node.find_all(sqlglot_exp.Column)}
@@ -3278,12 +3294,11 @@ class PlannerMixin(MixinHost):
                 node = parse_sql_ast(g, dialect=self.dialect)
             except sqlglot.errors.SqlglotError:
                 return False
+            # A collated or parenthesised expression is the same expression: the
+            # key's equal spellings (COLLATE NOCASE, NUMERIC scale) are handled
+            # where the delta is merged, not by the item's dependence on the key.
+            node = _unwrap_group_expr(node)
             group_asts.append(node)
-            # A collated or parenthesised column is still the column: the key's
-            # equal spellings (COLLATE NOCASE, NUMERIC scale) are handled where
-            # the delta is merged, not by the item's dependence on the key.
-            while isinstance(node, (sqlglot_exp.Collate, sqlglot_exp.Paren)):
-                node = node.this
             if isinstance(node, sqlglot_exp.Column):
                 group_cols.update(_column_refs(node))
         for it in (*self.view.select_items, *self._working_select_items):
@@ -3873,6 +3888,28 @@ class PlannerMixin(MixinHost):
         coupling = self._sqlite_fk_cascade_coupling(self.strategy, self._alg_mode)
         return {t.lower(): evs for t, evs in coupling[2]} if coupling is not None else {}
 
+    def _distinct_keeps_group_key(self) -> bool:
+        """Whether every GROUP BY expression is also a plain select item, so the
+        one row each group yields differs from every other group's row and
+        ``SELECT DISTINCT`` removes nothing. Otherwise rows of different groups
+        can collide and only a full evaluation de-duplicates them."""
+        items = []
+        for it in self.view.select_items:
+            if it.is_aggregate:
+                continue
+            try:
+                items.append(parse_sql_ast(it.raw_expr, dialect=self.dialect))
+            except sqlglot.errors.SqlglotError:
+                return False
+        for g in self._effective_group_by_exprs:
+            try:
+                group = parse_sql_ast(g, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            if not any(_same_group_expr(group, item) for item in items):
+                return False
+        return True
+
     def _natural_strategy_and_mode(self) -> Tuple[MaintenanceStrategy, str]:
         if self.view.has_distinct_on:
             return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
@@ -3886,6 +3923,7 @@ class PlannerMixin(MixinHost):
                 and not v.has_cte
                 and not v.has_window_func
                 and not v.has_compound_set_op
+                and (not v.has_top_level_distinct or self._distinct_keeps_group_key())
                 and not v.has_limit_or_order
                 and not v.has_subquery_in_from
             ):
@@ -3914,6 +3952,8 @@ class PlannerMixin(MixinHost):
             and not v.has_cte
             and not v.has_window_func
             and not v.has_compound_set_op
+            # Per-group recompute does not de-duplicate rows of different groups.
+            and (not v.has_top_level_distinct or self._distinct_keeps_group_key())
             and not v.has_limit_or_order
             and not v.has_subquery_in_from
         ):
