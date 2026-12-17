@@ -204,7 +204,9 @@ from .sql_frontend import (
 #     tables matview's own reading resolves differently is a full refresh.
 # 41: SQLite SUM overflow hardening: scan-order-safe separate positive/negative
 #     integer fold bounds (__mv_sumpos_* < 2**63 - 1, __mv_sumneg_* < 2**63 - 1)
-#     and non-raising Tier 1 SUM(DISTINCT ...) resolution.
+#     and non-raising Tier 1 SUM(DISTINCT ...) resolution; an UPDATE of the
+#     rowid, primary key or an indexed column reaches the trigger of a
+#     SUM/TOTAL/AVG view (it reorders the native scan).
 MATVIEW_GENERATOR_VERSION = "41"
 
 
@@ -1207,7 +1209,12 @@ class MaterializedViewManager:
         )
         schemas.pop(self.catalog_table, None)
         if extra_schema_sql:
-            schemas.update(parse_table_schema(extra_schema_sql, dialect=self.dialect))
+            for name, declared in parse_table_schema(extra_schema_sql, dialect=self.dialect).items():
+                live = schemas.get(name)
+                # The DDL text does not carry the live table's CREATE INDEX statements.
+                if live is not None and not declared.indexes and live.indexes:
+                    declared = replace(declared, indexes=live.indexes)
+                schemas[name] = declared
         return schemas
 
     def _fetch_plain_views(

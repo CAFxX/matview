@@ -251,8 +251,9 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
                 accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
             )
             upd_trig = [d for d in t_plan.trigger_ddls if "AFTER UPDATE" in d][0]
-            # Only the columns the engine reports read: COUNT(*) reads none.
-            self.assertIn("AFTER UPDATE OF cat, val ON items", upd_trig)
+            # The columns the engine reports read, plus the rowid alias (SUM
+            # depends on the scan order); `note` is not watched.
+            self.assertIn("AFTER UPDATE OF cat, val, id ON items", upd_trig)
             conn.execute("INSERT INTO items VALUES (1, 'a', 10, 'n1'), (2, 'a', -5, 'n2')")
             conn.execute("UPDATE items SET id = 3, note = 'n3' WHERE id = 1")
             conn.execute("UPDATE items SET val = 20 WHERE id = 2")

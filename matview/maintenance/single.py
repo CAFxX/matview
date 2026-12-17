@@ -241,6 +241,29 @@ class Tier1SingleMixin(MixinHost):
             return {}
         return getattr(self, "_sqlite_sumpn_cols", {})
 
+    def _sqlite_scan_order_key_columns(self) -> List[str]:
+        """Columns whose UPDATE reorders the table's native scan without
+        touching a referenced column: the rowid (its alias, or the implicit
+        ``rowid``), the primary key and every column of an index (a covering
+        index scan visits rows in index order). SUM/TOTAL/AVG depend on the scan
+        order (integer overflow, floating-point summation), so an UPDATE of
+        these columns must reach the maintenance trigger, where the saturated
+        bounds/dirty flags decide between the fold and a native recompute."""
+        ts = self.primary_schema
+        if self.dialect != Dialect.SQLITE or ts is None:
+            return []
+        if not any(
+            it.is_aggregate and it.agg_func in (AggFunc.SUM, AggFunc.TOTAL, AggFunc.AVG)
+            for it in self._working_select_items
+        ):
+            return []
+        cols = [c.name for c in ts.columns.values() if c.primary_key]
+        cols += [col for ix in ts.indexes for col in ix.columns]
+        if not ts.without_rowid and not any(c.is_rowid_alias for c in ts.columns.values()):
+            user_cols = {c.lower() for c in ts.columns}
+            cols += [a for a in ("rowid", "_rowid_", "oid") if a not in user_cols][:1]
+        return list(dict.fromkeys(cols))
+
     # Separate saturated partial sums of positive integers (P) and negative
     # integer magnitudes (M), both in [0, SAT] where SAT = 2**63 - 1.
     # Whenever P < SAT and M < SAT, every prefix sum of any scan order lies in
@@ -4601,6 +4624,11 @@ class Tier1SingleMixin(MixinHost):
 
         mysql_prelock = self._mysql_group_prelock(mv_table, row_count_col)
 
+        update_key_columns = [
+            *([wm_pk_col] if wm_pk_col else []),
+            *self._sqlite_scan_order_key_columns(),
+        ]
+
         return self._emit_dialect_triggers_for_table(
             view_name=view_name,
             base_t=base_t,
@@ -4617,7 +4645,7 @@ class Tier1SingleMixin(MixinHost):
             trunc_stmts=trunc_stmts,
             where_new=where_new,
             where_old=where_old,
-            update_key_columns=[wm_pk_col] if wm_pk_col else None,
+            update_key_columns=update_key_columns or None,
             pg_ai_body=pg_ai_body,
             pg_ad_body=pg_ad_body,
             pg_au_body=pg_au_body,
