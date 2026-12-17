@@ -419,7 +419,10 @@ class MariaDBFreshRefreshTests(unittest.TestCase):
                     with self.assertRaisesRegex(Exception, "1044|Access denied"):
                         conn.cursor().execute("INSERT INTO v VALUES (80, 0, 1)")
                     conn.rollback()
-                    MaterializedViewManager(restricted).drop_view("unchecked")
+                    # The account lacks the global SHOW VIEW/SHOW TRIGGERS drop_view() needs to prove nothing else
+                    # depends on the view, so the administrator's connection removes the mis-registered view.
+                    MaterializedViewManager(conn).drop_view("unchecked")
+                    conn.commit()
                     restricted.commit()
                 finally:
                     restricted.close()

@@ -1817,7 +1817,7 @@ views, each key value is mapped to a canonical text by a per-view function
   is not re-checked in the view's scan order:
   [Resolve SQLite SUM Overflow Edge Cases](TODO.md). Joined-view recomputes have
   their own plan-order limitation:
-  [Make SQLite Join SUM/TOTAL/AVG Recompute Visit Rows in the Original View's Order (or Reject)](TODO.md).
+  [Support SQLite floating-point `SUM`/`TOTAL`/`AVG` over joins (refused today, `FLOAT_PLAN_DEPENDENT_REFUSED`)](TODO.md).
 - Group keys follow the grouped expression's collation: values the engine groups
   together (SQLite `COLLATE NOCASE`/`RTRIM`, MySQL/MariaDB case-/accent-insensitive
   and PAD SPACE collations, including the servers' defaults) share one group, and the
