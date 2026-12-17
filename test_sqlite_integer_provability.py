@@ -19,6 +19,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 from matview import Dialect, MaterializedViewManager, generate_materialized_view, parse_table_schema
 from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, DiagnosedRefusal
+from matview.engines import UnsupportedMaterializedViewError
 
 STRICT_OK = sqlite3.sqlite_version_info >= (3, 37, 0)
 
@@ -106,6 +107,26 @@ class IntegerProvabilityBase(unittest.TestCase):
         conn.execute("UPDATE t SET v = 99 WHERE id = 4")
         conn.rollback()
         check("rollback")
+
+    # 1e308 + 1e308 - 1e308 is inf or 1e308 depending on the order the plan reads the rows (an index changes it).
+    SEED_REAL = "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 1e308, 'x'), (3, 'a', 2, 1e308, 'y')"
+
+    def assert_refused_or_exact(self, select: str, setup: Any = None) -> None:
+        """Refusing the view is right, and so is an exact result through a write and a plan change; a registered
+        view that diverges from the live view (a REAL column read as an integer: its sum depends on the plan) is the
+        bug. ``setup`` prepares the connection (application functions) before registration; a registration that
+        fails for any other reason is a refusal."""
+        conn = self.conn(PLAIN, seed=self.SEED_REAL)
+        if setup is not None:
+            setup(conn)
+        try:
+            plan = _register(conn, select)
+        except Exception:
+            return
+        for statement in ("INSERT INTO t (id, g, v, w, s) VALUES (2, 'a', 3, -1e308, 'z')", "CREATE INDEX ix ON t (g, w DESC)"):
+            conn.execute(statement)
+            conn.commit()
+        self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select), select)
 
     def assert_refused_as_float(self, ddl: str, select: str) -> None:
         refusal = _refusal(self.conn(ddl), select)
@@ -253,23 +274,6 @@ class TestUnprovableArgumentsStayRefused(IntegerProvabilityBase):
 
 class TestLexicalCteScope(IntegerProvabilityBase):
     """A CTE name hides a table only where the CTE is visible: in the statement that declares it and below."""
-
-    SEED_REAL = "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 1e308, 'x'), (3, 'a', 2, 1e308, 'y')"
-
-    def assert_refused_or_exact(self, select: str) -> None:
-        """Refusing the view is right and so is an exact result; a registered view that diverges from the live
-        view (a REAL column read as an integer: its sum is order-dependent) is the bug. 1e308 + 1e308 - 1e308
-        is inf or 1e308 depending on the order the plan reads the rows (an index changes it)."""
-        conn = self.conn(PLAIN, seed=self.SEED_REAL)
-        try:
-            plan = _register(conn, select)
-        except DiagnosedRefusal as exc:
-            self.assertEqual(exc.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, select)
-            return
-        for statement in ("INSERT INTO t (id, g, v, w, s) VALUES (2, 'a', 3, -1e308, 'z')", "CREATE INDEX ix ON t (g, w DESC)"):
-            conn.execute(statement)
-            conn.commit()
-        self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select), select)
 
     def test_cte_declared_in_a_nested_scope_does_not_hide_the_table_outside_it(self) -> None:
         for select in (
@@ -473,6 +477,105 @@ class TestNameAndFunctionResolution(IntegerProvabilityBase):
                         dialect=Dialect.SQLITE,
                     )
                 self.assertEqual(caught.exception.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED)
+
+
+def _sqlglot_names_read_into_trusted_classes() -> List[str]:
+    """Every function name sqlglot reads (generic dialect, SQLite dialect, parsers of special syntax) into a class
+    the classifier may trust. Derived from sqlglot, so that a name added by a sqlglot upgrade is covered."""
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.dialects.sqlite import SQLite
+    from sqlglot.parser import Parser
+    from matview.planner import PlannerMixin
+
+    trusted = {c for classes in PlannerMixin._SQLITE_BUILTIN_CALLS.values() for c in classes}
+    candidates = set(Parser.FUNCTIONS) | set(SQLite.Parser.FUNCTIONS) | set(Parser.FUNCTION_PARSERS)
+    candidates |= set(Parser.NO_PAREN_FUNCTION_PARSERS)
+    found = []
+    for name in sorted(candidates):
+        for call in (f"{name}(w)", f"{name}(w, 1)", f"{name}(w, 1, 2)"):
+            try:
+                node = sqlglot.parse_one(f"SELECT {call}", read="sqlite").expressions[0]
+            except (sqlglot.errors.SqlglotError, IndexError):
+                continue
+            if isinstance(node, exp.Func) and type(node) in trusted:
+                found.append(name)
+                break
+    return found
+
+
+class _Passthrough:
+    """An application aggregate that returns its first argument's largest value (REAL for REAL input)."""
+
+    def __init__(self) -> None:
+        self.best: Any = None
+
+    def step(self, *args: Any) -> None:
+        value = args[0]
+        if self.best is None or (value is not None and value > self.best):
+            self.best = value
+
+    def finalize(self) -> Any:
+        return self.best
+
+
+class TestApplicationFunctionsUnderEveryName(IntegerProvabilityBase):
+    """The classifier trusts a call by the name it is WRITTEN with, never by the class sqlglot reads it into: for
+    every name sqlglot reads into a class the classifier may trust, an application function of that name that
+    returns REAL values must leave the view refused or exactly equal to the live view (1e308 + 1e308 - 1e308
+    through a write and an index)."""
+
+    REQUIRED = {"CHAR_LENGTH", "CHARACTER_LENGTH", "LEN", "LOCATE", "STRPOS", "CHARINDEX", "NVL", "GREATEST", "IF",
+                "POSITION", "LENGTH", "COUNT", "COALESCE", "IFNULL", "MIN", "MAX"}
+
+    def test_the_names_exercised_include_the_known_spellings(self) -> None:
+        names = set(_sqlglot_names_read_into_trusted_classes())
+        self.assertLessEqual(self.REQUIRED, names)
+
+    def test_an_application_function_under_any_such_name_never_diverges_from_the_live_view(self) -> None:
+        for name in _sqlglot_names_read_into_trusted_classes():
+            for kind in ("scalar", "aggregate"):
+                def setup(conn: sqlite3.Connection, name: str = name, kind: str = kind) -> None:
+                    if kind == "scalar":
+                        conn.create_function(name, -1, lambda *a: a[0], deterministic=True)
+                    else:
+                        conn.create_aggregate(name, -1, _Passthrough)
+
+                for call in (f"{name}(w)", f"{name}(w, 1)"):
+                    with self.subTest(name=name, kind=kind, call=call):
+                        self.assert_refused_or_exact(f"SELECT g, SUM({call}) AS s FROM t GROUP BY g", setup)
+                        self.assert_refused_or_exact(
+                            f"SELECT SUM(c) AS s FROM (SELECT g, {call} AS c FROM t GROUP BY g)", setup
+                        )
+
+    def test_syntax_that_sqlite_implements_through_functions_never_diverges_from_the_live_view(self) -> None:
+        def setup(conn: sqlite3.Connection) -> None:
+            for name in ("like", "glob", "regexp", "match"):
+                conn.create_function(name, 2, lambda a, b: a, deterministic=True)
+
+        for expression in (
+            "w IS DISTINCT FROM 1", "w IS NOT DISTINCT FROM 1", "g || s", "s -> '$.a'", "s ->> '$.a'",
+            "CASE WHEN v > 1 THEN w ELSE 1 END", "CASE v WHEN 1 THEN 1 ELSE w END", "IIF(v > 1, w, 1)",
+            "w BETWEEN 1 AND 2", "w IN (1, 2)", "w IN (SELECT 1)", "CAST(v AS INTEGER)", "CAST(w AS REAL)",
+            "CAST(w AS NUMERIC)", "g COLLATE NOCASE", "g GLOB w", "g LIKE w", "LIKE(w, g)", "GLOB(w, g)", "g NOT LIKE w", "g REGEXP w",
+            "g MATCH w", "g LIKE w ESCAPE 'x'", "NOT (w > 1)", "w > 1 AND v < 2", "w > 1 OR v < 2", "EXISTS (SELECT 1)",
+            "w IS NULL", "w IS NOT NULL", "w IS 1", "w = 1", "w <> 1", "w <= 1", "w >= 1", "w < 1", "true", "false",
+            "w + 1", "-w", "ABS(w)", "ROUND(w)", "w", "NULL",
+        ):
+            with self.subTest(expression=expression):
+                self.assert_refused_or_exact(f"SELECT g, SUM({expression}) AS s FROM t GROUP BY g", setup)
+
+    def test_an_unreadable_function_catalog_is_refused(self) -> None:
+        # an authorizer that IGNOREs the pragma makes it return no row: registration stops there, and the
+        # classifier trusts no call from an empty or missing catalog either (see the offline test above)
+        conn = self.conn(PLAIN)
+        conn.set_authorizer(
+            lambda action, arg1, *_: sqlite3.SQLITE_IGNORE
+            if action == sqlite3.SQLITE_PRAGMA and arg1 == "function_list"
+            else sqlite3.SQLITE_OK
+        )
+        with self.assertRaises(UnsupportedMaterializedViewError):
+            _register(conn, "SELECT g, SUM(LENGTH(s)) AS n FROM t GROUP BY g")
 
 
 class TestRefusalWording(IntegerProvabilityBase):

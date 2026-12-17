@@ -837,34 +837,56 @@ class PlannerMixin(MixinHost):
     # Operators SQLite implements by calling a function of that name, which an application may replace:
     # ``x LIKE y`` is like(y, x), ``x GLOB y`` is glob(y, x).
     _SQLITE_OPERATOR_FUNCTIONS = {sqlglot_exp.Like: "LIKE", sqlglot_exp.Glob: "GLOB"}
-    # Built-ins whose value is an INTEGER (or NULL) whatever their operands: LENGTH counts characters, INSTR is a
-    # position, UNICODE a code point, COUNT and the ranking window functions count rows.
+    # The built-in calls whose value is an INTEGER (or NULL) whatever their operands (LENGTH counts characters, INSTR
+    # is a position, UNICODE a code point, COUNT and the ranking window functions count rows), or that return one of
+    # their operands (integer when every operand is): the name SQLite is called with -> the sqlglot classes it may
+    # be read into. The name is the one written in the SQL (see _sqlite_written_name), never a class's own.
     _SQLITE_INTEGER_FUNCTIONS = (
         sqlglot_exp.Length, sqlglot_exp.StrPosition, sqlglot_exp.Unicode, sqlglot_exp.Count,
         sqlglot_exp.RowNumber, sqlglot_exp.Rank, sqlglot_exp.DenseRank, sqlglot_exp.Ntile,
     )
-    # The names SQLite knows a call by where they differ from sqlglot's (``sql_name``).
-    _SQLITE_CALL_SPELLINGS = {
-        sqlglot_exp.StrPosition: ("INSTR",),
-        sqlglot_exp.If: ("IIF",),
-        sqlglot_exp.Coalesce: ("COALESCE", "IFNULL"),
-        sqlglot_exp.Least: ("MIN",),
-        sqlglot_exp.Greatest: ("MAX",),
+    _SQLITE_BUILTIN_CALLS: Dict[str, Tuple[type, ...]] = {
+        "LENGTH": (sqlglot_exp.Length,), "INSTR": (sqlglot_exp.StrPosition,), "UNICODE": (sqlglot_exp.Unicode,),
+        "COUNT": (sqlglot_exp.Count,), "ROW_NUMBER": (sqlglot_exp.RowNumber,), "RANK": (sqlglot_exp.Rank,),
+        "DENSE_RANK": (sqlglot_exp.DenseRank,), "NTILE": (sqlglot_exp.Ntile,),
+        "COALESCE": (sqlglot_exp.Coalesce,), "IFNULL": (sqlglot_exp.Coalesce,), "IIF": (sqlglot_exp.If,),
+        "NULLIF": (sqlglot_exp.Nullif,), "MIN": (sqlglot_exp.Min, sqlglot_exp.Least),
+        "MAX": (sqlglot_exp.Max, sqlglot_exp.Greatest),
     }
 
+    @staticmethod
+    def _sqlite_written_name(node: Any) -> Optional[str]:
+        """UPPER name a call is written with in the SQL, read back from the source text at the position sqlglot
+        recorded for the call (its ``start`` / ``end`` meta), or None when that cannot be recovered: the call came
+        from other syntax, or the position or text is not that of a plain unquoted name. sqlglot reads many names
+        into one class (``CHAR_LENGTH``, ``LEN`` into Length, ``NVL`` into Coalesce, ``GREATEST`` into Greatest);
+        what SQLite calls is what is written."""
+        start, end = node.meta.get("start"), node.meta.get("end")
+        anchor = node
+        while anchor is not None and "source_sql" not in anchor.meta:
+            anchor = anchor.parent
+        if start is None or end is None or anchor is None:
+            return None
+        text = anchor.meta["source_sql"][start:end + 1]
+        return text.upper() if text.isascii() and text.isidentifier() else None
+
     def _sqlite_builtin_runs(self, node: Any) -> bool:
-        """Whether the call or operator ``node`` runs SQLite's own implementation. False when the connection has an
-        application-defined function (scalar, aggregate or window, of any arity) of the name of one of its spellings,
-        or when the connection's function catalog was not read (nothing can be assumed then). This is the single
-        decision point for trusting a built-in by name."""
-        shadowing = self.view.sqlite_shadowing_functions
-        if shadowing is None:
+        """Whether the call or operator ``node`` runs SQLite's own implementation: the name it is written with is a
+        built-in of the connection that no application function replaces, and sqlglot read it into a class that name
+        can be (``_SQLITE_BUILTIN_CALLS``). A call whose written name cannot be recovered is not trusted, nor is any
+        call when the connection's function catalog was not read or is empty. This is the single decision point for
+        trusting a built-in by name."""
+        builtins = self.view.sqlite_builtin_functions
+        if not builtins:
             return False
-        names = {self._SQLITE_OPERATOR_FUNCTIONS[type(node)]} if type(node) in self._SQLITE_OPERATOR_FUNCTIONS else set()
-        if isinstance(node, sqlglot_exp.Func):
-            names.add(node.sql_name().upper())
-            names.update(self._SQLITE_CALL_SPELLINGS.get(type(node), ()))
-        return not names & set(shadowing)
+        written = self._sqlite_written_name(node)
+        if type(node) in self._SQLITE_OPERATOR_FUNCTIONS:
+            # ``x LIKE y`` has no position of its own; ``LIKE(y, x)`` is written as the function.
+            operator = self._SQLITE_OPERATOR_FUNCTIONS[type(node)]
+            return (node.meta.get("start") is None or written == operator) and operator in builtins
+        if written is None or written not in builtins:
+            return False
+        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())
 
     def _sqlite_boolean_is_literal(self, root: Any) -> bool:
         """Whether a bare TRUE / FALSE is the literal: SQLite reads a column of that name instead, wherever one is
@@ -974,6 +996,7 @@ class PlannerMixin(MixinHost):
             expr = parse_sql_ast(column.generation_expr, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return False
+        expr.meta["source_sql"] = column.generation_expr
         scope = sqlglot_exp.select(expr).from_(sqlglot_exp.Table(this=sqlglot_exp.to_identifier(table.name, quoted=True)))
         return self._sqlite_provably_integer(scope.expressions[0], scope, seen | {id(column)})
 
@@ -1137,6 +1160,7 @@ class PlannerMixin(MixinHost):
             root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return out
+        root.meta["source_sql"] = self.view.raw_select_sql  # the text the calls' positions refer to
         self._sqlite_float_root = root
         for fn in root.find_all(sqlglot_exp.Func):
             name = (fn.name if isinstance(fn, sqlglot_exp.Anonymous) else fn.sql_name()).upper()
@@ -2283,7 +2307,7 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
-            sqlite_shadowing_functions=v.sqlite_shadowing_functions,
+            sqlite_builtin_functions=v.sqlite_builtin_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
@@ -2626,7 +2650,7 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
-            sqlite_shadowing_functions=v.sqlite_shadowing_functions,
+            sqlite_builtin_functions=v.sqlite_builtin_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,

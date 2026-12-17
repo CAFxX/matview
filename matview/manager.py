@@ -31,8 +31,8 @@ from .native_functions import (
     overridden_modelled_functions,
     set_returning_functions,
     unclassified_calls,
+    with_sqlite_builtin_functions,
     with_sqlite_function_classes,
-    with_sqlite_shadowing_functions,
 )
 from .bound_sql import BoundSQL, Slot, bound_sql
 from .connectivity import (
@@ -3064,7 +3064,7 @@ class MaterializedViewManager:
             enforce_pg_function_volatility(self.conn, spec)
             spec = self._with_catalog_set_returning(spec)
         if self.dialect == Dialect.SQLITE:
-            spec = with_sqlite_shadowing_functions(self.conn, with_sqlite_function_classes(self.conn, spec))
+            spec = with_sqlite_builtin_functions(self.conn, with_sqlite_function_classes(self.conn, spec))
         if self.dialect != Dialect.MYSQL:
             overridden = overridden_modelled_functions(self.conn, spec, self.dialect)
             if overridden:
@@ -6640,7 +6640,7 @@ def generate_materialized_view(
             native_result_types=view_sql_or_spec.native_result_types,
             unclassified_functions=view_sql_or_spec.unclassified_functions,
             functions_classified=view_sql_or_spec.functions_classified,
-            sqlite_shadowing_functions=view_sql_or_spec.sqlite_shadowing_functions,
+            sqlite_builtin_functions=view_sql_or_spec.sqlite_builtin_functions,
             nondeterministic_calls=view_sql_or_spec.nondeterministic_calls,
             application_functions=view_sql_or_spec.application_functions,
         )
@@ -6661,7 +6661,7 @@ def generate_materialized_view(
     )
     if live and eff_dialect == Dialect.SQLITE:
         # Registration and a caller's own connection alike: the engine says which calls are deterministic.
-        view_spec = with_sqlite_shadowing_functions(
+        view_spec = with_sqlite_builtin_functions(
             schema_sql_or_dict, with_sqlite_function_classes(schema_sql_or_dict, view_spec)
         )
     if live and not view_spec.engine_tables:
