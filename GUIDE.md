@@ -1094,6 +1094,26 @@ drivers](docs/internal-api.md#transactions-and-drivers).
   and the tables matview creates are always `ENGINE=InnoDB` whatever the
   session's `default_storage_engine`. A table the view does not read is not
   looked at.
+- **`TIMESTAMP` columns** are converted to the zone of each session. A view
+  that passes them on, compares two of them, orders or groups them, or
+  measures a distance between them in a fixed unit is maintained. A view that
+  turns one into a wall time or text (`DATE(c)`, a comparison with a literal,
+  `c = datetime_column`, `c + INTERVAL 1 HOUR` in the result, `CAST`) is
+  refused (`NONDETERMINISTIC_EXPR`); use `UNIX_TIMESTAMP(c)`. Around an
+  aggregate of a grouped view (`DATE(MAX(c))`, `HAVING MAX(c) > '...'`) the
+  view computes the expression when it is read, so it is maintained.
+  In a zone with a DST fold two instants of the repeated hour share a wall
+  time, and in one with a DST gap an hour of wall time does not exist. A view
+  that only copies `TIMESTAMP`s (projection, `COALESCE`, `CASE`, `UNION ALL`,
+  `IS NULL`, `UNIX_TIMESTAMP`, `MICROSECOND`) and nothing else that may read
+  the session's zone (a literal with an offset, `CONVERT_TZ`, `SECOND`, any
+  other function) is filled and maintained with the session in UTC, which
+  keeps every instant, and the session's `time_zone` is restored. Any other
+  view (it compares, groups or orders them, measures a distance with
+  `TIMESTAMPDIFF`, adds an `INTERVAL`, or has such a call beside the copy) is
+  maintained in the writer's zone, as MySQL evaluates it there, so it equals
+  the live view for readers of that zone; readers in a zone with a different
+  fold or gap can differ.
 - **Settings frozen by the triggers** (the creating session's `sql_mode`,
   character set and collation, and the scale of `AVG`) cannot make a view
   differ from the original, whichever session writes. `lc_time_names` and

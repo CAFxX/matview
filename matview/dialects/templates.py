@@ -407,7 +407,24 @@ FOR EACH ROW
 BEGIN
     IF NOT (COALESCE(@__matview_skip_triggers, 0) <> 0
             AND IS_USED_LOCK(CONCAT('__matview_bypass:', CONNECTION_ID())) <=> CONNECTION_ID()) THEN
+{% if pin_zone %}
+    BEGIN
+        -- A TIMESTAMP copied through a zone with a DST fold would change instant: maintain in UTC.
+        DECLARE __mv_zone VARCHAR(64) DEFAULT @@SESSION.time_zone;
+        DECLARE EXIT HANDLER FOR SQLEXCEPTION
+        BEGIN
+            SET SESSION time_zone = __mv_zone;
+            RESIGNAL;
+        END;
+        SET SESSION time_zone = '+00:00';
+        BEGIN
     {{ body }}
+        END;
+        SET SESSION time_zone = __mv_zone;
+    END;
+{% else %}
+    {{ body }}
+{% endif %}
     END IF;
 END;""",
 }

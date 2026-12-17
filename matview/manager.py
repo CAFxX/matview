@@ -809,6 +809,23 @@ class MaterializedViewManager:
                             self._rollback()
                         layer.autocommit = True
 
+    @contextmanager
+    def _maintenance_time_zone(self, plan: MaterializedViewPlan) -> Iterator[None]:
+        """Fill the backing table of a ``utc_maintenance`` view in UTC, as its triggers maintain it, then restore
+        the session's zone."""
+        if not plan.utc_maintenance:
+            yield
+            return
+        with self._cursor() as cur:
+            cur.execute("SELECT @@SESSION.time_zone")
+            zone = cur.fetchone()[0]
+            cur.execute("SET SESSION time_zone = '+00:00'")
+        try:
+            yield
+        finally:
+            with self._cursor() as cur:
+                cur.execute("SET SESSION time_zone = %s", (zone,))
+
     def _pg_pin_search_path(self) -> Optional[str]:
         """PostgreSQL: run a lifecycle operation, and record in every function it
         creates (``SET search_path FROM CURRENT``), the connection's effective
@@ -2006,9 +2023,10 @@ class MaterializedViewManager:
                     (plan.view_name,),
                 )
 
-            return self._backfill_incrementally_with_cursor(
-                plan, batch_size, on_progress, snapshot_isolation, cur
-            )
+            with self._maintenance_time_zone(plan):
+                return self._backfill_incrementally_with_cursor(
+                    plan, batch_size, on_progress, snapshot_isolation, cur
+                )
         except BaseException as failure:
             # A refusal (pre-check, lost claim, fence) means this call owns no
             # watermark: only roll back. Resetting would wait for the row lock
@@ -3350,8 +3368,9 @@ class MaterializedViewManager:
                                 snapshot_isolation=use_snap,
                             )
                     else:
-                        for stmt in plan.get_populate_statements(incremental_backfill=False):
-                            cur.execute(stmt)
+                        with self._maintenance_time_zone(plan):
+                            for stmt in plan.get_populate_statements(incremental_backfill=False):
+                                cur.execute(stmt)
                         self._commit()
                 else:
                     self._commit()
@@ -3535,6 +3554,7 @@ class MaterializedViewManager:
             sub_plans=sub_plans,
             strategy_diagnostics=[d for sp in sub_plans for d in sp.strategy_diagnostics],
             trigger_temporary_tables=[t for sp in sub_plans for t in sp.trigger_temporary_tables],
+            utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
         )
 
     @_manager_owned_operation("sync_views")
@@ -4973,8 +4993,9 @@ class MaterializedViewManager:
                         )
                     self._run_lock_probes(cur, mysql_lock_stmts)
                     self._clear_view_contents(cur, plan)
-                    for stmt in plan.get_populate_statements(incremental_backfill=False):
-                        cur.execute(stmt)
+                    with self._maintenance_time_zone(plan):
+                        for stmt in plan.get_populate_statements(incremental_backfill=False):
+                            cur.execute(stmt)
                     self._commit()
                     return
                 except Exception as exc:
@@ -5241,12 +5262,13 @@ class MaterializedViewManager:
                 # the commit (as in repair_view), so no change commits between
                 # what the repopulation reads and what triggers apply.
                 self._run_lock_probes(cur, self._mysql_lock_probe_stmts(plan, schemas, end_read=False))
-            if use_shadow_swap:
-                self._bulk_shadow_swap(cur, plan, entry)
-            else:
-                self._clear_view_contents(cur, plan)
-                for stmt in plan.get_populate_statements(incremental_backfill=False):
-                    cur.execute(stmt)
+            with self._maintenance_time_zone(plan):
+                if use_shadow_swap:
+                    self._bulk_shadow_swap(cur, plan, entry)
+                else:
+                    self._clear_view_contents(cur, plan)
+                    for stmt in plan.get_populate_statements(incremental_backfill=False):
+                        cur.execute(stmt)
             if recreate_triggers or use_shadow_swap:
                 self._bulk_maintenance_ddl_drop(cur, entry)
                 for stmt in plan.trigger_ddls:
