@@ -19,6 +19,8 @@ Run with ``MYSQL_DSN`` (the product is read from the server).
 * Stored functions. One declared ``NOT DETERMINISTIC`` has no single result a later read could be
   compared with: refused, whichever account registers (also one that cannot read the server-wide
   function catalogs).
+* Registration shapes. Views whose text the generated code must carry (a ``SQL_BIG_RESULT`` hint, escaped
+  literals, ``VALUES(t.col)``, a ``NULL`` group key) register and stay equal to the live view through DML.
 """
 
 from __future__ import annotations
@@ -426,3 +428,56 @@ def test_division_scale_does_not_follow_the_writers_div_precision_increment(make
     env.execute("INSERT INTO t VALUES (10, 10)", conn=writer)
     env.commit(conn=writer)
     env.check("after the insert by a writer with another div_precision_increment")
+
+
+# ---------------------------------------------------------------------------
+# Registration shapes
+# ---------------------------------------------------------------------------
+
+_SHAPE_SCHEMA = [
+    "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, s VARCHAR(20), ts TIMESTAMP NULL) ENGINE=InnoDB",
+]
+_SHAPE_SEED = (
+    "INSERT INTO t VALUES (1, 1, 5, 'it''s', NULL), (2, 2, 6, 'a\\\\b', '2024-01-01 00:00:00'), "
+    "(3, 2, 7, NULL, NULL), (4, NULL, 8, 'q', NULL)"
+)
+_SHAPE_DML = (
+    "INSERT INTO t VALUES (5, 1, 9, 'it''s', '2024-06-01 12:00:00'), (6, NULL, NULL, NULL, NULL)",
+    "UPDATE t SET g = 3, s = 'z' WHERE id = 1",
+    "UPDATE t SET x = x + 1 WHERE g = 2",
+    "DELETE FROM t WHERE id IN (2, 5)",
+    "DELETE FROM t",
+)
+
+
+def _register_and_exercise(make_env, target: Target, select: str, *, seed: bool = True) -> Env:
+    """Register ``select`` (over rows that already exist when ``seed``), then compare it with the live view after
+    every statement of a script that inserts, updates (key and non-key columns), deletes, rolls back and empties."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SHAPE_SCHEMA)
+    if seed:
+        env.execute(_SHAPE_SEED)
+        env.commit()
+    vd = ViewDef("v_shape", select)
+    env.views = [vd]
+    env.register(vd)
+    env.check("registered")
+    for i, sql in enumerate(_SHAPE_DML):
+        env.execute(sql)
+        env.rollback()
+        env.check(f"rolled back: {sql}")
+        env.execute(sql)
+        env.commit()
+        env.check(f"step {i}: {sql}")
+    return env
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    "SELECT g, MAX(x) AS a, MIN(id) AS m FROM t GROUP BY g, id",
+    "select g, max(x) as a, min(id) as m from t group by g, id",
+    "SELECT g, MIN(x) AS m, ROW_NUMBER() OVER (ORDER BY g) AS r FROM t GROUP BY g",
+], ids=["max_min", "lowercase", "window"])
+def test_a_query_synced_group_by_over_a_timestamp_table_carries_a_valid_big_result_hint(make_env, target: Target, select: str) -> None:
+    """TODO.md (MySQL, seen while testing ``UNIX_TIMESTAMP(ts)``): the hint was spliced one character early
+    (``SELEC SQL_BIG_RESULTT``), so every statement of the view failed with error 1064."""
+    _register_and_exercise(make_env, target, select)

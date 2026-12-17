@@ -2852,6 +2852,13 @@ MUTANTS = (
         target_test="test_mysql_refusal_rules.GeneratedCode.test_a_low_precedence_group_key_is_parenthesized_before_is_null",
     ),
     Mutant(
+        name="mysql-big-result-hint-is-spliced-inside-the-select-keyword",
+        source_path="matview/dialects/base.py",
+        original="after_select = tok_sel.end + 1  # a token's ``end`` is its last character",
+        replacement="after_select = tok_sel.end",
+        target_test="test_mysql_refusal_rules.SqlBigResultHint.test_the_hint_is_spliced_after_the_whole_select_keyword",
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',
