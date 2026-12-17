@@ -4280,6 +4280,13 @@ MUTANTS = (
         replacement='if len(spellings) > 1:',
         target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them",
     ),
+    Mutant(
+        name="generated-helper-names-keep-the-alias-case",
+        source_path="matview/sql_frontend.py",
+        original='    return cleaned.strip("_").translate(_ASCII_FOLD) or "col"\n',
+        replacement='    return cleaned.strip("_") or "col"\n',
+        target_test="test_p1_quote_identifiers.TestMixedCaseAliasesAcrossStrategies.test_generated_postgres_names_are_lower_case_and_spelled_one_way",
+    ),
 )
 
 

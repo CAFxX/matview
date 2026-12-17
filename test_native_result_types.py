@@ -37,6 +37,11 @@ from matview_sync import (
     UnsupportedMaterializedViewError,
     generate_materialized_view,
 )
+from test_p1_quote_identifiers import (  # the one list of mixed-case views, shared with its offline guard
+    SWEEP_DML as SWEEP_PG_DML,
+    SWEEP_NAMINGS,
+    SWEEP_VIEWS as SWEEP_PG_VIEWS,
+)
 from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, FLOAT_RELAXED_REFRESH, DiagnosedRefusal
 from test_matview_sync import FLOAT_OPT_IN
 
@@ -5792,6 +5797,30 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
         "UPDATE t SET x = -x - 1, g = g + 1, s = s || 'b', d = d + 1 WHERE id <> 3",
         "DELETE FROM t WHERE id = 1",
     )
+
+    # -- mixed-case names x every maintenance strategy ------------------------
+    NAMINGS = SWEEP_NAMINGS
+    SWEEP_VIEWS = SWEEP_PG_VIEWS
+    SWEEP_DML = SWEEP_PG_DML
+
+    def test_mixed_case_aliases_and_names_are_maintained_by_every_strategy(self) -> None:
+        for naming, (t, i, g, v, w, b, s) in self.NAMINGS.items():
+            names = {"T": t, "ID": i, "G": g, "V": v, "W": w, "B": b, "S": s}
+            for view in self.SWEEP_VIEWS:
+                select = view.format(**names)
+                with self.subTest(naming=naming, select=select):
+                    self.tearDown()
+                    self.setUp()
+                    ddls = (
+                        f"CREATE TABLE {t} ({i} INTEGER PRIMARY KEY, {g} INTEGER, {v} INTEGER, {w} BIGINT, {b} BOOLEAN, {s} TEXT)",
+                        f"INSERT INTO {t} VALUES (1, 1, 10, 100, TRUE, 'a'), (2, 1, 20, 200, FALSE, 'b'), "
+                        "(3, 2, 30, 300, TRUE, NULL), (4, 2, NULL, NULL, NULL, 'd'), (5, 3, 50, 500, FALSE, 'e')",
+                    )
+                    self._differential(
+                        ddls, f'CREATE VIEW "MvName" AS {select}', '"MvName"', select,
+                        [d.format(**names) for d in self.SWEEP_DML],
+                        "UPDATE {T} SET {V} = {V} + 1, {G} = {G} + 1".format(**names),
+                    )
 
     def test_function_items_in_from_are_typed_by_the_server(self) -> None:
         for select in (

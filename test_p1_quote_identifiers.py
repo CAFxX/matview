@@ -494,6 +494,135 @@ class TestPostgresIdentifierCase(unittest.TestCase):
                     self.fail(f"{select}: {exc}")
 
 
+# PostgreSQL views with mixed-case output aliases over every maintenance strategy, in two namings of
+# (table, id, g, v, w, b, s): plain lower case, and quoted mixed case. Shared with test_native_result_types.py.
+SWEEP_NAMINGS = {
+    "plain": ("t", "id", "g", "v", "w", "b", "s"),
+    "mixed": ('"Tab"', '"Id"', '"G"', '"Val"', '"Wide"', '"Flag"', '"Txt"'),
+}
+SWEEP_VIEWS = (
+    'SELECT {G}, SUM({V}) AS "Total" FROM {T} GROUP BY {G}',
+    'SELECT SUM({V}) AS "S" FROM {T}',
+    'SELECT {G}, AVG({V}) AS "Mean", AVG({W}) AS "WMean" FROM {T} GROUP BY {G}',
+    'SELECT {G}, SUM({W}) AS "WSum", SUM({V}) AS "total" FROM {T} GROUP BY {G}',
+    'SELECT {G}, SUM(DISTINCT {V}) AS "Sd", COUNT(DISTINCT {V}) AS "Cd" FROM {T} GROUP BY {G}',
+    'SELECT {G}, bool_and({B}) AS "AllB", bool_or({B}) AS "AnyB" FROM {T} GROUP BY {G}',
+    'SELECT {G}, COUNT(*) AS "N", COUNT({V}) AS "Nv", MIN({V}) AS "Lo", MAX({V}) AS "Hi" FROM {T} GROUP BY {G}',
+    'SELECT {G}, COUNT(*) AS "N", SUM({V}) AS "S" FROM {T} GROUP BY {G} HAVING SUM({V}) > 10',
+    'WITH "Cte" AS (SELECT {ID}, {G}, {V} FROM {T}) SELECT {G}, SUM({V}) AS "Total" FROM "Cte" GROUP BY {G}',
+    'SELECT {G} % 2 AS "Parity", SUM({V}) AS "Total", COUNT(*) AS "N" FROM {T} GROUP BY {G} % 2',
+    'SELECT a.{G}, SUM(b.{V}) AS "Total", COUNT(*) AS "N" FROM {T} a JOIN {T} b ON a.{G} = b.{G} AND a.{ID} <= b.{ID} GROUP BY a.{G}',
+    'SELECT {G} AS "K", SUM({V}) AS "Total" FROM {T} GROUP BY {G} UNION ALL SELECT {G}, SUM({W}) FROM {T} GROUP BY {G}',
+    'SELECT {ID}, SUM({V}) OVER (PARTITION BY {G}) AS "W" FROM {T}',
+    'SELECT DISTINCT {G} AS "K" FROM {T}',
+    'SELECT {G} AS "K" FROM {T} UNION SELECT {V} FROM {T}',
+    'SELECT {G} AS "K" FROM {T} EXCEPT SELECT {V} FROM {T}',
+    'SELECT {G}, string_agg({S}, \',\' ORDER BY {ID}) AS "Names", array_agg({V} ORDER BY {ID}) AS "Vals" FROM {T} GROUP BY {G}',
+    'SELECT {G}, SUM({V}) FILTER (WHERE {B}) AS "Fs", var_pop({V}) AS "Vp" FROM {T} GROUP BY {G}',
+    'SELECT {ID}, COUNT(*) AS "N", concat({S}, \'x\') AS "C" FROM {T} GROUP BY {ID}',
+)
+SWEEP_DML = (
+    "INSERT INTO {T} VALUES (7, 1, 5, 50, TRUE, 'q'), (8, 4, NULL, NULL, NULL, NULL)",
+    "UPDATE {T} SET {V} = {V} + 100 WHERE {ID} IN (1, 4)",
+    "UPDATE {T} SET {G} = {G} + 1 WHERE {ID} IN (2, 5)",
+    "UPDATE {T} SET {B} = NOT {B}, {W} = {W} * 2",
+    "DELETE FROM {T} WHERE {ID} IN (3, 8)",
+    "DELETE FROM {T}",
+    "INSERT INTO {T} VALUES (1, 1, 1, 1, TRUE, 'z')",
+)
+
+
+
+class TestMixedCaseAliasesAcrossStrategies(unittest.TestCase):
+    """A capital in a user alias or name must never reach a GENERATED name
+    (helper columns ``__mv_cnt_<alias>_1``, aux tables, indexes): PostgreSQL
+    creates an unquoted name folded and finds a quoted one exact, so a generated
+    name with a capital is created as one object and looked up as another. The
+    PostgreSQL run against a live server is in test_native_result_types.py."""
+
+    @staticmethod
+    def _generated_names(statement: str, found: list) -> None:
+        import sqlglot
+        from sqlglot.tokens import TokenType
+
+        for tok in sqlglot.tokenize(statement, read="postgres"):
+            if tok.token_type == TokenType.HEREDOC_STRING:  # a function body
+                TestMixedCaseAliasesAcrossStrategies._generated_names(tok.text, found)
+            elif tok.token_type in (TokenType.VAR, TokenType.IDENTIFIER) and tok.text.startswith(("__mv_", "__matview")):
+                found.append((tok.text, tok.token_type == TokenType.IDENTIFIER))
+
+    def test_generated_postgres_names_are_lower_case_and_spelled_one_way(self) -> None:
+        for naming, (t, i, g, v, w, b, s) in SWEEP_NAMINGS.items():
+            schema = f"CREATE TABLE {t} ({i} INTEGER PRIMARY KEY, {g} INTEGER, {v} INTEGER, {w} BIGINT, {b} BOOLEAN, {s} TEXT);"
+            names = {"T": t, "ID": i, "G": g, "V": v, "W": w, "B": b, "S": s}
+            for view in SWEEP_VIEWS:
+                select = view.format(**names)
+                with self.subTest(naming=naming, select=select):
+                    plan = generate_materialized_view(
+                        schema, f'CREATE VIEW "MvName" AS {select};', dialect="postgres:18",
+                        accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"],
+                    )
+                    found: list = []
+                    for statement in plan.all_statements():
+                        self._generated_names(statement, found)
+                    self.assertTrue(found)
+                    self.assertEqual([n for n, _ in found if n != n.lower()], [])
+                    for name in {n for n, _ in found}:
+                        spellings = {quoted for n, quoted in found if n == name}
+                        self.assertEqual(len(spellings), 1, f"{name} is emitted both quoted and unquoted")
+
+    SQLITE_VIEWS = (
+        'SELECT g, SUM(v) AS "Total", COUNT(*) AS "N" FROM t GROUP BY g',
+        'SELECT SUM(v) AS "S", AVG(v) AS "Mean" FROM t',
+        'SELECT g, SUM(DISTINCT v) AS "Sd", COUNT(DISTINCT v) AS "Cd", MIN(v) AS "Lo", MAX(v) AS "Hi" FROM t GROUP BY g',
+        'SELECT g, SUM(v) AS "Total" FROM t GROUP BY g HAVING SUM(v) > 10',
+        'WITH "Cte" AS (SELECT id, g, v FROM t) SELECT g, SUM(v) AS "Total" FROM "Cte" GROUP BY g',
+        'SELECT g % 2 AS "Parity", SUM(v) AS "Total" FROM t GROUP BY g % 2',
+        'SELECT a.g, SUM(b.v) AS "Total", COUNT(*) AS "N" FROM t a JOIN t b ON a.g = b.g AND a.id <= b.id GROUP BY a.g',
+        'SELECT g AS "K", SUM(v) AS "Total" FROM t GROUP BY g UNION ALL SELECT g, SUM(w) FROM t GROUP BY g',
+        'SELECT id, SUM(v) OVER (PARTITION BY g) AS "W" FROM t',
+        'SELECT DISTINCT g AS "K" FROM t',
+        'SELECT g AS "K" FROM t UNION SELECT v FROM t',
+        'SELECT g, group_concat(s) AS "Names", SUM(v) FILTER (WHERE b) AS "Fs" FROM t GROUP BY g',
+        'SELECT id, COUNT(*) AS "N", s || \'x\' AS "C" FROM t GROUP BY id',
+    )
+    SQLITE_DML = (
+        "INSERT INTO t VALUES (7, 1, 5, 50, 1, 'q'), (8, 4, NULL, NULL, NULL, NULL)",
+        "UPDATE t SET v = v + 100 WHERE id IN (1, 4)",
+        "UPDATE t SET g = g + 1 WHERE id IN (2, 5)",
+        "UPDATE t SET b = NOT b, w = w * 2",
+        "DELETE FROM t WHERE id IN (3, 8)",
+        "DELETE FROM t",
+        "INSERT INTO t VALUES (1, 1, 1, 1, 1, 'z')",
+    )
+
+    def test_sqlite_mixed_case_aliases_equal_the_live_view_through_dml(self) -> None:
+        import warnings
+
+        for select in self.SQLITE_VIEWS:
+            with self.subTest(select=select):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER, b INTEGER, s TEXT);")
+                    conn.executemany(
+                        "INSERT INTO t VALUES (?,?,?,?,?,?)",
+                        [(1, 1, 10, 100, 1, "a"), (2, 1, 20, 200, 0, "b"), (3, 2, 30, 300, 1, None), (4, 2, None, None, None, "d"), (5, 3, 50, 500, 0, "e")],
+                    )
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"])
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f'CREATE VIEW "MvName" AS {select};')
+                    for tag, stmt in (("initial", None), *((d, d) for d in self.SQLITE_DML)):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        got = sorted(map(repr, conn.execute('SELECT * FROM "MvName"')))
+                        self.assertEqual(got, sorted(map(repr, conn.execute(select))), f"{tag}: {select}")
+                finally:
+                    conn.close()
+
+
 if __name__ == "__main__":
     # Propagate the result: CI runs this file as `python3 test_p1_quote_identifiers.py`.
     sys.exit(pytest.main(["-v", __file__]))
