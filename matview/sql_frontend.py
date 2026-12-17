@@ -1519,8 +1519,15 @@ def pg_offline_nondet_collations(schema_sql: str) -> Tuple[FrozenSet[str], Froze
 
 
 def _sanitize_ident(raw: str) -> str:
+    """A fragment of a GENERATED object or helper-column name (``__mv_cnt_<this>_1``).
+
+    Generated names are created and referenced unquoted in most places and
+    PostgreSQL folds those to lower case, while the emitters quote every name
+    that contains an ASCII capital. A capital in a generated name would
+    therefore be created as one column and referenced as another, so the
+    fragment is lower-cased here and no generated name ever contains one."""
     cleaned = "".join(c if (c.isalnum() or c == "_") else "_" for c in raw.strip())
-    return cleaned.strip("_") or "col"
+    return cleaned.strip("_").translate(_ASCII_FOLD) or "col"
 
 
 def _split_top_level(
