@@ -7,6 +7,7 @@ reserved keywords ('order', 'group', 'user', 'select', 'where', 'key', 'from', '
 
 import sqlite3
 import sys
+import unittest
 
 import pytest
 
@@ -16,6 +17,7 @@ from matview_sync import (
     MaterializedViewManager,
     TableSchema,
     ColumnDef,
+    UnsupportedMaterializedViewError,
     generate_materialized_view,
     parse_view_definitions,
     quote_sql_identifier,
@@ -399,57 +401,77 @@ def test_postgres_and_mysql_transpiled_quoting():
 # --- PostgreSQL identifier case: fold what the user wrote once, then quote exactly ---------
 
 
-@pytest.mark.parametrize(
-    "written, folded",
-    [
+class TestPostgresIdentifierCase(unittest.TestCase):
+    FOLD = (
         ('SELECT ID, "ID", Id FROM T', 'SELECT id, "ID", id FROM t'),
         ("SELECT COUNT(*) AS N, 'AbC' FROM S.T WHERE X = 'Y'", "SELECT COUNT(*) AS n, 'AbC' FROM s.t WHERE x = 'Y'"),
         ('SELECT T."Mixed", T.Other FROM "Tab" AS T', 'SELECT t."Mixed", t.other FROM "Tab" AS t'),
         ("SELECT a, b FROM t -- Keep THIS\nWHERE a > 1", "SELECT a, b FROM t -- Keep THIS\nWHERE a > 1"),
         ("SELECT * FROM (SELECT Q AS Z FROM W) AS D ORDER BY Z", "SELECT * FROM (SELECT q AS z FROM w) AS d ORDER BY z"),
         ("this is not SQL (", "this is not SQL ("),
-    ],
-)
-def test_postgres_unquoted_identifiers_fold_and_everything_else_is_kept(written, folded):
-    from matview.sql_frontend import fold_postgres_unquoted_identifiers
-
-    assert fold_postgres_unquoted_identifiers(written) == folded
-    assert fold_postgres_unquoted_identifiers(folded) == folded
-
-
-def test_postgres_names_with_upper_case_are_quoted_and_other_dialects_are_unchanged():
-    assert quote_sql_identifier("UP", Dialect.POSTGRES) == '"UP"'
-    assert quote_sql_identifier("mixedCase", Dialect.POSTGRES) == '"mixedCase"'
-    assert quote_sql_identifier('"UP"', Dialect.POSTGRES) == '"UP"'
-    assert quote_sql_identifier("up", Dialect.POSTGRES) == "up"
-    assert quote_sql_identifier("up_2", Dialect.POSTGRES) == "up_2"
-    # Case-insensitive engines keep the spelling the catalog reports.
-    assert quote_sql_identifier("UP", Dialect.SQLITE) == "UP"
-    assert quote_sql_identifier("UP", Dialect.MYSQL) == "UP"
-
-
-def test_postgres_view_and_column_case_reach_the_generated_code_exactly():
-    schema = 'CREATE TABLE tab (id INTEGER PRIMARY KEY, "G" INTEGER, g2 INTEGER, "Name" TEXT);'
-    plan = generate_materialized_view(
-        schema, 'CREATE VIEW "UP" AS SELECT id, "G" + g2 AS s, "Name" AS "Out" FROM tab;', dialect=Dialect.POSTGRES
     )
-    assert plan.db_view_name == "UP"
-    assert 'CREATE VIEW "UP" AS' in "\n".join(plan.create_structure_statements())
-    # Generated objects are folded names: none carries an upper-case letter.
-    names = [plan.backing_table_name, *plan.auxiliary_table_names]
-    assert names and not any(n != n.lower() for n in names), names
-    assert '"Out"' in plan.backing_table_ddl and '"G"' not in plan.backing_table_ddl
-    # Two views that differ only in case keep distinct generated objects.
-    other = generate_materialized_view(schema, "CREATE VIEW up AS SELECT id FROM tab;", dialect=Dialect.POSTGRES)
-    assert set(names).isdisjoint({other.backing_table_name, *other.auxiliary_table_names})
-    # An unquoted name folds exactly as PostgreSQL does.
-    folded = generate_materialized_view(
-        "CREATE TABLE lc (id INTEGER PRIMARY KEY, name TEXT);",
-        "CREATE VIEW Mixed AS SELECT ID, NAME FROM LC;",
-        dialect=Dialect.POSTGRES,
-    )
-    assert folded.db_view_name == "mixed"
-    assert list(folded.user_columns) == ["id", "name"]
+
+    def test_unquoted_identifiers_fold_and_everything_else_is_kept(self) -> None:
+        from matview.sql_frontend import fold_postgres_unquoted_identifiers
+
+        for written, folded in self.FOLD:
+            with self.subTest(written=written):
+                self.assertEqual(fold_postgres_unquoted_identifiers(written), folded)
+                self.assertEqual(fold_postgres_unquoted_identifiers(folded), folded)
+
+    def test_names_with_upper_case_are_quoted_and_other_dialects_are_unchanged(self) -> None:
+        self.assertEqual(quote_sql_identifier("UP", Dialect.POSTGRES), '"UP"')
+        self.assertEqual(quote_sql_identifier("mixedCase", Dialect.POSTGRES), '"mixedCase"')
+        self.assertEqual(quote_sql_identifier('"UP"', Dialect.POSTGRES), '"UP"')
+        self.assertEqual(quote_sql_identifier("up", Dialect.POSTGRES), "up")
+        self.assertEqual(quote_sql_identifier("up_2", Dialect.POSTGRES), "up_2")
+        # Case-insensitive engines keep the spelling the catalog reports.
+        self.assertEqual(quote_sql_identifier("UP", Dialect.SQLITE), "UP")
+        self.assertEqual(quote_sql_identifier("UP", Dialect.MYSQL), "UP")
+
+    def test_view_and_column_case_reach_the_generated_code_exactly(self) -> None:
+        schema = 'CREATE TABLE tab (id INTEGER PRIMARY KEY, "G" INTEGER, g2 INTEGER, "Name" TEXT);'
+        plan = generate_materialized_view(
+            schema, 'CREATE VIEW "UP" AS SELECT id, "G" + g2 AS s, "Name" AS "Out" FROM tab;', dialect=Dialect.POSTGRES
+        )
+        self.assertEqual(plan.db_view_name, "UP")
+        self.assertIn('CREATE VIEW "UP" AS', "\n".join(plan.create_structure_statements()))
+        # Generated objects are folded names: none carries an upper-case letter.
+        names = [plan.backing_table_name, *plan.auxiliary_table_names]
+        self.assertTrue(names)
+        self.assertEqual([n for n in names if n != n.lower()], [])
+        self.assertIn('"Out"', plan.backing_table_ddl)
+        self.assertNotIn('"G"', plan.backing_table_ddl)
+        # Two views that differ only in case keep distinct generated objects.
+        other = generate_materialized_view(schema, "CREATE VIEW up AS SELECT id FROM tab;", dialect=Dialect.POSTGRES)
+        self.assertTrue(set(names).isdisjoint({other.backing_table_name, *other.auxiliary_table_names}))
+        # An unquoted name folds exactly as PostgreSQL does.
+        # (in the schema text as well as in the view text)
+        folded = generate_materialized_view(
+            "CREATE TABLE LC (ID INTEGER PRIMARY KEY, Name TEXT);",
+            "CREATE VIEW Mixed AS SELECT ID, NAME FROM LC;",
+            dialect=Dialect.POSTGRES,
+        )
+        self.assertEqual(folded.db_view_name, "mixed")
+        self.assertEqual(list(folded.user_columns), ["id", "name"])
+        self.assertNotIn('"ID"', "\n".join(folded.all_statements()))
+        self.assertNotIn('"Name"', "\n".join(folded.all_statements()))
+
+    def test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them(self) -> None:
+        schema = (
+            'CREATE TABLE tw (id INTEGER PRIMARY KEY, "G" INTEGER, g INTEGER);'
+            'CREATE TABLE ok (id INTEGER PRIMARY KEY, "G" INTEGER, h INTEGER);'
+            "CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER);"
+        )
+        for select in ('SELECT id, "G" AS a, g AS b FROM tw', "SELECT id FROM tw", "SELECT x.id FROM tw AS x"):
+            with self.subTest(select=select):
+                with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                    generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
+                self.assertIn("differ only in case", str(ctx.exception))
+                self.assertIn("RENAME COLUMN", str(ctx.exception))
+        for select in ('SELECT id, "G" FROM ok', "SELECT id, v FROM other"):
+            with self.subTest(select=select):
+                generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
 
 
 if __name__ == "__main__":

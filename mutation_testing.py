@@ -4180,6 +4180,85 @@ MUTANTS = (
         replacement='        if False:\n            raise UnsupportedMaterializedViewError(\n',
         target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_view_that_reads_no_base_table_is_refused_with_a_remedy_that_registers',
     ),
+    # PostgreSQL identifier case (fold what the user wrote once, quote the catalog spelling).
+    Mutant(
+        name="pg-fold-also-rewrites-quoted-identifiers",
+        source_path="matview/sql_frontend.py",
+        original='if ident.args.get("quoted") or start is None or end is None or not _has_ascii_upper(name):\n            continue\n        if sql[start : end + 1] == name:\n',
+        replacement='if start is None or end is None or not _has_ascii_upper(name):\n            continue\n        if True:\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_unquoted_identifiers_fold_and_everything_else_is_kept",
+    ),
+    Mutant(
+        name="pg-upper-case-name-emitted-unquoted",
+        source_path="matview/sql_frontend.py",
+        original='        or (dialect == Dialect.POSTGRES and _has_ascii_upper(raw))\n',
+        replacement='        or False\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_names_with_upper_case_are_quoted_and_other_dialects_are_unchanged",
+    ),
+    Mutant(
+        name="pg-generated-object-names-keep-upper-case",
+        source_path="matview/dialects/base.py",
+        original='            or (self.dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in stem))\n',
+        replacement='            or False\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_view_and_column_case_reach_the_generated_code_exactly",
+    ),
+    Mutant(
+        name="pg-schema-text-not-folded",
+        source_path="matview/sql_frontend.py",
+        original='        if eff_dialect == Dialect.POSTGRES:\n            raw_stmt_s = fold_postgres_unquoted_identifiers(raw_stmt_s)\n',
+        replacement='        if False:\n            raw_stmt_s = fold_postgres_unquoted_identifiers(raw_stmt_s)\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_view_and_column_case_reach_the_generated_code_exactly",
+    ),
+    Mutant(
+        name="pg-view-text-not-folded",
+        source_path="matview/sql_frontend.py",
+        original='        clean = fold_postgres_unquoted_identifiers(clean)\n',
+        replacement='        clean = clean\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_view_and_column_case_reach_the_generated_code_exactly",
+    ),
+    Mutant(
+        name="pg-columns-differing-only-in-case-not-refused",
+        source_path="matview/compiler.py",
+        original='        cls._refuse_columns_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)\n',
+        replacement='        pass\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them",
+    ),
+    # GROUP BY the primary key with items over non-key columns (algebraic delta carries only functions of the key).
+    Mutant(
+        name="single-table-algebraic-ignores-items-over-non-key-columns",
+        source_path="matview/planner.py",
+        original='        if not self._non_aggregate_items_follow_group_columns():\n            return False\n\n        allowed_aggs = {',
+        replacement='        allowed_aggs = {',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="join-algebraic-ignores-items-over-non-key-columns",
+        source_path="matview/planner.py",
+        original='        if not self._non_aggregate_items_follow_group_columns():\n            return False\n\n        # Only INNER JOIN',
+        replacement='        # Only INNER JOIN',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="group-column-comparison-accepts-any-column",
+        source_path="matview/planner.py",
+        original='if not any(n == name and (not qual or not q or q == qual) for q, n in group_cols):',
+        replacement='if not any(True and (not qual or not q or q == qual) for q, n in group_cols):',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="group-column-comparison-ignores-the-qualifier",
+        source_path="matview/planner.py",
+        original='if not any(n == name and (not qual or not q or q == qual) for q, n in group_cols):',
+        replacement='if not any(n == name for q, n in group_cols):',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="primary-key-group-still-refuses-ungrouped-column",
+        source_path="matview/planner.py",
+        original='                            and not key_determines_row\n',
+        replacement='',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
 )
 
 

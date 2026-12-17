@@ -2892,16 +2892,17 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         self.assertIn("ELSIF __mv_dirty THEN", bag_tr)
 
         # 4. COUNT(*) stages zero user columns (only metadata __mv_tx/__mv_seq/__mv_s);
-        #    mixed-case, case-differing ("val"/"Val"), and dotted ("a.b") columns are
-        #    preserved and properly quoted in staging DDL and staging INSERTs;
-        #    staging metadata column name collision fails closed.
+        #    mixed-case ("Val") and dotted ("a.b") columns are preserved and
+        #    properly quoted in staging DDL and staging INSERTs; columns that
+        #    differ only in case ("val"/"Val") are refused (matview matches
+        #    columns case-insensitively); staging metadata column name
+        #    collision fails closed.
         special_schema = """
         CREATE TABLE t_sp (
             id INT PRIMARY KEY,
             "Grp" INT,
             "Amount" INT,
             "a.b" INT,
-            "val" INT,
             "Val" INT,
             wide_blob TEXT
         );
@@ -2920,11 +2921,11 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
 
         p_sp = generate_materialized_view(
             special_schema,
-            'CREATE VIEW v_sp AS SELECT "Grp", SUM("Amount") AS sa, SUM("a.b") AS sab, SUM("val") AS sv1, SUM("Val") AS sv2 FROM t_sp GROUP BY "Grp";',
+            'CREATE VIEW v_sp AS SELECT "Grp", SUM("Amount") AS sa, SUM("a.b") AS sab, SUM("Val") AS sv2 FROM t_sp GROUP BY "Grp";',
             dialect=Dialect.POSTGRES,
         )
         stg_sp_ddl = next(d for d in p_sp.auxiliary_table_ddls if "__matview_stg_v_sp__t_sp" in d)
-        for col_q in ('"Grp"', '"Amount"', '"a.b"', '"val" INT', '"Val"'):
+        for col_q in ('"Grp"', '"Amount"', '"a.b"', '"Val"'):
             self.assertIn(col_q, stg_sp_ddl)
         self.assertNotIn("wide_blob", stg_sp_ddl)
         sp_tr = "\n".join(p_sp.trigger_ddls)
@@ -2936,6 +2937,13 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
 
         from matview.engines import UnsupportedMaterializedViewError
 
+        with self.assertRaises(UnsupportedMaterializedViewError) as case_ctx:
+            generate_materialized_view(
+                special_schema.replace('"Val" INT,', '"Val" INT, "val" INT,'),
+                'CREATE VIEW v_case AS SELECT "Grp", SUM("val") AS sv1, SUM("Val") AS sv2 FROM t_sp GROUP BY "Grp";',
+                dialect=Dialect.POSTGRES,
+            )
+        self.assertIn("differ only in case", str(case_ctx.exception))
         with self.assertRaises(UnsupportedMaterializedViewError):
             generate_materialized_view(
                 special_schema,
@@ -5633,15 +5641,18 @@ class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
     test_pg_statement_maintenance.py."""
 
     SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, v TEXT, n INTEGER);"
-    JOIN_SCHEMA = SCHEMA + " CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT);"
+    JOIN_SCHEMA = SCHEMA + " CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT, s TEXT);"
 
     def _strategy(self, dialect: str, select: str, schema: Optional[str] = None) -> str:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            plan = generate_materialized_view(
-                schema or self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect,
-                accept_limitations=SQLITE_FLOAT_OPT_IN if dialect == "sqlite" else None,
-            )
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schema or self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if dialect == "sqlite" else None,
+                )
+        except ValueError as exc:  # a legal view refused by a validation, not maintained
+            self.fail(f"{select}: {exc}")
         return plan.strategy.value
 
     def test_routing_follows_the_key_columns(self) -> None:
@@ -5652,9 +5663,13 @@ class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
                     "SELECT t.id, SUM(n) AS c, s AS d FROM t GROUP BY t.id",
                     "SELECT t.id, SUM(n) AS c, s || v AS d FROM t GROUP BY t.id",
                     "SELECT t.id, d.name, COUNT(*) AS c, t.s || d.name AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.name",
+                    # Same column name on both tables: the qualifier tells them apart.
+                    "SELECT t.id, d.s, COUNT(*) AS c, t.s AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.s",
                 ):
                     schema = self.JOIN_SCHEMA if " JOIN " in select else None
-                    if dialect == "sqlite" and "concat" in select:
+                    # SQLite refuses (SQLITE_UNGROUPED_COLUMN_REFUSED) a bare column of a
+                    # join outside the GROUP BY, and has no concat().
+                    if dialect == "sqlite" and ("concat" in select or "t.s AS x" in select):
                         continue
                     with self.subTest(select=select):
                         self.assertNotEqual(self._strategy(dialect, select, schema), "algebraic_delta")
