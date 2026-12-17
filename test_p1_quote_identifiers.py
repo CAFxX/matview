@@ -494,6 +494,49 @@ class TestPostgresIdentifierCase(unittest.TestCase):
                     self.fail(f"{select}: {exc}")
 
 
+class TestUserViewNameResolution(unittest.TestCase):
+    """A name the user types (drop, repair, diagnostics, CLI) is read the way
+    the server reads it: ``"MixedView"`` is exactly that, ``MixedView`` is
+    ``mixedview``; a name nothing is registered under by its folded spelling
+    still finds the view registered with exactly that spelling. The native run
+    (drop, repair, the CLI) is in test_drop_view.py."""
+
+    CATALOG = {"mixedview": {}, "MixedView": {}, "ONLY": {}}
+
+    @staticmethod
+    def _manager(dialect: Dialect, prefix: str = "") -> MaterializedViewManager:
+        mgr = object.__new__(MaterializedViewManager)
+        mgr.dialect = dialect
+        mgr.object_prefix = prefix
+        return mgr
+
+    def test_postgres_names_resolve_like_the_server_reads_them(self) -> None:
+        mgr = self._manager(Dialect.POSTGRES)
+        for typed, want in (
+            ("MixedView", "mixedview"),
+            ("MIXEDVIEW", "mixedview"),
+            ('"MixedView"', "MixedView"),
+            ('"mixedview"', "mixedview"),
+            ('"mixedVIEW"', "mixedVIEW"),  # unregistered: returned as typed, absent from the catalog
+            ("ONLY", "ONLY"),  # no folded twin: the catalog spelling
+            ("only", "only"),
+        ):
+            with self.subTest(typed=typed):
+                self.assertEqual(mgr._resolve_user_view_name(typed, self.CATALOG), want)
+        self.assertNotIn(mgr._resolve_user_view_name("only", self.CATALOG), self.CATALOG)
+
+    def test_view_reference_names_exactly_the_registered_view(self) -> None:
+        pg = self._manager(Dialect.POSTGRES)
+        for name in ("MixedView", "mixedview", 'we"ird'):
+            with self.subTest(name=name):
+                self.assertEqual(pg._resolve_user_view_name(pg.view_reference(name), {name: {}, name.lower(): {}}), name)
+        self.assertEqual(self._manager(Dialect.SQLITE).view_reference("MixedView"), "MixedView")
+
+    def test_other_engines_match_exactly(self) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.MYSQL):
+            self.assertEqual(self._manager(dialect)._resolve_user_view_name("MixedView", self.CATALOG), "MixedView")
+
+
 # PostgreSQL views with mixed-case output aliases over every maintenance strategy, in two namings of
 # (table, id, g, v, w, b, s): plain lower case, and quoted mixed case. Shared with test_native_result_types.py.
 SWEEP_NAMINGS = {

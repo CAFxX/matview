@@ -4308,6 +4308,27 @@ MUTANTS = (
         replacement='    while isinstance(node, sqlglot_exp.Collate):\n        node = node.this\n    return node\n',
         target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
     ),
+    Mutant(
+        name="pg-user-view-name-not-folded",
+        source_path="matview/manager.py",
+        original='        folded = self._resolve_catalog_name(name.translate(_ASCII_FOLD), catalog)\n        return folded if folded in catalog else self._resolve_catalog_name(name, catalog)\n',
+        replacement='        return self._resolve_catalog_name(name, catalog)\n',
+        target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_postgres_names_resolve_like_the_server_reads_them",
+    ),
+    Mutant(
+        name="pg-quoted-user-view-name-not-exact",
+        source_path="matview/manager.py",
+        original='        if len(name) >= 2 and name[0] == name[-1] == \'"\':\n            return self._resolve_catalog_name(name[1:-1].replace(\'""\', \'"\'), catalog)\n',
+        replacement='',
+        target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_postgres_names_resolve_like_the_server_reads_them",
+    ),
+    Mutant(
+        name="pg-view-reference-not-quoted",
+        source_path="matview/manager.py",
+        original='        return \'"\' + catalog_name.replace(\'"\', \'""\') + \'"\'\n',
+        replacement='        return catalog_name\n',
+        target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_view_reference_names_exactly_the_registered_view",
+    ),
 )
 
 
