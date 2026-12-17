@@ -241,7 +241,7 @@ class TestP0BulkChangesAtomicIsolation(unittest.TestCase):
             self.assertTrue(any(n.startswith("__matview_wp_") for n in objs), objs)
             self.assertTrue(any(n.endswith("_bp") for n in objs), objs)
             mgr.conn.execute("PRAGMA recursive_triggers = OFF;")
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "PRAGMA recursive_triggers = ON"):
                 mgr.conn.execute("INSERT INTO products VALUES (8, 'B1', 'T5');")
             mgr.conn.rollback()
             self.assertEqual(mgr.conn.execute("SELECT dt FROM v_brand_tags WHERE brand = 'B1';").fetchone()[0], 4)

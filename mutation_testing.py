@@ -3879,6 +3879,13 @@ MUTANTS = (
         replacement='            return remedies + own\n',
         target_test='test_sqlite_integer_provability.TestPrintedRemediesRegister.test_every_printed_remedy_registers_and_equals_the_live_view',
     ),
+    Mutant(
+        name='sqlite-writer-refusal-names-the-internal-api',
+        source_path='matview/dialects/emitters.py',
+        original='_SQLITE_WRITER_REFUSAL = "matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)"\n',
+        replacement='_SQLITE_WRITER_REFUSAL = "matview: write refused: run configure_sqlite_connection() (REPLACE conflicts)"\n',
+        target_test='test_sqlite_writer_connections.WriterInitializerTests.test_uninitialized_writer_is_refused_on_every_conflict_path',
+    ),
 )
 
 

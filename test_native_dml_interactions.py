@@ -599,7 +599,7 @@ def _sqlite_replace_unconfigured(ctx: Ctx) -> None:
         "UPDATE t SET v = v + 1 WHERE id = 1",
     )
     for stmt in statements:
-        ctx.fails(stmt, conn=w, match="configure_sqlite_connection")
+        ctx.fails(stmt, conn=w, match="PRAGMA recursive_triggers = ON")
         ctx.check(f"rejected unconfigured write: {stmt}", conn=w)
         assert h._relation(w.cursor(), "SELECT * FROM t") == before
     # DELETE never uses the REPLACE conflict algorithm: it is not guarded and
@@ -1209,7 +1209,7 @@ def _sqlite_recursion(ctx: Ctx) -> None:
     ctx.check("recursion limit on the configured connection", end_tx=False)
     env.rollback()
     w = env.raw_sqlite(configure=False)
-    ctx.fails("UPDATE t SET v = v + 1 WHERE id IN (3, 4)", conn=w, match="configure_sqlite_connection")
+    ctx.fails("UPDATE t SET v = v + 1 WHERE id IN (3, 4)", conn=w, match="PRAGMA recursive_triggers = ON")
     ctx.check("same UPDATE on a connection with recursive_triggers OFF", conn=w, end_tx=False)
     w.commit()
     ctx.check("committed")

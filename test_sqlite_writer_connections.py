@@ -96,8 +96,15 @@ class WriterInitializerTests(unittest.TestCase):
             ("unique_tag", (2, "code-2", "tag-1", "new")),
         ):
             with self.subTest(conflict=target):
-                with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+                with self.assertRaises(sqlite3.IntegrityError) as raised:
                     self._replace_through_writer(replacement, initialized=False)
+                # The message names the pragma to run and why, not the library's internal API
+                # (configure_sqlite_connection()); it is a literal of the generated trigger, which the
+                # 100-column layout of the formatted SQL cannot break.
+                message = str(raised.exception)
+                self.assertIn("PRAGMA recursive_triggers = ON", message)
+                self.assertIn("REPLACE", message)
+                self.assertNotIn("configure_sqlite_connection", message)
 
     def test_uninitialized_writer_delete_is_maintained_exactly(self) -> None:
         # DELETE never uses the REPLACE conflict algorithm, and
@@ -463,7 +470,7 @@ class WriterGuardTrustedSchemaTests(unittest.TestCase):
                 for stmt in REFUSED_WRITES:
                     with self.assertRaises(sqlite3.IntegrityError) as ctx:
                         conn.execute(stmt)
-                    self.assertIn("configure_sqlite_connection", str(ctx.exception), stmt)
+                    self.assertIn("PRAGMA recursive_triggers = ON", str(ctx.exception), stmt)
                     self.assertNotIn("unsafe use of virtual table", str(ctx.exception), stmt)
                 conn.rollback()
                 self.assertEqual(conn.execute("SELECT * FROM source_rows ORDER BY id;").fetchall(), before)
@@ -540,7 +547,7 @@ class WriterGuardTrustedSchemaTests(unittest.TestCase):
             "INSERT OR REPLACE INTO source_rows VALUES (3, 'code-9', 'tag-9', 'bad');\n"
         )
         self.assertNotEqual(unconfigured.returncode, 0)
-        self.assertIn("configure_sqlite_connection", unconfigured.stderr)
+        self.assertIn("PRAGMA recursive_triggers = ON", unconfigured.stderr)
         self.assertNotIn("unsafe use of virtual table", unconfigured.stderr)
         self._assert_views_match_live(conn)
 
