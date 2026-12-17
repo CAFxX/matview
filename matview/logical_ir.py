@@ -303,11 +303,11 @@ class ViewSpec:
     # manager has run through the catalog lookup; offline specs are not.
     unclassified_functions: Tuple[Tuple[str, str], ...] = ()
     functions_classified: bool = False
-    # SQLite: UPPER names of the application-defined functions (any kind: scalar, aggregate, window) that have the
-    # name of a built-in, so that a call of that name, or the operator implemented through it (LIKE, GLOB), runs the
-    # application's code. None when the connection's function catalog was not read (offline generation): no
-    # built-in can then be assumed to be the one that runs.
-    sqlite_shadowing_functions: Optional[Tuple[str, ...]] = None
+    # SQLite: UPPER names of the functions of the connection that are SQLite's own and that no application function
+    # (scalar, aggregate or window, of any arity) replaces: a call written with such a name runs the built-in, and so
+    # does the operator implemented through it (LIKE, GLOB). None when the connection's catalog was not read
+    # (offline generation); empty when it lists nothing. Neither trusts any call.
+    sqlite_builtin_functions: Optional[Tuple[str, ...]] = None
     # UPPER names of PostgreSQL calls outside FROM that the catalog marks
     # set-returning (``proretset``) beyond the built-ins known statically
     # (matview.native_functions.set_returning_functions): the view is
@@ -352,7 +352,7 @@ class ViewSpec:
             "joins", "referenced_tables", "select_items", "group_by_cols",
             "user_indexes", "additional_views", "referenced_plain_views",
             "native_aggregates", "native_scalar_types", "native_result_types",
-            "unclassified_functions", "sqlite_shadowing_functions", "catalog_set_returning", "nondeterministic_calls",
+            "unclassified_functions", "sqlite_builtin_functions", "catalog_set_returning", "nondeterministic_calls",
             "application_functions", "engine_tables",
             "engine_read_columns", "code_search_path",
         ):

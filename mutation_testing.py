@@ -2940,8 +2940,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-determinism-generate-materialized-view-unchecked",
         source_path="matview/manager.py",
-        original='        view_spec = with_sqlite_shadowing_functions(\n            schema_sql_or_dict, with_sqlite_function_classes(schema_sql_or_dict, view_spec)\n        )\n',
-        replacement='        view_spec = with_sqlite_shadowing_functions(schema_sql_or_dict, view_spec)\n',
+        original='        view_spec = with_sqlite_builtin_functions(\n            schema_sql_or_dict, with_sqlite_function_classes(schema_sql_or_dict, view_spec)\n        )\n',
+        replacement='        view_spec = with_sqlite_builtin_functions(schema_sql_or_dict, view_spec)\n',
         target_test=(
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_generate_materialized_view_with_a_connection_refuses_too"
         ),
@@ -3936,20 +3936,6 @@ MUTANTS = (
         target_test='test_sqlite_integer_provability.TestLexicalCteScope.test_star_projecting_set_operation_body_does_not_hide_a_real_column',
     ),
     Mutant(
-        name='sqlite-abs-counted-as-an-integer-preserving-function',
-        source_path='matview/planner.py',
-        original='elif isinstance(arg, (sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max)):',
-        replacement='elif isinstance(arg, (sqlglot_exp.Abs, sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max)):',
-        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
-    ),
-    Mutant(
-        name='sqlite-sum-counted-as-an-integer-preserving-function',
-        source_path='matview/planner.py',
-        original='elif isinstance(arg, (sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max)):',
-        replacement='elif isinstance(arg, (sqlglot_exp.Sum, sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max)):',
-        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
-    ),
-    Mutant(
         name='sqlite-star-using-column-counted-as-shared',
         source_path='matview/dialects/sqlite.py',
         original='                        collapsed = {ascii_fold(u.name) for u in join.args["using"]}\n',
@@ -3973,8 +3959,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-builtin-trusted-without-a-function-catalog',
         source_path='matview/planner.py',
-        original='        if shadowing is None:\n            return False\n',
-        replacement='        if shadowing is None:\n            return True\n',
+        original='        if not builtins:\n            return False\n',
+        replacement='        if not builtins:\n            builtins = tuple(self._SQLITE_BUILTIN_CALLS)\n',
         target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_offline_generation_assumes_no_built_in_to_be_the_one_that_runs',
     ),
     Mutant(
@@ -3993,17 +3979,10 @@ MUTANTS = (
     ),
     Mutant(
         name='sqlite-built-in-call-blocked-by-an-unrelated-replacement',
-        source_path='matview/planner.py',
-        original='        return not names & set(shadowing)\n',
-        replacement='        return not shadowing\n',
+        source_path='matview/native_functions.py',
+        original='    return tuple(sorted(builtin - application))\n',
+        replacement='    return tuple(sorted(builtin)) if not application else ()\n',
         target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_functions_that_replace_other_built_ins_do_not_block_the_view',
-    ),
-    Mutant(
-        name='sqlite-replacement-of-another-spelling-of-a-call-ignored',
-        source_path='matview/planner.py',
-        original='            names.update(self._SQLITE_CALL_SPELLINGS.get(type(node), ()))\n',
-        replacement='            pass\n',
-        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
     ),
     Mutant(
         name='sqlite-true-false-always-literals',
@@ -4039,6 +4018,20 @@ MUTANTS = (
         original='                    unusable = len(found) > 1 or found[0].args["alias"].columns or with_node.args.get("recursive")\n',
         replacement='                    unusable = len(found) > 1 or with_node.args.get("recursive")\n',
         target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_a_column_list_renames_the_columns_of_a_cte_by_position',
+    ),
+    Mutant(
+        name='sqlite-call-name-taken-from-the-sqlglot-class',
+        source_path='matview/planner.py',
+        original='        if written is None or written not in builtins:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
+        replacement='        written = node.sql_name().upper()\n        if written not in builtins:\n            return False\n        return True\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_an_application_function_under_any_such_name_never_diverges_from_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-written-name-not-checked-against-the-catalog',
+        source_path='matview/planner.py',
+        original='        if written is None or written not in builtins:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
+        replacement='        if written is None:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
     ),
     Mutant(
         name='sqlite-view-without-a-base-table-not-refused',

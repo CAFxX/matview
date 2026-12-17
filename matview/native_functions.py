@@ -873,22 +873,21 @@ def with_sqlite_function_classes(conn: Any, spec: ViewSpec) -> ViewSpec:
     return replace(spec, nondeterministic_calls=nondeterministic, application_functions=application)
 
 
-def sqlite_shadowing_functions(conn: Any) -> Optional[Tuple[str, ...]]:
-    """UPPER names of the application-defined functions of ``conn`` (scalar, aggregate or window) whose name is
-    also a built-in's: an unqualified call of such a name, or the LIKE / GLOB operator for ``like`` / ``glob``,
-    runs the application's code. None when ``PRAGMA function_list`` cannot be read."""
+def sqlite_builtin_functions(conn: Any) -> Optional[Tuple[str, ...]]:
+    """UPPER names of the SQLite built-in functions of ``conn`` that no application-defined function of any kind
+    replaces, from ``PRAGMA function_list`` (``builtin`` 1 and 0). None when the catalog cannot be read."""
     try:
         rows = _rows(conn, "PRAGMA function_list")
     except Exception:
         return None
     builtin = {str(r[0]).upper() for r in rows if int(r[1]) == 1}
     application = {str(r[0]).upper() for r in rows if int(r[1]) == 0}
-    return tuple(sorted(application & builtin))
+    return tuple(sorted(builtin - application))
 
 
-def with_sqlite_shadowing_functions(conn: Any, spec: ViewSpec) -> ViewSpec:
-    """``spec`` with ``sqlite_shadowing_functions`` recorded from ``conn``."""
-    return replace(spec, sqlite_shadowing_functions=sqlite_shadowing_functions(conn))
+def with_sqlite_builtin_functions(conn: Any, spec: ViewSpec) -> ViewSpec:
+    """``spec`` with ``sqlite_builtin_functions`` recorded from ``conn``."""
+    return replace(spec, sqlite_builtin_functions=sqlite_builtin_functions(conn))
 
 
 def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -> List[Tuple[str, str]]:
