@@ -3924,8 +3924,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-cte-name-visible-outside-the-scope-that-declares-it',
         source_path='matview/planner.py',
-        original='            node = node.parent\n        return None\n',
-        replacement='            node = node.parent\n        for c in table.root().find_all(sqlglot_exp.CTE):\n            if (c.alias or "").lower() == name:\n                return (c.this,)\n        return None\n',
+        original='                    return (None,) if unusable else (found[0].this,)\n            node = node.parent\n        return None\n',
+        replacement='                    return (None,) if unusable else (found[0].this,)\n            node = node.parent\n        for c in table.root().find_all(sqlglot_exp.CTE):\n            if (c.alias or "").lower() == name:\n                return (c.this,)\n        return None\n',
         target_test='test_sqlite_integer_provability.TestLexicalCteScope.test_cte_declared_in_a_nested_scope_does_not_hide_the_table_outside_it',
     ),
     Mutant(
@@ -3959,8 +3959,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-builtin-trusted-without-a-function-catalog',
         source_path='matview/planner.py',
-        original='        if not builtins:\n            return False\n',
-        replacement='        if not builtins:\n            builtins = tuple(self._SQLITE_BUILTIN_CALLS)\n',
+        original='        if not builtins or self._sqlite_user_source(node) is None:\n            return False\n',
+        replacement='        if not builtins or self._sqlite_user_source(node) is None:\n            builtins = tuple(self._SQLITE_BUILTIN_CALLS)\n',
         target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_offline_generation_assumes_no_built_in_to_be_the_one_that_runs',
     ),
     Mutant(
@@ -4032,6 +4032,34 @@ MUTANTS = (
         original='        if written is None or written not in builtins:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
         replacement='        if written is None:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
         target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
+    ),
+    Mutant(
+        name='sqlite-text-of-an-inlined-plain-view-trusted',
+        source_path='matview/planner.py',
+        original='        if self.raw_view.referenced_plain_views:\n            return False\n',
+        replacement='        if False:\n            return False\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted',
+    ),
+    Mutant(
+        name='sqlite-rewritten-text-trusted-whatever-its-calls',
+        source_path='matview/planner.py',
+        original='        return self._sqlite_trusted_call_tokens(self.view.raw_select_sql) == self._sqlite_trusted_call_tokens(user_sql)\n',
+        replacement='        return True\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_text_that_matview_rewrote_names_the_users_calls_only_while_every_trusted_name_keeps_its_count',
+    ),
+    Mutant(
+        name='sqlite-generated-column-text-trusted-by-name',
+        source_path='matview/planner.py',
+        original="        # (the stored expression is rendered by sqlglot, not the user's text: no call is trusted by name in it)\n",
+        replacement='        expr.meta["source_sql"] = column.generation_expr\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_call_inside_a_generated_column_is_not_trusted_by_name',
+    ),
+    Mutant(
+        name='sqlite-cast-type-of-regenerated-text-trusted',
+        source_path='matview/planner.py',
+        original='        if root is None or self._sqlite_user_source(root) is None:\n',
+        replacement='        if root is None:\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted',
     ),
     Mutant(
         name='sqlite-view-without-a-base-table-not-refused',
