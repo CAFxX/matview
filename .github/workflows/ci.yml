@@ -123,8 +123,10 @@ name: CI — Multi-Engine Materialized View Tests
 # Actions cache (ci-durations.json; unrecorded tasks first, in hash order). The
 # runner never retries a task; it retries only its own database create/drop on
 # transient errors. Each PostgreSQL, MySQL and MariaDB version is two cells
-# (matrix `part`; MariaDB 10.11: one cell runs both) on separate runners: the test_matview_sync.py shards, and the
-# modules. The SQLite jobs' Suite 12 runs in the sqlite-mutation job of the same
+# (matrix `part`; MariaDB 10.11 and MySQL 9.7: one cell runs both) on separate runners: the test_matview_sync.py shards, and the
+# modules. Every pool prints the host's CPU use per phase (`Host, ...` lines):
+# read them to see whether --jobs saturates the 4 vCPUs (and `steal`, a runner
+# slowed by its neighbours: identical jobs of one run differ by up to 1.6x). The SQLite jobs' Suite 12 runs in the sqlite-mutation job of the same
 # Python. Dependencies are installed with a pinned uv. The
 # MySQL/MariaDB data directory is a tmpfs (measured 1-11% per module).
 # Measured and not adopted: a tmpfs TMPDIR for SQLite and fsync=off for
@@ -132,11 +134,12 @@ name: CI — Multi-Engine Materialized View Tests
 #
 # Job count: GitHub runs at most 20 jobs of this repository at once (measured),
 # and a run submits its gate jobs together, so each job above 20 waits for the
-# first finisher (the 21st waited 4.6 minutes). The gate is therefore at most 20
+# first finisher (the 21st waited 4.6 minutes; with 20 gate jobs two waited 5-7
+# minutes while the longest job ran 12.5). The gate is therefore at most 19
 # jobs (test_p2_ci_matrix_verification.py checks the expansion), packed by
 # recorded duration: sqlite-compat runs its three drivers in one job, and
-# MariaDB 10.11, the smallest version, runs its `suites` and `modules` parts in
-# one cell. The sqlite job's cheap meta checks run before its pool and the pool
+# MariaDB 10.11 and MySQL 9.7, the lightest versions, run their `suites` and
+# `modules` parts in one cell. The sqlite job's cheap meta checks run before its pool and the pool
 # stops starting tasks after the first failure (`--fail-fast`), so a red run is
 # reported early; every started task is still reported.
 
@@ -896,9 +899,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mysql-version: ["8.4", "9.7"]
-        # As in the postgres job: one version's work took up to 15 minutes.
-        part: ["suites", "modules"]
+        # As in the postgres job a version's work is two cells (`suites`,
+        # `modules`: flags say which pools a cell runs), except 9.7, the
+        # lighter version (about 5 and 7 minutes), whose two halves together
+        # fit one runner and so take one job (as MariaDB 10.11 does).
+        include:
+          - mysql-version: "8.4"
+            part: "suites"
+            suites: "yes"
+            modules: "no"
+          - mysql-version: "8.4"
+            part: "modules"
+            suites: "no"
+            modules: "yes"
+          - mysql-version: "9.7"
+            part: "suites+modules"
+            suites: "yes"
+            modules: "yes"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -965,12 +982,13 @@ jobs:
       # the server start above. Measured on MySQL 8.4 with this pool: 9 GiB
       # peak, of which up to 7 GiB in use; with default glibc arenas the server
       # is OOM-killed. A kill shows in the failure step below.
-      # Wall time per pool task from earlier runs: the pool starts the longest
-      # task first. Advisory only (start order, never the set of tasks).
+      # Wall time per pool task from earlier runs, one file per pool (9.7 runs
+      # both): the pool starts the longest task first. Advisory only (start
+      # order, never the set of tasks).
       - name: Restore recorded task durations
         uses: actions/cache/restore@v4
         with:
-          path: ci-durations.json
+          path: ci-durations-*.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
@@ -979,14 +997,14 @@ jobs:
       # drop_view() on the shared server then refused in other tasks (TODO.md tracks
       # running it in parallel again).
       - name: Run the full test suite on live MySQL ${{ matrix.mysql-version }} in parallel (one database per task)
-        if: matrix.part == 'suites'
+        if: matrix.suites == 'yes'
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MySQL ${{ matrix.mysql-version }}"
           MATVIEW_EMULATED_BACKENDS: skip
         run: |
           if [ "${{ matrix.mysql-version }}" = '8.4' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-suites.json \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
             --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
@@ -994,7 +1012,7 @@ jobs:
             --task "python3 test_matview_sync.py --suites 9-11,13,unit"
 
       - name: Run the live MySQL ${{ matrix.mysql-version }} modules in parallel (one database per task)
-        if: matrix.part == 'modules'
+        if: matrix.modules == 'yes'
         env:
           MYSQL_DSN: "mysql://root:password@127.0.0.1:3306/matview_test"
           MATVIEW_FUZZ_TARGET: "MySQL ${{ matrix.mysql-version }}"
@@ -1002,7 +1020,7 @@ jobs:
           GATE_ENGINE_VERSION: ${{ matrix.mysql-version }}
         run: |
           if [ "$GATE_ENGINE_VERSION" = '8.4' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
+          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations-modules.json --manifest-prefix fuzz-campaign-modules-task \
             --one-at-a-time "test_pgmy_exact_float_aggregates|test_unrecognized_aggregates|test_minmax_group_arg_index|test_bulk_changes_safety" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_float_refresh_fail_closed.py" \
@@ -1047,7 +1065,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ci-durations.json
+          path: ci-durations-*.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Archive fuzz campaign manifests
@@ -1088,7 +1106,7 @@ jobs:
         # As in the postgres job a version's work is two cells (`suites`,
         # `modules`: flags say which pools a cell runs), except the oldest
         # version, whose two halves together fit one runner (about 10 minutes)
-        # and so take one job: that keeps the gate within 20 jobs.
+        # and so take one job: that keeps the gate within 19 jobs.
         include:
           - mariadb-version: "10.11"
             part: "suites+modules"

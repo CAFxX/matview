@@ -974,8 +974,9 @@ PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fix
 | PostgreSQL 15 (suites,modules) | 3.12 | `postgres:15` |
 | PostgreSQL 18 (suites,modules) | 3.12 | `postgres:18` |
 | PostgreSQL 19 (suites,modules) | 3.12 | `postgres:19` |
-| MySQL 8.4 (suites,modules) | 3.12 | `mysql:8.4` |
-| MySQL 9.7 (suites,modules) | 3.12 | `mysql:9.7` |
+| MySQL 8.4 (suites) | 3.12 | `mysql:8.4` |
+| MySQL 8.4 (modules) | 3.12 | `mysql:8.4` |
+| MySQL 9.7 (suites+modules) | 3.12 | `mysql:9.7` |
 | MariaDB 10.11 LTS (suites+modules) | 3.12 | `mariadb:10.11` |
 | MariaDB 11.8 LTS (suites) | 3.12 | `mariadb:11.8` |
 | MariaDB 11.8 LTS (modules) | 3.12 | `mariadb:11.8` |

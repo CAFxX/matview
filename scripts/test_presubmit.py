@@ -608,7 +608,7 @@ class ContainerRuntimeTests(TmpCase):
         self.assertIsNone(outcome.stamp)
         by = {r.key: r for r in outcome.results}
         native = [k for k in by if k.startswith(("postgres", "mysql"))]
-        self.assertEqual(len(native), 15)
+        self.assertEqual(len(native), 14)
         for k in native:
             self.assertEqual(by[k].status, "incomplete", k)
             self.assertIn("NOT verified", " ".join(by[k].reasons))
@@ -671,7 +671,7 @@ class ContainerRuntimeTests(TmpCase):
 
     def test_docker_run_steps_are_rewritten_for_parallel_isolation(self) -> None:
         for job, container, port, dsn_var, cells in (
-            ("mysql", "mysql-srv", "3306", "MYSQL_DSN", 4),
+            ("mysql", "mysql-srv", "3306", "MYSQL_DSN", 3),
             ("postgres", "postgres-srv", "5432", "POSTGRES_DSN", 6),
         ):
             with self.subTest(job=job):
@@ -717,7 +717,7 @@ class StampTests(TmpCase):
         data = json.loads(outcome.stamp.read_text())
         self.assertEqual(data["tree"], git(repo, "rev-parse", "HEAD^{tree}").strip())
         self.assertEqual(data["head"], git(repo, "rev-parse", "HEAD").strip())
-        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 1 + 3 * 2 + 2 * 2 + (1 + 2 * 2) + 1)
+        self.assertEqual(len(data["required_jobs"]), 1 + 2 + 2 + 1 + 3 * 2 + 3 + (1 + 2 * 2) + 1)
         self.assertTrue(data["not_covered"])
         self.assertTrue(str(outcome.stamp).startswith(str(repo / ".git")))
         self.assertEqual(git(repo, "status", "--porcelain").strip(), "")
