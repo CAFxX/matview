@@ -3278,6 +3278,46 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-distinct-sum-bound-keeps-a-removed-repeat-out",
+        source_path="matview/maintenance/single.py",
+        original="                if it.is_distinct:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    dec = ",
+        replacement="                if False:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    dec = ",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestIntegerOverflow."
+            "test_distinct_sum_bounds_count_each_value_once"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-bound-counts-every-repeat",
+        source_path="matview/maintenance/single.py",
+        original="                if it.is_distinct:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    inc = ",
+        replacement="                if False:\n                    # The bounds of a DISTINCT SUM cover the group's distinct values only.\n                    inc = ",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestPerformanceSurface."
+            "test_distinct_sum_writes_cost_does_not_grow_with_the_table"
+        ),
+    ),
+    Mutant(
+        name="sqlite-distinct-sum-recompute-bounds-over-rows",
+        source_path="matview/maintenance/single.py",
+        original="            distinct = ekey_to_item[ekey].is_distinct\n",
+        replacement="            distinct = False\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestPerformanceSurface."
+            "test_distinct_sum_writes_cost_does_not_grow_with_the_table"
+        ),
+    ),
+    Mutant(
+        name="sqlite-scan-order-guard-skips-distinct-sum",
+        source_path="matview/maintenance/single.py",
+        original="            and not self._sqlite_folds_aggregate(it)\n            for it in self._working_select_items\n",
+        replacement="            and (it.is_distinct or not self._sqlite_folds_aggregate(it))\n            for it in self._working_select_items\n",
+        target_test=(
+            "test_sqlite_exact_float_aggregates.TestPerformanceSurface."
+            "test_distinct_sum_writes_cost_does_not_grow_with_the_table"
+        ),
+    ),
+    Mutant(
         name="tier2-right-join-delta-not-inner",
         source_path="matview/maintenance/tier2.py",
         original='                elif idx > target_idx and j.on_condition and "RIGHT" in jt_up:',
