@@ -2061,6 +2061,35 @@ class MysqlTests(unittest.TestCase):
             ],
         )
 
+    def test_a_virtual_generated_column_over_a_timestamp_is_read_in_the_writers_zone(self) -> None:
+        """A VIRTUAL generated column is evaluated where it is read: a trigger pinned to UTC would compute
+        ``CAST(ts AS CHAR)`` and ``HOUR(ts)`` in UTC while the live view computes them in the session's zone. A
+        STORED one is a value written with the row, and a view that copies it is still maintained in UTC."""
+        views = [
+            "SELECT id, ts, g FROM vg",
+            "SELECT * FROM vg",
+            "SELECT id, ts FROM vg WHERE h = 12",
+            "SELECT vg.id, ts, vu.k FROM vg JOIN vu ON vu.k = vg.g",
+            "SELECT id, ts, s FROM vg",  # the STORED control
+        ]
+        self._check_views_in_one_zone(
+            "Europe/Berlin",
+            [
+                "CREATE TABLE vg (id INT PRIMARY KEY, ts TIMESTAMP NULL, g VARCHAR(40) AS (CAST(ts AS CHAR)) VIRTUAL, "
+                "h INT AS (HOUR(ts)) VIRTUAL, s INT AS (HOUR(ts)) STORED)",
+                "CREATE TABLE vu (id INT PRIMARY KEY, k VARCHAR(40))",
+            ],
+            views,
+            ["INSERT INTO vg (id, ts) VALUES (1, '2024-07-01 12:00:00')",
+             "INSERT INTO vu VALUES (1, '2024-07-01 12:00:00'), (2, '2024-01-15 08:00:00')"],
+            [
+                "INSERT INTO vg (id, ts) VALUES (2, '2024-01-15 08:00:00'), (3, NULL)",
+                "UPDATE vg SET ts = '2024-10-27 02:30:00' WHERE id = 1",
+                "UPDATE vg SET ts = '2024-07-01 12:00:00' WHERE id = 3",
+                "DELETE FROM vg WHERE id = 2",
+            ],
+        )
+
     def test_a_derived_column_is_a_timestamp_by_its_source_not_by_its_name(self) -> None:
         """``created`` is a TIMESTAMP of tm and a DATE of the derived table x: x.created compares like a DATE."""
         self._check_views_in_one_zone(
@@ -2294,6 +2323,33 @@ class OfflineTests(unittest.TestCase):
                 self.assertTrue(copies_timestamps_only(sql, schemas))
         for sql in compares:
             with self.subTest(compares=sql):
+                self.assertFalse(copies_timestamps_only(sql, schemas))
+
+    def test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin(self) -> None:
+        """The pin is refused on the view's own text: by the name of a VIRTUAL column, through a ``*`` or a derived
+        table; a STORED column, a VIRTUAL one the view does not read and a table the view does not name keep it."""
+        schemas = parse_table_schema(
+            "CREATE TABLE vg (id INT PRIMARY KEY, ts TIMESTAMP NULL, g VARCHAR(40) AS (CAST(ts AS CHAR)) VIRTUAL, "
+            "h INT AS (HOUR(ts)) STORED, k INT AS (id + 1)); CREATE TABLE pl (id INT PRIMARY KEY, ts TIMESTAMP NULL)",
+            dialect=Dialect.MYSQL,
+        )
+        pinned = (
+            "SELECT id, ts, h FROM vg", "SELECT id, ts FROM vg", "SELECT vg.id, ts FROM vg WHERE h = 12",
+            "SELECT id, ts FROM pl", "SELECT * FROM pl",
+            "SELECT pl.id, pl.ts FROM pl JOIN vg ON vg.h = pl.id", "SELECT pl.id, pl.ts FROM pl, vg",
+        )
+        left = (
+            "SELECT id, ts, g FROM vg", "SELECT * FROM vg", "SELECT vg.* FROM vg", "SELECT id, ts, K FROM vg",
+            "SELECT id, ts FROM vg WHERE g IS NOT NULL", "SELECT d.x, d.ts FROM (SELECT g AS x, ts FROM vg) AS d",
+            "WITH c AS (SELECT id, ts, g FROM vg) SELECT id, ts FROM c",
+            "SELECT pl.id, pl.ts FROM pl JOIN vg ON vg.g = pl.id", "SELECT pl.id, pl.ts, (SELECT g FROM vg LIMIT 1) FROM pl",
+            "SELECT * FROM pl JOIN vg ON vg.id = pl.id",
+        )
+        for sql in pinned:
+            with self.subTest(pinned=sql):
+                self.assertTrue(copies_timestamps_only(sql, schemas))
+        for sql in left:
+            with self.subTest(left=sql):
                 self.assertFalse(copies_timestamps_only(sql, schemas))
 
     def test_unix_timestamp_is_taken_only_of_a_timestamp_column_read_from_its_table(self) -> None:

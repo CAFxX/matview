@@ -714,7 +714,8 @@ def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
     one with a DST fold included. Its TIMESTAMPs are only copied, tested for NULL or read as UNIX_TIMESTAMP, no
     clause compares rows (in a fold two instants share a wall time and compare equal), and nothing else in it
     reads the session's zone (``_reads_the_zone``). It is an allow-list: what it does not know is rejected, and
-    a view it rejects is maintained in the writer's zone, which is exact for a reader of that zone."""
+    a view it rejects is maintained in the writer's zone, which is exact for a reader of that zone. A VIRTUAL generated
+    column is evaluated where it is read, so a view that may read one is rejected too (``_may_read_virtual_generated_column``)."""
     root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
     if root.find(sqlglot_exp.AggFunc, sqlglot_exp.Window) is not None:
         return False
@@ -728,12 +729,32 @@ def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
     for join in root.find_all(sqlglot_exp.Join):
         if join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL":
             return False
-    if _reads_the_zone(root):
+    if _reads_the_zone(root) or _may_read_virtual_generated_column(root, schemas):
         return False
     resolver = _timestamp_resolver(root, schemas)
     return all(
         not _may_hold_timestamp(column, resolver) or _is_copied(column) for column in root.find_all(sqlglot_exp.Column)
     )
+
+
+def _may_read_virtual_generated_column(root: sqlglot_exp.Expr, schemas: Mapping[str, Any]) -> bool:
+    """Whether ``root`` may read a VIRTUAL generated column of a table it names (by name or through a ``*``). The
+    server evaluates it where it is read, in the reader's session zone, so a trigger pinned to UTC would compute
+    ``CAST(ts AS CHAR)`` or ``HOUR(ts)`` in UTC while the live view computes it in the session zone. A STORED one
+    is a base value like any other. The match is by name, so it over-approximates."""
+    tables = {name.lower(): table for name, table in schemas.items()}
+    virtual = {
+        column.name.lower()
+        for table in root.find_all(sqlglot_exp.Table)
+        if (named := tables.get(table.name.lower())) is not None
+        for column in named.columns.values()
+        if column.generated and column.generated_virtual
+    }
+    if not virtual:
+        return False
+    if root.find(sqlglot_exp.Star) is not None:
+        return True
+    return any(column.name.lower() in virtual for column in root.find_all(sqlglot_exp.Column))
 
 
 def _may_hold_timestamp(column: sqlglot_exp.Column, resolver: ScopeResolver) -> bool:

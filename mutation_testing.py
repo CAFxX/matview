@@ -2896,6 +2896,33 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="mysql-pinned-view-reads-virtual-generated-column",
+        source_path="matview/nondeterminism.py",
+        original="    if _reads_the_zone(root) or _may_read_virtual_generated_column(root, schemas):\n",
+        replacement="    if _reads_the_zone(root):\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-star-skips-virtual-generated-column",
+        source_path="matview/nondeterminism.py",
+        original="    if root.find(sqlglot_exp.Star) is not None:\n        return True\n    return any(column.name.lower() in virtual",
+        replacement="    return any(column.name.lower() in virtual",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-stored-generated-column-taken-as-virtual",
+        source_path="matview/sql_frontend.py",
+        original='if eff_dialect == Dialect.MYSQL and not c.kind.args.get("persisted"):',
+        replacement="if eff_dialect == Dialect.MYSQL:",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
         name="mysql-pinned-view-column-matched-by-name",
         source_path="matview/nondeterminism.py",
         original="    if found.ok and found.column is not None:\n        return is_timestamp(found.column)\n    if found.expr is not None:\n        leaves",

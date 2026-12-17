@@ -1979,14 +1979,14 @@ def parse_table_schema(
             continue
         raw_col_types: Dict[str, str] = {}
         used_sqlite_type_fallback = False
-        pg_virtual_cols_lower: Set[str] = set()
+        virtual_cols_lower: Set[str] = set()
         parse_input_s = raw_stmt_s
         try:
             stmt_toks = _tokenize_sql(raw_stmt_s, read=sg_d)
         except sqlglot.errors.SqlglotError:
             continue
         if eff_dialect == Dialect.POSTGRES:
-            parse_input_s, pg_virtual_cols_lower = _normalize_pg_virtual_generated_ddl(raw_stmt_s)
+            parse_input_s, virtual_cols_lower = _normalize_pg_virtual_generated_ddl(raw_stmt_s)
         head_at = 2 if len(stmt_toks) > 1 and stmt_toks[1].token_type == SQLGlotTokenType.TEMPORARY else 1
         is_create_table = (
             len(stmt_toks) > head_at
@@ -2322,6 +2322,9 @@ def parse_table_schema(
                         ).strip('"`\'').upper()
                     if isinstance(c.kind, sqlglot_exp.ComputedColumnConstraint):
                         generated_cols_lower.add(col_name.lower())
+                        # MySQL/MariaDB: a generated column is VIRTUAL unless declared STORED/PERSISTENT.
+                        if eff_dialect == Dialect.MYSQL and not c.kind.args.get("persisted"):
+                            virtual_cols_lower.add(col_name.lower())
                         if c.kind.this is not None:
                             generation_exprs_lower[col_name.lower()] = c.kind.this.sql(dialect=sg_d)
                 if is_pk and col_name.lower() not in all_pk_cols_lower:
@@ -2356,7 +2359,7 @@ def parse_table_schema(
                 not_null=not_null,
                 primary_key=eff_pk,
                 generated=col_name.lower() in generated_cols_lower,
-                generated_virtual=col_name.lower() in pg_virtual_cols_lower,
+                generated_virtual=col_name.lower() in virtual_cols_lower,
                 generation_expr=generation_exprs_lower.get(col_name.lower()),
                 is_rowid_alias=is_rowid_alias,
                 collation=declared_collations_lower.get(col_name.lower()),
