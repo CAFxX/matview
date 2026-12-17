@@ -71,6 +71,7 @@ REGRESSION_TESTS = \
 	test_schema_graph_minimizer.py \
 	test_unrecognized_aggregates.py \
 	test_sqlite_strict_integer_aggregates.py \
+	test_sqlite_integer_provability.py \
 	test_sqlite_strict_sources.py \
 	test_sqlite_strict_diagnostics.py \
 	test_sqlite_ungrouped_columns.py \
