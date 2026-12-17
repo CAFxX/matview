@@ -5577,7 +5577,7 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
 class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
-    """PostgreSQL: names keep their catalog spelling.
+    """PostgreSQL: names keep their catalog spelling, stored types come from the server.
 
     Oracle: the original SELECT executed on the same connection, compared with
     the materialized view by result column names, type OIDs and exact rows
@@ -5592,6 +5592,8 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
       case cannot be told apart by matview's case-insensitive lookups: a view
       over such a table is refused with a remedy, never maintained from the
       wrong column.
+    * Stored types: a function item in FROM and operator results (``^``, ``@``,
+      hex literals) take the type the server reports.
     """
 
     @classmethod
@@ -5746,6 +5748,55 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
                 self.assertTrue("Rename" in message or "Remedy" in message, message)
         # A view that does not read the table is unaffected.
         self._differential((), "CREATE VIEW mo AS SELECT id, v FROM other", "mo", "SELECT id, v FROM other", ("INSERT INTO other VALUES (1, 1)",))
+
+    # -- stored types ---------------------------------------------------------
+    TYPED = (
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, g INTEGER, s TEXT, d DATE)",
+        "INSERT INTO t VALUES (1, 3, 3, 'abc', '2020-01-01'), (2, -4, 4, 'xbx', '2021-12-31')",
+    )
+    TYPED_DML = (
+        "INSERT INTO t VALUES (3, 0, 9, 'b', '2022-02-03')",
+        "UPDATE t SET x = -x - 1, g = g + 1, s = s || 'b', d = d + 1 WHERE id <> 3",
+        "DELETE FROM t WHERE id = 1",
+    )
+
+    def test_function_items_in_from_are_typed_by_the_server(self) -> None:
+        for select in (
+            "SELECT t.id, generate_series FROM t, generate_series(1, 2)",
+            "SELECT t.id, unnest FROM t, unnest(ARRAY[1, 2])",
+            "SELECT t.id, generate_series FROM {sch}.t, generate_series(1, 2)",
+            "SELECT t.id, ceil FROM t, ceil(t.g / 2.0)",
+            "SELECT t.id, floor FROM t, floor(t.g / 2.0)",
+            "SELECT t.id, f.f FROM t, ceil(t.g / 2.0) AS f",
+            "SELECT t.id, p.p FROM t, position('b' IN t.s) AS p",
+            "SELECT t.id, position FROM t, position('b' IN t.s)",
+            "SELECT t.id, extract FROM t, extract(year FROM t.d)",
+            "SELECT t.id, e.e FROM t, extract(year FROM t.d) AS e",
+            "SELECT t.id, date_part FROM t, date_part('year', t.d)",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                select = select.replace("{sch}", f'"{self.schema}"')
+                self._differential(
+                    self.TYPED, f"CREATE VIEW mv AS {select}", "mv", select, self.TYPED_DML, "UPDATE t SET x = x + 1000, g = g + 1",
+                )
+
+    def test_operator_results_are_typed_by_the_server(self) -> None:
+        for select in (
+            "SELECT id, x ^ 2 AS p FROM t",
+            "SELECT id, 2 ^ x AS p FROM t",
+            "SELECT id, @ x AS a FROM t",
+            "SELECT id, 0x1F + id AS h FROM t",
+            "SELECT id, 0x1F + x AS h FROM t",
+            "SELECT id, x ^ 2 + @ x AS m FROM t",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(
+                    self.TYPED, f"CREATE VIEW mv AS {select}", "mv", select, self.TYPED_DML, "UPDATE t SET x = x + 1000, g = g + 1",
+                )
 
 
 if __name__ == "__main__":
