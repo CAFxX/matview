@@ -127,6 +127,67 @@ class GeneratedCode(unittest.TestCase):
             self.assertIn("ENGINE=InnoDB", ddl)
 
 
+class GroupByTrue(unittest.TestCase):
+    """``GROUP BY TRUE`` is select-list position 1 on MariaDB (measured on 11.8) and a constant on MySQL."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT);"
+
+    def _store_columns(self, dialect: str, select: str) -> list:
+        import sqlglot
+        from sqlglot import exp
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                plan = generate_materialized_view(
+                    self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                )
+            except ValueError as exc:  # the compiler's own check that a selected column is grouped
+                self.fail(f"{select!r} did not compile: {exc}")
+        return [c.name.lower() for c in sqlglot.parse_one(plan.backing_table_ddl, read="mysql").find_all(exp.ColumnDef)]
+
+    def test_mariadb_groups_by_the_first_select_item(self) -> None:
+        columns = self._store_columns("mariadb:11.8", "SELECT x, COUNT(*) AS n FROM t GROUP BY TRUE")
+        self.assertIn("x", columns)
+        self.assertFalse([c for c in columns if c.startswith("__mv_grp_")], columns)
+
+    def test_mysql_groups_by_a_constant(self) -> None:
+        columns = self._store_columns("mysql:8.4", "SELECT g, COUNT(*) AS n FROM t GROUP BY g, TRUE")
+        self.assertTrue([c for c in columns if c.startswith("__mv_grp_")], columns)
+
+
+class ZeroWidthGroupKey(unittest.TestCase):
+    """The server reports the literal NULL as VARBINARY(0); no index can hold a zero-width column (error 1167)."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT);"
+
+    def _indexed_columns(self, key_type: str) -> list:
+        from dataclasses import replace
+
+        from matview import parse_table_schema, parse_view_definition
+
+        schemas = parse_table_schema(self._SCHEMA, dialect=Dialect.MYSQL)
+        spec = parse_view_definition(
+            "CREATE VIEW mv AS SELECT g, NULL AS k, COUNT(*) AS n FROM t GROUP BY g, k",
+            dialect=Dialect.MYSQL, known_tables={"t"},
+        )
+        spec = replace(spec, native_result_types=(("g", "int"), ("k", key_type), ("n", "bigint")))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(schemas, spec, dialect="mysql:8.4", ignore_limitations=True)
+        return [ddl for ddl in plan.index_ddls if ddl.startswith("CREATE INDEX")]
+
+    def test_a_zero_width_key_column_gets_no_index_and_a_wider_one_does(self) -> None:
+        for zero in ("varbinary(0)", "VARBINARY(0)", "binary(0)", "char(0)", "varchar(0)"):
+            with self.subTest(type=zero):
+                indexes = self._indexed_columns(zero)
+                self.assertTrue(indexes, "the other group column is still indexed")
+                self.assertFalse([ddl for ddl in indexes if "k" in ddl.split("(", 1)[1]], indexes)
+        for wide in ("varbinary(1)", "char(10)", "int"):
+            with self.subTest(type=wide):
+                self.assertTrue([ddl for ddl in self._indexed_columns(wide) if "k" in ddl.split("(", 1)[1]])
+
+
 class SqlBigResultHint(unittest.TestCase):
     """``SELECT SQL_BIG_RESULT`` (the sort-based GROUP BY that avoids MySQL's broken TempTable path for MIN/MAX over
     a TIMESTAMP) is spliced into the view's own text: it must land right after the ``SELECT`` keyword."""

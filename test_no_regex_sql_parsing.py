@@ -344,7 +344,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/connectivity.py', 'normalize_sqlalchemy_url', 'str'): (2, NON_SQL, 'inspects a SQLAlchemy connection URL and its query map, not SQL'),
     # matview/dialects/base.py
     ('matview/dialects/base.py', 'DialectBaseMixin', 're'): (4, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._canonical_group_pk_expr._clean_pk_arg', 're'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type', 're'): (8, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._attach_coll', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._fsp', 're'): (1, SQL, ''),
@@ -358,7 +357,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._exact_numeric_precision_scale.infer', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._exact_numeric_precision_scale.infer', 'str'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._group_by_exprs_for_query', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._group_by_exprs_for_query._clean_grp', 're'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._group_col_alias', 'str'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._group_key_collation', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type.infer', 're'): (10, SQL, ''),
