@@ -51,6 +51,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_comparison_class.py",
     "test_query_ast_fuzzer.py",
     "scripts/ci_lookup.py",
+    "mixed_case_sweep.py",
 )
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
