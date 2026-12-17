@@ -3383,6 +3383,126 @@ MUTANTS = (
             "test_sqlite_join_key_collation_mix_matches_live_view"
         ),
     ),
+    Mutant(
+        name="mysql-zone-dependent-timestamp-not-refused",
+        source_path="matview/compiler.py",
+        original="mode_limitations = tuple(stage5._timestamp_zone_limitations(pre_strategy, limitations))",
+        replacement="mode_limitations = ()",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
+    Mutant(
+        name="mysql-reader-view-expressions-taken-as-stored",
+        source_path="matview/nondeterminism.py",
+        original="    if aggregates_read_later and isinstance(root, sqlglot_exp.Select):",
+        replacement="    if False:",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-comparing-view-maintained-in-utc",
+        source_path="matview/planner.py",
+        original="            and copies_timestamps_only(self.view.raw_select_sql, self._schemas_lower)\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
+    Mutant(
+        name="mysql-compared-timestamp-taken-as-copied",
+        source_path="matview/nondeterminism.py",
+        original="        else:\n            return False\n\n\n# --- SQLite date and time functions",
+        replacement="        else:\n            return True\n\n\n# --- SQLite date and time functions",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-reads-virtual-generated-column",
+        source_path="matview/nondeterminism.py",
+        original="    if _reads_the_zone(root) or _may_read_virtual_generated_column(root, schemas):\n",
+        replacement="    if _reads_the_zone(root):\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-star-skips-virtual-generated-column",
+        source_path="matview/nondeterminism.py",
+        original="    if root.find(sqlglot_exp.Star) is not None:\n        return True\n    return any(column.name.lower() in virtual",
+        replacement="    return any(column.name.lower() in virtual",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-stored-generated-column-taken-as-virtual",
+        source_path="matview/sql_frontend.py",
+        original='if eff_dialect == Dialect.MYSQL and not c.kind.args.get("persisted"):',
+        replacement="if eff_dialect == Dialect.MYSQL:",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_may_read_a_virtual_generated_column_leaves_the_utc_pin"
+        ),
+    ),
+    Mutant(
+        name="mysql-pinned-view-column-matched-by-name",
+        source_path="matview/nondeterminism.py",
+        original="    if found.ok and found.column is not None:\n        return is_timestamp(found.column)\n    if found.expr is not None:\n        leaves",
+        replacement="    if found.ok and found.column is not None:\n        return True\n    if found.expr is not None:\n        leaves",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-derived-expression-column-matched-by-name",
+        source_path="matview/nondeterminism.py",
+        original="        if found.expr is not None:  # a derived table's or CTE's column that is an expression: what it holds\n            return self._visit(found.expr)\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-zone-reading-call-beside-a-copy-not-seen",
+        source_path="matview/nondeterminism.py",
+        original="    return any(not _is_zone_blind_call(call) for call in root.find_all(sqlglot_exp.Func))\n",
+        replacement="    return False\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-offset-literal-beside-a-copy-not-seen",
+        source_path="matview/nondeterminism.py",
+        original="    if any(literal.is_string and _names_a_utc_offset(literal.this) for literal in root.find_all(sqlglot_exp.Literal)):\n",
+        replacement="    if False:\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_only_a_view_that_copies_timestamps_is_maintained_in_utc"
+        ),
+    ),
+    Mutant(
+        name="mysql-offset-literal-compared-with-timestamp-admitted",
+        source_path="matview/nondeterminism.py",
+        original="            if kind is None and not stable:\n",
+        replacement="            if kind is None and not stable and not _names_a_utc_offset(str(getattr(operand, 'this', ''))):\n",
+        target_test=(
+            "test_native_function_classification.OfflineTests."
+            "test_uses_of_a_timestamp_that_depend_on_the_session_zone"
+        ),
+    ),
+    Mutant(
+        name="mysql-timestamp-trigger-not-pinned",
+        source_path="matview/dialects/templates.py",
+        original="        SET SESSION time_zone = '+00:00';\n",
+        replacement="",
+        target_test=(
+            "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
+        ),
+    ),
 )
 
 
