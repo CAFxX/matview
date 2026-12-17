@@ -3575,6 +3575,34 @@ MUTANTS = (
         replacement="AND r.name = tr.tbl_name)",
         target_test="test_sqlite_name_resolution.AsciiCaseTests.test_every_ascii_spelling_of_a_table_or_column_registers_and_matches_the_live_view",
     ),
+    Mutant(
+        name="sqlite-non-ascii-case-twin-tables-not-refused",
+        source_path="matview/compiler.py",
+        original="            if lowered in named and len(twins) > 1:",
+        replacement="            if False and lowered in named and len(twins) > 1:",
+        target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_naming_non_ascii_case_twins_is_refused_with_the_remedy",
+    ),
+    Mutant(
+        name="sqlite-non-ascii-case-twin-columns-not-refused",
+        source_path="matview/compiler.py",
+        original="                if len(twins) > 1 and (has_star or lowered in named):",
+        replacement="                if False and len(twins) > 1 and (has_star or lowered in named):",
+        target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_naming_non_ascii_case_twins_is_refused_with_the_remedy",
+    ),
+    Mutant(
+        name="sqlite-non-ascii-case-twin-columns-read-by-star-not-refused",
+        source_path="matview/compiler.py",
+        original="                if len(twins) > 1 and (has_star or lowered in named):",
+        replacement="                if len(twins) > 1 and lowered in named:",
+        target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_naming_non_ascii_case_twins_is_refused_with_the_remedy",
+    ),
+    Mutant(
+        name="sqlite-count-star-refused-as-a-star-read",
+        source_path="matview/compiler.py",
+        original="isinstance(star.parent, (sqlglot_exp.Select, sqlglot_exp.Column))",
+        replacement="True",
+        target_test="test_sqlite_name_resolution.NonAsciiCaseTests.test_a_view_not_naming_the_twins_registers_and_matches_the_live_view",
+    ),
 )
 
 

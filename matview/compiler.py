@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+
+import sqlglot.errors
+from sqlglot import exp as sqlglot_exp
 
 from .dialects import DialectMixin
 from .engines import (
@@ -33,7 +36,7 @@ from .name_binding import qualify_pg_view_sources, strip_mysql_qualified_columns
 from .native_functions import mark_native_aggregates
 from .planner import PlannerMixin
 from .planner_exact_routing import ExactAggregateRoutingMixin
-from .sql_frontend import _refuse_mysql_executable_comments, resolve_statistical_aggregate_aliases
+from .sql_frontend import _refuse_mysql_executable_comments, parse_sql_ast, resolve_statistical_aggregate_aliases
 
 
 class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, MaintenanceMixin, DialectMixin):
@@ -137,6 +140,8 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         if resolved_dialect == Dialect.MYSQL and view_spec.raw_select_sql:
             _refuse_mysql_executable_comments(view_spec.raw_select_sql)
         cls._refuse_sources_differing_only_in_case(view_spec, schemas_ro, resolved_dialect)
+        if resolved_dialect == Dialect.SQLITE:
+            cls._refuse_sqlite_names_differing_only_in_non_ascii_case(view_spec, schemas_ro)
         bound_sources: Tuple[Tuple[str, str], ...] = ()
         if resolved_dialect == Dialect.POSTGRES:
             object_prefix = normalize_object_prefix(object_prefix, resolved_dialect)
@@ -314,6 +319,54 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
                     f"the wrong one. Rename all but one of them (ALTER TABLE {q}{twins[0]}{q} RENAME TO "
                     f"{q}{twins[0].lower()}_{len(twins)}{q}, or another name differing in more than case)."
                 )
+
+    @staticmethod
+    def _refuse_sqlite_names_differing_only_in_non_ascii_case(
+        view_spec: ViewSpec, schemas: Mapping[str, TableSchema]
+    ) -> None:
+        """SQLite folds ASCII case only, so `"é"` and `"É"` (or `"äb"` and `"ÄB"`) are two columns (tables),
+        while maintenance looks names up with `str.lower()` and would read or write the other one. A view
+        that names such a column, or reads such a table, is refused, never maintained from the wrong one."""
+        if not view_spec.raw_select_sql:
+            return
+        try:
+            root = parse_sql_ast(view_spec.raw_select_sql, dialect=Dialect.SQLITE)
+        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
+            return  # Unparseable here: compilation reports it.
+        named = {ident.name.lower() for ident in root.find_all(sqlglot_exp.Identifier)}
+        # `*` and `t.*` read every column; the `*` of COUNT(*) reads none.
+        has_star = any(
+            isinstance(star.parent, (sqlglot_exp.Select, sqlglot_exp.Column)) for star in root.find_all(sqlglot_exp.Star)
+        )
+        tables: Dict[str, List[str]] = {}
+        for ts in schemas.values():
+            tables.setdefault(ts.name.lower(), []).append(ts.name)
+        for lowered, twins in tables.items():
+            if lowered in named and len(twins) > 1:
+                shown = ", ".join('"' + n.replace('"', '""') + '"' for n in sorted(twins))
+                raise UnsupportedMaterializedViewError(
+                    f"View '{view_spec.view_name}' reads \"{lowered}\", and the tables {shown} differ only in "
+                    f"non-ASCII letter case: SQLite treats them as different tables, but matview matches names "
+                    f"with Unicode case folding, so it could maintain the view from the wrong one. Rename all "
+                    f"but one of them (ALTER TABLE {shown.split(', ')[0]} RENAME TO a name that differs in "
+                    f"more than case)."
+                )
+        for ts in schemas.values():
+            if ts.name.lower() not in named:
+                continue
+            columns: Dict[str, List[str]] = {}
+            for column in ts.columns:
+                columns.setdefault(column.lower(), []).append(column)
+            for lowered, twins in columns.items():
+                if len(twins) > 1 and (has_star or lowered in named):
+                    shown = ", ".join('"' + n.replace('"', '""') + '"' for n in sorted(twins))
+                    raise UnsupportedMaterializedViewError(
+                        f"View '{view_spec.view_name}' reads table \"{ts.name}\", whose columns {shown} differ "
+                        f"only in non-ASCII letter case: SQLite treats them as different columns, but matview "
+                        f"matches names with Unicode case folding, so it could maintain the view from the wrong "
+                        f"one. Rename all but one of them (ALTER TABLE \"{ts.name}\" RENAME COLUMN {shown.split(', ')[0]} "
+                        f"TO a name that differs in more than case)."
+                    )
 
     # Read-only accessors backed by immutable CompilationContext / LogicalIR
     @property

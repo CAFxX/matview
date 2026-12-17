@@ -167,5 +167,81 @@ class AsciiCaseTests(unittest.TestCase):
                 assert_exact_through_dml(self, CASE_SCHEMA, CASE_ROWS, select, CASE_DML)
 
 
+# SQLite folds ASCII case only: `é` and `É` are two columns, `"äb"` and `"ÄB"` two tables.
+UNICODE_SCHEMA = (
+    'CREATE TABLE t (id INTEGER PRIMARY KEY, "é" INTEGER, "É" INTEGER, g INTEGER) STRICT;'
+    'CREATE TABLE "äb" (id INTEGER PRIMARY KEY, v INTEGER) STRICT;'
+    'CREATE TABLE "ÄB" (id INTEGER PRIMARY KEY, v INTEGER) STRICT;'
+)
+UNICODE_ROWS = ['INSERT INTO t VALUES (1, 1, 10, 1)', 'INSERT INTO "äb" VALUES (1, 1)', 'INSERT INTO "ÄB" VALUES (1, 100)']
+UNICODE_DML = [
+    'INSERT INTO t VALUES (2, 2, 20, 1)',
+    'UPDATE t SET "é" = 5, "É" = 50 WHERE id = 1',
+    'INSERT INTO "äb" VALUES (2, 2)',
+    'INSERT INTO "ÄB" VALUES (2, 200)',
+    'UPDATE "ÄB" SET v = 7 WHERE id = 1',
+    'DELETE FROM "äb" WHERE id = 1',
+    'DELETE FROM t WHERE id = 2',
+]
+UNICODE_VIEWS = [
+    'SELECT SUM("é") AS s FROM t',
+    'SELECT SUM("É") AS s FROM t',
+    'SELECT g, SUM("é") AS s, MAX("É") AS m FROM t GROUP BY g',
+    'SELECT id, "é", "É" FROM t',
+    'SELECT * FROM t',
+    'SELECT id, v FROM "äb"',
+    'SELECT id, v FROM "ÄB"',
+    'SELECT COUNT(*) AS n, SUM(v) AS s FROM "äb"',
+    'SELECT a.id, a.v, b.v AS w FROM "äb" a JOIN "ÄB" b ON a.id = b.id',
+]
+
+
+class NonAsciiCaseTests(unittest.TestCase):
+    """matview matches names with `str.lower()`, which merges `é` and `É`. Such a view is refused with its
+    remedy (the live view would read the other column), and registers once the remedy is applied."""
+
+    def _refusal(self, select: str) -> str:
+        conn = _connect(UNICODE_SCHEMA, UNICODE_ROWS)
+        try:
+            with self.assertRaises(UnsupportedMaterializedViewError, msg=select) as caught:
+                _install(conn, UNICODE_SCHEMA, select)
+            leftovers = [
+                name for (name,) in conn.execute("SELECT name FROM sqlite_schema WHERE name LIKE '%matview%' OR name = 'v'")
+                if "matview_catalog" not in name
+            ]
+            self.assertEqual(leftovers, [], f"{select}: the refusal left objects behind")
+            return str(caught.exception)
+        finally:
+            conn.close()
+
+    def test_a_view_naming_non_ascii_case_twins_is_refused_with_the_remedy(self) -> None:
+        for select, kind in [(sel, "columns") for sel in UNICODE_VIEWS if "FROM t" in sel] + [
+            (sel, "tables") for sel in UNICODE_VIEWS if "FROM t" not in sel
+        ]:
+            with self.subTest(select=select):
+                message = self._refusal(select)
+                self.assertIn(f"{kind} " if kind == "tables" else "whose columns", message)
+                self.assertIn("differ", message)
+                self.assertIn("Rename", message)
+
+    def test_a_view_not_naming_the_twins_registers_and_matches_the_live_view(self) -> None:
+        for select in ('SELECT id, g FROM t', 'SELECT g, COUNT(*) AS n FROM t GROUP BY g', 'SELECT COUNT(*) AS n FROM t'):
+            with self.subTest(select=select):
+                assert_exact_through_dml(self, UNICODE_SCHEMA, UNICODE_ROWS, select, UNICODE_DML)
+
+    def test_the_remedy_makes_the_view_register_and_match_the_live_view(self) -> None:
+        renamed = (
+            UNICODE_SCHEMA.replace('"É" INTEGER', '"e_upper" INTEGER').replace('"ÄB" (', '"ab_upper" (')
+        )
+        rows = [r.replace('"ÄB"', '"ab_upper"') for r in UNICODE_ROWS]
+        dml = [d.replace('"É"', '"e_upper"').replace('"ÄB"', '"ab_upper"') for d in UNICODE_DML]
+        for select in (
+            'SELECT g, SUM("é") AS s, MAX(e_upper) AS m FROM t GROUP BY g',
+            'SELECT a.id, a.v, b.v AS w FROM "äb" a JOIN ab_upper b ON a.id = b.id',
+        ):
+            with self.subTest(select=select):
+                assert_exact_through_dml(self, renamed, rows, select, dml)
+
+
 if __name__ == "__main__":
     unittest.main()
