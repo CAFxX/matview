@@ -563,6 +563,16 @@ def assert_rows_exact(
                       f"\n  expected ({len(expected)}): {list(expected)[:10]!r}")
 
 
+def assert_rows_exact_in_order(
+    testcase: unittest.TestCase,
+    actual: Sequence[Sequence[Any]],
+    expected: Sequence[Sequence[Any]],
+    msg: Optional[str] = None,
+) -> None:
+    """``assert_rows_exact`` where the order of the rows is part of the contract (both sides ORDER BY)."""
+    assert_rows_exact(testcase, actual, expected, msg, ordered=True)
+
+
 def _rewrite_pg_any_array_subqueries(sql: str) -> str:
     """Emulation only: ``x = ANY (ARRAY(<subquery>))`` -> ``x IN (<subquery>)``."""
     out: List[str] = []
