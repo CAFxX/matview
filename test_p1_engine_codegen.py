@@ -5738,6 +5738,12 @@ class TestDistinctOverGroupedQueries(unittest.TestCase):
         "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c",
         "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c LIMIT 2",
     )
+    # A collated select item is not the group key: DISTINCT compares it under the collation, the groups differ by case.
+    COLLATED = (
+        ("SELECT DISTINCT s COLLATE NOCASE AS k, COUNT(*) AS n FROM c GROUP BY s", ["a", "A", "b", "B"]),
+        ("SELECT DISTINCT s COLLATE RTRIM AS k, COUNT(*) AS n FROM c GROUP BY s", ["a", "a ", "b"]),
+        ("SELECT DISTINCT s COLLATE NOCASE AS k FROM c GROUP BY s", ["a", "A", "b", "B"]),
+    )
     KEY_KEPT = (
         "SELECT DISTINCT g, SUM(v) AS c FROM t GROUP BY g",
         "SELECT DISTINCT t.id, v, COUNT(*) AS c FROM t GROUP BY t.id, v",
@@ -5753,11 +5759,11 @@ class TestDistinctOverGroupedQueries(unittest.TestCase):
     )
     ROWS = [(1, 1, 1, 1), (2, 1, 1, 2), (3, 2, 1, 3), (4, 2, 2, 4), (5, None, None, None)]
 
-    def _plan(self, dialect: str, select: str) -> Any:
+    def _plan(self, dialect: str, select: str, schema: Optional[str] = None) -> Any:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return generate_materialized_view(
-                self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect, accept_limitations=SQLITE_FLOAT_OPT_IN
+                schema or self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect, accept_limitations=SQLITE_FLOAT_OPT_IN
             )
 
     def test_routing(self) -> None:
@@ -5773,6 +5779,32 @@ class TestDistinctOverGroupedQueries(unittest.TestCase):
             self._plan("postgres", "SELECT DISTINCT ON (g) g, COUNT(*) AS c FROM t GROUP BY g, id ORDER BY g, c").strategy,
             MaintenanceStrategy.ATOMIC_QUERY_SYNC,
         )
+
+    def test_a_collated_select_item_is_not_the_group_key(self) -> None:
+        for select, values in self.COLLATED:
+            with self.subTest(select=select):
+                self.assertEqual(
+                    self._plan("sqlite", select, "CREATE TABLE c (id INTEGER PRIMARY KEY, s TEXT);").strategy,
+                    MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+                )
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript("CREATE TABLE c (id INTEGER PRIMARY KEY, s TEXT);")
+                    conn.executemany("INSERT INTO c VALUES (?, ?)", list(enumerate(values, 1)))
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv AS {select};")
+                    for stmt in (None, "INSERT INTO c VALUES (20, 'B')", "UPDATE c SET s = upper(s) WHERE id = 1", "DELETE FROM c WHERE id = 2"):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        self.assertEqual(
+                            sorted(map(repr, conn.execute("SELECT * FROM mv"))), sorted(map(repr, conn.execute(select))), f"{stmt}: {select}"
+                        )
+                finally:
+                    conn.close()
 
     def test_sqlite_views_equal_the_original_through_dml(self) -> None:
         for select in (*self.COLLIDING, *self.KEY_KEPT):
