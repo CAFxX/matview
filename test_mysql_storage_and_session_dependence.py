@@ -200,6 +200,112 @@ def test_a_vector_column_is_described_by_the_catalog(make_env, target: Target) -
 
 
 @pytest.mark.parametrize("target", MYSQL)
+def test_a_table_altered_to_a_non_transactional_engine_is_invalid_until_it_is_innodb_again(
+    make_env, target: Target
+) -> None:
+    """After the registration, ``ALTER TABLE .. ENGINE=<non-transactional>`` makes the maintained view
+    unfaithful to a ROLLBACK (MariaDB keeps the row while the store loses it; MySQL refuses the write,
+    GTID consistency): the drift check says ``invalid`` (never ``ok``), ``repair_view`` is refused with
+    the ``ENGINE=InnoDB`` remedy, and once the remedy has run the view is repaired and equals the live view."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[])
+    engines = [e for e in ("MyISAM", "MEMORY", "BLACKHOLE", "Aria") if e.lower() in _supported_engines(env)]
+    assert engines, "MyISAM and MEMORY exist on every supported server"
+    for engine in engines:
+        env.execute(f"CREATE TABLE t_{engine} (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL) ENGINE=InnoDB")
+        env.execute(f"INSERT INTO t_{engine} VALUES (1, 1, 10)")
+    env.commit()
+    env.views = [ViewDef(f"v_{e}", f"SELECT k, SUM(v) AS s, COUNT(*) AS n FROM t_{e} GROUP BY k") for e in engines]
+    for vd in env.views:
+        env.register(vd)
+    assert env.manager.check_schema_drift() == {vd.name: "ok" for vd in env.views}
+    altered = []
+    for engine in engines:
+        try:
+            env.execute(f"ALTER TABLE t_{engine} ENGINE={engine}")
+        except Exception:  # the engine cannot hold this table
+            env.rollback()
+            continue
+        env.commit()
+        altered.append(engine)
+    assert altered, "no engine could hold the table"
+    drift = env.manager.check_schema_drift()
+    assert {e: drift[f"v_{e}"] for e in engines} == {e: ("invalid" if e in altered else "ok") for e in engines}
+    for engine in altered:
+        with pytest.raises(UnsupportedMaterializedViewError) as refused:
+            env.manager.repair_view(f"v_{engine}")
+        env.rollback()
+        assert f"ALTER TABLE `{env.ns}`.`t_{engine}` ENGINE=InnoDB" in str(refused.value), str(refused.value)
+        env.execute(f"ALTER TABLE t_{engine} ENGINE=InnoDB")
+        env.commit()
+    assert env.manager.check_schema_drift() == {vd.name: "ok" for vd in env.views}
+    for engine in altered:
+        assert env.manager.repair_view(f"v_{engine}") == {f"v_{engine}": "repaired"}
+    env.check("repaired")
+    for engine in altered:
+        env.execute(f"INSERT INTO t_{engine} VALUES (2, 1, 5)")
+    env.rollback()
+    env.check("rolled back insert")
+    for engine in altered:
+        env.execute(f"INSERT INTO t_{engine} VALUES (2, 1, 5)")
+    env.commit()
+    env.check("insert")
+
+
+_COLLATION_CONVERSIONS = (
+    ("utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs"),  # a mix of the two is an error in a trigger (1267)
+    ("utf8mb4_general_ci", "utf8mb4_bin"),  # writes keep working, the stored minimum is stale
+    ("utf8mb4_unicode_ci", "utf8mb4_bin"),
+)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_converting_a_column_collation_is_drift_never_ok_and_re_registering_is_exact(make_env, target: Target) -> None:
+    """``ALTER TABLE .. CONVERT TO CHARACTER SET .. COLLATE ..`` changes what the live view computes (MIN, MAX,
+    ordering and equality of text). The stored result predates it, so the drift check must say ``drifted``
+    whether the writer's statements then fail (1267: the triggers mix two collations) or succeed. Re-registering
+    (the remedy ``repair_view`` names) stores the result under the new collation, equal to the live view."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[])
+    known = {r[0] for r in _rows(env, "SELECT COLLATION_NAME FROM information_schema.COLLATIONS")}
+    cases = [(i, old, new) for i, (old, new) in enumerate(_COLLATION_CONVERSIONS) if {old, new} <= known]
+    if not cases:
+        pytest.skip("none of the collations is available on this server")
+    for i, old, _ in cases:
+        env.execute(f"CREATE TABLE t{i} (id INT PRIMARY KEY, g VARCHAR(10)) DEFAULT CHARSET utf8mb4 COLLATE {old}")
+        env.execute(f"INSERT INTO t{i} VALUES (1, 'b'), (2, 'B'), (3, 'a'), (4, 'A')")
+    env.commit()
+    views = {i: ViewDef(f"v_coll{i}", f"SELECT MIN(g) AS lo, MAX(g) AS hi, COUNT(*) AS n FROM t{i}") for i, _, _ in cases}
+    env.views = list(views.values())
+    for vd in env.views:
+        env.register(vd)
+    env.check("registered")
+    assert env.manager.check_schema_drift() == {vd.name: "ok" for vd in env.views}
+    for i, _, new in cases:
+        env.execute(f"ALTER TABLE t{i} CONVERT TO CHARACTER SET utf8mb4 COLLATE {new}")
+    env.commit()
+    assert env.manager.check_schema_drift() == {vd.name: "drifted" for vd in env.views}
+    for i, _, _ in cases:
+        for stmt in (f"INSERT INTO t{i} VALUES (5, 'c')", f"UPDATE t{i} SET g = 'Z' WHERE id = 1", f"DELETE FROM t{i} WHERE id = 3"):
+            try:
+                env.execute(stmt)
+                env.commit()
+            except Exception as exc:  # loud and clean: the statement is undone, nothing diverges
+                env.rollback()
+                assert getattr(exc, "args", (None,))[0] == 1267, exc
+    assert env.manager.check_schema_drift() == {vd.name: "drifted" for vd in env.views}
+    for vd in env.views:
+        env.manager.drop_view(vd.name)
+    env.commit()
+    for vd in env.views:
+        env.register(vd)
+    env.check("re-registered")
+    for i, _, _ in cases:
+        env.execute(f"INSERT INTO t{i} VALUES (6, 'a')")
+    env.commit()
+    env.check("write after re-registration")
+    assert env.manager.check_schema_drift() == {vd.name: "ok" for vd in env.views}
+
+
+@pytest.mark.parametrize("target", MYSQL)
 def test_only_the_tables_a_view_reads_decide(make_env, target: Target) -> None:
     """A MyISAM table the view does not read is irrelevant; one read through a nested view, a join or a
     subquery is refused, naming the table that is not InnoDB."""

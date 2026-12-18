@@ -11,9 +11,9 @@ import unittest
 import warnings
 from typing import Optional
 
-from matview import generate_materialized_view, parse_table_schema
+from matview import MaterializedViewManager, generate_materialized_view, parse_table_schema
 from matview.binding import BoundView, FunctionRef, RelationRef
-from matview.engines import Dialect, UnsupportedMaterializedViewError
+from matview.engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
 from matview.nondeterminism import first_nondeterministic_use
 
@@ -316,6 +316,37 @@ class SqlBigResultHint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchemaSignature(unittest.TestCase):
+    """What the drift signature of a MySQL/MariaDB view covers (decided without a server)."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g VARCHAR(10));"
+
+    def _signature(self, schemas) -> str:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                self._SCHEMA, "CREATE VIEW mv AS SELECT MIN(g) AS m FROM t", dialect="mysql:8.4",
+                accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+            )
+        manager = MaterializedViewManager.__new__(MaterializedViewManager)
+        manager.dialect = Dialect.MYSQL
+        manager.subdialect = EngineSubdialect.MYSQL
+        return manager._compute_signature(plan, schemas)
+
+    def test_a_columns_declared_collation_is_part_of_it(self) -> None:
+        # The catalog path of the drivers SQLAlchemy does not wrap reports the collation only in this field:
+        # a column converted to another collation must not leave the signature (and the drift check) unchanged.
+        table = parse_table_schema(self._SCHEMA, dialect=Dialect.MYSQL)["t"]
+
+        def with_collation(collation: Optional[str]):
+            columns = {n: (dataclasses.replace(c, collation=collation) if n == "g" else c) for n, c in table.columns.items()}
+            return {"t": dataclasses.replace(table, columns=columns)}
+
+        signatures = {c: self._signature(with_collation(c)) for c in (None, "UTF8MB4_0900_AI_CI", "UTF8MB4_0900_AS_CS", "UTF8MB4_BIN")}
+        self.assertEqual(len(set(signatures.values())), len(signatures))
+        self.assertEqual(self._signature(with_collation("UTF8MB4_BIN")), signatures["UTF8MB4_BIN"])
 
 
 class CatalogDescribedTables(unittest.TestCase):
