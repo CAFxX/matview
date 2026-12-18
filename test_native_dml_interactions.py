@@ -635,8 +635,8 @@ def _sqlite_table_replace(ctx: Ctx) -> None:
       "UPDATE OR REPLACE of that column from an unconfigured writer",
       "the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such "
       "a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports "
-      "drifted (the signature covers unique indexes) and repair_view() restores exactness and re-guards the column; "
-      "apply_schema_ddl() does both in one step",
+      "unique_index_added (diff names the cause and the remedy), and repair_view() restores exactness and re-guards "
+      "the column; apply_schema_ddl() does both in one step",
       sqlite=LIMITED)
 def _sqlite_unique_index_added_later(ctx: Ctx) -> None:
     table = "(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER) STRICT"
@@ -652,7 +652,9 @@ def _sqlite_unique_index_added_later(ctx: Ctx) -> None:
     w.commit()
     cur = w.cursor()
     assert h._relation(cur, "SELECT * FROM v_u1") != h._relation(cur, views[0].select)
-    assert env.manager.check_schema_drift()["v_u1"] == "drifted"
+    assert env.manager.check_schema_drift()["v_u1"] == "unique_index_added"
+    summary = env.manager.diff_views(f"CREATE VIEW v_u1 AS {views[0].select};")["v_u1"].summary
+    assert "unique index was added" in summary and "repair_view()" in summary, summary
     env.commit()
     env.manager.repair_view("v_u1")
     env.commit()

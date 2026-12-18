@@ -273,6 +273,24 @@ class ReplaceGuardTests(unittest.TestCase):
         conn.execute("CREATE UNIQUE INDEX t_w ON t(w)")
         self.assertNotEqual(manager.check_schema_drift(), {"mv": "ok"})
 
+    def test_the_drift_names_a_unique_index_added_after_registration(self) -> None:
+        # Cause and remedy: the new unique column is not in the installed guard, so
+        # the status says so; repair_view() re-guards and returns the view to "ok".
+        for column, status in (("w", "unique_index_added"), ("v", "drifted"), ("g, w", "unique_index_added")):
+            with self.subTest(index_on=column):
+                conn = new_db(GUARD_SCHEMA)
+                manager = MaterializedViewManager(conn)
+                manager.register_view(f"CREATE VIEW mv AS {GUARD_VIEW};")
+                conn.execute(f"CREATE UNIQUE INDEX t_u ON t({column})")
+                self.assertEqual(manager.check_schema_drift(), {"mv": status})
+                manager.repair_view("mv")
+                self.assertEqual(manager.check_schema_drift(), {"mv": "ok"})
+        conn = new_db(GUARD_SCHEMA)
+        manager = MaterializedViewManager(conn)
+        manager.register_view(f"CREATE VIEW mv AS {GUARD_VIEW};")
+        conn.execute("CREATE INDEX t_n ON t(w)")  # not unique: nothing to guard, no drift
+        self.assertEqual(manager.check_schema_drift(), {"mv": "ok"})
+
 
 class SameGroupUpdateTests(SqliteCostTestCase):
     """A row that keeps its group writes nothing; one that changes group (even only in spelling or type) still moves."""

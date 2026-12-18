@@ -4741,6 +4741,63 @@ class MaterializedViewManager:
                     out[name] = status
         return out
 
+    @staticmethod
+    def _sqlite_guard_header(trigger_sql: str) -> Optional[Tuple[str, str, Optional[Set[str]]]]:
+        """``(name, table, OF columns or None)`` of a SQLite ``BEFORE UPDATE`` trigger (None: any column),
+        read from its tokens; None for any other trigger."""
+        words = [(t.text, t.text.upper()) for t in sqlglot.Dialect.get_or_raise("sqlite").tokenize(trigger_sql)]
+        upper = [w[1] for w in words]
+        for i in range(1, len(upper) - 1):
+            if upper[i] != "BEFORE" or upper[i + 1] != "UPDATE":
+                continue
+            j = i + 2
+            columns: Optional[Set[str]] = None
+            if j < len(upper) and upper[j] == "OF":
+                columns = set()
+                j += 1
+                while j < len(upper) and upper[j] != "ON":
+                    if upper[j] != ",":
+                        columns.add(words[j][0].lower())
+                    j += 1
+            if j + 1 >= len(upper) or upper[j] != "ON":
+                return None
+            return words[i - 1][0], words[j + 1][0], columns
+        return None
+
+    def _sqlite_unique_index_added(self, plan: MaterializedViewPlan, schemas: Dict[str, TableSchema]) -> List[str]:
+        """Source tables of the SQLite view whose installed ``BEFORE UPDATE`` writer guard does not name a column
+        of a unique index that the table has now: the index was added after registration, so an
+        ``UPDATE OR REPLACE`` of that column from an unconfigured connection is not rejected until the view is
+        repaired (``repair_view()``, or ``apply_schema_ddl()`` which creates the index and repairs in one step)."""
+        from .dialects.emitters import DialectEmitMixin
+
+        if self.dialect != Dialect.SQLITE:
+            return []
+        with self._cursor() as cur:
+            rows = self._catalog_select(cur, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+        live = {str(name).lower(): str(sql) for name, sql in rows or [] if sql}
+        tables: List[str] = []
+        for ddl in plan.trigger_ddls:
+            expected = self._sqlite_guard_header(ddl)
+            if expected is None:
+                continue
+            name, table, _ = expected
+            installed_sql = live.get(name.lower())
+            installed = self._sqlite_guard_header(installed_sql) if installed_sql else None
+            ts = schemas.get(table) or schemas.get(table.lower())
+            if installed is None or installed[2] is None or ts is None:
+                continue  # no installed guard, or it fires on every UPDATE
+            unique_columns = {
+                column.lower()
+                for index in ts.indexes
+                if index.unique
+                for entry in index.columns
+                for column in DialectEmitMixin._sqlite_index_entry_columns(entry, ts)
+            }
+            if unique_columns - installed[2]:
+                tables.append(table)
+        return tables
+
     @_manager_read_operation
     def check_schema_drift(self) -> Dict[str, str]:
         """
@@ -4748,7 +4805,11 @@ class MaterializedViewManager:
         table schemas and returns `{view_name: "ok" | "drifted" | "invalid" |
         "backfill_incomplete" | "triggers_missing" | "triggers_disabled" |
         "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" |
-        "partitions_changed"}`;
+        "partitions_changed" | "unique_index_added"}`;
+        "unique_index_added" (SQLite) means a unique index was added to a source table after
+        registration: the view is drifted and, until `repair_view()` (or `apply_schema_ddl()`, which
+        creates the index and repairs in one step), its UPDATE writer guard does not cover the new
+        unique columns, so `UPDATE OR REPLACE` from an unconfigured connection is not rejected;
         "backfill_incomplete" (definition current, but a pk-range backfill is
         running elsewhere or was interrupted) is never "ok"; "triggers_missing"
         means maintenance triggers or helper functions recorded for the view do
@@ -4808,7 +4869,7 @@ class MaterializedViewManager:
             try:
                 sig = self._compute_signature(plan, schemas)
                 if sig != entry["signature_hash"]:
-                    report[v_name] = "drifted"
+                    report[v_name] = "unique_index_added" if self._sqlite_unique_index_added(plan, schemas) else "drifted"
                 elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:
                     report[v_name] = drift
                 elif self._is_backfill_incomplete(entry):
@@ -6098,6 +6159,12 @@ class MaterializedViewManager:
                             summary = f"View '{v_name}' has {pg_drift_reason}; pending REPLACE."
                         else:
                             summary = f"View '{v_name}' query, schema, or strategy changed; pending REPLACE."
+                            if self._sqlite_unique_index_added(plan, schemas):
+                                summary += (
+                                    " A unique index was added to a source table after registration: the view "
+                                    "stays unguarded for its columns until it is repaired (repair_view(); "
+                                    "apply_schema_ddl() creates the index and repairs in one step)."
+                                )
                     else:
                         trig_patterns = [
                             re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", re.IGNORECASE)

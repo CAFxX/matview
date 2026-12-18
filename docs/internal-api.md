@@ -490,7 +490,11 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   preceded or on a detached partition, or `partitions_changed` when a
   PostgreSQL source table's partition tree changed out of band (e.g. `DROP` of
   a partition, `DETACH` followed by `DROP`, or partition rename/bound change;
-  `repair_view()` rebuilds them).
+  `repair_view()` rebuilds them). SQLite reports `unique_index_added` when a
+  unique index was added to a source table after registration: the view is
+  drifted and its UPDATE writer guard does not cover the new unique columns
+  until `repair_view()` (or `apply_schema_ddl()`, which creates the index and
+  repairs in one step).
   MySQL/MariaDB also report `triggers_out_of_order` for a multi-source view
   when a user trigger on one source, placed before the maintenance trigger
   with `PRECEDES`, writes another source. There `repair_view()` only
