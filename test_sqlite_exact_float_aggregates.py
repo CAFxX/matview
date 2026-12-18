@@ -31,6 +31,7 @@ import random
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 from typing import Any, List, Optional, Sequence, Tuple
 
 from matview import install_materialized_view_sqlite
@@ -87,6 +88,23 @@ def _same_outcome(mv: Tuple[str, Any], live: Tuple[str, Any]) -> bool:
 
 
 class ExactAssertions(unittest.TestCase):
+    def setUp(self) -> None:
+        # Close every connection a test opens when it ends: one left to the garbage
+        # collector raises a ResourceWarning in whichever later test of the process
+        # asserts that it emitted no warnings.
+        opened: List[sqlite3.Connection] = []
+        connect = sqlite3.connect
+
+        def tracking_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            conn = connect(*args, **kwargs)
+            opened.append(conn)
+            return conn
+
+        patcher = unittest.mock.patch.object(sqlite3, "connect", tracking_connect)
+        patcher.start()
+        self.addCleanup(lambda: [conn.close() for conn in opened])
+        self.addCleanup(patcher.stop)
+
     def assertViewExact(self, conn: sqlite3.Connection, name: str, select_sql: str, context: str = "") -> None:
         mv = conn.execute(f"SELECT * FROM {name}").fetchall()
         live = conn.execute(select_sql).fetchall()
