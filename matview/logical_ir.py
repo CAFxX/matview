@@ -45,6 +45,9 @@ class ColumnDef:
     # PostgreSQL 12+: True when the column (or any domain/array/range/multirange/
     # composite field inside its type) uses a nondeterministic collation.
     nondeterministic_collation: bool = False
+    # MySQL 8.0.23+/MariaDB: an ``INVISIBLE`` column is left out of ``SELECT *`` (it is still
+    # readable by name), so a ``*`` expands to the visible columns only.
+    invisible: bool = False
 
     @property
     def effective_collation(self) -> Optional[str]:
@@ -187,6 +190,10 @@ class TableSchema:
         object.__setattr__(self, "pk_columns", tuple(self.pk_columns))
         object.__setattr__(self, "fk_cascade_actions", tuple(self.fk_cascade_actions))
         object.__setattr__(self, "fk_cascade_edges", _deep_freeze(self.fk_cascade_edges))
+
+    def star_columns(self) -> Tuple[ColumnDef, ...]:
+        """The columns ``SELECT *`` expands to, in order: INVISIBLE ones are left out."""
+        return tuple(c for c in self.columns.values() if not c.invisible)
 
     def effective_pk_columns(self) -> Tuple[str, ...]:
         if self.pk_columns:

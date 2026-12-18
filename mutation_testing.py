@@ -3071,6 +3071,13 @@ MUTANTS = (
         target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
     ),
     Mutant(
+        name='mysql-star-expands-invisible-columns',
+        source_path='matview/logical_ir.py',
+        original='return tuple(c for c in self.columns.values() if not c.invisible)',
+        replacement='return tuple(self.columns.values())',
+        target_test='test_mysql_refusal_rules.CatalogDescribedTables.test_star_leaves_out_invisible_columns_and_names_still_reach_them',
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',

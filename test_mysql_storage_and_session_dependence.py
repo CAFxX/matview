@@ -111,43 +111,41 @@ def test_non_transactional_base_table_is_refused_and_its_remedy_is_exact(make_en
 
 
 # ---------------------------------------------------------------------------
-# Tables as the catalog describes them: VECTOR columns
+# Tables as the catalog describes them: INVISIBLE columns, VECTOR columns
 # ---------------------------------------------------------------------------
 
 
-def _vector_table(env: Env) -> None:
-    try:
-        env.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, vec VECTOR(3))")
-    except Exception as exc:  # the type exists from MySQL 9.0 only
-        env.rollback()
-        pytest.skip(f"VECTOR is not available on this server: {exc}")
-    env.commit()
+_STAR_SHAPES = (
+    "SELECT * FROM t",
+    "SELECT DISTINCT * FROM t",
+    "SELECT *, 1 AS one FROM t WHERE k > 0",
+    "SELECT * FROM (SELECT * FROM t) d",
+    "SELECT d.* FROM (SELECT * FROM t) d WHERE d.k > 0",
+    "SELECT id, secret FROM t",
+    "SELECT k, SUM(secret) AS s FROM t GROUP BY k",
+)
 
 
 @pytest.mark.parametrize("target", MYSQL)
-@pytest.mark.parametrize("select", [
-    "SELECT id, k FROM t",
-    "SELECT k, COUNT(*) AS n FROM t GROUP BY k",
-])
-def test_a_vector_column_is_described_by_the_catalog(make_env, target: Target, select: str) -> None:
-    """SQLAlchemy cannot reflect a table with a ``VECTOR(n)`` column (a raw ``TypeError``); a view that
-    reads it or not registers and equals the live view."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=[])
-    _vector_table(env)
-    env.execute("INSERT INTO t VALUES (1, 1, STRING_TO_VECTOR('[1,2,3]')), (2, 1, STRING_TO_VECTOR('[4,5,6]'))")
+def test_an_invisible_column_is_left_out_of_star_and_read_by_name(make_env, target: Target) -> None:
+    """``SELECT *`` returns the visible columns only; the INVISIBLE one is still readable by name."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, secret INT INVISIBLE)",
+    ])
+    env.execute("INSERT INTO t (id, k, secret) VALUES (1, 1, 5), (2, 1, 6)")
     env.commit()
-    vd = ViewDef("v_vec", select)
-    env.views = [vd]
-    env.register(vd)
+    env.views = [ViewDef(f"v_inv{i}", select) for i, select in enumerate(_STAR_SHAPES)]
+    for vd in env.views:
+        env.register(vd)
     env.check("registered")
-    assert env.manager.check_schema_drift() == {"v_vec": "ok"}
-    env.execute("INSERT INTO t VALUES (3, 2, STRING_TO_VECTOR('[7,8,9]'))")
+    assert env.manager.check_schema_drift() == {vd.name: "ok" for vd in env.views}
+    env.execute("INSERT INTO t (id, k, secret) VALUES (3, 2, 7), (4, 1, 8)")
     env.commit()
     env.check("insert")
-    env.execute("UPDATE t SET vec = STRING_TO_VECTOR('[0,0,1]'), k = 2 WHERE id = 1")
+    env.execute("UPDATE t SET secret = secret + 1, k = 2 WHERE id IN (1, 3)")
     env.rollback()
     env.check("rolled back update")
-    env.execute("UPDATE t SET vec = STRING_TO_VECTOR('[0,0,1]'), k = 2 WHERE id = 1")
+    env.execute("UPDATE t SET secret = secret + 1, k = 2 WHERE id IN (1, 3)")
     env.commit()
     env.check("update")
     env.execute("DELETE FROM t WHERE id = 2")
@@ -155,26 +153,50 @@ def test_a_vector_column_is_described_by_the_catalog(make_env, target: Target, s
     env.check("delete")
 
 
+def _vec(env: Env, text: str) -> str:
+    """A VECTOR value from its text form: the function is MySQL's or MariaDB's."""
+    return f"{'VEC_FromText' if env.product == 'mariadb' else 'STRING_TO_VECTOR'}('{text}')"
+
+
 @pytest.mark.parametrize("target", MYSQL)
-def test_a_view_that_reads_a_vector_column_stores_its_exact_bytes(make_env, target: Target) -> None:
-    """The client cannot decode a VECTOR value as text, so the comparison goes through HEX()."""
+def test_a_vector_column_is_described_by_the_catalog(make_env, target: Target) -> None:
+    """SQLAlchemy cannot reflect a table with a ``VECTOR(n)`` column (a raw ``TypeError`` on MySQL); views that
+    do not read it register and equal the live view, and one that reads it stores its exact bytes (the client
+    cannot decode a VECTOR value as text, so that one is compared through HEX())."""
     env: Env = make_env(target, views=[], seed=False, schema_sql=[])
-    _vector_table(env)
-    env.execute("INSERT INTO t VALUES (1, 1, STRING_TO_VECTOR('[1,2,3]'))")
+    try:
+        env.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, vec VECTOR(3))")
+    except Exception as exc:  # the type exists from MySQL 9.0 and MariaDB 11.7 only
+        env.rollback()
+        pytest.skip(f"VECTOR is not available on this server: {exc}")
     env.commit()
+    env.execute(f"INSERT INTO t VALUES (1, 1, {_vec(env, '[1,2,3]')}), (2, 1, {_vec(env, '[4,5,6]')})")
+    env.commit()
+    env.views = [ViewDef("v_vec_id", "SELECT id, k FROM t"), ViewDef("v_vec_agg", "SELECT k, COUNT(*) AS n FROM t GROUP BY k")]
+    for vd in env.views:
+        env.register(vd)
     env.register(ViewDef("v_vec_raw", "SELECT id, vec FROM t"))
 
-    def same(label: str) -> None:
+    def check(label: str) -> None:
+        env.check(label)
         stored = _rows(env, "SELECT id, HEX(vec) FROM v_vec_raw ORDER BY id")
         live = _rows(env, "SELECT id, HEX(vec) FROM t ORDER BY id")
         assert stored == live, (label, stored, live)
 
-    same("registered")
-    for stmt in ("INSERT INTO t VALUES (2, 1, STRING_TO_VECTOR('[4,5,6]'))",
-                 "UPDATE t SET vec = STRING_TO_VECTOR('[0,0,1]') WHERE id = 1", "DELETE FROM t WHERE id = 2"):
-        env.execute(stmt)
-        env.commit()
-        same(stmt)
+    check("registered")
+    assert env.manager.check_schema_drift() == {"v_vec_id": "ok", "v_vec_agg": "ok", "v_vec_raw": "ok"}
+    env.execute(f"INSERT INTO t VALUES (3, 2, {_vec(env, '[7,8,9]')})")
+    env.commit()
+    check("insert")
+    env.execute(f"UPDATE t SET vec = {_vec(env, '[0,0,1]')}, k = 2 WHERE id = 1")
+    env.rollback()
+    check("rolled back update")
+    env.execute(f"UPDATE t SET vec = {_vec(env, '[0,0,1]')}, k = 2 WHERE id = 1")
+    env.commit()
+    check("update")
+    env.execute("DELETE FROM t WHERE id = 2")
+    env.commit()
+    check("delete")
 
 
 @pytest.mark.parametrize("target", MYSQL)
@@ -786,3 +808,5 @@ def test_having_on_a_collated_group_key_equals_the_live_view(
         env.execute(sql)
         env.commit()
         env.check(sql)
+
+

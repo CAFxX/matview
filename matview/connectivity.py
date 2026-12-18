@@ -1144,9 +1144,20 @@ def introspect_schemas_with_sqlalchemy(
                                 fk_tables_sa.add(str(r[0]).lower())
             except Exception:
                 pass
-        # MySQL/MariaDB: SQLAlchemy cannot reflect a table with a type it does not know (a VECTOR(n)
-        # column raises TypeError for every table-level call); information_schema describes it.
+        # MySQL/MariaDB: reflection does not say which columns are INVISIBLE, and cannot reflect a table
+        # with a type it does not know (a VECTOR(n) column raises TypeError for every table-level call):
+        # those come from information_schema, whose failure is not swallowed.
+        my_catalog_cols: Dict[str, Dict[str, ColumnDef]] = {}
         my_catalog_tables: Optional[Dict[str, TableSchema]] = None
+        if eff_dialect == Dialect.MYSQL:
+            from sqlalchemy import text as _sa_text
+
+            if isinstance(insp_target, _SAConnection):
+                my_col_rows = insp_target.execute(_sa_text(_MYSQL_COLUMNS_SQL)).fetchall()
+            else:
+                with insp_target.connect() as _tmp_c:
+                    my_col_rows = _tmp_c.execute(_sa_text(_MYSQL_COLUMNS_SQL)).fetchall()
+            my_catalog_cols = _mysql_column_defs(my_col_rows, catalog_table, object_prefix)
         for t_name in insp.get_table_names():
             if t_name.startswith(("__matview_", "__mv_")) or (
                 object_prefix and t_name.startswith(object_prefix)
@@ -1218,6 +1229,7 @@ def introspect_schemas_with_sqlalchemy(
                     generated_virtual=is_gen_virtual,
                     generation_expr=gen_expr_val,
                     nondeterministic_collation=(t_name, c_name) in pg_nondet_cols,
+                    invisible=my_catalog_cols.get(t_name, {}).get(c_name, ColumnDef(c_name, "")).invisible,
                 )
 
             fk_actions: List[str] = []
@@ -1580,7 +1592,8 @@ def _mysql_column_defs(
     """``{table: {column: ColumnDef}}`` from the rows of ``_MYSQL_COLUMNS_SQL``.
 
     The catalog names every column of every table whatever its type, so a type the SQLAlchemy
-    reflection cannot construct (``VECTOR(n)``) is described here."""
+    reflection cannot construct (``VECTOR(n)``) is described here; ``EXTRA`` also tells the
+    ``INVISIBLE`` columns that ``SELECT *`` leaves out."""
     grouped: Dict[str, Dict[str, ColumnDef]] = {}
     for row in rows:
         t_name, c_name, d_type, is_null, col_key = (
@@ -1627,6 +1640,7 @@ def _mysql_column_defs(
             generated_virtual=is_gen_virt,
             generation_expr=gen_expr_raw or None,
             collation=coll_name.upper() if coll_name else None,
+            invisible="INVISIBLE" in extra_up.split(),
         )
     return grouped
 
