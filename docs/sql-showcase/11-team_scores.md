@@ -178,11 +178,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_bu</code> BEFORE UPDATE ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_bu</code> BEFORE UPDATE OF id, team, score, rowid, _rowid_, oid ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_team_scores__scores_bu
-BEFORE UPDATE ON scores
+BEFORE UPDATE OF id, team, score, rowid, _rowid_, oid ON scores
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_team_scores (probe_key)
@@ -247,11 +247,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_au</code> AFTER UPDATE OF id, team, score ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_au</code> AFTER UPDATE OF id, team, score, rowid, _rowid_, oid ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_team_scores__scores_au
-AFTER UPDATE OF id, team, score ON scores
+AFTER UPDATE OF id, team, score, rowid, _rowid_, oid ON scores
 FOR EACH ROW
 WHEN
     NOT (

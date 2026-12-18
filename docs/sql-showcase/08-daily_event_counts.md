@@ -172,11 +172,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_bu</code> BEFORE UPDATE ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_bu</code> BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__web_events_bu
-BEFORE UPDATE ON web_events
+BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_daily_event_counts (probe_key)
@@ -249,11 +249,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_au</code> AFTER UPDATE OF id, event_day ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_au</code> AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__web_events_au
-AFTER UPDATE OF id, event_day ON web_events
+AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events
 FOR EACH ROW
 WHEN
     NOT (
@@ -326,11 +326,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_bu</code> BEFORE UPDATE ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_bu</code> BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__mobile_events_bu
-BEFORE UPDATE ON mobile_events
+BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_daily_event_counts (probe_key)
@@ -403,11 +403,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_au</code> AFTER UPDATE OF id, event_day ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_au</code> AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__mobile_events_au
-AFTER UPDATE OF id, event_day ON mobile_events
+AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events
 FOR EACH ROW
 WHEN
     NOT (

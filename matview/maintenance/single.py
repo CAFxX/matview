@@ -267,20 +267,6 @@ class Tier1SingleMixin(MixinHost):
             return {}
         return getattr(self, "_sqlite_sumpn_cols", {})
 
-    @staticmethod
-    def _sqlite_index_entry_columns(entry: str, ts: TableSchema) -> List[str]:
-        """Table columns an index key entry reads: a plain column is itself, an
-        expression (``y + 0``, ``abs(y)``, ``x COLLATE NOCASE``) is the columns
-        it references. An entry that does not parse may read any column."""
-        by_lower = {name.lower(): name for name in ts.columns}
-        if entry.lower() in by_lower:
-            return [by_lower[entry.lower()]]
-        try:
-            node = parse_sql_ast(entry, dialect=Dialect.SQLITE)
-        except SqlglotError:
-            return list(ts.columns)
-        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]
-
     def _sqlite_scan_order_key_columns(self) -> List[str]:
         """Columns whose UPDATE reorders the table's native scan without
         touching a referenced column: the rowid (its alias, or the implicit
