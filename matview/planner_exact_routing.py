@@ -764,7 +764,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         concurrent writers of different groups would deadlock. The refresh is exact by construction; creating the
         index (or accepting ``MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX``) keeps the group-scoped recompute.
         Floating-point aggregates are not decided here: they stay under the float policy and its opt-ins."""
-        if self.dialect != Dialect.MYSQL or UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations):
+        if self.dialect != Dialect.MYSQL:
             return None
         if not self._can_use_single_table_algebraic() or self._order_sensitive_float_items():
             return None
@@ -772,14 +772,25 @@ class ExactAggregateRoutingMixin(MixinHost):
         if found is None:
             return None
         items, grp_exprs, group_cols = found
+        # The opt-in accepts the deadlocks of the unindexed lock, not a different result: the live GROUP BY over a
+        # column with no index aggregates through a temporary table (which rounds each quotient) while the per-group
+        # read streams (which keeps its digits), so a quotient aggregate is never kept on the opt-in's say.
+        quotient = bool(self._quotient_aggregate_items())
+        if UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations) and not quotient:
+            return None
         calls = tuple(it.raw_expr for it in items)
         table = self.primary_schema.name if self.primary_schema is not None else "the base table"
         if group_cols:
             remedy = (
                 f"create an index whose leading columns are {', '.join(group_cols)} (CREATE INDEX "
                 f"ix_{table}_{'_'.join(group_cols)} ON {table} ({', '.join(group_cols)})) to keep the "
-                f"group-scoped recompute; accept_limitations=['{UNINDEXED_GROUP_RECOMPUTE_OPT_IN}'] keeps it "
-                "without the index (concurrent writers of different groups then deadlock)."
+                "group-scoped recompute"
+                + (
+                    "."
+                    if quotient
+                    else f"; accept_limitations=['{UNINDEXED_GROUP_RECOMPUTE_OPT_IN}'] keeps it without the index "
+                    "(concurrent writers of different groups then deadlock)."
+                )
             )
         else:
             remedy = (
@@ -792,7 +803,7 @@ class ExactAggregateRoutingMixin(MixinHost):
             "aggregate(s) " + ", ".join(calls) + " are recomputed per group by a locking read of the group's rows, "
             f"and no index of {table} has the GROUP BY column(s) ({', '.join(grp_exprs)}) first: InnoDB would "
             "share-lock the whole table on every write and concurrent writers of different groups would deadlock "
-            "(error 1213), so only re-running the original query is both exact and safe.",
+            "(error 1213), so only re-running the original query is exact without that lock.",
             FULL_REFRESH_COST,
             remedy,
             calls,
@@ -1001,6 +1012,12 @@ class ExactAggregateRoutingMixin(MixinHost):
             tuple(calls),
         )
 
+    def _has_index_hint(self) -> bool:
+        """Whether the view's query pins how the engine reads a table (``USE``/``IGNORE``/``FORCE INDEX``, an
+        optimizer hint): the plan of the live view is then not the plan of any query the triggers could write."""
+        root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        return any(isinstance(n, (sqlglot_exp.IndexTableHint, sqlglot_exp.Hint)) for n in root.walk())
+
     def _quotient_aggregate_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
         """MySQL/MariaDB: the full refresh for a view that aggregates a quotient in a shape the single-table group
         recompute does not serve (a join, a self-join, a LEFT JOIN, a group key that is not a function of the
@@ -1009,7 +1026,7 @@ class ExactAggregateRoutingMixin(MixinHost):
         temporary table or a window rounds each quotient first: 8.4, 11.8), so neither the rounded terms of a
         join delta nor the plan of a per-group recompute that restricts the query to the changed groups (a
         semijoin over the group keys) reproduces a read of the live view; only the original query does."""
-        if self.dialect != Dialect.MYSQL or self._can_use_single_table_algebraic():
+        if self.dialect != Dialect.MYSQL or (self._can_use_single_table_algebraic() and not self._has_index_hint()):
             return None
         calls = [it.raw_expr for it in self._quotient_aggregate_items()]
         if not calls:
@@ -1023,9 +1040,8 @@ class ExactAggregateRoutingMixin(MixinHost):
             "recompute restricted to the changed groups reproduces a read of the live view in this shape; only "
             "re-running the original query does.",
             FULL_REFRESH_COST,
-            "divide the aggregate instead of aggregating the quotient (SUM(v) / 3 rather than SUM(v / 3)), "
-            "which stays algebraic; a single-table view with an index on its GROUP BY columns keeps the "
-            "group-scoped recompute.",
+            "where SUM(v) / 3 is what is meant, write it that way instead of SUM(v / 3) (it stays algebraic); a "
+            "single-table view with an index on its GROUP BY columns keeps the group-scoped recompute.",
             tuple(calls),
         )
 

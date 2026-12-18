@@ -667,7 +667,7 @@ class PinnedSessionSettings(unittest.TestCase):
                     message = diagnostics["QUOTIENT_AGGREGATE_FULL_REFRESH"].message
                     self.assertTrue(message.startswith("exact result required: falling back to strategy full refresh"), message)
                     self.assertIn("Cost:", message)
-                    self.assertIn("To change it: divide the aggregate", message)
+                    self.assertIn("To change it: where SUM(v) / 3 is what is meant", message)
 
     def test_a_join_without_a_quotient_aggregate_keeps_its_algebraic_deltas(self) -> None:
         for select in (
@@ -683,7 +683,8 @@ class PinnedSessionSettings(unittest.TestCase):
     def test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh(self) -> None:
         """The locking recompute of a group needs an index that leads with the GROUP BY columns, or InnoDB
         share-locks the table and writers of different groups deadlock: the view is not refused but refreshed
-        in full, with the index as the remedy. Accepting the per-code limitation keeps the unindexed recompute."""
+        in full, with the index as the remedy; accepting the per-code limitation does not keep the recompute of a
+        quotient (the live view of an unindexed GROUP BY rounds each quotient, the recompute does not)."""
         code = "UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH"
         for dialect in ("mysql:8.4", "mariadb:11.8"):
             for select in (
@@ -703,19 +704,38 @@ class PinnedSessionSettings(unittest.TestCase):
                     self.assertIn("Cost:", message)
                     self.assertIn("To change it:", message)
                     self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", diagnostics)
-                    # the opt-in keeps the recompute, and with it the limitation the writers accepted
-                    kept = self._plan(
+                    # the opt-in accepts deadlocks, not a result that differs: the live GROUP BY of an unindexed
+                    # column aggregates through a temporary table (rounding each quotient), the recompute streams
+                    accepted = self._plan(
                         select, dialect=dialect, schema=self._FOLD_SCHEMA, accept=("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX",)
                     )
-                    self.assertEqual(kept.strategy.value, "algebraic_delta")
-                    self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", {l.code for l in kept.limitations})
+                    self.assertEqual(accepted.strategy.value, "atomic_query_sync")
+                    self.assertNotIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", {l.code for l in accepted.limitations})
         _, diagnostics = self._routing("SELECT g, SUM(v / 3) AS s FROM bare GROUP BY g")
         self.assertIn(code, diagnostics)
         remedy = diagnostics[code].message.split("To change it:")[1]
         self.assertIn("CREATE INDEX ix_bare_g ON bare (g)", remedy)
-        self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", remedy)
+        self.assertNotIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", remedy)
         _, diagnostics = self._routing("SELECT g + 1 AS k, SUM(v / 3) AS s FROM bare GROUP BY g + 1")
         self.assertIn("plain columns", diagnostics[code].message.split("To change it:")[1])
+
+    def test_a_quotient_aggregate_under_an_index_hint_takes_the_announced_full_refresh(self) -> None:
+        """``IGNORE INDEX`` or ``FORCE INDEX (PRIMARY)`` makes the live GROUP BY aggregate through a temporary table
+        (rounding each quotient) whatever the data: no per-group query the triggers write reproduces that plan."""
+        for select in (
+            "SELECT g, SUM(v / 3) AS s FROM t IGNORE INDEX (ix_g) GROUP BY g",
+            "SELECT g, SUM(v / 3) AS s FROM t FORCE INDEX (PRIMARY) GROUP BY g",
+            "SELECT /*+ NO_ICP(t) */ g, AVG(v / 3) AS s FROM t GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                try:
+                    strategy, diagnostics = self._routing(select)
+                except EngineLimitationError as refusal:
+                    self.fail(f"refused instead of refreshed in full: {str(refusal)[:160]}")
+                self.assertEqual(strategy, "atomic_query_sync")
+                self.assertIn("QUOTIENT_AGGREGATE_FULL_REFRESH", diagnostics)
+        strategy, _ = self._routing("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g")
+        self.assertEqual(strategy, "algebraic_delta")
 
     def test_an_index_a_global_aggregate_or_an_exact_fold_needs_no_full_refresh(self) -> None:
         for select, strategy, code in (

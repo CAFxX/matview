@@ -1202,6 +1202,33 @@ def test_aggregates_of_quotients_without_a_group_index_take_the_full_refresh_and
 
 
 @pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("hinted", (True, False), ids=("index-hint", "unindexed-opt-in"))
+def test_a_quotient_aggregate_whose_live_plan_rounds_is_refreshed_in_full_not_recomputed(
+    make_env, target: Target, hinted: bool
+) -> None:
+    """The live GROUP BY aggregates through a temporary table, which rounds each quotient (three rows of 1 / 3 give
+    0.9999), whenever the query hints ``IGNORE INDEX`` or the group column has no index; the per-group recompute
+    streams (1.0000). Neither the hint nor the per-code deadlock opt-in may keep it."""
+    if hinted:
+        select = "SELECT g, SUM(v / 3) AS s, AVG(v / 3) AS a, COUNT(*) AS n FROM t IGNORE INDEX (g) GROUP BY g"
+        accept: List[str] = []
+        table = _QUOTIENT_TABLE
+    else:
+        select = "SELECT g, SUM(v / 3) AS s, AVG(v / 3) AS a, COUNT(*) AS n FROM t GROUP BY g"
+        accept = ["MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX"]
+        table = _UNINDEXED_TABLE
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[table])
+    env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
+    env.commit()
+    vd = ViewDef("v_rounds", select)
+    env.views = [vd]
+    messages = [d.message for d in env.register(vd, accept_limitations=accept).strategy_diagnostics]
+    assert any(m.startswith("exact result required: falling back to strategy full refresh") for m in messages), messages
+    env.check("registered")
+    _check_quotient_steps(env)
+
+
+@pytest.mark.parametrize("target", MYSQL)
 def test_a_view_registered_under_simultaneous_assignment_is_maintained(make_env, target: Target) -> None:
     """MariaDB's SIMULTANEOUS_ASSIGNMENT forbids assigning a column twice in one UPDATE (error 4140), and the
     triggers run under the registering session's sql_mode: no maintenance statement may assign a column twice,
