@@ -1349,6 +1349,75 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                     s.commit()
                 self.assert_stale_and_repaired(s, ddl, ("INSERT INTO m3_t VALUES (4, 1, 1)", "DELETE FROM m3_t WHERE id = 1"))
 
+    def test_an_enum_a_bound_function_body_names_is_followed(self) -> None:
+        """The body (BEGIN ATOMIC) uses the enum only as the type of an
+        expression: no column, argument or result has it, but the server
+        records the dependency."""
+        s = self.scenario(
+            [
+                "CREATE TYPE m3_mood AS ENUM ('sad', 'happy')",
+                "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
+                "INSERT INTO m3_t VALUES (1, 1), (2, 2)",
+            ],
+            "SELECT id, m3_f(v) AS label FROM m3_t",
+        )
+        if self.server_version(s) < 140000:
+            self.skipTest("BEGIN ATOMIC function bodies need PostgreSQL 14")
+        _run(s.conn, "CREATE FUNCTION m3_f(i int) RETURNS text IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT (enum_range(NULL::m3_mood))[i]::text; END")
+        s.commit()
+        self.assert_stale_and_repaired(
+            s, "ALTER TYPE m3_mood RENAME VALUE 'sad' TO 'blue'", ("INSERT INTO m3_t VALUES (3, 1)", "UPDATE m3_t SET v = 3 - v")
+        )
+
+    def test_swapping_the_names_of_two_columns_of_the_same_type_is_drift(self) -> None:
+        """Name, type, nullability and key membership of every column are as
+        they were, yet the view reads the other column's values."""
+        s = self.scenario(
+            ["CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, v INT)", "INSERT INTO m3_t VALUES (1, 100, 10), (2, 200, 20)"],
+            "SELECT id, v FROM m3_t",
+        )
+        self.assert_stale_and_repaired(
+            s,
+            "ALTER TABLE m3_t RENAME COLUMN v TO tmp; ALTER TABLE m3_t RENAME COLUMN k TO v; ALTER TABLE m3_t RENAME COLUMN tmp TO k",
+            ("INSERT INTO m3_t VALUES (3, 1, 2)", "UPDATE m3_t SET v = v + 1", "DELETE FROM m3_t WHERE id = 1"),
+        )
+
+    def test_column_positions_are_not_drift_unless_a_column_moves(self) -> None:
+        """Writes, TRUNCATE, VACUUM FULL, CLUSTER and the drop of a column the
+        view does not read leave the positions of the others as they were;
+        replacing a column is still seen."""
+        s = self.scenario(
+            [
+                "CREATE TABLE m3_t (id INT PRIMARY KEY, z INT, v INT)",
+                "INSERT INTO m3_t VALUES (1, 1, 10), (2, 2, 20)",
+            ],
+            "SELECT id, v FROM m3_t",
+        )
+        s.register()
+        for stmt in ("INSERT INTO m3_t VALUES (3, 3, 30)", "UPDATE m3_t SET v = v + 1", "TRUNCATE m3_t", "INSERT INTO m3_t VALUES (4, 4, 40)", "CLUSTER m3_t USING m3_t_pkey"):
+            with self.subTest(stmt=stmt):
+                _run(s.conn, stmt)
+                s.commit()
+                self.assertEqual(self.drift(s), "ok", stmt)
+        s.conn.autocommit = True
+        try:
+            for stmt in ("VACUUM FULL m3_t", "VACUUM FREEZE m3_t"):
+                with self.subTest(stmt=stmt):
+                    _run(s.conn, stmt)
+                    self.assertEqual(self.drift(s), "ok", stmt)
+        finally:
+            s.conn.autocommit = False
+        s.assert_exact("maintenance")
+        # A column the view does not read is dropped and another one added: seen (the table changed), repaired.
+        self.change(s, "ALTER TABLE m3_t DROP COLUMN z; ALTER TABLE m3_t ADD COLUMN w INT")
+        self.assertNotEqual(self.drift(s), "ok")
+        assert s.manager is not None
+        s.manager.repair_view("m3_mv")
+        s.commit()
+        self.assertEqual(self.drift(s), "ok")
+        s.assert_exact("repair")
+        s.write("INSERT INTO m3_t VALUES (5, 50, 7)", "UPDATE m3_t SET v = v + 1")
+
     def test_an_enum_only_a_followed_function_uses_is_drift(self) -> None:
         """The enum is neither a column of the table nor named by the view:
         the function returns one of its labels, with no label written in its
