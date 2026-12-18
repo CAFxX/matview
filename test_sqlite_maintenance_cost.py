@@ -345,5 +345,42 @@ class SameGroupUpdateTests(SqliteCostTestCase):
                 self.assert_view_matches(conn, "mv", view, "to another bucket")
 
 
+class FullRefreshJoinProjectionStoreTests(SqliteCostTestCase):
+    """A join projection without a derivable key is a rowid heap that must keep duplicate rows."""
+
+    SCHEMA = (
+        "CREATE TABLE d(k INTEGER PRIMARY KEY, name TEXT) STRICT;"
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT;"
+    )
+    SEED = (
+        "INSERT INTO d VALUES (1, 'a'), (2, 'a'), (3, NULL)",
+        "INSERT INTO t VALUES (1, 1, 5), (2, 2, 5), (3, 3, 6), (4, 9, 7)",
+    )
+    VIEWS = {
+        "duplicate_names": "SELECT d.name FROM t JOIN d ON d.k = t.g",
+        "id_and_name": "SELECT t.id, d.name FROM t JOIN d ON d.k = t.g",
+        "values": "SELECT t.v, d.name FROM t JOIN d ON d.k = t.g",
+    }
+    STATEMENTS = (
+        "INSERT INTO t SELECT MAX(id) + 1, 1, 5 FROM t",
+        "UPDATE t SET g = 2 WHERE id = 1",
+        "UPDATE t SET v = v + 1",
+        "UPDATE d SET name = 'a' WHERE k = 3",
+        "INSERT INTO d SELECT MAX(k) + 1, 'a' FROM d",
+        "UPDATE t SET g = 4 WHERE id = 4",
+        "DELETE FROM t WHERE id = 2",
+        "DELETE FROM d WHERE k = 1",
+    )
+
+    def test_duplicates_survive_every_statement_and_rollback(self) -> None:
+        for name, select_sql in self.VIEWS.items():
+            conn = new_db(self.SCHEMA, self.SEED)
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+            keys = [row[5] for row in conn.execute("PRAGMA table_info(__matview_store_mv)").fetchall()]
+            self.assertEqual(sum(keys), 0, "the full-refresh store has no key: its rows repeat")
+            with self.subTest(view=name):
+                self.run_differential(conn, "mv", select_sql, self.STATEMENTS)
+
+
 if __name__ == "__main__":
     unittest.main()
