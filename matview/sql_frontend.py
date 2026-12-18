@@ -471,7 +471,6 @@ class SQLToken:
 class SQLSelectAST:
     raw_sql: str
     cte_names: Tuple[str, ...]
-    main_select_sql: str
     has_cte: bool
     has_distinct: bool
     select_items: Tuple[SelectItem, ...]
@@ -3819,11 +3818,10 @@ def parse_view_ast(
         vs = _parse_single_create_view_stmt(clean, known_tables=known_tables, dialect=dialect)
     else:
         vs = _parse_single_create_view_stmt(f"CREATE VIEW __mv_ast_tmp AS {clean}", known_tables=known_tables, dialect=dialect)
-    cte_names, main_sel, has_cte = _extract_cte_names_and_strip_with(vs.raw_select_sql, dialect=dialect)
+    cte_names, _, has_cte = _extract_cte_names_and_strip_with(vs.raw_select_sql, dialect=dialect)
     return SQLSelectAST(
         raw_sql=vs.raw_select_sql,
         cte_names=tuple(sorted(cte_names)),
-        main_select_sql=main_sel,
         has_cte=has_cte,
         has_distinct=vs.has_top_level_distinct,
         select_items=vs.select_items,
