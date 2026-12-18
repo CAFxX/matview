@@ -560,10 +560,16 @@ def result_evidence(
     if engine != "postgres" or not (tables or functions):
         return ()
     from matview.binding import _pg_evidence
+    from matview.connectivity import dbapi_connection_layers, dbapi_transaction_state
 
+    # Only an idle autocommit connection has no transaction to hold a local setting.
+    session_level = (
+        any(getattr(layer, "autocommit", None) is True for layer in dbapi_connection_layers(conn))
+        and dbapi_transaction_state(conn) is False
+    )
     cur = conn.cursor()
     try:
-        return _pg_evidence.result_evidence(cur, tables, functions)
+        return _pg_evidence.result_evidence(cur, tables, functions, transaction_local=not session_level)
     finally:
         cur.close()
 

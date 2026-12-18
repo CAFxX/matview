@@ -4692,23 +4692,16 @@ MUTANTS = (
     Mutant(
         name="pg-evidence-fixed-search-path-not-set",
         source_path="matview/binding/_pg_evidence.py",
-        original="    cur.execute(\"SELECT pg_catalog.set_config('search_path', %s, false)\", (_FIXED_SEARCH_PATH,))\n",
+        original="    cur.execute(set_path, (_FIXED_SEARCH_PATH,))\n",
         replacement="",
         target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back",
     ),
     Mutant(
         name="pg-evidence-search-path-not-restored",
         source_path="matview/binding/_pg_evidence.py",
-        original="    cur.execute(\"SELECT pg_catalog.set_config('search_path', %s, false)\", (caller_path,))\n    return lines",
+        original="    cur.execute(set_path, (caller_path,))\n    return lines",
         replacement="    return lines",
         target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back",
-    ),
-    Mutant(
-        name="pg-evidence-search-path-not-restored-on-error",
-        source_path="matview/binding/_pg_evidence.py",
-        original="        try:\n            cur.execute(\"SELECT pg_catalog.set_config('search_path', %s, false)\", (caller_path,))\n        except Exception:",
-        replacement="        try:\n            pass\n        except Exception:",
-        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_puts_the_path_back_and_propagates",
     ),
     Mutant(
         name="pg-evidence-dependent-types-not-seeded",
@@ -4737,6 +4730,27 @@ MUTANTS = (
         original="            lines.append(f\"column:{schema}.{rel}.{column}:{position}\")\n",
         replacement="            pass\n",
         target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_every_column_has_a_position_line_and_only_stored_generated_ones_an_expression",
+    ),
+    Mutant(
+        name="pg-evidence-path-scope-always-local",
+        source_path="matview/binding/_pg_evidence.py",
+        original="{'true' if transaction_local else 'false'}",
+        replacement="true",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_path_is_set_locally_in_a_transaction_and_for_the_session_on_idle_autocommit",
+    ),
+    Mutant(
+        name="pg-evidence-session-path-not-restored-on-error",
+        source_path="matview/binding/_pg_evidence.py",
+        original="        if not transaction_local:\n            try:",
+        replacement="        if False:\n            try:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_propagates_and_the_session_path_is_put_back_only_where_nothing_else_does",
+    ),
+    Mutant(
+        name="pg-evidence-local-path-restored-on-error",
+        source_path="matview/binding/_pg_evidence.py",
+        original="        if not transaction_local:\n            try:",
+        replacement="        if True:\n            try:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_propagates_and_the_session_path_is_put_back_only_where_nothing_else_does",
     ),
 )
 
