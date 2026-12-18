@@ -4632,7 +4632,7 @@ MUTANTS = (
         replacement="    return False\n",
         target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
     ),
-    # PostgreSQL drift that no trigger sees (matview/binding/_pg_evidence.py, manager._tables_rewritten_in_place).
+    # PostgreSQL drift that no trigger sees (matview/binding/_pg_evidence.py, manager._views_over_changed_relations).
     Mutant(
         name="pg-evidence-fixed-search-path-not-set",
         source_path="matview/binding/_pg_evidence.py",
