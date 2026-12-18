@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 import warnings
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -1350,6 +1350,11 @@ class MaterializedViewManager:
                     f"drop_view() each of these views, apply the DDL, then register_view() them "
                     f"again (readers see them disappear and fill)."
                 )
+        # Views reading a table the script rewrites in place are found before the DDL runs (the
+        # inheritance tree and the stored plans are those of the schema it rewrites) and marked in
+        # the DDL's own transaction: the mark survives a failed or interrupted repair.
+        rewritten = _tables_rewritten_in_place(statements) if self.dialect == Dialect.POSTGRES else set()
+        rewritten_views = self._views_reading_tables(rewritten) if rewritten else set()
         with self._cursor() as cur:
             caller_path = self._pg_caller_search_path
             if caller_path is not None:
@@ -1365,9 +1370,38 @@ class MaterializedViewManager:
                 self._execute_param(
                     cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
                 )
+            if rewritten_views:
+                self._lock_catalog_for_change()
+                for view_name in sorted(rewritten_views):
+                    self._execute_param(
+                        cur,
+                        bound_sql(f"UPDATE {self.catalog_table} SET signature_hash = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT),
+                        (_REWRITTEN_IN_PLACE_SIGNATURE, view_name),
+                    )
             self._commit()
         if auto_sync_views:
             self._synchronize_views_after_ddl()
+
+    def _views_reading_tables(self, tables_lower: AbstractSet[str]) -> Set[str]:
+        """Registered views that read a table named in ``tables_lower`` (unqualified, lower case): an
+        over-approximation by name. A view over a partition or inheritance child is refused at
+        registration, so the parent's name is the one that matters. ``"*"`` stands for every view; a view
+        whose stored plan cannot be rebuilt counts (fail closed)."""
+        catalog = self.get_catalog()
+        if "*" in tables_lower:
+            return set(catalog)
+        schemas = self.fetch_schema()
+        plain_views, cur_schema = self._fetch_plain_views(exclude_views=list(catalog.keys()))
+        out: Set[str] = set()
+        for name, entry in catalog.items():
+            try:
+                plan = self._stored_plan(schemas, entry, plain_views=plain_views, current_schema=cur_schema)
+            except Exception:
+                out.add(name)
+                continue
+            if {n.lower() for n in _base_table_names(plan)} & tables_lower:
+                out.add(name)
+        return out
 
     def _synchronize_views_after_ddl(self) -> None:
         """Bring every registered view up to the schema the (already committed) DDL left, then repair what
@@ -1638,6 +1672,12 @@ class MaterializedViewManager:
         for schema, name, kind in plan.view_spec.engine_tables:
             if kind != "partition":
                 h.update(f"dep:{schema}.{name}:{kind}".encode("utf-8"))
+        if self.dialect == Dialect.POSTGRES:
+            # Catalog state a view's result depends on that changes without a
+            # trigger firing: enum labels, called functions, stored generation expressions.
+            tables = [(s, n) for s, n, kind in plan.view_spec.engine_tables if kind != "partition"]
+            for line in binding.result_evidence(self.conn, "postgres", tables, plan.view_spec.engine_functions):
+                h.update(f"ev:{line}".encode("utf-8"))
         h.update(f"prefix:{plan.object_prefix}".encode("utf-8"))
         for idx_ddl in plan.index_ddls:
             h.update(f"idx:{idx_ddl}".encode("utf-8"))
@@ -6574,6 +6614,62 @@ def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) 
         )
 
 
+# The signature hash of a view whose source table a script rewrote in place: it matches no computed one.
+_REWRITTEN_IN_PLACE_SIGNATURE = "rewritten-in-place"
+
+
+def _tables_rewritten_in_place(statements: Sequence[str]) -> Set[str]:
+    """Lower-case names of the tables a PostgreSQL script rewrites in place with new values: ``ALTER COLUMN ..
+    TYPE .. USING <expr>``. No trigger fires and, when the type stays the same, no column definition changes,
+    so only the script says which views must be rebuilt (a signature cannot: ``binding/_pg_evidence.py``).
+    sqlglot reads many multi-action ALTER TABLE statements as an opaque command: those are read from their
+    tokens (a USING outside a string, the name after TABLE [IF EXISTS] [ONLY]). ``"*"`` (every table)
+    stands for an ALTER TABLE with a USING whose table cannot be named, or a script that cannot be
+    tokenized. Dynamic DDL (``DO`` blocks, functions) is not read."""
+    tables: Set[str] = set()
+    for stmt in statements:
+        try:
+            trees = sqlglot.parse(stmt, read="postgres")
+        except sqlglot.errors.SqlglotError:
+            trees = [None]
+        for tree in trees:
+            if isinstance(tree, sqlglot_exp.Alter) and isinstance(tree.this, sqlglot_exp.Table):
+                # ``using`` is the USING expression, or False/None when the clause is absent.
+                if any(
+                    isinstance(action, sqlglot_exp.AlterColumn) and action.args.get("using") not in (None, False)
+                    for action in tree.args.get("actions") or ()
+                ):
+                    tables.add(tree.this.name.lower())
+                continue
+            tables.update(_tables_rewritten_by_tokens(stmt))
+    return tables
+
+
+def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
+    try:
+        tokens = sqlglot.tokenize(stmt, read="postgres")
+    except sqlglot.errors.SqlglotError:
+        return {"*"}
+    words = [t.text.upper() for t in tokens[:2]]
+    if words != ["ALTER", "TABLE"]:
+        return set()
+    if not any(t.text.upper() == "USING" and t.token_type != SQLGlotTokenType.STRING for t in tokens):
+        return set()
+    index = 2
+    while index < len(tokens) and tokens[index].text.upper() in ("IF", "EXISTS", "ONLY"):
+        index += 1
+    if index >= len(tokens) or tokens[index].text.upper() == "USING":
+        return {"*"}
+    name = ""
+    while index < len(tokens):
+        name = tokens[index].text
+        if index + 1 < len(tokens) and tokens[index + 1].token_type == SQLGlotTokenType.DOT:
+            index += 2
+            continue
+        break
+    return {name.lower()}
+
+
 def _with_bound_view(
     spec: ViewSpec,
     session: binding.RegistrationSession | binding.CannotBind,
@@ -6617,6 +6713,11 @@ def _with_bound_view(
         spec,
         engine_tables=tuple(sorted((s, n, relations.get((s, n), "table")) for s, n in bound.base_tables)),
         engine_read_columns=None if read is None else tuple(sorted(read)),
+        engine_functions=(
+            tuple(sorted({(f.schema, f.name) for f in bound.functions if f.schema not in (None, "pg_catalog")}))
+            if engine == EngineSubdialect.POSTGRES
+            else ()
+        ),
         code_search_path=bound.code_search_path,
         session_pins=_pinned_session_settings(bound),
         strict_dml=_strict_dml(bound),
@@ -6847,6 +6948,7 @@ def generate_materialized_view(
             view_spec,
             engine_tables=view_sql_or_spec.engine_tables,
             engine_read_columns=view_sql_or_spec.engine_read_columns,
+            engine_functions=view_sql_or_spec.engine_functions,
             dependency_mismatch=view_sql_or_spec.dependency_mismatch,
             code_search_path=view_sql_or_spec.code_search_path,
             session_pins=view_sql_or_spec.session_pins,

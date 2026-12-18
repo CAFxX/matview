@@ -4632,6 +4632,42 @@ MUTANTS = (
         replacement="    return False\n",
         target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
     ),
+    # PostgreSQL drift that no trigger sees (matview/binding/_pg_evidence.py, manager._tables_rewritten_in_place).
+    Mutant(
+        name="pg-rewrite-by-ddl-any-alter-column-counts",
+        source_path="matview/manager.py",
+        original="action.args.get(\"using\") not in (None, False)",
+        replacement="True",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
+    Mutant(
+        name="pg-rewrite-by-ddl-table-name-case-kept",
+        source_path="matview/manager.py",
+        original="tables.add(tree.this.name.lower())",
+        replacement="tables.add(tree.this.name)",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
+    Mutant(
+        name="pg-rewrite-by-ddl-opaque-command-not-read",
+        source_path="matview/manager.py",
+        original="            tables.update(_tables_rewritten_by_tokens(stmt))\n",
+        replacement="            pass\n",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
+    Mutant(
+        name="pg-rewrite-by-ddl-using-in-a-string-counts",
+        source_path="matview/manager.py",
+        original=" and t.token_type != SQLGlotTokenType.STRING for t in tokens",
+        replacement=" for t in tokens",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
+    Mutant(
+        name="pg-rewrite-by-ddl-unreadable-script-ignored",
+        source_path="matview/manager.py",
+        original="    except sqlglot.errors.SqlglotError:\n        return {\"*\"}\n    words =",
+        replacement="    except sqlglot.errors.SqlglotError:\n        return set()\n    words =",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
 )
 
 

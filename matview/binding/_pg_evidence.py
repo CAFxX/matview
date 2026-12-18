@@ -1,0 +1,164 @@
+"""PostgreSQL catalog state, beyond column definitions, that a view's result
+depends on and that can change without any row trigger firing.
+
+The column definitions of the source tables are already part of the schema
+signature. Three further changes alter what the live view returns while leaving
+every trigger silent, so the signature must see them (otherwise the view is
+stale and ``check_schema_drift`` says ``ok``):
+
+* ``ALTER TYPE .. RENAME VALUE`` of an enum the tables' columns use (directly
+  or inside a domain, array, range, multirange or composite), or that a
+  followed function takes or returns: the stored text of existing values
+  changes without a row change.
+* a redefined user function the view calls (``CREATE OR REPLACE FUNCTION``,
+  ``ALTER FUNCTION .. VOLATILITY``/``SET``): a function declared IMMUTABLE is
+  trusted to depend only on its arguments, so its stored results are never
+  recomputed by a write. The functions it calls are followed where the server
+  records them (``pg_depend``: ``BEGIN ATOMIC`` bodies, operators, aggregate
+  support functions); a function body written as source text names its callees
+  only to the server at run time, so a callee redefined there is not seen.
+* ``ALTER COLUMN .. SET EXPRESSION`` of a stored generated column: the column
+  is recomputed in place.
+
+Not here: a rewrite with ``ALTER COLUMN .. TYPE <same type> USING <expr>``. Its
+only catalog trace is a new ``relfilenode`` (also produced by ``TRUNCATE``,
+which the view maintains, ``VACUUM FULL`` and ``CLUSTER``) or a new ``xmin`` of
+the column's ``pg_attribute`` row (reset by freezing and by a restore), so
+neither can be part of a signature without reporting drift for changes that
+alter nothing. ``apply_schema_ddl`` marks the views reading a table such a
+script rewrites as drifted instead.
+
+The result is a tuple of canonical lines the manager hashes into the signature.
+"""
+
+from __future__ import annotations
+
+from typing import Any, List, Sequence, Set, Tuple
+
+# Every overload of the functions named, and what they call: the functions a
+# ``BEGIN ATOMIC`` body or default depends on, an aggregate's support functions
+# and the functions of the operators used (all recorded in pg_depend). The
+# definition is ``pg_get_functiondef``, which renders a bound body as text
+# (the stored node tree carries OIDs and a version-specific format); an
+# aggregate has none, its support functions are rows of their own.
+_FUNCTIONS_SQL = """
+WITH RECURSIVE fn(oid) AS (
+    SELECT p.oid
+    FROM unnest(%s::text[], %s::text[]) AS x(sch, nm)
+    JOIN pg_catalog.pg_namespace n ON n.nspname = x.sch
+    JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid AND p.proname = x.nm
+  UNION
+    SELECT nxt.oid
+    FROM fn
+    CROSS JOIN LATERAL (
+        SELECT d.refobjid AS oid FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = fn.oid
+          AND d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+        UNION ALL
+        SELECT o.oprcode::pg_catalog.oid FROM pg_catalog.pg_depend d
+        JOIN pg_catalog.pg_operator o ON o.oid = d.refobjid
+        WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = fn.oid
+          AND d.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass AND o.oprcode::pg_catalog.oid <> 0
+    ) AS nxt
+)
+SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid),
+       pg_catalog.pg_get_function_result(p.oid), p.prokind::text, p.provolatile::text, p.proparallel::text,
+       p.proisstrict, p.prosecdef, p.proleakproof, p.proretset, l.lanname::text, p.proconfig::text,
+       CASE WHEN p.prokind IN ('f', 'p') THEN pg_catalog.pg_get_functiondef(p.oid) END,
+       p.prorettype::pg_catalog.oid,
+       COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[])
+FROM (SELECT oid FROM fn) u
+JOIN pg_catalog.pg_proc p ON p.oid = u.oid
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+WHERE n.nspname <> 'pg_catalog'
+ORDER BY n.nspname, p.proname, 3
+"""
+
+# Enum types reachable from the columns of the tables given and from the
+# ``seed`` types (arguments and results of the followed functions): through
+# domains, arrays, ranges, multiranges and composite members. ``rngmultitypid``
+# exists from PostgreSQL 14 and is read through ``to_jsonb`` so that the text
+# parses on older servers, where no multirange type exists.
+_ENUM_LABELS_SQL = """
+WITH RECURSIVE tbl(oid) AS (
+    SELECT c.oid
+    FROM unnest(%s::text[], %s::text[]) AS x(sch, rel)
+    JOIN pg_catalog.pg_namespace n ON n.nspname = x.sch
+    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = x.rel
+),
+ty(oid) AS (
+    SELECT a.atttypid
+    FROM pg_catalog.pg_attribute a JOIN tbl ON a.attrelid = tbl.oid
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+  UNION
+    SELECT unnest(%s::pg_catalog.oid[])
+  UNION
+    SELECT nxt.oid
+    FROM ty JOIN pg_catalog.pg_type t ON t.oid = ty.oid
+    CROSS JOIN LATERAL (
+        SELECT t.typbasetype AS oid WHERE t.typtype = 'd'
+        UNION ALL SELECT t.typelem WHERE t.typcategory = 'A' AND t.typelem <> 0
+        UNION ALL SELECT rg.rngsubtype FROM pg_catalog.pg_range rg WHERE t.typtype = 'r' AND rg.rngtypid = t.oid
+        UNION ALL SELECT rg.rngtypid FROM pg_catalog.pg_range rg
+            WHERE t.typtype = 'm' AND (pg_catalog.to_jsonb(rg) ->> 'rngmultitypid')::pg_catalog.oid = t.oid
+        UNION ALL SELECT fa.atttypid FROM pg_catalog.pg_attribute fa
+            WHERE t.typtype = 'c' AND t.typrelid <> 0 AND fa.attrelid = t.typrelid
+              AND fa.attnum > 0 AND NOT fa.attisdropped
+    ) AS nxt
+    WHERE nxt.oid <> 0
+)
+SELECT n.nspname, t.typname,
+       pg_catalog.array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
+FROM (SELECT oid FROM ty) u
+JOIN pg_catalog.pg_type t ON t.oid = u.oid AND t.typtype = 'e'
+JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+GROUP BY n.nspname, t.typname
+ORDER BY n.nspname, t.typname
+"""
+
+# The expression of every stored generated column of the tables (read here
+# and not from the introspected schema, which holds only the tables the
+# search_path shows, by bare name).
+_GENERATED_SQL = """
+SELECT n.nspname, c.relname, a.attname, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+FROM unnest(%s::text[], %s::text[]) AS x(sch, rel)
+JOIN pg_catalog.pg_namespace n ON n.nspname = x.sch
+JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = x.rel
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
+WHERE a.attgenerated = 's'
+ORDER BY n.nspname, c.relname, a.attname
+"""
+
+
+def result_evidence(
+    cur: Any,
+    tables: Sequence[Tuple[str, str]],
+    functions: Sequence[Tuple[str, str]],
+) -> Tuple[str, ...]:
+    """Canonical evidence lines for ``tables`` ((schema, name) of the base
+    tables) and the user ``functions`` ((schema, name), outside ``pg_catalog``)
+    of one view, read on ``cur``. The lines change when an enum a column or a
+    followed function uses is relabelled, a function is redefined or a stored
+    generated column gets a new expression, and only then."""
+    lines: List[str] = []
+    schemas = [s for s, _ in tables]
+    names = [n for _, n in tables]
+    seed: Set[int] = set()
+    if functions:
+        cur.execute(_FUNCTIONS_SQL, ([s for s, _ in functions], [n for _, n in functions]))
+        for *definition, result_type, argument_types in cur.fetchall():
+            lines.append("fn:" + repr(tuple(definition)))
+            seed.add(int(result_type))
+            seed.update(int(t) for t in argument_types or ())
+    if tables or seed:
+        cur.execute(_ENUM_LABELS_SQL, (schemas, names, sorted(seed)))
+        for schema, typ, labels in cur.fetchall():
+            lines.append(f"enum:{schema}.{typ}:{list(labels)!r}")
+    if tables:
+        cur.execute(_GENERATED_SQL, (schemas, names))
+        for schema, rel, column, expression in cur.fetchall():
+            lines.append(f"generated:{schema}.{rel}.{column}:{expression}")
+    return tuple(lines)

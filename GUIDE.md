@@ -1354,7 +1354,17 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   `--check-drift` as `drifted` (any change to a referenced table counts, even
   to a column the view does not use: the signature covers every column) and
   rebuilt by `--repair`, or by `--apply` of the view; on MySQL/MariaDB the
-  rebuild is refused (exit code 3) because it cannot be atomic.
+  rebuild is refused (exit code 3) because it cannot be atomic. On PostgreSQL
+  `drifted` also covers changes that alter results without firing a trigger: a
+  relabelled enum value (`ALTER TYPE .. RENAME VALUE`) of a type a source column
+  or a function the view calls uses (`ADD VALUE` is reported too, though it changes no result), a redefined user function the view calls
+  (callees written as source text in a SQL/plpgsql body are not followed), and a
+  new expression of a stored generated column (`SET EXPRESSION`). A rewrite
+  with `ALTER COLUMN .. TYPE <same type> USING ..` leaves no trace a drift check
+  can use (`TRUNCATE`, `VACUUM FULL` and `CLUSTER` leave the same one), so only
+  a script applied through `--schema FILE --apply` / `apply_schema_ddl` marks
+  the views reading the table as `drifted` and rebuilds them; run outside
+  matview, such a rewrite goes unnoticed.
 - `--check-drift` compares each registered view with the live schema: `ok`,
   `drifted`, `invalid`, `backfill_incomplete`, or `triggers_missing`,
   `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE TRIGGER`),
