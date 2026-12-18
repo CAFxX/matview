@@ -72,7 +72,6 @@ from .logical_ir import (
 from . import binding, view_drop
 from .view_drop import DropObject, UnsafeDropError
 from .sql_frontend import (
-    _ASCII_FOLD,
     _extract_created_object,
     _split_top_level,
     _strip_outer_ident_quotes,
@@ -1229,7 +1228,7 @@ class MaterializedViewManager:
             return self._resolve_catalog_name(name, catalog)
         if len(name) >= 2 and name[0] == name[-1] == '"':
             return self._resolve_catalog_name(name[1:-1].replace('""', '"'), catalog)
-        folded = self._resolve_catalog_name(name.translate(_ASCII_FOLD), catalog)
+        folded = self._resolve_catalog_name(ascii_fold(name), catalog)
         return folded if folded in catalog else self._resolve_catalog_name(name, catalog)
 
     def _resolve_catalog_name(self, name: str, catalog: Dict[str, Dict[str, Any]]) -> str:

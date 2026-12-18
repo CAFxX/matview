@@ -4277,7 +4277,7 @@ MUTANTS = (
     Mutant(
         name="generated-helper-names-keep-the-alias-case",
         source_path="matview/sql_frontend.py",
-        original='    return cleaned.strip("_").translate(_ASCII_FOLD) or "col"\n',
+        original='    return ascii_fold(cleaned.strip("_")) or "col"\n',
         replacement='    return cleaned.strip("_") or "col"\n',
         target_test="test_p1_quote_identifiers.TestMixedCaseAliasesAcrossStrategies.test_generated_postgres_names_are_lower_case_and_spelled_one_way",
     ),
@@ -4305,7 +4305,7 @@ MUTANTS = (
     Mutant(
         name="pg-user-view-name-not-folded",
         source_path="matview/manager.py",
-        original='        folded = self._resolve_catalog_name(name.translate(_ASCII_FOLD), catalog)\n        return folded if folded in catalog else self._resolve_catalog_name(name, catalog)\n',
+        original='        folded = self._resolve_catalog_name(ascii_fold(name), catalog)\n        return folded if folded in catalog else self._resolve_catalog_name(name, catalog)\n',
         replacement='        return self._resolve_catalog_name(name, catalog)\n',
         target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_postgres_names_resolve_like_the_server_reads_them",
     ),
