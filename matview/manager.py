@@ -1360,35 +1360,50 @@ class MaterializedViewManager:
             before = self._table_fingerprints(cur, watched)
             first_transaction = self._transaction_id(cur) if watched else None
             caller_path = self._pg_caller_search_path
-            if caller_path is not None:
-                # The caller's DDL resolves and creates objects under the
-                # caller's own search_path (a schema it creates first included);
-                # only generated code runs with the pinned one.
-                self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", true)"), (caller_path,))
-            for stmt in statements:
-                cur.execute(stmt)
-            if caller_path is not None:
-                # Whatever the script set (SET search_path, set_config, RESET),
-                # views are synchronized under the pinned path again.
-                self._execute_param(
-                    cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
-                )
-            if watched and self._transaction_id(cur) != first_transaction:
-                # The script committed or rolled back our transaction: what follows runs in a new one.
-                self._rollback()
-            after = self._table_fingerprints(cur, watched)
-            marked = _views_over_changed_relations(tables_by_view, before, after)
-            if marked:
-                self._lock_catalog_for_change()
-                for view_name in marked:
+            try:
+                if caller_path is not None:
+                    # The caller's DDL resolves and creates objects under the
+                    # caller's own search_path (a schema it creates first included);
+                    # only generated code runs with the pinned one.
+                    self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", true)"), (caller_path,))
+                for stmt in statements:
+                    cur.execute(stmt)
+                if caller_path is not None:
+                    # Whatever the script set (SET search_path, set_config, RESET),
+                    # views are synchronized under the pinned path again.
                     self._execute_param(
-                        cur,
-                        bound_sql(f"UPDATE {self.catalog_table} SET signature_hash = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT),
-                        (_REWRITTEN_IN_PLACE_SIGNATURE, view_name),
+                        cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
                     )
-            self._commit()
+                if watched and self._transaction_id(cur) != first_transaction:
+                    # The script ended our transaction (COMMIT, ROLLBACK, COMMIT AND CHAIN, ..) and may have
+                    # left another one open: what it left is its own work, committed like the rest.
+                    self._commit()
+            except Exception:
+                # What a script committed before it failed stays committed: the views over it are marked
+                # (in a new transaction) before the error is raised. Nothing changed if it committed nothing.
+                if watched:
+                    self._rollback()
+                    self._mark_views_over_changed_relations(cur, tables_by_view, watched, before)
+                raise
+            self._mark_views_over_changed_relations(cur, tables_by_view, watched, before)
         if auto_sync_views:
             self._synchronize_views_after_ddl()
+
+    def _mark_views_over_changed_relations(
+        self, cur: Any, tables_by_view: Mapping[str, Sequence[str]], watched: Sequence[str], before: Mapping[str, Optional[str]]
+    ) -> None:
+        """Mark the views reading a relation that no longer looks as it did in ``before`` (a script ran in
+        between) with the sentinel signature, and commit."""
+        marked = _views_over_changed_relations(tables_by_view, before, self._table_fingerprints(cur, watched))
+        if marked:
+            self._lock_catalog_for_change()
+            for view_name in marked:
+                self._execute_param(
+                    cur,
+                    bound_sql(f"UPDATE {self.catalog_table} SET signature_hash = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT),
+                    (_REWRITTEN_IN_PLACE_SIGNATURE, view_name),
+                )
+        self._commit()
 
     def _tables_by_view(self) -> Dict[str, List[str]]:
         """PostgreSQL: for every registered view, the relations the engine reports it reads (tables and
@@ -1413,12 +1428,13 @@ class MaterializedViewManager:
         return out
 
     def _table_fingerprints(self, cur: Any, specs: Sequence[str]) -> Dict[str, Optional[str]]:
-        """A digest per relation (a quoted, qualified name; the partitions of a partitioned table are
-        relations of their own) of what the catalog says about it: oid, name, kind, ``relfilenode`` (new after any rewrite of
+        """A digest per relation (a quoted, qualified name) of what the catalog says about it and its
+        partitions and inheritance children: oid, name, kind, ``relfilenode`` (new after any rewrite of
         the table: ``ALTER COLUMN .. TYPE .. USING`` of the same type, VACUUM FULL, CLUSTER, TRUNCATE,
         whatever statement, function or DO block did it) and every column slot, dropped ones included
-        (a dropped and re-added column is a new slot; types, nullability and the rest are in the signature). None when no such relation exists. Taken inside
-        the transaction of a script, before and after it: the difference is what the script did."""
+        (a dropped and re-added column is a new slot; types, nullability and the rest are in the
+        signature). None when no such relation exists. One query for all relations. Taken before and
+        after a script: the difference is what the script did."""
         if not specs:
             return {}
         self._execute_param(cur, bound_sql(_TABLE_FINGERPRINTS_SQL_HEAD, Slot.NEXT, _TABLE_FINGERPRINTS_SQL_TAIL), (list(specs),))
