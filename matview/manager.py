@@ -1354,6 +1354,17 @@ class MaterializedViewManager:
         # inheritance tree and the stored plans are those of the schema it rewrites) and marked in
         # the DDL's own transaction: the mark survives a failed or interrupted repair.
         rewritten = _tables_rewritten_in_place(statements) if self.dialect == Dialect.POSTGRES else set()
+        control = _transaction_control_statement(statements) if rewritten else None
+        if control is not None:
+            raise UnsafeReplacementError(
+                f"Refusing to apply schema DDL: it rewrites {', '.join(sorted(rewritten))} in place "
+                f"(ALTER COLUMN .. TYPE .. USING) and contains the transaction-control statement "
+                f"{control!r}. apply_schema_ddl runs the script in one transaction and marks the "
+                f"registered views of a rewritten table in it, so that they are repaired even if the "
+                f"repair fails; a script that commits, rolls back or splits that transaction would leave "
+                f"the rewrite unmarked. Nothing was executed. Remove the BEGIN/COMMIT/ROLLBACK/SAVEPOINT "
+                f"statements from the script (or apply the rewrite in a script of its own)."
+            )
         rewritten_views = self._views_reading_tables(rewritten) if rewritten else set()
         with self._cursor() as cur:
             caller_path = self._pg_caller_search_path
@@ -6643,6 +6654,28 @@ def _tables_rewritten_in_place(statements: Sequence[str]) -> Set[str]:
                 continue
             tables.update(_tables_rewritten_by_tokens(stmt))
     return tables
+
+
+def _transaction_control_statement(statements: Sequence[str]) -> Optional[str]:
+    """The first statement (its leading keywords) that begins, ends or splits a transaction, if any.
+    The keyword that opens a PostgreSQL statement says what it is, so only the first tokens are read
+    (sqlglot reads the text after PREPARE as one token)."""
+    for stmt in statements:
+        try:
+            tokens = sqlglot.tokenize(stmt, read="postgres")
+        except sqlglot.errors.SqlglotError:
+            continue
+        words = [word for t in tokens[:2] for word in t.text.upper().split()][:2]
+        if not words:
+            continue
+        if words[0] in _TRANSACTION_CONTROL:
+            return words[0]
+        if words == ["PREPARE", "TRANSACTION"]:
+            return "PREPARE TRANSACTION"
+    return None
+
+
+_TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ABORT", "ROLLBACK", "SAVEPOINT", "RELEASE"})
 
 
 def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
