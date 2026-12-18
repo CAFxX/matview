@@ -2663,6 +2663,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         mgr_sig = MaterializedViewManager.__new__(MaterializedViewManager)
         mgr_sig.dialect = Dialect.POSTGRES
         mgr_sig.subdialect = ext_ev_p.subdialect
+        mgr_sig.conn = None  # offline plans name no engine table: no catalog evidence is read
         p_sig = generate_materialized_view(
             ext_schema,
             "CREATE VIEW v_sig_lf AS SELECT lf, COUNT(*) AS n FROM t_ext GROUP BY lf;",
