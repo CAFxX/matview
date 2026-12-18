@@ -4636,7 +4636,7 @@ MUTANTS = (
     Mutant(
         name="pg-rewrite-by-ddl-any-alter-column-counts",
         source_path="matview/manager.py",
-        original="    if not any(_is_type_change_with_using(action) for action in _table_actions(tokens[index:])):",
+        original="    if not any(_replaces_values(action) for action in _table_actions(tokens[index:])):",
         replacement="    if False:",
         target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
     ),
@@ -4669,6 +4669,20 @@ MUTANTS = (
         target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
     ),
     Mutant(
+        name="pg-rewrite-by-ddl-drop-column-not-counted",
+        source_path="matview/manager.py",
+        original="    if action[:1] and action[0].token_type == SQLGlotTokenType.DROP:\n",
+        replacement="    if False:\n",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
+    Mutant(
+        name="pg-rewrite-by-ddl-drop-constraint-counted",
+        source_path="matview/manager.py",
+        original="        return len(action) > 1 and action[1].token_type != SQLGlotTokenType.CONSTRAINT\n",
+        replacement="        return True\n",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
+    ),
+    Mutant(
         name="pg-rewrite-by-ddl-any-using-counts",
         source_path="matview/manager.py",
         original="        elif depth == 0 and seen_type and token.token_type == SQLGlotTokenType.USING:",
@@ -4685,7 +4699,7 @@ MUTANTS = (
     Mutant(
         name="pg-rewrite-by-ddl-only-first-action-read",
         source_path="matview/manager.py",
-        original="    if not any(_is_type_change_with_using(action) for action in _table_actions(tokens[index:])):",
+        original="    if not any(_replaces_values(action) for action in _table_actions(tokens[index:])):",
         replacement="    if not _is_type_change_with_using(_table_actions(tokens[index:])[0]):",
         target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
     ),

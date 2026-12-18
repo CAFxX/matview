@@ -1363,13 +1363,15 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   expression of a stored generated column (`SET EXPRESSION`), and columns that
   swap names. These checks read the catalog under a fixed `search_path`, so
   sessions with different paths agree. A rewrite with
-  `ALTER COLUMN .. TYPE <same type> USING ..` leaves no trace a drift check
-  can use (`TRUNCATE`, `VACUUM FULL` and `CLUSTER` leave the same one), so only
-  a script applied through `--schema FILE --apply` / `apply_schema_ddl` marks
-  the views reading the table as `drifted` and rebuilds them (such a script must
-  not contain `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`: it is refused, and
-  nothing runs, until they are removed); run outside matview, such a rewrite
-  goes unnoticed.
+  `ALTER COLUMN .. TYPE <same type> USING ..`, and a column that is dropped and
+  added again with the same name and type, leave no trace a drift check can use
+  (`TRUNCATE`, `VACUUM FULL` and `CLUSTER` leave the same one), so only a script
+  applied through `--schema FILE --apply` / `apply_schema_ddl` marks the views
+  reading the table as `drifted` and rebuilds them (every `DROP COLUMN` marks,
+  whether or not a view reads that column; such a script must not contain
+  `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` if a registered view reads the table:
+  it is refused, and nothing runs, until they are removed). Run outside matview,
+  such a change goes unnoticed.
 - `--check-drift` compares each registered view with the live schema: `ok`,
   `drifted`, `invalid`, `backfill_incomplete`, or `triggers_missing`,
   `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE TRIGGER`),
