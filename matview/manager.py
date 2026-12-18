@@ -1406,26 +1406,14 @@ class MaterializedViewManager:
         self._commit()
 
     def _tables_by_view(self) -> Dict[str, List[str]]:
-        """PostgreSQL: for every registered view, the relations the engine reports it reads (tables and
-        partitions), as quoted, qualified names. A view whose stored plan cannot be rebuilt has none: it is
-        reported invalid by the drift check, not by what a script did to its tables."""
-        catalog = self.get_catalog()
-        if not catalog:
-            return {}
-        schemas = self.fetch_schema()
-        plain_views, cur_schema = self._fetch_plain_views(exclude_views=list(catalog.keys()))
-        out: Dict[str, List[str]] = {}
-        for name, entry in catalog.items():
-            try:
-                plan = self._stored_plan(schemas, entry, plain_views=plain_views, current_schema=cur_schema)
-            except Exception:
-                continue
-            quote = lambda ident: quote_sql_identifier(ident, Dialect.POSTGRES, allow_qualified=False)  # noqa: E731
-            out[name] = sorted(
-                {f"{quote(schema)}.{quote(table)}" for schema, table, _kind in plan.view_spec.engine_tables}
-                or {quote(table) for table in _base_table_names(plan)}
-            )
-        return out
+        """PostgreSQL: for every registered view, the source tables recorded when it was installed (the
+        keys of its partition snapshot: quoted, qualified names; their partitions are found by the
+        fingerprint). A view without a usable snapshot reads none: the drift check reports it."""
+        return {
+            name: sorted(entry["partitions"])
+            for name, entry in self.get_catalog().items()
+            if entry.get("partitions")
+        }
 
     def _table_fingerprints(self, cur: Any, specs: Sequence[str]) -> Dict[str, Optional[str]]:
         """A digest per relation (a quoted, qualified name) of what the catalog says about it and its
@@ -6658,17 +6646,24 @@ def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) 
 
 
 _TABLE_FINGERPRINTS_SQL_HEAD = """
-SELECT x.spec,
-       pg_catalog.md5(pg_catalog.concat_ws(',', c.oid, c.relname, c.relkind, c.relfilenode, columns.digest))
-FROM unnest("""
+WITH RECURSIVE tree(spec, oid) AS (
+    SELECT x.spec, pg_catalog.to_regclass(x.spec)::pg_catalog.oid FROM unnest("""
 _TABLE_FINGERPRINTS_SQL_TAIL = """::pg_catalog.text[]) AS x(spec)
-JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(x.spec)
+    UNION
+    SELECT t.spec, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent = t.oid
+)
+SELECT t.spec,
+       pg_catalog.md5(pg_catalog.string_agg(
+           pg_catalog.concat_ws(',', c.oid, c.relname, c.relkind, c.relfilenode, columns.digest), ';' ORDER BY c.oid))
+FROM tree t
+JOIN pg_catalog.pg_class c ON c.oid = t.oid
 CROSS JOIN LATERAL (
     SELECT pg_catalog.md5(pg_catalog.string_agg(
                pg_catalog.concat_ws(',', a.attnum, a.attname, a.attisdropped), ';' ORDER BY a.attnum)) AS digest
     FROM pg_catalog.pg_attribute a
     WHERE a.attrelid = c.oid AND a.attnum > 0
 ) AS columns
+GROUP BY t.spec
 """
 
 # The signature hash of a view over a relation a script changed (see _table_fingerprints): it matches no
