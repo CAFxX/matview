@@ -3432,36 +3432,38 @@ class NativeBackfillLockingTests(unittest.TestCase):
             holder = self._session(Dialect.POSTGRES, dsn, fx)
             skipper = self._session(Dialect.POSTGRES, dsn, fx)
             skipper.autocommit = True
-            # Bounds a chunk that would wait for the holder instead of re-running.
-            fx["conn"].cursor().execute("SET lock_timeout = '3s'")
+            # No clock decides this test; the server's own lock waits do. The chunk
+            # waits for the held store row only for the fraction of deadlock_timeout it
+            # sets itself (SET LOCAL lock_timeout), then gives up and re-runs. Were that
+            # missing, nothing would end its wait but the holder, which only ends in
+            # on_rerun: the session lock_timeout of 1 h never fires, so statement_timeout
+            # bounds the hang and the backfill fails with 57014.
+            fx["conn"].cursor().execute("SET lock_timeout = '1h'")
+            fx["conn"].cursor().execute("SET statement_timeout = '30s'")
             fx["conn"].commit()
-            reruns: List[float] = []
-            skipped: List[float] = []
-            held_at: List[float] = []
+            # A skipper never needs to wait for a chunk that is blocked: a lock it has to
+            # wait for raises 55P03 at once instead of being measured.
+            skipper.cursor().execute("SET lock_timeout = '1ms'")
+            reruns: List[int] = []
+            skipped: List[int] = []
 
             def on_rerun(delay: float) -> None:
-                reruns.append(time.monotonic() - held_at[0])
+                reruns.append(len(reruns))
                 if len(reruns) == 1:
-                    # The chunk has released the watermark: a write to an
-                    # unprocessed row proceeds now, then the holder ends.
-                    started = time.monotonic()
+                    # The chunk has released the watermark (the holder is still open, it
+                    # only ends below): a write to an unprocessed row proceeds, no wait.
                     skipper.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 390")
-                    skipped.append(time.monotonic() - started)
+                    skipped.append(1)
                     holder.commit()
 
             def progress(batch: int, _rows: int) -> None:
                 if batch == 1:  # keys up to 100 are processed; G1 also has keys 110, 150, ..
                     holder.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 10")
-                    held_at.append(time.monotonic())
 
             fx["manager"]._backfill_sleep = on_rerun
             fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
             self.assertGreaterEqual(len(reruns), 1, "the chunk never waited for the held store row")
-            # Released within a fraction of deadlock_timeout (100 ms), not after
-            # the session's 3 s lock_timeout.
-            self.assertLess(reruns[0], 1.5, f"the chunk held the watermark while waiting: {reruns!r}")
-            self.assertEqual(len(skipped), 1)
-            self.assertLess(skipped[0], 5, "a skipper waited for a chunk that was blocked")
+            self.assertEqual(skipped, [1], "the skipper did not run while the chunk was blocked")
             self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
             self._assert_equal_live(fx)
         finally:
