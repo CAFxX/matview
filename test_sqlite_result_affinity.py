@@ -159,12 +159,22 @@ def column_affinities(cur: sqlite3.Cursor, relation: str) -> List[str]:
     return out
 
 
+def register(manager: MaterializedViewManager, select: str) -> None:
+    """Registers ``select`` as ``mv``; a refusal fails the test by assertion (a view that must register)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        except UnsupportedMaterializedViewError as exc:
+            raise AssertionError(f"{select}: refused: {exc}") from exc
+
+
 class Fixture:
     """One database: the schema and its rows, the materialized view ``mv`` and the live view ``lv`` of ``select``."""
 
     def __init__(self, select: str, *, strict_schema: bool = False, strict_backing: bool = False,
                  rows: Optional[Sequence[Tuple[int, Dict[str, Any]]]] = None,
-                 schema: Optional[str] = None) -> None:
+                 schema: Optional[str] = None, refusal_ok: bool = False) -> None:
         self.strict_schema = strict_schema
         self.conn = sqlite3.connect(":memory:")
         self.conn.create_collation("REVERSE", lambda a, b: (a < b) - (a > b))
@@ -181,7 +191,14 @@ class Fixture:
         )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            self.plan = self.manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+            try:
+                self.plan = self.manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+            except UnsupportedMaterializedViewError as exc:
+                if refusal_ok:
+                    raise
+                raise AssertionError(f"{select}: refused: {exc}") from exc
+            except sqlite3.Error as exc:  # e.g. a STRICT store that rejects a value the live column holds
+                raise AssertionError(f"{select}: registration failed: {exc}") from exc
         self.conn.execute(f"CREATE TEMP VIEW lv AS {select}")
         self.cur = self.conn.cursor()
 
@@ -355,7 +372,7 @@ class GeneratedViewTests(unittest.TestCase):
 
     def run_generated(self, select: str, strict_schema: bool) -> None:
         try:
-            fixture = Fixture(select, strict_schema=strict_schema)
+            fixture = Fixture(select, strict_schema=strict_schema, refusal_ok=True)
         except REFUSALS:
             return
         try:
@@ -447,7 +464,7 @@ class ResultColumnTests(unittest.TestCase):
         )
         conn.commit()
         select = "SELECT g, MAX(v) AS m FROM t GROUP BY g"
-        MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        register(MaterializedViewManager(conn, dialect=Dialect.SQLITE), select)
         conn.execute(f"CREATE TEMP VIEW lv AS {select}")
         for sql in ("SELECT * FROM {} WHERE g = 5", "SELECT * FROM {} WHERE g > 4", "SELECT * FROM {} WHERE g = '5'"):
             self.assertEqual(
@@ -463,9 +480,7 @@ class ResultColumnTests(unittest.TestCase):
         )
         conn.commit()
         select = "SELECT COUNT(*) AS c, TOTAL(x) AS s FROM t"
-        MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
-            view_sql=f"CREATE VIEW mv AS {select}"
-        )
+        register(MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT), select)
         # COUNT(*) is 3 and TOTAL(x) is 3.0; neither has an affinity, so the text '3' equals neither.
         self.assertEqual(conn.execute("SELECT * FROM mv WHERE c = '3'").fetchall(), [])
         self.assertEqual(conn.execute("SELECT * FROM mv WHERE s = '3'").fetchall(), [])
@@ -520,6 +535,14 @@ class ResultColumnTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def refusal(self, select: str, **kwargs: Any) -> str:
+        """The message with which ``select`` is refused; the test fails by assertion if it registers."""
+        try:
+            Fixture(select, refusal_ok=True, **kwargs).close()
+        except UnsupportedMaterializedViewError as exc:
+            return str(exc)
+        self.fail(f"{select} was registered")
+
     def leftovers(self, select: str) -> List[str]:
         conn = sqlite3.connect(":memory:")
         conn.executescript(SCHEMA_LOOSE)
@@ -542,10 +565,9 @@ class ResultColumnTests(unittest.TestCase):
             "SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gt FROM t)",
             "SELECT t.id, d.c FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
         ):
-            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as caught:
-                Fixture(select).close()
-            self.assertIn("Remedy: make the arms return the same affinity", str(caught.exception))
-            self.assertEqual(self.leftovers(select), [], "a refused registration must leave nothing behind")
+            with self.subTest(select=select):
+                self.assertIn("Remedy: make the arms return the same affinity", self.refusal(select))
+                self.assertEqual(self.leftovers(select), [], "a refused registration must leave nothing behind")
 
     def test_converting_affinities_are_stored_only_for_columns_of_base_tables(self) -> None:
         """A REAL or NUMERIC table column converts what is written (CAST(x AS NUMERIC) of 5.0 is the REAL 5.0, a
@@ -558,13 +580,13 @@ class ResultColumnTests(unittest.TestCase):
             "SELECT CAST(gb AS NUMERIC) AS k FROM t",  # a BLOB column holds REALs and BLOBs
             "SELECT id, CAST(gt || '' AS REAL) AS r FROM t",
             "SELECT gt, CAST(SUM(v) AS NUMERIC) AS s FROM t GROUP BY gt",  # a REAL sum can be integral
-            "SELECT d.r FROM (SELECT CAST(gt AS REAL) AS r FROM t) AS d",
-            "WITH c AS (SELECT CAST(gt AS REAL) AS r FROM t) SELECT r FROM c",
+            "SELECT d.r FROM (SELECT DISTINCT CAST(gt AS REAL) AS r FROM t) AS d",
+            "WITH c AS (SELECT DISTINCT CAST(gt AS REAL) AS r FROM t) SELECT r FROM c",
         ):
-            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as caught:
-                Fixture(select).close()
-            self.assertIn("not a column of a base table", str(caught.exception))
-            self.assertIn("Remedy:", str(caught.exception))
+            with self.subTest(select=select):
+                message = self.refusal(select)
+                self.assertIn("not a column of a base table", message)
+                self.assertIn("Remedy:", message)
         for select in (
             "SELECT gr, gn, gv, id FROM t",
             "SELECT * FROM t",
@@ -585,9 +607,8 @@ class ResultColumnTests(unittest.TestCase):
             ("SELECT x FROM pu", "CREATE VIEW pu AS SELECT gi AS x FROM t UNION ALL SELECT gr FROM t"),
             ("SELECT d.g AS z FROM (SELECT * FROM one UNION ALL SELECT gi FROM t) AS d", "CREATE TABLE one (g TEXT)"),
         ):
-            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as caught:
-                Fixture(select, schema=SCHEMA_LOOSE + setup + ";").close()
-            self.assertIn("arms of a compound SELECT", str(caught.exception))
+            with self.subTest(select=select):
+                self.assertIn("arms of a compound SELECT", self.refusal(select, schema=SCHEMA_LOOSE + setup + ";"))
 
     def test_a_compound_in_a_cte_that_is_only_read_by_a_predicate_is_not_refused(self) -> None:
         self.check("WITH c AS (SELECT gi AS x FROM t UNION SELECT gt FROM t) SELECT id FROM t WHERE gt IN (SELECT x FROM c)")
@@ -649,7 +670,7 @@ class ResultColumnTests(unittest.TestCase):
         refuse (and install nothing) when the declaration step does not do its work."""
         with mock.patch.object(SQLiteDialectMixin, "_sqlite_declare_result_columns", lambda self, col_defs: col_defs):
             with self.assertRaises(UnsupportedMaterializedViewError) as caught:
-                Fixture("SELECT gt AS k, COUNT(*) AS c FROM t GROUP BY gt").close()
+                Fixture("SELECT gt AS k, COUNT(*) AS c FROM t GROUP BY gt", refusal_ok=True).close()
         self.assertIn("another affinity or collation", str(caught.exception))
 
     def test_oracle_detects_an_affinity_difference(self) -> None:
