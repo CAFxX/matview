@@ -481,6 +481,19 @@ class PinnedSessionSettings(unittest.TestCase):
                 with self.subTest(select=select, trigger=name):
                     self.assertIn("SET SESSION div_precision_increment = 2;", ddl)
 
+    def test_a_sum_over_a_division_stores_the_retraction_and_the_addition_in_two_steps(self) -> None:
+        """Both terms of the same-group update are rounded as the live aggregate rounds them (each stored in its
+        turn); a sum without a division keeps its single assignment."""
+        for select, assignments in (
+            ("SELECT g, SUM(v / 3) AS q FROM t GROUP BY g", 2),
+            ("SELECT g, SUM(CAST(v AS DECIMAL(10, 2)) / 3 + 1) AS q FROM t GROUP BY g", 2),
+            ("SELECT g, SUM(v * 3) AS q FROM t GROUP BY g", 1),
+        ):
+            with self.subTest(select=select):
+                ddl = next(d for d in self._plan(select).trigger_ddls if "AFTER UPDATE" in d)
+                same_group = ddl[ddl.index("UPDATE __matview_store_mv"):].split("WHERE", 1)[0]
+                self.assertEqual(same_group.count(" q = "), assignments)
+
 
 class CatalogDescribedTables(unittest.TestCase):
     def test_star_leaves_out_invisible_columns_and_names_still_reach_them(self) -> None:
