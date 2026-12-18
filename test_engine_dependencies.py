@@ -977,6 +977,8 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         "DROP FUNCTION IF EXISTS m3_f(int) CASCADE",
         "DROP OPERATOR IF EXISTS @+ (int, int)",
         "DROP AGGREGATE IF EXISTS m3_agg(int)",
+        "DROP FUNCTION IF EXISTS m3_g2(int, int) CASCADE",
+        "DROP FUNCTION IF EXISTS m3_fin(int) CASCADE",
         "DROP FUNCTION IF EXISTS m3_g(int) CASCADE",
         "DROP FUNCTION IF EXISTS m3_g(int, int) CASCADE",
         "DROP TYPE IF EXISTS m3_comp CASCADE",
@@ -1318,6 +1320,34 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
             "CREATE OR REPLACE FUNCTION m3_g(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2 * 2'",
             ("INSERT INTO m3_t VALUES (3, 1, 1)", "DELETE FROM m3_t WHERE id = 1"),
         )
+
+    def test_a_redefined_aggregate_is_drift(self) -> None:
+        """CREATE OR REPLACE AGGREGATE changes results with no function being
+        redefined: the initial state, the final function, the transition
+        function it names."""
+        if self.server_version(self.scenario([], "SELECT 1")) < 120000:
+            self.skipTest("CREATE OR REPLACE AGGREGATE needs PostgreSQL 12")
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, v INT)",
+            "INSERT INTO m3_t VALUES (1, 1, 10), (2, 1, 5), (3, 2, 7)",
+            "CREATE FUNCTION m3_g(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'",
+            "CREATE FUNCTION m3_g2(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'",
+            "CREATE FUNCTION m3_fin(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'",
+            "CREATE AGGREGATE m3_agg(int) (SFUNC = m3_g, STYPE = int, INITCOND = '0')",
+        ]
+        for name, ddl in {
+            "initial state": "CREATE OR REPLACE AGGREGATE m3_agg(int) (SFUNC = m3_g, STYPE = int, INITCOND = '100')",
+            "final function": "CREATE OR REPLACE AGGREGATE m3_agg(int) (SFUNC = m3_g, STYPE = int, INITCOND = '0', FINALFUNC = m3_fin)",
+            "transition function": "CREATE OR REPLACE AGGREGATE m3_agg(int) (SFUNC = m3_g2, STYPE = int, INITCOND = '0', FINALFUNC = m3_fin)",
+        }.items():
+            with self.subTest(changed=name):
+                s = self.scenario(setup, "SELECT k, m3_agg(v) AS a FROM m3_t GROUP BY k")
+                if name == "transition function":
+                    _run(s.conn, "CREATE OR REPLACE AGGREGATE m3_agg(int) (SFUNC = m3_g, STYPE = int, INITCOND = '0', FINALFUNC = m3_fin)")
+                    s.commit()
+                    _run(s.conn, "CREATE OR REPLACE FUNCTION m3_g2(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2 * 3'")
+                    s.commit()
+                self.assert_stale_and_repaired(s, ddl, ("INSERT INTO m3_t VALUES (4, 1, 1)", "DELETE FROM m3_t WHERE id = 1"))
 
     def test_an_enum_only_a_followed_function_uses_is_drift(self) -> None:
         """The enum is neither a column of the table nor named by the view:
