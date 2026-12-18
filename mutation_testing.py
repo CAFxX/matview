@@ -777,11 +777,25 @@ MUTANTS = (
     Mutant(
         name="sqlite-self-join-scope-accepts-a-collation-folded-key",
         source_path="matview/maintenance/tier2.py",
-        original='            if resolved is None or (resolved[1].collation or "BINARY").upper() != "BINARY":',
-        replacement="            if resolved is None:",
+        original=(
+            '        if _sqlite_type_affinity(key_col.data_type) not in ("INTEGER", "TEXT") or (\n'
+            '            (key_col.collation or "BINARY").upper() != "BINARY"\n'
+            "        ):"
+        ),
+        replacement='        if _sqlite_type_affinity(key_col.data_type) not in ("INTEGER", "TEXT"):',
         target_test=(
             "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests."
             "test_a_collation_folded_group_key_keeps_the_unscoped_refresh"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-accepts-a-mixed-storage-key",
+        source_path="matview/maintenance/tier2.py",
+        original='        if _sqlite_type_affinity(key_col.data_type) not in ("INTEGER", "TEXT") or (',
+        replacement="        if False or (",
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests."
+            "test_a_key_with_several_storage_classes_keeps_the_unscoped_refresh"
         ),
     ),
     Mutant(
