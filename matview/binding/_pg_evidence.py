@@ -2,23 +2,28 @@
 depends on and that can change without any row trigger firing.
 
 The column definitions of the source tables are already part of the schema
-signature. Three further changes alter what the live view returns while leaving
+signature. Further changes alter what the live view returns while leaving
 every trigger silent, so the signature must see them (otherwise the view is
 stale and ``check_schema_drift`` says ``ok``):
 
 * ``ALTER TYPE .. RENAME VALUE`` of an enum the tables' columns use (directly
   or inside a domain, array, range, multirange or composite), or that a
-  followed function takes or returns: the stored text of existing values
-  changes without a row change.
+  followed function takes, returns or (``BEGIN ATOMIC`` body) uses: the stored
+  text of existing values changes without a row change.
 * a redefined user function the view calls (``CREATE OR REPLACE FUNCTION``,
   ``ALTER FUNCTION .. VOLATILITY``/``SET``): a function declared IMMUTABLE is
   trusted to depend only on its arguments, so its stored results are never
   recomputed by a write. The functions it calls are followed where the server
   records them (``pg_depend``: ``BEGIN ATOMIC`` bodies, operators, aggregate
   support functions); a function body written as source text names its callees
-  only to the server at run time, so a callee redefined there is not seen.
+  only to the server at run time, so a callee redefined there is not seen. An
+  aggregate is redefined by ``CREATE OR REPLACE AGGREGATE``: its
+  ``pg_aggregate`` row is part of its line.
 * ``ALTER COLUMN .. SET EXPRESSION`` of a stored generated column: the column
   is recomputed in place.
+* two columns of one type that swap names (renames): name, type, nullability
+  and key membership are as before, so the position of each column is part of
+  the evidence.
 
 Not here: a rewrite with ``ALTER COLUMN .. TYPE <same type> USING <expr>``. Its
 only catalog trace is a new ``relfilenode`` (also produced by ``TRUNCATE``,
@@ -74,7 +79,10 @@ SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid
        ag.aggdeserialfn::text, ag.aggmtransfn::text, ag.aggminvtransfn::text, ag.aggmfinalfn::text,
        ag.aggsortop::pg_catalog.regoperator::text,
        p.prorettype::pg_catalog.oid,
-       COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[])
+       COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[]),
+       ARRAY(SELECT d.refobjid FROM pg_catalog.pg_depend d
+             WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid
+               AND d.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass)
 FROM (SELECT oid FROM fn) u
 JOIN pg_catalog.pg_proc p ON p.oid = u.oid
 LEFT JOIN pg_catalog.pg_aggregate ag ON ag.aggfnoid = p.oid
@@ -127,20 +135,24 @@ GROUP BY n.nspname, t.typname
 ORDER BY n.nspname, t.typname
 """
 
-# The expression of every stored generated column of the tables (read here
-# and not from the introspected schema, which holds only the tables the
-# search_path shows, by bare name).
-_GENERATED_SQL = """
-SELECT n.nspname, c.relname, a.attname, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+# The position (attnum) of every column of the tables, and the expression of
+# every stored generated column. Names, types and keys of the columns are
+# already hashed from the introspected schema, but two columns of one type that
+# swap names (three renames) change what the view reads and nothing else; the
+# attnum of a column survives writes, TRUNCATE, VACUUM FULL, CLUSTER and the
+# drop of other columns. The expression is read here and not from the
+# introspected schema, which holds only the tables the search_path shows, by
+# bare name.
+_COLUMNS_SQL = """
+SELECT n.nspname, c.relname, a.attname, a.attnum,
+       CASE WHEN a.attgenerated = 's' THEN pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) END
 FROM unnest(%s::text[], %s::text[]) AS x(sch, rel)
 JOIN pg_catalog.pg_namespace n ON n.nspname = x.sch
 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = x.rel
 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
-WHERE a.attgenerated = 's'
-ORDER BY n.nspname, c.relname, a.attname
+LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum AND a.attgenerated = 's'
+ORDER BY n.nspname, c.relname, a.attnum
 """
-
 
 # The catalog deparsers (pg_get_functiondef, pg_get_function_result,
 # pg_get_expr, format_type, regproc/regoperator output) qualify a name only
@@ -192,16 +204,18 @@ def _evidence_lines(
     seed: Set[int] = set()
     if functions:
         cur.execute(_FUNCTIONS_SQL, ([s for s, _ in functions], [n for _, n in functions]))
-        for *definition, result_type, argument_types in cur.fetchall():
+        for *definition, result_type, argument_types, dependent_types in cur.fetchall():
             lines.append("fn:" + repr(tuple(definition)))
             seed.add(int(result_type))
-            seed.update(int(t) for t in argument_types or ())
+            seed.update(int(t) for t in (*(argument_types or ()), *dependent_types))
     if tables or seed:
         cur.execute(_ENUM_LABELS_SQL, (schemas, names, sorted(seed)))
         for schema, typ, labels in cur.fetchall():
             lines.append(f"enum:{schema}.{typ}:{list(labels)!r}")
     if tables:
-        cur.execute(_GENERATED_SQL, (schemas, names))
-        for schema, rel, column, expression in cur.fetchall():
-            lines.append(f"generated:{schema}.{rel}.{column}:{expression}")
+        cur.execute(_COLUMNS_SQL, (schemas, names))
+        for schema, rel, column, position, expression in cur.fetchall():
+            lines.append(f"column:{schema}.{rel}.{column}:{position}")
+            if expression is not None:
+                lines.append(f"generated:{schema}.{rel}.{column}:{expression}")
     return tuple(lines)
