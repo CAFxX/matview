@@ -338,7 +338,7 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/compiler.py', 'IncrementalViewCompiler._build_compilation_context', 'str'): (1, NON_SQL, 'strips the object-name prefix from a view name, not SQL text'),
     # matview/connectivity.py
     ('matview/connectivity.py', '_format_sa_column_type', 'str'): (5, SQL, ''),
-    ('matview/connectivity.py', 'introspect_database_schemas', 're'): (1, SQL, ''),
+    ('matview/connectivity.py', '_mysql_column_defs', 're'): (1, SQL, ''),
     ('matview/connectivity.py', 'introspect_sqlite_schemas', 're'): (4, SQL, ''),
     ('matview/connectivity.py', 'introspect_sqlite_schemas', 'str'): (1, SQL, ''),
     ('matview/connectivity.py', 'normalize_sqlalchemy_url', 'str'): (2, NON_SQL, 'inspects a SQLAlchemy connection URL and its query map, not SQL'),

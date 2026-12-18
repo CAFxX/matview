@@ -1389,8 +1389,8 @@ MUTANTS = (
     Mutant(
         name="mysql-dbapi-introspect-drops-temporal-fsp",
         source_path="matview/connectivity.py",
-        original='                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",\n                "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",',
-        replacement='                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",',
+        original='            "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",\n            "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",',
+        replacement='            "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",',
         target_test=(
             "test_native_result_types.MySQLPlannedResultTypeTests."
             "test_temporal_precision_introspection_and_expression_types"

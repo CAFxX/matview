@@ -1144,11 +1144,29 @@ def introspect_schemas_with_sqlalchemy(
                                 fk_tables_sa.add(str(r[0]).lower())
             except Exception:
                 pass
+        # MySQL/MariaDB: SQLAlchemy cannot reflect a table with a type it does not know (a VECTOR(n)
+        # column raises TypeError for every table-level call); information_schema describes it.
+        my_catalog_tables: Optional[Dict[str, TableSchema]] = None
         for t_name in insp.get_table_names():
             if t_name.startswith(("__matview_", "__mv_")) or (
                 object_prefix and t_name.startswith(object_prefix)
             ) or t_name == catalog_table:
                 continue
+
+            if eff_dialect == Dialect.MYSQL:
+                try:
+                    insp.get_columns(t_name)
+                except TypeError:
+                    if my_catalog_tables is None:
+                        catalog_cur = raw_conn.cursor()
+                        try:
+                            my_catalog_tables = _mysql_catalog_schemas(catalog_cur, catalog_table, object_prefix)
+                        finally:
+                            catalog_cur.close()
+                    if t_name not in my_catalog_tables:
+                        raise
+                    schemas[t_name] = my_catalog_tables[t_name]
+                    continue
 
             if eff_dialect == Dialect.SQLITE:
                 sq_existing = sqlite_low.get(t_name.lower())
@@ -1535,6 +1553,205 @@ def introspect_sqlite_schemas(
             close_fn()
 
 
+def _dec(val: Any) -> str:
+    """A catalog value as text (drivers may return bytes)."""
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8")
+    return "" if val is None else str(val)
+
+
+_MYSQL_COLUMNS_SQL = """
+    SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, c.column_key, c.column_type,
+           c.collation_name, c.generation_expression, c.extra
+    FROM information_schema.columns c
+    JOIN information_schema.tables t
+      ON c.table_schema = t.table_schema AND c.table_name = t.table_name
+    WHERE c.table_schema = DATABASE()
+      AND t.table_type = 'BASE TABLE'
+      AND c.table_name NOT LIKE '__matview_%'
+      AND c.table_name NOT LIKE '__mv_%'
+    ORDER BY c.table_name, c.ordinal_position
+"""
+
+
+def _mysql_column_defs(
+    rows: Sequence[Sequence[Any]], catalog_table: str, object_prefix: str
+) -> Dict[str, Dict[str, ColumnDef]]:
+    """``{table: {column: ColumnDef}}`` from the rows of ``_MYSQL_COLUMNS_SQL``.
+
+    The catalog names every column of every table whatever its type, so a type the SQLAlchemy
+    reflection cannot construct (``VECTOR(n)``) is described here."""
+    grouped: Dict[str, Dict[str, ColumnDef]] = {}
+    for row in rows:
+        t_name, c_name, d_type, is_null, col_key = (
+            _dec(row[0]),
+            _dec(row[1]),
+            _dec(row[2]),
+            _dec(row[3]),
+            _dec(row[4]),
+        )
+        col_type = _dec(row[5]) if len(row) > 5 and row[5] is not None else None
+        if t_name == catalog_table or (
+            object_prefix and t_name.startswith(object_prefix)
+        ):
+            continue
+        dt_up = d_type.upper()
+        # information_schema.DATA_TYPE drops numeric precision/scale, integer
+        # signedness, temporal fractional-seconds precision (TIME(n)/
+        # DATETIME(n)/TIMESTAMP(n)), bit/binary widths, and ENUM/SET members.
+        # COLUMN_TYPE is the native declaration (for example DECIMAL(20,12),
+        # time(3), bit(8)); retain it so backing columns and aggregates match
+        # the live server metadata and preserve fractional seconds.
+        if dt_up in (
+            "VARCHAR", "CHAR", "TINYINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
+            "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",
+            "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",
+        ) and col_type:
+            # MariaDB appends `/* mariadb-5.3 */` comments to some temporal COLUMN_TYPE values.
+            dt_up = re.sub(r"\s*/\*.*?\*/", "", col_type).strip().upper()
+        elif dt_up in ("ENUM", "SET") and col_type and "(" in col_type:
+            # Preserve exact member literal casing inside ENUM(...)/SET(...).
+            dt_up = f"{dt_up}{col_type[col_type.index('('):]}"
+        is_pk = col_key.upper() == "PRI"
+        coll_name = _dec(row[6]) if len(row) > 6 and row[6] is not None else None
+        gen_expr_raw = _dec(row[7]).strip() if len(row) > 7 and row[7] is not None else ""
+        extra_up = _dec(row[8]).upper() if len(row) > 8 and row[8] is not None else ""
+        is_gen = bool(gen_expr_raw) or ("GENERATED" in extra_up)
+        is_gen_virt = is_gen and ("VIRTUAL" in extra_up)
+        grouped.setdefault(t_name, {})[c_name] = ColumnDef(
+            name=c_name,
+            data_type=dt_up,
+            not_null=(str(is_null).upper() == "NO") or is_pk,
+            primary_key=is_pk,
+            generated=is_gen,
+            generated_virtual=is_gen_virt,
+            generation_expr=gen_expr_raw or None,
+            collation=coll_name.upper() if coll_name else None,
+        )
+    return grouped
+
+
+def _mysql_catalog_schemas(cur: Any, catalog_table: str, object_prefix: str) -> Dict[str, TableSchema]:
+    """Every base table of the connection's database from ``information_schema``: for the drivers
+    SQLAlchemy does not wrap, and for the tables whose reflection it cannot do."""
+    schemas: Dict[str, TableSchema] = {}
+
+    # Fail closed when FK metadata cannot be read: swallowing errors here
+    # would silently bypass MYSQL_FK_CASCADE_NO_TRIGGER.
+    fk_by_table_my: Dict[str, List[str]] = {}
+    fk_tables_my: Set[str] = set()
+    cur.execute(
+        """
+        SELECT rc.constraint_schema, rc.table_name, rc.unique_constraint_schema,
+               rc.referenced_table_name, rc.delete_rule, rc.update_rule, DATABASE()
+        FROM information_schema.referential_constraints rc
+        WHERE rc.constraint_schema = DATABASE()
+           OR rc.unique_constraint_schema = DATABASE()
+        """
+    )
+    for fk_r in (cur.fetchall() or []):
+        if len(fk_r) >= 7:
+            c_schema_low = _dec(fk_r[0]).lower()
+            t_low = _dec(fk_r[1]).lower()
+            u_schema_low = _dec(fk_r[2]).lower()
+            ref_low = _dec(fk_r[3]).lower()
+            del_r = _dec(fk_r[4]).upper()
+            upd_r = _dec(fk_r[5]).upper()
+            cur_db_low = _dec(fk_r[6]).lower()
+            is_local_child = (c_schema_low == cur_db_low)
+            is_local_parent = (u_schema_low == cur_db_low)
+        else:
+            t_low = _dec(fk_r[0]).lower()
+            ref_low = ""
+            del_r = _dec(fk_r[1]).upper() if len(fk_r) > 1 else ""
+            upd_r = _dec(fk_r[2]).upper() if len(fk_r) > 2 else ""
+            is_local_child = True
+            is_local_parent = False
+        if is_local_child and t_low:
+            fk_tables_my.add(t_low)
+            acts = fk_by_table_my.setdefault(t_low, [])
+            if del_r in ("CASCADE", "SET NULL", "SET DEFAULT"):
+                a_str = f"ON DELETE {del_r}"
+                if a_str not in acts:
+                    acts.append(a_str)
+            if upd_r in ("CASCADE", "SET NULL", "SET DEFAULT"):
+                a_str = f"ON UPDATE {upd_r}"
+                if a_str not in acts:
+                    acts.append(a_str)
+        if is_local_parent and ref_low:
+            fk_tables_my.add(ref_low)
+
+    partitioned_tables_my: Set[str] = set()
+    try:
+        cur.execute(
+            """
+            SELECT DISTINCT table_name
+            FROM information_schema.partitions
+            WHERE table_schema = DATABASE()
+              AND partition_name IS NOT NULL
+            """
+        )
+        for p_r in (cur.fetchall() or []):
+            p_low = _dec(p_r[0]).lower()
+            if p_low:
+                partitioned_tables_my.add(p_low)
+    except Exception:
+        pass
+
+    cur.execute(_MYSQL_COLUMNS_SQL)
+    grouped_my = _mysql_column_defs(cur.fetchall() or [], catalog_table, object_prefix)
+    my_pk_by_table: Dict[str, List[str]] = {}
+    my_idx_by_table: Dict[str, List[TableIndexDef]] = {}
+    try:
+        cur.execute(
+            """
+            SELECT table_name, index_name, non_unique, column_name
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE()
+              AND table_name NOT LIKE '__matview_%'
+              AND table_name NOT LIKE '__mv_%'
+            ORDER BY table_name, index_name, seq_in_index
+            """
+        )
+        raw_stats: Dict[Tuple[str, str], Tuple[bool, List[str]]] = {}
+        for st_r in (cur.fetchall() or []):
+            st_tbl = _dec(st_r[0])
+            st_ix = _dec(st_r[1])
+            st_non_uq = bool(int(st_r[2])) if st_r[2] is not None else True
+            st_col = _dec(st_r[3])
+            if not st_tbl or not st_ix or not st_col:
+                continue
+            key = (st_tbl.lower(), st_ix)
+            entry = raw_stats.setdefault(key, (not st_non_uq, []))
+            entry[1].append(st_col)
+        for (st_tbl_low, st_ix), (is_uq, col_list) in raw_stats.items():
+            if st_ix.upper() == "PRIMARY":
+                my_pk_by_table[st_tbl_low] = col_list
+            else:
+                my_idx_by_table.setdefault(st_tbl_low, []).append(
+                    TableIndexDef(
+                        name=st_ix,
+                        table_name=st_tbl_low,
+                        columns=tuple(col_list),
+                        unique=is_uq,
+                    )
+                )
+    except Exception:
+        pass
+
+    for t_name, cols in grouped_my.items():
+        schemas[t_name] = TableSchema(
+            name=t_name,
+            columns=cols,
+            fk_cascade_actions=tuple(sorted(fk_by_table_my.get(t_name.lower(), ()))),
+            has_foreign_keys=(t_name.lower() in fk_tables_my),
+            is_partitioned=(t_name.lower() in partitioned_tables_my),
+            indexes=tuple(my_idx_by_table.get(t_name.lower(), ())),
+            pk_columns=tuple(my_pk_by_table.get(t_name.lower(), ())),
+        )
+    return schemas
+
+
 def introspect_database_schemas(
     conn: Any,
     dialect: Optional[Dialect | str | EngineVersion] = None,
@@ -1762,185 +1979,7 @@ def introspect_database_schemas(
                     has_foreign_keys=(t_name.lower() in fk_tables_pg),
                 )
             return schemas
-        # MySQL / MariaDB
-        def _dec(val: Any) -> str:
-            if isinstance(val, (bytes, bytearray)):
-                return val.decode("utf-8")
-            return "" if val is None else str(val)
-
-        # Fail closed when FK metadata cannot be read: swallowing errors here
-        # would silently bypass MYSQL_FK_CASCADE_NO_TRIGGER.
-        fk_by_table_my: Dict[str, List[str]] = {}
-        fk_tables_my: Set[str] = set()
-        cur.execute(
-            """
-            SELECT rc.constraint_schema, rc.table_name, rc.unique_constraint_schema,
-                   rc.referenced_table_name, rc.delete_rule, rc.update_rule, DATABASE()
-            FROM information_schema.referential_constraints rc
-            WHERE rc.constraint_schema = DATABASE()
-               OR rc.unique_constraint_schema = DATABASE()
-            """
-        )
-        for fk_r in (cur.fetchall() or []):
-            if len(fk_r) >= 7:
-                c_schema_low = _dec(fk_r[0]).lower()
-                t_low = _dec(fk_r[1]).lower()
-                u_schema_low = _dec(fk_r[2]).lower()
-                ref_low = _dec(fk_r[3]).lower()
-                del_r = _dec(fk_r[4]).upper()
-                upd_r = _dec(fk_r[5]).upper()
-                cur_db_low = _dec(fk_r[6]).lower()
-                is_local_child = (c_schema_low == cur_db_low)
-                is_local_parent = (u_schema_low == cur_db_low)
-            else:
-                t_low = _dec(fk_r[0]).lower()
-                ref_low = ""
-                del_r = _dec(fk_r[1]).upper() if len(fk_r) > 1 else ""
-                upd_r = _dec(fk_r[2]).upper() if len(fk_r) > 2 else ""
-                is_local_child = True
-                is_local_parent = False
-            if is_local_child and t_low:
-                fk_tables_my.add(t_low)
-                acts = fk_by_table_my.setdefault(t_low, [])
-                if del_r in ("CASCADE", "SET NULL", "SET DEFAULT"):
-                    a_str = f"ON DELETE {del_r}"
-                    if a_str not in acts:
-                        acts.append(a_str)
-                if upd_r in ("CASCADE", "SET NULL", "SET DEFAULT"):
-                    a_str = f"ON UPDATE {upd_r}"
-                    if a_str not in acts:
-                        acts.append(a_str)
-            if is_local_parent and ref_low:
-                fk_tables_my.add(ref_low)
-
-        partitioned_tables_my: Set[str] = set()
-        try:
-            cur.execute(
-                """
-                SELECT DISTINCT table_name
-                FROM information_schema.partitions
-                WHERE table_schema = DATABASE()
-                  AND partition_name IS NOT NULL
-                """
-            )
-            for p_r in (cur.fetchall() or []):
-                p_low = _dec(p_r[0]).lower()
-                if p_low:
-                    partitioned_tables_my.add(p_low)
-        except Exception:
-            pass
-
-        cur.execute(
-            """
-            SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, c.column_key, c.column_type,
-                   c.collation_name, c.generation_expression, c.extra
-            FROM information_schema.columns c
-            JOIN information_schema.tables t
-              ON c.table_schema = t.table_schema AND c.table_name = t.table_name
-            WHERE c.table_schema = DATABASE()
-              AND t.table_type = 'BASE TABLE'
-              AND c.table_name NOT LIKE '__matview_%'
-              AND c.table_name NOT LIKE '__mv_%'
-            ORDER BY c.table_name, c.ordinal_position
-            """
-        )
-        grouped_my: Dict[str, Dict[str, ColumnDef]] = {}
-        for row in (cur.fetchall() or []):
-            t_name, c_name, d_type, is_null, col_key = (
-                _dec(row[0]),
-                _dec(row[1]),
-                _dec(row[2]),
-                _dec(row[3]),
-                _dec(row[4]),
-            )
-            col_type = _dec(row[5]) if len(row) > 5 and row[5] is not None else None
-            if t_name == catalog_table or (
-                object_prefix and t_name.startswith(object_prefix)
-            ):
-                continue
-            dt_up = d_type.upper()
-            # information_schema.DATA_TYPE drops numeric precision/scale, integer
-            # signedness, temporal fractional-seconds precision (TIME(n)/
-            # DATETIME(n)/TIMESTAMP(n)), bit/binary widths, and ENUM/SET members.
-            # COLUMN_TYPE is the native declaration (for example DECIMAL(20,12),
-            # time(3), bit(8)); retain it so backing columns and aggregates match
-            # the live server metadata and preserve fractional seconds.
-            if dt_up in (
-                "VARCHAR", "CHAR", "TINYINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
-                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",
-                "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",
-            ) and col_type:
-                # MariaDB appends `/* mariadb-5.3 */` comments to some temporal COLUMN_TYPE values.
-                dt_up = re.sub(r"\s*/\*.*?\*/", "", col_type).strip().upper()
-            elif dt_up in ("ENUM", "SET") and col_type and "(" in col_type:
-                # Preserve exact member literal casing inside ENUM(...)/SET(...).
-                dt_up = f"{dt_up}{col_type[col_type.index('('):]}"
-            is_pk = col_key.upper() == "PRI"
-            coll_name = _dec(row[6]) if len(row) > 6 and row[6] is not None else None
-            gen_expr_raw = _dec(row[7]).strip() if len(row) > 7 and row[7] is not None else ""
-            extra_up = _dec(row[8]).upper() if len(row) > 8 and row[8] is not None else ""
-            is_gen = bool(gen_expr_raw) or ("GENERATED" in extra_up)
-            is_gen_virt = is_gen and ("VIRTUAL" in extra_up)
-            grouped_my.setdefault(t_name, {})[c_name] = ColumnDef(
-                name=c_name,
-                data_type=dt_up,
-                not_null=(str(is_null).upper() == "NO") or is_pk,
-                primary_key=is_pk,
-                generated=is_gen,
-                generated_virtual=is_gen_virt,
-                generation_expr=gen_expr_raw or None,
-                collation=coll_name.upper() if coll_name else None,
-            )
-        my_pk_by_table: Dict[str, List[str]] = {}
-        my_idx_by_table: Dict[str, List[TableIndexDef]] = {}
-        try:
-            cur.execute(
-                """
-                SELECT table_name, index_name, non_unique, column_name
-                FROM information_schema.statistics
-                WHERE table_schema = DATABASE()
-                  AND table_name NOT LIKE '__matview_%'
-                  AND table_name NOT LIKE '__mv_%'
-                ORDER BY table_name, index_name, seq_in_index
-                """
-            )
-            raw_stats: Dict[Tuple[str, str], Tuple[bool, List[str]]] = {}
-            for st_r in (cur.fetchall() or []):
-                st_tbl = _dec(st_r[0])
-                st_ix = _dec(st_r[1])
-                st_non_uq = bool(int(st_r[2])) if st_r[2] is not None else True
-                st_col = _dec(st_r[3])
-                if not st_tbl or not st_ix or not st_col:
-                    continue
-                key = (st_tbl.lower(), st_ix)
-                entry = raw_stats.setdefault(key, (not st_non_uq, []))
-                entry[1].append(st_col)
-            for (st_tbl_low, st_ix), (is_uq, col_list) in raw_stats.items():
-                if st_ix.upper() == "PRIMARY":
-                    my_pk_by_table[st_tbl_low] = col_list
-                else:
-                    my_idx_by_table.setdefault(st_tbl_low, []).append(
-                        TableIndexDef(
-                            name=st_ix,
-                            table_name=st_tbl_low,
-                            columns=tuple(col_list),
-                            unique=is_uq,
-                        )
-                    )
-        except Exception:
-            pass
-
-        for t_name, cols in grouped_my.items():
-            schemas[t_name] = TableSchema(
-                name=t_name,
-                columns=cols,
-                fk_cascade_actions=tuple(sorted(fk_by_table_my.get(t_name.lower(), ()))),
-                has_foreign_keys=(t_name.lower() in fk_tables_my),
-                is_partitioned=(t_name.lower() in partitioned_tables_my),
-                indexes=tuple(my_idx_by_table.get(t_name.lower(), ())),
-                pk_columns=tuple(my_pk_by_table.get(t_name.lower(), ())),
-            )
-        return schemas
+        return _mysql_catalog_schemas(cur, catalog_table, object_prefix)
     finally:
         close_fn = getattr(cur, "close", None)
         if callable(close_fn):
