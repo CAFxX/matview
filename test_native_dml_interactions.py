@@ -630,6 +630,47 @@ def _sqlite_table_replace(ctx: Ctx) -> None:
     ctx.commit_check("table-level ON CONFLICT REPLACE", env)
 
 
+@cell("sqlite_unique_index_added_after_registration", AREA_A,
+      "CREATE UNIQUE INDEX on a column the view does not read, issued out of band after registration, then "
+      "UPDATE OR REPLACE of that column from an unconfigured writer",
+      "the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such "
+      "a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports "
+      "drifted (the signature covers unique indexes) and repair_view() restores exactness and re-guards the column; "
+      "apply_schema_ddl() does both in one step",
+      sqlite=LIMITED)
+def _sqlite_unique_index_added_later(ctx: Ctx) -> None:
+    table = "(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER) STRICT"
+    views = [ViewDef(f"v_u{n}", f"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM u{n} GROUP BY g") for n in (1, 2)]
+    env = ctx.fresh({"sqlite": [f"CREATE TABLE u1 {table}", f"CREATE TABLE u2 {table}"]}, views,
+                    [f"INSERT INTO u{n} VALUES " + _values([(i, i % 2, i, i) for i in range(1, 6)]) for n in (1, 2)])
+    refused = "configure_sqlite_connection"
+    # Out-of-band index: the limitation (stale view, reported as drifted) and its repair.
+    env.execute("CREATE UNIQUE INDEX uw1 ON u1(w)")
+    env.commit()
+    w = env.raw_sqlite(configure=False)
+    w.execute("UPDATE OR REPLACE u1 SET w = 2 WHERE id = 1")
+    w.commit()
+    cur = w.cursor()
+    assert h._relation(cur, "SELECT * FROM v_u1") != h._relation(cur, views[0].select)
+    assert env.manager.check_schema_drift()["v_u1"] == "drifted"
+    env.commit()
+    env.manager.repair_view("v_u1")
+    env.commit()
+    env.check("repair_view() after the out-of-band unique index", views=["v_u1"])
+    ctx.fails("UPDATE OR REPLACE u1 SET w = 3 WHERE id = 3", conn=w, match=refused)
+    w.rollback()
+    env.check("the repaired view guards the unique column", views=["v_u1"])
+    # The supported path: the same DDL through apply_schema_ddl() leaves the view exact and guarded.
+    env.manager.apply_schema_ddl("CREATE UNIQUE INDEX uw2 ON u2(w)")
+    env.commit()
+    assert env.manager.check_schema_drift()["v_u2"] == "ok"
+    env.commit()
+    ctx.fails("UPDATE OR REPLACE u2 SET w = 2 WHERE id = 1", conn=w, match=refused)
+    w.rollback()
+    env.check("apply_schema_ddl() of a unique index", views=["v_u2"])
+    w.close()
+
+
 @cell("sqlite_or_ignore", AREA_A, "INSERT OR IGNORE / UPDATE OR IGNORE (PK, UNIQUE and CHECK conflicts)",
       "twin", sqlite=EXACT)
 def _sqlite_or_ignore(ctx: Ctx) -> None:
