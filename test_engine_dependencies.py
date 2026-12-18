@@ -1276,6 +1276,79 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 s.commit()
                 s.assert_exact("apply_schema_ddl")
 
+    def has_column(self, s: Scenario, table: str, column: str) -> bool:
+        cur = s.conn.cursor()
+        cur.execute(
+            "SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = %s::regclass AND attname = %s AND NOT attisdropped",
+            (table, column),
+        )
+        found = int(cur.fetchone()[0]) == 1
+        cur.close()
+        s.commit()
+        return found
+
+    def test_apply_schema_ddl_keeps_what_a_script_does_after_ending_its_transaction(self) -> None:
+        """A script that commits (or chains, or begins again) and goes on has done
+        that work: it is committed, not rolled back with the transaction the script
+        ended, and the rewrite before the COMMIT still marks the view."""
+        rewrite = "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10"
+        add = "ALTER TABLE m3_u ADD COLUMN z int"
+        setup = ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "CREATE TABLE m3_u (id INT)", "INSERT INTO m3_t VALUES (1, 10)"]
+        for name, tail, kept in (
+            ("COMMIT AND CHAIN", f"COMMIT AND CHAIN; {add}", True),
+            ("COMMIT, BEGIN", f"COMMIT; BEGIN; {add}", True),
+            ("COMMIT, statement outside a transaction", f"COMMIT; {add}", True),
+            ("open transaction with DDL at the end", f"COMMIT; BEGIN; {add}; CREATE INDEX m3_u_i ON m3_u (id)", True),
+            ("ROLLBACK after the COMMIT", f"COMMIT; BEGIN; {add}; ROLLBACK", False),
+        ):
+            with self.subTest(case=name):
+                s = self.scenario(setup, "SELECT id, v FROM m3_t")
+                s.register()
+                assert s.manager is not None
+                _run(s.conn, "DROP VIEW m3_live")
+                s.commit()
+                store = self.store_oid(s)
+                s.manager.apply_schema_ddl(f"{rewrite}; {tail}")
+                self.assertEqual(self.has_column(s, "m3_u", "z"), kept)
+                self.assertNotEqual(self.store_oid(s), store, "the view was not rebuilt")
+                _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                s.commit()
+                s.assert_exact("apply_schema_ddl")
+                self.assertEqual(self.drift(s), "ok")
+
+    def test_apply_schema_ddl_marks_what_a_script_committed_before_it_failed(self) -> None:
+        setup = ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "INSERT INTO m3_t VALUES (1, 10)"]
+        for name, tail, committed in (
+            ("after its COMMIT", "COMMIT; SELECT 1/0", True),
+            ("after its COMMIT AND CHAIN", "COMMIT AND CHAIN; SELECT 1/0", True),
+            ("before any COMMIT: rolled back, nothing to mark", "SELECT 1/0", False),
+        ):
+            with self.subTest(case=name):
+                s = self.scenario(setup, "SELECT id, v FROM m3_t")
+                s.register()
+                assert s.manager is not None
+                _run(s.conn, "DROP VIEW m3_live")
+                s.commit()
+                store = self.store_oid(s)
+                with self.assertRaises(Exception) as caught:
+                    s.manager.apply_schema_ddl(f"ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; {tail}")
+                self.assertIn("division by zero", str(caught.exception))
+                try:
+                    s.conn.rollback()
+                except Exception:  # pragma: no cover - the connection is usable after the error
+                    pass
+                _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                s.commit()
+                if committed:
+                    self.assertNotEqual(self.drift(s), "ok", "the committed rewrite left no mark")
+                    s.manager.repair_view("m3_mv")
+                    s.commit()
+                    self.assertNotEqual(self.store_oid(s), store, "the view was not rebuilt")
+                else:
+                    self.assertEqual(self.drift(s), "ok")
+                    self.assertEqual(self.store_oid(s), store)
+                s.assert_exact("after the failed script")
+
     def test_apply_schema_ddl_leaves_views_alone_unless_a_relation_they_read_changed(self) -> None:
         """Nothing is marked, and nothing rebuilt, for a script that leaves the
         relfilenode and the column slots of every table the view reads as they
