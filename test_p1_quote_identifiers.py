@@ -476,22 +476,54 @@ class TestPostgresIdentifierCase(unittest.TestCase):
         self.assertEqual(parse_view_index_spec("Tot, Other WHERE Tot > 1 AND X = 'Y'", dialect=pg).where_clause, "tot > 1 AND x = 'Y'")
         self.assertEqual(parse_view_index_spec("Tot", dialect=Dialect.SQLITE).columns, ("Tot",))
 
-    def test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them(self) -> None:
-        schema = (
-            'CREATE TABLE tw (id INTEGER PRIMARY KEY, "G" INTEGER, g INTEGER);'
-            'CREATE TABLE ok (id INTEGER PRIMARY KEY, "G" INTEGER, h INTEGER);'
-            "CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER);"
-        )
-        for select in ('SELECT id, "G" AS a, g AS b FROM tw', "SELECT x.g FROM tw AS x", "SELECT * FROM tw", "SELECT id, COUNT(*) FROM tw WHERE \"G\" > 0 GROUP BY id"):
+    SCHEMA = (
+        'CREATE TABLE tw (id INTEGER PRIMARY KEY, "G" INTEGER, g INTEGER, v INTEGER, s TEXT);'
+        'CREATE TABLE ok (id INTEGER PRIMARY KEY, "G" INTEGER, h INTEGER);'
+        "CREATE TABLE other (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);"
+    )
+    # A twin column is read by name or through * / alias.*; the table's own reads only.
+    READS_A_TWIN = (
+        'SELECT id, "G" AS a, g AS b FROM tw',
+        "SELECT x.g FROM tw AS x",
+        "SELECT * FROM tw",
+        "SELECT x.* FROM tw AS x",
+        "SELECT tw.* FROM tw JOIN other o ON o.id = tw.id",
+        'SELECT id, COUNT(*) FROM tw WHERE "G" > 0 GROUP BY id',
+        "SELECT o.id, x.g FROM tw AS x JOIN other o ON o.id = x.id",
+        "SELECT d.k FROM (SELECT g AS k FROM tw) d",
+        'SELECT id FROM tw WHERE EXISTS (SELECT 1 FROM other o WHERE o.v = tw."G")',
+    )
+    READS_NO_TWIN = (
+        'SELECT id, "G" FROM ok',
+        "SELECT id, v FROM other",
+        "SELECT id FROM tw",
+        # COUNT(*) reads no column.
+        "SELECT s, SUM(v) AS sv, COUNT(*) AS n FROM tw GROUP BY s",
+        "SELECT COUNT(*) AS n FROM tw",
+        # A same-named column of another table is not the twin's.
+        "SELECT tw.id, o.g AS og FROM tw JOIN other o ON o.id = tw.id",
+        "SELECT o.g AS og, SUM(tw.v) AS sv FROM tw JOIN other o ON o.id = tw.id GROUP BY o.g",
+        "SELECT o.* FROM tw JOIN other o ON o.id = tw.id",
+        "SELECT d.g FROM (SELECT g FROM other) d JOIN tw ON tw.id = d.g",
+        "SELECT g FROM other WHERE id IN (SELECT id FROM tw)",
+    )
+
+    def _register(self, select: str) -> None:
+        generate_materialized_view(self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
+
+    def test_a_view_reading_a_twin_column_is_refused_with_a_remedy(self) -> None:
+        for select in self.READS_A_TWIN:
             with self.subTest(select=select):
                 with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
-                    generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
+                    self._register(select)
                 self.assertIn("differ only in case", str(ctx.exception))
                 self.assertIn("RENAME COLUMN", str(ctx.exception))
-        for select in ('SELECT id, "G" FROM ok', "SELECT id, v FROM other", "SELECT id FROM tw"):
+
+    def test_a_view_reading_no_twin_column_is_not_refused(self) -> None:
+        for select in self.READS_NO_TWIN:
             with self.subTest(select=select):
                 try:
-                    generate_materialized_view(schema, f"CREATE VIEW mv AS {select};", dialect=Dialect.POSTGRES)
+                    self._register(select)
                 except UnsupportedMaterializedViewError as exc:
                     self.fail(f"{select}: {exc}")
 

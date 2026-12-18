@@ -5798,6 +5798,34 @@ class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
         "DELETE FROM t WHERE id = 1",
     )
 
+    def test_views_not_reading_a_twin_column_stay_exact_under_dml_on_it(self) -> None:
+        ddls = (
+            'CREATE TABLE tab (id INT PRIMARY KEY, "G" INT, g INT, v INT, s TEXT)',
+            "CREATE TABLE o (id INT PRIMARY KEY, g INT)",
+            "INSERT INTO tab VALUES (1, 1, 2, 10, 'a'), (2, 1, 3, 20, 'a'), (3, 2, 2, 30, 'b')",
+            "INSERT INTO o VALUES (1, 5), (2, 5), (3, 6)",
+        )
+        dml = (
+            'UPDATE tab SET "G" = "G" + 10, g = g + 1',
+            "INSERT INTO tab VALUES (4, 7, 7, 40, 'b'), (5, 7, 7, NULL, NULL)",
+            "INSERT INTO o VALUES (4, 6), (5, 7)",
+            "UPDATE tab SET v = v + 1 WHERE id IN (1, 4)",
+            "UPDATE o SET g = g + 1",
+            "DELETE FROM tab WHERE id = 2",
+            'UPDATE tab SET s = \'z\', "G" = 0 WHERE id = 3',
+        )
+        for select in (
+            "SELECT s, SUM(v) AS sv, COUNT(*) AS n FROM tab GROUP BY s",
+            "SELECT tab.id, o.g AS og FROM tab JOIN o ON o.id = tab.id",
+            "SELECT o.g AS og, SUM(tab.v) AS sv FROM tab JOIN o ON o.id = tab.id GROUP BY o.g",
+            "SELECT d.g FROM (SELECT g FROM o) d JOIN tab ON tab.id = d.g",
+            "SELECT COUNT(*) AS n FROM tab",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, "UPDATE tab SET v = v + 1")
+
     # -- mixed-case names x every maintenance strategy ------------------------
     NAMINGS = SWEEP_NAMINGS
     SWEEP_VIEWS = SWEEP_PG_VIEWS
