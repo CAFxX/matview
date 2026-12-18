@@ -55,6 +55,8 @@ from .sql_type_text import parse_type_text, strip_type_collation
 UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE = "UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE"
 DISTINCT_AGGREGATE_GROUP_RECOMPUTE = "DISTINCT_AGGREGATE_GROUP_RECOMPUTE"
 QUOTIENT_AGGREGATE_GROUP_RECOMPUTE = "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"
+QUOTIENT_AGGREGATE_FULL_REFRESH = "QUOTIENT_AGGREGATE_FULL_REFRESH"
+UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH = "UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH"
 UNRECOGNIZED_AGGREGATE_FULL_REFRESH = "UNRECOGNIZED_AGGREGATE_FULL_REFRESH"
 ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH = "ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH"
 OPAQUE_AGGREGATE_FULL_REFRESH = "OPAQUE_AGGREGATE_FULL_REFRESH"
@@ -110,6 +112,8 @@ FULL_REFRESH_COST = (
 # array / JSON aggregates (separate from the floating-point policy's
 # FLOAT_REASSOCIATION_ALLOWED).
 AGGREGATE_ORDER_OPT_IN = "AGGREGATE_ORDER_NOT_REPRODUCIBLE"
+# Per-code opt-in that keeps the per-group locking recompute on a table with no index on the group columns.
+UNINDEXED_GROUP_RECOMPUTE_OPT_IN = "MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX"
 ORDER_SENSITIVE_RELAXED_GROUP_RECOMPUTE = "ORDER_SENSITIVE_RELAXED_GROUP_RECOMPUTE"
 
 # sqlglot models these window functions as AggFunc subclasses; they are not
@@ -693,8 +697,14 @@ class ExactAggregateRoutingMixin(MixinHost):
                 "incremental maintenance.",
                 unpinned,
             )
+        unindexed = self._mysql_unindexed_group_recompute_fallback()
+        if unindexed is not None:
+            return unindexed
         if self.view.has_cte or self.view.has_compound_set_op:
             return None  # these shapes are full-refresh already
+        quotient = self._quotient_aggregate_full_refresh_fallback()
+        if quotient is not None:
+            return quotient
         unordered = self._unordered_order_sensitive_aggregates()
         if unordered:
             if self.view.has_window_func and not self.view.group_by_cols:
@@ -746,6 +756,47 @@ class ExactAggregateRoutingMixin(MixinHost):
                 tuple(it.raw_expr for it in opaque),
             )
         return None
+
+    def _mysql_unindexed_group_recompute_fallback(self) -> Optional[ExactRoutingFallback]:
+        """MySQL/MariaDB: the full refresh of the original query for a view whose aggregates are recomputed per
+        group by a locking read (a quotient, an AVG whose scale a fold cannot keep) when no index of the base
+        table leads with the GROUP BY columns: the recompute would share-lock the whole table on every write and
+        concurrent writers of different groups would deadlock. The refresh is exact by construction; creating the
+        index (or accepting ``MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX``) keeps the group-scoped recompute.
+        Floating-point aggregates are not decided here: they stay under the float policy and its opt-ins."""
+        if self.dialect != Dialect.MYSQL or UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations):
+            return None
+        if not self._can_use_single_table_algebraic() or self._order_sensitive_float_items():
+            return None
+        found = self._mysql_unindexed_group_recompute()
+        if found is None:
+            return None
+        items, grp_exprs, group_cols = found
+        calls = tuple(it.raw_expr for it in items)
+        table = self.primary_schema.name if self.primary_schema is not None else "the base table"
+        if group_cols:
+            remedy = (
+                f"create an index whose leading columns are {', '.join(group_cols)} (CREATE INDEX "
+                f"ix_{table}_{'_'.join(group_cols)} ON {table} ({', '.join(group_cols)})) to keep the "
+                f"group-scoped recompute; accept_limitations=['{UNINDEXED_GROUP_RECOMPUTE_OPT_IN}'] keeps it "
+                "without the index (concurrent writers of different groups then deadlock)."
+            )
+        else:
+            remedy = (
+                f"group by plain columns of {table} and create an index whose leading columns are those columns "
+                "to keep the group-scoped recompute."
+            )
+        return ExactRoutingFallback(
+            UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH,
+            Strategy.FULL_REFRESH,
+            "aggregate(s) " + ", ".join(calls) + " are recomputed per group by a locking read of the group's rows, "
+            f"and no index of {table} has the GROUP BY column(s) ({', '.join(grp_exprs)}) first: InnoDB would "
+            "share-lock the whole table on every write and concurrent writers of different groups would deadlock "
+            "(error 1213), so only re-running the original query is both exact and safe.",
+            FULL_REFRESH_COST,
+            remedy,
+            calls,
+        )
 
     def _unclassified_functions(self) -> List[Tuple[str, str]]:
         """(name, why) of function calls nobody classified as aggregate or
@@ -929,14 +980,11 @@ class ExactAggregateRoutingMixin(MixinHost):
         )
 
     def _quotient_aggregate_group_fallback(self) -> Optional[ExactRoutingFallback]:
-        """MySQL/MariaDB: announcement for the aggregates of a quotient (``SUM(v / 3)``), which stay out of the
-        algebraic delta: the engine keeps digits of a quotient that a stored, rounded term does not, so the
-        group's aggregate is recomputed from the base rows by the engine itself after the group row is locked."""
-        if self.dialect != Dialect.MYSQL:
-            return None
-        calls = [
-            it.raw_expr for it in self._pgmy_native_recompute_items() if self._aggregates_a_quotient(it)
-        ]
+        """MySQL/MariaDB: announcement for the aggregates of a quotient (``SUM(v / 3)``) of a single-table view,
+        which stay out of the algebraic delta: the engine keeps digits of a quotient that a stored, rounded term
+        does not, so the group's aggregate is recomputed from the base rows by the engine itself after the group
+        row is locked (the view's other aggregates stay algebraic)."""
+        calls = [it.raw_expr for it in self._quotient_aggregate_items()]
         if not calls:
             return None
         return ExactRoutingFallback(
@@ -950,6 +998,34 @@ class ExactAggregateRoutingMixin(MixinHost):
             "create the indexes listed in recommended_base_indexes to keep the recompute O(rows in the group), "
             "or, where it is what is meant, divide the aggregate instead of aggregating the quotient "
             "(SUM(v) / 3 rather than SUM(v / 3)), which stays algebraic.",
+            tuple(calls),
+        )
+
+    def _quotient_aggregate_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
+        """MySQL/MariaDB: the full refresh for a view that aggregates a quotient in a shape the single-table group
+        recompute does not serve (a join, a self-join, a LEFT JOIN, a group key that is not a function of the
+        group, a global aggregate over several tables). Whether the engine keeps the digits of a quotient beyond
+        its scale inside an aggregate depends on how the query is evaluated (a streamed aggregate keeps them, a
+        temporary table or a window rounds each quotient first: 8.4, 11.8), so neither the rounded terms of a
+        join delta nor the plan of a per-group recompute that restricts the query to the changed groups (a
+        semijoin over the group keys) reproduces a read of the live view; only the original query does."""
+        if self.dialect != Dialect.MYSQL or self._can_use_single_table_algebraic():
+            return None
+        calls = [it.raw_expr for it in self._quotient_aggregate_items()]
+        if not calls:
+            return None
+        return ExactRoutingFallback(
+            QUOTIENT_AGGREGATE_FULL_REFRESH,
+            Strategy.FULL_REFRESH,
+            "aggregate(s) " + ", ".join(calls) + " read a quotient: the engine keeps the digits of a quotient "
+            "beyond its scale inside an aggregate only when it streams the rows (MySQL 8.4, MariaDB 11.8; a "
+            "temporary table rounds each quotient), so neither the rounded terms of a delta nor the plan of a "
+            "recompute restricted to the changed groups reproduces a read of the live view in this shape; only "
+            "re-running the original query does.",
+            FULL_REFRESH_COST,
+            "divide the aggregate instead of aggregating the quotient (SUM(v) / 3 rather than SUM(v / 3)), "
+            "which stays algebraic; a single-table view with an index on its GROUP BY columns keeps the "
+            "group-scoped recompute.",
             tuple(calls),
         )
 

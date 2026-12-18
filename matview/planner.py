@@ -2336,28 +2336,27 @@ class PlannerMixin(MixinHost):
             message=msg, details={"dialect": self.dialect.value, "cost": cost, "accepted": code},
         )]
 
-    def _mysql_group_index_limitations(
-        self, strategy: MaintenanceStrategy, alg_mode: str
-    ) -> List[TransparencyLimitation]:
-        """MySQL/MariaDB: the race-free recompute of order-sensitive aggregates
-        is a locking read of the group's base rows. Without an index whose
-        leading columns are the group-key columns InnoDB scans and share-locks
-        the whole table under REPEATABLE READ, and concurrent writers of
-        different groups deadlock constantly (measured, MySQL 9.7 / MariaDB
-        10.11, 4 writers on 6 groups: 135 / 28 of 600 single-statement
-        transactions rolled back with 1213, vs 1 / 0 with the index). Refuse
-        such views until the index exists."""
-        if self.dialect != Dialect.MYSQL or strategy != MaintenanceStrategy.ALGEBRAIC_DELTA or alg_mode != "single":
-            return []
+    def _mysql_unindexed_group_recompute(self) -> Optional[Tuple[List[SelectItem], List[str], List[str]]]:
+        """MySQL/MariaDB: the race-free recompute of the aggregates that are not folded is a locking read of the
+        group's base rows. Without an index whose leading columns are the group-key columns InnoDB scans and
+        share-locks the whole table under REPEATABLE READ, and concurrent writers of different groups deadlock
+        constantly (measured, MySQL 9.7 / MariaDB 10.11, 4 writers on 6 groups: 135 / 28 of 600 single-statement
+        transactions rolled back with 1213, vs 1 / 0 with the index).
+
+        ``(the recomputed items, the GROUP BY expressions, the plain group columns)`` of a view whose triggers
+        would run such a recompute without such an index, else None. The plain columns are empty when a GROUP BY
+        expression is not a plain column of the table (no index can lead with it)."""
+        if self.dialect != Dialect.MYSQL:
+            return None
         grp_exprs = list(self._effective_group_by_exprs)
         if not grp_exprs:
-            return []
+            return None
         try:
             items = self._pgmy_native_recompute_items()
         except Exception:
             items = []
         if not items:
-            return []
+            return None
         schema = self.primary_schema
         group_cols: List[str] = []
         for g in grp_exprs:
@@ -2365,17 +2364,28 @@ class PlannerMixin(MixinHost):
                 group_cols = []
                 break
             group_cols.append(self._col_def(g).name.lower())
-        covered = False
         if schema is not None and group_cols:
             want = set(group_cols)
             candidates = [list(schema.effective_pk_columns())] + [list(idx.columns) for idx in schema.indexes if not idx.where_clause]
             for cols in candidates:
                 lead = [_strip_outer_ident_quotes(str(c)).lower() for c in cols[: len(want)]]
                 if len(lead) == len(want) and set(lead) == want:
-                    covered = True
-                    break
-        if covered:
+                    return None
+        return items, grp_exprs, group_cols
+
+    def _mysql_group_index_limitations(
+        self, strategy: MaintenanceStrategy, alg_mode: str
+    ) -> List[TransparencyLimitation]:
+        """MySQL/MariaDB: the unindexed per-group locking recompute (see ``_mysql_unindexed_group_recompute``) is
+        the opt-in ``MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX``. Without it the view takes the announced full
+        refresh instead (``_mysql_group_index_full_refresh_fallback``), so this limitation is reported only for
+        a view that keeps the recompute, which is when its writers accepted the deadlocks."""
+        if strategy != MaintenanceStrategy.ALGEBRAIC_DELTA or alg_mode != "single":
             return []
+        found = self._mysql_unindexed_group_recompute()
+        if found is None:
+            return []
+        items, grp_exprs, _ = found
         listed = ", ".join(it.raw_expr for it in items)
         return [
             TransparencyLimitation(
