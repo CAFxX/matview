@@ -1052,6 +1052,7 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         "DROP TABLE IF EXISTS m3_u CASCADE",
         "DROP TABLE IF EXISTS public.m3_gt CASCADE",
         "DROP TABLE IF EXISTS m3_p CASCADE",
+        "DROP TABLE IF EXISTS m3_new CASCADE",
         'DROP TABLE IF EXISTS comment, type, "Mixed Name", m3s.m3_q CASCADE',
     ]
     TEARDOWN = [
