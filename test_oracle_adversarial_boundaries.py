@@ -710,6 +710,13 @@ class OptedInColumnExclusionTests(unittest.TestCase):
     value-compared, but only when both values are floats: NULL-ness, exact
     (integer/Decimal) values and every other column stay exact."""
 
+    def test_not_compared_columns_stay_not_compared_under_the_emulated_bridge(self) -> None:
+        for bridges in (frozenset(), {"numeric"}):
+            with self.subTest(bridges=bridges):
+                self.assertTrue(_rows_equal([(1.5,)], [(2.0,)], not_compared={0}, bridges=bridges))
+                self.assertFalse(_rows_equal([(1.5,)], [(float("inf"),)], not_compared={0}, bridges=bridges))
+                self.assertFalse(_rows_equal([(1,)], [(2,)], not_compared={0}, bridges=bridges))
+
     def test_value_not_compared_policy(self) -> None:
         self.assertTrue(_values_equal(1.5, 2.0, VALUE_NOT_COMPARED))
         self.assertTrue(_values_equal(None, None, VALUE_NOT_COMPARED))
@@ -1299,7 +1306,7 @@ class SqliteResultAffinityTests(unittest.TestCase):
     """The DB-API cursor of SQLite reports no result type, so the oracle compares what SQLite does
     expose: the affinity of each result column (it decides how ``WHERE col = '1'`` converts operands).
     The helper is tested here; the divergences it finds in the product are the strict xfails below
-    (TODO: SQLite result column affinity), so the corpus stays green and nothing is allow-listed."""
+    (TODO.md: P1 SQLite column affinity), so the corpus stays green and nothing is allow-listed."""
 
     def test_affinity_follows_the_documented_declared_type_rules(self) -> None:
         for declared, affinity in (

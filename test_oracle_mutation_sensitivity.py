@@ -158,6 +158,10 @@ MUTANTS = (
      "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
     ("type_class_check_disabled", _mutant_type_class_check_disabled,
      "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
+    # The former value-representation comparator (type and Decimal scale of each value) is part of
+    # _rows_equal now; skipping it is the same mutation.
+    ("skip_value_representation", _mutant_type_class_check_disabled,
+     "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
 )
 
 
