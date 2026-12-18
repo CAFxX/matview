@@ -4689,6 +4689,55 @@ MUTANTS = (
         replacement='"ROLLBACK", "RELEASE"})',
         target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_transaction_control_statements_are_found_by_their_first_keywords",
     ),
+    Mutant(
+        name="pg-evidence-fixed-search-path-not-set",
+        source_path="matview/binding/_pg_evidence.py",
+        original="    cur.execute(\"SELECT pg_catalog.set_config('search_path', %s, false)\", (_FIXED_SEARCH_PATH,))\n",
+        replacement="",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back",
+    ),
+    Mutant(
+        name="pg-evidence-search-path-not-restored",
+        source_path="matview/binding/_pg_evidence.py",
+        original="    cur.execute(\"SELECT pg_catalog.set_config('search_path', %s, false)\", (caller_path,))\n    return lines",
+        replacement="    return lines",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back",
+    ),
+    Mutant(
+        name="pg-evidence-search-path-not-restored-on-error",
+        source_path="matview/binding/_pg_evidence.py",
+        original="        try:\n            cur.execute(\"SELECT pg_catalog.set_config('search_path', %s, false)\", (caller_path,))\n        except Exception:",
+        replacement="        try:\n            pass\n        except Exception:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_puts_the_path_back_and_propagates",
+    ),
+    Mutant(
+        name="pg-evidence-dependent-types-not-seeded",
+        source_path="matview/binding/_pg_evidence.py",
+        original="            seed.update(int(t) for t in dependent_types)\n",
+        replacement="            pass\n",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_types_a_function_depends_on_seed_the_enum_lookup",
+    ),
+    Mutant(
+        name="pg-evidence-enum-lookup-without-subject",
+        source_path="matview/binding/_pg_evidence.py",
+        original="    if tables or seed:",
+        replacement="    if True:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_nothing_is_asked_that_has_no_subject",
+    ),
+    Mutant(
+        name="pg-evidence-expression-line-for-every-column",
+        source_path="matview/binding/_pg_evidence.py",
+        original="            if expression is not None:",
+        replacement="            if True:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_every_column_has_a_position_line_and_only_stored_generated_ones_an_expression",
+    ),
+    Mutant(
+        name="pg-evidence-position-line-dropped",
+        source_path="matview/binding/_pg_evidence.py",
+        original="            lines.append(f\"column:{schema}.{rel}.{column}:{position}\")\n",
+        replacement="            pass\n",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_every_column_has_a_position_line_and_only_stored_generated_ones_an_expression",
+    ),
 )
 
 

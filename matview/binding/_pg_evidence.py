@@ -8,7 +8,7 @@ stale and ``check_schema_drift`` says ``ok``):
 
 * ``ALTER TYPE .. RENAME VALUE`` of an enum the tables' columns use (directly
   or inside a domain, array, range, multirange or composite), or that a
-  followed function takes, returns or (``BEGIN ATOMIC`` body) uses: the stored
+  followed function depends on (takes, returns, uses in a ``BEGIN ATOMIC`` body): the stored
   text of existing values changes without a row change.
 * a redefined user function the view calls (``CREATE OR REPLACE FUNCTION``,
   ``ALTER FUNCTION .. VOLATILITY``/``SET``): a function declared IMMUTABLE is
@@ -78,8 +78,6 @@ SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid
        ag.aggtransfn::text, ag.aggfinalfn::text, ag.aggcombinefn::text, ag.aggserialfn::text,
        ag.aggdeserialfn::text, ag.aggmtransfn::text, ag.aggminvtransfn::text, ag.aggmfinalfn::text,
        ag.aggsortop::pg_catalog.regoperator::text,
-       p.prorettype::pg_catalog.oid,
-       COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[]),
        ARRAY(SELECT d.refobjid FROM pg_catalog.pg_depend d
              WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid
                AND d.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass)
@@ -93,7 +91,8 @@ ORDER BY n.nspname, p.proname, 3
 """
 
 # Enum types reachable from the columns of the tables given and from the
-# ``seed`` types (arguments and results of the followed functions): through
+# ``seed`` types (the user types each followed function depends on: its
+# arguments, result, defaults and bound body, as ``pg_depend`` records them): through
 # domains, arrays, ranges, multiranges and composite members. ``rngmultitypid``
 # exists from PostgreSQL 14 and is read through ``to_jsonb`` so that the text
 # parses on older servers, where no multirange type exists.
@@ -204,10 +203,9 @@ def _evidence_lines(
     seed: Set[int] = set()
     if functions:
         cur.execute(_FUNCTIONS_SQL, ([s for s, _ in functions], [n for _, n in functions]))
-        for *definition, result_type, argument_types, dependent_types in cur.fetchall():
+        for *definition, dependent_types in cur.fetchall():
             lines.append("fn:" + repr(tuple(definition)))
-            seed.add(int(result_type))
-            seed.update(int(t) for t in (*(argument_types or ()), *dependent_types))
+            seed.update(int(t) for t in dependent_types)
     if tables or seed:
         cur.execute(_ENUM_LABELS_SQL, (schemas, names, sorted(seed)))
         for schema, typ, labels in cur.fetchall():

@@ -960,6 +960,106 @@ class PostgresDriftOfflineTests(unittest.TestCase):
         self.assertEqual(control(["SELECT 1", "CREATE TABLE a (b int)", "COMMIT", "ROLLBACK"]), "COMMIT")
 
 
+class _EvidenceCursor:
+    """A cursor answering the evidence queries with canned rows and recording
+    every statement: the module's contract with the server, not the server."""
+
+    def __init__(self, functions: Sequence[Tuple[Any, ...]] = (), enums: Sequence[Tuple[Any, ...]] = (),
+                 columns: Sequence[Tuple[Any, ...]] = (), fail_on: str = "") -> None:
+        self.executed: List[Tuple[str, Any]] = []
+        self._canned = {"current_setting": [("public, other",)], "set_config": [("",)], "pg_proc p": list(functions),
+                        "pg_enum e": list(enums), "pg_attrdef": list(columns)}
+        self._rows: List[Tuple[Any, ...]] = []
+        self._fail_on = fail_on
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        self.executed.append((sql, params))
+        if self._fail_on and self._fail_on in sql:
+            raise RuntimeError("query failed")
+        self._rows = next(rows for key, rows in self._canned.items() if key in sql)
+
+    def fetchone(self) -> Tuple[Any, ...]:
+        return self._rows[0]
+
+    def fetchall(self) -> List[Tuple[Any, ...]]:
+        return self._rows
+
+    def path_settings(self) -> List[str]:
+        return [params[0] for sql, params in self.executed if "set_config" in sql]
+
+    def evidence_queries(self) -> List[Tuple[str, Any]]:
+        return [(sql, params) for sql, params in self.executed if "current_setting" not in sql and "set_config" not in sql]
+
+
+class PostgresEvidenceContractTests(unittest.TestCase):
+    """What ``binding._pg_evidence.result_evidence`` asks of the server and
+    makes of the answers (the answers themselves are checked on a server by
+    ``PostgresDriftEvidenceTests``)."""
+
+    FUNCTION_ROW = ("public", "f", "integer", "integer", "f", "i", "u", False, False, False, False, "sql", None, "DEF", *([None] * 19), [901, 902])
+
+    def evidence(self, cursor: _EvidenceCursor, tables: Sequence[Tuple[str, str]] = (("public", "t"),),
+                 functions: Sequence[Tuple[str, str]] = (("public", "f"),)) -> Tuple[str, ...]:
+        from matview.binding import _pg_evidence
+
+        return _pg_evidence.result_evidence(cursor, tables, functions)
+
+    def test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back(self) -> None:
+        cursor = _EvidenceCursor(functions=[self.FUNCTION_ROW], columns=[("public", "t", "id", 1, None)])
+        self.evidence(cursor)
+        self.assertEqual(cursor.path_settings(), ["pg_catalog, pg_temp", "public, other"])
+        first_query = next(i for i, (sql, _) in enumerate(cursor.executed) if "pg_proc p" in sql)
+        last_query = max(i for i, (sql, _) in enumerate(cursor.executed) if "current_setting" not in sql and "set_config" not in sql)
+        fixed = next(i for i, (sql, params) in enumerate(cursor.executed) if params == ("pg_catalog, pg_temp",))
+        restored = next(i for i, (sql, params) in enumerate(cursor.executed) if params == ("public, other",))
+        self.assertLess(fixed, first_query)
+        self.assertGreater(restored, last_query)
+
+    def test_a_failing_query_puts_the_path_back_and_propagates(self) -> None:
+        cursor = _EvidenceCursor(fail_on="pg_enum e")
+        with self.assertRaisesRegex(RuntimeError, "query failed"):
+            self.evidence(cursor, functions=())
+        self.assertEqual(cursor.path_settings(), ["pg_catalog, pg_temp", "public, other"])
+        # An aborted transaction cannot run the restoring statement: the original error is the one raised.
+        cursor = _EvidenceCursor(fail_on="pg_enum e")
+        original_execute = cursor.execute
+
+        def execute(sql: str, params: Any = None) -> None:
+            if params == ("public, other",):
+                raise ValueError("current transaction is aborted")
+            original_execute(sql, params)
+
+        cursor.execute = execute  # type: ignore[method-assign]
+        with self.assertRaisesRegex(RuntimeError, "query failed"):
+            self.evidence(cursor, functions=())
+
+    def test_the_types_a_function_depends_on_seed_the_enum_lookup(self) -> None:
+        cursor = _EvidenceCursor(functions=[self.FUNCTION_ROW], enums=[("public", "mood", ["a", "b"])])
+        lines = self.evidence(cursor, tables=())
+        enum_query = [(sql, params) for sql, params in cursor.evidence_queries() if "pg_enum e" in sql]
+        self.assertEqual(len(enum_query), 1)
+        self.assertEqual(enum_query[0][1], ([], [], [901, 902]))
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("fn:("))
+        self.assertNotIn("901", lines[0])  # the dependent types are not part of the line
+        self.assertEqual(lines[1], "enum:public.mood:['a', 'b']")
+
+    def test_nothing_is_asked_that_has_no_subject(self) -> None:
+        cursor = _EvidenceCursor()
+        self.assertEqual(self.evidence(cursor, tables=(), functions=()), ())
+        self.assertEqual(cursor.evidence_queries(), [])
+        cursor = _EvidenceCursor(functions=[self.FUNCTION_ROW[:-1] + ([],)])
+        self.evidence(cursor, tables=())  # a function with no user type to follow: no enum lookup
+        self.assertFalse([1 for sql, _ in cursor.evidence_queries() if "pg_enum e" in sql])
+
+    def test_every_column_has_a_position_line_and_only_stored_generated_ones_an_expression(self) -> None:
+        cursor = _EvidenceCursor(columns=[("public", "t", "id", 1, None), ("public", "t", "g", 3, "(v * 2)")])
+        self.assertEqual(
+            self.evidence(cursor, functions=()),
+            ("column:public.t.id:1", "column:public.t.g:3", "generated:public.t.g:(v * 2)"),
+        )
+
+
 @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
 class PostgresDriftEvidenceTests(unittest.TestCase):
     """Changes that alter what the live view returns while no trigger fires
@@ -1007,6 +1107,15 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         cur.close()
         s.commit()
         return version
+
+    def store_oid(self, s: Scenario) -> int:
+        """The oid of the view's backing table: a rebuild creates a new one."""
+        cur = s.conn.cursor()
+        cur.execute("SELECT pg_catalog.to_regclass(%s)::pg_catalog.oid::int", (s.plan.backing_table_name,))
+        oid = int(cur.fetchone()[0])
+        cur.close()
+        s.commit()
+        return oid
 
     def change(self, s: Scenario, ddl: str) -> None:
         """Run ``ddl`` outside the manager. The live twin depends on the
@@ -1063,7 +1172,9 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 assert s.manager is not None
                 _run(s.conn, "DROP VIEW m3_live")  # it depends on the column the DDL alters
                 s.commit()
+                store = self.store_oid(s)
                 s.manager.apply_schema_ddl(ddl)
+                self.assertNotEqual(self.store_oid(s), store, "the view was not rebuilt")
                 _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
                 s.commit()
                 self.assertNotEqual(before, _rows(s.conn, "SELECT * FROM m3_live"), f"{ddl!r} left the live view as it was")
@@ -1089,9 +1200,9 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 assert s.manager is not None
                 _run(s.conn, "DROP VIEW m3_live")  # it depends on the column the DDL alters
                 s.commit()
-                with mock.patch.object(s.manager, "repair_view", wraps=s.manager.repair_view) as repair:
-                    s.manager.apply_schema_ddl(ddl)
-                repair.assert_not_called()
+                store = self.store_oid(s)
+                s.manager.apply_schema_ddl(ddl)
+                self.assertEqual(self.store_oid(s), store, "the view was rebuilt")
                 _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
                 s.commit()
                 self.assertEqual(self.drift(s), "ok")
@@ -1419,9 +1530,11 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         s.write("INSERT INTO m3_t VALUES (5, 50, 7)", "UPDATE m3_t SET v = v + 1")
 
     def test_an_enum_only_a_followed_function_uses_is_drift(self) -> None:
-        """The enum is neither a column of the table nor named by the view:
-        the function returns one of its labels, with no label written in its
-        body that a rename would change."""
+        """The enum is neither a column of the table nor written in the
+        function's source text: it is the function's result type, which the
+        server records as a dependency of the function (as it does for the
+        types of its arguments, which a view can only feed from sources that
+        are followed already)."""
         s = self.scenario(
             [
                 "CREATE TYPE m3_mood AS ENUM ('sad', 'happy')",
