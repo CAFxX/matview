@@ -535,9 +535,11 @@ class Tier2Mixin(MixinHost):
         join_quals: Dict[str, int],
         unqual_col_to_join: Dict[str, int],
         schemas_by_idx: List[Optional[TableSchema]],
+        also_inline: Optional[Dict[int, str]] = None,
     ) -> Optional[str]:
         """Build the join graph with ``self.view.joins[target_idx]`` replaced by
-        ``inline_row_table`` and all ON clauses remapped to ``alias_by_idx``."""
+        ``inline_row_table`` and all ON clauses remapped to ``alias_by_idx``;
+        ``also_inline`` replaces further occurrences (of the same table) too."""
         is_two_table_full = (
             len(self.view.joins) == 2
             and "FULL" in self.view.joins[1].join_type.upper()
@@ -548,7 +550,7 @@ class Tier2Mixin(MixinHost):
             tbl_expr = (
                 inline_row_table
                 if idx == target_idx
-                else f"{raw_tables[idx]} AS {remapped_alias}"
+                else (also_inline or {}).get(idx, f"{raw_tables[idx]} AS {remapped_alias}")
             )
             if idx == 0:
                 join_parts.append(tbl_expr)
@@ -651,6 +653,7 @@ class Tier2Mixin(MixinHost):
         alias_by_idx = {idx: f"__mv_j_{idx}" for idx in range(len(self.view.joins))}
 
         occurrence_preds: List[str] = []
+        self_join_non_owners: List[int] = []
         for target_idx, _target_join in matching_joins:
             nullified_indices = self._tier2_nullified_join_indices(
                 target_idx, nullable_join_indices, join_quals, unqual_col_to_join, schemas_by_idx
@@ -701,8 +704,14 @@ class Tier2Mixin(MixinHost):
             # pre-cascade join pair, or when self-joins require correlating two
             # aliases against OLD/NEW simultaneously, fall back safely to full
             # refresh (all_owned keys do not join other tables and stay scoped).
-            if has_fk_cascade or len(matching_joins) > 1:
+            if has_fk_cascade:
                 return None
+            if len(matching_joins) > 1:
+                # A self-join: scoped below, SQLite inner joins only.
+                if self.dialect != Dialect.SQLITE or nullable_join_indices:
+                    return None
+                self_join_non_owners.append(target_idx)
+                continue
 
             if lhs_table_alias is None and self.dialect == Dialect.MYSQL and self.subdialect == EngineSubdialect.MARIADB:
                 # The EXISTS below would be correlated on raw base-table columns (`lhs_exprs`), which is only safe
@@ -759,9 +768,110 @@ class Tier2Mixin(MixinHost):
                 f"    )"
             )
 
+        if self_join_non_owners:
+            self_join_pred = self._self_join_group_scope_predicate(
+                ts_target,
+                self_join_non_owners,
+                group_mv_cols,
+                lhs_exprs,
+                record_prefix,
+                alias_by_idx,
+                (raw_tables, join_quals, unqual_col_to_join, schemas_by_idx),
+            )
+            if self_join_pred is None:
+                return None
+            occurrence_preds.append(self_join_pred)
+
         if len(occurrence_preds) == 1:
             return occurrence_preds[0]
         return "(" + " OR ".join(f"({p})" for p in occurrence_preds) + ")"
+
+    def _self_join_group_scope_predicate(
+        self,
+        ts_target: TableSchema,
+        non_owners: Sequence[int],
+        group_mv_cols: List[Tuple[str, str]],
+        lhs_exprs: Sequence[str],
+        record_prefix: str,
+        alias_by_idx: Dict[int, str],
+        graph: Tuple[Sequence[str], Dict[str, int], Dict[str, int], List[Optional[TableSchema]]],
+    ) -> Optional[str]:
+        """Groups holding a joined row that contains the changed row in an
+        occurrence of its table that does not own the group key (an inner
+        self-join; the occurrences that own it are compared directly).
+
+        ``NEW`` rows are read back from the table by the AFTER trigger, so one
+        occurrence at a time is replaced by the record. ``OLD`` rows are gone
+        from the table: a joined row of the old state may contain the old row in
+        several occurrences at once, so every non-empty subset of the occurrences
+        is replaced by the record (the others read the table, whose other rows
+        are those of the old state). A superset of groups is harmless: they are
+        recomputed from the current rows."""
+        raw_tables, join_quals, unqual_col_to_join, schemas_by_idx = graph
+        # Only a single group column has a key set the store's index can serve;
+        # a correlated EXISTS per store row would cost more than the refresh.
+        if len(group_mv_cols) != 1 or not self._tier2_on_collations_uniform(
+            join_quals, unqual_col_to_join, schemas_by_idx
+        ):
+            return None
+        # Positive allow-list: the key reads only columns resolved to a BINARY
+        # collation (a collation-folded key shows an arbitrary member's
+        # spelling, which the scoped recompute must not be the first to decide),
+        # and the OLD key set has one arm per subset of occurrences, so it is
+        # bounded (7 arms) rather than exponential.
+        try:
+            g_ast = parse_sql_ast(group_mv_cols[0][0], dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return None
+        g_cols = list(g_ast.find_all(sqlglot_exp.Column))
+        if not g_cols or g_ast.find(sqlglot_exp.Collate) is not None or len(non_owners) > 3:
+            return None
+        for g_col in g_cols:
+            resolved = self._tier2_resolve_col(g_col, join_quals, unqual_col_to_join, schemas_by_idx)
+            if resolved is None or (resolved[1].collation or "BINARY").upper() != "BINARY":
+                return None
+        subsets: List[Tuple[int, ...]] = [(idx,) for idx in non_owners]
+        if record_prefix == "OLD":
+            subsets = [
+                tuple(idx for bit, idx in enumerate(non_owners) if mask >> bit & 1)
+                for mask in range(1, 1 << len(non_owners))
+            ]
+        g_expr = group_mv_cols[0][0]
+        remapped_g = self._tier2_ast_remap_and_nullify(
+            g_expr, alias_by_idx, set(), join_quals, unqual_col_to_join, schemas_by_idx
+        )
+        if remapped_g is None:
+            return None
+        key_arms: List[str] = []
+        null_arms: List[str] = []
+        for subset in subsets:
+            inline = {
+                idx: self._trigger_row_derived_table(ts_target, record_prefix, alias_by_idx[idx]) for idx in subset
+            }
+            from_join_sql = self._tier2_build_inner_from_sql(
+                subset[0],
+                inline[subset[0]],
+                alias_by_idx,
+                raw_tables,
+                join_quals,
+                unqual_col_to_join,
+                schemas_by_idx,
+                also_inline=inline,
+            )
+            if from_join_sql is None:
+                return None
+            # COALESCE(.., NULL) strips the source column's affinity so the
+            # store's key index serves `key IN (SELECT ...)` (see
+            # `_tier2_sargable_single_key_preds`).
+            key_arms.append(
+                f"SELECT COALESCE(({remapped_g}), NULL) FROM {from_join_sql} WHERE ({remapped_g}) IS NOT NULL"
+            )
+            null_arms.append(f"EXISTS (SELECT 1 FROM {from_join_sql} WHERE ({remapped_g}) IS NULL)")
+        lhs_e = lhs_exprs[0]
+        return (
+            f"({lhs_e} IN (\n        " + "\n        UNION\n        ".join(key_arms) + "\n    )"
+            f" OR ({lhs_e} IS NULL AND (" + " OR ".join(null_arms) + ")))"
+        )
 
     def _tier2_on_collations_uniform(
         self,
