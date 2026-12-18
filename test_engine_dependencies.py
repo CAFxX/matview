@@ -336,6 +336,57 @@ class EngineDependencyTests(unittest.TestCase):
                         "DELETE FROM m3_a WHERE id = 2",
                     )
 
+    def test_a_parenthesized_join_is_maintained(self) -> None:
+        """P0 (TODO "parenthesized join FROM"): a group ``(t JOIN u ON ..)``
+        was read as a subquery and its tables got no trigger. The engine's
+        dependencies put the triggers on both; every write reaches the view,
+        also from inside a correlated subquery and under GROUP BY."""
+        shapes = {
+            "from": "SELECT x.id, y.qty FROM (m3_a x JOIN m3_b y ON x.id = y.a_id)",
+            "group": "SELECT x.g, COUNT(*) AS n, MAX(y.qty) AS q FROM (m3_a x JOIN m3_b y ON x.id = y.a_id) GROUP BY x.g",
+            "correlated": "SELECT a.id, (SELECT COUNT(*) FROM (m3_a x JOIN m3_b y ON x.id = y.a_id) WHERE x.g = a.g) AS n FROM m3_a a",
+        }
+        writes = (
+            "INSERT INTO m3_b VALUES (3, 1, 30)",
+            "UPDATE m3_b SET qty = qty + 1",
+            "UPDATE m3_a SET g = 2 WHERE id = 1",
+            "DELETE FROM m3_b WHERE id = 1",
+            "INSERT INTO m3_a VALUES (3, 2)",
+        )
+        for e in ENGINES:
+            for name, select in shapes.items():
+                with self.subTest(engine=e.label, shape=name):
+                    s = self.scenario(e, _AB, select, _AB_DROP)
+                    s.register()
+                    s.assert_exact("registration")
+                    self.assert_watched(s, "m3_a", "m3_b")
+                    s.write(*writes)
+
+    def test_a_with_member_only_sees_the_members_before_it(self) -> None:
+        """P0 (TODO "WITH list scoping"): ``WITH a AS (SELECT .. FROM m3_b),
+        m3_b AS (SELECT .. FROM a)`` reads the real m3_b in the first member
+        and the CTE in the second; the real table lost its trigger."""
+        for e in ENGINES:
+            if e.engine == "sqlite":
+                continue  # SQLite resolves the later member name inside the first as a cycle
+            with self.subTest(engine=e.label):
+                s = self.scenario(
+                    e,
+                    _AB,
+                    "WITH a1 AS (SELECT id, a_id, qty FROM m3_b), m3_b AS (SELECT id, a_id, qty + 1 AS qty FROM a1) "
+                    "SELECT t.id, j.qty FROM m3_a t JOIN m3_b j ON j.a_id = t.id",
+                    _AB_DROP,
+                )
+                s.register()
+                s.assert_exact("registration")
+                self.assert_watched(s, "m3_a", "m3_b")
+                s.write(
+                    "INSERT INTO m3_b VALUES (3, 1, 30)",
+                    "UPDATE m3_b SET qty = qty * 2",
+                    "DELETE FROM m3_b WHERE id = 1",
+                    "UPDATE m3_a SET g = 5",
+                )
+
     def test_derived_table_named_like_a_base_table(self) -> None:
         for e in ENGINES:
             with self.subTest(engine=e.label):
@@ -782,6 +833,39 @@ class PostgresDependencyTests(unittest.TestCase):
         s2.register()
         s2.assert_exact("registration")
         s2.write("INSERT INTO m3_c VALUES (3, 1)", "DELETE FROM m3_p WHERE id = 1")
+
+    def test_a_name_longer_than_63_characters_read_only_in_a_subquery(self) -> None:
+        """P0 (TODO "source table name longer than 63 characters"): the server
+        truncates the identifier, matview matched the written name, so a write
+        to the table (read only inside a subquery) was missed."""
+        written = "m3_" + "x" * 70
+        stored = written[:63]
+        self.assertEqual(len(stored), 63)
+        setup = [
+            "CREATE TABLE m3_a (id INT PRIMARY KEY, g INT)",
+            f"CREATE TABLE {written} (id INT PRIMARY KEY, g INT, qty INT)",
+            "INSERT INTO m3_a VALUES (1, 1), (2, 2)",
+            f"INSERT INTO {written} VALUES (1, 1, 10)",
+        ]
+        teardown = [f'DROP TABLE IF EXISTS "{stored}"', "DROP TABLE IF EXISTS m3_a"]
+        shapes = {
+            "scalar": f"SELECT a.id, (SELECT MAX(x.qty) FROM {written} x WHERE x.g = a.g) AS q FROM m3_a a",
+            "in": f"SELECT a.id FROM m3_a a WHERE a.g IN (SELECT g FROM {written})",
+            "exists": f"SELECT a.id FROM m3_a a WHERE EXISTS (SELECT 1 FROM {written} x WHERE x.g = a.g AND x.qty > 5)",
+            "join": f"SELECT a.id, x.qty FROM m3_a a JOIN {written} x ON x.g = a.g",
+        }
+        for name, select in shapes.items():
+            with self.subTest(shape=name):
+                s = self.scenario(setup, select, teardown)
+                s.register()
+                s.assert_exact("registration")
+                self.assertEqual(s.trigger_tables(), frozenset({("public", "m3_a"), ("public", stored)}))
+                s.write(
+                    f"INSERT INTO {written} VALUES (2, 2, 20)",
+                    f"UPDATE {written} SET qty = qty + 1",
+                    f"UPDATE {written} SET g = 2 WHERE id = 1",
+                    f"DELETE FROM {written}",
+                )
 
     def test_case_sensitive_and_schema_qualified_names(self) -> None:
         """A quoted mixed-case table crashed registration (the model folded
