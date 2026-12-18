@@ -4208,7 +4208,7 @@ MUTANTS = (
         source_path="matview/planner.py",
         original='            self._refuse_read_columns_differing_only_in_case()\n',
         replacement='            pass\n',
-        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them",
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
     ),
     # GROUP BY the primary key with items over non-key columns (algebraic delta carries only functions of the key).
     Mutant(
@@ -4270,9 +4270,9 @@ MUTANTS = (
     Mutant(
         name="pg-case-collision-refuses-views-that-read-neither-spelling",
         source_path="matview/planner.py",
-        original='if len(spellings) > 1 and (stars or fold in read_names):',
+        original='if len(spellings) > 1 and (rel.lower() in stars or fold in reads.get(rel.lower(), ())):',
         replacement='if len(spellings) > 1:',
-        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_columns_differing_only_in_case_are_refused_unless_the_view_does_not_read_them",
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_no_twin_column_is_not_refused",
     ),
     Mutant(
         name="generated-helper-names-keep-the-alias-case",
@@ -4322,6 +4322,34 @@ MUTANTS = (
         original='        return \'"\' + catalog_name.replace(\'"\', \'""\') + \'"\'\n',
         replacement='        return catalog_name\n',
         target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_view_reference_names_exactly_the_registered_view",
+    ),
+    Mutant(
+        name="twin-refusal-counts-count-star-as-a-read",
+        source_path="matview/planner.py",
+        original='        elif isinstance(parent, sqlglot_exp.Select):  # SELECT *\n            stars |= set(aliases.get(id(parent), {}).values())\n',
+        replacement='        else:\n            stars |= {t for named in scopes(star) for t in named.values()}\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_no_twin_column_is_not_refused",
+    ),
+    Mutant(
+        name="twin-refusal-attributes-a-qualified-column-to-every-table",
+        source_path="matview/planner.py",
+        original='                if qualifier in named:\n                    return {named[qualifier]}\n',
+        replacement='                if qualifier in named:\n                    return set(named.values())\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_no_twin_column_is_not_refused",
+    ),
+    Mutant(
+        name="twin-refusal-ignores-unqualified-columns",
+        source_path="matview/planner.py",
+        original='                if found:\n                    return found\n',
+        replacement='                if found:\n                    pass\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
+    ),
+    Mutant(
+        name="twin-refusal-ignores-an-alias-star",
+        source_path="matview/planner.py",
+        original='            stars |= owners_of(parent.table.lower(), None, star)\n',
+        replacement='            pass\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
     ),
 )
 

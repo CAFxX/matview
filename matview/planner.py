@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -242,6 +242,61 @@ def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
     return dt is not None and dt.this in (
         sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL, sqlglot_exp.DataType.Type.BIGDECIMAL,
     )
+
+
+def _columns_read_per_table(
+    tree: sqlglot_exp.Expr, columns_of: Mapping[str, Set[str]]
+) -> Tuple[Dict[str, Set[str]], Set[str]]:
+    """What a view reads of each base table it names: ``({table: {lower-cased
+    column names}}, {tables read through * or alias.*})``, tables lower-cased.
+    ``columns_of`` maps a table to its lower-cased column names.
+
+    Names resolve like SQL does, innermost SELECT first: a qualified column
+    belongs to the table its qualifier names in the nearest SELECT that names
+    it; an unqualified one to the tables of the nearest SELECT that have a
+    column of that name. A qualifier that names a derived table or a CTE owns no
+    base table (what it reads is read by the columns inside it), and
+    ``COUNT(*)`` reads no column."""
+    aliases: Dict[int, Dict[str, str]] = {}  # SELECT -> {alias or name: table}
+    for node in tree.find_all(sqlglot_exp.Table):
+        scope = node.find_ancestor(sqlglot_exp.Select)
+        if scope is None:
+            continue
+        named = aliases.setdefault(id(scope), {})
+        named[node.name.lower()] = node.name.lower()
+        named[(node.alias_or_name or "").lower()] = node.name.lower()
+
+    def scopes(node: sqlglot_exp.Expr) -> Iterator[Dict[str, str]]:
+        select = node.find_ancestor(sqlglot_exp.Select)
+        while select is not None:
+            yield aliases.get(id(select), {})
+            select = select.find_ancestor(sqlglot_exp.Select)
+
+    def owners_of(qualifier: str, column: Optional[str], node: sqlglot_exp.Expr) -> Set[str]:
+        for named in scopes(node):
+            if qualifier:
+                if qualifier in named:
+                    return {named[qualifier]}
+            else:
+                found = {t for t in named.values() if column in columns_of.get(t, ())}
+                if found:
+                    return found
+        return set()
+
+    reads: Dict[str, Set[str]] = {}
+    stars: Set[str] = set()
+    for star in tree.find_all(sqlglot_exp.Star):
+        parent = star.parent
+        if isinstance(parent, sqlglot_exp.Column):  # alias.*
+            stars |= owners_of(parent.table.lower(), None, star)
+        elif isinstance(parent, sqlglot_exp.Select):  # SELECT *
+            stars |= set(aliases.get(id(parent), {}).values())
+    for col in tree.find_all(sqlglot_exp.Column):
+        if isinstance(col.this, sqlglot_exp.Star):
+            continue
+        for owner in owners_of(col.table.lower(), col.name.lower(), col):
+            reads.setdefault(owner, set()).add(col.name.lower())
+    return reads, stars
 
 
 def _unwrap_group_expr(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
@@ -3967,15 +4022,18 @@ class PlannerMixin(MixinHost):
         """A PostgreSQL table can hold columns that differ only in case (`"G"`
         and `g`). Names are emitted with their catalog spelling, but maintenance
         resolves a column of a source case-insensitively, so a view that reads
-        either (or ``*``) could be maintained from the other one: refused, never
-        maintained from the wrong column. A view that reads neither is
-        unaffected. (MySQL/MariaDB and SQLite columns are case-insensitive: the
-        catalog itself rejects such a table.)"""
+        either one of that table (by name, or through ``*``/``t.*``) could be
+        maintained from the other one: refused, never maintained from the wrong
+        column. A view that reads neither is unaffected, and so is one that reads
+        a same-named column of ANOTHER table or only counts rows (``COUNT(*)``
+        reads no column). (MySQL/MariaDB and SQLite columns are
+        case-insensitive: the catalog itself rejects such a table.)"""
         if self.dialect != Dialect.POSTGRES or not self.view.raw_select_sql:
             return
-        tree = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-        stars = tree.find(sqlglot_exp.Star) is not None
-        read_names = {c.name.lower() for c in tree.find_all(sqlglot_exp.Column)}
+        reads, stars = _columns_read_per_table(
+            parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect),
+            {name: {c.name.lower() for c in ts.columns.values()} for name, ts in self._schemas_lower.items()},
+        )
         for rel in view_relations(self.view.raw_select_sql, self.dialect):
             ts = self._schemas_lower.get(rel.lower())
             if ts is None:
@@ -3984,7 +4042,7 @@ class PlannerMixin(MixinHost):
             for col in ts.columns.values():
                 by_fold.setdefault(col.name.lower(), set()).add(col.name)
             for fold, spellings in by_fold.items():
-                if len(spellings) > 1 and (stars or fold in read_names):
+                if len(spellings) > 1 and (rel.lower() in stars or fold in reads.get(rel.lower(), ())):
                     shown = ", ".join('"' + n.replace('"', '""') + '"' for n in sorted(spellings))
                     first = sorted(spellings)[0]
                     raise UnsupportedMaterializedViewError(
