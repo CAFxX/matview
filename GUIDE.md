@@ -824,6 +824,7 @@ a local server with the default 0 skips the cell.
 | `sqlite_replace_configured` | INSERT OR REPLACE / REPLACE / UPDATE OR REPLACE deleting PK- and UNIQUE-conflicting rows | exact | n/a | n/a | n/a | writer connection configured with configure_sqlite_connection() (recursive_triggers ON); twin |
 | `sqlite_replace_unconfigured_writer` | INSERT OR REPLACE / REPLACE through a writer connection with recursive_triggers OFF (SQLite default) | refused | n/a | n/a | n/a | BEFORE INSERT/UPDATE guards reject INSERT/UPDATE on an unconfigured connection (a trigger cannot see the REPLACE conflict algorithm); DELETE stays allowed and exact; TODO: Close Unsafe DML Paths That Bypass Trigger-Based Maintenance |
 | `sqlite_table_on_conflict_replace` | Plain INSERT/UPDATE into a table whose UNIQUE constraint declares ON CONFLICT REPLACE | exact | n/a | n/a | n/a | configured writer connection |
+| `sqlite_unique_index_added_after_registration` | CREATE UNIQUE INDEX on a column the view does not read, issued out of band after registration, then UPDATE OR REPLACE of that column from an unconfigured writer | limited | n/a | n/a | n/a | the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports drifted (the signature covers unique indexes) and repair_view() restores exactness and re-guards the column; apply_schema_ddl() does both in one step |
 | `sqlite_or_ignore` | INSERT OR IGNORE / UPDATE OR IGNORE (PK, UNIQUE and CHECK conflicts) | exact | n/a | n/a | n/a | twin |
 | `sqlite_or_abort_fail` | INSERT/UPDATE OR ABORT (statement rolled back) and OR FAIL (earlier rows of the statement kept) | exact | n/a | n/a | n/a | twin; failures inside an open transaction |
 | `sqlite_or_rollback` | INSERT OR ROLLBACK (the whole transaction is rolled back) | exact | n/a | n/a | n/a |  |
@@ -882,7 +883,7 @@ a local server with the default 0 skips the cell.
 | `two_phase_commit` | Two-phase commit: PREPARE TRANSACTION / COMMIT/ROLLBACK PREPARED; XA START ... XA COMMIT/ROLLBACK | n/a | exact | exact | exact | PostgreSQL needs max_prepared_transactions > 0 (enabled in PostgreSQL 15/18 CI, where the cell fails instead of skipping if it is 0; local servers with the default 0 skip this cell) |
 | `statement_fails_midway` | An upsert failing on its third row (CHECK) inside a multi-statement transaction, then more statements | exact | exact | exact | exact | twin; PostgreSQL continues after ROLLBACK TO SAVEPOINT, the others after the statement-level rollback |
 
-Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/2/0/22; postgres 40/3/2/0/21; mysql 31/4/5/0/26; mariadb 33/4/5/0/24.
+Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/8/2/0/22; postgres 40/3/2/0/22; mysql 31/4/5/0/27; mariadb 33/4/5/0/25.
 <!-- END GENERATED: dml-matrix -->
 
 Not covered by the matrix: MySQL/MariaDB replication appliers, running
@@ -1413,8 +1414,11 @@ has database-side `BEFORE INSERT` and `BEFORE UPDATE` guards that reject an
 `INSERT` or `UPDATE` from a connection with the pragma OFF before it changes
 source data (the `UPDATE` guard fires only for an `UPDATE` that sets a column
 the view reads, a column of a primary key or unique index, or the rowid; a
-`CREATE UNIQUE INDEX` on a source table after registration makes `diff` report
-the view as drifted, so replace it to extend the guard): SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
+`CREATE UNIQUE INDEX` on a source table after registration makes the view
+drift: until `repair_view()`, a REPLACE of the new unique column from an
+unconfigured connection is not rejected (matrix cell
+`sqlite_unique_index_added_after_registration`), while `apply_schema_ddl()`
+issues the index and repairs the view in one step): SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
 `REPLACE`, `UPDATE OR REPLACE`, or a constraint declared `ON CONFLICT REPLACE`)
 otherwise deletes conflicting rows without firing their `DELETE` triggers, so
 the materialized view would silently keep them, and a trigger cannot tell which
