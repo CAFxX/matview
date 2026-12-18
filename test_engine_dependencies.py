@@ -1221,6 +1221,17 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
             "group key": ("SELECT v, COUNT(*) AS n FROM m3_t GROUP BY v", "ALTER TABLE ONLY m3_t ALTER COLUMN v TYPE int USING v / 5"),
             "with another action": ("SELECT id, v FROM m3_t", "ALTER TABLE m3_t ALTER COLUMN v SET STATISTICS 10, ALTER COLUMN v TYPE int USING v * 3"),
             "join": ("SELECT t.id, t.v, u.x FROM m3_t t JOIN m3_u u ON u.id = t.id", "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v + 7"),
+            # Rewrites no reading of the script's text can see: only the catalog says they happened.
+            "DO block": ("SELECT id, v FROM m3_t", "DO $$ BEGIN ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; END $$"),
+            "DO block, column dropped and added": (
+                "SELECT id, w FROM m3_t",
+                "DO $$ BEGIN ALTER TABLE m3_t DROP COLUMN w; ALTER TABLE m3_t ADD COLUMN w text DEFAULT 'x'; END $$",
+            ),
+            "function called by the script": (
+                "SELECT k, SUM(v) AS s FROM m3_t GROUP BY k",
+                "CREATE FUNCTION m3_rewrite() RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v + 100'; END $$; "
+                "SELECT m3_rewrite(); DROP FUNCTION m3_rewrite()",
+            ),
         }
         for name, (select, ddl) in cases.items():
             with self.subTest(case=name):

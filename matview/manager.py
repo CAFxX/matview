@@ -1366,7 +1366,11 @@ class MaterializedViewManager:
                 f"the rewrite unmarked. Nothing was executed. Remove the BEGIN/COMMIT/ROLLBACK/SAVEPOINT "
                 f"statements from the script (or apply the rewrite in a script of its own)."
             )
+        tables_by_view = self._tables_by_view() if self.dialect == Dialect.POSTGRES else {}
+        watched = sorted({spec for specs in tables_by_view.values() for spec in specs})
         with self._cursor() as cur:
+            before = self._table_fingerprints(cur, watched)
+            first_transaction = self._transaction_id(cur) if watched else None
             caller_path = self._pg_caller_search_path
             if caller_path is not None:
                 # The caller's DDL resolves and creates objects under the
@@ -1381,9 +1385,15 @@ class MaterializedViewManager:
                 self._execute_param(
                     cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
                 )
-            if rewritten_views:
+            if watched and self._transaction_id(cur) != first_transaction:
+                # The script committed or rolled back our transaction: what follows runs in a new one.
+                self._rollback()
+            after = self._table_fingerprints(cur, watched)
+            changed = {spec for spec in watched if before[spec] != after[spec]}
+            marked = rewritten_views | {view for view, specs in tables_by_view.items() if changed.intersection(specs)}
+            if marked:
                 self._lock_catalog_for_change()
-                for view_name in sorted(rewritten_views):
+                for view_name in sorted(marked):
                     self._execute_param(
                         cur,
                         bound_sql(f"UPDATE {self.catalog_table} SET signature_hash = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT),
@@ -1392,6 +1402,46 @@ class MaterializedViewManager:
             self._commit()
         if auto_sync_views:
             self._synchronize_views_after_ddl()
+
+    def _tables_by_view(self) -> Dict[str, List[str]]:
+        """PostgreSQL: for every registered view, the relations the engine reports it reads (tables and
+        partitions), as quoted, qualified names. A view whose stored plan cannot be rebuilt has none: it is
+        reported invalid by the drift check, not by what a script did to its tables."""
+        catalog = self.get_catalog()
+        if not catalog:
+            return {}
+        schemas = self.fetch_schema()
+        plain_views, cur_schema = self._fetch_plain_views(exclude_views=list(catalog.keys()))
+        out: Dict[str, List[str]] = {}
+        for name, entry in catalog.items():
+            try:
+                plan = self._stored_plan(schemas, entry, plain_views=plain_views, current_schema=cur_schema)
+            except Exception:
+                continue
+            quote = lambda ident: quote_sql_identifier(ident, Dialect.POSTGRES, allow_qualified=False)  # noqa: E731
+            out[name] = sorted(
+                {f"{quote(schema)}.{quote(table)}" for schema, table, _kind in plan.view_spec.engine_tables}
+                or {quote(table) for table in _base_table_names(plan)}
+            )
+        return out
+
+    def _table_fingerprints(self, cur: Any, specs: Sequence[str]) -> Dict[str, Optional[str]]:
+        """A digest per relation (a quoted, qualified name) of what the catalog says about it and its
+        inheritance and partition descendants: oid, name, kind, ``relfilenode`` (new after any rewrite of
+        the table: ``ALTER COLUMN .. TYPE .. USING`` of the same type, VACUUM FULL, CLUSTER, TRUNCATE,
+        whatever statement, function or DO block did it) and every column slot, dropped ones included
+        (a dropped and re-added column is a new slot). None when no such relation exists. Taken inside
+        the transaction of a script, before and after it: the difference is what the script did."""
+        if not specs:
+            return {}
+        self._execute_param(cur, bound_sql(_TABLE_FINGERPRINTS_SQL_HEAD, Slot.NEXT, _TABLE_FINGERPRINTS_SQL_TAIL), (list(specs),))
+        found = {str(spec): str(digest) for spec, digest in cur.fetchall()}
+        return {spec: found.get(spec) for spec in specs}
+
+    def _transaction_id(self, cur: Any) -> int:
+        """The id of the current top-level transaction (assigned if it had none)."""
+        cur.execute("SELECT pg_catalog.txid_current()")
+        return int(cur.fetchone()[0])
 
     def _views_reading_tables(self, tables_lower: AbstractSet[str]) -> Set[str]:
         """Registered views that read a table named in ``tables_lower`` (unqualified, lower case): an
@@ -6624,6 +6674,31 @@ def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) 
             f"the writer store the value in a column of the base table and select that column."
         )
 
+
+_TABLE_FINGERPRINTS_SQL_HEAD = """
+WITH RECURSIVE root(spec, oid) AS (
+    SELECT x.spec, pg_catalog.to_regclass(x.spec)::pg_catalog.oid FROM unnest("""
+_TABLE_FINGERPRINTS_SQL_TAIL = """::pg_catalog.text[]) AS x(spec)
+), tree(spec, oid) AS (
+    SELECT spec, oid FROM root WHERE oid IS NOT NULL
+  UNION
+    SELECT t.spec, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent = t.oid
+)
+SELECT t.spec,
+       pg_catalog.md5(pg_catalog.string_agg(pg_catalog.concat_ws(',', c.oid, c.relname, c.relkind, c.relfilenode, columns.digest),
+                                            ';' ORDER BY c.oid))
+FROM tree t
+JOIN pg_catalog.pg_class c ON c.oid = t.oid
+CROSS JOIN LATERAL (
+    SELECT pg_catalog.md5(pg_catalog.string_agg(
+               pg_catalog.concat_ws(',', a.attnum, a.attname, a.atttypid, a.atttypmod, a.attisdropped, a.attnotnull,
+                                    a.attgenerated, a.attidentity, a.attcollation),
+               ';' ORDER BY a.attnum)) AS digest
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = c.oid AND a.attnum > 0
+) AS columns
+GROUP BY t.spec
+"""
 
 # The signature hash of a view whose source table a script rewrote in place: it matches no computed one.
 _REWRITTEN_IN_PLACE_SIGNATURE = "rewritten-in-place"
