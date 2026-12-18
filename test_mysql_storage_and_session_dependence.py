@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from typing import Any, List, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import pytest
@@ -1018,6 +1018,41 @@ _QUOTIENT_STEPS = (
 )
 
 
+def _check_quotient_steps(
+    env: Env,
+    steps: Sequence[Tuple[str, Tuple[str, ...]]] = _QUOTIENT_STEPS,
+    reset: Sequence[str] = (),
+    guard: Optional[Callable[[], None]] = None,
+) -> None:
+    """Every step rolled back and committed, from writers whose ``div_precision_increment`` is 0, 4 and 12, each
+    compared with the live views. ``reset`` restores the other tables the steps write to; ``guard`` runs after
+    every comparison (the oracle's plan must not have changed)."""
+    check = env.check
+    if guard is not None:
+        def check(label: str) -> None:  # noqa: F811 - the comparison, then the guard
+            env.check(label)
+            guard()
+
+    for scale in (0, 4, 12):
+        for stmt in reset:
+            env.execute(stmt)
+        env.execute("DELETE FROM t")
+        env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
+        env.commit()
+        check(f"reset, before the writer of scale {scale}")
+        writer = env.connect()
+        writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
+        for label, stmts in steps:
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.rollback(conn=writer)
+            check(f"{label} rolled back, writer scale {scale}")
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.commit(conn=writer)
+            check(f"{label}, writer scale {scale}")
+
+
 @pytest.mark.parametrize("target", MYSQL)
 def test_aggregates_of_quotients_equal_the_live_view_after_every_kind_of_write(make_env, target: Target) -> None:
     """The engine keeps the digits of a quotient beyond its scale inside an expression, and (MySQL 8.4, MariaDB
@@ -1032,22 +1067,7 @@ def test_aggregates_of_quotients_equal_the_live_view_after_every_kind_of_write(m
     for vd in env.views:
         env.register(vd)
     env.check("registered")
-    for scale in (0, 4, 12):
-        env.execute("DELETE FROM t")
-        env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
-        env.commit()
-        env.check(f"reset, before the writer of scale {scale}")
-        writer = env.connect()
-        writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
-        for label, stmts in _QUOTIENT_STEPS:
-            for stmt in stmts:
-                env.execute(stmt, conn=writer)
-            env.rollback(conn=writer)
-            env.check(f"{label} rolled back, writer scale {scale}")
-            for stmt in stmts:
-                env.execute(stmt, conn=writer)
-            env.commit(conn=writer)
-            env.check(f"{label}, writer scale {scale}")
+    _check_quotient_steps(env)
 
 
 @pytest.mark.parametrize("target", MYSQL)
@@ -1098,6 +1118,100 @@ def test_the_maximum_of_a_quotient_follows_an_update_of_its_row(make_env, target
     env.execute("UPDATE t SET v = 8 WHERE id = 1")
     env.commit()
     env.check("after lowering the row of the maximum")
+
+
+_PIN_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, x DOUBLE NOT NULL, KEY (g))"
+_PIN_STEPS = (
+    ("an insert", ("INSERT INTO t VALUES (10, 1, 7, 0.5), (11, 3, 1, 4.0)",)),
+    ("an update between groups", ("UPDATE t SET g = 3 - g WHERE id IN (1, 10)",)),
+    ("an update of the values", ("UPDATE t SET v = v + 5, x = x * 2 WHERE g = 2",)),
+    ("a delete", ("DELETE FROM t WHERE id = 2",)),
+)
+
+
+def _pin_env(make_env: Any, target: Target) -> Env:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_PIN_TABLE])
+    env.execute("INSERT INTO t VALUES (1, 1, 3, 1.5), (2, 1, 4, 2.25), (3, 2, 9, 7.125), (4, 2, 10, 0.25)")
+    env.commit()
+    return env
+
+
+def _check_pin_steps(env: Env, writer_settings: Sequence[str]) -> None:
+    """Writers with other ``div_precision_increment`` and ``group_concat_max_len`` than the registering session's;
+    every step rolled back and committed, compared with the live views, and the writer's settings given back."""
+    for setting in writer_settings:
+        writer = env.connect()
+        writer.cursor().execute(f"SET SESSION {setting}")
+        for label, stmts in _PIN_STEPS:
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.rollback(conn=writer)
+            env.check(f"{label} rolled back, writer with {setting}")
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.commit(conn=writer)
+            env.check(f"{label}, writer with {setting}")
+        name = setting.split("=")[0].strip()
+        assert _rows(env, f"SELECT @@SESSION.{name}", conn=writer) == ((int(setting.split("=")[1]),),)
+        env.execute("DELETE FROM t WHERE id >= 10")
+        env.execute("UPDATE t SET g = CASE id WHEN 1 THEN 1 WHEN 2 THEN 1 ELSE 2 END, v = id + 2, x = id * 0.75 WHERE id < 10")
+        env.commit()
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_statistical_aggregates_are_pinned_only_where_the_engine_reads_a_setting(make_env, target: Target) -> None:
+    """VAR_*, STDDEV_*, STD and VARIANCE read no setting on MySQL 8.4 and 9.7 (the values, the DB-API description
+    and the stored column type are the same under div_precision_increment 0, 4, 12 and 30); on MariaDB 10.11 and
+    11.8 they follow it over an INT or DECIMAL argument (double(21,0) against double(26,4)) and not over a DOUBLE
+    one. A trigger that gave up the pin for a view that reads it would compute with the writer's scale."""
+    env = _pin_env(make_env, target)
+    mariadb = env.product == "mariadb"
+    for vd, pinned in (
+        (ViewDef("v_sint", "SELECT g, VAR_POP(v) AS a FROM t GROUP BY g"), mariadb),
+        (ViewDef("v_sdbl", "SELECT g, STDDEV_POP(x) AS a, VARIANCE(x) AS b, COUNT(*) AS n FROM t GROUP BY g"), False),
+    ):
+        env.views.append(vd)
+        # MariaDB rounds an exact argument's statistic to the scale it fixes: only the opt-in registers it
+        accept = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED", "FLOAT_REASSOCIATION_ALLOWED"]
+        plan = env.register(vd, accept_limitations=accept)
+        after = [ddl for ddl in plan.trigger_ddls if "\nAFTER " in ddl]
+        assert after
+        assert all(("DEFAULT @@SESSION.div_precision_increment;" in ddl) == pinned for ddl in after), (vd.name, pinned)
+        assert not any("group_concat_max_len" in ddl for ddl in plan.trigger_ddls), vd.name
+    env.check("registered")
+    _check_pin_steps(env, ("div_precision_increment = 0", "div_precision_increment = 12", "group_concat_max_len = 5"))
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_window_a_subquery_and_a_cte_are_pinned_only_when_what_they_hold_reads_a_setting(make_env, target: Target) -> None:
+    """A window, a subquery or a CTE reads nothing itself; a quotient or a concatenation inside one keeps its pin
+    (a writer with another scale would store another quotient), and one without them has none."""
+    env = _pin_env(make_env, target)
+    division = "DEFAULT @@SESSION.div_precision_increment;"
+    concat = "DEFAULT @@SESSION.group_concat_max_len;"
+    for vd, pins in (
+        (ViewDef("v_win_div", "SELECT id, v / 3 AS q, SUM(v) OVER (PARTITION BY g) AS s FROM t"), (division,)),
+        (ViewDef("v_win_avg", "SELECT id, AVG(v) OVER (PARTITION BY g) AS a FROM t"), (division,)),
+        (ViewDef("v_sub_div", "SELECT id, (SELECT SUM(b.v / 3) FROM t b WHERE b.g = t.g) AS m FROM t"), (division,)),
+        (ViewDef("v_cte_div", "WITH c AS (SELECT g, SUM(v / 7) AS s FROM t GROUP BY g) SELECT g, s FROM c"), (division,)),
+        (
+            ViewDef("v_cte_gc", "WITH c AS (SELECT g, GROUP_CONCAT(v ORDER BY id) AS k FROM t GROUP BY g) SELECT g, k FROM c"),
+            (concat,),
+        ),
+        (ViewDef("v_win_plain", "SELECT id, SUM(v) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g) AS n FROM t"), ()),
+        (ViewDef("v_sub_plain", "SELECT id, CAST((SELECT MAX(b.v) FROM t b WHERE b.g = t.g) AS SIGNED) AS m FROM t"), ()),
+        (ViewDef("v_cte_plain", "WITH c AS (SELECT g, SUM(v) AS s FROM t GROUP BY g) SELECT g, s FROM c"), ()),
+        (ViewDef("v_union_plain", "SELECT id, v FROM t UNION ALL SELECT id + 100, v FROM t"), ()),
+    ):
+        env.views.append(vd)
+        plan = env.register(vd)
+        after = [ddl for ddl in plan.trigger_ddls if "\nAFTER " in ddl]
+        assert after, vd.name
+        for ddl in after:
+            assert (division in ddl) == (division in pins), (vd.name, "division")
+            assert (concat in ddl) == (concat in pins), (vd.name, "concatenation")
+    env.check("registered")
+    _check_pin_steps(env, ("div_precision_increment = 0", "div_precision_increment = 12", "group_concat_max_len = 5"))
 
 
 _GC_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"

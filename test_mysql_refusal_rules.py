@@ -15,7 +15,7 @@ from matview import MaterializedViewManager, generate_materialized_view, parse_t
 from matview.binding import BoundView, FunctionRef, RelationRef
 from matview.engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
-from matview.nondeterminism import first_nondeterministic_use
+from matview.nondeterminism import first_nondeterministic_use, session_settings_a_view_may_read
 
 
 def _bound(engine: str = "mysql", *, tables=(("db", "t", "InnoDB"),), functions=()) -> BoundView:
@@ -363,10 +363,15 @@ class PinnedSessionSettings(unittest.TestCase):
     """The row triggers of a registered view run with the registering session's div_precision_increment and
     group_concat_max_len and give the writer's back (native effect: test_mysql_storage_and_session_dependence)."""
 
-    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL, KEY (g));"
+    _SCHEMA = (
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL, "
+        "f DOUBLE NOT NULL, fl FLOAT NOT NULL, n DECIMAL(10, 2) NOT NULL, KEY (g));"
+    )
     _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
 
-    def _plan(self, select: str, pins=_PINS, strict_dml: bool = True):
+    def _plan(
+        self, select: str, pins=_PINS, strict_dml: bool = True, dialect: str = "mysql:8.4", accept=(), schema=None
+    ):
         spec = dataclasses.replace(
             parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL),
             session_pins=pins,
@@ -375,11 +380,15 @@ class PinnedSessionSettings(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return generate_materialized_view(
-                self._SCHEMA, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+                schema or self._SCHEMA, spec, dialect=dialect, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER", *accept],
             )
 
-    def _triggers(self, select: str, pins=_PINS, strict_dml: bool = True) -> dict:
-        return {" ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins, strict_dml).trigger_ddls}
+    def _triggers(
+        self, select: str, pins=_PINS, strict_dml: bool = True, dialect: str = "mysql:8.4", accept=()
+    ) -> dict:
+        return {
+            " ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins, strict_dml, dialect, accept).trigger_ddls
+        }
 
     def test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under(self) -> None:
         # a bulk change or a population runs in the caller's session: it takes these, as the triggers do
@@ -423,7 +432,7 @@ class PinnedSessionSettings(unittest.TestCase):
         """A pin more than doubles a simple trigger, which the server keeps in memory for every table it opens: a
         view of copies, comparisons, sums, products, counts, extremes and the plain string and numeric functions
         has none; a quotient or AVG reads the division scale, GROUP_CONCAT (and JSON_ARRAYAGG) the concatenation
-        length; any other node (a call, a window, a subquery) may read both. Only a view with a concatenation
+        length; any other node (a call) may read both. Only a view with a concatenation
         has the handler that turns a cut result into the matview message."""
         division, concat = "div_precision_increment", "group_concat_max_len"
         cases = (
@@ -437,7 +446,7 @@ class PinnedSessionSettings(unittest.TestCase):
             ("SELECT g, JSON_ARRAYAGG(v) AS c FROM t GROUP BY g", (concat,), True),
             ("SELECT g, SUM(v DIV 2) AS a FROM t GROUP BY g", (division, concat), False),
             ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat), False),
-            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (division, concat), False),
+            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (), False),
             ("SELECT id, BIT_COUNT(v) AS a FROM t", (division, concat), False),
         )
         for select, pinned, handled in cases:
@@ -446,6 +455,110 @@ class PinnedSessionSettings(unittest.TestCase):
                     for setting in (division, concat):
                         self.assertEqual(f"DEFAULT @@SESSION.{setting};" in ddl, setting in pinned, setting)
                     self.assertEqual("DECLARE EXIT HANDLER FOR 1260" in ddl, handled)
+
+    _SETTINGS_SCHEMA = (
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, f DOUBLE NOT NULL, fl FLOAT NOT NULL, "
+        "n DECIMAL(10, 2) NOT NULL, s VARCHAR(20) NOT NULL);"
+    )
+
+    def _readable(self, select: str, *, mariadb: bool) -> frozenset:
+        schemas = parse_table_schema(self._SETTINGS_SCHEMA, dialect=Dialect.MYSQL)
+        return session_settings_a_view_may_read(select, {name.lower(): table for name, table in schemas.items()}, mariadb=mariadb)
+
+    def test_the_statistical_aggregates_read_a_setting_only_on_mariadb_and_only_over_an_exact_argument(self) -> None:
+        """MySQL 8.4 and 9.7 compute VAR_*, STDDEV_*, STD and VARIANCE in DOUBLE whatever the argument; MariaDB 10.11
+        and 11.8 compute them over an INT or DECIMAL argument as a DECIMAL whose scale follows
+        ``div_precision_increment`` (value and type), and over a DOUBLE or FLOAT column in DOUBLE. Neither engine
+        lets ``group_concat_max_len`` matter. (Each claim was measured natively, see the native test of the
+        pins.) A column is told by the declared type it resolves to, through derived tables and CTEs; any other
+        argument is not provable and reads the setting on MariaDB."""
+        division = frozenset({"div_precision_increment"})
+        functions = ("VAR_POP", "VAR_SAMP", "VARIANCE", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "STD")
+        cases = (
+            # (select template, MariaDB reads the division scale)
+            ("SELECT g, {fn}(v) AS x FROM t GROUP BY g", True),
+            ("SELECT {fn}(n) AS x FROM t", True),
+            ("SELECT id, {fn}(v) OVER (PARTITION BY g) AS x FROM t", True),
+            ("SELECT g, {fn}(f) AS x FROM t GROUP BY g", False),
+            ("SELECT g, {fn}(fl) AS x FROM t GROUP BY g", False),
+            ("SELECT {fn}(f) AS x FROM t", False),
+            ("SELECT id, {fn}(f) OVER (PARTITION BY g) AS x FROM t", False),
+            ("SELECT g, {fn}(q.f) AS x FROM (SELECT g, f FROM t) q GROUP BY g", False),
+            ("WITH c AS (SELECT g, f FROM t) SELECT g, {fn}(f) AS x FROM c GROUP BY g", False),
+            ("SELECT g, {fn}(q.f) AS x FROM (SELECT g, f + 0 AS f FROM t) q GROUP BY g", True),
+            ("SELECT g, {fn}(f * 2) AS x FROM t GROUP BY g", True),
+            ("SELECT g, {fn}(CAST(v AS DOUBLE)) AS x FROM t GROUP BY g", True),
+            ("SELECT g, {fn}(DISTINCT f) AS x FROM t GROUP BY g", True),
+        )
+        for template, mariadb_reads in cases:
+            for function in functions:
+                select = template.format(fn=function)
+                with self.subTest(select=select):
+                    self.assertEqual(self._readable(select, mariadb=False), frozenset())
+                    self.assertEqual(self._readable(select, mariadb=True), division if mariadb_reads else frozenset())
+
+    def test_a_statistical_aggregate_does_not_hide_what_else_the_view_reads(self) -> None:
+        division, concat = "div_precision_increment", "group_concat_max_len"
+        select = "SELECT g, VAR_POP(f) AS x, SUM(v / 3) AS q, GROUP_CONCAT(s ORDER BY id) AS c FROM t GROUP BY g"
+        for mariadb in (False, True):
+            self.assertEqual(self._readable(select, mariadb=mariadb), frozenset({division, concat}))
+        self.assertEqual(
+            self._readable("SELECT g, STDDEV(v) AS x, AVG(f) AS a FROM t GROUP BY g", mariadb=False), frozenset({division})
+        )
+
+    def test_a_window_a_subquery_a_set_operation_a_cte_and_a_limit_read_nothing_themselves(self) -> None:
+        """They only shape the query; what they hold is still looked at (``walk`` visits it)."""
+        division, concat = "div_precision_increment", "group_concat_max_len"
+        cases = (
+            ("SELECT id, SUM(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r FROM t", ()),
+            ("SELECT id, COUNT(*) OVER () AS r, MAX(v) OVER (PARTITION BY g) AS m FROM t", ()),
+            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", ()),
+            ("SELECT id FROM t WHERE v IN (SELECT v FROM t WHERE g > 1)", ()),
+            ("SELECT g, SUM(v) AS s FROM (SELECT g, v FROM t) q GROUP BY g", ()),
+            ("SELECT id, v FROM t UNION ALL SELECT id, v FROM t", ()),
+            ("SELECT id FROM t UNION SELECT id FROM t", ()),
+            ("SELECT id FROM t INTERSECT SELECT id FROM t", ()),
+            ("SELECT id FROM t EXCEPT SELECT id FROM t", ()),
+            ("WITH c AS (SELECT g, v FROM t) SELECT g, SUM(v) AS s FROM c GROUP BY g", ()),
+            ("SELECT id, v FROM t LIMIT 5 OFFSET 2", ()),
+            # what they hold is still read
+            ("SELECT id, AVG(v) OVER (PARTITION BY g) AS r FROM t", (division,)),
+            ("SELECT id, v / 3 AS q, SUM(v) OVER (PARTITION BY g) AS r FROM t", (division,)),
+            ("SELECT id, (SELECT SUM(v / 3) FROM t) AS m FROM t", (division,)),
+            ("SELECT id FROM t WHERE v > (SELECT AVG(v) FROM t)", (division,)),
+            ("SELECT g, SUM(q) AS s FROM (SELECT g, v / 3 AS q FROM t) d GROUP BY g", (division,)),
+            ("SELECT id, v / 3 FROM t UNION ALL SELECT id, v FROM t", (division,)),
+            ("WITH c AS (SELECT g, GROUP_CONCAT(s) AS c FROM t GROUP BY g) SELECT g, c FROM c", (concat,)),
+            ("SELECT id, v FROM t ORDER BY v / 3 LIMIT 5", (division,)),
+            ("SELECT id, GROUP_CONCAT(s) OVER (PARTITION BY g) AS c FROM t", (concat,)),
+            # a call nobody classified may read either
+            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat)),
+            ("SELECT id, (SELECT BIT_COUNT(v) FROM t LIMIT 1) AS m FROM t", (division, concat)),
+        )
+        for select, reads in cases:
+            for mariadb in (False, True):
+                with self.subTest(select=select, mariadb=mariadb):
+                    self.assertEqual(self._readable(select, mariadb=mariadb), frozenset(reads))
+
+    def test_the_triggers_of_a_statistical_view_carry_the_pins_the_engine_reads(self) -> None:
+        division = "DEFAULT @@SESSION.div_precision_increment;"
+        concat = "DEFAULT @@SESSION.group_concat_max_len;"
+        for select, mysql_pins, mariadb_pins in (
+            ("SELECT g, STDDEV_POP(v) AS x, COUNT(*) AS n FROM t GROUP BY g", (), (division,)),
+            ("SELECT g, VAR_SAMP(f) AS x FROM t GROUP BY g", (), ()),
+            ("SELECT id, SUM(v) OVER (PARTITION BY g) AS r FROM t", (), ()),
+            ("SELECT id, SUM(v) OVER (PARTITION BY g) AS r, v / 3 AS q FROM t", (division,), (division,)),
+        ):
+            for dialect, pins in (("mysql:8.4", mysql_pins), ("mariadb:11.8", mariadb_pins)):
+                # a floating-point statistic is refused by default (plan-dependent last bits): the relaxed
+                # reassociation opt-in is the route to the triggers this test reads
+                triggers = self._triggers(select, dialect=dialect, accept=("FLOAT_REASSOCIATION_ALLOWED",))
+                for name, ddl in triggers.items():
+                    if "\nAFTER " not in ddl:  # the BEFORE triggers only lock the group row: nothing divides there
+                        continue
+                    with self.subTest(select=select, dialect=dialect, trigger=name):
+                        self.assertEqual(division in ddl, division in pins)
+                        self.assertNotIn(concat, ddl)
 
     def test_a_cut_concatenation_is_refused_with_the_message_only_under_a_strict_sql_mode(self) -> None:
         # In a strict INSERT or UPDATE the cut is error 1260; otherwise a warning, which a handler for the code
@@ -518,6 +631,16 @@ class PinnedSessionSettings(unittest.TestCase):
             with self.subTest(select=select):
                 codes = [d.code for d in self._plan(select).strategy_diagnostics]
                 self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", codes)
+
+    _FOLD_SCHEMA = (
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, d INT NOT NULL, KEY (g));"
+        "CREATE TABLE u (k INT PRIMARY KEY, w INT NOT NULL);"
+        "CREATE TABLE bare (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, n DECIMAL(10, 2) NOT NULL);"
+    )
+
+    def _routing(self, select: str, dialect: str = "mysql:8.4", **kwargs):
+        plan = self._plan(select, dialect=dialect, schema=self._FOLD_SCHEMA, **kwargs)
+        return plan.strategy.value, {d.code: d for d in plan.strategy_diagnostics}
 
     def test_the_recompile_of_an_installed_view_binds_under_its_stored_settings(self) -> None:
         """A drift check, repair or sync from a session with another ``div_precision_increment`` types a quotient
