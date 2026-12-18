@@ -287,10 +287,12 @@ class DriftTests(unittest.TestCase):
                                capture_output=True)
             return p.returncode
 
+        # Only `success` satisfies a required job: a skipped or cancelled one must fail too.
         for docs_only, req in ((False, full_req), (True, docs_req)):
             for n in needs:
-                rc = agg(docs_only, {n: "failure"})
-                self.assertEqual(rc != 0, n in req, f"docs_only={docs_only} job={n}")
+                for result in ("failure", "skipped", "cancelled"):
+                    rc = agg(docs_only, {n: result})
+                    self.assertEqual(rc != 0, n in req, f"docs_only={docs_only} job={n} result={result}")
 
     def test_unsupported_constructs_fail_loudly(self) -> None:
         def mutated(fn) -> Dict[str, Any]:
@@ -383,6 +385,29 @@ class DriftTests(unittest.TestCase):
         wf["jobs"]["postgres"]["if"] = "always()"
         with self.assertRaises(ps.PlanError):
             ps.extract_required_jobs(wf)
+
+    def test_every_gate_job_is_both_needed_and_required(self) -> None:
+        """Dropping a job from `required_jobs` (it stays in `needs`), from `needs`, or
+        adding a job to neither must be refused: each would let CI success pass red."""
+        def mutate(fn: Any) -> Dict[str, Any]:
+            wf = yaml.safe_load(CI_YML.read_text())
+            fn(wf)
+            return wf
+
+        def drop_from_lists(wf: Dict[str, Any]) -> None:
+            step = wf["jobs"]["ci-success"]["steps"][0]
+            self.assertEqual(step["run"].count('"mysql", '), 1)
+            step["run"] = step["run"].replace('"mysql", ', "")
+
+        cases = {
+            "needed but not required": drop_from_lists,
+            "required but not needed": lambda wf: wf["jobs"]["ci-success"]["needs"].remove("mysql"),
+            "job outside needs": lambda wf: wf["jobs"].__setitem__(
+                "extra", {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}),
+        }
+        for label, fn in cases.items():
+            with self.subTest(label), self.assertRaises(ps.PlanError):
+                ps.extract_required_jobs(mutate(fn))
 
     def test_job_without_if_must_be_required_on_both_paths(self) -> None:
         """An unconditional job runs on docs-only PRs and verified trees too: it is
