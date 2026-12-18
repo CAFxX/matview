@@ -166,30 +166,43 @@ def result_evidence(
     cur: Any,
     tables: Sequence[Tuple[str, str]],
     functions: Sequence[Tuple[str, str]],
+    *,
+    transaction_local: bool,
 ) -> Tuple[str, ...]:
     """Canonical evidence lines for ``tables`` ((schema, name) of the base
     tables) and the user ``functions`` ((schema, name), outside ``pg_catalog``)
     of one view, read on ``cur``. The lines change when an enum a column or a
     followed function uses is relabelled, a function is redefined or a stored
     generated column gets a new expression, and only then. They do not depend
-    on the session's search_path, which is put back before returning. The
-    setting is session-level, so that it also holds on an autocommit
-    connection, where a transaction-local one would end with each statement; if
-    a query fails, an aborted transaction restores it by rolling back, and
-    otherwise (autocommit) it is put back here."""
+    on the session's search_path.
+
+    The path is changed for the reads and put back, and the caller's own state
+    must come back exactly as found: with ``transaction_local`` (every case but
+    an idle autocommit connection) it is set and restored with
+    ``set_config(.., true)``, so a caller's ``SET LOCAL`` and ``SET`` both
+    survive and end as they would have. On an idle autocommit connection a
+    transaction-local setting would end with its own statement, so the session
+    value is changed and restored; if a query fails there, it is put back
+    before the error propagates (in a transaction, the rollback does it)."""
     cur.execute("SELECT pg_catalog.current_setting('search_path')")
     caller_path = cur.fetchone()[0]
-    cur.execute("SELECT pg_catalog.set_config('search_path', %s, false)", (_FIXED_SEARCH_PATH,))
+    set_path = _set_path_sql(transaction_local)
+    cur.execute(set_path, (_FIXED_SEARCH_PATH,))
     try:
         lines = _evidence_lines(cur, tables, functions)
     except BaseException:
-        try:
-            cur.execute("SELECT pg_catalog.set_config('search_path', %s, false)", (caller_path,))
-        except Exception:  # an aborted transaction: its rollback restores the setting
-            pass
+        if not transaction_local:
+            try:
+                cur.execute(set_path, (caller_path,))
+            except Exception:  # the connection is gone: the query's error is the one to raise
+                pass
         raise
-    cur.execute("SELECT pg_catalog.set_config('search_path', %s, false)", (caller_path,))
+    cur.execute(set_path, (caller_path,))
     return lines
+
+
+def _set_path_sql(transaction_local: bool) -> str:
+    return f"SELECT pg_catalog.set_config('search_path', %s, {'true' if transaction_local else 'false'})"
 
 
 def _evidence_lines(

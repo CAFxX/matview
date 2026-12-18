@@ -999,10 +999,10 @@ class PostgresEvidenceContractTests(unittest.TestCase):
     FUNCTION_ROW = ("public", "f", "integer", "integer", "f", "i", "u", False, False, False, False, "sql", None, "DEF", *([None] * 19), [901, 902])
 
     def evidence(self, cursor: _EvidenceCursor, tables: Sequence[Tuple[str, str]] = (("public", "t"),),
-                 functions: Sequence[Tuple[str, str]] = (("public", "f"),)) -> Tuple[str, ...]:
+                 functions: Sequence[Tuple[str, str]] = (("public", "f"),), transaction_local: bool = True) -> Tuple[str, ...]:
         from matview.binding import _pg_evidence
 
-        return _pg_evidence.result_evidence(cursor, tables, functions)
+        return _pg_evidence.result_evidence(cursor, tables, functions, transaction_local=transaction_local)
 
     def test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back(self) -> None:
         cursor = _EvidenceCursor(functions=[self.FUNCTION_ROW], columns=[("public", "t", "id", 1, None)])
@@ -1015,23 +1015,38 @@ class PostgresEvidenceContractTests(unittest.TestCase):
         self.assertLess(fixed, first_query)
         self.assertGreater(restored, last_query)
 
-    def test_a_failing_query_puts_the_path_back_and_propagates(self) -> None:
+    def test_the_path_is_set_locally_in_a_transaction_and_for_the_session_on_idle_autocommit(self) -> None:
+        for transaction_local, scope in ((True, "true"), (False, "false")):
+            with self.subTest(transaction_local=transaction_local):
+                cursor = _EvidenceCursor(functions=[self.FUNCTION_ROW])
+                self.evidence(cursor, transaction_local=transaction_local)
+                statements = [sql for sql, _ in cursor.executed if "set_config" in sql]
+                self.assertEqual(len(statements), 2)
+                self.assertTrue(all(sql.endswith(f", {scope})") for sql in statements), statements)
+
+    def test_a_failing_query_propagates_and_the_session_path_is_put_back_only_where_nothing_else_does(self) -> None:
+        # In a transaction the rollback restores a local setting: nothing more is asked of the aborted transaction.
         cursor = _EvidenceCursor(fail_on="pg_enum e")
         with self.assertRaisesRegex(RuntimeError, "query failed"):
-            self.evidence(cursor, functions=())
+            self.evidence(cursor, functions=(), transaction_local=True)
+        self.assertEqual(cursor.path_settings(), ["pg_catalog, pg_temp"])
+        # On autocommit nothing rolls back: the session value is put back before the error propagates.
+        cursor = _EvidenceCursor(fail_on="pg_enum e")
+        with self.assertRaisesRegex(RuntimeError, "query failed"):
+            self.evidence(cursor, functions=(), transaction_local=False)
         self.assertEqual(cursor.path_settings(), ["pg_catalog, pg_temp", "public, other"])
-        # An aborted transaction cannot run the restoring statement: the original error is the one raised.
+        # If that statement fails as well, the first error is the one raised.
         cursor = _EvidenceCursor(fail_on="pg_enum e")
         original_execute = cursor.execute
 
         def execute(sql: str, params: Any = None) -> None:
             if params == ("public, other",):
-                raise ValueError("current transaction is aborted")
+                raise ValueError("connection lost")
             original_execute(sql, params)
 
         cursor.execute = execute  # type: ignore[method-assign]
         with self.assertRaisesRegex(RuntimeError, "query failed"):
-            self.evidence(cursor, functions=())
+            self.evidence(cursor, functions=(), transaction_local=False)
 
     def test_the_types_a_function_depends_on_seed_the_enum_lookup(self) -> None:
         cursor = _EvidenceCursor(functions=[self.FUNCTION_ROW], enums=[("public", "mood", ["a", "b"])])
@@ -1287,6 +1302,94 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         s.manager.apply_schema_ddl("BEGIN; CREATE INDEX m3_t_v ON m3_t (v); COMMIT")
         self.assertEqual(self.drift(s), "ok")
         s.assert_exact("a script with its own transaction")
+
+    def test_reading_the_evidence_leaves_the_callers_search_path_as_it_was(self) -> None:
+        """Whatever way the caller set its path (SET LOCAL, SET, on an
+        autocommit connection, inside an explicit transaction of one), reading
+        the evidence gives it back as found, also after the commit, and does not
+        end or start the caller's transaction."""
+        from psycopg2 import extensions
+
+        tables = [("public", "m3_nowhere")]
+        functions = [("m3s", "g")]
+        # A function whose deparsed signature names its enum with or without the schema, by the caller's path.
+        s = self.scenario(
+            [
+                "CREATE SCHEMA m3s",
+                "CREATE TYPE m3s.mood AS ENUM ('a', 'b')",
+                "CREATE FUNCTION m3s.g(m m3s.mood) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'",
+            ],
+            "SELECT 1",
+        )
+        reference = binding.result_evidence(s.conn, "postgres", tables, functions)
+        s.commit()
+        self.assertTrue(any("m3s.mood" in line for line in reference), reference)
+
+        def show(conn: Any) -> str:
+            cur = conn.cursor()
+            cur.execute("SHOW search_path")
+            value = str(cur.fetchone()[0])
+            cur.close()
+            return value
+
+        class FailingEnumLookup:
+            """The cursor, with the enum lookup failing."""
+
+            def __init__(self, cur: Any) -> None:
+                self._cur = cur
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                if "pg_enum e" in sql:
+                    raise RuntimeError("lookup failed")
+                self._cur.execute(sql, params)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._cur, name)
+
+        cases = {
+            # name: (autocommit, statements before, fail midway, search_path in the transaction, after it ends)
+            "SET LOCAL": (False, ["SET LOCAL search_path = m3s, public"], False, "m3s, public", "default"),
+            "SET": (False, ["SET search_path = m3s, public"], False, "m3s, public", "m3s, public"),
+            "nothing set": (False, [], False, "default", "default"),
+            "SET LOCAL, a failing lookup": (False, ["SET LOCAL search_path = m3s, public"], True, "m3s, public", "default"),
+            "autocommit, SET": (True, ["SET search_path = m3s, public"], False, "m3s, public", "m3s, public"),
+            "autocommit, a failing lookup": (True, ["SET search_path = m3s, public"], True, "m3s, public", "m3s, public"),
+            "autocommit, BEGIN and SET LOCAL": (True, ["BEGIN", "SET LOCAL search_path = m3s, public"], False, "m3s, public", "default"),
+        }
+        for name, (autocommit, before, fail, inside, after) in cases.items():
+            with self.subTest(case=name):
+                conn = self.e.connect()
+                self.addCleanup(conn.close)
+                default = show(conn)
+                conn.rollback()
+                conn.autocommit = autocommit
+                cur = conn.cursor()
+                for stmt in before:
+                    cur.execute(stmt)
+                state = conn.info.transaction_status
+                try:
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                            from matview.binding import _pg_evidence
+
+                            _pg_evidence.result_evidence(FailingEnumLookup(cur), tables, functions, transaction_local=not autocommit)
+                        if not autocommit:
+                            conn.rollback()
+                            state = conn.info.transaction_status
+                    else:
+                        self.assertEqual(binding.result_evidence(conn, "postgres", tables, functions), reference)
+                    if not (fail and not autocommit):
+                        self.assertEqual(show(conn), default if inside == "default" else inside)
+                        if autocommit or state != extensions.TRANSACTION_STATUS_IDLE:
+                            self.assertEqual(conn.info.transaction_status, state)
+                    if conn.info.transaction_status != extensions.TRANSACTION_STATUS_IDLE:
+                        if autocommit:
+                            cur.execute("COMMIT")
+                        else:
+                            conn.commit()
+                    self.assertEqual(show(conn), default if after == "default" else after)
+                finally:
+                    cur.close()
 
     def test_a_new_stored_generation_expression_is_drift(self) -> None:
         """ALTER COLUMN .. SET EXPRESSION (PostgreSQL 17+) recomputes a stored
