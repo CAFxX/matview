@@ -23,6 +23,7 @@ from .aggregate_semantics import is_sqlite_scalar_minmax_node
 from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
+    SQLITE_APPLICATION_FUNCTION,
     SQLITE_STRICT_RECOMMENDED,
     Diagnostic,
     DiagnosticSeverity,
@@ -2035,6 +2036,11 @@ class PlannerMixin(MixinHost):
             rebuilt_sql += f" GROUP BY {', '.join(v.group_by_cols)}"
         if v.having_clause:
             rebuilt_sql += f" HAVING {v.having_clause}"
+        # SQLite expands ``*`` at every read of the original view (PostgreSQL and MySQL/MariaDB freeze the
+        # columns when the view is created), so the definition kept for a rebuild stays as written there.
+        original_select_sql = (
+            (v.original_select_sql or v.raw_select_sql) if self.dialect == Dialect.SQLITE else v.original_select_sql
+        )
         return ViewSpec(
             view_name=v.view_name,
             raw_select_sql=rebuilt_sql,
@@ -2053,7 +2059,7 @@ class PlannerMixin(MixinHost):
             has_subquery_in_from=v.has_subquery_in_from,
             user_indexes=v.user_indexes,
             additional_views=v.additional_views,
-            original_select_sql=v.original_select_sql,
+            original_select_sql=original_select_sql,
             referenced_plain_views=v.referenced_plain_views,
             native_aggregates=v.native_aggregates,
             native_scalar_types=v.native_scalar_types,
@@ -3414,6 +3420,7 @@ class PlannerMixin(MixinHost):
     def _validate_schema_and_view(self) -> None:
         v = self.view
         self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
+        self._refuse_sqlite_double_quoted_strings()  # before the checks below read the word as a column
         if not v.referenced_tables:
             raise ValueError(f"View '{self.logical_view_name}' does not reference any known base tables.")
         for t_name in v.referenced_tables:
@@ -4495,6 +4502,12 @@ class PlannerMixin(MixinHost):
         "STRICT needs SQLite 3.37 or newer."
     )
 
+    _DIAGNOSTIC_STRATEGY = {
+        MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
+        MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
+        MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
+    }
+
     def _sqlite_strict_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """NOTE (never a warning) when a non-STRICT SQLite source table costs this view something.
 
@@ -4504,11 +4517,6 @@ class PlannerMixin(MixinHost):
         exactness never depends on it."""
         if self.dialect != Dialect.SQLITE:
             return ()
-        strategy_map = {
-            MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
-            MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
-            MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
-        }
         ps = self.primary_schema
         if ps is None or not ps.columns or ps.strict:
             return ()
@@ -4572,7 +4580,7 @@ class PlannerMixin(MixinHost):
                     code=SQLITE_STRICT_RECOMMENDED,
                     severity=DiagnosticSeverity.NOTE,
                     view=self.logical_view_name,
-                    strategy=strategy_map[strategy],
+                    strategy=self._DIAGNOSTIC_STRATEGY[strategy],
                     columns=cols,
                     expressions=(),
                     message=(
@@ -4584,6 +4592,55 @@ class PlannerMixin(MixinHost):
                 )
             )
         return tuple(out)
+
+    _SQLITE_REGISTRATION_CALLS = {
+        "scalar": "create_function(name, narg, func, deterministic=True)",
+        "aggregate": "create_aggregate(name, narg, aggregate_class)",
+        "window": "create_window_function(name, num_params, aggregate_class)",
+    }
+
+    def _sqlite_application_function_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """The note that every connection writing the source tables must define the functions the view calls
+        that SQLite does not have built in (``raw_view.application_functions``): the maintenance triggers run
+        them inside the writer's statement. The remedy names the registration call of each kind present
+        (``PRAGMA function_list`` tells scalar, aggregate and window apart, but not an application function
+        from one a loaded extension provides, so the extension remedy is always given)."""
+        functions = self.raw_view.application_functions
+        if self.dialect != Dialect.SQLITE or not functions:
+            return ()
+        names = sorted({name for name, _ in functions})
+        kinds = sorted({kind for _, kind in functions}, key=list(self._SQLITE_REGISTRATION_CALLS).index)
+        tables = ", ".join(sorted(self.raw_view.referenced_tables))
+        registration = "; ".join(
+            f"{self._SQLITE_REGISTRATION_CALLS[kind]} for the {kind} function"
+            f"{'s' if sum(k == kind for _, k in functions) > 1 else ''} "
+            f"{', '.join(name for name, k in functions if k == kind)}"
+            for kind in kinds
+        )
+        return (
+            Diagnostic(
+                code=SQLITE_APPLICATION_FUNCTION,
+                severity=DiagnosticSeverity.NOTE,
+                view=self.logical_view_name,
+                strategy=self._DIAGNOSTIC_STRATEGY[strategy],
+                columns=(),
+                expressions=tuple(names),
+                message=(
+                    f"{NOTE_LEAD} define {', '.join(names)} on every connection that writes {tables}, with the "
+                    f"definition of the connection that registered the view. Why: the maintenance triggers call the "
+                    f"function inside the writer's own statement, so a connection without it fails every write with "
+                    f"'no such function', and one with another definition stores other values than the live view "
+                    f"returns. To change it: select a column of the base table that the writer fills in, or register "
+                    f"the function on every connection before it writes (sqlite3: {registration}), or, for a function "
+                    f"that a loaded extension provides, load that extension on every writer connection."
+                ),
+                details={
+                    "functions": names,
+                    "kinds": {name: sorted(k for n, k in functions if n == name) for name in names},
+                    "tables": sorted(self.raw_view.referenced_tables),
+                },
+            ),
+        )
 
     def _mysql_generated_index_key_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Warn when a MySQL source table has an index on a generated column
@@ -4713,11 +4770,6 @@ class PlannerMixin(MixinHost):
         if not indexed_gen:
             return ()
 
-        strategy_map = {
-            MaintenanceStrategy.ALGEBRAIC_DELTA: Strategy.ALGEBRAIC_DELTA,
-            MaintenanceStrategy.GROUP_SCOPED_DELTA: Strategy.GROUP_SCOPED_RECOMPUTE,
-            MaintenanceStrategy.ATOMIC_QUERY_SYNC: Strategy.FULL_REFRESH,
-        }
         out: List[Diagnostic] = []
         seen_matches: Set[Tuple[str, str, str, str]] = set()
         for item in self.view.select_items:
@@ -4744,7 +4796,7 @@ class PlannerMixin(MixinHost):
                         code=MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
                         severity=DiagnosticSeverity.INFO,
                         view=self.logical_view_name,
-                        strategy=strategy_map[strategy],
+                        strategy=self._DIAGNOSTIC_STRATEGY[strategy],
                         columns=(item.alias,),
                         expressions=(item.raw_expr.strip(),),
                         message=(
@@ -5123,7 +5175,10 @@ class PlannerMixin(MixinHost):
         )
         strategy_diagnostics = list(self._fallback_diagnostics(raw_plan.strategy))
         strategy_diagnostics.extend(self._mysql_generated_index_key_diagnostics(raw_plan.strategy))
-        strict_notes = self._sqlite_strict_notes(raw_plan.strategy)
+        strict_notes = (
+            *self._sqlite_strict_notes(raw_plan.strategy),
+            *self._sqlite_application_function_notes(raw_plan.strategy),
+        )
         strategy_diagnostics.extend(strict_notes)
         if strict_notes and diagnostics is not None:
             # Plan diagnostics are immutable; create a new value with the

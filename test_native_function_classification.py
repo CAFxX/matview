@@ -35,6 +35,7 @@ import uuid
 import warnings
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
+from matview.diagnostics import NOTE_LEAD, SQLITE_APPLICATION_FUNCTION, DiagnosticSeverity
 from matview.engines import Dialect, parse_engine_version
 from matview.nondeterminism import (
     SQLITE_KEYWORD_GUARD, copies_timestamps_only, first_nondeterministic_use, first_zone_dependent_timestamp_use,
@@ -449,6 +450,112 @@ class SqliteApplicationFunctionDeterminismTests(unittest.TestCase):
                 conn.rollback()
         finally:
             conn.close()
+
+    def _notes(self, plan: Any) -> List[Any]:
+        return [d for d in plan.strategy_diagnostics if d.code == SQLITE_APPLICATION_FUNCTION]
+
+    def test_every_writer_connection_must_define_the_application_functions_a_view_calls(self) -> None:
+        # The maintenance triggers call the function in the writer's statement: a connection without it fails
+        # every write to the source table, one with another definition stores other values (announced, not hidden).
+        conn = self._conn()
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        try:
+            manager = MaterializedViewManager(conn)
+            for i, position in enumerate(self.MAINTAINED):
+                with self.subTest(position=position):
+                    plan = self._registers(manager, f"mv_{i}", position.format(c="TWICE(v)"))
+                    notes = self._notes(plan)
+                    self.assertEqual(len(notes), 1, plan.strategy_diagnostics)
+                    note = notes[0]
+                    self.assertEqual(note.severity, DiagnosticSeverity.NOTE)
+                    self.assertTrue(note.message.startswith(NOTE_LEAD), note.message)
+                    self.assertIn("every connection that writes", note.message)
+                    self.assertEqual(list(note.details["functions"]), ["twice"])
+                    self.assertEqual(note.expressions, ("twice",))
+                    self.assertEqual({k: list(v) for k, v in note.details["kinds"].items()}, {"twice": ["scalar"]})
+                    recommended = plan.diagnostics.details["recommendations"]
+                    self.assertIn(SQLITE_APPLICATION_FUNCTION, [r["code"] for r in recommended])
+        finally:
+            conn.close()
+
+    def test_a_classified_spec_compiled_offline_with_indexes_keeps_its_application_functions(self) -> None:
+        from matview.native_functions import with_sqlite_function_classes
+        from matview.sql_frontend import parse_view_definition
+
+        conn = self._conn()
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        try:
+            spec = with_sqlite_function_classes(
+                conn,
+                parse_view_definition(
+                    "CREATE VIEW mv AS SELECT id, twice(v) AS d FROM t", known_tables={"t"}, dialect=Dialect.SQLITE
+                ),
+            )
+            schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT;"
+            plan = generate_materialized_view(schema, spec, dialect="sqlite", indexes=["d"])
+            self.assertEqual(len(self._notes(plan)), 1, plan.strategy_diagnostics)
+        finally:
+            conn.close()
+
+    def test_the_remedy_names_the_registration_call_of_each_kind_of_function(self) -> None:
+        class Total:
+            def __init__(self) -> None:
+                self.total = 0
+
+            def step(self, x: Any) -> None:
+                self.total += x or 0
+
+            def finalize(self) -> int:
+                return self.total
+
+        conn = self._conn()
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        conn.create_aggregate("myagg", 1, Total)
+        try:
+            manager = MaterializedViewManager(conn)
+            scalar = self._notes(self._registers(manager, "mv_s", "SELECT id, twice(v) AS d FROM t"))[0].message
+            aggregate = self._notes(self._registers(manager, "mv_a", "SELECT g, myagg(v) AS a FROM t GROUP BY g"))[0].message
+            both = self._notes(
+                self._registers(manager, "mv_b", "SELECT g, myagg(twice(v)) AS a FROM t GROUP BY g")
+            )[0]
+        finally:
+            conn.close()
+        self.assertIn("create_function(name, narg, func, deterministic=True) for the scalar function twice", scalar)
+        self.assertNotIn("create_aggregate", scalar)
+        self.assertIn("create_aggregate(name, narg, aggregate_class) for the aggregate function myagg", aggregate)
+        self.assertNotIn("create_function", aggregate)
+        self.assertEqual({k: list(v) for k, v in both.details["kinds"].items()}, {"myagg": ["aggregate"], "twice": ["scalar"]})
+        for message in (scalar, aggregate, both.message):
+            # The engine cannot tell an application function from a loaded extension's: both remedies are given.
+            self.assertIn("load that extension on every writer connection", message)
+        self.assertIn("for the scalar function twice", both.message)
+        self.assertIn("for the aggregate function myagg", both.message)
+
+    def test_a_view_over_built_in_functions_only_announces_nothing(self) -> None:
+        conn = self._conn()
+        conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+        try:
+            plan = self._registers(MaterializedViewManager(conn), "mv", "SELECT id, upper(g) AS a, abs(v) AS b FROM t")
+            self.assertEqual(self._notes(plan), [])
+        finally:
+            conn.close()
+
+    def test_a_writer_that_lacks_the_function_fails_every_write(self) -> None:
+        # The premise of the announcement, on a file database with a second connection.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "db.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER) STRICT")
+            conn.create_function("twice", 1, lambda x: None if x is None else 2 * x, deterministic=True)
+            writer = sqlite3.connect(path)
+            try:
+                plan = MaterializedViewManager(conn).register_view("CREATE VIEW mv AS SELECT id, twice(v) AS d FROM t")
+                self.assertEqual(len(self._notes(plan)), 1)
+                with self.assertRaisesRegex(sqlite3.OperationalError, "no such function: twice"):
+                    writer.execute("INSERT INTO t VALUES (1, 5)")
+            finally:
+                writer.close()
+                conn.close()
 
     def test_an_application_function_shadowing_a_built_in_is_judged_by_its_own_flag(self) -> None:
         # trim(x) is parsed by sqlglot with a syntax of its own: the call is still the one SQLite resolves by name.

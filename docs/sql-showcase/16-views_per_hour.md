@@ -2687,10 +2687,9 @@ CREATE INDEX __matview_idx_views_per_hour__bucket__g2
 <summary>reader view: CREATE VIEW <code>views_per_hour</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW views_per_hour AS
+CREATE VIEW views_per_hour AS
 SELECT page, bucket, views
-FROM __matview_store_views_per_hour
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_views_per_hour) AS __matview_store_views_per_hour;
 ```
 
 </details>

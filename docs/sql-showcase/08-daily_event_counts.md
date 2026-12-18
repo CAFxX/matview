@@ -2107,10 +2107,10 @@ CREATE TABLE __matview_store_daily_event_counts (
 <summary>reader view: CREATE VIEW <code>daily_event_counts</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW daily_event_counts AS
+CREATE VIEW daily_event_counts AS
 SELECT event_day, event_count
-FROM __matview_store_daily_event_counts
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_daily_event_counts)
+    AS __matview_store_daily_event_counts;
 ```
 
 </details>

@@ -1604,10 +1604,10 @@ CREATE TABLE __matview_store_department_names (
 <summary>reader view: CREATE VIEW <code>department_names</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW department_names AS
+CREATE VIEW department_names AS
 SELECT department_id, names
-FROM __matview_store_department_names
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_department_names)
+    AS __matview_store_department_names;
 ```
 
 </details>

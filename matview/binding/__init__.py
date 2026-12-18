@@ -124,8 +124,9 @@ _REMEDIES = {
     BindFailure.UNSTORABLE_TYPE: "cast the column to a type a table can store",
     BindFailure.CLEANUP_FAILED: "drop the named bind view by hand, then retry",
     BindFailure.UNSUPPORTED_READ: (
-        "read the table's current rows (drop the FOR SYSTEM_TIME clause); a view over its history cannot be "
-        "maintained by writes to the table"
+        "read the current rows of tables and views only: drop the FOR SYSTEM_TIME clause (MariaDB history), or "
+        "the PRAGMA table function or catalog table (SQLite); writes to the base tables cannot maintain a view "
+        "over anything else"
     ),
     BindFailure.ROW_LEVEL_SECURITY: (
         "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above, which remove the security "
@@ -495,8 +496,12 @@ def trigger_relations(
     try:
         if engine == "sqlite":
             marks = ", ".join("?" for _ in names)
-            cur.execute(f"SELECT 'main', tbl_name FROM main.sqlite_schema WHERE type = 'trigger' AND name IN ({marks}) "
-                        f"UNION SELECT 'temp', tbl_name FROM temp.sqlite_schema WHERE type = 'trigger' AND name IN ({marks})",
+            # A trigger records its table as written in CREATE TRIGGER; SQLite names the table whatever the
+            # ASCII case (NOCASE folds ASCII only, like SQLite's own identifier matching).
+            spelled = ("COALESCE((SELECT r.name FROM main.sqlite_schema r WHERE r.type IN ('table', 'view') "
+                       "AND r.name = tr.tbl_name COLLATE NOCASE), tr.tbl_name)")
+            cur.execute(f"SELECT 'main', {spelled} FROM main.sqlite_schema tr WHERE tr.type = 'trigger' AND tr.name IN ({marks}) "
+                        f"UNION SELECT 'temp', {spelled} FROM temp.sqlite_schema tr WHERE tr.type = 'trigger' AND tr.name IN ({marks})",
                         tuple(names + names))  # a tuple: libSQL rejects any other sequence
         elif engine == "postgres":
             assert function_schema is not None, "PostgreSQL trigger names are unique per table only"

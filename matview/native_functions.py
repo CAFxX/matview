@@ -809,19 +809,16 @@ def _sqlite_function_list(conn: Any) -> Tuple[List[Tuple[Any, ...]], str]:
     return rows, ""
 
 
-def sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str, str], ...]:
-    """(call, UPPER name) of every call in ``spec``'s query the engine does not report as deterministic: the
-    function SQLite would run for it is a scalar whose ``PRAGMA function_list`` flags lack SQLITE_DETERMINISTIC
-    (an application function registered without ``deterministic=True``, a loaded extension's ``uuid4()`` or
-    ``time_now()``, ``random()``, ``sqlite_version()``, ...). The live view runs such a call again at every
-    read, so no stored value equals it.
+def _sqlite_resolved_calls(conn: Any, spec: ViewSpec) -> List[Tuple[str, str, List[Tuple[Any, ...]]]]:
+    """(call as written, UPPER name, the ``PRAGMA function_list`` rows SQLite would run for it) of every call
+    of ``spec``'s query that resolves to a function.
 
     Fails closed (``UnsupportedMaterializedViewError``): with a call to judge and no usable function list,
     nothing says whether the call, or an application function shadowing it (any built-in, an aggregate
     included, can be), is deterministic."""
     calls = _sqlite_calls(spec)
     if not calls:
-        return ()
+        return []
     rows, problem = _sqlite_function_list(conn)
     if problem:
         raise UnsupportedMaterializedViewError(
@@ -832,18 +829,48 @@ def sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str,
             f"function calls (CAST, CASE and the arithmetic and comparison operators are no calls; LIKE, GLOB, "
             f"REGEXP, MATCH, -> and ->> are)."
         )
+    return [(text, name, _resolve_sqlite_function(rows, name, arity)) for text, name, arity in calls]
+
+
+def sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str, str], ...]:
+    """(call, UPPER name) of every call in ``spec``'s query the engine does not report as deterministic: the
+    function SQLite would run for it is a scalar whose ``PRAGMA function_list`` flags lack SQLITE_DETERMINISTIC
+    (an application function registered without ``deterministic=True``, a loaded extension's ``uuid4()`` or
+    ``time_now()``, ``random()``, ``sqlite_version()``, ...). The live view runs such a call again at every
+    read, so no stored value equals it."""
     found: List[Tuple[str, str]] = []
-    for text, name, arity in calls:
-        scalars = [r for r in _resolve_sqlite_function(rows, name, arity) if str(r[2]) == "s"]
+    for text, name, resolved in _sqlite_resolved_calls(conn, spec):
+        scalars = [r for r in resolved if str(r[2]) == "s"]
         if any(not int(r[_SQLITE_FUNCTION_LIST_FLAGS_COLUMN]) & SQLITE_DETERMINISTIC for r in scalars):
             found.append((text, name))
     return tuple(dict.fromkeys(found))
 
-def with_sqlite_nondeterministic_calls(conn: Any, spec: ViewSpec) -> ViewSpec:
-    """``spec`` with ``nondeterministic_calls`` recorded. (An additional view of a script is a spec of its
-    own that registration classifies in turn.)"""
-    found = sqlite_nondeterministic_calls(conn, spec)
-    return replace(spec, nondeterministic_calls=found) if found else spec
+
+# ``PRAGMA function_list`` type column -> the kind of an application function.
+_SQLITE_FUNCTION_KINDS = {"s": "scalar", "a": "aggregate", "w": "window"}
+
+
+def sqlite_application_functions(conn: Any, spec: ViewSpec) -> Tuple[Tuple[str, str], ...]:
+    """(lower-case name, kind: ``scalar``, ``aggregate`` or ``window``) of the functions ``spec``'s query calls
+    that are not built into SQLite (registered by the connection: an application function or a loaded
+    extension; ``PRAGMA function_list`` does not say which). Every connection that writes a source table runs
+    them inside the maintenance triggers, so each must define them."""
+    return tuple(sorted({
+        (name.lower(), _SQLITE_FUNCTION_KINDS.get(str(r[2]), str(r[2])))
+        for _, name, resolved in _sqlite_resolved_calls(conn, spec)
+        for r in resolved
+        if int(r[1]) == 0
+    }))
+
+
+def with_sqlite_function_classes(conn: Any, spec: ViewSpec) -> ViewSpec:
+    """``spec`` with ``nondeterministic_calls`` and ``application_functions`` recorded. (An additional view of a
+    script is a spec of its own that registration classifies in turn.)"""
+    nondeterministic = sqlite_nondeterministic_calls(conn, spec)
+    application = sqlite_application_functions(conn, spec)
+    if not (nondeterministic or application):
+        return spec
+    return replace(spec, nondeterministic_calls=nondeterministic, application_functions=application)
 
 
 def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -> List[Tuple[str, str]]:

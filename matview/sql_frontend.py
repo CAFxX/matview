@@ -842,11 +842,21 @@ def build_create_view_sql(
     replace: bool = False,
     algorithm: Optional[str] = None,
     allow_qualified_view: bool = True,
+    derived_source: bool = False,
 ) -> str:
-    """Builds a `CREATE [OR REPLACE] [ALGORITHM=...] VIEW` statement via `sqlglot.exp.Create`."""
+    """Builds a `CREATE [OR REPLACE] [ALGORITHM=...] VIEW` statement via `sqlglot.exp.Create`.
+
+    `derived_source` reads `(SELECT * FROM from_table) AS from_table` instead of
+    the table: the select list and `where_sql` still name the table's columns,
+    and the optimizer merges the derived table away, but a MySQL view over a
+    derived table is not updatable or insertable.
+    """
     sg_dialect = _sqlglot_dialect(dialect)
     proj_nodes = [parse_sql_ast(expr, dialect=dialect) for expr in select_exprs]
-    query = sqlglot_exp.select(*proj_nodes).from_(_ast_table_expr(from_table, dialect))
+    source: sqlglot_exp.Expr = _ast_table_expr(from_table, dialect)
+    if derived_source:
+        source = sqlglot_exp.select(sqlglot_exp.Star()).from_(source).subquery(alias=source.this.copy())
+    query = sqlglot_exp.select(*proj_nodes).from_(source)
     if where_sql:
         query = query.where(parse_sql_ast(where_sql, dialect=dialect))
     props = None
@@ -1056,11 +1066,50 @@ def _refuse_mysql_executable_comments(sql: str) -> None:
         )
 
 
+# SQLite keywords that its grammar also accepts as a column name (`SELECT offset FROM t`), and the tokens
+# after which an operand, never a clause, must follow: an `OFFSET` or `WINDOW` token right after one of these
+# is a name. sqlglot's parser reads some of those names as clause keywords (`GROUP BY offset`, `WHERE window`).
+_SQLITE_KEYWORD_NAMES = frozenset({SQLGlotTokenType.OFFSET, SQLGlotTokenType.WINDOW})
+_OPERAND_EXPECTED_AFTER = frozenset({
+    SQLGlotTokenType.SELECT, SQLGlotTokenType.DISTINCT, SQLGlotTokenType.ALL, SQLGlotTokenType.COMMA,
+    SQLGlotTokenType.L_PAREN, SQLGlotTokenType.WHERE, SQLGlotTokenType.GROUP_BY, SQLGlotTokenType.HAVING,
+    SQLGlotTokenType.ORDER_BY, SQLGlotTokenType.PARTITION_BY, SQLGlotTokenType.ON, SQLGlotTokenType.ALIAS,
+    SQLGlotTokenType.AND, SQLGlotTokenType.OR, SQLGlotTokenType.NOT, SQLGlotTokenType.IS, SQLGlotTokenType.IN,
+    SQLGlotTokenType.LIKE, SQLGlotTokenType.GLOB, SQLGlotTokenType.BETWEEN, SQLGlotTokenType.CASE,
+    SQLGlotTokenType.WHEN, SQLGlotTokenType.THEN, SQLGlotTokenType.ELSE, SQLGlotTokenType.EQ,
+    SQLGlotTokenType.NEQ, SQLGlotTokenType.LT, SQLGlotTokenType.LTE, SQLGlotTokenType.GT,
+    SQLGlotTokenType.GTE, SQLGlotTokenType.PLUS, SQLGlotTokenType.DASH, SQLGlotTokenType.STAR,
+    SQLGlotTokenType.SLASH, SQLGlotTokenType.MOD, SQLGlotTokenType.DPIPE, SQLGlotTokenType.DOT,
+})
+
+
+def _sqlite_keyword_is_a_name(tokens: Sequence[Any], index: int) -> bool:
+    """Whether the SQLite keyword token ``tokens[index]`` is a column name, not a clause keyword.
+
+    SQLite has no FETCH clause, so `fetch` is always a name. `offset` and `window` start a clause only
+    after an operand (`LIMIT 1 OFFSET 2`, `FROM t WINDOW w AS (...)`); where an operand is expected they
+    are names.
+    """
+    token_type = tokens[index].token_type
+    if token_type == SQLGlotTokenType.FETCH:
+        return True
+    return (
+        token_type in _SQLITE_KEYWORD_NAMES
+        and index > 0
+        and tokens[index - 1].token_type in _OPERAND_EXPECTED_AFTER
+    )
+
+
 def _strip_sql_comments(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,
 ) -> str:
-    """Strips `-- ...` line comments and `/* ... */` block comments via `sqlglot.tokenize`."""
+    """Strips `-- ...` line comments and `/* ... */` block comments via `sqlglot.tokenize`.
+
+    For SQLite it also double-quotes the keywords that SQLite reads as column names (`fetch`, and `offset`
+    or `window` where an operand is expected), which sqlglot's parser would take for clause keywords: the
+    quoted name resolves to the same column.
+    """
     if not sql:
         return ""
     toks = _tokenize_sql(sql, read=_sqlglot_dialect(dialect))
@@ -1068,14 +1117,15 @@ def _strip_sql_comments(
         return ""
     out: List[str] = []
     cursor = 0
-    for tok in toks:
+    for index, tok in enumerate(toks):
         if tok.start > cursor:
             gap = sql[cursor:tok.start]
             if "--" in gap or "/*" in gap:
                 out.append(" ")
             else:
                 out.append(gap)
-        out.append(sql[tok.start : tok.end + 1])
+        text = sql[tok.start : tok.end + 1]
+        out.append(f'"{text}"' if dialect == Dialect.SQLITE and _sqlite_keyword_is_a_name(toks, index) else text)
         cursor = tok.end + 1
     return "".join(out).strip()
 

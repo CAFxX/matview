@@ -37,7 +37,7 @@ Registering a view `customer_sales` creates:
 
 | Object | Name (default prefix `__matview_`) | Purpose |
 | --- | --- | --- |
-| Reader view | `customer_sales` | What applications query. Materialized views retain their declared logical SQL name. Writes to it are rejected (SQLite: `__matview_trg_customer_sales__ro_ins` / `_ro_upd` / `_ro_del` triggers; PostgreSQL: a `__matview_trg_customer_sales__readonly` trigger; MySQL/MariaDB: the view is not updatable). |
+| Reader view | `customer_sales` | What applications query. Materialized views retain their declared logical SQL name. Writes to it are rejected (SQLite: `__matview_trg_customer_sales__ro_ins` / `_ro_upd` / `_ro_del` triggers; PostgreSQL: a `__matview_trg_customer_sales__readonly` trigger; MySQL/MariaDB: the view is not updatable, errors 1471/1288; on MySQL it reads the store through a merged derived table so queries use the store's indexes, and `information_schema.VIEWS.IS_UPDATABLE` reads `YES` there although every write is refused; MariaDB keeps `ALGORITHM = TEMPTABLE`, whose `IS_UPDATABLE` is `NO`). |
 | Backing table | `__matview_store_customer_sales` | Stores the materialized rows. |
 | Maintenance triggers | `__matview_trg_customer_sales__<table>_ai` / `_ad` / `_au` (PostgreSQL: statement-level, `__matview_trg_<hash>_customer_sales__<table>_bs` / `_ai` / `_au` / `_ad` / `_trunc`) | Apply the effect of each `INSERT` / `DELETE` / `UPDATE` on a source table (on PostgreSQL through generated trigger functions, see [PostgreSQL maintenance](#postgresql-maintenance)). |
 | Auxiliary tables and indexes | `__matview_...` | Reference counts and lookups needed by some query shapes. |
@@ -1428,6 +1428,19 @@ that sets and verifies the recursive-triggers pragma (no CLI;
 ```sql
 PRAGMA recursive_triggers = ON;   -- on every connection that writes source tables
 ```
+
+A view that calls a function SQLite does not have built in (an application
+function registered with `create_function(..., deterministic=True)`, or one from
+a loaded extension) needs that function on every writer connection as well, with
+the definition of the connection that registered the view: the maintenance
+triggers call it inside the writer's own statement. A connection without it
+fails every write to the source tables with `no such function`, and one with
+another definition stores values the live view does not return. Registration
+announces this with the note `SQLITE_APPLICATION_FUNCTION`, which names the
+registration call for each scalar (`create_function`), aggregate
+(`create_aggregate`) and window function and, for a loaded extension, says to
+load it on every writer connection (a function not registered
+`deterministic=True` is refused: `NONDETERMINISTIC_EXPR`).
 
 Because recursive triggers are enabled, a user trigger that updates its own
 source table fires again for its own UPDATE. Under SQLite's default it would

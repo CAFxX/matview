@@ -18,6 +18,7 @@ from ..engines import (
     Dialect,
     UnsupportedMaterializedViewError,
     _sqlglot_dialect,
+    ascii_fold,
 )
 from ..logical_ir import SelectItem
 from ..sql_frontend import (
@@ -47,6 +48,42 @@ def _scratch_table_ddl(table: Any) -> str:
 
 
 class SQLiteDialectMixin(MixinHost):
+    def _refuse_sqlite_double_quoted_strings(self) -> None:
+        """SQLite reads a double-quoted word that names no column as a string literal (`WHERE g = "a"`); the
+        parser reads a column, so the maintenance SQL would fail on every write with "no such column". A
+        double-quoted word that names no column of the tables read, no alias and no implicit rowid is such a
+        literal: refused, with the single-quoted spelling as the remedy. Names match as SQLite matches them,
+        folding ASCII case only (`"é"` does not name a column `É`). When a source is not in the schema
+        (a table function, a plain view) the columns are unknown and nothing is refused here."""
+        if self.dialect != Dialect.SQLITE or not self.raw_view.raw_select_sql:
+            return
+        try:
+            root = parse_sql_ast(self.raw_view.raw_select_sql, dialect=Dialect.SQLITE)
+        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
+            return  # Unparseable here: compilation reports it.
+        cte_names = {ascii_fold(cte.alias) for cte in root.find_all(sqlglot_exp.CTE)}
+        named = {"rowid", "oid", "_rowid_"}
+        for table in root.find_all(sqlglot_exp.Table):
+            if ascii_fold(table.name) in cte_names:
+                continue
+            read = self._schemas_lower.get(table.name.lower())
+            if read is None:
+                return
+            named.update(ascii_fold(column) for column in read.columns)
+        named.update(ascii_fold(alias.alias) for alias in root.find_all(sqlglot_exp.Alias))
+        named.update(
+            ascii_fold(column.name) for table_alias in root.find_all(sqlglot_exp.TableAlias) for column in table_alias.columns
+        )
+        for column in root.find_all(sqlglot_exp.Column):
+            word = column.this
+            if isinstance(word, sqlglot_exp.Identifier) and word.args.get("quoted") and ascii_fold(word.name) not in named:
+                literal = "'" + word.name.replace("'", "''") + "'"
+                raise UnsupportedMaterializedViewError(
+                    f"View '{self.logical_view_name}': \"{word.name}\" names no column of the tables it reads, so "
+                    f"SQLite reads it as the string literal {literal}, but matview would maintain it as a "
+                    f"column and fail on every write. Write the string literal with single quotes: {literal}."
+                )
+
     def _sqlite_ungrouped_columns(self, root: sqlglot_exp.Expr) -> List[sqlglot_exp.Column]:
         """The columns of ``root`` that a grouped SELECT reads outside every aggregate and GROUP BY key."""
 
