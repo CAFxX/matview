@@ -193,11 +193,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__customers_bu</code> BEFORE UPDATE ON customers FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__customers_bu</code> BEFORE UPDATE OF id, name, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_rows__customers_bu
-BEFORE UPDATE ON customers
+BEFORE UPDATE OF id, name, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_customer_order_rows (probe_key)
@@ -254,11 +254,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__customers_au</code> AFTER UPDATE OF id, name ON customers FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__customers_au</code> AFTER UPDATE OF id, name, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_rows__customers_au
-AFTER UPDATE OF id, name ON customers
+AFTER UPDATE OF id, name, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -305,11 +305,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__orders_bu</code> BEFORE UPDATE ON orders FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__orders_bu</code> BEFORE UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_rows__orders_bu
-BEFORE UPDATE ON orders
+BEFORE UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_customer_order_rows (probe_key)
@@ -366,11 +366,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__orders_au</code> AFTER UPDATE OF id, customer_id, amount ON orders FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_rows__orders_au</code> AFTER UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_rows</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_rows__orders_au
-AFTER UPDATE OF id, customer_id, amount ON orders
+AFTER UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders
 FOR EACH ROW
 WHEN
     NOT (

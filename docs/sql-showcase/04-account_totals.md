@@ -194,11 +194,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_bu</code> BEFORE UPDATE ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_bu</code> BEFORE UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_bu
-BEFORE UPDATE ON payments
+BEFORE UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_account_totals (probe_key)
@@ -1230,11 +1230,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_au
-AFTER UPDATE OF id, account, amount ON payments
+AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
@@ -2265,11 +2265,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_aus
-AFTER UPDATE OF id, account, amount ON payments
+AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
@@ -4559,11 +4559,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_au
-AFTER UPDATE OF id, account, amount ON payments
+AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
@@ -5777,11 +5777,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_aus
-AFTER UPDATE OF id, account, amount ON payments
+AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (

@@ -1404,7 +1404,10 @@ connection-pool hook) must run `PRAGMA recursive_triggers = ON` on that
 connection: the setting is per connection. Every maintained source table also
 has database-side `BEFORE INSERT` and `BEFORE UPDATE` guards that reject an
 `INSERT` or `UPDATE` from a connection with the pragma OFF before it changes
-source data: SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
+source data (the `UPDATE` guard fires only for an `UPDATE` that sets a column
+the view reads, a column of a primary key or unique index, or the rowid; a
+`CREATE UNIQUE INDEX` on a source table after registration makes `diff` report
+the view as drifted, so replace it to extend the guard): SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
 `REPLACE`, `UPDATE OR REPLACE`, or a constraint declared `ON CONFLICT REPLACE`)
 otherwise deletes conflicting rows without firing their `DELETE` triggers, so
 the materialized view would silently keep them, and a trigger cannot tell which

@@ -5459,8 +5459,12 @@ class TestSQLiteWriterConnectionGuards(unittest.TestCase):
         ]
         self.assertEqual(len(guards), 2)
         for event in ("INSERT", "UPDATE"):
-            matching = [ddl for ddl in guards if f"BEFORE {event} ON" in ddl.upper()]
+            matching = [ddl for ddl in guards if f"BEFORE {event} " in ddl.upper()]
             self.assertEqual(len(matching), 1, event)
+        # The UPDATE guard fires on the columns the view reads, the primary key
+        # (the rowid alias) and the rowid names; INSERT has no column list.
+        (update_guard,) = [ddl for ddl in guards if "BEFORE UPDATE " in ddl.upper()]
+        self.assertIn("BEFORE UPDATE OF id, g, v, rowid, _rowid_, oid ON t", update_guard)
         probes = [ddl for ddl in plan.trigger_ddls if "RAISE(ABORT" in ddl and "RAISE(IGNORE)" in ddl]
         self.assertEqual(len(probes), 1)
         self.assertIn("PRAGMA recursive_triggers = ON", probes[0])

@@ -1650,6 +1650,16 @@ class MaterializedViewManager:
                     )
                     if uq_sigs:
                         h.update(f"{ts.name}:mariadb_uqs:{';'.join(uq_sigs)}".encode("utf-8"))
+                if self.dialect == Dialect.SQLITE:
+                    # The SQLite writer-probe guard fires only for the columns
+                    # that can make UPDATE OR REPLACE delete another row
+                    # (`_sqlite_unique_key_columns`): a new or dropped unique
+                    # index changes which columns those are.
+                    uq_sigs = sorted(
+                        f"{','.join(idx.columns)}/{idx.where_clause or ''}" for idx in ts.indexes if idx.unique
+                    )
+                    if uq_sigs:
+                        h.update(f"{ts.name}:sqlite_uqs:{';'.join(uq_sigs)}".encode("utf-8"))
                 if ts.without_rowid:
                     h.update(f"{ts.name}:without_rowid".encode("utf-8"))
                 if ts.strict:

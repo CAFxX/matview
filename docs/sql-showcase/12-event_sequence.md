@@ -169,11 +169,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_bu</code> BEFORE UPDATE ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_bu</code> BEFORE UPDATE OF id, happened_at, rowid, _rowid_, oid ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_event_sequence__events_bu
-BEFORE UPDATE ON events
+BEFORE UPDATE OF id, happened_at, rowid, _rowid_, oid ON events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_event_sequence (probe_key)
@@ -218,11 +218,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_au</code> AFTER UPDATE OF id, happened_at ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_au</code> AFTER UPDATE OF id, happened_at, rowid, _rowid_, oid ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_event_sequence__events_au
-AFTER UPDATE OF id, happened_at ON events
+AFTER UPDATE OF id, happened_at, rowid, _rowid_, oid ON events
 FOR EACH ROW
 WHEN
     NOT (

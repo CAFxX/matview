@@ -157,7 +157,7 @@ BEGIN
     UNTIL __mv_rows <= 0 END REPEAT;
 END;""",
     "trigger_sqlite_before_guard": """CREATE TRIGGER {{ trg_name }}
-BEFORE {{ event }} ON {{ q_base_t }}
+BEFORE {{ event }}{{ of_clause }} ON {{ q_base_t }}
 FOR EACH ROW
 BEGIN
     INSERT INTO {{ q_probe_t }} (probe_key) VALUES (0);

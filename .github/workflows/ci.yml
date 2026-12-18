@@ -436,6 +436,7 @@ jobs:
             --task "python3 test_sql_construct_showcase.py" \
             --task "python3 scripts/sql_showcase.py --check" \
             --task "python3 test_sqlite_writer_connections.py" \
+            --task "python3 test_sqlite_maintenance_cost.py" \
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_cli_diff.py" \
             --task "python3 test_p1_pg_transition_vectorization.py" \

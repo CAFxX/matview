@@ -275,11 +275,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_bu</code> BEFORE UPDATE ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_bu</code> BEFORE UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_views_per_day__page_views_bu
-BEFORE UPDATE ON page_views
+BEFORE UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_views_per_day (probe_key)
@@ -447,11 +447,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF id, page, viewed_at, user_id ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_views_per_day__page_views_au
-AFTER UPDATE OF id, page, viewed_at, user_id ON page_views
+AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 WHEN
     NOT (
@@ -879,11 +879,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF id, page, viewed_at, user_id ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_views_per_day__page_views_au
-AFTER UPDATE OF id, page, viewed_at, user_id ON page_views
+AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 WHEN
     NOT (

@@ -175,11 +175,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_bu</code> BEFORE UPDATE ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_bu</code> BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__current_customers_bu
-BEFORE UPDATE ON current_customers
+BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON current_customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_all_customer_emails (probe_key)
@@ -308,11 +308,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_au</code> AFTER UPDATE OF id, email ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_au</code> AFTER UPDATE OF id, email, rowid, _rowid_, oid ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__current_customers_au
-AFTER UPDATE OF id, email ON current_customers
+AFTER UPDATE OF id, email, rowid, _rowid_, oid ON current_customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -441,11 +441,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_bu</code> BEFORE UPDATE ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_bu</code> BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__archived_customers_bu
-BEFORE UPDATE ON archived_customers
+BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_all_customer_emails (probe_key)
@@ -574,11 +574,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_au</code> AFTER UPDATE OF id, email ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_au</code> AFTER UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__archived_customers_au
-AFTER UPDATE OF id, email ON archived_customers
+AFTER UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers
 FOR EACH ROW
 WHEN
     NOT (

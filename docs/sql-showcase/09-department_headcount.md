@@ -164,11 +164,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_bu</code> BEFORE UPDATE ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_bu</code> BEFORE UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_bu
-BEFORE UPDATE ON employees
+BEFORE UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_department_headcount (probe_key)
@@ -266,11 +266,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_au
-AFTER UPDATE OF id, department_id, salary, active ON employees
+AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 WHEN
     NOT (
@@ -558,11 +558,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_au
-AFTER UPDATE OF id, department_id, salary, active ON employees
+AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 WHEN
     NOT (

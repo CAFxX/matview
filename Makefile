@@ -30,6 +30,7 @@ REGRESSION_TESTS = \
 	test_native_dml_interactions.py \
 	test_oracle_mutation_sensitivity.py \
 	test_sqlite_writer_connections.py \
+	test_sqlite_maintenance_cost.py \
 	test_registration_replacement.py \
 	test_registration_lifecycle.py \
 	test_registration_concurrent_writers.py \
