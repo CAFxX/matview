@@ -7447,6 +7447,11 @@ class DialectBaseMixin(MixinHost):
         return list(dict.fromkeys(self._group_col_alias(g) for g in grp_exprs))
 
     def _rewrite_expr_for_record(self, expr: str, record_prefix: Optional[str]) -> str:
+        """Qualify the base table's column names in ``expr`` with ``record_prefix``.
+
+        A token rewrite, valid only for an expression of the view's own row: it cannot tell a subquery's
+        columns from the base table's. The planner never routes an expression holding a subquery to an
+        incremental strategy that gets here (``_has_subquery_ast``)."""
         base_t = self.view.base_table
         base_alias = self.view.joins[0].alias if self.view.joins else base_t
         quals_lower = {q.lower() for q in (base_t, base_alias) if q}
@@ -7467,22 +7472,17 @@ class DialectBaseMixin(MixinHost):
         # Stack of (cast_paren_depth, in_type_region) so type names inside
         # CAST(... AS <type>) are never rewritten as table columns.
         cast_stack: List[List[Any]] = []
-        subquery_depth: Optional[int] = None  # paren depth of the outermost subquery being passed through
         while i < n:
             tk = toks[i]
             if tk.token_type == SQLGlotTokenType.L_PAREN:
                 paren_depth += 1
                 if i > 0 and toks[i - 1].text.upper() == "CAST":
                     cast_stack.append([paren_depth, False])
-                if subquery_depth is None and i + 1 < n and toks[i + 1].token_type == SQLGlotTokenType.SELECT:
-                    subquery_depth = paren_depth
                 i += 1
                 continue
             if tk.token_type == SQLGlotTokenType.R_PAREN:
                 if cast_stack and cast_stack[-1][0] == paren_depth:
                     cast_stack.pop()
-                if subquery_depth == paren_depth:
-                    subquery_depth = None
                 if paren_depth > 0:
                     paren_depth -= 1
                 i += 1
@@ -7584,9 +7584,8 @@ class DialectBaseMixin(MixinHost):
                 )
                 if not is_after_dot and not is_before_dot and not is_fn_call:
                     w_low = tk.text.lower()
-                    # SQLite's rowid is a column of the maintained source although no schema lists it; inside
-                    # a subquery the name belongs to the subquery's own table.
-                    if w_low in col_names_lower or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):
+                    # SQLite's rowid is a column of the maintained source although no schema lists it.
+                    if w_low in col_names_lower or self._is_implicit_sqlite_rowid(w_low):
                         actual_c = col_names_lower[w_low] if w_low in col_names_lower else w_low
                         q_actual = (
                             '"' + actual_c.replace('"', '""') + '"'
