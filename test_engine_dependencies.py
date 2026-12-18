@@ -1349,6 +1349,18 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                     self.assertEqual(self.store_oid(s), store)
                 s.assert_exact("after the failed script")
 
+    def test_apply_schema_ddl_reads_the_tables_of_a_view_from_the_catalog_not_from_its_plan(self) -> None:
+        """Compiling every registered view's plan on each DDL script cost one
+        extra rebuild of every plan (30 views: +846 queries, +90% latency): the
+        source tables are the ones recorded at registration."""
+        s = self.scenario(["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)"], "SELECT id, v FROM m3_t")
+        s.register()
+        assert s.manager is not None
+        with mock.patch.object(MaterializedViewManager, "_stored_plan", side_effect=AssertionError("a plan was compiled")):
+            s.manager.apply_schema_ddl("CREATE INDEX m3_t_v ON m3_t (v)", auto_sync_views=False)
+            self.assertEqual(s.manager._tables_by_view(), {"m3_mv": ['"public"."m3_t"']})
+        s.commit()
+
     def test_apply_schema_ddl_leaves_views_alone_unless_a_relation_they_read_changed(self) -> None:
         """Nothing is marked, and nothing rebuilt, for a script that leaves the
         relfilenode and the column slots of every table the view reads as they
