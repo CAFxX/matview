@@ -1009,7 +1009,7 @@ class FastTierTests(TmpCase):
         run = (
             "python3 scripts/ci_parallel.py --jobs 4 \\\n"
             '  --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \\\n'
-            '  --task "python3 mutation_testing.py --shard 0/2" \\\n'
+            '  --task "python3 mutation_testing.py --jobs 4" \\\n'
             '  --task "pytest -v -rxXs test_native_bulk_statements.py" \\\n'
             '  --serial "python3 test_concurrent_backfill.py"\n'
         )
@@ -1020,14 +1020,14 @@ class FastTierTests(TmpCase):
         self.assertEqual(ps.step_test_files(plain), ["test_cli_diff.py"])
         self.assertEqual(ps.step_test_files(ps.Step(5, "none", "run", "success", run="pyright")), [])
         # Narrowing keeps the runner's own options, drops unaffected tasks, and
-        # keeps tasks that are not test modules (here the mutation shard).
+        # keeps tasks that are not test modules (here the mutation run).
         narrowed = ps.filter_ci_parallel(
             run, lambda cmd: (m := ps._TEST_FILE_RE.search(cmd)) is None or m.group(1) == "test_concurrent_backfill.py")
         assert narrowed is not None
         words = shlex.split(narrowed)
         self.assertEqual(words[:4], ["python3", "scripts/ci_parallel.py", "--jobs", "4"])
         self.assertEqual([w for w in words if w.startswith(("python3 ", "pytest "))],
-                         ["python3 mutation_testing.py --shard 0/2", "python3 test_concurrent_backfill.py"])
+                         ["python3 mutation_testing.py --jobs 4", "python3 test_concurrent_backfill.py"])
         self.assertIn("--serial", words)
         self.assertIsNone(ps.filter_ci_parallel(run, lambda cmd: False))
         self.assertIsNone(ps.parse_ci_parallel("python3 test_cli_diff.py"))
@@ -1047,7 +1047,7 @@ class FastTierTests(TmpCase):
         run_fake(repo, runner, self.tmp, tier="fast")
         pools = [s for s, _ in runner.scripts() if "scripts/ci_parallel.py" in s]
         self.assertTrue(pools, "the sqlite job's parallel pool was not run in the fast tier")
-        self.assertEqual(sum("mutation_testing.py --shard 0/" in s for s in pools), 1,
+        self.assertEqual(sum("mutation_testing.py --jobs " in s for s in pools), 1,
                          "the fast tier runs the mutation job's pool once")
         for script in pools:
             tasks = set(re.findall(r"(test_\w+\.py)", script))

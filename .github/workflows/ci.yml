@@ -111,9 +111,9 @@ name: CI — Multi-Engine Materialized View Tests
 # scripts/ci_parallel.py: each task gets its own database on the job's server
 # (created and dropped by the runner; the step DSN names only the server), its
 # own TMPDIR and its own fuzz manifest. test_matview_sync.py runs as shards
-# (--suites, Suite 12 split by --seed-shard) and the curated mutants as
-# mutation_testing.py --shard i/12 tasks in sqlite-mutation
-# (test_p2_ci_matrix_verification.py checks that both partitions are exact, and
+# (--suites, Suite 12 split by --seed-shard) and the curated mutants as one
+# mutation_testing.py --jobs 4 task in sqlite-mutation
+# (test_p2_ci_matrix_verification.py checks that both run everything once, and
 # pins the test programs of every gate job). On the live-engine jobs
 # --one-at-a-time keeps modules that read server-wide lock caches from
 # overlapping each other, and modules with deliberate timing (negative waits,
@@ -548,21 +548,15 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
-      - name: Run the curated mutation sensitivity shards in parallel (one TMPDIR per task)
+      # One process takes the mutants from one queue with four workers: fixed
+      # shards left one shard holding a slow target test's ten mutants (499 s of
+      # an 806 s pool in run 50140163926) while the other slots idled. The task
+      # timeout leaves room below the job timeout on a slow runner (3279 s of
+      # mutant runs on 4 vCPUs in that run's slowest cell).
+      - name: Run the curated mutation sensitivity check (one TMPDIR)
         run: |
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 mutation_testing.py --shard 0/12" \
-            --task "python3 mutation_testing.py --shard 1/12" \
-            --task "python3 mutation_testing.py --shard 2/12" \
-            --task "python3 mutation_testing.py --shard 3/12" \
-            --task "python3 mutation_testing.py --shard 4/12" \
-            --task "python3 mutation_testing.py --shard 5/12" \
-            --task "python3 mutation_testing.py --shard 6/12" \
-            --task "python3 mutation_testing.py --shard 7/12" \
-            --task "python3 mutation_testing.py --shard 8/12" \
-            --task "python3 mutation_testing.py --shard 9/12" \
-            --task "python3 mutation_testing.py --shard 10/12" \
-            --task "python3 mutation_testing.py --shard 11/12"
+          python3 scripts/ci_parallel.py --jobs 1 --task-timeout 1380 --durations ci-durations.json \
+            --task "python3 mutation_testing.py --jobs 4"
 
       - name: Save recorded task durations
         if: always()

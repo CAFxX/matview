@@ -250,7 +250,7 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 - Splits that must stay exact, all checked by
   `test_p2_ci_matrix_verification.py`: `test_matview_sync.py` shards
   (`--suites`, Suite 12 with `--seed-shard`) run every suite once; the
-  `mutation_testing.py --shard i/n` tasks run every mutant once; a pytest module
+  one `mutation_testing.py --jobs N` task runs every mutant once; a pytest module
   split between the phases uses `-k EXPR` and `-k 'not (EXPR)'`; and every gate
   job's set of test programs is pinned (`GATE_JOB_PROGRAMS`; the `sqlite` job
   runs every `test_*.py` except the PostgreSQL-only ones), so dropping a module

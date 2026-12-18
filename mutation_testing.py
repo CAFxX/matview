@@ -6,13 +6,13 @@ Manual invocation:
     python mutation_testing.py NAME [...]   # selected mutants by name
     python mutation_testing.py --list       # list mutants and their targets
     python mutation_testing.py --jobs 4     # same, four mutants at a time
-    python mutation_testing.py --shard 1/3  # the second of three disjoint shards
 
-CI runs this diagnostic in every PR-gate SQLite job (Python 3.11 and 3.15),
-as ``--shard i/n`` tasks of the job's parallel pool (scripts/ci_parallel.py).
+CI runs this diagnostic in the PR-gate ``sqlite-mutation`` jobs (Python 3.11
+and 3.15) as one ``--jobs 4`` task of the job's pool (scripts/ci_parallel.py).
 Mutants are independent (each runs in its own temporary copy of the tree), so
-``--jobs N`` runs N of them at once and ``--shard i/n`` selects every n-th
-mutant of the catalogue; every mutant belongs to exactly one shard.
+``--jobs N`` runs N of them at once, taken from one queue (``run_order``): a
+worker that finishes takes the next mutant, so one slow target test cannot
+hold back the others the way a fixed split into shards did.
 
 Production code lives in the modular ``matview`` package; ``matview_sync.py``
 is only a re-exporting facade. Each mutant therefore names the package module
@@ -4631,36 +4631,24 @@ def _select(names: Iterable[str]) -> List[Mutant]:
     return [by_name[n] for n in wanted]
 
 
-def _parse_shard(text: str) -> Tuple[int, int]:
-    try:
-        index_s, count_s = text.split("/")
-        index, count = int(index_s), int(count_s)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"expected INDEX/COUNT, got {text!r}") from None
-    if count < 1 or not 0 <= index < count:
-        raise argparse.ArgumentTypeError(f"shard {text!r}: need 0 <= INDEX < COUNT")
-    return index, count
+def run_order(mutants: Sequence[Mutant]) -> List[Mutant]:
+    """The order the workers take ``mutants`` in: round-robin over the target tests,
+    the targets with the most mutants first (ties by name).
 
-
-def shard_of(mutants: Sequence[Mutant], index: int, count: int) -> List[Mutant]:
-    """The ``index``-th of ``count`` disjoint shards of ``mutants``.
-
-    Mutants that share a target test stay together, so each target's pristine
-    baseline runs in exactly one shard. Target groups are dealt greedily (the
-    heaviest first, one baseline plus one run per mutant) to the least loaded
-    shard, which keeps the shards balanced. The partition depends only on the
-    catalogue, so every mutant belongs to exactly one shard.
+    The first round holds one mutant of every target, which runs that target's
+    baseline (``_Baselines``), so the workers seldom wait for a baseline another
+    worker is still running; a target's later mutants are spread over the run
+    rather than queued back to back at its end. Costs are not known in advance:
+    the round-robin bounds the tail to about one target-test run. The result is
+    a permutation of ``mutants`` that keeps each target's mutants in catalogue
+    order.
     """
     groups: dict[str, List[Mutant]] = {}
     for mutant in mutants:
         groups.setdefault(mutant.target_test, []).append(mutant)
-    load = [0] * count
-    owner: dict[str, int] = {}
-    for target, members in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        shard = min(range(count), key=lambda i: (load[i], i))
-        owner[target] = shard
-        load[shard] += 1 + len(members)
-    return [m for m in mutants if owner[m.target_test] == index]
+    ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    rounds = max((len(members) for members in groups.values()), default=0)
+    return [members[r] for r in range(rounds) for _, members in ordered if r < len(members)]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -4668,8 +4656,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("names", nargs="*", metavar="NAME", help="run only these mutants (default: all)")
     ap.add_argument("--list", action="store_true", help="list mutants and their target tests")
     ap.add_argument("--jobs", type=int, default=1, help="mutants run at the same time (default 1)")
-    ap.add_argument("--shard", type=_parse_shard, metavar="I/N", default=None,
-                    help="run only the I-th of N disjoint shards of the selected mutants (0-based)")
     args = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.jobs < 1:
         ap.error("--jobs must be >= 1")
@@ -4679,12 +4665,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     try:
         validate_catalog(MUTANTS)
-        selected = _select(args.names)
+        selected = run_order(_select(args.names))
     except RuntimeError as exc:
         print(f"MUTATION TESTING FAILED: {exc}", file=sys.stderr)
         return 1
-    if args.shard is not None:
-        selected = shard_of(selected, *args.shard)
 
     failures: List[str] = []
     baselines = _Baselines()
