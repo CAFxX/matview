@@ -160,6 +160,19 @@ class UpdateOfCoversEveryReadColumnTests(SqliteCostTestCase):
         self.run_differential(conn, "mv", select_sql, statements)
 
 
+class RowidReadByASubqueryTests(SqliteCostTestCase):
+    """A view that reads another table's implicit rowid sees `SET rowid = ...` on that table."""
+
+    def test_set_rowid_of_a_table_without_an_alias_column(self) -> None:
+        conn = new_db(
+            "CREATE TABLE t(id INTEGER, x INTEGER, g INTEGER); CREATE TABLE u(k INTEGER, y INTEGER);",
+            ("INSERT INTO t VALUES (10, 1, 1), (20, 2, 1)", "INSERT INTO u VALUES (1, 1), (2, 7)"),
+        )
+        select_sql = "SELECT x, COUNT(*) AS n FROM t WHERE x IN (SELECT oid FROM u) GROUP BY x"
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+        self.run_differential(conn, "mv", select_sql, ["UPDATE u SET rowid = 200 WHERE k = 1", "UPDATE u SET rowid = 1 WHERE k = 1"])
+
+
 class ReplaceGuardTests(unittest.TestCase):
     """``UPDATE OR REPLACE`` deletes a conflicting row without its DELETE trigger unless recursive triggers are on."""
 
@@ -173,7 +186,9 @@ class ReplaceGuardTests(unittest.TestCase):
         CREATE UNIQUE INDEX t_partial ON t(ph) WHERE other > 0;
         INSERT INTO t VALUES (1, 0, 10, 1, 1, 1, 1, 1, 1, 0, 1), (2, 0, 20, 2, 2, 2, 2, 2, 0, 0, 2), (3, 1, 30, 3, 3, 3, 3, 3, 1, 0, 3);
     """
-    VIEW = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g"
+    # No SUM: a SUM view lists every primary-key and index column in the UPDATE
+    # triggers for its scan order, which would hide a guard that ignored them.
+    VIEW = "SELECT g, COUNT(*) AS n, MAX(v) AS m FROM t GROUP BY g"
 
     def _db(self, path: str) -> sqlite3.Connection:
         setup = sqlite3.connect(path)
