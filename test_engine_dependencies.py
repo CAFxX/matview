@@ -1069,6 +1069,44 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 self.assertEqual(self.drift(s), "ok")
                 s.assert_exact(ddl)
 
+    def test_the_signature_does_not_depend_on_the_callers_search_path(self) -> None:
+        """Two sessions with different search_paths see the same view: neither
+        reports drift, whichever registered it. The catalog deparsers (function
+        bodies and signatures, defaults, generated columns, indexes, check
+        constraints) qualify a name only when the path cannot see it, so the
+        evidence must be read under a fixed path. (The catalog table is looked
+        up through the path too: every path here starts with public.)"""
+        setup = [
+            "CREATE SCHEMA m3s",
+            "CREATE TYPE m3s.mood AS ENUM ('a', 'b')",
+            "CREATE FUNCTION m3s.g(x int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT x + 1'",
+            "CREATE FUNCTION m3s.f(x int, m m3s.mood DEFAULT 'a') RETURNS int IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT m3s.g(x) * 2; END",
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT DEFAULT m3s.g(1), gv INT GENERATED ALWAYS AS (m3s.g(v)) STORED, "
+            "CHECK (m3s.g(v) > 0))",
+            "CREATE INDEX m3_t_gi ON m3_t (m3s.g(v))",
+            "INSERT INTO m3_t (id, v) VALUES (1, 10), (2, 20)",
+        ]
+        for registering, checking in (("public", "public, m3s"), ("public, m3s", "public")):
+            with self.subTest(registered_under=registering, checked_under=checking):
+                s = self.scenario(setup, "SELECT id, m3s.f(v) AS fv, gv FROM m3_t")
+                if self.server_version(s) < 140000:
+                    self.skipTest("BEGIN ATOMIC function bodies need PostgreSQL 14")
+                _run(s.conn, f"SET search_path = {registering}")
+                s.commit()
+                s.register()
+                other = self.e.connect()
+                self.addCleanup(other.close)
+                _run(other, f"SET search_path = {checking}")
+                other.commit()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    manager = MaterializedViewManager(other)
+                    status = manager.check_schema_drift()["m3_mv"]
+                other.commit()
+                self.assertEqual(status, "ok")
+                self.assertEqual(self.drift(s), "ok")
+                s.assert_exact("registration")
+
     def test_a_new_stored_generation_expression_is_drift(self) -> None:
         """ALTER COLUMN .. SET EXPRESSION (PostgreSQL 17+) recomputes a stored
         generated column in place. Another schema holds a table of the same
