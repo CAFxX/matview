@@ -276,10 +276,12 @@ def _value_key(value: Any, *, float_class_only: bool = False, bridge_numeric: bo
     Native runs never bridge."""
     if value is None:
         return ("null",)
+    if float_class_only and isinstance(value, float):
+        return ("float~", _float_class(value))
     if bridge_numeric and isinstance(value, (bool, int, float, Decimal)):
         return _bridged_number_key(value)
     if isinstance(value, float):
-        return ("float~", _float_class(value)) if float_class_only else ("float", _float_bits(value))
+        return ("float", _float_bits(value))
     if isinstance(value, Decimal):
         return ("Decimal", value.as_tuple())
     if isinstance(value, (bytes, bytearray, memoryview)):
