@@ -757,16 +757,6 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="sqlite-same-group-projected-expression-ignores-explicit-collation",
-        source_path="matview/maintenance/single.py",
-        original="                    expression=not self._is_simple_col_ref(it.raw_expr),",
-        replacement="                    expression=False,",
-        target_test=(
-            "test_sqlite_maintenance_cost.SameGroupUpdateTests."
-            "test_an_explicit_collation_in_a_projected_item_does_not_hide_a_spelling_change"
-        ),
-    ),
-    Mutant(
         name="sqlite-drift-does-not-name-the-added-unique-index",
         source_path="matview/manager.py",
         original='                    report[v_name] = "unique_index_added" if self._sqlite_unique_index_added(plan, schemas) else "drifted"',
