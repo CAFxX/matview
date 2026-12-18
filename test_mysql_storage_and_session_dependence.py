@@ -1241,6 +1241,35 @@ def test_a_bulk_change_from_a_session_with_other_settings_is_exact(make_env, tar
 
 
 @pytest.mark.parametrize("target", MYSQL)
+def test_a_session_with_other_settings_finds_the_views_registered_under_theirs_unchanged(make_env, target: Target) -> None:
+    """The drift check (and the repair, which recompiles the same way) types a quotient or a concatenation under
+    the settings the view was registered with, not under the caller's: a caller with another
+    ``div_precision_increment`` sees no drift, and a repair does not refuse or rebuild."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, tx VARCHAR(200))"])
+    env.execute("INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b')")
+    env.commit()
+    env.views = [
+        ViewDef("v_q", "SELECT id, v / 3 AS q FROM t"),
+        ViewDef("v_avg", "SELECT g, AVG(v) AS a, SUM(v / 7) AS m FROM t GROUP BY g"),
+        _GC_VIEW,
+    ]
+    env.execute("SET SESSION group_concat_max_len = 300")
+    for vd in env.views:
+        env.register(vd)
+    env.check("registered")
+    caller = env.connect()
+    caller.cursor().execute("SET SESSION div_precision_increment = 1")
+    caller.cursor().execute("SET SESSION group_concat_max_len = 3")
+    other = MaterializedViewManager(caller, dialect=target.dialect)
+    assert other.check_schema_drift() == {"v_q": "ok", "v_avg": "ok", "v_gc": "ok"}
+    other.repair_view()
+    caller.commit()
+    env.check("after the repair from the other session")
+    assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=caller) == ((1,),)
+    assert env.manager.check_schema_drift() == {"v_q": "ok", "v_avg": "ok", "v_gc": "ok"}
+
+
+@pytest.mark.parametrize("target", MYSQL)
 def test_a_group_concat_bulk_change_from_a_session_with_a_longer_max_len_is_refused_with_the_remedy(make_env, target: Target) -> None:
     """The refill runs under the registered length: a result longer than it is refused with the remedy (as at
     registration and at a write), not stored longer than a later read of the view under the same length gives."""
