@@ -409,13 +409,13 @@ BEGIN
             AND IS_USED_LOCK(CONCAT('__matview_bypass:', CONNECTION_ID())) <=> CONNECTION_ID()) THEN
 {% if pins %}
     BEGIN
-        -- Session settings the statements below depend on are pinned for their duration and restored,
-        -- also when one of them fails.
+{# The settings the statements below depend on are pinned for their duration and restored, also when one
+   of them fails. No SQL comments here: the server keeps them in every stored trigger body. #}
 {% for pin in pins %}
         DECLARE __mv_pin_{{ loop.index }} {{ pin.decl_type }} DEFAULT @@SESSION.{{ pin.name }};
 {% endfor %}
 {% if group_concat_cut_message %}
-        -- A cut GROUP_CONCAT is an error in a strict DML statement (a plain SELECT cuts silently).
+{# A cut GROUP_CONCAT is an error in a strict DML statement (a plain SELECT cuts silently). #}
         DECLARE EXIT HANDLER FOR 1260
         BEGIN
 {% for pin in pins %}
