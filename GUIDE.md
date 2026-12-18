@@ -968,8 +968,8 @@ PR gate ([`ci.yml`](.github/workflows/ci.yml); required, every pull request; fix
 | --- | --- | --- |
 | SQLite 3 (Python 3.11) | 3.11 | SQLite bundled with CPython (`sqlite3`) |
 | SQLite 3 (Python 3.15) | 3.15 | SQLite bundled with CPython (`sqlite3`) |
-| SQLite 3 mutation sensitivity + differential fuzzer (Python 3.11) | 3.11 | SQLite bundled with CPython (`sqlite3`) |
-| SQLite 3 mutation sensitivity + differential fuzzer (Python 3.15) | 3.15 | SQLite bundled with CPython (`sqlite3`) |
+| SQLite 3 mutation sensitivity (Python 3.11) | 3.11 | SQLite bundled with CPython (`sqlite3`) |
+| SQLite 3 mutation sensitivity (Python 3.15) | 3.15 | SQLite bundled with CPython (`sqlite3`) |
 | SQLite drivers (APSW, SQLCipher 4, Turso libSQL) | 3.12 | SQLite via `apsw`, `sqlcipher3-binary`, `libsql-experimental` |
 | PostgreSQL 15 (suites,modules) | 3.12 | `postgres:15` |
 | PostgreSQL 18 (suites,modules) | 3.12 | `postgres:18` |

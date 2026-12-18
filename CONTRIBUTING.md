@@ -262,7 +262,7 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 - When adding a test module, add it to the `sqlite` pool and, if it uses a live
   engine, to those jobs' pools and `GATE_JOB_PROGRAMS`; add it to the Makefile.
 - M4 census ([`m4_census.py`](m4_census.py), slice S0 of the compile-from-the-bound-form
-  restructure): the pool steps of the `sqlite` and `sqlite-mutation` jobs (Python 3.11
+  restructure): the pool step of the `sqlite` job (Python 3.11
   cell), and of the `postgres` (15 and 18 matrix: version 18), `mysql` (8.4) and
   `mysql-compat` (MariaDB 11.8) jobs, record for every compile the corpus modules
   perform the maintenance strategy, the stored column types, the trigger tables and the

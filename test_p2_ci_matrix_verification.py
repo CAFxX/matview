@@ -1240,7 +1240,7 @@ _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
 """.split())
 GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
-    "sqlite-mutation": frozenset({"mutation_testing", "test_matview_sync"}),
+    "sqlite-mutation": frozenset({"mutation_testing"}),
     "sqlite-compat": frozenset(
         "test_matview_sync test_p1_manager_safety test_registration_lifecycle "
         "test_sqlite_distinct_filtered_aggregates".split()),
@@ -2202,14 +2202,8 @@ class TestEmulatedBackendSkip(unittest.TestCase):
 _SUITE_KEYS = [str(i) for i in range(1, 14)] + ["unit"]
 
 
-# Jobs that run part of another job's suites for runner time: same matrix, so
-# each cell of the two together is one engine cell of the gate.
-_SUITE_COMPANIONS = {"sqlite-mutation": "sqlite"}
-
-
 def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
-    """Every gate job that runs test_matview_sync.py must run every suite exactly once
-    (a job in _SUITE_COMPANIONS counts together with the job it relieves).
+    """Every gate job that runs test_matview_sync.py must run every suite exactly once.
 
     A job either runs it unsharded (no ``--suites``) or as ``--suites`` shards that
     partition suites 1-13 + unit; Suite 12 may be split further by ``--seed-shard i/n``
@@ -2222,11 +2216,8 @@ def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
     jobs = workflow.get("jobs") or {}
     cell_calls: Dict[str, List[str]] = {}
     for jid, job in jobs.items():
-        owner = _SUITE_COMPANIONS.get(jid, jid)
-        if owner != jid and (job.get("strategy") or {}).get("matrix") != (jobs[owner].get("strategy") or {}).get("matrix"):
-            errors.append(f"{jid}: runs suites of {owner} but its matrix differs")
         for step in job.get("steps") or []:
-            cell_calls.setdefault(owner, []).extend(re.findall(
+            cell_calls.setdefault(jid, []).extend(re.findall(
                 r"test_matview_sync\.py((?: --[\w-]+(?: [^\s\"\\]+)?)*)", str(step.get("run") or "")))
     for jid, calls in cell_calls.items():
         calls = [c for c in calls if "--fuzz" not in c]
@@ -2303,16 +2294,14 @@ class TestMatviewSyncSharding(unittest.TestCase):
     def test_ci_shards_partition_every_suite(self) -> None:
         self.assertEqual(matview_sync_partition_errors(_all_workflows()["ci.yml"]), [])
 
-    def test_companion_job_suites_count_with_the_job_they_relieve(self) -> None:
+    def test_a_doubled_seed_shard_is_reported(self) -> None:
         import copy
 
         wf = copy.deepcopy(_all_workflows()["ci.yml"])
-        wf["jobs"]["sqlite-mutation"]["strategy"]["matrix"]["python-version"] = ["3.11"]
-        pool = next(s for s in wf["jobs"]["sqlite-mutation"]["steps"] if "ci_parallel.py" in str(s.get("run")))
+        pool = next(s for s in wf["jobs"]["sqlite"]["steps"] if "ci_parallel.py" in str(s.get("run")))
         pool["run"] = pool["run"].replace("--seed-shard 1/2", "--seed-shard 0/2")
         errors = matview_sync_partition_errors(wf)
-        self.assertTrue(any("matrix differs" in e for e in errors), errors)
-        self.assertTrue(any("sqlite: Suite 12 seed shards" in e for e in errors), errors)
+        self.assertTrue(any("sqlite: Suite 12 seed shards of /2 are [0, 0]" in e for e in errors), errors)
 
     def test_deferred_sweep_parts_partition_every_suite(self) -> None:
         PART_COUNT, part_tasks = _suite_parts().PART_COUNT, _suite_parts().part_tasks
