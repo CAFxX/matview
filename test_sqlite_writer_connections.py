@@ -323,7 +323,9 @@ class WriterInitializerTests(unittest.TestCase):
                     conn.execute(f"PRAGMA recursive_triggers = {'ON' if configured else 'OFF'}")
                     conn.executescript(self._NORMALIZE_SCHEMA + self._NORMALIZE_TRIGGER.format(guard=""))
                     if configured:
-                        with self.assertRaisesRegex(sqlite3.OperationalError, "too many levels of trigger recursion"):
+                        # SQLite 3.54 words the same SQLITE_MAX_TRIGGER_DEPTH error "triggers nested too deep".
+                        depth_error = "too many levels of trigger recursion|triggers nested too deep"
+                        with self.assertRaisesRegex(sqlite3.OperationalError, depth_error):
                             conn.execute("UPDATE norm_rows SET value = '  n  ' WHERE id = 1")
                     else:
                         conn.execute("UPDATE norm_rows SET value = '  n  ' WHERE id = 1")

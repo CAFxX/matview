@@ -74,6 +74,21 @@ ALREADY_EXACT = (
     "SELECT id FROM t WHERE t.rowid > 1",
     "SELECT t.id, u.y FROM t JOIN u ON u.k = t.rowid",
 )
+# `rowid` inside a subquery is the subquery's own table's, in every position the subquery can take. Such
+# expressions are never handed to the token rewriter that qualifies the base table's columns with NEW/OLD
+# (the planner keeps a subquery out of the incremental strategies); were one handed over, an unguarded
+# `rowid` would read the written row's.
+SUBQUERY_ROWIDS = (
+    "SELECT id, (SELECT y FROM u WHERE rowid = 2) AS s FROM t",
+    "SELECT id, (SELECT MAX(rowid) FROM u) AS s FROM t",
+    "SELECT g, MAX(x) AS s FROM t WHERE x > (SELECT MIN(rowid) FROM u) GROUP BY g",
+    "SELECT g, COUNT(*) AS s FROM t GROUP BY g, (SELECT MAX(rowid) FROM u)",
+    "SELECT g, COUNT(*) AS s FROM t GROUP BY g HAVING MAX(x) > (SELECT MIN(rowid) FROM u)",
+    "SELECT id, x FROM t WHERE x > (SELECT MAX(rowid) FROM u WHERE u.k < t.x)",
+    "SELECT g, SUM(CASE WHEN x IN (SELECT rowid FROM u) THEN 1 ELSE 0 END) AS n FROM t GROUP BY g",
+    "SELECT (SELECT COUNT(*) FROM u WHERE rowid <= t.x) AS k, COUNT(*) AS n FROM t GROUP BY 1",
+    "SELECT id, x FROM t ORDER BY (SELECT COUNT(*) FROM u WHERE rowid <= t.x), id",
+)
 
 
 def _rows(conn: sqlite3.Connection, sql: str) -> Counter:
@@ -110,6 +125,24 @@ class SqliteImplicitRowidTests(unittest.TestCase):
                         self.assertNotIn(CODE, codes)
                     else:
                         self.assertIn(CODE, codes)
+
+    def test_a_subquery_rowid_is_its_own_tables_in_every_position(self) -> None:
+        from unittest import mock
+
+        from matview.dialects.base import DialectBaseMixin
+
+        rewritten: List[str] = []
+        original = DialectBaseMixin._rewrite_expr_for_record
+
+        def spy(self: Any, expr: str, record_prefix: Any) -> str:
+            rewritten.append(expr)
+            return original(self, expr, record_prefix)
+
+        for view in SUBQUERY_ROWIDS:
+            with self.subTest(view=view), mock.patch.object(DialectBaseMixin, "_rewrite_expr_for_record", spy):
+                self._run(PINNED, view, WRITES)
+        self.assertTrue(rewritten, "the spy saw no rewrite at all: it no longer observes the generator")
+        self.assertFalse([e for e in rewritten if "select" in e.lower()], rewritten)
 
     def test_a_without_rowid_source_joined_with_a_rowid_one(self) -> None:
         table = "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, x INTEGER, g INTEGER) WITHOUT ROWID"

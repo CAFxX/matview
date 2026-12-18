@@ -169,11 +169,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_bu</code> BEFORE UPDATE ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_bu</code> BEFORE UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_bu
-BEFORE UPDATE ON customers
+BEFORE UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_active_customer_labels (probe_key)
@@ -220,11 +220,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_au
-AFTER UPDATE OF id, name, region, active, deleted_at ON customers
+AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -391,11 +391,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_au
-AFTER UPDATE OF id, name, region, active, deleted_at ON customers
+AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 WHEN
     NOT (

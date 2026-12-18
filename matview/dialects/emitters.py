@@ -20,7 +20,12 @@ from ..engines import (
     MaintenanceStrategy,
     _sqlglot_dialect,
 )
-from ..logical_ir import IncrementalBackfillSpec, MaterializedViewPlan
+from ..logical_ir import (
+    IncrementalBackfillSpec,
+    MaterializedViewPlan,
+    SessionPin,
+    TableSchema,
+)
 from ..nondeterminism import is_timestamp
 from ..sql_frontend import (
     _ast_table_expr,
@@ -650,8 +655,15 @@ class DialectEmitMixin(MixinHost):
         new: str,
         is_nullable: bool,
         col_type: Optional[str] = None,
+        *,
+        expression: bool = False,
     ) -> str:
         """True only when the OLD and NEW values are identical, not merely equal.
+
+        ``expression`` (SQLite): the operands are expressions, not column
+        references, and may carry an explicit ``COLLATE`` (``name COLLATE
+        NOCASE``) that takes precedence over the ``COLLATE BINARY`` below, so
+        the stored bytes are compared as well.
 
         Equality is not identity: under a case-insensitive or PAD SPACE
         collation 'ab' = 'AB ' holds, yet the view returns the new value.
@@ -687,7 +699,8 @@ class DialectEmitMixin(MixinHost):
         # REAL -0.0 IS 0.0 is true with matching typeof('real') yet the stored
         # sign differs, so a REAL zero is never treated as unchanged.
         eq = f"{old} IS {new} COLLATE BINARY" if is_nullable else f"{old} = {new} COLLATE BINARY"
-        return f"({eq} AND typeof({old}) = typeof({new}) AND NOT (typeof({old}) = 'real' AND {old} = 0.0))"
+        same_bytes = f" AND CAST({old} AS BLOB) IS CAST({new} AS BLOB)" if expression else ""
+        return f"({eq}{same_bytes} AND typeof({old}) = typeof({new}) AND NOT (typeof({old}) = 'real' AND {old} = 0.0))"
 
     def _sqlite_full_rebuild_stmts(
         self,
@@ -761,6 +774,44 @@ class DialectEmitMixin(MixinHost):
         if not multi_source:
             return None
         return mysql_read_committed_guard_sql(self.engine_version.major)
+
+    @staticmethod
+    def _sqlite_index_entry_columns(entry: str, ts: TableSchema) -> List[str]:
+        """Table columns an index key entry reads: a plain column is itself, an
+        expression (``y + 0``, ``abs(y)``, ``x COLLATE NOCASE``) is the columns
+        it references. An entry that does not parse may read any column."""
+        by_lower = {name.lower(): name for name in ts.columns}
+        if entry.lower() in by_lower:
+            return [by_lower[entry.lower()]]
+        try:
+            node = parse_sql_ast(entry, dialect=Dialect.SQLITE)
+        except sqlglot.errors.SqlglotError:
+            return list(ts.columns)
+        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]
+
+    def _sqlite_unique_key_columns(self, ts: TableSchema) -> Optional[List[str]]:
+        """Columns whose UPDATE can make a UNIQUE or PRIMARY KEY constraint
+        conflict with another row, and so make ``UPDATE OR REPLACE`` (or a
+        ``ON CONFLICT REPLACE`` constraint) delete that row: the primary key,
+        every column a unique index key or its ``WHERE`` reads. ``None`` when
+        that set is not decidable (a generated column takes part, or a partial
+        index predicate does not parse): the caller must then assume any column."""
+        by_lower = {name.lower(): name for name in ts.columns}
+        cols = [c.name for c in ts.columns.values() if c.primary_key] + list(ts.pk_columns)
+        for ix in ts.indexes:
+            if not ix.unique:
+                continue
+            cols += [col for entry in ix.columns for col in self._sqlite_index_entry_columns(entry, ts)]
+            if ix.where_clause:
+                try:
+                    where = parse_sql_ast(ix.where_clause, dialect=Dialect.SQLITE)
+                except sqlglot.errors.SqlglotError:
+                    return None
+                cols += [by_lower[c.name.lower()] for c in where.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]
+        unique_cols = list(dict.fromkeys(by_lower.get(c.lower(), c) for c in cols))
+        if any(ts.columns[c].generated for c in unique_cols if c in ts.columns):
+            return None
+        return unique_cols
 
     def _sqlite_writer_probe_table(self) -> str:
         """Name of the view's always-empty SQLite writer-probe table."""
@@ -925,13 +976,36 @@ class DialectEmitMixin(MixinHost):
         refs_generated = t_schema is not None and any(
             (cd := schema_cols_by_lower.get(c.lower())) is not None and cd.generated for c in ref_cols
         )
+        # `UPDATE t SET rowid = ...` (or `_rowid_`/`oid`) matches an `OF` list by
+        # the name written in the SET list, never by the INTEGER PRIMARY KEY
+        # alias column it also changes, so those names are listed explicitly.
+        rowid_names = (
+            []
+            if t_schema is None or t_schema.without_rowid
+            else [a for a in ("rowid", "_rowid_", "oid") if a not in schema_cols_by_lower]
+        )
+        restricted_cols = [*ref_cols, *order_cols]
+        upd_of_cols = list(restricted_cols)
+        if any((cd := schema_cols_by_lower.get(c.lower())) is not None and cd.is_rowid_alias for c in restricted_cols):
+            upd_of_cols += rowid_names
         upd_of_clause = (
-            f" OF {', '.join(self._q(c) for c in [*ref_cols, *order_cols])}"
+            f" OF {', '.join(self._q(c) for c in upd_of_cols)}"
             if ref_cols
             and self.dialect == Dialect.SQLITE
             and not refs_generated
             and not implicit_rowid_aliases
             and not order_rowid_aliases
+            else ""
+        )
+        # The writer-probe guard rejects an unconfigured connection before a
+        # REPLACE conflict can delete a row without firing its DELETE trigger.
+        # Only an UPDATE that sets a column read by the view, a column that can
+        # conflict with another row, or the rowid can matter: it fires on
+        # those alone, and on every UPDATE when that set is not decidable.
+        unique_key_cols = self._sqlite_unique_key_columns(t_schema) if t_schema is not None else None
+        guard_of_clause = (
+            f" OF {', '.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols, *rowid_names]))}"
+            if upd_of_clause and unique_key_cols is not None
             else ""
         )
 
@@ -1009,12 +1083,13 @@ class DialectEmitMixin(MixinHost):
                     "trigger_sqlite_before_guard",
                     trg_name=guard_name,
                     event=event,
+                    of_clause=of_clause,
                     q_base_t=q_base_t,
                     q_probe_t=probe_t,
                 )
-                for guard_name, event in (
-                    (t_bi_name, "INSERT"),
-                    (t_bu_name, "UPDATE"),
+                for guard_name, event, of_clause in (
+                    (t_bi_name, "INSERT", ""),
+                    (t_bu_name, "UPDATE", guard_of_clause),
                 )
             ]
             guard_names = [t_bi_name, t_bu_name]
@@ -1080,6 +1155,23 @@ class DialectEmitMixin(MixinHost):
                 + upd_new_guarded
                 + [self._apply_where_guard_to_stmt(s, where_old) for s in cleanup_stmts]
             )
+            if sqlite_same_group_cond and sqlite_same_group_stmts == []:
+                # A row that keeps its group changes nothing stored: skip it.
+                move_when = (
+                    f"({changed_guard}) AND NOT ({sqlite_same_group_cond})"
+                    if changed_guard
+                    else f"NOT ({sqlite_same_group_cond})"
+                )
+                trig_upd = render_procedural_sql(
+                    "trigger_sqlite_after_update",
+                    trg_name=t_au_name,
+                    upd_of_clause=upd_of_clause,
+                    q_base_t=q_base_t,
+                    when_clause=move_when,
+                    body="\n    ".join(upd_stmts),
+                )
+                t_names = guard_names + [t_ai_name, t_ad_name, t_au_name]
+                return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
             if sqlite_same_group_cond and sqlite_same_group_stmts:
                 move_when = (
                     f"({changed_guard}) AND NOT ({sqlite_same_group_cond})"
@@ -1124,7 +1216,11 @@ class DialectEmitMixin(MixinHost):
             return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
 
         elif self.dialect == Dialect.MYSQL:
-            pin_zone = self._mysql_utc_maintenance()
+            # A TIMESTAMP copied through a zone with a DST fold would change instant: maintain in UTC.
+            zone_pins = [SessionPin("time_zone", "'+00:00'", "VARCHAR(64)")] if self._mysql_utc_maintenance() else []
+            session_pins = self._mysql_trigger_session_pins()
+            row_pins = zone_pins + session_pins
+            cut_message = self._mysql_group_concat_cut_message()
             ins_block = "\n        ".join(ins_stmts)
             del_block = "\n        ".join(del_stmts)
             minus_block = "\n        ".join(upd_old_stmts)
@@ -1312,21 +1408,21 @@ class DialectEmitMixin(MixinHost):
                 )
 
             trig_ins = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone,
+                "mysql_row_trigger", pins=row_pins, group_concat_cut_message=cut_message,
                 trg_name=t_ai_name,
                 event="INSERT",
                 q_base_t=q_base_t,
                 body=_guarded_body(ins_section),
             )
             trig_del = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone,
+                "mysql_row_trigger", pins=row_pins, group_concat_cut_message=cut_message,
                 trg_name=t_ad_name,
                 event="DELETE",
                 q_base_t=q_base_t,
                 body=_guarded_body(del_section),
             )
             trig_upd = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone,
+                "mysql_row_trigger", pins=row_pins, group_concat_cut_message=cut_message,
                 trg_name=t_au_name,
                 event="UPDATE",
                 q_base_t=q_base_t,
@@ -1340,7 +1436,7 @@ class DialectEmitMixin(MixinHost):
             if not mysql_prelock:
                 assert bu_count_stmt is not None
                 trig_bu = render_procedural_sql(
-                    "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
+                    "mysql_row_trigger", pins=zone_pins, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
                     q_base_t=q_base_t, body=bu_count_stmt,
                 )
                 return [trig_bu, trig_ins, trig_del, trig_upd], [t_bu_name, *t_names], []
@@ -1368,15 +1464,15 @@ class DialectEmitMixin(MixinHost):
             t_bi_name = self._bounded_ident(f"{p}trg_", stem, "_bi")
             t_bd_name = self._bounded_ident(f"{p}trg_", stem, "_bd")
             trig_bi = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bi_name, timing="BEFORE", event="INSERT",
+                "mysql_row_trigger", pins=zone_pins, trg_name=t_bi_name, timing="BEFORE", event="INSERT",
                 q_base_t=q_base_t, body=g_new,
             )
             trig_bd = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bd_name, timing="BEFORE", event="DELETE",
+                "mysql_row_trigger", pins=zone_pins, trg_name=t_bd_name, timing="BEFORE", event="DELETE",
                 q_base_t=q_base_t, body=g_old,
             )
             trig_bu = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
+                "mysql_row_trigger", pins=zone_pins, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
                 q_base_t=q_base_t, body=bu_full_body,
             )
             return (

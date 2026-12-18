@@ -31,7 +31,7 @@ import os
 import random
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
@@ -425,35 +425,51 @@ def test_one_trigger_invocation_per_statement_and_view(make_env) -> None:
         assert not any(f"{vd.name}__d_" in f for f in calls), calls
 
 
-def _per_statement_us(env: Env, sql_template: str, n: int) -> float:
-    cur = env.conn.cursor()
-    t0 = time.perf_counter()
-    cur.execute(
-        "DO $$ BEGIN FOR i IN 1.." + str(n) + " LOOP EXECUTE format($q$" + sql_template + "$q$, i); END LOOP; END $$"
-    )
-    elapsed = time.perf_counter() - t0
-    env.rollback()
-    return elapsed / n * 1e6
+_ROW_COUNTERS = ("seq_scan", "seq_tup_read", "idx_tup_fetch", "idx_tup_read")
+
+
+def _row_counters(cur: Any) -> Tuple[Any, ...]:
+    """The open transaction's table access, summed over every user table and index: sequential scans and
+    the rows they read, rows fetched from tables through indexes, and index entries read. The last one is
+    what an index-only scan costs: it fetches nothing from the table (idx_tup_fetch stays 0)."""
+    cur.execute("SELECT COALESCE(SUM(seq_scan), 0), COALESCE(SUM(seq_tup_read), 0), "
+                "COALESCE(SUM(idx_tup_fetch), 0) FROM pg_stat_xact_user_tables")
+    tables = cur.fetchone()
+    cur.execute("SELECT COALESCE(SUM(pg_stat_get_xact_tuples_returned(indexrelid)), 0) FROM pg_stat_user_indexes")
+    return (*tables, cur.fetchone()[0])
 
 
 def _per_statement_rows(env: Env, sql_template: str, n: int) -> Dict[str, float]:
-    """Per-statement table access of ``n`` executions of ``sql_template``,
-    counted by the server (pg_stat_xact_user_tables of the open transaction):
-    sequential scans and rows read by them, and rows fetched through indexes,
-    summed over every user table (the base table and any maintenance table).
-    Deterministic for a fixed data set and plan, unlike elapsed time."""
+    """Per-statement table and index access of ``n`` executions of ``sql_template``, counted by the
+    server (``_row_counters`` of the open transaction), summed over every user table (the base table and
+    any maintenance table). Deterministic for a fixed data set and plan, unlike elapsed time."""
     cur = env.conn.cursor()
-    cur.execute("SELECT COALESCE(SUM(seq_scan), 0), COALESCE(SUM(seq_tup_read), 0), "
-                "COALESCE(SUM(idx_tup_fetch), 0) FROM pg_stat_xact_user_tables")
-    before = cur.fetchone()
+    before = _row_counters(cur)
     cur.execute(
         "DO $$ BEGIN FOR i IN 1.." + str(n) + " LOOP EXECUTE format($q$" + sql_template + "$q$, i); END LOOP; END $$"
     )
-    cur.execute("SELECT COALESCE(SUM(seq_scan), 0), COALESCE(SUM(seq_tup_read), 0), "
-                "COALESCE(SUM(idx_tup_fetch), 0) FROM pg_stat_xact_user_tables")
-    after = cur.fetchone()
+    after = _row_counters(cur)
     env.rollback()
-    return {k: float(a - b) / n for k, a, b in zip(("seq_scan", "seq_tup_read", "idx_tup_fetch"), after, before)}
+    return {k: float(a - b) / n for k, a, b in zip(_ROW_COUNTERS, after, before)}
+
+
+def test_row_counters_see_an_index_only_full_scan(make_env) -> None:
+    """The cost bound below is only as good as its counters: a full index-only scan reads every index entry
+    without fetching a table row, so only idx_tup_read sees it."""
+    env = make_env(views=[], seed=False)
+    env.execute("DELETE FROM t")
+    env.execute("INSERT INTO t (id, g, v, w) SELECT i, i % 10, i, 0 FROM generate_series(1, 2000) i")
+    env.commit()
+    vacuum = env.connect()  # VACUUM (visibility map: lets the scan skip the heap) cannot run in a transaction
+    vacuum.autocommit = True
+    vacuum.cursor().execute("VACUUM t")
+    vacuum.close()
+    env.execute("SET enable_seqscan = off")
+    env.execute("SET enable_bitmapscan = off")
+    env.commit()
+    cost = _per_statement_rows(env, "SELECT count(*) FROM t WHERE id >= 0 AND %1$s > 0", 1)
+    assert cost["seq_tup_read"] == 0 and cost["idx_tup_fetch"] == 0, cost
+    assert cost["idx_tup_read"] >= 2000, cost
 
 
 def test_single_row_cost_does_not_grow_with_view_size(make_env) -> None:
@@ -465,9 +481,10 @@ def test_single_row_cost_does_not_grow_with_view_size(make_env) -> None:
     both sizes, so every UPDATE/DELETE below retracts a group extreme and
     recomputes it. The group-scoped views (window RANK-like ROW_NUMBER,
     STRING_AGG) recompute only the touched groups through index-usable key
-    predicates (a NULL-safe EXISTS would scan the table). Measured server-side
-    (DO loop, no client round trips); the bound is a ratio between the sizes,
-    so it does not depend on the machine's speed."""
+    predicates (a NULL-safe EXISTS would scan the table). Measured by the
+    server's own row counters (_per_statement_rows), not by elapsed time; the
+    bound compares the sizes, so it depends on neither the machine's speed nor
+    its load."""
     env = make_env(views=[VIEW_BY_NAME["v_agg"], VIEW_BY_NAME["v_mm"], V_WIN, V_STRAGG], seed=False)
     costs = {}
     for groups in (1000, 50000):
@@ -476,13 +493,19 @@ def test_single_row_cost_does_not_grow_with_view_size(make_env) -> None:
         env.commit()
         env.execute("ANALYZE t")
         env.commit()
-        ins = _per_statement_us(env, "INSERT INTO t (id, g, v) VALUES (1000000 + %1$s, mod(%1$s, 50), 1)", 1000)
-        upd = _per_statement_us(env, "UPDATE t SET v = v + 1 WHERE id = %1$s", 1000)
-        dele = _per_statement_us(env, "DELETE FROM t WHERE id = %1$s", 1000)
-        costs[groups] = (round(ins, 1), round(upd, 1), round(dele, 1))
-    print(f"single-row us/stmt (insert, update, delete) by group count: {costs}")
-    for small, large in zip(costs[1000], costs[50000]):
-        assert large < 3 * small + 50, costs
+        costs[groups] = tuple(
+            _per_statement_rows(env, sql, 200)
+            for sql in (
+                "INSERT INTO t (id, g, v) VALUES (1000000 + %1$s, mod(%1$s, 50), 1)",
+                "UPDATE t SET v = v + 1 WHERE id = %1$s",
+                "DELETE FROM t WHERE id = %1$s",
+            )
+        )
+    print(f"single-row rows/stmt (insert, update, delete) by group count: {costs}")
+    for stmt, small, large in zip(("insert", "update", "delete"), costs[1000], costs[50000]):
+        for counter in ("seq_tup_read", "idx_tup_fetch", "idx_tup_read"):
+            # 50 times the groups, rows read per statement within 3x (and a few rows of slack).
+            assert large[counter] <= 3 * small[counter] + 50, (stmt, counter, costs)
     env.check("after the measurements")
 
 

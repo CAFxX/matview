@@ -21,6 +21,30 @@ from .engines import (
 )
 
 
+# MySQL/MariaDB session settings that decide what an expression of the maintained view computes (the scale of
+# ``/`` and ``AVG``, the length at which ``GROUP_CONCAT`` cuts) although the trigger runs in the writer's session:
+# each maps to the type of the trigger variable that saves the writer's value. The maintenance triggers run
+# with the registering session's value, which the stored column types were derived under.
+MYSQL_PINNED_SESSION_SETTINGS: Mapping[str, str] = {
+    "div_precision_increment": "INT",
+    "group_concat_max_len": "BIGINT UNSIGNED",
+}
+
+
+def union_session_pins(plans: Sequence[Any]) -> Tuple[Tuple[str, int], ...]:
+    """The session settings the maintenance of any of ``plans`` runs under (one registration: equal values)."""
+    return tuple(sorted({pin for plan in plans for pin in plan.session_pins}))
+
+
+@dataclass(frozen=True)
+class SessionPin:
+    """A session variable a MySQL/MariaDB maintenance trigger sets for its statements (and restores)."""
+
+    name: str
+    value: str  # a SQL literal
+    decl_type: str  # type of the trigger variable that saves the writer's value
+
+
 @dataclass(frozen=True)
 class ColumnDef:
     name: str
@@ -45,6 +69,9 @@ class ColumnDef:
     # PostgreSQL 12+: True when the column (or any domain/array/range/multirange/
     # composite field inside its type) uses a nondeterministic collation.
     nondeterministic_collation: bool = False
+    # MySQL 8.0.23+/MariaDB: an ``INVISIBLE`` column is left out of ``SELECT *`` (it is still
+    # readable by name), so a ``*`` expands to the visible columns only.
+    invisible: bool = False
 
     @property
     def effective_collation(self) -> Optional[str]:
@@ -187,6 +214,10 @@ class TableSchema:
         object.__setattr__(self, "pk_columns", tuple(self.pk_columns))
         object.__setattr__(self, "fk_cascade_actions", tuple(self.fk_cascade_actions))
         object.__setattr__(self, "fk_cascade_edges", _deep_freeze(self.fk_cascade_edges))
+
+    def star_columns(self) -> Tuple[ColumnDef, ...]:
+        """The columns ``SELECT *`` expands to, in order: INVISIBLE ones are left out."""
+        return tuple(c for c in self.columns.values() if not c.invisible)
 
     def effective_pk_columns(self) -> Tuple[str, ...]:
         if self.pk_columns:
@@ -334,6 +365,10 @@ class ViewSpec:
     # reads (over all its tables); None: every column (the engine does not
     # report them all, or offline).
     engine_read_columns: Optional[Tuple[str, ...]] = None
+    # (schema, name) of the user functions (outside pg_catalog) the engine
+    # reports the view calls, PostgreSQL only: their definitions are part of
+    # the schema signature (redefining one is drift).
+    engine_functions: Tuple[Tuple[str, str], ...] = ()
     # Why ``referenced_tables`` (matview's own reading of the definition)
     # are not the engine's tables, None when they are: the view is then
     # maintained by full refresh, with triggers on ``engine_tables``.
@@ -346,6 +381,12 @@ class ViewSpec:
     # matview.binding, if any (raised after planner checks so stable/volatile
     # and whole-row refusals keep their established priority).
     bound_guc_output_error: Optional[str] = None
+    # MySQL/MariaDB: (name, value) of the MYSQL_PINNED_SESSION_SETTINGS in the registering session, set at
+    # registration on a live connection; empty offline, where nothing is known of the writer or the registrar.
+    session_pins: Tuple[Tuple[str, int], ...] = ()
+    # MySQL/MariaDB: the registering session's sql_mode makes a cut GROUP_CONCAT an error in an INSERT/UPDATE (the
+    # triggers run under that mode), not a warning.
+    strict_dml: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -354,7 +395,7 @@ class ViewSpec:
             "native_aggregates", "native_scalar_types", "native_result_types",
             "unclassified_functions", "sqlite_builtin_functions", "catalog_set_returning", "nondeterministic_calls",
             "application_functions", "engine_tables",
-            "engine_read_columns", "code_search_path",
+            "engine_read_columns", "engine_functions", "code_search_path", "session_pins",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 
@@ -482,6 +523,9 @@ class MaterializedViewPlan:
     trigger_temporary_tables: Sequence[str] = ()
     # MySQL/MariaDB: the backing table is filled and maintained with the session in UTC.
     utc_maintenance: bool = False
+    # MySQL/MariaDB: the session settings (name, value) the maintenance triggers run under, which the statements
+    # that fill the backing table (population, backfill, bulk refresh) run under as well.
+    session_pins: Tuple[Tuple[str, int], ...] = ()
 
     def __post_init__(self) -> None:
         for name in (

@@ -694,6 +694,126 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-writer-guard-ignores-unique-key-columns",
+        source_path="matview/dialects/emitters.py",
+        original='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols, *rowid_names]))}"',
+        replacement='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *rowid_names]))}"',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_unconfigured_writer_is_refused_for_an_unread_conflicting_column"
+        ),
+    ),
+    Mutant(
+        name="sqlite-writer-guard-ignores-the-rowid-names",
+        source_path="matview/dialects/emitters.py",
+        original='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols, *rowid_names]))}"',
+        replacement='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols]))}"',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_unconfigured_writer_is_refused_for_an_unread_conflicting_column"
+        ),
+    ),
+    Mutant(
+        name="sqlite-writer-guard-fires-on-every-update",
+        source_path="matview/dialects/emitters.py",
+        original='            if upd_of_clause and unique_key_cols is not None',
+        replacement='            if False',
+        target_test=(
+            "test_sqlite_maintenance_cost.GuardTriggerCostTests.test_update_of_an_unread_column_costs_the_trigger_floor"
+        ),
+    ),
+    Mutant(
+        name="sqlite-update-trigger-omits-the-rowid-names-for-an-alias-key",
+        source_path="matview/dialects/emitters.py",
+        original='            upd_of_cols += rowid_names',
+        replacement='            pass',
+        target_test=(
+            "test_sqlite_maintenance_cost.UpdateOfCoversEveryReadColumnTests.test_set_rowid_moves_a_row_of_an_integer_primary_key_table"
+        ),
+    ),
+    Mutant(
+        name="sqlite-signature-ignores-unique-indexes",
+        source_path="matview/manager.py",
+        original='                        h.update(f"{ts.name}:sqlite_uqs:{\';\'.join(uq_sigs)}".encode("utf-8"))',
+        replacement='                        pass',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_a_new_unique_index_changes_the_view_signature"
+        ),
+    ),
+    Mutant(
+        name="sqlite-same-group-count-only-update-rewrites-the-group",
+        source_path="matview/maintenance/single.py",
+        original='            return same_cond, []',
+        replacement='            return None, None',
+        target_test=(
+            "test_sqlite_maintenance_cost.SameGroupUpdateTests.test_moving_an_event_within_its_bucket_writes_only_the_source_row"
+        ),
+    ),
+    Mutant(
+        name="sqlite-identical-expression-ignores-explicit-collation",
+        source_path="matview/dialects/emitters.py",
+        original='        same_bytes = f" AND CAST({old} AS BLOB) IS CAST({new} AS BLOB)" if expression else ""',
+        replacement='        same_bytes = ""',
+        target_test=(
+            "test_sqlite_maintenance_cost.SameGroupUpdateTests.test_an_explicit_collation_in_a_group_key_does_not_hide_a_spelling_change"
+        ),
+    ),
+    Mutant(
+        name="sqlite-drift-does-not-name-the-added-unique-index",
+        source_path="matview/manager.py",
+        original='                    report[v_name] = "unique_index_added" if self._sqlite_unique_index_added(plan, schemas) else "drifted"',
+        replacement='                    report[v_name] = "drifted"',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_the_drift_names_a_unique_index_added_after_registration"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-skips-non-owning-occurrences",
+        source_path="matview/maintenance/tier2.py",
+        original='                self_join_non_owners.append(target_idx)',
+        replacement='                pass',
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests.test_every_view_matches_after_every_statement_and_rollback"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-old-row-in-one-occurrence-only",
+        source_path="matview/maintenance/tier2.py",
+        original='                for mask in range(1, 1 << len(non_owners))',
+        replacement='                for mask in (1,)',
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests.test_random_self_joins_match_the_live_view_under_random_writes"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-accepts-a-collation-folded-key",
+        source_path="matview/maintenance/tier2.py",
+        original='        if not single_spelling or (key_col.collation or "BINARY").upper() != "BINARY":',
+        replacement="        if not single_spelling:",
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests."
+            "test_a_collation_folded_group_key_keeps_the_unscoped_refresh"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-accepts-a-non-strict-integer-key",
+        source_path="matview/maintenance/tier2.py",
+        original='        single_spelling = affinity == "TEXT" or (affinity == "INTEGER" and key_table is not None and key_table.strict)',
+        replacement='        single_spelling = affinity in ("TEXT", "INTEGER")',
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests."
+            "test_a_non_strict_integer_key_keeps_the_unscoped_refresh"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-accepts-a-mixed-storage-key",
+        source_path="matview/maintenance/tier2.py",
+        original='        single_spelling = affinity == "TEXT" or (affinity == "INTEGER" and key_table is not None and key_table.strict)',
+        replacement="        single_spelling = True",
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests."
+            "test_a_key_with_several_storage_classes_keeps_the_unscoped_refresh"
+        ),
+    ),
+    Mutant(
         name="zset-backfill-trigger-omits-watermark-rowid-key",
         source_path="matview/maintenance/zset.py",
         original=(
@@ -1269,8 +1389,8 @@ MUTANTS = (
     Mutant(
         name="mysql-dbapi-introspect-drops-temporal-fsp",
         source_path="matview/connectivity.py",
-        original='                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",\n                "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",',
-        replacement='                "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",',
+        original='            "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",\n            "TIME", "DATETIME", "TIMESTAMP", "BIT", "BINARY", "VARBINARY",',
+        replacement='            "INT", "INTEGER", "SMALLINT", "MEDIUMINT", "BIGINT", "FLOAT", "DOUBLE", "REAL",',
         target_test=(
             "test_native_result_types.MySQLPlannedResultTypeTests."
             "test_temporal_precision_introspection_and_expression_types"
@@ -2951,6 +3071,153 @@ MUTANTS = (
         target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
     ),
     Mutant(
+        name='mysql-signature-ignores-a-columns-visibility',
+        source_path='matview/manager.py',
+        original='                    coll_sig += ":invisible" if c_def.invisible else ""\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.SchemaSignature.test_a_columns_visibility_is_part_of_it',
+    ),
+    Mutant(
+        name='mysql-star-expands-invisible-columns',
+        source_path='matview/logical_ir.py',
+        original='return tuple(c for c in self.columns.values() if not c.invisible)',
+        replacement='return tuple(self.columns.values())',
+        target_test='test_mysql_refusal_rules.CatalogDescribedTables.test_star_leaves_out_invisible_columns_and_names_still_reach_them',
+    ),
+    Mutant(
+        name='mysql-signature-ignores-a-columns-declared-collation',
+        source_path='matview/manager.py',
+        original='coll_sig = f":coll:{c_def.collation}" if c_def.collation else ""',
+        replacement='coll_sig = ""',
+        target_test='test_mysql_refusal_rules.SchemaSignature.test_a_columns_declared_collation_is_part_of_it',
+    ),
+    Mutant(
+        name='mysql-triggers-do-not-pin-the-registering-sessions-settings',
+        source_path='matview/planner.py',
+        original='        return [\n            SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])\n            for name, value in self.view.session_pins\n            if name in readable\n        ]',
+        replacement='        return []',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-pinned-settings-are-not-given-back-after-the-statements',
+        source_path='matview/dialects/templates.py',
+        original='        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }}; END IF;',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-pinned-settings-are-not-set-before-the-statements',
+        source_path='matview/dialects/templates.py',
+        original='        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = {{ pin.value }}; END IF;',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-recompile-binds-under-the-callers-settings',
+        source_path='matview/manager.py',
+        original='        if pins and isinstance(session, binding.RegistrationSession):\n',
+        replacement='        if False and pins and isinstance(session, binding.RegistrationSession):\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_recompile_of_an_installed_view_binds_under_its_stored_settings',
+    ),
+    Mutant(
+        name='mysql-aggregate-of-a-quotient-is-folded',
+        source_path='matview/maintenance/single.py',
+        original='        if self._aggregates_a_quotient(item):\n            return True\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_aggregates_of_a_quotient_are_recomputed_by_the_engine_and_announced',
+    ),
+    Mutant(
+        name='mysql-aggregate-of-a-quotient-is-not-announced',
+        source_path='matview/planner_exact_routing.py',
+        original='        if strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and self._alg_mode == "single":\n            return self._quotient_aggregate_group_fallback()\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_aggregates_of_a_quotient_are_recomputed_by_the_engine_and_announced',
+    ),
+    Mutant(
+        name='mysql-minimum-of-a-quotient-is-folded',
+        source_path='matview/maintenance/single.py',
+        original='_QUOTIENT_READING_AGGREGATES = (AggFunc.SUM, AggFunc.AVG, AggFunc.MIN, AggFunc.MAX)',
+        replacement='_QUOTIENT_READING_AGGREGATES = (AggFunc.SUM, AggFunc.AVG, AggFunc.MAX)',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_aggregates_of_a_quotient_are_recomputed_by_the_engine_and_announced',
+    ),
+    Mutant(
+        name='mysql-cut-group-concat-reaches-the-writer-as-a-raw-error',
+        source_path='matview/planner.py',
+        original='        if not self.view.strict_dml or not any(\n            pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()\n        ):\n            return None\n',
+        replacement='        return None\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-cut-concatenation-is-refused-under-a-non-strict-sql-mode',
+        source_path='matview/planner.py',
+        original='        if not self.view.strict_dml or not any(',
+        replacement='        if not any(',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_cut_concatenation_is_refused_with_the_message_only_under_a_strict_sql_mode',
+    ),
+    Mutant(
+        name='mysql-cut-handler-is-emitted-for-a-view-without-a-concatenation',
+        source_path='matview/planner.py',
+        original='        if not view_concatenates_rows(self.view.raw_select_sql):\n            return None\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
+    ),
+    Mutant(
+        name='mysql-star-expansion-drops-the-session-pins',
+        source_path='matview/planner.py',
+        original='            session_pins=v.session_pins,\n            strict_dml=v.strict_dml,\n        )\n\n    def _try_unwrap_simple_cte_or_derived_view',
+        replacement='        )\n\n    def _try_unwrap_simple_cte_or_derived_view',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_rewritten_view_keeps_the_pins',
+    ),
+    Mutant(
+        name='mysql-derived-table-unwrap-drops-the-session-pins',
+        source_path='matview/planner.py',
+        original='            session_pins=v.session_pins,\n            strict_dml=v.strict_dml,\n        )\n\n    def _decompose_compound_aggregates_and_having',
+        replacement='        )\n\n    def _decompose_compound_aggregates_and_having',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_rewritten_view_keeps_the_pins',
+    ),
+    Mutant(
+        name='mysql-view-with-an-unknown-node-is-not-pinned',
+        source_path='matview/nondeterminism.py',
+        original='        if named is None:\n            unknown = True\n',
+        replacement='        if named is None:\n            pass\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
+    ),
+    Mutant(
+        name='mysql-view-over-a-virtual-generated-column-is-not-pinned',
+        source_path='matview/nondeterminism.py',
+        original='    unknown = _may_read_virtual_generated_column(root, schemas)\n',
+        replacement='    unknown = False\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_view_over_a_virtual_generated_column_is_pinned',
+    ),
+    Mutant(
+        name='mysql-avg-is-taken-for-a-reader-of-the-concat-length',
+        source_path='matview/nondeterminism.py',
+        original='    sqlglot_exp.Avg: "div_precision_increment",',
+        replacement='    sqlglot_exp.Avg: "group_concat_max_len",',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
+    ),
+    Mutant(
+        name='mysql-view-that-cannot-read-a-setting-is-pinned',
+        source_path='matview/planner.py',
+        original='            if name in readable\n',
+        replacement='            if True\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
+    ),
+    Mutant(
+        name='mysql-fill-does-not-run-under-the-registered-settings',
+        source_path='matview/planner.py',
+        original='            session_pins=tuple((pin.name, int(pin.value)) for pin in self._mysql_trigger_session_pins()),\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under',
+    ),
+    Mutant(
+        name='mysql-cut-group-concat-is-not-told-from-other-errors',
+        source_path='matview/manager.py',
+        original='        return code == 1260',
+        replacement='        return code == 1261',
+        target_test='test_mysql_refusal_rules.CatalogDescribedTables.test_a_cut_group_concat_is_told_from_other_errors',
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',
@@ -3252,7 +3519,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-implicit-rowid-not-bound-to-the-row-written",
         source_path="matview/dialects/base.py",
-        original=" or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):",
+        original=" or self._is_implicit_sqlite_rowid(w_low):",
         replacement=":",
         target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
     ),
@@ -3261,7 +3528,7 @@ MUTANTS = (
         source_path="matview/dialects/emitters.py",
         original="for key_col in [*(update_key_columns or ()), *named_rowids]:",
         replacement="for key_col in update_key_columns or ():",
-        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
+        target_test="test_sqlite_maintenance_cost.RowidReadByASubqueryTests.test_set_rowid_of_a_table_without_an_alias_column",
     ),
     Mutant(
         name="sqlite-unpinned-rowid-maintained-incrementally",
@@ -3312,7 +3579,7 @@ MUTANTS = (
     ),
     Mutant(
         name="sqlite-scan-order-index-expression-columns-ignored",
-        source_path="matview/maintenance/single.py",
+        source_path="matview/dialects/emitters.py",
         original="        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]",
         replacement="        return []",
         target_test=(
@@ -3632,9 +3899,9 @@ MUTANTS = (
     ),
     Mutant(
         name="mysql-timestamp-trigger-not-pinned",
-        source_path="matview/dialects/templates.py",
-        original="        SET SESSION time_zone = '+00:00';\n",
-        replacement="",
+        source_path="matview/dialects/emitters.py",
+        original='[SessionPin("time_zone", "\'+00:00\'", "VARCHAR(64)")] if self._mysql_utc_maintenance() else []',
+        replacement="[]",
         target_test=(
             "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
         ),
@@ -4364,6 +4631,91 @@ MUTANTS = (
         original="    return bare_a == bare_b\n",
         replacement="    return False\n",
         target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
+    ),
+    # PostgreSQL drift that no trigger sees (matview/binding/_pg_evidence.py, manager._views_over_changed_relations).
+    Mutant(
+        name="pg-evidence-fixed-search-path-not-set",
+        source_path="matview/binding/_pg_evidence.py",
+        original="    cur.execute(set_path, (_FIXED_SEARCH_PATH,))\n",
+        replacement="",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back",
+    ),
+    Mutant(
+        name="pg-evidence-search-path-not-restored",
+        source_path="matview/binding/_pg_evidence.py",
+        original="    cur.execute(set_path, (caller_path,))\n    return lines",
+        replacement="    return lines",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_lines_are_read_under_a_fixed_path_that_is_then_put_back",
+    ),
+    Mutant(
+        name="pg-evidence-dependent-types-not-seeded",
+        source_path="matview/binding/_pg_evidence.py",
+        original="            seed.update(int(t) for t in dependent_types)\n",
+        replacement="            pass\n",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_types_a_function_depends_on_seed_the_enum_lookup",
+    ),
+    Mutant(
+        name="pg-evidence-enum-lookup-without-subject",
+        source_path="matview/binding/_pg_evidence.py",
+        original="    if tables or seed:",
+        replacement="    if True:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_nothing_is_asked_that_has_no_subject",
+    ),
+    Mutant(
+        name="pg-evidence-expression-line-for-every-column",
+        source_path="matview/binding/_pg_evidence.py",
+        original="            if expression is not None:",
+        replacement="            if True:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_every_column_has_a_position_line_and_only_stored_generated_ones_an_expression",
+    ),
+    Mutant(
+        name="pg-evidence-position-line-dropped",
+        source_path="matview/binding/_pg_evidence.py",
+        original="            lines.append(f\"column:{schema}.{rel}.{column}:{position}\")\n",
+        replacement="            pass\n",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_every_column_has_a_position_line_and_only_stored_generated_ones_an_expression",
+    ),
+    Mutant(
+        name="pg-script-evidence-unchanged-counts-as-changed",
+        source_path="matview/manager.py",
+        original="    changed = {relation for relation, digest in before.items() if after.get(relation) != digest}",
+        replacement="    changed = {relation for relation, digest in before.items() if after.get(relation) == digest}",
+        target_test="test_engine_dependencies.PostgresScriptEvidenceOfflineTests.test_a_view_is_marked_when_a_relation_it_reads_changed",
+    ),
+    Mutant(
+        name="pg-script-evidence-vanished-relation-ignored",
+        source_path="matview/manager.py",
+        original="    changed = {relation for relation, digest in before.items() if after.get(relation) != digest}",
+        replacement="    changed = {relation for relation, digest in before.items() if relation in after and after[relation] != digest}",
+        target_test="test_engine_dependencies.PostgresScriptEvidenceOfflineTests.test_a_relation_that_vanished_or_appeared_is_a_change",
+    ),
+    Mutant(
+        name="pg-script-evidence-every-view-marked",
+        source_path="matview/manager.py",
+        original="    return sorted(view for view, relations in relations_by_view.items() if changed.intersection(relations))",
+        replacement="    return sorted(view for view, relations in relations_by_view.items() if changed)",
+        target_test="test_engine_dependencies.PostgresScriptEvidenceOfflineTests.test_a_view_is_marked_when_a_relation_it_reads_changed",
+    ),
+    Mutant(
+        name="pg-evidence-path-scope-always-local",
+        source_path="matview/binding/_pg_evidence.py",
+        original="{'true' if transaction_local else 'false'}",
+        replacement="true",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_the_path_is_set_locally_in_a_transaction_and_for_the_session_on_idle_autocommit",
+    ),
+    Mutant(
+        name="pg-evidence-session-path-not-restored-on-error",
+        source_path="matview/binding/_pg_evidence.py",
+        original="        if not transaction_local:\n            try:",
+        replacement="        if False:\n            try:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_propagates_and_the_session_path_is_put_back_only_where_nothing_else_does",
+    ),
+    Mutant(
+        name="pg-evidence-local-path-restored-on-error",
+        source_path="matview/binding/_pg_evidence.py",
+        original="        if not transaction_local:\n            try:",
+        replacement="        if True:\n            try:",
+        target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_propagates_and_the_session_path_is_put_back_only_where_nothing_else_does",
     ),
 )
 

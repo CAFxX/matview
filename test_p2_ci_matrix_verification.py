@@ -677,6 +677,10 @@ def _cron_hour_gaps(cron: str) -> List[int]:
     return [(b - a) for a, b in zip(hours, hours[1:])] + [hours[0] + 24 - hours[-1]]
 
 
+# Without it the reporter files every passing shard's report too (66 of them in the deferred sweep).
+_JOB_STATUS_ARG = '--job-status "${{ job.status }}"'
+
+
 def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> List[str]:
     """Structural contract of the non-required random-seed fuzz workflow."""
     from test_readme_examples import render_matrix_rows
@@ -739,8 +743,11 @@ def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> 
                 if "EXPECTED_PG_MAJOR" not in venv and "EXPECTED_MYSQL_VERSION" not in venv:
                     errors.append(f"ci-extended.yml {jid}: verify step needs explicit version expectations")
         after = steps[fuzz_idx + 1:]
-        if not any("fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()" for s in after):
+        reports = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
+        if not reports:
             errors.append(f"ci-extended.yml {jid}: missing always() failing-seed report step after the fuzzer")
+        elif _JOB_STATUS_ARG not in str(reports[0].get("run", "")):
+            errors.append(f"ci-extended.yml {jid}: the failing-seed report must pass {_JOB_STATUS_ARG}")
         uploads = [s for s in after if "upload-artifact" in str(s.get("uses", "")) and s.get("if") == "always()"]
         if not uploads or not all("fuzz-campaign.json" in str((u.get("with") or {}).get("path", ""))
                                   and "fuzz-report" in str((u.get("with") or {}).get("path", "")) for u in uploads):
@@ -958,6 +965,59 @@ class TestFuzzFailureReport(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((Path(tmp) / "out2" / "failing-seeds.txt").read_text(), "")
 
+
+    def test_only_shards_that_need_attention_leave_a_report_for_the_issue(self) -> None:
+        import json
+        import tempfile
+
+        failing = self._manifest([{"suite": "s", "seed": 333, "scenario": 1, "status": "failed",
+                                   "error_type": "E", "error": "e"}])
+        clean = self._manifest([{"seed": 1337, "scenario": 1, "status": "passed"}])
+        for manifest, status, written in (
+            (failing, "failure", True),
+            (failing, "success", True),     # a failed batch is reported whatever the job status says
+            (clean, "failure", True),       # the job failed outside Suite 12 (e.g. the Suite 13 corpus)
+            (clean, "cancelled", True),
+            (clean, "unknown", True),       # an unknown status is not proof of success
+            (None, "success", True),        # no manifest: Suite 12 never started
+            (clean, "success", False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                mpath = Path(tmp) / "m.json"
+                if manifest is not None:
+                    mpath.write_text(json.dumps(manifest))
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.ffr.main(["--manifest", str(mpath), "--out-dir", str(Path(tmp) / "o"), "--job-status", status])
+                self.assertEqual((Path(tmp) / "o" / "fuzz-failures.md").exists(), written, (manifest is None, status))
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required to execute scripts/ci_failure_issue.js")
+    def test_issue_body_keeps_only_the_failing_shard_among_66(self) -> None:
+        """The 66 scale-3 shard reports (6 targets x 11 seed shards): 65 passing, 1 failing."""
+        import json
+        import subprocess
+        import tempfile
+
+        failing = self._manifest([{"suite": "s", "seed": 333, "scenario": 1, "status": "failed",
+                                   "error_type": "E", "error": "e"}])
+        clean = self._manifest([{"seed": 1337, "scenario": 1, "status": "passed"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(66):
+                shard = Path(tmp) / f"fuzz-deferred-fuzz-stress-{i}-1"
+                mpath = Path(tmp) / f"m{i}.json"
+                bad = i == 41
+                mpath.write_text(json.dumps(failing if bad else clean))
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.ffr.main(["--manifest", str(mpath), "--target", f"shard {i}", "--out-dir", str(shard / "fuzz-report"),
+                                   "--job-status", "failure" if bad else "success"])
+            out = subprocess.run(
+                ["node", "-e", "const r=require(process.argv[1]); console.log(JSON.stringify("
+                 "r.collectReports(process.argv[2], 'fuzz-failures.md')))",
+                 str(CI_FAILURE_ISSUE_JS), tmp], capture_output=True, text=True, check=True)
+        reports = json.loads(out.stdout)
+        self.assertEqual(len(reports), 1)
+        self.assertIn("shard 41", reports[0])
+        self.assertIn("MATVIEW_FUZZ_SEEDS=333", reports[0])
+        self.assertNotIn("No Suite 12 batch failed", reports[0])
 
 
 # ==============================================================================
@@ -1516,6 +1576,29 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
     if CI_DEFERRED_WEEKLY_CRON not in agg:
         errors.append("ci-deferred.yml deferred-success must recognise the weekly schedule")
 
+    # The offline SQLite modules must see a SQLite newer than the runner's system library on some row,
+    # and the system library on another (a test written against one broke on 3.53/3.54 unnoticed).
+    pyd = jobs.get("python-deferred") or {}
+    pyd_versions = [str(v) for v in ((pyd.get("strategy") or {}).get("matrix") or {}).get("python-version") or []]
+    bundled = [st for st in pyd.get("steps") or [] if "uv venv" in str(st.get("run", ""))]
+    if "3.13" not in pyd_versions or len(pyd_versions) < 2:
+        errors.append(f"ci-deferred.yml python-deferred must keep CPython 3.13 and a second row, got {pyd_versions}")
+    elif len(bundled) != 1 or "'3.13'" not in str(bundled[0].get("if", "")):
+        errors.append("ci-deferred.yml python-deferred: the 3.13 rows must run on a uv-managed CPython (bundled "
+                      "SQLite) and the others on the runner's: one 'uv venv' step conditioned on '3.13'")
+    else:
+        # The build is fixed by the pinned uv and a full CPython patch release, so the bundled SQLite does not
+        # drift unseen; a step after the install fails the row when that SQLite is older than the tested minimum.
+        pinned = str((bundled[0].get("env") or {}).get("BUNDLED_PYTHON", "")).split(".")
+        if len(pinned) != 3 or pinned[:2] != ["3", "13"] or not pinned[2].isdigit() \
+                or "$BUNDLED_PYTHON" not in str(bundled[0].get("run", "")):
+            errors.append("ci-deferred.yml python-deferred: the uv step must install the CPython patch release "
+                          f"named by its BUNDLED_PYTHON env (3.13.N), got {pinned}")
+        guard = [st for st in pyd.get("steps") or [] if "sqlite_version_info" in str(st.get("run", ""))]
+        if len(guard) != 1 or not str((guard[0].get("env") or {}).get("MIN_BUNDLED_SQLITE", "")).startswith("3.5"):
+            errors.append("ci-deferred.yml python-deferred: one step must fail the 3.13 rows when sqlite3's version "
+                          "is below MIN_BUNDLED_SQLITE (the oldest newer-than-system library tested, 3.5x)")
+
     # Scale-3 fuzz: failing-seed report with replay env, artifacts like ci-extended.yml.
     steps = fuzz.get("steps") or []
     runs = [str(s.get("run", "")) for s in steps]
@@ -1528,6 +1611,8 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
         report = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
         if not report or "--engine-env" not in str(report[0].get("run", "")):
             errors.append("ci-deferred.yml fuzz-stress: missing always() failing-seed report with --engine-env")
+        elif _JOB_STATUS_ARG not in str(report[0].get("run", "")):
+            errors.append(f"ci-deferred.yml fuzz-stress: the failing-seed report must pass {_JOB_STATUS_ARG}")
         uploads = [s for s in after if "upload-artifact" in str(s.get("uses", "")) and s.get("if") == "always()"]
         if not uploads or not all(
                 "fuzz-campaign.json" in str((u.get("with") or {}).get("path", ""))

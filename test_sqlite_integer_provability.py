@@ -23,6 +23,27 @@ from matview.engines import UnsupportedMaterializedViewError
 
 STRICT_OK = sqlite3.sqlite_version_info >= (3, 37, 0)
 
+
+def _strict_enforces_generated_column_types() -> bool:
+    """Whether this SQLite refuses a REAL that is not a whole number in a STRICT table's INTEGER generated column.
+
+    Older libraries (3.46.1) stored it unchecked, newer ones (3.53.1, 3.54.1) raise IntegrityError on the INSERT, so
+    the generated-column tests below must not seed such a value there. Probed, not keyed on the version number."""
+    if not STRICT_OK:
+        return False
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE p (w REAL, f INTEGER AS (w * 2)) STRICT")
+        conn.execute("INSERT INTO p (w) VALUES (2.25)")
+    except sqlite3.IntegrityError:
+        return True
+    finally:
+        conn.close()
+    return False
+
+
+STRICT_ENFORCES_GENERATED = _strict_enforces_generated_column_types()
+
 PLAIN = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT)"
 STRICT = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT) STRICT"
 NO_ALIAS = "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT)"
@@ -128,8 +149,8 @@ class IntegerProvabilityBase(unittest.TestCase):
             conn.commit()
         self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select), select)
 
-    def assert_refused_as_float(self, ddl: str, select: str) -> None:
-        refusal = _refusal(self.conn(ddl), select)
+    def assert_refused_as_float(self, ddl: str, select: str, seed: str = "") -> None:
+        refusal = _refusal(self.conn(ddl, seed=seed), select)
         self.assertIsNotNone(refusal, select)
         assert refusal is not None
         self.assertEqual(refusal.diagnostic.code, FLOAT_PLAN_DEPENDENT_REFUSED, select)
@@ -172,6 +193,16 @@ class TestProvablyIntegerArgumentsRegister(IntegerProvabilityBase):
             with self.subTest(qualifier=qualifier):
                 self.assert_registers_and_equals_live_view(STRICT, select)
 
+
+
+def _generated_data(strict: str) -> Tuple[str, Tuple[str, ...]]:
+    """(seed, mutations) for GENERATED_DDL, whose ``f`` is ``w * 2`` in an INTEGER column: a STRICT table that
+    enforces generated-column types only stores a whole-number ``w * 2`` (2.25 -> 2.5, 0.25 -> 0.5)."""
+    if strict and STRICT_ENFORCES_GENERATED:
+        return SEED.replace("2.25", "2.5"), tuple(m.replace("w = 0.25", "w = 0.5") for m in MUTATIONS)
+    return SEED, MUTATIONS
+
+
 GENERATED_DDL = (
     "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w REAL, s TEXT, "
     "n INTEGER AS (LENGTH(s)), m INTEGER GENERATED ALWAYS AS (CASE WHEN v > 1 THEN 1 ELSE 0 END) STORED, "
@@ -187,7 +218,9 @@ class TestGeneratedColumns(IntegerProvabilityBase):
                 "SELECT g, TOTAL(m) AS a FROM t GROUP BY g",
             ):
                 with self.subTest(strict=strict, select=select):
-                    self.assert_registers_and_equals_live_view(GENERATED_DDL.format(strict=strict), select)
+                    seed, mutations = _generated_data(strict)
+                    self.assert_registers_and_equals_live_view(
+                        GENERATED_DDL.format(strict=strict), select, mutations, seed)
 
     def test_generated_column_with_an_unprovable_expression_or_another_affinity_is_refused(self) -> None:
         for strict in ("", " STRICT") if STRICT_OK else ("",):
@@ -196,7 +229,8 @@ class TestGeneratedColumns(IntegerProvabilityBase):
             for column in ("q", "f", "x", "rr", "n", "r"):
                 with self.subTest(strict=strict, column=column):
                     self.assert_refused_as_float(
-                        GENERATED_DDL.format(strict=strict), f"SELECT g, SUM({column}) AS a FROM t GROUP BY g"
+                        GENERATED_DDL.format(strict=strict), f"SELECT g, SUM({column}) AS a FROM t GROUP BY g",
+                        _generated_data(strict)[0],
                     )
 
 REMEDY_SELECTS = [
@@ -576,7 +610,9 @@ class TestApplicationFunctionsUnderEveryName(IntegerProvabilityBase):
                 conn.execute(
                     "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, w REAL, n INTEGER AS (char_length(w)))" + strict
                 )
-                conn.execute("INSERT INTO t (id, g, w) VALUES (1, 'a', 1e308), (3, 'a', 1e308)")
+                # 1e308 is not storable in the INTEGER column of a STRICT table that checks generated columns
+                big = "1e15" if strict and STRICT_ENFORCES_GENERATED else "1e308"
+                conn.execute(f"INSERT INTO t (id, g, w) VALUES (1, 'a', {big}), (3, 'a', {big})")
                 conn.commit()
                 refusal = _refusal(conn, "SELECT g, SUM(n) AS s FROM t GROUP BY g")
                 self.assertIsNotNone(refusal)

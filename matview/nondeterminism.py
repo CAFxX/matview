@@ -737,6 +737,73 @@ def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
     )
 
 
+# The nodes of a query that read neither ``div_precision_increment`` nor ``group_concat_max_len``: they copy, compare,
+# order, add, subtract or multiply values, or count, sum, take the least or the greatest of them, or are one of the
+# string and numeric functions that do not compute a quotient or a concatenation of rows.
+_SETTING_BLIND_NODES = frozenset(
+    {
+        sqlglot_exp.Select, sqlglot_exp.From, sqlglot_exp.Table, sqlglot_exp.TableAlias, sqlglot_exp.Identifier,
+        sqlglot_exp.Alias, sqlglot_exp.Paren, sqlglot_exp.Column, sqlglot_exp.Star, sqlglot_exp.Literal,
+        sqlglot_exp.Boolean, sqlglot_exp.Null, sqlglot_exp.Where, sqlglot_exp.Group, sqlglot_exp.Having,
+        sqlglot_exp.Order, sqlglot_exp.Ordered, sqlglot_exp.Join, sqlglot_exp.Distinct, sqlglot_exp.And,
+        sqlglot_exp.Or, sqlglot_exp.Not, sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE,
+        sqlglot_exp.LT, sqlglot_exp.LTE, sqlglot_exp.Is, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Add,
+        sqlglot_exp.Sub, sqlglot_exp.Mul, sqlglot_exp.Neg, sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Coalesce,
+        sqlglot_exp.Sum, sqlglot_exp.Count, sqlglot_exp.Min, sqlglot_exp.Max,
+        sqlglot_exp.Like, sqlglot_exp.Upper, sqlglot_exp.Lower, sqlglot_exp.Length, sqlglot_exp.Substring,
+        sqlglot_exp.Concat, sqlglot_exp.Trim, sqlglot_exp.Abs, sqlglot_exp.Round, sqlglot_exp.Floor,
+        sqlglot_exp.Ceil, sqlglot_exp.Cast, sqlglot_exp.DataType, sqlglot_exp.DataTypeParam,
+    }
+)
+_PINNABLE_SETTINGS = ("div_precision_increment", "group_concat_max_len")
+# The nodes that read exactly one of them.
+_SETTING_READING_NODES = {
+    sqlglot_exp.Div: "div_precision_increment",
+    sqlglot_exp.Avg: "div_precision_increment",
+    sqlglot_exp.GroupConcat: "group_concat_max_len",
+}
+# The aggregates that concatenate rows into one value (a result longer than ``group_concat_max_len`` is an error
+# in a strict INSERT or UPDATE): sqlglot knows GROUP_CONCAT; the JSON ones are calls, told by their name.
+_CONCATENATING_CALLS = ("JSON_ARRAYAGG", "JSON_OBJECTAGG")
+
+
+def _is_concatenation(node: sqlglot_exp.Expr) -> bool:
+    if isinstance(node, sqlglot_exp.GroupConcat):
+        return True
+    if isinstance(node, sqlglot_exp.JSONObjectAgg):
+        return True
+    return isinstance(node, sqlglot_exp.Anonymous) and str(node.name).upper() in _CONCATENATING_CALLS
+
+
+def view_concatenates_rows(sql: str) -> bool:
+    """Whether ``sql`` (MySQL dialect) has a GROUP_CONCAT, JSON_ARRAYAGG or JSON_OBJECTAGG (see
+    ``_is_concatenation``): the aggregates whose result ``group_concat_max_len`` can cut."""
+    root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
+    return any(_is_concatenation(node) for node in root.walk())
+
+
+def session_settings_a_view_may_read(sql: str, schemas: Mapping[str, Any]) -> FrozenSet[str]:
+    """Which of ``div_precision_increment`` (a quotient, ``AVG``) and ``group_concat_max_len`` (``GROUP_CONCAT``)
+    the result of ``sql`` (MySQL dialect) may follow. It is an allow-list: only the nodes of ``_SETTING_BLIND_NODES``
+    read neither and only ``_SETTING_READING_NODES`` read just one; what it does not know (a call, a subquery, a
+    window) may read both, and so may a VIRTUAL generated column (evaluated where it is read). A view that reads
+    neither needs no pin in its triggers."""
+    root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
+    reads: Set[str] = set()
+    unknown = _may_read_virtual_generated_column(root, schemas)
+    for node in root.walk():
+        if type(node) in _SETTING_BLIND_NODES:
+            continue
+        named = _SETTING_READING_NODES.get(type(node))
+        if _is_concatenation(node):
+            named = "group_concat_max_len"
+        if named is None:
+            unknown = True
+        else:
+            reads.add(named)
+    return frozenset(_PINNABLE_SETTINGS) if unknown else frozenset(reads)
+
+
 def _may_read_virtual_generated_column(root: sqlglot_exp.Expr, schemas: Mapping[str, Any]) -> bool:
     """Whether ``root`` may read a VIRTUAL generated column of a table it names (by name or through a ``*``). The
     server evaluates it where it is read, in the reader's session zone, so a trigger pinned to UTC would compute

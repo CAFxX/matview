@@ -15,6 +15,8 @@ from sqlglot import exp as sqlglot_exp
 from .native_functions import set_returning_functions
 from .nondeterminism import (
     Kind, NondeterministicUse, copies_timestamps_only, first_nondeterministic_use,
+    session_settings_a_view_may_read,
+    view_concatenates_rows,
     first_zone_dependent_timestamp_use,
 )
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
@@ -59,9 +61,12 @@ from .engines import (
     SQLITE_DATA_DEPENDENT_CLOCK,
 )
 from .logical_ir import (
+    MYSQL_PINNED_SESSION_SETTINGS,
     ColumnDef,
     JoinSpec,
+    SessionPin,
     MaterializedViewPlan,
+    union_session_pins,
     PlanDiagnostics,
     SelectItem,
     TableSchema,
@@ -495,6 +500,35 @@ class PlannerMixin(MixinHost):
             and not any(lim.code == "NONDETERMINISTIC_EXPR" for lim in self.limitations)
             and self._mysql_handles_timestamps()
             and copies_timestamps_only(self.view.raw_select_sql, self._schemas_lower)
+        )
+
+    def _mysql_trigger_session_pins(self) -> List[SessionPin]:
+        """MySQL/MariaDB: the session variables the row triggers' statements run under, set from the
+        registering session (see ``MYSQL_PINNED_SESSION_SETTINGS``); empty offline. Only the settings the view
+        may read: a pin doubles a simple trigger, and the server keeps every trigger of a table in memory."""
+        if not self.view.session_pins:
+            return []
+        readable = session_settings_a_view_may_read(self.view.raw_select_sql, self._schemas_lower)
+        return [
+            SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])
+            for name, value in self.view.session_pins
+            if name in readable
+        ]
+
+    def _mysql_group_concat_cut_message(self) -> Optional[str]:
+        """MySQL/MariaDB: what a writer reads when a concatenation (GROUP_CONCAT, JSON_ARRAYAGG) in the maintenance
+        of this view exceeds the length it was registered under (at most 128 characters: MySQL's MESSAGE_TEXT
+        limit). None unless the view has one and its triggers run under a strict ``sql_mode``: under another the
+        cut is a warning, which stores the cut text a read of the view in that mode returns as well."""
+        if not self.view.strict_dml or not any(
+            pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()
+        ):
+            return None
+        if not view_concatenates_rows(self.view.raw_select_sql):
+            return None
+        return (
+            "matview: a GROUP_CONCAT or JSON_ARRAYAGG result exceeds the registered group_concat_max_len; "
+            "re-register with a larger one"
         )
 
     def _order_sensitive_aggregate_limitations(
@@ -2427,7 +2461,7 @@ class PlannerMixin(MixinHost):
         expanded: List[SelectItem] = []
         for it in v.select_items:
             if _is_base_star(it.raw_expr):
-                for c_def in self.primary_schema.columns.values():
+                for c_def in self.primary_schema.star_columns():
                     expanded.append(
                         SelectItem(
                             raw_expr=self._q(c_def.name),
@@ -2486,8 +2520,11 @@ class PlannerMixin(MixinHost):
             sqlite_builtin_functions=v.sqlite_builtin_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
+            engine_functions=v.engine_functions,
             dependency_mismatch=v.dependency_mismatch,
             code_search_path=v.code_search_path,
+            session_pins=v.session_pins,
+            strict_dml=v.strict_dml,
         )
 
     def _try_unwrap_simple_cte_or_derived_view(self, v: ViewSpec, _depth: int = 0) -> ViewSpec:
@@ -2673,8 +2710,8 @@ class PlannerMixin(MixinHost):
             is_inner_star = star_in == "" or star_in in (inner_base_low, inner_alias_low)
             if is_inner_star:
                 ts = self._schemas_lower[inner_base_low]
-                for c_name in ts.columns:
-                    inner_expanded.append((c_name, quote_sql_identifier(c_name, self.dialect, allow_qualified=False)))
+                for c_def in ts.star_columns():
+                    inner_expanded.append((c_def.name, quote_sql_identifier(c_def.name, self.dialect, allow_qualified=False)))
             elif star_in is not None:
                 return v
             else:
@@ -2829,8 +2866,11 @@ class PlannerMixin(MixinHost):
             sqlite_builtin_functions=v.sqlite_builtin_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
+            engine_functions=v.engine_functions,
             dependency_mismatch=v.dependency_mismatch,
             code_search_path=v.code_search_path,
+            session_pins=v.session_pins,
+            strict_dml=v.strict_dml,
         )
 
     def _decompose_compound_aggregates_and_having(
@@ -4156,11 +4196,11 @@ class PlannerMixin(MixinHost):
             for j in self.view.joins or []:
                 t_schema = self._schemas_lower.get(j.table_name.lower())
                 if t_schema:
-                    for c_def in t_schema.columns.values():
+                    for c_def in t_schema.star_columns():
                         if c_def.name not in cols:
                             cols.append(c_def.name)
             if not cols and self.primary_schema:
-                for c_def in self.primary_schema.columns.values():
+                for c_def in self.primary_schema.star_columns():
                     cols.append(c_def.name)
             return cols
         return [item.alias for item in self.view.select_items]
@@ -5907,6 +5947,7 @@ class PlannerMixin(MixinHost):
             incremental_populate_sqls=inc_sqls,
             engine_version=self.engine_version,
             utc_maintenance=self._mysql_utc_maintenance(),
+            session_pins=tuple((pin.name, int(pin.value)) for pin in self._mysql_trigger_session_pins()),
             diagnostics=diagnostics,
             trigger_temporary_tables=raw_plan.trigger_temporary_tables,
             recommended_base_indexes=rec_ddls,
@@ -6098,6 +6139,7 @@ class PlannerMixin(MixinHost):
             user_indexes=first_plan.user_indexes,
             sub_plans=sub_plans,
             utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
+            session_pins=union_session_pins(sub_plans),
             incremental_backfill=self.incremental_backfill,
             batch_size=self.batch_size,
             full_populate_sqls=[d for sp in sub_plans for d in sp.full_populate_sqls],

@@ -267,20 +267,6 @@ class Tier1SingleMixin(MixinHost):
             return {}
         return getattr(self, "_sqlite_sumpn_cols", {})
 
-    @staticmethod
-    def _sqlite_index_entry_columns(entry: str, ts: TableSchema) -> List[str]:
-        """Table columns an index key entry reads: a plain column is itself, an
-        expression (``y + 0``, ``abs(y)``, ``x COLLATE NOCASE``) is the columns
-        it references. An entry that does not parse may read any column."""
-        by_lower = {name.lower(): name for name in ts.columns}
-        if entry.lower() in by_lower:
-            return [by_lower[entry.lower()]]
-        try:
-            node = parse_sql_ast(entry, dialect=Dialect.SQLITE)
-        except SqlglotError:
-            return list(ts.columns)
-        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]
-
     def _sqlite_scan_order_key_columns(self) -> List[str]:
         """Columns whose UPDATE reorders the table's native scan without
         touching a referenced column: the rowid (its alias, or the implicit
@@ -1157,7 +1143,29 @@ class Tier1SingleMixin(MixinHost):
             return self._is_order_sensitive_aggregate(item) or self._pg_union_sum_scale_may_vary(item)
         if mode != "single":
             return False
+        if self._aggregates_a_quotient(item):
+            return True
         return self._is_order_sensitive_aggregate(item, recomputed_anyway=True)
+
+    # The aggregates that read the value of their argument and that a fold, an extreme or a distinct counter keeps
+    # for a group: a COUNT of rows (or of non-NULL values) reads no digit of a quotient.
+    _QUOTIENT_READING_AGGREGATES = (AggFunc.SUM, AggFunc.AVG, AggFunc.MIN, AggFunc.MAX)
+
+    def _aggregates_a_quotient(self, item: SelectItem) -> bool:
+        """MySQL/MariaDB: whether the aggregate reads a division (``/``) of its argument, which no fold,
+        extreme or distinct counter reproduces: the engine keeps the digits of a quotient beyond its scale
+        inside an expression and (depending on the engine and version) inside the aggregate, and rounds only
+        when the value is stored or returned, so ``SUM(v / 3)`` of three rows of 1 is 1.0000 where three
+        rounded additions give 0.9999. The group's aggregate is recomputed by the engine itself after the
+        group row is locked (the strategy AVG over a non-exact argument already has)."""
+        if self.dialect != Dialect.MYSQL or not item.arg_expr:
+            return False
+        reads = item.agg_func in self._QUOTIENT_READING_AGGREGATES or (
+            item.agg_func == AggFunc.COUNT_COL and item.is_distinct
+        )
+        if not reads:
+            return False
+        return parse_sql_ast(item.arg_expr, dialect=self.dialect).find(sqlglot_exp.Div) is not None
 
     def _is_order_sensitive_aggregate(self, item: SelectItem, *, recomputed_anyway: bool = False) -> bool:
         """Whether the engine's native result depends on the order in which
@@ -4327,6 +4335,7 @@ class Tier1SingleMixin(MixinHost):
                     self._rewrite_expr_for_record(g_expr, "OLD"),
                     self._rewrite_expr_for_record(g_expr, "NEW"),
                     is_null,
+                    expression=not self._is_simple_col_ref(g_expr),
                 )
             )
         for it in work_items:
@@ -4342,6 +4351,7 @@ class Tier1SingleMixin(MixinHost):
                     self._rewrite_expr_for_record(it.raw_expr, "OLD"),
                     self._rewrite_expr_for_record(it.raw_expr, "NEW"),
                     is_null,
+                    expression=not self._is_simple_col_ref(it.raw_expr),
                 )
             )
         if self.dialect == Dialect.SQLITE and wm_pk_col:
@@ -4532,7 +4542,17 @@ class Tier1SingleMixin(MixinHost):
         # cnt columns are updated, so sum_assignments must precede cnt_assignments.
         ordered_same = sum_assignments + cnt_assignments
         if not ordered_same:
-            return None, None
+            # Every aggregate is an unfiltered COUNT(*) or a COUNT/SUM of a
+            # NOT NULL column that needs no fold: a row that keeps its group
+            # (same key, same projected values) changes nothing stored, so
+            # SQLite skips the retract / upsert / cleanup sequence (an empty
+            # statement list). MySQL keeps its trigger shape.
+            if self.dialect != Dialect.SQLITE:
+                return None, None
+            # A dirty-group recompute exists only with dirty tracking, whose fold
+            # assignment makes ``ordered_same`` non-empty: skipping here is exact.
+            assert not recompute_new, "a dirty-group recompute needs its fold assignment"
+            return same_cond, []
 
         grp_pred_new = self._group_match_predicate_tier1(mv_table, "NEW")
         same_stmts: List[str] = [

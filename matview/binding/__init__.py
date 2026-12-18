@@ -70,6 +70,7 @@ __all__ = [
     "relation_outputs",
     "resolve_relations",
     "restoring_idle_caller",
+    "result_evidence",
     "trigger_relations",
 ]
 
@@ -543,6 +544,32 @@ def relation_outputs(conn: Any, engine: str, relation: str) -> Union[Tuple[Outpu
             cur.execute("SELECT DATABASE()")
             return _mysql.relation_outputs(cur, str(cur.fetchall()[0][0]), relation)
         return CannotBind(BindFailure.UNSUPPORTED_ENGINE, f"no catalog reader for {engine}")
+    finally:
+        cur.close()
+
+
+def result_evidence(
+    conn: Any, engine: str, tables: Sequence[Tuple[str, str]], functions: Sequence[Tuple[str, str]]
+) -> Tuple[str, ...]:
+    """Canonical lines for the catalog state a view's result depends on and
+    that changes without a trigger firing (see ``_pg_evidence``): the labels of
+    the enums the columns of ``tables`` and the followed functions use, the
+    definitions of the user ``functions`` the view calls and the expressions of
+    stored generated columns, read on ``conn`` in its current transaction.
+    Empty on the engines whose triggers or catalogs already cover these."""
+    if engine != "postgres" or not (tables or functions):
+        return ()
+    from matview.binding import _pg_evidence
+    from matview.connectivity import dbapi_connection_layers, dbapi_transaction_state
+
+    # Only an idle autocommit connection has no transaction to hold a local setting.
+    session_level = (
+        any(getattr(layer, "autocommit", None) is True for layer in dbapi_connection_layers(conn))
+        and dbapi_transaction_state(conn) is False
+    )
+    cur = conn.cursor()
+    try:
+        return _pg_evidence.result_evidence(cur, tables, functions, transaction_local=not session_level)
     finally:
         cur.close()
 

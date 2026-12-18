@@ -11,7 +11,12 @@ differs from CI's, so ``MATVIEW_FUZZ_SEEDS`` alone does not reproduce a CI
 scenario.
 
 Outputs (written to --out-dir):
-  fuzz-failures.md   Markdown report (also appended to $GITHUB_STEP_SUMMARY).
+  fuzz-failures.md   Markdown report worth filing in the failure issue
+                     (scripts/ci_failure_issue.js joins every one it finds): written only
+                     when a batch failed, the manifest is missing, or the job did not
+                     succeed (--job-status). A shard that passed writes none, so 66
+                     passing shards do not bury the failing one. Always printed and
+                     appended to $GITHUB_STEP_SUMMARY.
   failing-seeds.txt  One failing seed per line (empty if none were recorded).
 
 The exit status is always 0: this is a reporting step; the fuzz step's own
@@ -114,6 +119,13 @@ def render(manifest: Optional[Mapping[str, Any]], *, target: str, engine_env: st
     return "\n".join(lines) + "\n"
 
 
+def needs_attention(manifest: Optional[Mapping[str, Any]], job_status: str) -> bool:
+    """Whether the failure issue must carry this shard's report.
+
+    Anything but a proven green shard qualifies: an unknown status counts as not green."""
+    return manifest is None or bool(failing_runs(manifest)) or job_status != "success"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", default="fuzz-campaign.json")
@@ -121,6 +133,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--engine-env", default="",
                     help="environment prefix for the replay command, e.g. 'POSTGRES_DSN=...'")
     ap.add_argument("--run-url", default="")
+    ap.add_argument("--job-status", default="unknown", help="the GitHub job.status; only 'success' keeps a clean "
+                    "shard's report out of the failure issue")
     ap.add_argument("--out-dir", default="fuzz-report")
     args = ap.parse_args(argv)
 
@@ -135,7 +149,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report = render(manifest, target=args.target, engine_env=args.engine_env, run_url=args.run_url)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "fuzz-failures.md").write_text(report, encoding="utf-8")
+    if needs_attention(manifest, args.job_status):
+        (out / "fuzz-failures.md").write_text(report, encoding="utf-8")
     seeds = failing_seeds(manifest) if manifest else []
     (out / "failing-seeds.txt").write_text("".join(f"{s}\n" for s in seeds), encoding="utf-8")
     print(report)

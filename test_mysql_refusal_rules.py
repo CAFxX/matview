@@ -6,13 +6,14 @@ so the curated mutants of ``mutation_testing.py`` (a SQLite-only runner) can sho
 """
 from __future__ import annotations
 
+import dataclasses
 import unittest
 import warnings
 from typing import Optional
 
-from matview import generate_materialized_view
+from matview import MaterializedViewManager, generate_materialized_view, parse_table_schema, parse_view_definition
 from matview.binding import BoundView, FunctionRef, RelationRef
-from matview.engines import Dialect, UnsupportedMaterializedViewError
+from matview.engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
 from matview.nondeterminism import first_nondeterministic_use
 
@@ -315,3 +316,265 @@ class SqlBigResultHint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchemaSignature(unittest.TestCase):
+    """What the drift signature of a MySQL/MariaDB view covers (decided without a server)."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g VARCHAR(10));"
+
+    def _signature(self, schemas) -> str:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                self._SCHEMA, "CREATE VIEW mv AS SELECT MIN(g) AS m FROM t", dialect="mysql:8.4",
+                accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+            )
+        manager = MaterializedViewManager.__new__(MaterializedViewManager)
+        manager.dialect = Dialect.MYSQL
+        manager.subdialect = EngineSubdialect.MYSQL
+        return manager._compute_signature(plan, schemas)
+
+    def test_a_columns_declared_collation_is_part_of_it(self) -> None:
+        # The catalog path of the drivers SQLAlchemy does not wrap reports the collation only in this field:
+        # a column converted to another collation must not leave the signature (and the drift check) unchanged.
+        table = parse_table_schema(self._SCHEMA, dialect=Dialect.MYSQL)["t"]
+
+        def with_collation(collation: Optional[str]):
+            columns = {n: (dataclasses.replace(c, collation=collation) if n == "g" else c) for n, c in table.columns.items()}
+            return {"t": dataclasses.replace(table, columns=columns)}
+
+        signatures = {c: self._signature(with_collation(c)) for c in (None, "UTF8MB4_0900_AI_CI", "UTF8MB4_0900_AS_CS", "UTF8MB4_BIN")}
+        self.assertEqual(len(set(signatures.values())), len(signatures))
+        self.assertEqual(self._signature(with_collation("UTF8MB4_BIN")), signatures["UTF8MB4_BIN"])
+
+    def test_a_columns_visibility_is_part_of_it(self) -> None:
+        # ``SELECT *`` returns the visible columns: making one visible (or invisible) changes the view.
+        table = parse_table_schema(self._SCHEMA, dialect=Dialect.MYSQL)["t"]
+
+        def with_invisible(invisible: bool):
+            columns = {n: (dataclasses.replace(c, invisible=invisible) if n == "g" else c) for n, c in table.columns.items()}
+            return {"t": dataclasses.replace(table, columns=columns)}
+
+        self.assertNotEqual(self._signature(with_invisible(True)), self._signature(with_invisible(False)))
+
+
+class PinnedSessionSettings(unittest.TestCase):
+    """The row triggers of a registered view run with the registering session's div_precision_increment and
+    group_concat_max_len and give the writer's back (native effect: test_mysql_storage_and_session_dependence)."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL, KEY (g));"
+    _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
+
+    def _plan(self, select: str, pins=_PINS, strict_dml: bool = True):
+        spec = dataclasses.replace(
+            parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL),
+            session_pins=pins,
+            strict_dml=strict_dml,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                self._SCHEMA, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+            )
+
+    def _triggers(self, select: str, pins=_PINS, strict_dml: bool = True) -> dict:
+        return {" ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins, strict_dml).trigger_ddls}
+
+    def test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under(self) -> None:
+        # a bulk change or a population runs in the caller's session: it takes these, as the triggers do
+        self.assertEqual(self._plan("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g").session_pins, (("div_precision_increment", 2),))
+        self.assertEqual(self._plan("SELECT g, SUM(v) AS s FROM t GROUP BY g").session_pins, ())
+        self.assertEqual(
+            self._plan("SELECT g, AVG(v) AS a, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g").session_pins, self._PINS
+        )
+
+    def test_each_after_trigger_sets_the_registered_values_and_restores_the_writers(self) -> None:
+        triggers = self._triggers("SELECT g, SUM(v / 3) AS s, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g")
+        self.assertEqual(len(triggers), 3)
+        for name, ddl in triggers.items():
+            with self.subTest(trigger=name):
+                self.assertIn("DECLARE __mv_pin_1 INT DEFAULT @@SESSION.div_precision_increment;", ddl)
+                self.assertIn("DECLARE __mv_pin_2 BIGINT UNSIGNED DEFAULT @@SESSION.group_concat_max_len;", ddl)
+                for variable, index, value in (("div_precision_increment", 1, 2), ("group_concat_max_len", 2, 300)):
+                    self.assertIn(
+                        f"IF NOT (__mv_pin_{index} <=> {value}) THEN SET SESSION {variable} = {value}; END IF;", ddl
+                    )
+                    # restored after the statements and by the handler of a failing statement
+                    self.assertEqual(ddl.count(f"SET SESSION {variable} = __mv_pin_{index};"), 3)
+                self.assertIn("DECLARE EXIT HANDLER FOR 1260", ddl)
+                self.assertIn("re-register with a larger one", ddl)
+                self.assertLess(ddl.index("IF NOT (__mv_pin_1"), ddl.rindex("IF NOT (__mv_pin_1"), "set, then restored")
+
+    def test_a_time_zone_pin_comes_with_the_session_pins(self) -> None:
+        for name, ddl in self._triggers("SELECT id, ts, v / 3 AS q FROM t").items():
+            with self.subTest(trigger=name):
+                self.assertIn("DECLARE __mv_pin_1 VARCHAR(64) DEFAULT @@SESSION.time_zone;", ddl)
+                self.assertIn("SET SESSION time_zone = '+00:00';", ddl)
+                self.assertIn("DECLARE __mv_pin_2 INT DEFAULT @@SESSION.div_precision_increment;", ddl)
+
+    def test_nothing_is_pinned_without_a_registering_session(self) -> None:
+        for name, ddl in self._triggers("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g", pins=()).items():
+            with self.subTest(trigger=name):
+                self.assertNotIn("__mv_pin", ddl)
+                self.assertNotIn("1260", ddl)
+
+    def test_only_the_settings_a_view_may_read_are_pinned(self) -> None:
+        """A pin more than doubles a simple trigger, which the server keeps in memory for every table it opens: a
+        view of copies, comparisons, sums, products, counts, extremes and the plain string and numeric functions
+        has none; a quotient or AVG reads the division scale, GROUP_CONCAT (and JSON_ARRAYAGG) the concatenation
+        length; any other node (a call, a window, a subquery) may read both. Only a view with a concatenation
+        has the handler that turns a cut result into the matview message."""
+        division, concat = "div_precision_increment", "group_concat_max_len"
+        cases = (
+            ("SELECT * FROM t", (), False),
+            ("SELECT g, SUM(v * 2) AS s, COUNT(*) AS n, MIN(v) AS lo, MAX(v + 1) AS hi FROM t WHERE v > 1 AND g IN (1, 2) GROUP BY g", (), False),
+            ("SELECT id, CASE WHEN v > 1 THEN -v ELSE COALESCE(g, 0) END AS c FROM t", (), False),
+            ("SELECT id, ABS(v) AS a, UPPER(CAST(g AS CHAR)) AS u, LENGTH(CAST(v AS CHAR)) AS n FROM t WHERE CAST(g AS CHAR) LIKE '1%'", (), False),
+            ("SELECT g, AVG(v) AS a FROM t GROUP BY g", (division,), False),
+            ("SELECT g, SUM(v) / COUNT(*) AS a FROM t GROUP BY g", (division,), False),
+            ("SELECT g, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g", (concat,), True),
+            ("SELECT g, JSON_ARRAYAGG(v) AS c FROM t GROUP BY g", (concat,), True),
+            ("SELECT g, SUM(v DIV 2) AS a FROM t GROUP BY g", (division, concat), False),
+            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat), False),
+            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (division, concat), False),
+            ("SELECT id, BIT_COUNT(v) AS a FROM t", (division, concat), False),
+        )
+        for select, pinned, handled in cases:
+            for name, ddl in self._triggers(select).items():
+                with self.subTest(select=select, trigger=name):
+                    for setting in (division, concat):
+                        self.assertEqual(f"DEFAULT @@SESSION.{setting};" in ddl, setting in pinned, setting)
+                    self.assertEqual("DECLARE EXIT HANDLER FOR 1260" in ddl, handled)
+
+    def test_a_cut_concatenation_is_refused_with_the_message_only_under_a_strict_sql_mode(self) -> None:
+        # In a strict INSERT or UPDATE the cut is error 1260; otherwise a warning, which a handler for the code
+        # would also catch: the view stores the cut text, as a read of the view in that mode returns it.
+        select = "SELECT g, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g"
+        for name, ddl in self._triggers(select, strict_dml=True).items():
+            with self.subTest(trigger=name, strict=True):
+                self.assertIn("DECLARE EXIT HANDLER FOR 1260", ddl)
+        for name, ddl in self._triggers(select, strict_dml=False).items():
+            with self.subTest(trigger=name, strict=False):
+                self.assertNotIn("1260", ddl)
+                self.assertIn("DEFAULT @@SESSION.group_concat_max_len;", ddl)
+
+    def test_a_view_over_a_virtual_generated_column_is_pinned(self) -> None:
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, q DECIMAL(10, 4) AS (v / 3) VIRTUAL);"
+        for select in ("SELECT id, q FROM t", "SELECT * FROM t"):
+            spec = dataclasses.replace(
+                parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL), session_pins=self._PINS
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schema, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]
+                )
+            for ddl in plan.trigger_ddls:
+                with self.subTest(select=select):
+                    self.assertIn("DEFAULT @@SESSION.div_precision_increment;", ddl)
+
+    def test_a_rewritten_view_keeps_the_pins(self) -> None:
+        # ``SELECT *`` is expanded, a derived table unwrapped: each rebuilds the view definition.
+        for select in ("SELECT *, v / 3 AS q FROM t", "SELECT g, SUM(v / 3) AS s FROM (SELECT * FROM t) d GROUP BY g"):
+            for name, ddl in self._triggers(select).items():
+                if "\nAFTER " not in ddl:  # the BEFORE triggers only lock the group row: nothing divides there
+                    continue
+                with self.subTest(select=select, trigger=name):
+                    self.assertIn("SET SESSION div_precision_increment = 2;", ddl)
+
+    def test_the_aggregates_of_a_quotient_are_recomputed_by_the_engine_and_announced(self) -> None:
+        """Only an aggregate that reads the digits of a quotient leaves the algebraic delta (a stored, rounded
+        term cannot reproduce them on MySQL 8.4 and MariaDB 11.8): SUM, AVG, MIN, MAX and COUNT(DISTINCT) of
+        an argument with a division. The announcement is the fixed lead phrase with the code, reason and cost."""
+        recomputed = (
+            "SELECT g, SUM(v / 3) AS q FROM t GROUP BY g",
+            "SELECT g, AVG(v / 3) AS q FROM t GROUP BY g",
+            "SELECT g, MIN(v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, MAX(v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, COUNT(DISTINCT v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS q, COUNT(*) AS n FROM t GROUP BY g",
+            "SELECT SUM(v / 3) AS q FROM t",
+        )
+        algebraic = (
+            "SELECT g, SUM(v * 3) AS q FROM t GROUP BY g",
+            "SELECT g, SUM(v) / 3 AS q FROM t GROUP BY g",
+            "SELECT g, COUNT(v / 3) AS q, COUNT(*) AS n FROM t GROUP BY g",
+            "SELECT g, MAX(v) AS q FROM t GROUP BY g",
+            "SELECT g, v / 3 AS q FROM t",
+        )
+        for select in recomputed:
+            with self.subTest(select=select):
+                plan = self._plan(select)
+                diag = [d for d in plan.strategy_diagnostics if d.code == "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"]
+                self.assertEqual(len(diag), 1, plan.strategy_diagnostics)
+                self.assertTrue(
+                    diag[0].message.startswith("exact result required: falling back to strategy group-scoped recompute."),
+                    diag[0].message,
+                )
+                self.assertIn("Cost:", diag[0].message)
+                self.assertIn("To change it:", diag[0].message)
+        for select in algebraic:
+            with self.subTest(select=select):
+                codes = [d.code for d in self._plan(select).strategy_diagnostics]
+                self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", codes)
+
+    def test_the_recompile_of_an_installed_view_binds_under_its_stored_settings(self) -> None:
+        """A drift check, repair or sync from a session with another ``div_precision_increment`` types a quotient
+        as the registration did: the session it binds under carries the stored values, and is the caller's again
+        afterwards (also when the compile fails)."""
+        from matview.binding import RegistrationSession
+
+        session = RegistrationSession(
+            engine="mysql", server_version="8.4.0", identity=("x",),
+            settings=(("sql_mode", "A"), ("div_precision_increment", "1"), ("group_concat_max_len", "3")),
+            default_schema="db", temp_relations=None,
+        )
+        manager = object.__new__(MaterializedViewManager)
+        manager._bind_session = session
+        manager.ignore_limitations = False
+        manager.accept_limitations = ()
+        seen = []
+
+        def compile_view(schemas, view_sql, **kwargs):
+            seen.append(manager._bind_session.settings)
+            raise RuntimeError("stop")
+
+        manager._compile_view = compile_view
+        entry = {
+            "view_name": "mv", "view_sql": "CREATE VIEW mv AS SELECT 1", "accepted_limitations": (),
+            "session_pins": (("div_precision_increment", 4), ("group_concat_max_len", 1024)),
+        }
+        with self.assertRaises(RuntimeError):
+            manager._stored_plan({}, entry, plain_views={}, current_schema="db")
+        self.assertEqual(
+            seen, [(("sql_mode", "A"), ("div_precision_increment", "4"), ("group_concat_max_len", "1024"))]
+        )
+        self.assertIs(manager._bind_session, session)
+
+
+class CatalogDescribedTables(unittest.TestCase):
+    def test_star_leaves_out_invisible_columns_and_names_still_reach_them(self) -> None:
+        table = parse_table_schema("CREATE TABLE t (id INT PRIMARY KEY, k INT, secret INT);", dialect=Dialect.MYSQL)["t"]
+        columns = {n: (dataclasses.replace(c, invisible=True) if n == "secret" else c) for n, c in table.columns.items()}
+        schemas = {"t": dataclasses.replace(table, columns=columns)}
+        for select, expected in (
+            ("SELECT * FROM t", ["id", "k"]),
+            ("SELECT DISTINCT * FROM t", ["id", "k"]),
+            ("SELECT * FROM (SELECT * FROM t) d", ["id", "k"]),
+            ("SELECT id, secret FROM t", ["id", "secret"]),
+        ):
+            with self.subTest(select=select), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schemas, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+                )
+                self.assertEqual(list(plan.user_columns), expected)
+
+    def test_a_cut_group_concat_is_told_from_other_errors(self) -> None:
+        manager = MaterializedViewManager.__new__(MaterializedViewManager)
+        manager.dialect = Dialect.MYSQL
+        self.assertTrue(manager._is_group_concat_cut_error(Exception(1260, "Row 3 was cut by GROUP_CONCAT()")))
+        self.assertFalse(manager._is_group_concat_cut_error(Exception(1406, "Data too long")))
+        manager.dialect = Dialect.POSTGRES
+        self.assertFalse(manager._is_group_concat_cut_error(Exception(1260, "")))

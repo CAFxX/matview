@@ -68,6 +68,8 @@ generation or `--apply` run prints it on stderr as a Python
 <full refresh of the original query | group-scoped recompute>. Why: ... Cost:
 <per engine> To change it: ...`, with the codes
 `UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE`, `DISTINCT_AGGREGATE_GROUP_RECOMPUTE`,
+`QUOTIENT_AGGREGATE_GROUP_RECOMPUTE` (MySQL/MariaDB: `SUM`, `AVG`, `MIN`, `MAX` or
+`COUNT(DISTINCT)` of an argument with a division, recomputed per group by the engine itself),
 `UNRECOGNIZED_AGGREGATE_FULL_REFRESH`, `ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH`,
 `OPAQUE_AGGREGATE_FULL_REFRESH` and `GROUPING_SETS_FULL_REFRESH` (the other
 fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`,
@@ -216,6 +218,13 @@ tables keep the view's output columns plus (names start with `__mv_`):
 | `__matview_dist_*` / `__matview_aux_*` tables with `__ref_cnt` | `COUNT/SUM/AVG(DISTINCT ...)`, `DISTINCT` aggregates | Multiplicity of each distinct value per group. |
 | PostgreSQL `__matview_lock_*`, `__matview_stg_*` | Group-scoped, join and full-refresh views (`__matview_lock_*`); every view (`__matview_stg_*`) | Serialisation of writers of one group (or of the whole view); staging of the signed delta when one statement modifies several sources of a view. |
 | `__matview_catalog` | Always (one row per view) | Definitions, object names, signature, backfill state. |
+
+A projection over a join that SQLite refreshes in full (the view is rewritten by
+`DELETE` plus `INSERT ... SELECT` on every write) is stored in a table without a
+key: its rows may repeat (`SELECT d.name FROM t JOIN d ON d.k = t.g`) and a
+key could only add an index write per row, so its rowid is needed and
+`WITHOUT ROWID` is not possible. A key (here `t.id`, since the join reaches `d` through its
+primary key) pays off only with an incremental strategy keyed on it.
 
 An implicit row identifier that nothing reads is the same smell as a surplus
 column (SQLite's rowid, InnoDB's hidden 6-byte row id on a table without a
@@ -817,6 +826,7 @@ a local server with the default 0 skips the cell.
 | `sqlite_replace_configured` | INSERT OR REPLACE / REPLACE / UPDATE OR REPLACE deleting PK- and UNIQUE-conflicting rows | exact | n/a | n/a | n/a | writer connection configured with configure_sqlite_connection() (recursive_triggers ON); twin |
 | `sqlite_replace_unconfigured_writer` | INSERT OR REPLACE / REPLACE through a writer connection with recursive_triggers OFF (SQLite default) | refused | n/a | n/a | n/a | BEFORE INSERT/UPDATE guards reject INSERT/UPDATE on an unconfigured connection (a trigger cannot see the REPLACE conflict algorithm); DELETE stays allowed and exact; TODO: Close Unsafe DML Paths That Bypass Trigger-Based Maintenance |
 | `sqlite_table_on_conflict_replace` | Plain INSERT/UPDATE into a table whose UNIQUE constraint declares ON CONFLICT REPLACE | exact | n/a | n/a | n/a | configured writer connection |
+| `sqlite_unique_index_added_after_registration` | CREATE UNIQUE INDEX on a column the view does not read, issued out of band after registration, then UPDATE OR REPLACE of that column from an unconfigured writer | limited | n/a | n/a | n/a | the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports unique_index_added (diff names the cause and the remedy), and repair_view() restores exactness and re-guards the column; apply_schema_ddl() does both in one step |
 | `sqlite_or_ignore` | INSERT OR IGNORE / UPDATE OR IGNORE (PK, UNIQUE and CHECK conflicts) | exact | n/a | n/a | n/a | twin |
 | `sqlite_or_abort_fail` | INSERT/UPDATE OR ABORT (statement rolled back) and OR FAIL (earlier rows of the statement kept) | exact | n/a | n/a | n/a | twin; failures inside an open transaction |
 | `sqlite_or_rollback` | INSERT OR ROLLBACK (the whole transaction is rolled back) | exact | n/a | n/a | n/a |  |
@@ -875,7 +885,7 @@ a local server with the default 0 skips the cell.
 | `two_phase_commit` | Two-phase commit: PREPARE TRANSACTION / COMMIT/ROLLBACK PREPARED; XA START ... XA COMMIT/ROLLBACK | n/a | exact | exact | exact | PostgreSQL needs max_prepared_transactions > 0 (enabled in PostgreSQL 15/18 CI, where the cell fails instead of skipping if it is 0; local servers with the default 0 skip this cell) |
 | `statement_fails_midway` | An upsert failing on its third row (CHECK) inside a multi-statement transaction, then more statements | exact | exact | exact | exact | twin; PostgreSQL continues after ROLLBACK TO SAVEPOINT, the others after the statement-level rollback |
 
-Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/7/2/0/22; postgres 40/3/2/0/21; mysql 31/4/5/0/26; mariadb 33/4/5/0/24.
+Counts per product (exact, limited, refused, WRONG, n/a): sqlite 35/8/2/0/22; postgres 40/3/2/0/22; mysql 31/4/5/0/27; mariadb 33/4/5/0/25.
 <!-- END GENERATED: dml-matrix -->
 
 Not covered by the matrix: MySQL/MariaDB replication appliers, running
@@ -1117,11 +1127,17 @@ drivers](docs/internal-api.md#transactions-and-drivers).
   fold or gap can differ.
 - **Settings frozen by the triggers** (the creating session's `sql_mode`,
   character set and collation, and the scale of `AVG`) cannot make a view
-  differ from the original, whichever session writes. `lc_time_names` and
-  `default_week_format` are not frozen: a view whose result they can change
-  (see `NONDETERMINISTIC_EXPR`) is refused with a locale-free rewrite. The
-  scale of a stored quotient (`v / 3`) follows the writer's
-  `div_precision_increment`, which is not yet handled (TODO.md, SEM-F7).
+  differ from the original, whichever session writes. So are the registering
+  session's `div_precision_increment` (the scale of a stored quotient,
+  `v / 3`) and `group_concat_max_len`: each trigger sets them for its
+  statements and gives the writer's values back, also when a statement fails.
+  A `GROUP_CONCAT` that grows beyond the registered length cannot be stored
+  cut (the engine stops a strict statement that would): registration is
+  refused, and a later write fails with a message, until the view is
+  registered again under a larger `SET SESSION group_concat_max_len`.
+  `lc_time_names` and `default_week_format` are not frozen: a view whose
+  result they can change (see `NONDETERMINISTIC_EXPR`) is refused with a
+  locale-free rewrite.
 - **Stored functions** must be `DETERMINISTIC`: a `NOT DETERMINISTIC` function
   (even `NO SQL`) is refused, naming it. `ALTER FUNCTION` cannot change
   determinism: drop and recreate the function.
@@ -1338,7 +1354,25 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   `--check-drift` as `drifted` (any change to a referenced table counts, even
   to a column the view does not use: the signature covers every column) and
   rebuilt by `--repair`, or by `--apply` of the view; on MySQL/MariaDB the
-  rebuild is refused (exit code 3) because it cannot be atomic.
+  rebuild is refused (exit code 3) because it cannot be atomic. On PostgreSQL
+  `drifted` also covers changes that alter results without firing a trigger: a
+  relabelled enum value (`ALTER TYPE .. RENAME VALUE`) of a type a source column
+  or a function the view calls depends on (`ADD VALUE` is reported too, though it
+  changes no result), a redefined user function or aggregate the view calls
+  (callees written as source text in a SQL/plpgsql body are not followed), a new
+  expression of a stored generated column (`SET EXPRESSION`), and columns that
+  swap names. These checks read the catalog under a fixed `search_path`, so
+  sessions with different paths agree. A rewrite with
+  `ALTER COLUMN .. TYPE <same type> USING ..`, and a column that is dropped and
+  added again with the same name and type, leave no trace a drift check can use
+  (`TRUNCATE`, `VACUUM FULL` and `CLUSTER` leave the same one). A script applied
+  through `--schema FILE --apply` / `apply_schema_ddl` is therefore judged by what
+  it did, not by how it is written: inside its transaction matview compares the
+  catalog before and after (each source table's `relfilenode` and column slots),
+  marks the views over a table that changed as `drifted` and rebuilds them (so
+  a `TRUNCATE`, a rewrite, or a DO block that rewrites a table
+  costs one rebuild; constraints, indexes, statistics and defaults cost none).
+  Run outside matview, such a change goes unnoticed.
 - `--check-drift` compares each registered view with the live schema: `ok`,
   `drifted`, `invalid`, `backfill_incomplete`, or `triggers_missing`,
   `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE TRIGGER`),
@@ -1351,7 +1385,10 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   preceded or on a detached partition, or `partitions_changed` when a
   PostgreSQL source table's partition tree changed out of band (e.g. `DROP` of
   a partition, `DETACH` followed by `DROP`, or partition rename/bound change;
-  `--repair` rebuilds them).
+  `--repair` rebuilds them), or `unique_index_added` (SQLite: a unique index
+  was added to a source table after registration; until `--repair`
+  re-guards the view, a REPLACE of its columns from an unconfigured
+  connection is not rejected).
   MySQL/MariaDB also report `triggers_out_of_order` for a multi-source view
   when a user trigger on one source, placed before the maintenance trigger
   with `PRECEDES`, writes another source. There `--repair` only repopulates and
@@ -1404,7 +1441,14 @@ connection-pool hook) must run `PRAGMA recursive_triggers = ON` on that
 connection: the setting is per connection. Every maintained source table also
 has database-side `BEFORE INSERT` and `BEFORE UPDATE` guards that reject an
 `INSERT` or `UPDATE` from a connection with the pragma OFF before it changes
-source data: SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
+source data (the `UPDATE` guard fires only for an `UPDATE` that sets a column
+the view reads, a column of a primary key or unique index, or the rowid; a
+`CREATE UNIQUE INDEX` on a source table after registration makes the view
+drift: `check_schema_drift()` reports `unique_index_added` and `diff` says why,
+and until `repair_view()` re-guards the view, a REPLACE of the new unique
+column from an unconfigured connection is not rejected (matrix cell
+`sqlite_unique_index_added_after_registration`); `apply_schema_ddl()` issues
+the index and repairs the view in one step): SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
 `REPLACE`, `UPDATE OR REPLACE`, or a constraint declared `ON CONFLICT REPLACE`)
 otherwise deletes conflicting rows without firing their `DELETE` triggers, so
 the materialized view would silently keep them, and a trigger cannot tell which
