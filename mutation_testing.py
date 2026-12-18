@@ -3120,6 +3120,13 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_sum_over_a_division_stores_the_retraction_and_the_addition_in_two_steps',
     ),
     Mutant(
+        name='mysql-recompile-binds-under-the-callers-settings',
+        source_path='matview/manager.py',
+        original='        if pins and isinstance(session, binding.RegistrationSession):\n',
+        replacement='        if False and pins and isinstance(session, binding.RegistrationSession):\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_recompile_of_an_installed_view_binds_under_its_stored_settings',
+    ),
+    Mutant(
         name='mysql-cut-group-concat-reaches-the-writer-as-a-raw-error',
         source_path='matview/planner.py',
         original='        if not self.view.strict_dml or not any(\n            pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()\n        ):\n            return None\n',

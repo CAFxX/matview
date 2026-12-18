@@ -3291,16 +3291,28 @@ class MaterializedViewManager:
         if plain_views is None:
             excl = list(exclude_views) if exclude_views else [entry["view_name"]]
             plain_views, current_schema = self._fetch_plain_views(exclude_views=excl)
-        return self._compile_view(
-            schemas,
-            entry["view_sql"],
-            accept=self._stored_accept(entry),
-            ignore=self.ignore_limitations,
-            plain_views=plain_views,
-            current_schema=current_schema,
-            session_pins=entry.get("session_pins"),
-            strict_dml=entry.get("strict_dml", False),
-        )
+        # The column types of a quotient or a concatenation are those of the session that registered the view:
+        # the recompile (drift check, repair, sync) binds under the stored settings, not the caller's.
+        pins = entry.get("session_pins")
+        session = self._bind_session
+        if pins and isinstance(session, binding.RegistrationSession):
+            stored = {name: str(value) for name, value in pins}
+            self._bind_session = replace(
+                session, settings=tuple((name, stored.get(name, value)) for name, value in session.settings)
+            )
+        try:
+            return self._compile_view(
+                schemas,
+                entry["view_sql"],
+                accept=self._stored_accept(entry),
+                ignore=self.ignore_limitations,
+                plain_views=plain_views,
+                current_schema=current_schema,
+                session_pins=pins,
+                strict_dml=entry.get("strict_dml", False),
+            )
+        finally:
+            self._bind_session = session
 
     def _stored_accept(self, entry: Dict[str, Any]) -> Tuple[str, ...]:
         # The per-code result contract (weaker result guarantees such as

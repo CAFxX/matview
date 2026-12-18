@@ -494,6 +494,39 @@ class PinnedSessionSettings(unittest.TestCase):
                 same_group = ddl[ddl.index("UPDATE __matview_store_mv"):].split("WHERE", 1)[0]
                 self.assertEqual(same_group.count(" q = "), assignments)
 
+    def test_the_recompile_of_an_installed_view_binds_under_its_stored_settings(self) -> None:
+        """A drift check, repair or sync from a session with another ``div_precision_increment`` types a quotient
+        as the registration did: the session it binds under carries the stored values, and is the caller's again
+        afterwards (also when the compile fails)."""
+        from matview.binding import RegistrationSession
+
+        session = RegistrationSession(
+            engine="mysql", server_version="8.4.0", identity=("x",),
+            settings=(("sql_mode", "A"), ("div_precision_increment", "1"), ("group_concat_max_len", "3")),
+            default_schema="db", temp_relations=None,
+        )
+        manager = object.__new__(MaterializedViewManager)
+        manager._bind_session = session
+        manager.ignore_limitations = False
+        manager.accept_limitations = ()
+        seen = []
+
+        def compile_view(schemas, view_sql, **kwargs):
+            seen.append(manager._bind_session.settings)
+            raise RuntimeError("stop")
+
+        manager._compile_view = compile_view
+        entry = {
+            "view_name": "mv", "view_sql": "CREATE VIEW mv AS SELECT 1", "accepted_limitations": (),
+            "session_pins": (("div_precision_increment", 4), ("group_concat_max_len", 1024)),
+        }
+        with self.assertRaises(RuntimeError):
+            manager._stored_plan({}, entry, plain_views={}, current_schema="db")
+        self.assertEqual(
+            seen, [(("sql_mode", "A"), ("div_precision_increment", "4"), ("group_concat_max_len", "1024"))]
+        )
+        self.assertIs(manager._bind_session, session)
+
 
 class CatalogDescribedTables(unittest.TestCase):
     def test_star_leaves_out_invisible_columns_and_names_still_reach_them(self) -> None:
