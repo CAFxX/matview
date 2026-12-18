@@ -158,6 +158,28 @@ def test_an_invisible_column_is_left_out_of_star_and_read_by_name(make_env, targ
 
 
 @pytest.mark.parametrize("target", MYSQL)
+def test_the_catalog_queries_skip_matview_objects_only(make_env, target: Target) -> None:
+    """The underscores of a LIKE pattern are wildcards: a table with "mv" as its third and fourth character
+    (``admv_u``), or any other with its name matching ``__mv_%`` by position, is a base table like the others,
+    for its columns, its unique index and its INVISIBLE column alike."""
+    from matview.connectivity import _mysql_catalog_schemas, introspect_database_schemas
+
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE admv_u (id INT PRIMARY KEY, k INT, secret INT INVISIBLE, UNIQUE KEY uk (k))",
+        "CREATE TABLE __mv_mine (id INT PRIMARY KEY)",
+    ])
+    # through SQLAlchemy's reflection (the pymysql driver) and through the catalog queries alone (the drivers it does not wrap)
+    for schemas in (
+        introspect_database_schemas(env.conn, target.dialect),
+        _mysql_catalog_schemas(env.conn.cursor(), "__matview_catalog", "__matview_"),
+    ):
+        table = schemas["admv_u"]
+        assert [c.name for c in table.star_columns()] == ["id", "k"]
+        assert [(i.name, i.unique, tuple(i.columns)) for i in table.indexes] == [("uk", True, ("k",))]
+        assert "__mv_mine" not in schemas
+
+
+@pytest.mark.parametrize("target", MYSQL)
 def test_making_a_column_visible_or_invisible_is_drift_and_re_registering_is_exact(make_env, target: Target) -> None:
     """``SELECT *`` follows the columns' visibility: after ALTER the stored view has the wrong columns, which the
     drift check must say (never ``ok``); registering again is the remedy."""

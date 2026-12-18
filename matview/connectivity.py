@@ -1723,7 +1723,7 @@ def _mysql_catalog_schemas(cur: Any, catalog_table: str, object_prefix: str) -> 
             FROM information_schema.statistics
             WHERE table_schema = DATABASE()
               AND table_name NOT LIKE '\\_\\_matview\\_%'
-              AND table_name NOT LIKE '__mv_%'
+              AND table_name NOT LIKE '\\_\\_mv\\_%'
             ORDER BY table_name, index_name, seq_in_index
             """
         )
