@@ -365,6 +365,10 @@ class ViewSpec:
     # reads (over all its tables); None: every column (the engine does not
     # report them all, or offline).
     engine_read_columns: Optional[Tuple[str, ...]] = None
+    # (schema, name) of the user functions (outside pg_catalog) the engine
+    # reports the view calls, PostgreSQL only: their definitions are part of
+    # the schema signature (redefining one is drift).
+    engine_functions: Tuple[Tuple[str, str], ...] = ()
     # Why ``referenced_tables`` (matview's own reading of the definition)
     # are not the engine's tables, None when they are: the view is then
     # maintained by full refresh, with triggers on ``engine_tables``.
@@ -391,7 +395,7 @@ class ViewSpec:
             "native_aggregates", "native_scalar_types", "native_result_types",
             "unclassified_functions", "sqlite_builtin_functions", "catalog_set_returning", "nondeterministic_calls",
             "application_functions", "engine_tables",
-            "engine_read_columns", "code_search_path", "session_pins",
+            "engine_read_columns", "engine_functions", "code_search_path", "session_pins",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 

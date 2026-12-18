@@ -27,7 +27,7 @@ from typing import Any, Callable, FrozenSet, List, Optional, Sequence, Tuple
 from unittest import mock
 from urllib.parse import urlparse
 
-from matview import binding
+from matview import binding, manager as manager_module
 from matview_sync import MaterializedViewManager, UnsupportedMaterializedViewError
 
 DEPENDENCY_CODE = "DEPENDENCY_MISMATCH_FULL_REFRESH"
@@ -898,6 +898,380 @@ class PostgresDependencyTests(unittest.TestCase):
         s.assert_exact("registration")
         self.assertEqual(s.trigger_tables(), frozenset({("m3s", "m3_a")}))
         s.write("UPDATE m3s.m3_a SET g = 2", "UPDATE public.m3_a SET g = 200")
+
+
+class PostgresDriftOfflineTests(unittest.TestCase):
+    """The parts of the PostgreSQL drift handling that need no server."""
+
+    def test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using(self) -> None:
+        rewritten = manager_module._tables_rewritten_in_place
+        cases = {
+            "ALTER TABLE t ALTER COLUMN v TYPE int USING v * 10": {"t"},
+            "alter table public.T alter v set data type bigint using v::bigint": {"t"},
+            'ALTER TABLE ONLY "Mixed" ALTER COLUMN v TYPE text USING upper(v)': {"mixed"},
+            "ALTER TABLE t ADD COLUMN z int, ALTER COLUMN v TYPE int USING v + 1": {"t"},
+            "ALTER TABLE t ALTER COLUMN a TYPE int USING a, ALTER COLUMN b TYPE int": {"t"},
+            # sqlglot reads these as an opaque command: read from the tokens.
+            "ALTER TABLE t ALTER COLUMN c TYPE int USING c + 1, ALTER COLUMN c SET STATISTICS 100": {"t"},
+            "ALTER TABLE IF EXISTS ONLY s.Tt ALTER COLUMN c TYPE int USING c + 1, ENABLE TRIGGER ALL": {"tt"},
+            'ALTER TABLE "My T" ALTER c TYPE int USING c, OWNER TO bob': {"my t"},
+            "ALTER TABLE t ALTER COLUMN c TYPE int, OWNER TO bob": set(),
+            "ALTER TABLE t OWNER TO bob, ADD COLUMN d text DEFAULT 'using'": set(),
+            "ALTER TABLE t ALTER COLUMN v TYPE int": set(),
+            "ALTER TABLE t ALTER COLUMN v SET DEFAULT 5": set(),
+            "ALTER TABLE t ADD COLUMN z int": set(),
+            "CREATE TABLE u (a int)": set(),
+            "DO $$ BEGIN NULL; END $$": set(),
+            "ALTER TABLE USING": {"*"},  # a USING whose table cannot be named: every table
+            "select 'unterminated": {"*"},  # cannot be read at all
+        }
+        for ddl, expected in cases.items():
+            with self.subTest(ddl=ddl):
+                self.assertEqual(rewritten([ddl]), expected)
+        self.assertEqual(
+            rewritten(["ALTER TABLE a ALTER COLUMN x TYPE int USING x", "SELECT 1", "ALTER TABLE b ALTER y TYPE int USING y"]),
+            {"a", "b"},
+        )
+
+
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+class PostgresDriftEvidenceTests(unittest.TestCase):
+    """Changes that alter what the live view returns while no trigger fires
+    (a table rewrite, a relabelled enum value, a redefined function) are drift:
+    ``check_schema_drift`` reports them and ``repair_view`` restores the view.
+    The oracle is the live view on the same server."""
+
+    TABLES = [
+        "DROP TABLE IF EXISTS m3_t CASCADE",
+        "DROP TABLE IF EXISTS m3_u CASCADE",
+        "DROP TABLE IF EXISTS public.m3_gt CASCADE",
+    ]
+    TEARDOWN = [
+        *TABLES,
+        "DROP FUNCTION IF EXISTS m3_f(int) CASCADE",
+        "DROP OPERATOR IF EXISTS @+ (int, int)",
+        "DROP AGGREGATE IF EXISTS m3_agg(int)",
+        "DROP FUNCTION IF EXISTS m3_g(int) CASCADE",
+        "DROP FUNCTION IF EXISTS m3_g(int, int) CASCADE",
+        "DROP TYPE IF EXISTS m3_comp CASCADE",
+        "DROP DOMAIN IF EXISTS m3_dom CASCADE",
+        "DROP TYPE IF EXISTS m3_mood CASCADE",
+        "DROP TYPE IF EXISTS m3_other CASCADE",
+        "DROP SCHEMA IF EXISTS m3s CASCADE",
+    ]
+
+    def setUp(self) -> None:
+        self.e = next(e for e in ENGINES if e.engine == "postgres")
+
+    def scenario(self, setup: Sequence[str], select: str) -> Scenario:
+        return _scenario(self, self.e, setup, select, self.TEARDOWN)
+
+    def drift(self, s: Scenario) -> str:
+        assert s.manager is not None
+        status = s.manager.check_schema_drift()["m3_mv"]
+        s.commit()
+        return status
+
+    def server_version(self, s: Scenario) -> int:
+        cur = s.conn.cursor()
+        cur.execute("SHOW server_version_num")
+        version = int(cur.fetchone()[0])
+        cur.close()
+        s.commit()
+        return version
+
+    def change(self, s: Scenario, ddl: str) -> None:
+        """Run ``ddl`` outside the manager. The live twin depends on the
+        columns the DDL may alter, so it is dropped around the DDL."""
+        _run(s.conn, "DROP VIEW m3_live")
+        _run(s.conn, ddl)
+        _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+        s.commit()
+
+    def assert_stale_and_repaired(self, s: Scenario, ddl: str, writes: Sequence[str] = ()) -> None:
+        s.register()
+        s.assert_exact("registration")
+        self.assertEqual(self.drift(s), "ok")
+        self.change(s, ddl)
+        # The DDL changed the live view's rows and fired no trigger: the view is stale.
+        stale = _rows(s.conn, "SELECT * FROM m3_mv") != _rows(s.conn, "SELECT * FROM m3_live")
+        s.commit()
+        self.assertTrue(stale, f"{ddl!r} did not change the live view: the scenario proves nothing")
+        self.assertNotEqual(self.drift(s), "ok", ddl)
+        assert s.manager is not None
+        s.manager.repair_view("m3_mv")
+        s.commit()
+        self.assertEqual(self.drift(s), "ok", ddl)
+        s.assert_exact("repair")
+        s.write(*writes)
+
+    def test_apply_schema_ddl_repopulates_views_of_a_table_rewritten_in_place(self) -> None:
+        """ALTER COLUMN .. TYPE <same type> USING <expr> replaces the values,
+        fires no trigger and leaves every column definition as it was: no
+        signature can tell (the catalogs show only a new relfilenode, which
+        TRUNCATE and VACUUM FULL also produce). The script says which tables
+        are rewritten, so ``apply_schema_ddl`` repopulates the views reading
+        them."""
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, v INT, w TEXT)",
+            "CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)",
+            "INSERT INTO m3_t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 5, 'c')",
+        ]
+        writes = ("INSERT INTO m3_t VALUES (4, 2, 7, 'd')", "UPDATE m3_t SET v = v + 1", "DELETE FROM m3_t WHERE id = 1")
+        cases = {
+            "aggregate": ("SELECT k, SUM(v) AS s, MAX(v) AS m FROM m3_t GROUP BY k", "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10"),
+            "projection": ("SELECT id, v FROM m3_t", "ALTER TABLE public.m3_t ALTER COLUMN v SET DATA TYPE int USING v + 1"),
+            "text": ("SELECT k, MIN(w) AS lo FROM m3_t GROUP BY k", 'ALTER TABLE "m3_t" ALTER COLUMN w TYPE text USING upper(w)'),
+            "group key": ("SELECT v, COUNT(*) AS n FROM m3_t GROUP BY v", "ALTER TABLE ONLY m3_t ALTER COLUMN v TYPE int USING v / 5"),
+            "with another action": ("SELECT id, v FROM m3_t", "ALTER TABLE m3_t ALTER COLUMN v SET STATISTICS 10, ALTER COLUMN v TYPE int USING v * 3"),
+            "join": ("SELECT t.id, t.v, u.x FROM m3_t t JOIN m3_u u ON u.id = t.id", "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v + 7"),
+        }
+        for name, (select, ddl) in cases.items():
+            with self.subTest(case=name):
+                s = self.scenario([*setup, "INSERT INTO m3_u VALUES (1, 1), (2, 2), (3, 3)"], select)
+                s.register()
+                s.assert_exact("registration")
+                before = _rows(s.conn, "SELECT * FROM m3_live")
+                assert s.manager is not None
+                _run(s.conn, "DROP VIEW m3_live")  # it depends on the column the DDL alters
+                s.commit()
+                s.manager.apply_schema_ddl(ddl)
+                _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                s.commit()
+                self.assertNotEqual(before, _rows(s.conn, "SELECT * FROM m3_live"), f"{ddl!r} left the live view as it was")
+                s.commit()
+                s.assert_exact("apply_schema_ddl")
+                self.assertEqual(self.drift(s), "ok")
+                s.write(*writes)
+
+    def test_apply_schema_ddl_leaves_views_alone_unless_a_table_they_read_is_rewritten(self) -> None:
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)",
+            "INSERT INTO m3_t VALUES (1, 10)",
+        ]
+        for ddl in (
+            "ALTER TABLE m3_u ALTER COLUMN x TYPE int USING x * 2",  # another table
+            "ALTER TABLE m3_t ALTER COLUMN v SET DEFAULT 5",  # no rewrite
+            "ALTER TABLE m3_t ALTER COLUMN v TYPE int",  # same type, no USING: no rewrite
+        ):
+            with self.subTest(ddl=ddl):
+                s = self.scenario(setup, "SELECT id, v FROM m3_t")
+                s.register()
+                assert s.manager is not None
+                _run(s.conn, "DROP VIEW m3_live")  # it depends on the column the DDL alters
+                s.commit()
+                with mock.patch.object(s.manager, "repair_view", wraps=s.manager.repair_view) as repair:
+                    s.manager.apply_schema_ddl(ddl)
+                repair.assert_not_called()
+                _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                s.commit()
+                self.assertEqual(self.drift(s), "ok")
+                s.assert_exact(ddl)
+
+    def test_a_new_stored_generation_expression_is_drift(self) -> None:
+        """ALTER COLUMN .. SET EXPRESSION (PostgreSQL 17+) recomputes a stored
+        generated column in place. Another schema holds a table of the same
+        name that the search_path hides."""
+        setup = [
+            "CREATE SCHEMA m3s",
+            "CREATE TABLE m3s.m3_gt (id INT PRIMARY KEY, v INT, g INT GENERATED ALWAYS AS (v * 2) STORED)",
+            "CREATE TABLE public.m3_gt (id INT PRIMARY KEY, v INT, g INT GENERATED ALWAYS AS (v + 1) STORED)",
+            "INSERT INTO m3s.m3_gt (id, v) VALUES (1, 10), (2, 20)",
+            "SET search_path = m3s, public",
+        ]
+        s = self.scenario(setup, "SELECT id, g FROM m3_gt")
+        if self.server_version(s) < 170000:
+            self.skipTest("ALTER COLUMN .. SET EXPRESSION needs PostgreSQL 17")
+        self.assert_stale_and_repaired(
+            s, "ALTER TABLE m3s.m3_gt ALTER COLUMN g SET EXPRESSION AS (v * 3)", ("INSERT INTO m3s.m3_gt (id, v) VALUES (3, 1)",)
+        )
+
+    def test_changes_that_leave_the_results_alone_are_not_drift(self) -> None:
+        """No false drift from writes, statistics, indexes or DDL on tables and
+        types the view does not read."""
+        s = self.scenario(
+            [
+                "CREATE TYPE m3_mood AS ENUM ('sad', 'happy')",
+                "CREATE TYPE m3_other AS ENUM ('a', 'b')",
+                "CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, v INT, m m3_mood)",
+                "CREATE TABLE m3_u (id INT PRIMARY KEY, o m3_other)",
+                "INSERT INTO m3_t VALUES (1, 1, 10, 'sad'), (2, 1, 20, 'happy')",
+                "CREATE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'",
+                "CREATE FUNCTION m3_g(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'",
+            ],
+            "SELECT k, SUM(m3_f(v)) AS s, MAX(m) AS m FROM m3_t GROUP BY k",
+        )
+        s.register()
+        for stmt in (
+            "INSERT INTO m3_t VALUES (3, 2, 5, 'sad')",
+            "UPDATE m3_t SET v = v + 1",
+            "ANALYZE m3_t",
+            "ALTER TABLE m3_t ALTER COLUMN v SET STATISTICS 50",
+            "CREATE INDEX m3_t_k ON m3_t (k)",
+            "REINDEX TABLE m3_t",
+            "ALTER TYPE m3_other RENAME VALUE 'a' TO 'z'",
+            "CREATE OR REPLACE FUNCTION m3_g(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 3'",
+            "CREATE OR REPLACE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'",
+            "INSERT INTO m3_u VALUES (1, 'z')",
+        ):
+            with self.subTest(stmt=stmt):
+                _run(s.conn, stmt)
+                s.commit()
+                self.assertEqual(self.drift(s), "ok", stmt)
+        s.assert_exact("harmless changes")
+
+    def test_a_relabelled_enum_value_is_drift(self) -> None:
+        """ALTER TYPE .. RENAME VALUE changes the text of stored values: of a
+        column of the enum, of an array of it, of a domain over it, of a
+        composite holding it."""
+        base = [
+            "CREATE TYPE m3_mood AS ENUM ('sad', 'happy')",
+            "CREATE DOMAIN m3_dom AS m3_mood",
+            "CREATE TYPE m3_comp AS (m m3_mood, n int)",
+        ]
+        cases = {
+            "column": ("m m3_mood", "'sad'", "m::text"),
+            "array": ("m m3_mood[]", "ARRAY['sad']::m3_mood[]", "m::text"),
+            "domain": ("m m3_dom", "'sad'", "m::text"),
+            "composite": ("m m3_comp", "ROW('sad', 1)::m3_comp", "m::text"),
+        }
+        for name, (column, value, projection) in cases.items():
+            with self.subTest(case=name):
+                s = self.scenario(
+                    [*base, f"CREATE TABLE m3_t (id INT PRIMARY KEY, {column})", f"INSERT INTO m3_t VALUES (1, {value})"],
+                    f"SELECT id, {projection} AS mt FROM m3_t",
+                )
+                self.assert_stale_and_repaired(
+                    s, "ALTER TYPE m3_mood RENAME VALUE 'sad' TO 'blue'", ("UPDATE m3_t SET id = 2", "DELETE FROM m3_t")
+                )
+
+    def test_a_redefined_function_is_drift(self) -> None:
+        """A function declared IMMUTABLE is trusted by the engine to depend on
+        its arguments only; redefining it changes every stored result."""
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO m3_t VALUES (1, 10), (2, 20)",
+            "CREATE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'",
+        ]
+        writes = ("INSERT INTO m3_t VALUES (3, 1)", "UPDATE m3_t SET v = v + 1", "DELETE FROM m3_t WHERE id = 1")
+        cases = {
+            "sql body": (
+                "SELECT id, m3_f(v) AS fv FROM m3_t",
+                "CREATE OR REPLACE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 3'",
+            ),
+            "plpgsql body": (
+                "SELECT id, m3_f(v) AS fv FROM m3_t",
+                "CREATE OR REPLACE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1 * 3; END'",
+            ),
+            "aggregated": (
+                "SELECT id, SUM(m3_f(v)) AS s FROM m3_t GROUP BY id",
+                "CREATE OR REPLACE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + 100'",
+            ),
+        }
+        for name, (select, ddl) in cases.items():
+            with self.subTest(case=name):
+                self.assert_stale_and_repaired(self.scenario(setup, select), ddl, writes)
+
+    def test_a_function_called_by_a_bound_function_body_is_followed(self) -> None:
+        """The server records the callee of a ``BEGIN ATOMIC`` body (PostgreSQL
+        14+): redefining the callee, or the outer body itself (which has no
+        source text), changes the outer function's results."""
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO m3_t VALUES (1, 10), (2, 20)",
+            "CREATE FUNCTION m3_g(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'",
+        ]
+        outer = "CREATE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT m3_g($1) + 1; END"
+        for name, ddl in {
+            "callee": "CREATE OR REPLACE FUNCTION m3_g(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 5'",
+            "outer body": "CREATE OR REPLACE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT m3_g($1) + 100; END",
+        }.items():
+            with self.subTest(redefined=name):
+                s = self.scenario(setup, "SELECT id, m3_f(v) AS fv FROM m3_t")
+                if self.server_version(s) < 140000:
+                    self.skipTest("BEGIN ATOMIC function bodies need PostgreSQL 14")
+                _run(s.conn, outer)
+                s.commit()
+                self.assert_stale_and_repaired(s, ddl, ("INSERT INTO m3_t VALUES (3, 1)", "UPDATE m3_t SET v = v + 1"))
+
+    def test_a_redefined_aggregate_support_function_is_drift(self) -> None:
+        """A user-defined aggregate runs its transition function: the view
+        depends on it although it never names it."""
+        s = self.scenario(
+            [
+                "CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, v INT)",
+                "INSERT INTO m3_t VALUES (1, 1, 10), (2, 1, 5)",
+                "CREATE FUNCTION m3_g(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'",
+                "CREATE AGGREGATE m3_agg(int) (SFUNC = m3_g, STYPE = int, INITCOND = '0')",
+            ],
+            "SELECT k, m3_agg(v) AS a FROM m3_t GROUP BY k",
+        )
+        self.assert_stale_and_repaired(
+            s,
+            "CREATE OR REPLACE FUNCTION m3_g(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2 * 2'",
+            ("INSERT INTO m3_t VALUES (3, 1, 1)", "DELETE FROM m3_t WHERE id = 1"),
+        )
+
+    def test_an_enum_only_a_followed_function_uses_is_drift(self) -> None:
+        """The enum is neither a column of the table nor named by the view:
+        the function returns one of its labels, with no label written in its
+        body that a rename would change."""
+        s = self.scenario(
+            [
+                "CREATE TYPE m3_mood AS ENUM ('sad', 'happy')",
+                "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
+                "INSERT INTO m3_t VALUES (1, 1), (2, -1)",
+                "CREATE FUNCTION m3_f(int) RETURNS m3_mood IMMUTABLE LANGUAGE sql AS 'SELECT enum_first(NULL::m3_mood)'",
+            ],
+            "SELECT id, m3_f(v)::text AS m FROM m3_t",
+        )
+        self.assert_stale_and_repaired(
+            s, "ALTER TYPE m3_mood RENAME VALUE 'sad' TO 'blue'", ("INSERT INTO m3_t VALUES (3, 5)", "UPDATE m3_t SET v = -v")
+        )
+
+    def test_a_function_behind_an_operator_of_a_bound_body_is_followed(self) -> None:
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO m3_t VALUES (1, 10), (2, 20)",
+            "CREATE FUNCTION m3_g(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'",
+            "CREATE OPERATOR @+ (LEFTARG = int, RIGHTARG = int, FUNCTION = m3_g)",
+        ]
+        s = self.scenario(setup, "SELECT id, m3_f(v) AS fv FROM m3_t")
+        if self.server_version(s) < 140000:
+            self.skipTest("BEGIN ATOMIC function bodies need PostgreSQL 14")
+        _run(s.conn, "CREATE FUNCTION m3_f(int) RETURNS int IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT $1 @+ 1; END")
+        s.commit()
+        self.assert_stale_and_repaired(
+            s,
+            "CREATE OR REPLACE FUNCTION m3_g(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2 * 7'",
+            ("INSERT INTO m3_t VALUES (3, 1)",),
+        )
+
+    def test_a_rewrite_by_a_script_survives_a_failed_synchronization(self) -> None:
+        """The mark is made in the DDL's own transaction: if the repair never
+        runs (here: it raises), the view is reported as drifted and repair_view
+        restores it."""
+        s = self.scenario(
+            ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "INSERT INTO m3_t VALUES (1, 10), (2, 20)"],
+            "SELECT id, v FROM m3_t",
+        )
+        s.register()
+        assert s.manager is not None
+        _run(s.conn, "DROP VIEW m3_live")
+        s.commit()
+        with mock.patch.object(s.manager, "_synchronize_views_after_ddl", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                s.manager.apply_schema_ddl("ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10")
+        _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+        s.commit()
+        self.assertNotEqual(_rows(s.conn, "SELECT * FROM m3_mv"), _rows(s.conn, "SELECT * FROM m3_live"))
+        s.commit()
+        self.assertEqual(self.drift(s), "drifted")
+        s.manager.repair_view("m3_mv")
+        s.commit()
+        self.assertEqual(self.drift(s), "ok")
+        s.assert_exact("repair")
 
 
 if __name__ == "__main__":
