@@ -89,6 +89,7 @@ jobs:
         run: |
           python3 scripts/fuzz_failure_report.py \
           --target "SQLite 3 / Python 3.12" \
+          --job-status "${{ job.status }}" \
           --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Archive fuzz manifest and failure report
@@ -156,6 +157,7 @@ jobs:
           python3 scripts/fuzz_failure_report.py \
           --target "PostgreSQL ${{ matrix.pg-version }} (postgres:${{ matrix.pg-version }})" \
           --engine-env "POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/matview_test" \
+          --job-status "${{ job.status }}" \
           --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Archive fuzz manifest and failure report
@@ -248,6 +250,7 @@ jobs:
           python3 scripts/fuzz_failure_report.py \
           --target "${{ matrix.label }} (${{ matrix.image }})" \
           --engine-env "MYSQL_DSN=mysql://root:password@127.0.0.1:3306/matview_test" \
+          --job-status "${{ job.status }}" \
           --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Archive fuzz manifest and failure report

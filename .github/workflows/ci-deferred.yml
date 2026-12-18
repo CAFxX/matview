@@ -758,6 +758,7 @@ jobs:
           python3 scripts/fuzz_failure_report.py \
           --target "$TARGET" \
           --engine-env "$REPLAY_ENV" \
+          --job-status "${{ job.status }}" \
           --run-url "$RUN_URL"
 
       - name: Archive fuzz manifest and failure report
