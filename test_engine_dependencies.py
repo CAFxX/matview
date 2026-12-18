@@ -946,6 +946,21 @@ class PostgresDriftOfflineTests(unittest.TestCase):
             rewritten(["ALTER TABLE a ALTER COLUMN x TYPE int USING x", "SELECT 1", "ALTER TABLE b ALTER y TYPE int USING y"]),
             {"a", "b"},
         )
+        # A table named like a keyword (sqlglot gives such names their own token types), alone or qualified,
+        # in a single action or next to others.
+        for name in ("comment", "name", "format", "filter", "type", "date", "text", "json", "range", "index", "file", "sequence",
+                     "table", "column", "using", "only", "key", "set", "user", "data"):
+            reserved = name in ("table", "column", "using", "only", "user")  # not valid unquoted
+            for quoted in (f'"{name}"', f's."{name}"') if reserved else (name, f'"{name}"', f's."{name}"', f"s.{name}"):
+                for script in (
+                    f"ALTER TABLE {quoted} ALTER COLUMN v TYPE int USING v * 10",
+                    f"ALTER TABLE {quoted} ALTER COLUMN v TYPE int USING v * 10, ALTER COLUMN k SET STATISTICS 5",
+                    f"ALTER TABLE IF EXISTS ONLY {quoted} ALTER COLUMN k SET STATISTICS 5, ALTER v TYPE int USING v + 1",
+                ):
+                    with self.subTest(script=script):
+                        self.assertEqual(rewritten([script]), {name})
+                with self.subTest(script=f"{quoted}, no rewrite"):
+                    self.assertEqual(rewritten([f"ALTER TABLE {quoted} ALTER COLUMN k SET STATISTICS 5, OWNER TO bob"]), set())
 
 
     def test_transaction_control_statements_are_found_by_their_first_keywords(self) -> None:
@@ -1100,6 +1115,7 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         "DROP TABLE IF EXISTS m3_t CASCADE",
         "DROP TABLE IF EXISTS m3_u CASCADE",
         "DROP TABLE IF EXISTS public.m3_gt CASCADE",
+        'DROP TABLE IF EXISTS comment, type, "Mixed Name", m3s.m3_q CASCADE',
     ]
     TEARDOWN = [
         *TABLES,
@@ -1211,6 +1227,36 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 s.assert_exact("apply_schema_ddl")
                 self.assertEqual(self.drift(s), "ok")
                 s.write(*writes)
+
+    def test_apply_schema_ddl_finds_a_rewritten_table_whatever_it_is_called(self) -> None:
+        """A table called like a keyword, quoted, mixed-case or in another schema:
+        the name comes from the script's tokens and is matched to the views'
+        tables, in a single action and next to others."""
+        for table, read_as in (("comment", "comment"), ("type", "type"), ('"Mixed Name"', '"Mixed Name"'), ("m3s.m3_q", "m3_q")):
+            for ddl in (
+                f"ALTER TABLE {table} ALTER COLUMN v TYPE int USING v * 10",
+                f"ALTER TABLE {table} ALTER COLUMN v TYPE int USING v * 10, ALTER COLUMN k SET STATISTICS 5",
+            ):
+                with self.subTest(table=table, ddl=ddl):
+                    s = self.scenario(
+                        [
+                            "CREATE SCHEMA IF NOT EXISTS m3s",
+                            f"CREATE TABLE {table} (id INT PRIMARY KEY, k INT, v INT)",
+                            f"INSERT INTO {table} VALUES (1, 1, 1), (2, 1, 2)",
+                            "SET search_path = m3s, public",  # the view reads m3_q by its bare name
+                        ],
+                        f"SELECT id, v FROM {read_as}",
+                    )
+                    s.register()
+                    assert s.manager is not None
+                    _run(s.conn, "DROP VIEW m3_live")
+                    s.commit()
+                    s.manager.apply_schema_ddl(ddl)
+                    _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                    s.commit()
+                    s.assert_exact("apply_schema_ddl")
+                    self.assertEqual(self.drift(s), "ok")
+                    s.write(f"INSERT INTO {table} VALUES (3, 1, 3)", f"UPDATE {table} SET v = v + 1")
 
     def test_apply_schema_ddl_leaves_views_alone_unless_a_table_they_read_is_rewritten(self) -> None:
         setup = [

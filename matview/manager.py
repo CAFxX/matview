@@ -6633,26 +6633,14 @@ def _tables_rewritten_in_place(statements: Sequence[str]) -> Set[str]:
     """Lower-case names of the tables a PostgreSQL script rewrites in place with new values: ``ALTER COLUMN ..
     TYPE .. USING <expr>``. No trigger fires and, when the type stays the same, no column definition changes,
     so only the script says which views must be rebuilt (a signature cannot: ``binding/_pg_evidence.py``).
-    sqlglot reads many multi-action ALTER TABLE statements as an opaque command: those are read from their
-    tokens (a USING outside a string, the name after TABLE [IF EXISTS] [ONLY]). ``"*"`` (every table)
-    stands for an ALTER TABLE with a USING whose table cannot be named, or a script that cannot be
-    tokenized. Dynamic DDL (``DO`` blocks, functions) is not read."""
+    Every statement is read from its tokens, whatever sqlglot would parse it to (it reads many multi-action
+    ALTER TABLE statements as an opaque command, and gives table names such as ``comment`` or ``type``
+    token types of their own). ``"*"`` (every table) stands for a statement that cannot be tokenized or an
+    ALTER TABLE with such an action whose table cannot be named. Dynamic DDL (``DO`` blocks, functions)
+    is not read."""
     tables: Set[str] = set()
     for stmt in statements:
-        try:
-            trees = sqlglot.parse(stmt, read="postgres")
-        except sqlglot.errors.SqlglotError:
-            trees = [None]
-        for tree in trees:
-            if isinstance(tree, sqlglot_exp.Alter) and isinstance(tree.this, sqlglot_exp.Table):
-                # ``using`` is the USING expression, or False/None when the clause is absent.
-                if any(
-                    isinstance(action, sqlglot_exp.AlterColumn) and action.args.get("using") not in (None, False)
-                    for action in tree.args.get("actions") or ()
-                ):
-                    tables.add(tree.this.name.lower())
-                continue
-            tables.update(_tables_rewritten_by_tokens(stmt))
+        tables.update(_tables_rewritten_by_tokens(stmt))
     return tables
 
 
@@ -6689,10 +6677,16 @@ def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
     if [t.token_type for t in tokens[:2]] != [SQLGlotTokenType.ALTER, SQLGlotTokenType.TABLE]:
         return set()
     index = 2
-    while index < len(tokens) and tokens[index].text.upper() in ("IF", "EXISTS", "ONLY"):
+    while (
+        index < len(tokens)
+        and tokens[index].token_type != SQLGlotTokenType.IDENTIFIER  # a quoted "only" is a name
+        and tokens[index].text.upper() in ("IF", "EXISTS", "ONLY")
+    ):
         index += 1
+    # The name: any token that is not punctuation (a table may be called like a keyword), optionally
+    # schema-qualified.
     name = ""
-    while index < len(tokens) and tokens[index].token_type in (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER):
+    while index < len(tokens) and tokens[index].token_type not in _PUNCTUATION:
         name = tokens[index].text
         index += 1
         if index < len(tokens) and tokens[index].token_type == SQLGlotTokenType.DOT:
@@ -6704,6 +6698,17 @@ def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
     return {name.lower()} if name else {"*"}
 
 
+_PUNCTUATION = frozenset(
+    {
+        SQLGlotTokenType.DOT,
+        SQLGlotTokenType.COMMA,
+        SQLGlotTokenType.L_PAREN,
+        SQLGlotTokenType.R_PAREN,
+        SQLGlotTokenType.L_BRACKET,
+        SQLGlotTokenType.R_BRACKET,
+        SQLGlotTokenType.SEMICOLON,
+    }
+)
 _OPENING = (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET)
 _CLOSING = (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET)
 
