@@ -3483,6 +3483,8 @@ class NativeBackfillLockingTests(unittest.TestCase):
         try:
             t = fx["table"]
             conn = fx["conn"]
+            # Hang bound only: the backfill never waits for a lock this long unless it is
+            # stalled behind the long transaction, which ends only after it returns.
             conn.cursor().execute("SET lock_timeout = '10s'")
             conn.commit()
             from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
@@ -3491,11 +3493,17 @@ class NativeBackfillLockingTests(unittest.TestCase):
             brief = self._session(Dialect.POSTGRES, dsn, fx)
             other = self._session(Dialect.POSTGRES, dsn, fx)
             other.autocommit = True
+            # An unrelated writer may wait for the chunk's watermark for the chunk's own
+            # fraction of deadlock_timeout (100 ms), never for the long transaction: a lock
+            # wait of 5 s on the server (50 times that, and half the backfill's own
+            # lock_timeout) is the stall this test is about, whatever the load of the host.
+            other.cursor().execute("SET lock_timeout = '5s'")
             monitor = self._session(Dialect.POSTGRES, dsn, fx)
             monitor.autocommit = True
             backfill_sid = _session_id(Dialect.POSTGRES, conn)
             brief_sid = _session_id(Dialect.POSTGRES, brief)
-            inserted: List[float] = []
+            long_sid = _session_id(Dialect.POSTGRES, long_tx)
+            inserted: List[int] = []
             errors: List[BaseException] = []
             backfill_done = threading.Event()
             controller: List[threading.Thread] = []
@@ -3507,9 +3515,8 @@ class NativeBackfillLockingTests(unittest.TestCase):
                         blocker_sid=brief_sid,
                     )
                     brief.commit()
-                    started = time.monotonic()
                     other.cursor().execute(f"INSERT INTO {t} VALUES (1001, 'G2', 7)")
-                    inserted.append(time.monotonic() - started)
+                    inserted.append(1)
                 except BaseException as exc:
                     errors.append(exc)
 
@@ -3520,19 +3527,19 @@ class NativeBackfillLockingTests(unittest.TestCase):
                     controller.append(threading.Thread(target=release_brief, daemon=True))
                     controller[-1].start()
 
-            started = time.monotonic()
             try:
                 fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
             finally:
                 backfill_done.set()
                 for th in controller:
                     th.join(timeout=60)
-            elapsed = time.monotonic() - started
             self.assertEqual(errors, [])
             self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
-            self.assertLess(elapsed, 5, "the backfill waited for the long transaction")
-            self.assertEqual(len(inserted), 1)
-            self.assertLess(inserted[0], 5, "an unrelated insert waited during the backfill")
+            # The backfill finished while the long transaction is still open: it did not wait for it.
+            cur = monitor.cursor()
+            cur.execute("SELECT state FROM pg_stat_activity WHERE pid = %s", (long_sid,))
+            self.assertEqual(cur.fetchone(), ("idle in transaction",))
+            self.assertEqual(inserted, [1])
             long_tx.commit()
             self._assert_equal_live(fx)
         finally:
