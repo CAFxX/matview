@@ -332,8 +332,6 @@ SQL = "SQL"
 NON_SQL = "NON_SQL"
 
 ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
-    # matview/cli.py
-    ('matview/cli.py', 'main._read_sql_arg', 're'): (1, SQL, ''),
     # matview/compiler.py
     ('matview/compiler.py', 'IncrementalViewCompiler._build_compilation_context', 'str'): (1, NON_SQL, 'strips the object-name prefix from a view name, not SQL text'),
     # matview/connectivity.py
@@ -376,8 +374,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_parse_col_defs', 're'): (4, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_row_width_estimate', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_strict_columns', 're'): (2, SQL, ''),
-    # matview/dialects/emitters.py
-    ('matview/dialects/emitters.py', 'DialectEmitMixin._emit_dialect_triggers_for_table._to_sqlite_values_upsert', 're'): (1, SQL, ''),
     # matview/dialects/mysql.py
     ('matview/dialects/mysql.py', 'MySQLDialectMixin._mariadb_statistical_result_scale', 're'): (4, SQL, ''),
     ('matview/dialects/mysql.py', 'MySQLDialectMixin._mariadb_unreproducible_statistics', 're'): (1, SQL, ''),
@@ -408,33 +404,7 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/key_collation.py', 'mysql_collation_has_unsound_weights', 're'): (2, NON_SQL, 'matches MariaDB collation names from the catalog, not SQL text'),
     ('matview/key_collation.py', 'mysql_column_is_character', 're'): (2, SQL, ''),
     # matview/logical_ir.py
-    ('matview/logical_ir.py', 'ColumnDef.effective_collation', 're'): (1, SQL, ''),
-    ('matview/logical_ir.py', 'MaterializedViewPlan.get_populate_statements', 're'): (3, SQL, ''),
     ('matview/logical_ir.py', 'MaterializedViewPlan.logical_view_name', 'str'): (1, NON_SQL, 'strips the object-name prefix from a view name, not SQL text'),
-    ('matview/logical_ir.py', '_normalize_index_column_key', 're'): (3, SQL, ''),
-    # matview/maintenance/join.py
-    ('matview/maintenance/join.py', '<module>', 're'): (1, SQL, ''),
-    ('matview/maintenance/join.py', 'Tier1JoinMixin._compile_tier1_join_algebraic', 're'): (1, SQL, ''),
-    ('matview/maintenance/join.py', 'Tier1JoinMixin._compile_tier1_join_algebraic', 'str'): (1, SQL, ''),
-    ('matview/maintenance/join.py', 'Tier1JoinMixin._compile_tier1_join_algebraic._substitute_delta_refs', 're'): (2, SQL, ''),
-    ('matview/maintenance/join.py', 'Tier1JoinMixin._is_unique_pk_lookup_join._collect_eqs', 're'): (4, SQL, ''),
-    # matview/maintenance/single.py
-    ('matview/maintenance/single.py', 'Tier1SingleMixin._apply_where_guard_to_stmt', 're'): (3, SQL, ''),
-    ('matview/maintenance/single.py', 'Tier1SingleMixin._compile_tier1_algebraic', 're'): (1, SQL, ''),
-    ('matview/maintenance/single.py', 'Tier1SingleMixin._compile_tier1_algebraic', 'str'): (1, SQL, ''),
-    ('matview/maintenance/single.py', 'Tier1SingleMixin._pg_numeric_scale_is_fixed.fixed', 're'): (3, SQL, ''),
-    # matview/maintenance/tier2.py
-    ('matview/maintenance/tier2.py', 'Tier2Mixin._tier2_ident_expr', 're'): (1, SQL, ''),
-    ('matview/maintenance/tier2.py', 'Tier2Mixin._tier2_typed_null_node', 're'): (1, SQL, ''),
-    # matview/maintenance/tier3.py
-    ('matview/maintenance/tier3.py', 'Tier3Mixin._compile_tier3_atomic_sync', 'str'): (1, SQL, ''),
-    ('matview/maintenance/tier3.py', 'Tier3Mixin._compile_tier3_atomic_sync._parse_and_expand_setop_branches', 're'): (2, SQL, ''),
-    # matview/maintenance/union_all_agg.py
-    ('matview/maintenance/union_all_agg.py', 'Tier1UnionAllAggMixin._compile_tier1_union_all_agg_with_context', 're'): (5, SQL, ''),
-    ('matview/maintenance/union_all_agg.py', 'Tier1UnionAllAggMixin._compile_tier1_union_all_agg_with_context', 'str'): (1, SQL, ''),
-    # matview/maintenance/zset.py
-    ('matview/maintenance/zset.py', 'Tier1ZSetMixin._projection_row_pk_expr._clean', 're'): (2, SQL, ''),
-    ('matview/maintenance/zset.py', 'Tier1ZSetMixin._table_pk_is_nonnull', 're'): (1, SQL, ''),
     # matview/manager.py
     ('matview/manager.py', 'MaterializedViewManager', 're'): (9, SQL, ''),
     ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 're'): (11, SQL, ''),
@@ -710,7 +680,7 @@ class ScanWorkTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 285
+SQL_CEILING = 227
 NON_SQL_CEILING = 20
 
 
