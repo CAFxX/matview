@@ -144,9 +144,12 @@ jobs:
         if: ${{ matrix.python-version == '3.13' }}
         env:
           UV_VERSION: "0.13.12"
+          # The patch release fixes the python-build-standalone build uv installs, hence its bundled
+          # SQLite (3.54.1 for 3.13.18 under uv 0.13.12): bump it on purpose, together with the minimum below.
+          BUNDLED_PYTHON: "3.13.18"
         run: |
           python3 -m pip install "uv==${UV_VERSION}"
-          uv venv --managed-python --python 3.13 --seed "$RUNNER_TEMP/bundled-sqlite-venv"
+          uv venv --managed-python --python "$BUNDLED_PYTHON" --seed "$RUNNER_TEMP/bundled-sqlite-venv"
           echo "$RUNNER_TEMP/bundled-sqlite-venv/bin" >> "$GITHUB_PATH"
 
       - name: Install Python dependencies
@@ -154,8 +157,20 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt
 
+      # Log the library; the bundled rows must really be newer than any system SQLite (3.53 is the oldest
+      # version the SQLite modules are known to pass on besides the runner's), or the row proves nothing.
       - name: Show the SQLite library
-        run: python3 -c "import sqlite3, sys; print(sys.version.split()[0], 'SQLite version:', sqlite3.sqlite_version)"
+        env:
+          MIN_BUNDLED_SQLITE: "3.53"
+        run: |
+          python3 - <<'PY'
+          import os, sqlite3, sys
+          print(sys.version.split()[0], "SQLite version:", sqlite3.sqlite_version)
+          if sys.version_info[:2] == (3, 13):
+              minimum = tuple(int(part) for part in os.environ["MIN_BUNDLED_SQLITE"].split("."))
+              if sqlite3.sqlite_version_info[:len(minimum)] < minimum:
+                  sys.exit(f"the 3.13 row must run on SQLite >= {os.environ['MIN_BUNDLED_SQLITE']}, got {sqlite3.sqlite_version}")
+          PY
 
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
