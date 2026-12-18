@@ -22,8 +22,8 @@ stale and ``check_schema_drift`` says ``ok``):
 * ``ALTER COLUMN .. SET EXPRESSION`` of a stored generated column: the column
   is recomputed in place.
 * two columns of one type that swap names (renames): name, type, nullability
-  and key membership are as before, so the position of each column is part of
-  the evidence.
+  and key membership are as before, so the position of each column among the live
+  ones is part of the evidence.
 
 Not here: a rewrite with ``ALTER COLUMN .. TYPE <same type> USING <expr>``. Its
 only catalog trace is a new ``relfilenode`` (also produced by ``TRUNCATE``,
@@ -134,23 +134,25 @@ GROUP BY n.nspname, t.typname
 ORDER BY n.nspname, t.typname
 """
 
-# The position (attnum) of every column of the tables, and the expression of
+# The position of every column of the tables among the live ones, and the expression of
 # every stored generated column. Names, types and keys of the columns are
 # already hashed from the introspected schema, but two columns of one type that
-# swap names (three renames) change what the view reads and nothing else; the
-# attnum of a column survives writes, TRUNCATE, VACUUM FULL, CLUSTER and the
-# drop of other columns. The expression is read here and not from the
+# swap names (three renames) change what the view reads and nothing else. The
+# rank survives writes, TRUNCATE, VACUUM FULL, CLUSTER and the drop of a later
+# column; unlike attnum it also survives a dump and restore, which numbers the
+# live columns afresh. The expression is read here and not from the
 # introspected schema, which holds only the tables the search_path shows, by
 # bare name.
 _COLUMNS_SQL = """
-SELECT n.nspname, c.relname, a.attname, a.attnum,
+SELECT n.nspname, c.relname, a.attname,
+       pg_catalog.row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum),
        CASE WHEN a.attgenerated = 's' THEN pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) END
 FROM unnest(%s::text[], %s::text[]) AS x(sch, rel)
 JOIN pg_catalog.pg_namespace n ON n.nspname = x.sch
 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = x.rel
 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum AND a.attgenerated = 's'
-ORDER BY n.nspname, c.relname, a.attnum
+ORDER BY n.nspname, c.relname, 4
 """
 
 # The catalog deparsers (pg_get_functiondef, pg_get_function_result,
