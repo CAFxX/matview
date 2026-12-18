@@ -157,6 +157,40 @@ def test_an_invisible_column_is_left_out_of_star_and_read_by_name(make_env, targ
     env.check("delete")
 
 
+@pytest.mark.parametrize("target", MYSQL)
+def test_making_a_column_visible_or_invisible_is_drift_and_re_registering_is_exact(make_env, target: Target) -> None:
+    """``SELECT *`` follows the columns' visibility: after ALTER the stored view has the wrong columns, which the
+    drift check must say (never ``ok``); registering again is the remedy."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT INVISIBLE, c INT)",
+    ])
+    env.execute("INSERT INTO t (id, a, b, c) VALUES (1, 10, 100, 1), (2, 20, 200, 2)")
+    env.commit()
+    env.views = [ViewDef("v_vis", "SELECT * FROM t")]
+    maria = env.product == "mariadb"
+    for label, alter, restore in (
+        ("b visible", "MODIFY b INT" if maria else "ALTER COLUMN b SET VISIBLE",
+         "MODIFY b INT INVISIBLE" if maria else "ALTER COLUMN b SET INVISIBLE"),
+        ("a invisible", "MODIFY a INT INVISIBLE" if maria else "ALTER COLUMN a SET INVISIBLE",
+         "MODIFY a INT" if maria else "ALTER COLUMN a SET VISIBLE"),
+    ):
+        env.register(env.views[0])
+        env.check(f"registered ({label})")
+        assert env.manager.check_schema_drift() == {"v_vis": "ok"}
+        env.execute(f"ALTER TABLE t {alter}")
+        env.commit()
+        assert env.manager.check_schema_drift() == {"v_vis": "drifted"}, label
+        env.manager.drop_view("v_vis")
+        env.commit()
+        env.register(env.views[0])
+        env.check(f"re-registered ({label})")
+        assert env.manager.check_schema_drift() == {"v_vis": "ok"}
+        env.manager.drop_view("v_vis")
+        env.commit()
+        env.execute(f"ALTER TABLE t {restore}")
+        env.commit()
+
+
 def _vec(env: Env, text: str) -> str:
     """A VECTOR value from its text form: the function is MySQL's or MariaDB's."""
     return f"{'VEC_FromText' if env.product == 'mariadb' else 'STRING_TO_VECTOR'}('{text}')"

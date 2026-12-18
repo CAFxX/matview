@@ -1651,6 +1651,8 @@ class MaterializedViewManager:
                     # converted to another collation raises 1267 in them); some introspection paths carry it
                     # only here, not inside ``data_type``.
                     coll_sig = f":coll:{c_def.collation}" if c_def.collation else ""
+                    # ``SELECT *`` gains or loses a column when one is made visible or invisible.
+                    coll_sig += ":invisible" if c_def.invisible else ""
                     h.update(
                         f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}{nd_sig}{coll_sig}".encode("utf-8")
                     )
