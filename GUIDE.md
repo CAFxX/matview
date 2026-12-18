@@ -824,7 +824,7 @@ a local server with the default 0 skips the cell.
 | `sqlite_replace_configured` | INSERT OR REPLACE / REPLACE / UPDATE OR REPLACE deleting PK- and UNIQUE-conflicting rows | exact | n/a | n/a | n/a | writer connection configured with configure_sqlite_connection() (recursive_triggers ON); twin |
 | `sqlite_replace_unconfigured_writer` | INSERT OR REPLACE / REPLACE through a writer connection with recursive_triggers OFF (SQLite default) | refused | n/a | n/a | n/a | BEFORE INSERT/UPDATE guards reject INSERT/UPDATE on an unconfigured connection (a trigger cannot see the REPLACE conflict algorithm); DELETE stays allowed and exact; TODO: Close Unsafe DML Paths That Bypass Trigger-Based Maintenance |
 | `sqlite_table_on_conflict_replace` | Plain INSERT/UPDATE into a table whose UNIQUE constraint declares ON CONFLICT REPLACE | exact | n/a | n/a | n/a | configured writer connection |
-| `sqlite_unique_index_added_after_registration` | CREATE UNIQUE INDEX on a column the view does not read, issued out of band after registration, then UPDATE OR REPLACE of that column from an unconfigured writer | limited | n/a | n/a | n/a | the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports drifted (the signature covers unique indexes) and repair_view() restores exactness and re-guards the column; apply_schema_ddl() does both in one step |
+| `sqlite_unique_index_added_after_registration` | CREATE UNIQUE INDEX on a column the view does not read, issued out of band after registration, then UPDATE OR REPLACE of that column from an unconfigured writer | limited | n/a | n/a | n/a | the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports unique_index_added (diff names the cause and the remedy), and repair_view() restores exactness and re-guards the column; apply_schema_ddl() does both in one step |
 | `sqlite_or_ignore` | INSERT OR IGNORE / UPDATE OR IGNORE (PK, UNIQUE and CHECK conflicts) | exact | n/a | n/a | n/a | twin |
 | `sqlite_or_abort_fail` | INSERT/UPDATE OR ABORT (statement rolled back) and OR FAIL (earlier rows of the statement kept) | exact | n/a | n/a | n/a | twin; failures inside an open transaction |
 | `sqlite_or_rollback` | INSERT OR ROLLBACK (the whole transaction is rolled back) | exact | n/a | n/a | n/a |  |
@@ -1359,7 +1359,10 @@ backfill: [Fail-Closed Incremental Backfill (no silent missing or double-counted
   preceded or on a detached partition, or `partitions_changed` when a
   PostgreSQL source table's partition tree changed out of band (e.g. `DROP` of
   a partition, `DETACH` followed by `DROP`, or partition rename/bound change;
-  `--repair` rebuilds them).
+  `--repair` rebuilds them), or `unique_index_added` (SQLite: a unique index
+  was added to a source table after registration; until `--repair`
+  re-guards the view, a REPLACE of its columns from an unconfigured
+  connection is not rejected).
   MySQL/MariaDB also report `triggers_out_of_order` for a multi-source view
   when a user trigger on one source, placed before the maintenance trigger
   with `PRECEDES`, writes another source. There `--repair` only repopulates and
@@ -1415,10 +1418,11 @@ has database-side `BEFORE INSERT` and `BEFORE UPDATE` guards that reject an
 source data (the `UPDATE` guard fires only for an `UPDATE` that sets a column
 the view reads, a column of a primary key or unique index, or the rowid; a
 `CREATE UNIQUE INDEX` on a source table after registration makes the view
-drift: until `repair_view()`, a REPLACE of the new unique column from an
-unconfigured connection is not rejected (matrix cell
-`sqlite_unique_index_added_after_registration`), while `apply_schema_ddl()`
-issues the index and repairs the view in one step): SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
+drift: `check_schema_drift()` reports `unique_index_added` and `diff` says why,
+and until `repair_view()` re-guards the view, a REPLACE of the new unique
+column from an unconfigured connection is not rejected (matrix cell
+`sqlite_unique_index_added_after_registration`); `apply_schema_ddl()` issues
+the index and repairs the view in one step): SQLite's REPLACE conflict algorithm (`INSERT OR REPLACE`,
 `REPLACE`, `UPDATE OR REPLACE`, or a constraint declared `ON CONFLICT REPLACE`)
 otherwise deletes conflicting rows without firing their `DELETE` triggers, so
 the materialized view would silently keep them, and a trigger cannot tell which

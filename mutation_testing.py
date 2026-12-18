@@ -767,6 +767,15 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-drift-does-not-name-the-added-unique-index",
+        source_path="matview/manager.py",
+        original='                    report[v_name] = "unique_index_added" if self._sqlite_unique_index_added(plan, schemas) else "drifted"',
+        replacement='                    report[v_name] = "drifted"',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_the_drift_names_a_unique_index_added_after_registration"
+        ),
+    ),
+    Mutant(
         name="sqlite-self-join-scope-skips-non-owning-occurrences",
         source_path="matview/maintenance/tier2.py",
         original='                self_join_non_owners.append(target_idx)',
