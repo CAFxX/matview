@@ -677,6 +677,10 @@ def _cron_hour_gaps(cron: str) -> List[int]:
     return [(b - a) for a, b in zip(hours, hours[1:])] + [hours[0] + 24 - hours[-1]]
 
 
+# Without it the reporter files every passing shard's report too (66 of them in the deferred sweep).
+_JOB_STATUS_ARG = '--job-status "${{ job.status }}"'
+
+
 def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> List[str]:
     """Structural contract of the non-required random-seed fuzz workflow."""
     from test_readme_examples import render_matrix_rows
@@ -739,8 +743,11 @@ def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> 
                 if "EXPECTED_PG_MAJOR" not in venv and "EXPECTED_MYSQL_VERSION" not in venv:
                     errors.append(f"ci-extended.yml {jid}: verify step needs explicit version expectations")
         after = steps[fuzz_idx + 1:]
-        if not any("fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()" for s in after):
+        reports = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
+        if not reports:
             errors.append(f"ci-extended.yml {jid}: missing always() failing-seed report step after the fuzzer")
+        elif _JOB_STATUS_ARG not in str(reports[0].get("run", "")):
+            errors.append(f"ci-extended.yml {jid}: the failing-seed report must pass {_JOB_STATUS_ARG}")
         uploads = [s for s in after if "upload-artifact" in str(s.get("uses", "")) and s.get("if") == "always()"]
         if not uploads or not all("fuzz-campaign.json" in str((u.get("with") or {}).get("path", ""))
                                   and "fuzz-report" in str((u.get("with") or {}).get("path", "")) for u in uploads):
@@ -958,6 +965,59 @@ class TestFuzzFailureReport(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((Path(tmp) / "out2" / "failing-seeds.txt").read_text(), "")
 
+
+    def test_only_shards_that_need_attention_leave_a_report_for_the_issue(self) -> None:
+        import json
+        import tempfile
+
+        failing = self._manifest([{"suite": "s", "seed": 333, "scenario": 1, "status": "failed",
+                                   "error_type": "E", "error": "e"}])
+        clean = self._manifest([{"seed": 1337, "scenario": 1, "status": "passed"}])
+        for manifest, status, written in (
+            (failing, "failure", True),
+            (failing, "success", True),     # a failed batch is reported whatever the job status says
+            (clean, "failure", True),       # the job failed outside Suite 12 (e.g. the Suite 13 corpus)
+            (clean, "cancelled", True),
+            (clean, "unknown", True),       # an unknown status is not proof of success
+            (None, "success", True),        # no manifest: Suite 12 never started
+            (clean, "success", False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                mpath = Path(tmp) / "m.json"
+                if manifest is not None:
+                    mpath.write_text(json.dumps(manifest))
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.ffr.main(["--manifest", str(mpath), "--out-dir", str(Path(tmp) / "o"), "--job-status", status])
+                self.assertEqual((Path(tmp) / "o" / "fuzz-failures.md").exists(), written, (manifest is None, status))
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required to execute scripts/ci_failure_issue.js")
+    def test_issue_body_keeps_only_the_failing_shard_among_66(self) -> None:
+        """The 66 scale-3 shard reports (6 targets x 11 seed shards): 65 passing, 1 failing."""
+        import json
+        import subprocess
+        import tempfile
+
+        failing = self._manifest([{"suite": "s", "seed": 333, "scenario": 1, "status": "failed",
+                                   "error_type": "E", "error": "e"}])
+        clean = self._manifest([{"seed": 1337, "scenario": 1, "status": "passed"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(66):
+                shard = Path(tmp) / f"fuzz-deferred-fuzz-stress-{i}-1"
+                mpath = Path(tmp) / f"m{i}.json"
+                bad = i == 41
+                mpath.write_text(json.dumps(failing if bad else clean))
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.ffr.main(["--manifest", str(mpath), "--target", f"shard {i}", "--out-dir", str(shard / "fuzz-report"),
+                                   "--job-status", "failure" if bad else "success"])
+            out = subprocess.run(
+                ["node", "-e", "const r=require(process.argv[1]); console.log(JSON.stringify("
+                 "r.collectReports(process.argv[2], 'fuzz-failures.md')))",
+                 str(CI_FAILURE_ISSUE_JS), tmp], capture_output=True, text=True, check=True)
+        reports = json.loads(out.stdout)
+        self.assertEqual(len(reports), 1)
+        self.assertIn("shard 41", reports[0])
+        self.assertIn("MATVIEW_FUZZ_SEEDS=333", reports[0])
+        self.assertNotIn("No Suite 12 batch failed", reports[0])
 
 
 # ==============================================================================
@@ -1528,6 +1588,8 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
         report = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
         if not report or "--engine-env" not in str(report[0].get("run", "")):
             errors.append("ci-deferred.yml fuzz-stress: missing always() failing-seed report with --engine-env")
+        elif _JOB_STATUS_ARG not in str(report[0].get("run", "")):
+            errors.append(f"ci-deferred.yml fuzz-stress: the failing-seed report must pass {_JOB_STATUS_ARG}")
         uploads = [s for s in after if "upload-artifact" in str(s.get("uses", "")) and s.get("if") == "always()"]
         if not uploads or not all(
                 "fuzz-campaign.json" in str((u.get("with") or {}).get("path", ""))
