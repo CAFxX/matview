@@ -3113,6 +3113,13 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
     ),
     Mutant(
+        name='mysql-sum-of-quotients-folds-in-one-expression',
+        source_path='matview/maintenance/single.py',
+        original='            if self.dialect != Dialect.MYSQL or not self._arg_divides(item):\n',
+        replacement='            if True:\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_sum_over_a_division_stores_the_retraction_and_the_addition_in_two_steps',
+    ),
+    Mutant(
         name='mysql-cut-group-concat-reaches-the-writer-as-a-raw-error',
         source_path='matview/planner.py',
         original='        if not self.view.strict_dml or not any(\n            pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()\n        ):\n            return None\n',

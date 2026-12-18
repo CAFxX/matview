@@ -267,6 +267,12 @@ class Tier1SingleMixin(MixinHost):
             return {}
         return getattr(self, "_sqlite_sumpn_cols", {})
 
+    def _arg_divides(self, item: SelectItem) -> bool:
+        """Whether the argument of the aggregate has a division (``/``) anywhere in it."""
+        if not item.arg_expr:
+            return False
+        return parse_sql_ast(item.arg_expr, dialect=self.dialect).find(sqlglot_exp.Div) is not None
+
     def _sqlite_scan_order_key_columns(self) -> List[str]:
         """Columns whose UPDATE reorders the table's native scan without
         touching a referenced column: the rowid (its alias, or the implicit
@@ -4413,6 +4419,31 @@ class Tier1SingleMixin(MixinHost):
             same_fold_conds.append(exact_c)
             return f"(CASE WHEN {exact_c} THEN {raw_fold} ELSE {mv_table}.{q_col} END)"
 
+        def _same_sum_assignments(
+            item: SelectItem, col_alias: str, cnt_col: str, *, is_real_accum: bool
+        ) -> List[str]:
+            """The SET items that move a stored sum from the old row's term to the new row's.
+
+            MySQL/MariaDB keep the digits of a quotient beyond its scale inside an arithmetic expression and round
+            only when the result is stored, but the aggregate of the live view adds each row's quotient rounded to
+            its scale: ``(q - a/3) + b/3`` in one expression is not ``(q - round(a/3)) + round(b/3)``. A sum over a
+            division therefore stores the retraction first and the addition second (SET assignments run left to
+            right and each stores into the column), each term rounded as the aggregate rounds it."""
+            fold = _same_sum_fold(item, col_alias, cnt_col, is_real_accum=is_real_accum)
+            if self.dialect != Dialect.MYSQL or not self._arg_divides(item):
+                return [f"{self._q(col_alias)} = {fold}"]
+            q_col = self._q(col_alias)
+            old_v = self._effective_agg_value_expr(item, record_prefix="OLD")
+            new_v = self._effective_agg_value_expr(item, record_prefix="NEW")
+            old_inc = f"(CASE WHEN ({old_v}) IS NOT NULL THEN 1 ELSE 0 END)"
+            new_inc = f"(CASE WHEN ({new_v}) IS NOT NULL THEN 1 ELSE 0 END)"
+            new_cnt = f"({mv_table}.{self._q(cnt_col)} - {old_inc} + {new_inc})"
+            return [
+                f"{q_col} = (COALESCE({mv_table}.{q_col}, 0) - COALESCE(({old_v}), 0))",
+                f"{q_col} = (CASE WHEN {new_cnt} <= 0 THEN NULL "
+                f"ELSE (COALESCE({mv_table}.{q_col}, 0) + COALESCE(({new_v}), 0)) END)",
+            ]
+
         sum_assignments: List[str] = []
         cnt_assignments: List[str] = []
         updated_cols: Set[str] = {q_row_count}
@@ -4439,9 +4470,7 @@ class Tier1SingleMixin(MixinHost):
             elif item.agg_func == AggFunc.SUM:
                 updated_cols.add(q_col)
                 cnt_c = col_nonnull_count_map[ekey]
-                sum_assignments.append(
-                    f"{q_col} = {_same_sum_fold(item, item.alias, cnt_c, is_real_accum=False)}"
-                )
+                sum_assignments.extend(_same_sum_assignments(item, item.alias, cnt_c, is_real_accum=False))
             elif item.agg_func == AggFunc.TOTAL:
                 updated_cols.add(q_col)
                 old_v = self._effective_agg_value_expr(item, record_prefix="OLD")
@@ -4488,8 +4517,8 @@ class Tier1SingleMixin(MixinHost):
             updated_cols.add(q_sum)
             it = ekey_to_item[ekey]
             cnt_c = col_nonnull_count_map[ekey]
-            sum_assignments.append(
-                f"{q_sum} = {_same_sum_fold(it, sum_col, cnt_c, is_real_accum=(self.dialect == Dialect.SQLITE))}"
+            sum_assignments.extend(
+                _same_sum_assignments(it, sum_col, cnt_c, is_real_accum=(self.dialect == Dialect.SQLITE))
             )
 
         for ekey, acnt_col in acnt_map.items():

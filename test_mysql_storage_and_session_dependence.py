@@ -991,6 +991,7 @@ _DIVISION_VIEWS = (
     "SELECT id, v / 3 AS a FROM t",
     "SELECT g, AVG(v) AS a, COUNT(*) AS n FROM t GROUP BY g",
     "SELECT g, SUM(v / 7) AS s FROM t GROUP BY g",
+    "SELECT g, SUM(v / 3) AS q FROM t GROUP BY g",
 )
 
 
@@ -1004,7 +1005,7 @@ def test_division_scale_does_not_follow_the_writers_div_precision_increment(make
     for vd in env.views:
         env.register(vd)
     env.check("registered")
-    for scale, first_id in ((0, 10), (12, 20)):
+    for scale, first_id in ((0, 10), (4, 30), (12, 20)):
         writer = env.connect()
         writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
         a, b = first_id, first_id + 1
@@ -1012,6 +1013,10 @@ def test_division_scale_does_not_follow_the_writers_div_precision_increment(make
             ("insert", f"INSERT INTO t VALUES ({a}, 1, 10), ({b}, 2, 1)", True),
             ("rolled back update", f"UPDATE t SET v = v + 1, g = 3 - g WHERE id IN (1, {a})", False),
             ("update", f"UPDATE t SET v = v + 1, g = 3 - g WHERE id IN (1, {a})", True),
+            # The group of the row stays: the stored sum moves by the difference of two quotients, each at the
+            # scale of its own division, not by the quotient of a difference.
+            ("update of a row within its group", f"UPDATE t SET v = v + 1 WHERE id = {a}", True),
+            ("update of several rows within their groups", "UPDATE t SET v = v * 2 + 1 WHERE id IN (1, 2)", True),
             ("delete", f"DELETE FROM t WHERE id = {b}", True),
         ):
             env.execute(stmt, conn=writer)
@@ -1019,6 +1024,33 @@ def test_division_scale_does_not_follow_the_writers_div_precision_increment(make
             env.check(f"{label} by a writer with div_precision_increment = {scale}")
         # The trigger gave the writer's value back.
         assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=writer) == ((scale,),)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_sum_of_quotients_follows_an_update_within_its_group(make_env, target: Target) -> None:
+    """The digits of a quotient beyond its scale survive inside an arithmetic expression (3.3333 - 10/3 + 11/3 is
+    3.66663334, stored as 3.6666) but not in the aggregate of the live view, which adds the quotients rounded
+    (3.6667): the retraction and the addition are two stored steps. Per row and per statement of several rows, from
+    writers with another ``div_precision_increment``."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT)"])
+    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, NULL), (4, 2, 5)")
+    env.commit()
+    env.views = [ViewDef("v_quot", "SELECT g, SUM(v / 3) AS q, COUNT(v / 3) AS n FROM t GROUP BY g")]
+    env.register(env.views[0])
+    env.check("registered")
+    for scale in (0, 4, 12):
+        writer = env.connect()
+        writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
+        for label, stmt in (
+            ("one row", "UPDATE t SET v = 11 WHERE id = 1"),
+            ("several rows of a group", "UPDATE t SET v = v + 1 WHERE g = 1"),
+            ("to and from NULL", "UPDATE t SET v = CASE WHEN v IS NULL THEN 7 ELSE NULL END WHERE g = 2"),
+            ("all rows", "UPDATE t SET v = COALESCE(v, 1) * 3 + 1"),
+            ("back", "UPDATE t SET v = COALESCE(v, 1) - 1"),
+        ):
+            env.execute(stmt, conn=writer)
+            env.commit(conn=writer)
+            env.check(f"{label}, writer scale {scale}")
 
 
 @pytest.mark.parametrize("target", MYSQL)
