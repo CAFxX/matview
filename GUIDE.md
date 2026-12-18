@@ -217,6 +217,13 @@ tables keep the view's output columns plus (names start with `__mv_`):
 | PostgreSQL `__matview_lock_*`, `__matview_stg_*` | Group-scoped, join and full-refresh views (`__matview_lock_*`); every view (`__matview_stg_*`) | Serialisation of writers of one group (or of the whole view); staging of the signed delta when one statement modifies several sources of a view. |
 | `__matview_catalog` | Always (one row per view) | Definitions, object names, signature, backfill state. |
 
+A projection over a join that SQLite refreshes in full (the view is rewritten by
+`DELETE` plus `INSERT ... SELECT` on every write) is stored in a table without a
+key: its rows may repeat (`SELECT d.name FROM t JOIN d ON d.k = t.g`) and a
+key could only add an index write per row, so its rowid is needed and
+`WITHOUT ROWID` is not possible. A key (here `t.id`, since the join reaches `d` through its
+primary key) pays off only with an incremental strategy keyed on it.
+
 An implicit row identifier that nothing reads is the same smell as a surplus
 column (SQLite's rowid, InnoDB's hidden 6-byte row id on a table without a
 primary key). The audit behind this list found further removable items on
