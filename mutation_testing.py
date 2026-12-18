@@ -3087,7 +3087,7 @@ MUTANTS = (
     Mutant(
         name='mysql-triggers-do-not-pin-the-registering-sessions-settings',
         source_path='matview/planner.py',
-        original='        return [\n            SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])\n            for name, value in self.view.session_pins\n        ]',
+        original='        return [\n            SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])\n            for name, value in self.view.session_pins\n            if name in readable\n        ]',
         replacement='        return []',
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
     ),
@@ -3108,7 +3108,7 @@ MUTANTS = (
     Mutant(
         name='mysql-cut-group-concat-reaches-the-writer-as-a-raw-error',
         source_path='matview/planner.py',
-        original='        if not any(name == "group_concat_max_len" for name, _ in self.view.session_pins):\n            return None\n        return (',
+        original='        if not any(pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()):\n            return None\n        return (',
         replacement='        return None\n        return (',
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
     ),
@@ -3125,6 +3125,34 @@ MUTANTS = (
         original='            session_pins=v.session_pins,\n        )\n\n    def _decompose_compound_aggregates_and_having',
         replacement='        )\n\n    def _decompose_compound_aggregates_and_having',
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_rewritten_view_keeps_the_pins',
+    ),
+    Mutant(
+        name='mysql-view-with-an-unknown-node-is-not-pinned',
+        source_path='matview/nondeterminism.py',
+        original='        if named is None:\n            unknown = True\n',
+        replacement='        if named is None:\n            pass\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
+    ),
+    Mutant(
+        name='mysql-view-over-a-virtual-generated-column-is-not-pinned',
+        source_path='matview/nondeterminism.py',
+        original='    unknown = _may_read_virtual_generated_column(root, schemas)\n',
+        replacement='    unknown = False\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_view_over_a_virtual_generated_column_is_pinned',
+    ),
+    Mutant(
+        name='mysql-avg-is-taken-for-a-reader-of-the-concat-length',
+        source_path='matview/nondeterminism.py',
+        original='    sqlglot_exp.Avg: "div_precision_increment",',
+        replacement='    sqlglot_exp.Avg: "group_concat_max_len",',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
+    ),
+    Mutant(
+        name='mysql-view-that-cannot-read-a-setting-is-pinned',
+        source_path='matview/planner.py',
+        original='            if name in readable\n',
+        replacement='            if True\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
     ),
     Mutant(
         name='mysql-cut-group-concat-is-not-told-from-other-errors',

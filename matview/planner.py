@@ -15,6 +15,7 @@ from sqlglot import exp as sqlglot_exp
 from .native_functions import set_returning_functions
 from .nondeterminism import (
     Kind, NondeterministicUse, copies_timestamps_only, first_nondeterministic_use,
+    session_settings_a_view_may_read,
     first_zone_dependent_timestamp_use,
 )
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
@@ -501,17 +502,22 @@ class PlannerMixin(MixinHost):
 
     def _mysql_trigger_session_pins(self) -> List[SessionPin]:
         """MySQL/MariaDB: the session variables the row triggers' statements run under, set from the
-        registering session (see ``MYSQL_PINNED_SESSION_SETTINGS``); empty offline."""
+        registering session (see ``MYSQL_PINNED_SESSION_SETTINGS``); empty offline. Only the settings the view
+        may read: a pin doubles a simple trigger, and the server keeps every trigger of a table in memory."""
+        if not self.view.session_pins:
+            return []
+        readable = session_settings_a_view_may_read(self.view.raw_select_sql, self._schemas_lower)
         return [
             SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])
             for name, value in self.view.session_pins
+            if name in readable
         ]
 
     def _mysql_group_concat_cut_message(self) -> Optional[str]:
         """MySQL/MariaDB: what a writer reads when a GROUP_CONCAT in the maintenance of this view exceeds the
         length it was registered under (at most 128 characters: MySQL's MESSAGE_TEXT limit); None when the
         registered ``group_concat_max_len`` is not pinned."""
-        if not any(name == "group_concat_max_len" for name, _ in self.view.session_pins):
+        if not any(pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()):
             return None
         return (
             "matview: a GROUP_CONCAT result exceeds the group_concat_max_len of the registration; "

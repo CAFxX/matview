@@ -368,7 +368,7 @@ class PinnedSessionSettings(unittest.TestCase):
         return {" ".join(ddl.split()[2:3]): ddl for ddl in plan.trigger_ddls}
 
     def test_each_after_trigger_sets_the_registered_values_and_restores_the_writers(self) -> None:
-        triggers = self._triggers("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g")
+        triggers = self._triggers("SELECT g, SUM(v / 3) AS s, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g")
         self.assertEqual(len(triggers), 3)
         for name, ddl in triggers.items():
             with self.subTest(trigger=name):
@@ -385,7 +385,7 @@ class PinnedSessionSettings(unittest.TestCase):
                 self.assertLess(ddl.index("IF NOT (__mv_pin_1"), ddl.rindex("IF NOT (__mv_pin_1"), "set, then restored")
 
     def test_a_time_zone_pin_comes_with_the_session_pins(self) -> None:
-        for name, ddl in self._triggers("SELECT id, ts FROM t").items():
+        for name, ddl in self._triggers("SELECT id, ts, v / 3 AS q FROM t").items():
             with self.subTest(trigger=name):
                 self.assertIn("DECLARE __mv_pin_1 VARCHAR(64) DEFAULT @@SESSION.time_zone;", ddl)
                 self.assertIn("SET SESSION time_zone = '+00:00';", ddl)
@@ -397,9 +397,48 @@ class PinnedSessionSettings(unittest.TestCase):
                 self.assertNotIn("__mv_pin", ddl)
                 self.assertNotIn("1260", ddl)
 
+    def test_only_the_settings_a_view_may_read_are_pinned(self) -> None:
+        """A pin doubles a simple trigger, which the server keeps in memory for every table it opens: a view of
+        copies, comparisons, sums, products, counts and extremes has none; a quotient or AVG reads the division
+        scale, GROUP_CONCAT the concatenation length; any other node (a call, a window, a subquery) may read both."""
+        division, concat = "div_precision_increment", "group_concat_max_len"
+        cases = (
+            ("SELECT * FROM t", ()),
+            ("SELECT g, SUM(v * 2) AS s, COUNT(*) AS n, MIN(v) AS lo, MAX(v + 1) AS hi FROM t WHERE v > 1 AND g IN (1, 2) GROUP BY g", ()),
+            ("SELECT id, CASE WHEN v > 1 THEN -v ELSE COALESCE(g, 0) END AS c FROM t", ()),
+            ("SELECT g, AVG(v) AS a FROM t GROUP BY g", (division,)),
+            ("SELECT g, SUM(v) / COUNT(*) AS a FROM t GROUP BY g", (division,)),
+            ("SELECT g, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g", (concat,)),
+            ("SELECT g, SUM(v DIV 2) AS a FROM t GROUP BY g", (division, concat)),
+            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat)),
+            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (division, concat)),
+            ("SELECT id, ABS(v) AS a FROM t", (division, concat)),
+        )
+        for select, pinned in cases:
+            for name, ddl in self._triggers(select).items():
+                with self.subTest(select=select, trigger=name):
+                    for setting in (division, concat):
+                        self.assertEqual(f"DEFAULT @@SESSION.{setting};" in ddl, setting in pinned, setting)
+                    self.assertEqual("DECLARE EXIT HANDLER FOR 1260" in ddl, concat in pinned)
+
+    def test_a_view_over_a_virtual_generated_column_is_pinned(self) -> None:
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, q DECIMAL(10, 4) AS (v / 3) VIRTUAL);"
+        for select in ("SELECT id, q FROM t", "SELECT * FROM t"):
+            spec = dataclasses.replace(
+                parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL), session_pins=self._PINS
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schema, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"]
+                )
+            for ddl in plan.trigger_ddls:
+                with self.subTest(select=select):
+                    self.assertIn("DEFAULT @@SESSION.div_precision_increment;", ddl)
+
     def test_a_rewritten_view_keeps_the_pins(self) -> None:
         # ``SELECT *`` is expanded, a derived table unwrapped: each rebuilds the view definition.
-        for select in ("SELECT * FROM t", "SELECT g, SUM(v / 3) AS s FROM (SELECT * FROM t) d GROUP BY g"):
+        for select in ("SELECT *, v / 3 AS q FROM t", "SELECT g, SUM(v / 3) AS s FROM (SELECT * FROM t) d GROUP BY g"):
             for name, ddl in self._triggers(select).items():
                 with self.subTest(select=select, trigger=name):
                     self.assertIn("SET SESSION div_precision_increment = 2;", ddl)
