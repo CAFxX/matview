@@ -508,7 +508,9 @@ class PlannerMixin(MixinHost):
         may read: a pin doubles a simple trigger, and the server keeps every trigger of a table in memory."""
         if not self.view.session_pins:
             return []
-        readable = session_settings_a_view_may_read(self.view.raw_select_sql, self._schemas_lower)
+        readable = session_settings_a_view_may_read(
+            self.view.raw_select_sql, self._schemas_lower, mariadb=not self.engine_version.is_mysql
+        )
         return [
             SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])
             for name, value in self.view.session_pins
