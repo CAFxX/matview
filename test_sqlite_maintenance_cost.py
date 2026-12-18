@@ -258,5 +258,92 @@ class ReplaceGuardTests(unittest.TestCase):
         self.assertNotEqual(manager.check_schema_drift(), {"mv": "ok"})
 
 
+class SameGroupUpdateTests(SqliteCostTestCase):
+    """A row that keeps its group writes nothing; one that changes group (even only in spelling or type) still moves."""
+
+    SCHEMA = """
+        CREATE TABLE ev(id INTEGER PRIMARY KEY, page TEXT, k, t INTEGER NOT NULL, n INTEGER NOT NULL, m INTEGER);
+        CREATE INDEX ev_page_t ON ev(page, t);
+    """
+    SEED = (
+        "INSERT INTO ev VALUES (1, 'a', 1, 10, 1, 1), (2, 'A', 1, 70, 2, NULL), (3, 'b', NULL, 130, 3, 3)",
+        "INSERT INTO ev VALUES (4, 'b', 1.0, 131, 4, NULL), (5, 'c', '1', 5, 5, 5), (6, 'c', 0.0, 6, 6, 6), (7, NULL, -0.0, 7, 7, 7)",
+    )
+    VIEWS = {
+        "bucket": "SELECT page, t / 60 * 60 AS bucket, COUNT(*) AS views FROM ev GROUP BY page, bucket",
+        "key": "SELECT k, COUNT(*) AS c FROM ev GROUP BY k",
+        "not_null_count": "SELECT k, COUNT(n) AS c, COUNT(*) AS d FROM ev GROUP BY k",
+        "nullable_count": "SELECT k, COUNT(m) AS c FROM ev GROUP BY k",
+        "text_key": "SELECT page, COUNT(*) AS c FROM ev GROUP BY page",
+        "expression_key": "SELECT lower(page) AS p, COUNT(*) AS c FROM ev GROUP BY lower(page)",
+        "filtered": "SELECT k, COUNT(*) AS c FROM ev WHERE t > 6 GROUP BY k",
+    }
+    STATEMENTS = (
+        "UPDATE ev SET t = t + 1",
+        "UPDATE ev SET t = t + 61",
+        "UPDATE ev SET t = t + 0",
+        "UPDATE ev SET k = k",
+        "UPDATE ev SET k = NULL WHERE id % 3 = 0",
+        "UPDATE ev SET k = CAST(k AS TEXT) WHERE k IS NOT NULL",
+        "UPDATE ev SET k = k * 1.0 WHERE id < 5",
+        "UPDATE ev SET k = -0.0 WHERE id = 6",
+        "UPDATE ev SET page = upper(page)",
+        "UPDATE ev SET page = lower(page) WHERE id > 2",
+        "UPDATE ev SET m = m + 1",
+        "UPDATE ev SET n = n + 1",
+        "DELETE FROM ev WHERE id % 2 = 0",
+        "INSERT INTO ev SELECT MAX(id) + 1, 'a', 1, 11, 1, 1 FROM ev UNION ALL SELECT MAX(id) + 2, 'z', 2, 1, 1, 1 FROM ev",
+        "INSERT INTO ev SELECT * FROM ev WHERE id = 1 ON CONFLICT (id) DO UPDATE SET t = t + 1",
+        "INSERT INTO ev SELECT * FROM ev WHERE id = 3 ON CONFLICT (id) DO UPDATE SET page = 'q'",
+        "UPDATE ev SET t = t + 1 WHERE id < 5",
+    )
+
+    def test_every_view_matches_after_every_statement_and_rollback(self) -> None:
+        for name, select_sql in self.VIEWS.items():
+            conn = new_db(self.SCHEMA, self.SEED)
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+            with self.subTest(view=name):
+                self.run_differential(conn, "mv", select_sql, self.STATEMENTS)
+
+    def test_an_explicit_collation_in_a_group_key_does_not_hide_a_spelling_change(self) -> None:
+        # `name COLLATE NOCASE` on the left of the identity test would make
+        # 'N0' and 'n0' identical; the displayed spelling follows the update.
+        for aggregate in ("COUNT(*) AS c", "SUM(v) AS c"):
+            conn = new_db(
+                "CREATE TABLE d(g INTEGER PRIMARY KEY, name TEXT NOT NULL, v INTEGER NOT NULL) STRICT;",
+                ("INSERT INTO d VALUES (1, 'N0', 5), (2, 'x', 1)",),
+            )
+            select_sql = f"SELECT name COLLATE NOCASE AS nm, {aggregate} FROM d GROUP BY name COLLATE NOCASE"
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+            with self.subTest(aggregate=aggregate):
+                self.run_differential(conn, "mv", select_sql, ["UPDATE d SET name = 'n0' WHERE g = 1", "UPDATE d SET name = 'N0'"])
+
+    def test_moving_an_event_within_its_bucket_writes_only_the_source_row(self) -> None:
+        # Baseline before the fix: 4 changes and 1,306 steps (decrement, upsert,
+        # empty-group cleanup, re-read of the stored bucket). The bound is
+        # independent of the table size.
+        view = "SELECT page, t / 60 * 60 AS bucket, COUNT(*) AS views FROM ev GROUP BY page, bucket"
+        for rows in (1000, 10000):
+            with self.subTest(rows=rows):
+                conn = new_db(self.SCHEMA)
+                conn.executemany("INSERT INTO ev VALUES (?, ?, ?, ?, 1, 1)", [(i, f"p{i % 5}", i % 7, i * 7) for i in range(rows)])
+                conn.commit()
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+                for statement in (
+                    "UPDATE ev SET t = t + 1 WHERE id = 500 AND t % 60 < 50",
+                    "UPDATE ev SET n = n + 1 WHERE id = 500",
+                ):
+                    before = conn.total_changes
+                    steps = vm_steps(conn, statement)
+                    self.assertEqual(conn.total_changes - before, 1, statement)
+                    self.assertLessEqual(steps, 400, statement)
+                self.assert_view_matches(conn, "mv", view, "within the bucket")
+                # A move to another bucket still maintains both groups.
+                before = conn.total_changes
+                conn.execute("UPDATE ev SET t = t + 3600 WHERE id = 10")
+                self.assertGreater(conn.total_changes - before, 1)
+                self.assert_view_matches(conn, "mv", view, "to another bucket")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4313,6 +4313,7 @@ class Tier1SingleMixin(MixinHost):
                     self._rewrite_expr_for_record(g_expr, "OLD"),
                     self._rewrite_expr_for_record(g_expr, "NEW"),
                     is_null,
+                    expression=not self._is_simple_col_ref(g_expr),
                 )
             )
         for it in work_items:
@@ -4328,6 +4329,7 @@ class Tier1SingleMixin(MixinHost):
                     self._rewrite_expr_for_record(it.raw_expr, "OLD"),
                     self._rewrite_expr_for_record(it.raw_expr, "NEW"),
                     is_null,
+                    expression=not self._is_simple_col_ref(it.raw_expr),
                 )
             )
         if self.dialect == Dialect.SQLITE and wm_pk_col:
@@ -4518,7 +4520,12 @@ class Tier1SingleMixin(MixinHost):
         # cnt columns are updated, so sum_assignments must precede cnt_assignments.
         ordered_same = sum_assignments + cnt_assignments
         if not ordered_same:
-            return None, None
+            # Every aggregate is an unfiltered COUNT(*) or a COUNT/SUM of a
+            # NOT NULL column that needs no fold: a row that keeps its group
+            # (same key, same projected values) changes nothing stored, so
+            # SQLite skips the retract / upsert / cleanup sequence (an empty
+            # statement list). MySQL keeps its trigger shape.
+            return (same_cond, []) if self.dialect == Dialect.SQLITE and not recompute_new else (None, None)
 
         grp_pred_new = self._group_match_predicate_tier1(mv_table, "NEW")
         same_stmts: List[str] = [
