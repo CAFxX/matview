@@ -51,7 +51,7 @@ from matview_sync import (
 )
 from matview.compiler import IncrementalViewCompiler
 import test_matview_sync as _shared_oracle
-from test_matview_sync import FLOAT_OPT_IN
+from test_matview_sync import FLOAT_OPT_IN, engine_independent
 
 _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, x DOUBLE PRECISION);"
 
@@ -210,6 +210,7 @@ class AliasResolutionTests(unittest.TestCase):
             conn.close()
 
 
+@engine_independent
 class AliasFloatRefusalTests(unittest.TestCase):
     """An alias-resolved statistic over a floating-point column takes the same
     path as its canonical spelling: refused by default (DiagnosedRefusal,
@@ -297,6 +298,7 @@ class NativeResultRepresentationPlanTests(unittest.TestCase):
         reader = self._plan("mysql:8.4", "INT", select).reader_view_ddl
         self.assertNotIn("ROUND(", reader)
 
+    @engine_independent
     def test_mariadb_unreproducible_statistics_are_refused(self) -> None:
         """Every MariaDB VAR/STDDEV shape is exact or refused, never bypassable.
 
@@ -805,6 +807,7 @@ def _wrapper_views(t: str) -> List[Tuple[str, str, bool]]:
     return out
 
 
+@engine_independent
 class StatisticWrapperRefusalTests(unittest.TestCase):
     """Offline: refusal is decided per call position, never by call text."""
 

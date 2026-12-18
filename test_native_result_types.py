@@ -43,7 +43,7 @@ from mixed_case_sweep import (
     SWEEP_VIEWS as SWEEP_PG_VIEWS,
 )
 from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, FLOAT_RELAXED_REFRESH, DiagnosedRefusal
-from test_matview_sync import FLOAT_OPT_IN
+from test_matview_sync import FLOAT_OPT_IN, engine_independent
 
 REFRESH_OPT_IN = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
 from test_native_statistical_aggregates import (
@@ -194,6 +194,7 @@ def _views(engine: Dialect, t: str) -> List[Tuple[str, str]]:
     return views
 
 
+@engine_independent
 class PostgresPlannedResultTypeTests(unittest.TestCase):
     """Offline: planned PostgreSQL storage types follow the native rules."""
 
@@ -387,6 +388,7 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
                 )
 
 
+@engine_independent
 class MySQLPlannedResultTypeTests(unittest.TestCase):
     """Offline guards for MySQL's GROUP BY expression result metadata."""
 
@@ -1586,6 +1588,7 @@ class ScalarSubqueryAggregateFallbackTests(unittest.TestCase):
     touched groups).
     """
 
+    @engine_independent
     def test_not_decomposed_offline(self) -> None:
         schema = _TABLE.format(t="t", dp=" PRECISION") + ";"
         for engine in ("sqlite", "postgres:18", "mysql:8.4", "mariadb:10.11"):
@@ -1761,6 +1764,7 @@ class MinMaxContextTypingTests(unittest.TestCase):
     exact in rows and wire type codes through DML.
     """
 
+    @engine_independent
     def test_offline_decisions(self) -> None:
         schema = _MINMAX_CONTEXT_TABLE.format(t="t") + ";"
         for engine in ("mysql:8.4.13", "mysql:9.7.4", "mariadb:10.11"):
@@ -2008,6 +2012,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
     3. PostgreSQL NAME result types in COALESCE/CASE/NULLIF.
     """
 
+    @engine_independent
     def test_setop_and_union_all_agg_common_types_offline(self) -> None:
 
         pg_schema = (
@@ -2151,6 +2156,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         self.assertRegex(pm_uagg_int.backing_table_ddl, r"\bmnx INT\b")
         self.assertRegex(pm_uagg_int.backing_table_ddl, r"\bmxx INT\b")
 
+    @engine_independent
     def test_pg_catalog_aggregates_and_name_coalesce_offline(self) -> None:
         from matview import MaintenanceStrategy, UnsupportedMaterializedViewError, parse_view_definition
 
@@ -2261,6 +2267,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         self.assertRegex(p_mm_name.backing_table_ddl, r"\bmnn TEXT\b")
         self.assertRegex(p_mm_name.backing_table_ddl, r"\bmxn TEXT\b")
 
+    @engine_independent
     def test_postgres_cross_branch_union_array_scalar_and_collation_widening_offline(self) -> None:
         pg_schema = (
             "CREATE TABLE a ("
@@ -2548,6 +2555,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
             with self.assertRaises(UnsupportedMaterializedViewError):
                 generate_materialized_view(pg_schema, bad_sql, dialect="postgres:18")
 
+    @engine_independent
     def test_postgres_set_operation_quantifiers_nested_collation_and_arm_chain_offline(self) -> None:
         schema = (
             'CREATE TABLE a (id INT PRIMARY KEY, s TEXT, i INT, r REAL, d DOUBLE PRECISION, n BIGINT);'
@@ -3014,6 +3022,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         "WITH u AS (SELECT d AS i2 FROM a) SELECT i2 AS w FROM u UNION ALL SELECT i4 FROM a",
     ]
 
+    @engine_independent
     def test_postgres_set_operation_pairwise_tree_type_resolution_offline(self) -> None:
         """PostgreSQL resolves set-operation column types pairwise over the parse tree; only a
         lossy REAL intermediate (INTEGER/BIGINT/NUMERIC -> REAL -> DOUBLE PRECISION) is refused."""
@@ -3045,6 +3054,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         )
         self.assertRegex(plan.backing_table_ddl, r"\bv DOUBLE PRECISION\b")
 
+    @engine_independent
     def test_postgres_array_scalar_inference_collation_and_unmodelled_arms_offline(self) -> None:
         schema = self._TREE_SCHEMA
         # Array-valued functions and ARRAY[] over an extension-typed column are arrays, so they
@@ -3826,6 +3836,7 @@ class ExactWindowExpressionTypesTests(unittest.TestCase):
         finally:
             conn.close()
 
+    @engine_independent
     def test_exact_window_expression_types_and_fail_closed_offline(self) -> None:
         import re
 
@@ -4016,6 +4027,7 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
     ``record[]`` from ``ROW(v, g)`` or ``(v, g)``) in tables and views; matview
     must refuse them explicitly instead of silently storing a ``TEXT`` column."""
 
+    @engine_independent
     def test_postgres_row_and_pseudotype_outputs_refused_offline(self) -> None:
         from matview.sql_frontend import _unwrap_outer_parens
 
@@ -4251,6 +4263,7 @@ class PostgresWholeRowAndSystemColumnRefusalTests(unittest.TestCase):
     """PostgreSQL whole-row references and system columns must be refused
     explicitly at compilation/registration across all query clauses."""
 
+    @engine_independent
     def test_postgres_whole_row_and_system_columns_refused_offline(self) -> None:
         schema = (
             'CREATE TABLE t (id INT PRIMARY KEY, g INT, junk INT, "CTID" INT, "Ctid" INT, "T" INT);'
@@ -4375,6 +4388,7 @@ class PostgresWholeRowAndSystemColumnRefusalTests(unittest.TestCase):
 class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
     """Offline coverage for PostgreSQL STABLE / session-dependent expression refusal."""
 
+    @engine_independent
     def test_postgres_stable_and_session_dependent_exprs_refused_offline(self) -> None:
         schema = (
             "CREATE TABLE t ("
@@ -4695,6 +4709,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertRegex(ddl_tt, r"\bext_d NUMERIC\b")
         self.assertRegex(ddl_tt, r"\bdp_d DOUBLE PRECISION\b")
 
+    @engine_independent
     def test_pg_guc_output_server_classifier_and_fail_closed_offline(self) -> None:
         """Offline unit test for matview.binding._pg_guc_output: recursive pg_type
         classification (including container targets text[], composites, regtype, timetz,
@@ -4845,6 +4860,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
             )
         )
 
+    @engine_independent
     def test_pg_guc_probe_keeps_group_by_referents_offline(self) -> None:
         """Every GROUP BY ordinal or output alias in a grouped probe names the
         same select-list item as in the view, so the server can type the probe."""
