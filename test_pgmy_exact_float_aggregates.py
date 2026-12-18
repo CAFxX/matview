@@ -76,7 +76,7 @@ from matview.diagnostics import (
     MatviewDiagnosticWarning,
     Strategy,
 )
-from test_matview_sync import FLOAT_OPT_IN, pin_native_plan
+from test_matview_sync import FLOAT_OPT_IN, engine_independent, pin_native_plan
 
 REFRESH_OPT_IN = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
 from test_avg_concurrent_maintenance import (
@@ -1267,6 +1267,7 @@ def _stmts_assigning(stmts: Sequence[str], col: str) -> List[str]:
     return [s for s in stmts if re.search(rf"(?<![\w.]){re.escape(col)}\s*=", s)]
 
 
+@engine_independent
 class OfflineShapeGuards(unittest.TestCase):
     CASES = [
         (Dialect.POSTGRES, "postgresql 15", "DOUBLE PRECISION", False),
@@ -2299,6 +2300,7 @@ def _diag_warnings(caught: Sequence[Any]) -> List[Any]:
     return [w.message.diagnostic for w in caught if issubclass(w.category, MatviewDiagnosticWarning)]
 
 
+@engine_independent
 class OfflineFloatDefaultRefusal(unittest.TestCase):
     """Default mode: every approximate order-sensitive aggregate shape on
     PostgreSQL/MySQL/MariaDB is refused (DiagnosedRefusal,
@@ -2658,6 +2660,7 @@ class OfflineFloatDefaultRefusal(unittest.TestCase):
                                      ["SUM(CAST(x AS DECIMAL))"])
 
 
+@engine_independent
 class OfflineAggregateOrderBy(unittest.TestCase):
     def test_aggregate_order_by_is_refused_before_install(self) -> None:
         """SUM(x ORDER BY id) compiled into maintenance SQL that failed at
