@@ -88,7 +88,7 @@ CREATE TABLE __matview_wp_category_sales (
 
 ```sql
 CREATE TABLE __matview_store_category_sales (
-    category BLOB NOT NULL,
+    category TEXT NOT NULL,
     sale_count BIGINT NOT NULL DEFAULT 0,
     units BLOB,
     PRIMARY KEY (category)
@@ -104,7 +104,7 @@ CREATE TABLE __matview_store_category_sales (
 CREATE VIEW category_sales AS
 SELECT
     category,
-    sale_count,
+    +sale_count AS sale_count,
     (
         CASE
             WHEN TYPEOF(__matview_store_category_sales.units) = 'blob'

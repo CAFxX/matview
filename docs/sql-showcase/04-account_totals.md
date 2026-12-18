@@ -78,7 +78,7 @@ CREATE TABLE __matview_wp_account_totals (
 
 ```sql
 CREATE TABLE __matview_store_account_totals (
-    account BLOB NOT NULL,
+    account TEXT NOT NULL,
     payments BIGINT NOT NULL DEFAULT 0,
     total BLOB,
     __mv_cnt_total_1 BIGINT NOT NULL DEFAULT 0,
@@ -111,7 +111,7 @@ WHERE __mv_fold_dirty = 1;
 CREATE VIEW account_totals AS
 SELECT
     account,
-    payments,
+    +payments AS payments,
     (
         CASE
             WHEN __matview_store_account_totals.__mv_sumraise_total_4 <> 0
@@ -194,11 +194,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_bu</code> BEFORE UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_bu</code> BEFORE UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_bu
-BEFORE UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+BEFORE UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_account_totals (probe_key)
@@ -1230,21 +1230,16 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_au
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
         NOT (
             (
-                OLD.id = NEW.id COLLATE BINARY
-                AND typeof(OLD.id) = typeof(NEW.id)
-                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-            )
-            AND (
                 OLD.account = NEW.account COLLATE BINARY
                 AND typeof(OLD.account) = typeof(NEW.account)
                 AND NOT (typeof(OLD.account) = 'real' AND OLD.account = 0.0)
@@ -1253,6 +1248,37 @@ WHEN
                 OLD.amount IS NEW.amount COLLATE BINARY
                 AND typeof(OLD.amount) = typeof(NEW.amount)
                 AND NOT (typeof(OLD.amount) = 'real' AND OLD.amount = 0.0)
+            )
+        )
+        OR (
+            NOT (
+                (
+                    OLD.id = NEW.id COLLATE BINARY
+                    AND typeof(OLD.id) = typeof(NEW.id)
+                    AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+                )
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM __matview_store_account_totals
+                WHERE
+                    __matview_store_account_totals.account = NEW.account
+                    AND (
+                        __matview_store_account_totals.__mv_sumpos_total_2
+                            >= 9223372036854775807
+                        OR __matview_store_account_totals.__mv_sumneg_total_3
+                            >= 9223372036854775807
+                        OR __matview_store_account_totals.__mv_sumraise_total_4 <> 0
+                        OR (
+                            typeof(__matview_store_account_totals.total) = 'real'
+                            AND (
+                                __matview_store_account_totals.total
+                                    >= 4503599627370496.0
+                                OR __matview_store_account_totals.total
+                                    <= -4503599627370496.0
+                            )
+                        )
+                    )
             )
         )
     )
@@ -2265,21 +2291,16 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_aus
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
         NOT (
             (
-                OLD.id = NEW.id COLLATE BINARY
-                AND typeof(OLD.id) = typeof(NEW.id)
-                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-            )
-            AND (
                 OLD.account = NEW.account COLLATE BINARY
                 AND typeof(OLD.account) = typeof(NEW.account)
                 AND NOT (typeof(OLD.account) = 'real' AND OLD.account = 0.0)
@@ -2288,6 +2309,37 @@ WHEN
                 OLD.amount IS NEW.amount COLLATE BINARY
                 AND typeof(OLD.amount) = typeof(NEW.amount)
                 AND NOT (typeof(OLD.amount) = 'real' AND OLD.amount = 0.0)
+            )
+        )
+        OR (
+            NOT (
+                (
+                    OLD.id = NEW.id COLLATE BINARY
+                    AND typeof(OLD.id) = typeof(NEW.id)
+                    AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+                )
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM __matview_store_account_totals
+                WHERE
+                    __matview_store_account_totals.account = NEW.account
+                    AND (
+                        __matview_store_account_totals.__mv_sumpos_total_2
+                            >= 9223372036854775807
+                        OR __matview_store_account_totals.__mv_sumneg_total_3
+                            >= 9223372036854775807
+                        OR __matview_store_account_totals.__mv_sumraise_total_4 <> 0
+                        OR (
+                            typeof(__matview_store_account_totals.total) = 'real'
+                            AND (
+                                __matview_store_account_totals.total
+                                    >= 4503599627370496.0
+                                OR __matview_store_account_totals.total
+                                    <= -4503599627370496.0
+                            )
+                        )
+                    )
             )
         )
     )
@@ -4559,21 +4611,16 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_au
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
         NOT (
             (
-                OLD.id = NEW.id COLLATE BINARY
-                AND typeof(OLD.id) = typeof(NEW.id)
-                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-            )
-            AND (
                 OLD.account = NEW.account COLLATE BINARY
                 AND typeof(OLD.account) = typeof(NEW.account)
                 AND NOT (typeof(OLD.account) = 'real' AND OLD.account = 0.0)
@@ -4582,6 +4629,11 @@ WHEN
                 OLD.amount IS NEW.amount COLLATE BINARY
                 AND typeof(OLD.amount) = typeof(NEW.amount)
                 AND NOT (typeof(OLD.amount) = 'real' AND OLD.amount = 0.0)
+            )
+            AND (
+                OLD.id = NEW.id COLLATE BINARY
+                AND typeof(OLD.id) = typeof(NEW.id)
+                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
             )
         )
     )
@@ -5777,21 +5829,16 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_aus
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF account, amount, id, rowid, _rowid_, oid ON payments
 FOR EACH ROW
 WHEN
     (
         NOT (
             (
-                OLD.id = NEW.id COLLATE BINARY
-                AND typeof(OLD.id) = typeof(NEW.id)
-                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-            )
-            AND (
                 OLD.account = NEW.account COLLATE BINARY
                 AND typeof(OLD.account) = typeof(NEW.account)
                 AND NOT (typeof(OLD.account) = 'real' AND OLD.account = 0.0)
@@ -5800,6 +5847,11 @@ WHEN
                 OLD.amount IS NEW.amount COLLATE BINARY
                 AND typeof(OLD.amount) = typeof(NEW.amount)
                 AND NOT (typeof(OLD.amount) = 'real' AND OLD.amount = 0.0)
+            )
+            AND (
+                OLD.id = NEW.id COLLATE BINARY
+                AND typeof(OLD.id) = typeof(NEW.id)
+                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
             )
         )
     )
