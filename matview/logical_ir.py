@@ -31,6 +31,11 @@ MYSQL_PINNED_SESSION_SETTINGS: Mapping[str, str] = {
 }
 
 
+def union_session_pins(plans: Sequence[Any]) -> Tuple[Tuple[str, int], ...]:
+    """The session settings the maintenance of any of ``plans`` runs under (one registration: equal values)."""
+    return tuple(sorted({pin for plan in plans for pin in plan.session_pins}))
+
+
 @dataclass(frozen=True)
 class SessionPin:
     """A session variable a MySQL/MariaDB maintenance trigger sets for its statements (and restores)."""
@@ -511,6 +516,9 @@ class MaterializedViewPlan:
     trigger_temporary_tables: Sequence[str] = ()
     # MySQL/MariaDB: the backing table is filled and maintained with the session in UTC.
     utc_maintenance: bool = False
+    # MySQL/MariaDB: the session settings (name, value) the maintenance triggers run under, which the statements
+    # that fill the backing table (population, backfill, bulk refresh) run under as well.
+    session_pins: Tuple[Tuple[str, int], ...] = ()
 
     def __post_init__(self) -> None:
         for name in (

@@ -356,16 +356,26 @@ class PinnedSessionSettings(unittest.TestCase):
     _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL);"
     _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
 
-    def _triggers(self, select: str, pins=_PINS) -> dict:
+    def _plan(self, select: str, pins=_PINS):
         spec = dataclasses.replace(
             parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL), session_pins=pins
         )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            plan = generate_materialized_view(
+            return generate_materialized_view(
                 self._SCHEMA, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
             )
-        return {" ".join(ddl.split()[2:3]): ddl for ddl in plan.trigger_ddls}
+
+    def _triggers(self, select: str, pins=_PINS) -> dict:
+        return {" ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins).trigger_ddls}
+
+    def test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under(self) -> None:
+        # a bulk change or a population runs in the caller's session: it takes these, as the triggers do
+        self.assertEqual(self._plan("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g").session_pins, (("div_precision_increment", 2),))
+        self.assertEqual(self._plan("SELECT g, SUM(v) AS s FROM t GROUP BY g").session_pins, ())
+        self.assertEqual(
+            self._plan("SELECT g, AVG(v) AS a, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g").session_pins, self._PINS
+        )
 
     def test_each_after_trigger_sets_the_registered_values_and_restores_the_writers(self) -> None:
         triggers = self._triggers("SELECT g, SUM(v / 3) AS s, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g")

@@ -33,7 +33,7 @@ from urllib.parse import urlparse
 import pytest
 
 import test_native_bulk_statements as bulk
-from matview import EngineLimitationError, UnsupportedMaterializedViewError
+from matview import EngineLimitationError, MaterializedViewManager, UnsupportedMaterializedViewError
 from test_native_bulk_statements import Env, Target, ViewDef, _params, _relation
 
 make_env = bulk.make_env  # the shared environment fixture
@@ -131,10 +131,14 @@ def test_an_invisible_column_is_left_out_of_star_and_read_by_name(make_env, targ
     """``SELECT *`` returns the visible columns only; the INVISIBLE one is still readable by name."""
     env: Env = make_env(target, views=[], seed=False, schema_sql=[
         "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, secret INT INVISIBLE)",
+        # the underscores of a LIKE pattern are wildcards: "mv" at the third and fourth character is not a matview object
+        "CREATE TABLE admv_t (id INT PRIMARY KEY, k INT, secret INT INVISIBLE)",
     ])
+    env.execute("INSERT INTO admv_t (id, k, secret) VALUES (1, 1, 5)")
     env.execute("INSERT INTO t (id, k, secret) VALUES (1, 1, 5), (2, 1, 6)")
     env.commit()
     env.views = [ViewDef(f"v_inv{i}", select) for i, select in enumerate(_STAR_SHAPES)]
+    env.views.append(ViewDef("v_inv_admv", "SELECT * FROM admv_t"))
     for vd in env.views:
         env.register(vd)
     env.check("registered")
@@ -1039,6 +1043,46 @@ def test_a_group_concat_cut_at_write_is_refused_with_the_remedy_and_the_remedy_w
         env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 39))", conn=writer)
     env.commit(conn=writer)
     env.check("after the remedy")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_bulk_change_from_a_session_with_other_settings_is_exact(make_env, target: Target) -> None:
+    """``bulk_changes`` refills the view from the session of its caller, which need not be the registering one:
+    the fill runs under the registered settings. ``1 / 20001`` is 0.0000 at 4 digits but rounds to 0.0001 when
+    first computed at 8 (the caller's scale) and then stored at 4."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)"])
+    env.views = [ViewDef("v_bulk", "SELECT id, v / 20001 AS q FROM t")]
+    env.register(env.views[0])
+    caller = env.connect()
+    caller.cursor().execute("SET SESSION div_precision_increment = 8")
+    other = MaterializedViewManager(caller, dialect=target.dialect)
+    with other.bulk_changes(["v_bulk"]):
+        caller.cursor().execute("INSERT INTO t VALUES (1, 1), (2, 20001)")
+    caller.commit()
+    env.check("after the bulk change")
+    assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=caller) == ((8,),)
+    writer = env.connect()
+    writer.cursor().execute("SET SESSION div_precision_increment = 11")
+    env.execute("INSERT INTO t VALUES (3, 1)", conn=writer)
+    env.commit(conn=writer)
+    env.check("a write after the bulk change")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_group_concat_bulk_change_from_a_session_with_a_longer_max_len_is_refused_with_the_remedy(make_env, target: Target) -> None:
+    """The refill runs under the registered length: a result longer than it is refused with the remedy (as at
+    registration and at a write), not stored longer than a later read of the view under the same length gives."""
+    env = _gc_env(make_env, target, 300)
+    caller = env.connect()
+    caller.cursor().execute("SET SESSION group_concat_max_len = 1000000")
+    other = MaterializedViewManager(caller, dialect=target.dialect)
+    with pytest.raises(UnsupportedMaterializedViewError, match="register the view again"):
+        with other.bulk_changes(["v_gc"]):
+            for i in range(10, 30):  # about 800 characters
+                caller.cursor().execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 40))")
+    caller.rollback()
+    env.check("after the refused bulk change")
+    assert _rows(env, "SELECT @@SESSION.group_concat_max_len", conn=caller) == ((1_000_000,),)
 
 
 @pytest.mark.parametrize("target", MYSQL)

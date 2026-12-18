@@ -1580,8 +1580,8 @@ _MYSQL_COLUMNS_SQL = """
       ON c.table_schema = t.table_schema AND c.table_name = t.table_name
     WHERE c.table_schema = DATABASE()
       AND t.table_type = 'BASE TABLE'
-      AND c.table_name NOT LIKE '__matview_%'
-      AND c.table_name NOT LIKE '__mv_%'
+      AND c.table_name NOT LIKE '\\_\\_matview\\_%'
+      AND c.table_name NOT LIKE '\\_\\_mv\\_%'
     ORDER BY c.table_name, c.ordinal_position
 """
 
@@ -1722,7 +1722,7 @@ def _mysql_catalog_schemas(cur: Any, catalog_table: str, object_prefix: str) -> 
             SELECT table_name, index_name, non_unique, column_name
             FROM information_schema.statistics
             WHERE table_schema = DATABASE()
-              AND table_name NOT LIKE '__matview_%'
+              AND table_name NOT LIKE '\\_\\_matview\\_%'
               AND table_name NOT LIKE '__mv_%'
             ORDER BY table_name, index_name, seq_in_index
             """
