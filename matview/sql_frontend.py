@@ -15,6 +15,7 @@ from sqlglot.tokenizer_core import TokenizerCore
 
 from .engines import (
     AggFunc,
+    ascii_fold,
     DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineSubdialect,
@@ -535,11 +536,8 @@ def parse_sql_ast(
     return ast
 
 
-_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
-
 def _has_ascii_upper(name: str) -> bool:
-    return any("A" <= ch <= "Z" for ch in name)
+    return ascii_fold(name) != name
 
 
 def fold_postgres_unquoted_identifiers(sql: str) -> str:
@@ -567,7 +565,7 @@ def fold_postgres_unquoted_identifiers(sql: str) -> str:
         if sql[start : end + 1] == name:
             spans.append((start, end + 1))
     for start, end in sorted(set(spans), reverse=True):
-        sql = sql[:start] + sql[start:end].translate(_ASCII_FOLD) + sql[end:]
+        sql = sql[:start] + ascii_fold(sql[start:end]) + sql[end:]
     return sql
 
 
@@ -1527,7 +1525,7 @@ def _sanitize_ident(raw: str) -> str:
     therefore be created as one column and referenced as another, so the
     fragment is lower-cased here and no generated name ever contains one."""
     cleaned = "".join(c if (c.isalnum() or c == "_") else "_" for c in raw.strip())
-    return cleaned.strip("_").translate(_ASCII_FOLD) or "col"
+    return ascii_fold(cleaned.strip("_")) or "col"
 
 
 def _split_top_level(
