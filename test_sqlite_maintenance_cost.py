@@ -334,6 +334,17 @@ class SameGroupUpdateTests(SqliteCostTestCase):
             with self.subTest(aggregate=aggregate):
                 self.run_differential(conn, "mv", select_sql, ["UPDATE d SET name = 'n0' WHERE g = 1", "UPDATE d SET name = 'N0'"])
 
+    def test_an_explicit_collation_in_a_projected_item_does_not_hide_a_spelling_change(self) -> None:
+        # The same identity test guards a selected non-aggregate expression that is
+        # not a group key (here one row per group, so the live value is determined).
+        conn = new_db(
+            "CREATE TABLE d(g INTEGER PRIMARY KEY, name TEXT NOT NULL, v INTEGER NOT NULL) STRICT;",
+            ("INSERT INTO d VALUES (1, 'N0', 5), (2, 'x', 1)",),
+        )
+        select_sql = "SELECT g, name COLLATE NOCASE AS nm, COUNT(*) AS c FROM d GROUP BY g"
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+        self.run_differential(conn, "mv", select_sql, ["UPDATE d SET name = 'n0' WHERE g = 1", "UPDATE d SET name = 'N0'"])
+
     def test_moving_an_event_within_its_bucket_writes_only_the_source_row(self) -> None:
         # Baseline before the fix: 4 changes and 1,306 steps (decrement, upsert,
         # empty-group cleanup, re-read of the stored bucket). The bound is
