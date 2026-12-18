@@ -1070,6 +1070,137 @@ def test_aggregates_of_quotients_equal_the_live_view_after_every_kind_of_write(m
     _check_quotient_steps(env)
 
 
+# The live view of a join that aggregates a quotient is itself plan-dependent: a streamed aggregate keeps the digits
+# of a quotient beyond its scale, and an aggregate over a temporary table (a hash join builds one) rounds each
+# quotient first (SUM over three rows of 1 / 3: 1.0000 against 0.9999, MySQL 8.4), and on tables this small the
+# optimizer flips between the two with the data. The views therefore force the index lookup from the key's table, in
+# key order, so that the live view and the refresh of it are one plan whatever the statistics say;
+# ``_assert_the_oracle_streams`` fails loudly if a plan ever stops streaming.
+_JOIN_QUOTIENT_VIEWS = (
+    ViewDef("v_jsum", "SELECT u.k, SUM(t.v / 3) AS s, COUNT(*) AS n FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k"),
+    ViewDef(
+        "v_jext",
+        "SELECT u.k, MIN(t.v / 7) AS lo, MAX(t.v / 7) AS hi, COUNT(DISTINCT t.v / 7) AS dc "
+        "FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k",
+    ),
+    ViewDef("v_jtie", "SELECT u.k, SUM(t.v / t.d) AS q, AVG(t.v / t.d) AS a FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k"),
+    ViewDef(
+        "v_jhav", "SELECT u.k, COUNT(*) AS n FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k HAVING SUM(t.v / 3) > 2"
+    ),
+    ViewDef("v_jleft", "SELECT u.k, SUM(t.v / 3) AS s FROM u LEFT JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k"),
+    # no GROUP BY: the whole result is one group, which the full refresh recomputes
+    ViewDef("v_jglobal", "SELECT SUM(t.v / 3) AS s, COUNT(*) AS n FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k"),
+    # the same join with no quotient stays a join delta, and must stay exact beside the others
+    ViewDef("v_jplain", "SELECT u.k, SUM(t.v) AS s, COUNT(*) AS n FROM t JOIN u ON u.k = t.g GROUP BY u.k"),
+)
+
+
+def _assert_the_oracle_streams(env: Env, batch: Sequence[ViewDef]) -> None:
+    for vd in batch:
+        if env.product == "mysql":
+            plan = "\n".join(str(row[0]) for row in _rows(env, f"EXPLAIN FORMAT=TREE {vd.select}"))
+        else:
+            plan = "\n".join(" ".join(str(cell) for cell in row) for row in _rows(env, f"EXPLAIN {vd.select}"))
+        assert "temporary" not in plan.lower(), (vd.name, plan)
+
+
+_JOIN_QUOTIENT_STEPS = (
+    *_QUOTIENT_STEPS,
+    ("a row of the other table deleted", ("DELETE FROM u WHERE k = 2",)),
+    ("a row of the other table inserted", ("INSERT INTO u VALUES (2, 20)", "INSERT INTO t VALUES (40, 2, 1, 3)")),
+    ("a row of the other table re-keyed", ("UPDATE u SET k = 5 WHERE k = 1", "UPDATE t SET g = 5 WHERE id = 10")),
+)
+
+
+# The views are registered a few at a time: the server keeps a parse tree per trigger and opened table instance, so
+# the memory of the writer grows with the square of the views of one table.
+_JOIN_QUOTIENT_BATCHES = tuple(
+    tuple(vd for vd in _JOIN_QUOTIENT_VIEWS if vd.name in names)
+    for names in (("v_jsum", "v_jplain"), ("v_jext", "v_jtie"), ("v_jhav", "v_jleft"), ("v_jglobal",))
+)
+
+
+@pytest.mark.parametrize("batch", _JOIN_QUOTIENT_BATCHES, ids=lambda batch: "+".join(vd.name for vd in batch))
+@pytest.mark.parametrize("target", MYSQL)
+def test_aggregates_of_quotients_over_a_join_equal_the_live_view_after_every_kind_of_write(
+    make_env, target: Target, batch: Tuple[ViewDef, ...]
+) -> None:
+    """The same, for views of several tables (join, comma join, LEFT JOIN, self-join, global): a join delta of
+    rounded terms showed 0.9999 where the live view says 1.0000 after two inserts of (v=1, d=3) into a group
+    holding (1, 3) (MySQL 8.4, MariaDB 11.8). The writes also reach the joined table."""
+    env: Env = make_env(
+        target, views=[], seed=False,
+        schema_sql=["CREATE TABLE u (k INT PRIMARY KEY, label INT NOT NULL)", _QUOTIENT_TABLE],
+    )
+    env.execute("INSERT INTO u VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+    env.commit()
+    env.views = list(batch)
+    for vd in env.views:
+        env.register(vd)
+    env.check("registered")
+    _check_join_quotient_steps(env, batch)
+
+
+def _check_join_quotient_steps(env: Env, batch: Sequence[ViewDef]) -> None:
+    _check_quotient_steps(
+        env, _JOIN_QUOTIENT_STEPS,
+        reset=("DELETE FROM u", "INSERT INTO u VALUES (1, 10), (2, 20), (3, 30), (4, 40)"),
+        guard=lambda: _assert_the_oracle_streams(env, [vd for vd in batch if vd.name != "v_jplain"]),
+    )
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_join_of_quotients_is_announced_as_the_full_refresh(make_env, target: Target) -> None:
+    env: Env = make_env(
+        target, views=[], seed=False,
+        schema_sql=["CREATE TABLE u (k INT PRIMARY KEY, label INT NOT NULL)", _QUOTIENT_TABLE],
+    )
+    for vd in _JOIN_QUOTIENT_VIEWS:
+        plan = env.register(vd)
+        env.manager.drop_view(vd.name)  # one view of the table at a time: see _JOIN_QUOTIENT_BATCHES
+        messages = [d.message for d in plan.strategy_diagnostics]
+        refreshed = any(m.startswith("exact result required: falling back to strategy full refresh") for m in messages)
+        assert refreshed == (vd.name != "v_jplain"), (vd.name, messages)
+        assert (not refreshed) or any("quotient" in m for m in messages), (vd.name, messages)
+
+
+_UNINDEXED_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT, d INT NOT NULL)"
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_aggregates_of_quotients_without_a_group_index_take_the_full_refresh_and_the_index_the_group_recompute(
+    make_env, target: Target
+) -> None:
+    """Without an index on the group column the locking group recompute would share-lock the table: the view is
+    refreshed in full (announced, with the index as the remedy), equal to the live view after every write; with
+    the index it is registered again with the group recompute, equal as well."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_UNINDEXED_TABLE])
+    env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
+    env.commit()
+    env.views = list(_QUOTIENT_VIEWS)
+    for vd in env.views:
+        plan = env.register(vd)
+        messages = [d.message for d in plan.strategy_diagnostics]
+        if vd.name == "v_qint":  # DIV and MOD stay folded: no locking recompute, no fallback
+            assert not [m for m in messages if "full refresh" in m], messages
+            continue
+        assert any(
+            m.startswith("exact result required: falling back to strategy full refresh") and "CREATE INDEX ix_t_g ON t (g)" in m
+            for m in messages
+        ), (vd.name, messages)
+    env.check("registered")
+    _check_quotient_steps(env)
+    for vd in env.views:
+        env.manager.drop_view(vd.name)
+    env.execute("CREATE INDEX ix_t_g ON t (g)")
+    env.commit()
+    for vd in env.views:
+        messages = [d.message for d in env.register(vd).strategy_diagnostics]
+        assert not [m for m in messages if "falling back to strategy full refresh" in m], (vd.name, messages)
+    env.check("registered again, with the index")
+    _check_quotient_steps(env)
+
+
 @pytest.mark.parametrize("target", MYSQL)
 def test_a_view_registered_under_simultaneous_assignment_is_maintained(make_env, target: Target) -> None:
     """MariaDB's SIMULTANEOUS_ASSIGNMENT forbids assigning a column twice in one UPDATE (error 4140), and the

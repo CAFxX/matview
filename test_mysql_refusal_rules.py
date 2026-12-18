@@ -13,7 +13,7 @@ from typing import Optional
 
 from matview import MaterializedViewManager, generate_materialized_view, parse_table_schema, parse_view_definition
 from matview.binding import BoundView, FunctionRef, RelationRef
-from matview.engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
+from matview.engines import Dialect, EngineLimitationError, EngineSubdialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
 from matview.nondeterminism import first_nondeterministic_use, session_settings_a_view_may_read
 
@@ -641,6 +641,95 @@ class PinnedSessionSettings(unittest.TestCase):
     def _routing(self, select: str, dialect: str = "mysql:8.4", **kwargs):
         plan = self._plan(select, dialect=dialect, schema=self._FOLD_SCHEMA, **kwargs)
         return plan.strategy.value, {d.code: d for d in plan.strategy_diagnostics}
+
+    def test_the_aggregates_of_a_quotient_over_several_tables_take_the_announced_full_refresh(self) -> None:
+        """A join delta adds rounded terms (two inserts of 1 / 3 give 0.9999 where the live view says 1.0000: MySQL
+        8.4, MariaDB 11.8), and the per-group recompute of a join restricts the query to the changed groups, which
+        changes how the engine evaluates the quotient (0.9999 as well): every join shape that aggregates a
+        quotient is refreshed in full from the original query, announced with the fixed lead phrase."""
+        shapes = (
+            "SELECT u.k, SUM(t.v / t.d) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
+            "SELECT u.k, AVG(t.v / t.d) AS s, COUNT(*) AS c FROM t JOIN u ON u.k = t.g GROUP BY u.k",
+            "SELECT u.k, MIN(t.v / t.d) AS lo, MAX(t.v / t.d) AS hi FROM t, u WHERE u.k = t.g GROUP BY u.k",
+            "SELECT u.k, COUNT(DISTINCT t.v / t.d) AS n FROM t JOIN u ON u.k = t.g GROUP BY u.k",
+            "SELECT u.k, SUM(t.v / t.d) * 2 AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
+            "SELECT u.k, COUNT(*) AS c FROM t JOIN u ON u.k = t.g GROUP BY u.k HAVING SUM(t.v / t.d) > 1",
+            "SELECT u.k, SUM(t.v / t.d) AS s FROM u LEFT JOIN t ON u.k = t.g GROUP BY u.k",
+            "SELECT a.g, SUM(a.v / b.d) AS s FROM t a JOIN t b ON a.g = b.g GROUP BY a.g",
+            "SELECT SUM(t.v / t.d) AS s, COUNT(*) AS c FROM t JOIN u ON u.k = t.g",
+        )
+        for dialect in ("mysql:8.4", "mariadb:11.8"):
+            for select in shapes:
+                with self.subTest(dialect=dialect, select=select):
+                    strategy, diagnostics = self._routing(select, dialect)
+                    self.assertEqual(strategy, "atomic_query_sync")
+                    self.assertIn("QUOTIENT_AGGREGATE_FULL_REFRESH", diagnostics)
+                    message = diagnostics["QUOTIENT_AGGREGATE_FULL_REFRESH"].message
+                    self.assertTrue(message.startswith("exact result required: falling back to strategy full refresh"), message)
+                    self.assertIn("Cost:", message)
+                    self.assertIn("To change it: divide the aggregate", message)
+
+    def test_a_join_without_a_quotient_aggregate_keeps_its_algebraic_deltas(self) -> None:
+        for select in (
+            "SELECT u.k, SUM(t.v) / SUM(t.d) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
+            "SELECT u.k, SUM(t.v * t.d) AS s, COUNT(t.v / t.d) AS c, t.v / 3 AS q FROM t JOIN u ON u.k = t.g GROUP BY u.k, t.v",
+            "SELECT u.k, SUM(t.v) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
+        ):
+            with self.subTest(select=select):
+                strategy, diagnostics = self._routing(select)
+                self.assertEqual(strategy, "algebraic_delta")
+                self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", diagnostics)
+
+    def test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh(self) -> None:
+        """The locking recompute of a group needs an index that leads with the GROUP BY columns, or InnoDB
+        share-locks the table and writers of different groups deadlock: the view is not refused but refreshed
+        in full, with the index as the remedy. Accepting the per-code limitation keeps the unindexed recompute."""
+        code = "UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH"
+        for dialect in ("mysql:8.4", "mariadb:11.8"):
+            for select in (
+                "SELECT g, SUM(v / 3) AS s FROM bare GROUP BY g",
+                "SELECT g, AVG(v / 3) AS a, COUNT(*) AS c FROM bare GROUP BY g",
+                "SELECT g + 1 AS k, SUM(v / 3) AS s FROM bare GROUP BY g + 1",
+            ):
+                with self.subTest(dialect=dialect, select=select):
+                    try:
+                        strategy, diagnostics = self._routing(select, dialect)
+                    except EngineLimitationError as refusal:
+                        self.fail(f"refused instead of refreshed in full: {str(refusal)[:160]}")
+                    self.assertEqual(strategy, "atomic_query_sync")
+                    self.assertIn(code, diagnostics)
+                    message = diagnostics[code].message
+                    self.assertTrue(message.startswith("exact result required: falling back to strategy full refresh"), message)
+                    self.assertIn("Cost:", message)
+                    self.assertIn("To change it:", message)
+                    self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", diagnostics)
+                    # the opt-in keeps the recompute, and with it the limitation the writers accepted
+                    kept = self._plan(
+                        select, dialect=dialect, schema=self._FOLD_SCHEMA, accept=("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX",)
+                    )
+                    self.assertEqual(kept.strategy.value, "algebraic_delta")
+                    self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", {l.code for l in kept.limitations})
+        _, diagnostics = self._routing("SELECT g, SUM(v / 3) AS s FROM bare GROUP BY g")
+        self.assertIn(code, diagnostics)
+        remedy = diagnostics[code].message.split("To change it:")[1]
+        self.assertIn("CREATE INDEX ix_bare_g ON bare (g)", remedy)
+        self.assertIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", remedy)
+        _, diagnostics = self._routing("SELECT g + 1 AS k, SUM(v / 3) AS s FROM bare GROUP BY g + 1")
+        self.assertIn("plain columns", diagnostics[code].message.split("To change it:")[1])
+
+    def test_an_index_a_global_aggregate_or_an_exact_fold_needs_no_full_refresh(self) -> None:
+        for select, strategy, code in (
+            ("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g", "algebraic_delta", "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"),
+            ("SELECT SUM(v / 3) AS s FROM bare", "algebraic_delta", "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"),
+            ("SELECT g, SUM(v) AS s, COUNT(*) AS c FROM bare GROUP BY g", "algebraic_delta", None),
+            ("SELECT g, SUM(n) AS s FROM bare GROUP BY g", "algebraic_delta", None),
+        ):
+            with self.subTest(select=select):
+                routed, diagnostics = self._routing(select)
+                self.assertEqual(routed, strategy)
+                self.assertNotIn("UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH", diagnostics)
+                self.assertEqual(code in diagnostics, code is not None)
+
 
     def test_the_recompile_of_an_installed_view_binds_under_its_stored_settings(self) -> None:
         """A drift check, repair or sync from a session with another ``div_precision_increment`` types a quotient

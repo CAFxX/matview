@@ -1167,6 +1167,19 @@ class Tier1SingleMixin(MixinHost):
             return False
         return parse_sql_ast(item.arg_expr, dialect=self.dialect).find(sqlglot_exp.Div) is not None
 
+    def _quotient_aggregate_items(self) -> List[SelectItem]:
+        """The aggregates of the view that read a quotient (``_aggregates_a_quotient``), once per output column,
+        whatever the shape of the view: the single-table recompute, the group-scoped recompute of a join and the
+        full refresh all announce the same calls."""
+        out: List[SelectItem] = []
+        seen: Set[str] = set()
+        for item in self._working_select_items:
+            if item.alias in seen or not self._aggregates_a_quotient(item):
+                continue
+            seen.add(item.alias)
+            out.append(item)
+        return out
+
     def _is_order_sensitive_aggregate(self, item: SelectItem, *, recomputed_anyway: bool = False) -> bool:
         """Whether the engine's native result depends on the order in which
         the group's rows are accumulated (PostgreSQL/MySQL/MariaDB).
