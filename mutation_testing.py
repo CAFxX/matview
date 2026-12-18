@@ -741,7 +741,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-same-group-count-only-update-rewrites-the-group",
         source_path="matview/maintenance/single.py",
-        original='            return (same_cond, []) if self.dialect == Dialect.SQLITE and not recompute_new else (None, None)',
+        original='            return same_cond, []',
         replacement='            return None, None',
         target_test=(
             "test_sqlite_maintenance_cost.SameGroupUpdateTests.test_moving_an_event_within_its_bucket_writes_only_the_source_row"
@@ -754,6 +754,16 @@ MUTANTS = (
         replacement='        same_bytes = ""',
         target_test=(
             "test_sqlite_maintenance_cost.SameGroupUpdateTests.test_an_explicit_collation_in_a_group_key_does_not_hide_a_spelling_change"
+        ),
+    ),
+    Mutant(
+        name="sqlite-same-group-projected-expression-ignores-explicit-collation",
+        source_path="matview/maintenance/single.py",
+        original="                    expression=not self._is_simple_col_ref(it.raw_expr),",
+        replacement="                    expression=False,",
+        target_test=(
+            "test_sqlite_maintenance_cost.SameGroupUpdateTests."
+            "test_an_explicit_collation_in_a_projected_item_does_not_hide_a_spelling_change"
         ),
     ),
     Mutant(

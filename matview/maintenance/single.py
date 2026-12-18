@@ -4525,7 +4525,12 @@ class Tier1SingleMixin(MixinHost):
             # (same key, same projected values) changes nothing stored, so
             # SQLite skips the retract / upsert / cleanup sequence (an empty
             # statement list). MySQL keeps its trigger shape.
-            return (same_cond, []) if self.dialect == Dialect.SQLITE and not recompute_new else (None, None)
+            if self.dialect != Dialect.SQLITE:
+                return None, None
+            # A dirty-group recompute exists only with dirty tracking, whose fold
+            # assignment makes ``ordered_same`` non-empty: skipping here is exact.
+            assert not recompute_new, "a dirty-group recompute needs its fold assignment"
+            return same_cond, []
 
         grp_pred_new = self._group_match_predicate_tier1(mv_table, "NEW")
         same_stmts: List[str] = [
