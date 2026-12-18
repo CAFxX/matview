@@ -1248,7 +1248,8 @@ def _sqlite_recursion(ctx: Ctx) -> None:
                 "UPDATE t SET w = COALESCE(w, 0) + 1 WHERE id = NEW.id; END")
     ctx.cleanup("DROP TRIGGER IF EXISTS au_touch")
     env.commit()
-    ctx.fails("UPDATE t SET v = v + 1 WHERE id = 3", match="recursion")
+    # SQLite 3.54 words the depth-limit error "triggers nested too deep" (older: "too many levels of trigger recursion").
+    ctx.fails("UPDATE t SET v = v + 1 WHERE id = 3", match="recursion|nested too deep")
     ctx.check("recursion limit on the configured connection", end_tx=False)
     env.rollback()
     w = env.raw_sqlite(configure=False)

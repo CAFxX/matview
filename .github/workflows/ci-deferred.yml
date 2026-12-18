@@ -41,7 +41,9 @@ name: CI — Deferred Compatibility Sweep
 # replay command (scripts/fuzz_failure_report.py), as ci-extended.yml does.
 #
 # Deferred dimensions:
-# - CPython 3.13 and 3.14 on standard SQLite. Python 3.11/3.15 are gate endpoints;
+# - CPython 3.13 on a python-build-standalone build (bundles a recent SQLite: the
+#   library newer than the runner's that the offline SQLite modules otherwise never
+#   see) and 3.14 on the runner's system SQLite. Python 3.11/3.15 are gate endpoints;
 #   Python 3.12 is the runtime for all live-engine gate jobs.
 # - PostgreSQL 16 and 17; one Percona Distribution for PostgreSQL 18 representative.
 #   PostgreSQL 14 is retired because upstream support ends 2026-11-12.
@@ -134,10 +136,26 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # The runner's CPython links its system SQLite, so every offline SQLite module
+      # would only ever see that one library (a test written against it broke on
+      # 3.53/3.54 unnoticed). The 3.13 rows therefore run on a python-build-standalone
+      # CPython, which bundles a recent SQLite; the 3.14 rows keep the system library.
+      - name: Use a CPython that bundles the newest SQLite (3.13 rows)
+        if: ${{ matrix.python-version == '3.13' }}
+        env:
+          UV_VERSION: "0.13.12"
+        run: |
+          python3 -m pip install "uv==${UV_VERSION}"
+          uv venv --managed-python --python 3.13 --seed "$RUNNER_TEMP/bundled-sqlite-venv"
+          echo "$RUNNER_TEMP/bundled-sqlite-venv/bin" >> "$GITHUB_PATH"
+
       - name: Install Python dependencies
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt
+
+      - name: Show the SQLite library
+        run: python3 -c "import sqlite3, sys; print(sys.version.split()[0], 'SQLite version:', sqlite3.sqlite_version)"
 
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
