@@ -34,7 +34,6 @@ from matview.engines import MaintenanceStrategy
 from matview.sql_frontend import _spell_sqlite_in_relation
 from test_matview_sync import (
     DifferentialSQLFuzzer,
-    _query_column_tolerances,
     _register_sqlite_compat_udfs,
     _rows_equal,
     engine_independent,
@@ -111,13 +110,9 @@ def _assert_rows_match(
     expected: Sequence[Sequence[Any]],
     select_sql: str,
     context: str = "",
-    *,
-    native_statistics: bool = False,
 ) -> None:
-    """Compare materialized view rows against live query rows exactly (the
-    only inferred budget is VAR/STDDEV on SQLite, see test_matview_sync)."""
-    column_policies = _query_column_tolerances(select_sql, native_statistics=native_statistics)
-    if not _rows_equal(actual, expected, column_tolerances=column_policies):
+    """Compare materialized view rows against live query rows exactly (no error budget)."""
+    if not _rows_equal(actual, expected):
         raise AssertionError(
             f"[{context}] Materialized view rows do not match live query!\n"
             f"  Query: {select_sql}\n"
@@ -396,7 +391,6 @@ class QueryASTMaterializedViewTests(unittest.TestCase):
                                 expected,
                                 generated.sql,
                                 context=f"{dialect.value}:{schema_seed}:{query_index}:{stage}",
-                                native_statistics=dialect in (Dialect.POSTGRES, Dialect.MYSQL),
                             )
 
                         assert_matches("initial population")
