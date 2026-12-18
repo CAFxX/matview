@@ -694,6 +694,97 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="sqlite-writer-guard-ignores-unique-key-columns",
+        source_path="matview/dialects/emitters.py",
+        original='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols, *rowid_names]))}"',
+        replacement='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *rowid_names]))}"',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_unconfigured_writer_is_refused_for_an_unread_conflicting_column"
+        ),
+    ),
+    Mutant(
+        name="sqlite-writer-guard-ignores-the-rowid-names",
+        source_path="matview/dialects/emitters.py",
+        original='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols, *rowid_names]))}"',
+        replacement='            f" OF {\', \'.join(self._q(c) for c in dict.fromkeys([*restricted_cols, *unique_key_cols]))}"',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_unconfigured_writer_is_refused_for_an_unread_conflicting_column"
+        ),
+    ),
+    Mutant(
+        name="sqlite-writer-guard-fires-on-every-update",
+        source_path="matview/dialects/emitters.py",
+        original='            if upd_of_clause and unique_key_cols is not None',
+        replacement='            if False',
+        target_test=(
+            "test_sqlite_maintenance_cost.GuardTriggerCostTests.test_update_of_an_unread_column_costs_the_trigger_floor"
+        ),
+    ),
+    Mutant(
+        name="sqlite-update-trigger-omits-the-rowid-names-for-an-alias-key",
+        source_path="matview/dialects/emitters.py",
+        original='            upd_of_cols += rowid_names',
+        replacement='            pass',
+        target_test=(
+            "test_sqlite_maintenance_cost.UpdateOfCoversEveryReadColumnTests.test_set_rowid_moves_a_row_of_an_integer_primary_key_table"
+        ),
+    ),
+    Mutant(
+        name="sqlite-signature-ignores-unique-indexes",
+        source_path="matview/manager.py",
+        original='                        h.update(f"{ts.name}:sqlite_uqs:{\';\'.join(uq_sigs)}".encode("utf-8"))',
+        replacement='                        pass',
+        target_test=(
+            "test_sqlite_maintenance_cost.ReplaceGuardTests.test_a_new_unique_index_changes_the_view_signature"
+        ),
+    ),
+    Mutant(
+        name="sqlite-same-group-count-only-update-rewrites-the-group",
+        source_path="matview/maintenance/single.py",
+        original='            return (same_cond, []) if self.dialect == Dialect.SQLITE and not recompute_new else (None, None)',
+        replacement='            return None, None',
+        target_test=(
+            "test_sqlite_maintenance_cost.SameGroupUpdateTests.test_moving_an_event_within_its_bucket_writes_only_the_source_row"
+        ),
+    ),
+    Mutant(
+        name="sqlite-identical-expression-ignores-explicit-collation",
+        source_path="matview/dialects/emitters.py",
+        original='        same_bytes = f" AND CAST({old} AS BLOB) IS CAST({new} AS BLOB)" if expression else ""',
+        replacement='        same_bytes = ""',
+        target_test=(
+            "test_sqlite_maintenance_cost.SameGroupUpdateTests.test_an_explicit_collation_in_a_group_key_does_not_hide_a_spelling_change"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-skips-non-owning-occurrences",
+        source_path="matview/maintenance/tier2.py",
+        original='                self_join_non_owners.append(target_idx)',
+        replacement='                pass',
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests.test_every_view_matches_after_every_statement_and_rollback"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-old-row-in-one-occurrence-only",
+        source_path="matview/maintenance/tier2.py",
+        original='                for mask in range(1, 1 << len(non_owners))',
+        replacement='                for mask in (1,)',
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests.test_random_self_joins_match_the_live_view_under_random_writes"
+        ),
+    ),
+    Mutant(
+        name="sqlite-self-join-scope-accepts-a-collation-folded-key",
+        source_path="matview/maintenance/tier2.py",
+        original='            if resolved is None or (resolved[1].collation or "BINARY").upper() != "BINARY":',
+        replacement="            if resolved is None:",
+        target_test=(
+            "test_sqlite_maintenance_cost.SelfJoinGroupScopeTests."
+            "test_a_collation_folded_group_key_keeps_the_unscoped_refresh"
+        ),
+    ),
+    Mutant(
         name="zset-backfill-trigger-omits-watermark-rowid-key",
         source_path="matview/maintenance/zset.py",
         original=(
@@ -3261,7 +3352,7 @@ MUTANTS = (
         source_path="matview/dialects/emitters.py",
         original="for key_col in [*(update_key_columns or ()), *named_rowids]:",
         replacement="for key_col in update_key_columns or ():",
-        target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
+        target_test="test_sqlite_maintenance_cost.RowidReadByASubqueryTests.test_set_rowid_of_a_table_without_an_alias_column",
     ),
     Mutant(
         name="sqlite-unpinned-rowid-maintained-incrementally",
@@ -3312,7 +3403,7 @@ MUTANTS = (
     ),
     Mutant(
         name="sqlite-scan-order-index-expression-columns-ignored",
-        source_path="matview/maintenance/single.py",
+        source_path="matview/dialects/emitters.py",
         original="        return [by_lower[c.name.lower()] for c in node.find_all(sqlglot_exp.Column) if c.name.lower() in by_lower]",
         replacement="        return []",
         target_test=(
