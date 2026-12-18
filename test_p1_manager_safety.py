@@ -215,7 +215,7 @@ class TestManagerCursorSafety(unittest.TestCase):
     def test_catalog_from_another_version_fails_loudly(self) -> None:
         """A catalog missing a column must not read as "no catalog" (get_catalog() == {}, drift {} and
         drop_view() False while triggers remain): constructing the manager refuses it."""
-        for missing in ("partitions_json", "backfill_owner", "accepted_limitations_json", "backfill_active"):
+        for missing in ("partitions_json", "backfill_owner", "accepted_limitations_json", "backfill_active", "session_pins_json"):
             conn = sqlite3.connect(":memory:")
             try:
                 cols = [
@@ -225,6 +225,7 @@ class TestManagerCursorSafety(unittest.TestCase):
                     "function_names_json TEXT NOT NULL", "trigger_ddls_json TEXT NOT NULL",
                     "backfill_cursor_pk BIGINT", "backfill_max_pk BIGINT", "backfill_active INTEGER NOT NULL DEFAULT 0",
                     "backfill_owner VARCHAR(64)", "accepted_limitations_json TEXT", "partitions_json TEXT",
+                    "session_pins_json TEXT",
                 ]
                 conn.execute(f"CREATE TABLE __matview_catalog ({', '.join(c for c in cols if not c.startswith(missing))})")
                 conn.commit()

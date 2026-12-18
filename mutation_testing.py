@@ -3155,6 +3155,13 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
     ),
     Mutant(
+        name='mysql-fill-does-not-run-under-the-registered-settings',
+        source_path='matview/planner.py',
+        original='            session_pins=tuple((pin.name, int(pin.value)) for pin in self._mysql_trigger_session_pins()),\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under',
+    ),
+    Mutant(
         name='mysql-cut-group-concat-is-not-told-from-other-errors',
         source_path='matview/manager.py',
         original='        return code == 1260',

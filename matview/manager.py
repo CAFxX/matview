@@ -62,6 +62,7 @@ from .engines import (
 )
 from .logical_ir import (
     MYSQL_PINNED_SESSION_SETTINGS,
+    union_session_pins,
     ColumnDef,
     MaterializedViewPlan,
     TableSchema,
@@ -821,21 +822,39 @@ class MaterializedViewManager:
                         layer.autocommit = True
 
     @contextmanager
-    def _maintenance_time_zone(self, plan: MaterializedViewPlan) -> Iterator[None]:
-        """Fill the backing table of a ``utc_maintenance`` view in UTC, as its triggers maintain it, then restore
-        the session's zone."""
-        if not plan.utc_maintenance:
+    def _maintenance_session(self, plan: MaterializedViewPlan) -> Iterator[None]:
+        """Fill the backing table as its triggers maintain it: in UTC for a ``utc_maintenance`` view, and under
+        the session settings the view was registered with (``plan.session_pins``: a quotient or a GROUP_CONCAT
+        follows the session that evaluates it), then give the session's own back."""
+        settings: List[Tuple[str, Any]] = [("time_zone", "+00:00")] if plan.utc_maintenance else []
+        settings += list(plan.session_pins)
+        if not settings:
             yield
             return
         with self._cursor() as cur:
-            cur.execute("SELECT @@SESSION.time_zone")
-            zone = cur.fetchone()[0]
-            cur.execute("SET SESSION time_zone = '+00:00'")
+            previous = []
+            for name, _ in settings:
+                cur.execute(f"SELECT @@SESSION.{name}")
+                previous.append((name, cur.fetchone()[0]))
+            for name, value in settings:
+                cur.execute(f"SET SESSION {name} = %s", (value,))
         try:
             yield
+        except Exception as exc:
+            if not self._is_group_concat_cut_error(exc):
+                raise
+            raise UnsupportedMaterializedViewError(
+                f"View {plan.view_name!r}: a GROUP_CONCAT result is longer than the group_concat_max_len the view "
+                f"was registered under, which the engine reports as error 1260 to the statements that fill or "
+                f"maintain the view (a plain SELECT would return the cut text, which a stored result cannot "
+                f"reproduce). Remedy: raise it in the registering session "
+                f"(SET SESSION group_concat_max_len = <the longest result>) and register the view again: that "
+                f"value is pinned in the maintenance triggers."
+            ) from exc
         finally:
             with self._cursor() as cur:
-                cur.execute("SET SESSION time_zone = %s", (zone,))
+                for name, value in reversed(previous):
+                    cur.execute(f"SET SESSION {name} = %s", (value,))
 
     def _pg_pin_search_path(self) -> Optional[str]:
         """PostgreSQL: run a lifecycle operation, and record in every function it
@@ -1116,7 +1135,8 @@ class MaterializedViewManager:
                         backfill_active INTEGER NOT NULL DEFAULT 0,
                         backfill_owner VARCHAR(64) DEFAULT NULL,
                         accepted_limitations_json TEXT DEFAULT NULL,
-                        partitions_json TEXT DEFAULT NULL
+                        partitions_json TEXT DEFAULT NULL,
+                        session_pins_json TEXT DEFAULT NULL
                     ){" ENGINE=InnoDB" if self.dialect == Dialect.MYSQL else ""};
                     """
                 )
@@ -1140,6 +1160,7 @@ class MaterializedViewManager:
         "view_name", "view_sql", "strategy", "signature_hash", "backing_table", "aux_tables_json",
         "trigger_names_json", "function_names_json", "trigger_ddls_json", "backfill_cursor_pk",
         "backfill_max_pk", "backfill_active", "backfill_owner", "accepted_limitations_json", "partitions_json",
+        "session_pins_json",
     )
 
     def _commit(self) -> None:
@@ -1509,7 +1530,7 @@ class MaterializedViewManager:
                 f"SELECT view_name, view_sql, strategy, signature_hash, backing_table, "
                 f"aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json, "
                 f"backfill_cursor_pk, backfill_max_pk, backfill_active, "
-                f"accepted_limitations_json, partitions_json "
+                f"accepted_limitations_json, partitions_json, session_pins_json "
                 f"FROM {self.catalog_table}{lock_clause}",
             )
             if rows is None:
@@ -1591,6 +1612,7 @@ class MaterializedViewManager:
             out[row[0]]["accepted_limitations"] = codes
             out[row[0]]["accepted_definition"] = rec.get("definition") if isinstance(rec, dict) else None
             out[row[0]]["accepted_limitations_mismatch"] = mismatch
+            out[row[0]]["session_pins"] = _parse_session_pins(row[14])
             out[row[0]]["partitions"] = partitions_by_view.get(row[0])
             out[row[0]]["partitions_malformed"] = partitions_malformed_by_view.get(row[0], False)
         return out
@@ -2144,7 +2166,7 @@ class MaterializedViewManager:
                     (plan.view_name,),
                 )
 
-            with self._maintenance_time_zone(plan):
+            with self._maintenance_session(plan):
                 return self._backfill_incrementally_with_cursor(
                     plan, batch_size, on_progress, snapshot_isolation, cur
                 )
@@ -2994,8 +3016,11 @@ class MaterializedViewManager:
         watermark_catalog_table: Optional[str] = None,
         plain_views: Optional[Mapping[str, str]] = None,
         current_schema: Optional[str] = None,
+        session_pins: Optional[Tuple[Tuple[str, int], ...]] = None,
     ) -> MaterializedViewPlan:
         view = self._classify_native_functions(schemas, view, plain_views=plain_views, current_schema=current_schema)
+        if session_pins is not None and isinstance(view, ViewSpec):
+            view = _with_session_pins(view, session_pins)
         if self.dialect == Dialect.POSTGRES:
             schemas = self._pg_with_source_schemas(schemas)
         eff_ev = (
@@ -3269,6 +3294,7 @@ class MaterializedViewManager:
             ignore=self.ignore_limitations,
             plain_views=plain_views,
             current_schema=current_schema,
+            session_pins=entry.get("session_pins"),
         )
 
     def _stored_accept(self, entry: Dict[str, Any]) -> Tuple[str, ...]:
@@ -3421,7 +3447,7 @@ class MaterializedViewManager:
                         view_name, view_sql, strategy, signature_hash, backing_table,
                         aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json,
                         backfill_cursor_pk, backfill_max_pk, backfill_active,
-                        accepted_limitations_json, partitions_json
+                        accepted_limitations_json, partitions_json, session_pins_json
                     ) VALUES (""", Slot.EVERY, """)
                     """)
                 accepted_lim_json = json.dumps({
@@ -3448,6 +3474,7 @@ class MaterializedViewManager:
                         init_active,
                         accepted_lim_json,
                         parts_json,
+                        json.dumps(plan.view_spec.session_pins),
                     )
 
                 if existing and atomic_replacement:
@@ -3510,7 +3537,7 @@ class MaterializedViewManager:
                                 snapshot_isolation=use_snap,
                             )
                     else:
-                        with self._maintenance_time_zone(plan):
+                        with self._maintenance_session(plan):
                             for stmt in plan.get_populate_statements(incremental_backfill=False):
                                 cur.execute(stmt)
                         self._commit()
@@ -3570,15 +3597,6 @@ class MaterializedViewManager:
                             except Exception:
                                 pass
                         self._commit()
-                if self._is_group_concat_cut_error(exc):
-                    raise UnsupportedMaterializedViewError(
-                        f"View {plan.view_name!r}: a GROUP_CONCAT result is longer than the registering session's "
-                        f"group_concat_max_len, which the engine reports as error 1260 to the statements that "
-                        f"maintain the view (a plain SELECT would return the cut text, which a stored result "
-                        f"cannot reproduce). Nothing was registered. Remedy: raise it in the registering session "
-                        f"(SET SESSION group_concat_max_len = <the longest result>) and register the view again: "
-                        f"that value is pinned in the maintenance triggers."
-                    ) from exc
                 raise
         return plan
 
@@ -3706,6 +3724,7 @@ class MaterializedViewManager:
             strategy_diagnostics=[d for sp in sub_plans for d in sp.strategy_diagnostics],
             trigger_temporary_tables=[t for sp in sub_plans for t in sp.trigger_temporary_tables],
             utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
+            session_pins=union_session_pins(sub_plans),
         )
 
     # ``sync_views`` statuses that are not drift: the view was brought to the definition, or is unchanged and
@@ -5199,7 +5218,7 @@ class MaterializedViewManager:
                         )
                     self._run_lock_probes(cur, mysql_lock_stmts)
                     self._clear_view_contents(cur, plan)
-                    with self._maintenance_time_zone(plan):
+                    with self._maintenance_session(plan):
                         for stmt in plan.get_populate_statements(incremental_backfill=False):
                             cur.execute(stmt)
                     self._commit()
@@ -5468,7 +5487,7 @@ class MaterializedViewManager:
                 # the commit (as in repair_view), so no change commits between
                 # what the repopulation reads and what triggers apply.
                 self._run_lock_probes(cur, self._mysql_lock_probe_stmts(plan, schemas, end_read=False))
-            with self._maintenance_time_zone(plan):
+            with self._maintenance_session(plan):
                 if use_shadow_swap:
                     self._bulk_shadow_swap(cur, plan, entry)
                 else:
@@ -6466,6 +6485,20 @@ def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialec
         if isinstance(target, sqlglot_exp.Table) and target.name == name:
             return target.sql(dialect=sg)
     raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
+
+def _parse_session_pins(raw: Optional[str]) -> Tuple[Tuple[str, int], ...]:
+    """The session settings a view was registered under (``ViewSpec.session_pins``) as stored in the catalog."""
+    if not raw:
+        return ()
+    return tuple((str(name), int(value)) for name, value in json.loads(raw))
+
+
+def _with_session_pins(spec: ViewSpec, pins: Tuple[Tuple[str, int], ...]) -> ViewSpec:
+    """``spec`` (and its additional views) under the session settings of the registration, not those of the
+    session that now compiles it (a bulk change, a check or a repair runs in whichever session the caller has)."""
+    additional = tuple(_with_session_pins(a, pins) for a in spec.additional_views)
+    return replace(spec, session_pins=pins, additional_views=additional)
+
 
 def _pinned_session_settings(bound: binding.BoundView) -> Tuple[Tuple[str, int], ...]:
     """The MYSQL_PINNED_SESSION_SETTINGS as the registering session had them when the view was bound."""
