@@ -3248,9 +3248,9 @@ MUTANTS = (
     Mutant(
         name='mysql-quotient-join-aggregate-full-refresh-is-not-for-a-single-table',
         source_path='matview/planner_exact_routing.py',
-        original='        if self.dialect != Dialect.MYSQL or self._can_use_single_table_algebraic():\n            return None\n        calls = [it.raw_expr for it in self._quotient_aggregate_items()]\n        if not calls:\n            return None\n        return ExactRoutingFallback(\n            QUOTIENT_AGGREGATE_FULL_REFRESH,',
-        replacement='        if self.dialect != Dialect.MYSQL:\n            return None\n        calls = [it.raw_expr for it in self._quotient_aggregate_items()]\n        if not calls:\n            return None\n        return ExactRoutingFallback(\n            QUOTIENT_AGGREGATE_FULL_REFRESH,',
-        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh',
+        original='        if self.dialect != Dialect.MYSQL or (self._can_use_single_table_algebraic() and not self._has_index_hint()):\n            return None\n',
+        replacement='        if self.dialect != Dialect.MYSQL:\n            return None\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_under_an_index_hint_takes_the_announced_full_refresh',
     ),
     Mutant(
         name='mysql-unindexed-quotient-aggregate-is-not-refreshed-in-full',
@@ -3260,11 +3260,18 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh',
     ),
     Mutant(
-        name='mysql-accepted-unindexed-recompute-is-refreshed-in-full',
+        name='mysql-accepted-unindexed-opt-in-keeps-a-quotient-recompute',
         source_path='matview/planner_exact_routing.py',
-        original='        if self.dialect != Dialect.MYSQL or UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations):\n            return None\n',
-        replacement='        if self.dialect != Dialect.MYSQL:\n            return None\n',
+        original='        if UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations) and not quotient:\n',
+        replacement='        if UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations):\n',
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh',
+    ),
+    Mutant(
+        name='mysql-quotient-aggregate-under-an-index-hint-is-not-refreshed-in-full',
+        source_path='matview/planner_exact_routing.py',
+        original=' or (self._can_use_single_table_algebraic() and not self._has_index_hint()):\n',
+        replacement=' or self._can_use_single_table_algebraic():\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_under_an_index_hint_takes_the_announced_full_refresh',
     ),
     Mutant(
         name='mysql-view-that-cannot-read-a-setting-is-pinned',
