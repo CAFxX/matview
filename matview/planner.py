@@ -3025,6 +3025,29 @@ class PlannerMixin(MixinHost):
         rewritten = root.transform(to_stored)
         return rewritten.sql(_sqlglot_dialect(self.dialect)) if changed else having
 
+    def _having_with_select_aliases_resolved(self, root: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``root`` (a HAVING) with each unqualified name that is a SELECT alias replaced by the aliased expression.
+
+        MySQL and MariaDB resolve a name in HAVING to a select alias before a base column (measured on MySQL 8.4 and
+        MariaDB 11.8: ``SELECT o AS cs ... HAVING cs = 10`` reads ``o``), so a reference means the expression its
+        alias stands for, however it is spelled. An alias of an aggregate is left alone, and so is any name inside an
+        aggregate, a window or a subquery, where it reads base columns."""
+        aliased = {it.alias.lower(): it for it in self.view.select_items}
+        if len(aliased) != len(self.view.select_items):
+            return root  # an alias named twice is ambiguous: the server refuses it, nothing is resolved here
+
+        def resolve(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            if not isinstance(node, sqlglot_exp.Column) or node.table:
+                return node
+            item = aliased.get(node.name.lower())
+            if item is None or item.is_aggregate:
+                return node
+            if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:
+                return node
+            return parse_sql_ast(item.raw_expr, dialect=self.dialect)
+
+        return root.transform(resolve)
+
     def _refuse_having_on_spelling_variant_key(self) -> None:
         """MariaDB: refuse a HAVING that reads a group key whose rows can differ in spelling.
 
@@ -3040,7 +3063,7 @@ class PlannerMixin(MixinHost):
             return
         lookup = self._having_group_key_lookup()
         try:
-            root = parse_sql_ast(self.view.having_clause, dialect=self.dialect)
+            root = self._having_with_select_aliases_resolved(parse_sql_ast(self.view.having_clause, dialect=self.dialect))
         except sqlglot.errors.SqlglotError:
             return
         for node in root.walk():

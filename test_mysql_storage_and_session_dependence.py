@@ -674,6 +674,15 @@ _COLLATED_KEY_VIEWS = [
     ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs LIKE 'a'", True),
     ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a' COLLATE utf8mb4_bin", True),
     ("SELECT COUNT(*) AS n, SUM(x) AS sx FROM t GROUP BY cs HAVING BINARY cs = 'a ' AND SUM(x) > 2", True),
+    # The HAVING names the key through its select alias, a group-by alias or position, or an alias of an expression.
+    ("SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '", True),
+    ("SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY c HAVING BINARY c = 'a '", True),
+    ("SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY 1 HAVING LENGTH(c) > 1", True),
+    ("SELECT cs AS C, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '", True),
+    ("SELECT LOWER(cs) AS lc, COUNT(*) AS n FROM t GROUP BY lc HAVING LENGTH(lc) > 1", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING n > 1 AND cs = 'a'", False),
+    # An alias is read before a base column of the same name in HAVING: this ``cs`` is the integer x.
+    ("SELECT x AS cs, COUNT(*) AS n FROM t GROUP BY x HAVING BINARY cs = 'a '", False),
     ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a'", False),
     ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs <> 'b' AND cs IS NOT NULL", False),
     ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING 'a' = cs OR cs IN ('b', 'c') OR cs BETWEEN 'x' AND 'z'", False),
