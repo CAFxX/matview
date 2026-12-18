@@ -39,7 +39,6 @@ class Strategy(str, Enum):
     """Human-readable maintenance strategy names (shared vocabulary)."""
 
     FULL_REFRESH = "full refresh of the original query"
-    SCOPED_REFRESH = "scoped refresh of the affected groups"
     ALGEBRAIC_DELTA = "algebraic delta (add/subtract)"
     GROUP_SCOPED_RECOMPUTE = "group-scoped recompute"
     # SQLite: algebraic join deltas, except that the AFTER UPDATE/DELETE
