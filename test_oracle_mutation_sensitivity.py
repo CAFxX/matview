@@ -17,10 +17,9 @@ ORACLE_TESTS = (
     "test_14_differential_oracle_preserves_exact_numeric_values",
     "test_15_differential_oracle_handles_float_and_special_values",
     "test_16_differential_oracle_preserves_types_and_row_multiplicity",
-    "test_17_differential_oracle_supports_explicit_numeric_error_budgets",
-    "test_18_differential_oracle_uses_independent_column_error_budgets",
+    "test_18_differential_oracle_not_compared_columns_are_limited_to_float_values",
     "test_19_differential_oracle_numeric_adversarial_boundaries",
-    "test_20_differential_oracle_derives_tolerances_from_select_operations",
+    "test_20_differential_oracle_one_ulp_is_a_mismatch_in_every_aggregate_column",
     "test_21_differential_oracle_decimal_float_comparison_uses_full_precision",
     "test_21b_differential_oracle_compares_native_result_metadata",
 )
@@ -67,11 +66,34 @@ def _mutant_casefold_text(original: Callable[..., bool]) -> Callable[..., bool]:
     return mutant
 
 
+def _mutant_round_floats_to_12_digits(original: Callable[..., bool]) -> Callable[..., bool]:
+    """An error budget in disguise: floats that agree to 12 significant digits compare equal."""
+    def coerce(value: Any) -> Any:
+        return float(f"{value:.12g}") if isinstance(value, float) else value
+
+    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
+        return original(_map_rows(rows_a, coerce), _map_rows(rows_b, coerce), *args, **kwargs)
+    return mutant
+
+
+def _mutant_not_compared_everywhere(original: Callable[..., bool]) -> Callable[..., bool]:
+    """Every float column behaves as a best-effort column."""
+    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
+        width = max((len(row) for row in list(rows_a) + list(rows_b)), default=0)
+        kwargs["not_compared"] = frozenset(range(width))
+        return original(rows_a, rows_b, *args, **kwargs)
+    return mutant
+
+
 MUTANTS = (
     ("accept_every_result", _mutant_always_equal, "test_14_differential_oracle_preserves_exact_numeric_values"),
     ("coerce_exact_integers_to_binary64", _mutant_coerce_integers_to_float, "test_14_differential_oracle_preserves_exact_numeric_values"),
     ("discard_duplicate_rows", _mutant_drop_duplicate_rows, "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
     ("casefold_exact_text", _mutant_casefold_text, "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
+    ("floats_equal_to_12_digits", _mutant_round_floats_to_12_digits,
+     "test_19_differential_oracle_numeric_adversarial_boundaries"),
+    ("every_column_not_compared", _mutant_not_compared_everywhere,
+     "test_18_differential_oracle_not_compared_columns_are_limited_to_float_values"),
 )
 
 

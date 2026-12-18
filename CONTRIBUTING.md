@@ -140,11 +140,10 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   tests run the original `SELECT` natively against the same database state and
   compare it with the materialized view: row multisets, values and NULLs, and
   the native result metadata. The oracle does not use the compiler's output.
-  The contract is exact equality with no tolerances (AGENTS.md); a legacy
-  numeric tolerance class (`NumericTolerance`) is still present in
-  `test_matview_sync.py` and its removal is tracked in
-  [Strengthen Numeric and Result-Metadata Oracle Against False Equivalence](TODO.md).
-  Other open oracle gaps are in
+  The contract is exact equality with no tolerances (AGENTS.md): the
+  comparator has no error budget, and only the best-effort columns of a view
+  installed under an explicit float opt-in skip a float's value
+  (`ValueNotCompared`). Open oracle gaps are in
   [Complete the Differential Oracle's Semantic and Fault-Detection Contract](TODO.md).
 - Generators: `SchemaCoverageTracker` records the schema topologies, constraint
   kinds and column type families that the scenario generator produced; a
