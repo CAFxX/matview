@@ -5841,6 +5841,10 @@ class TestGroupExpressionSpelling(unittest.TestCase):
                 "SELECT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
                 "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY ((g + w))",
                 "SELECT lower(s) AS k, COUNT(*) AS c FROM t GROUP BY (lower(s))",
+                # A qualified spelling of the same group expression is the same expression.
+                "SELECT t.g + t.w AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+                "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY t.g + t.w",
+                "SELECT lower(t.s) AS k, COUNT(*) AS c FROM t GROUP BY lower(s)",
             ):
                 with self.subTest(dialect=dialect, select=select):
                     with warnings.catch_warnings():
