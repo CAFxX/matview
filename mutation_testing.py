@@ -2894,10 +2894,17 @@ MUTANTS = (
         target_test="test_mysql_refusal_rules.GroupByTrue.test_mariadb_groups_by_the_first_select_item",
     ),
     Mutant(
+        name="mariadb-having-refusal-reads-select-aliases-as-base-columns",
+        source_path="matview/planner.py",
+        original="        return root.transform(resolve)\n",
+        replacement="        return root\n",
+        target_test="test_mysql_refusal_rules.HavingOnSpellingVariantKey.test_mariadb_refuses_a_predicate_that_tells_spellings_apart_and_names_the_remedy",
+    ),
+    Mutant(
         name="having-key-reference-is-looked-up-inside-aggregates",
         source_path="matview/planner.py",
-        original="if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:",
-        replacement="if node.find_ancestor(sqlglot_exp.Window, sqlglot_exp.Query) is not None:",
+        original="if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:\n                return None",
+        replacement="if node.find_ancestor(sqlglot_exp.Window, sqlglot_exp.Query) is not None:\n                return None",
         target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
     ),
     Mutant(

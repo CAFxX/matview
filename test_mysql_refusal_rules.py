@@ -163,7 +163,8 @@ class HavingOnSpellingVariantKey(unittest.TestCase):
 
     _SCHEMA = (
         "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, cs VARCHAR(20) COLLATE utf8mb4_unicode_ci, "
-        "cs2 VARCHAR(20) COLLATE utf8mb4_unicode_ci, nb VARCHAR(20) COLLATE utf8mb4_nopad_bin, b VARBINARY(10));"
+        "cs2 VARCHAR(20) COLLATE utf8mb4_unicode_ci, nb VARCHAR(20) COLLATE utf8mb4_nopad_bin, b VARBINARY(10), "
+        "u_id INT); CREATE TABLE u (id INT PRIMARY KEY, w INT);"
     )
     _TELLING_APART = (
         "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '",
@@ -177,6 +178,18 @@ class HavingOnSpellingVariantKey(unittest.TestCase):
         "SELECT COUNT(*) AS n FROM t GROUP BY t.cs HAVING BINARY t.cs = 'a '",
         "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING (BINARY cs = 'a ' OR g > 1) AND COUNT(*) > 0",
         "SELECT COUNT(*) AS n FROM t GROUP BY LOWER(cs) HAVING LENGTH(LOWER(cs)) > 1",
+        # The key named through its select alias, a group-by alias or position, an alias of an expression, an
+        # alias of another key; over a derived table or a join.
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '",
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY c HAVING BINARY c = 'a '",
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY 1 HAVING LENGTH(c) > 1",
+        "SELECT cs AS C, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '",
+        "SELECT LOWER(cs) AS lc, COUNT(*) AS n FROM t GROUP BY lc HAVING LENGTH(lc) > 1",
+        "SELECT cs, cs2 AS q, COUNT(*) AS n FROM t GROUP BY cs, cs2 HAVING LENGTH(q) > 1",
+        "SELECT cs AS q, cs2 AS cs, COUNT(*) AS n FROM t GROUP BY q, cs2 HAVING BINARY cs = 'a '",
+        "SELECT d.cs, COUNT(*) AS n FROM (SELECT cs FROM t) d GROUP BY d.cs HAVING BINARY d.cs = 'a '",
+        "SELECT t.cs, COUNT(*) AS n FROM t JOIN u ON u.id = t.u_id GROUP BY t.cs HAVING BINARY t.cs = 'a '",
+        "SELECT t.cs AS c, COUNT(*) AS n FROM t JOIN u ON u.id = t.u_id GROUP BY t.cs HAVING BINARY c = 'a '",
     )
     _SAME_FOR_EVERY_SPELLING = (
         "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a'",
@@ -185,6 +198,10 @@ class HavingOnSpellingVariantKey(unittest.TestCase):
         "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING COUNT(*) > 1 AND MAX(LENGTH(cs)) > 1",
         "SELECT COUNT(*) AS n FROM t GROUP BY cs",
         "SELECT COUNT(*) AS n FROM t GROUP BY LOWER(cs) HAVING LOWER(cs) = 'a '",
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY cs HAVING c = 'a' AND n > 1",
+        # An alias is read before a base column of the same name: this ``cs`` is the integer g, ``q`` the NO PAD nb.
+        "SELECT g AS cs, COUNT(*) AS n FROM t GROUP BY g HAVING BINARY cs = 'a '",
+        "SELECT nb AS q, cs AS nb, COUNT(*) AS n FROM t GROUP BY q, cs HAVING BINARY q = 'a '",
         # Every row of a group is spelled alike: NO PAD binary collation, byte strings, numbers.
         "SELECT COUNT(*) AS n FROM t GROUP BY nb HAVING BINARY nb = 'a ' AND LENGTH(nb) > 1",
         "SELECT COUNT(*) AS n FROM t GROUP BY b HAVING b = 'a ' AND LENGTH(b) = 2",
