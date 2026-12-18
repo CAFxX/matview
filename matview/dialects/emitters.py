@@ -650,8 +650,15 @@ class DialectEmitMixin(MixinHost):
         new: str,
         is_nullable: bool,
         col_type: Optional[str] = None,
+        *,
+        expression: bool = False,
     ) -> str:
         """True only when the OLD and NEW values are identical, not merely equal.
+
+        ``expression`` (SQLite): the operands are expressions, not column
+        references, and may carry an explicit ``COLLATE`` (``name COLLATE
+        NOCASE``) that takes precedence over the ``COLLATE BINARY`` below, so
+        the stored bytes are compared as well.
 
         Equality is not identity: under a case-insensitive or PAD SPACE
         collation 'ab' = 'AB ' holds, yet the view returns the new value.
@@ -687,7 +694,8 @@ class DialectEmitMixin(MixinHost):
         # REAL -0.0 IS 0.0 is true with matching typeof('real') yet the stored
         # sign differs, so a REAL zero is never treated as unchanged.
         eq = f"{old} IS {new} COLLATE BINARY" if is_nullable else f"{old} = {new} COLLATE BINARY"
-        return f"({eq} AND typeof({old}) = typeof({new}) AND NOT (typeof({old}) = 'real' AND {old} = 0.0))"
+        same_bytes = f" AND CAST({old} AS BLOB) IS CAST({new} AS BLOB)" if expression else ""
+        return f"({eq}{same_bytes} AND typeof({old}) = typeof({new}) AND NOT (typeof({old}) = 'real' AND {old} = 0.0))"
 
     def _sqlite_full_rebuild_stmts(
         self,
@@ -1142,6 +1150,23 @@ class DialectEmitMixin(MixinHost):
                 + upd_new_guarded
                 + [self._apply_where_guard_to_stmt(s, where_old) for s in cleanup_stmts]
             )
+            if sqlite_same_group_cond and sqlite_same_group_stmts == []:
+                # A row that keeps its group changes nothing stored: skip it.
+                move_when = (
+                    f"({changed_guard}) AND NOT ({sqlite_same_group_cond})"
+                    if changed_guard
+                    else f"NOT ({sqlite_same_group_cond})"
+                )
+                trig_upd = render_procedural_sql(
+                    "trigger_sqlite_after_update",
+                    trg_name=t_au_name,
+                    upd_of_clause=upd_of_clause,
+                    q_base_t=q_base_t,
+                    when_clause=move_when,
+                    body="\n    ".join(upd_stmts),
+                )
+                t_names = guard_names + [t_ai_name, t_ad_name, t_au_name]
+                return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
             if sqlite_same_group_cond and sqlite_same_group_stmts:
                 move_when = (
                     f"({changed_guard}) AND NOT ({sqlite_same_group_cond})"

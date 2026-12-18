@@ -455,26 +455,48 @@ CREATE TRIGGER __matview_trg_views_per_hour__page_views_au
 AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 WHEN
-    NOT (
-        (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+    (
+        NOT (
+            (
+                OLD.id = NEW.id COLLATE BINARY
+                AND typeof(OLD.id) = typeof(NEW.id)
+                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+            )
+            AND (
+                OLD.page = NEW.page COLLATE BINARY
+                AND typeof(OLD.page) = typeof(NEW.page)
+                AND NOT (typeof(OLD.page) = 'real' AND OLD.page = 0.0)
+            )
+            AND (
+                OLD.viewed_at = NEW.viewed_at COLLATE BINARY
+                AND typeof(OLD.viewed_at) = typeof(NEW.viewed_at)
+                AND NOT (typeof(OLD.viewed_at) = 'real' AND OLD.viewed_at = 0.0)
+            )
+            AND (
+                OLD.user_id IS NEW.user_id COLLATE BINARY
+                AND typeof(OLD.user_id) = typeof(NEW.user_id)
+                AND NOT (typeof(OLD.user_id) = 'real' AND OLD.user_id = 0.0)
+            )
         )
-        AND (
+    )
+    AND NOT (
+        (
             OLD.page = NEW.page COLLATE BINARY
             AND typeof(OLD.page) = typeof(NEW.page)
             AND NOT (typeof(OLD.page) = 'real' AND OLD.page = 0.0)
         )
         AND (
-            OLD.viewed_at = NEW.viewed_at COLLATE BINARY
-            AND typeof(OLD.viewed_at) = typeof(NEW.viewed_at)
-            AND NOT (typeof(OLD.viewed_at) = 'real' AND OLD.viewed_at = 0.0)
-        )
-        AND (
-            OLD.user_id IS NEW.user_id COLLATE BINARY
-            AND typeof(OLD.user_id) = typeof(NEW.user_id)
-            AND NOT (typeof(OLD.user_id) = 'real' AND OLD.user_id = 0.0)
+            OLD.viewed_at / 3600 * 3600 IS NEW.viewed_at / 3600 * 3600 COLLATE BINARY
+            AND CAST(OLD.viewed_at / 3600 * 3600 AS BLOB) IS CAST(
+                NEW.viewed_at / 3600 * 3600 AS BLOB
+            )
+            AND typeof(OLD.viewed_at / 3600 * 3600) = typeof(
+                NEW.viewed_at / 3600 * 3600
+            )
+            AND NOT (
+                typeof(OLD.viewed_at / 3600 * 3600) = 'real'
+                AND OLD.viewed_at / 3600 * 3600 = 0.0
+            )
         )
     )
 BEGIN
@@ -885,27 +907,50 @@ CREATE TRIGGER __matview_trg_views_per_hour__page_views_au
 AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 WHEN
-    NOT (
-        (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+    (
+        NOT (
+            (
+                OLD.id = NEW.id COLLATE BINARY
+                AND typeof(OLD.id) = typeof(NEW.id)
+                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
+            )
+            AND (
+                OLD.page = NEW.page COLLATE BINARY
+                AND typeof(OLD.page) = typeof(NEW.page)
+                AND NOT (typeof(OLD.page) = 'real' AND OLD.page = 0.0)
+            )
+            AND (
+                OLD.viewed_at = NEW.viewed_at COLLATE BINARY
+                AND typeof(OLD.viewed_at) = typeof(NEW.viewed_at)
+                AND NOT (typeof(OLD.viewed_at) = 'real' AND OLD.viewed_at = 0.0)
+            )
+            AND (
+                OLD.user_id IS NEW.user_id COLLATE BINARY
+                AND typeof(OLD.user_id) = typeof(NEW.user_id)
+                AND NOT (typeof(OLD.user_id) = 'real' AND OLD.user_id = 0.0)
+            )
         )
-        AND (
+    )
+    AND NOT (
+        (
             OLD.page = NEW.page COLLATE BINARY
             AND typeof(OLD.page) = typeof(NEW.page)
             AND NOT (typeof(OLD.page) = 'real' AND OLD.page = 0.0)
         )
         AND (
-            OLD.viewed_at = NEW.viewed_at COLLATE BINARY
-            AND typeof(OLD.viewed_at) = typeof(NEW.viewed_at)
-            AND NOT (typeof(OLD.viewed_at) = 'real' AND OLD.viewed_at = 0.0)
+            OLD.viewed_at / 3600 * 3600 IS NEW.viewed_at / 3600 * 3600 COLLATE BINARY
+            AND CAST(OLD.viewed_at / 3600 * 3600 AS BLOB) IS CAST(
+                NEW.viewed_at / 3600 * 3600 AS BLOB
+            )
+            AND typeof(OLD.viewed_at / 3600 * 3600) = typeof(
+                NEW.viewed_at / 3600 * 3600
+            )
+            AND NOT (
+                typeof(OLD.viewed_at / 3600 * 3600) = 'real'
+                AND OLD.viewed_at / 3600 * 3600 = 0.0
+            )
         )
-        AND (
-            OLD.user_id IS NEW.user_id COLLATE BINARY
-            AND typeof(OLD.user_id) = typeof(NEW.user_id)
-            AND NOT (typeof(OLD.user_id) = 'real' AND OLD.user_id = 0.0)
-        )
+        AND OLD.id IS NEW.id
     )
 BEGIN
     UPDATE __matview_store_views_per_hour
