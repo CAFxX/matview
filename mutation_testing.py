@@ -3078,6 +3078,13 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.CatalogDescribedTables.test_star_leaves_out_invisible_columns_and_names_still_reach_them',
     ),
     Mutant(
+        name='mysql-signature-ignores-a-columns-declared-collation',
+        source_path='matview/manager.py',
+        original='coll_sig = f":coll:{c_def.collation}" if c_def.collation else ""',
+        replacement='coll_sig = ""',
+        target_test='test_mysql_refusal_rules.SchemaSignature.test_a_columns_declared_collation_is_part_of_it',
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',

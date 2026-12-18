@@ -1624,8 +1624,12 @@ class MaterializedViewManager:
                 for c_name, c_def in sorted(ts.columns.items()):
                     vgen_sig = f":vgen:{c_def.generation_expr or ''}" if c_def.generated_virtual else ""
                     nd_sig = ":nondet:1" if c_def.nondeterministic_collation else ""
+                    # A declared collation is part of what the maintenance triggers compare with (a column
+                    # converted to another collation raises 1267 in them); some introspection paths carry it
+                    # only here, not inside ``data_type``.
+                    coll_sig = f":coll:{c_def.collation}" if c_def.collation else ""
                     h.update(
-                        f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}{nd_sig}".encode("utf-8")
+                        f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}{nd_sig}{coll_sig}".encode("utf-8")
                     )
                 if ts.fk_cascade_actions:
                     h.update(
