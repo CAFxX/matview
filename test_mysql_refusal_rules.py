@@ -6,11 +6,12 @@ so the curated mutants of ``mutation_testing.py`` (a SQLite-only runner) can sho
 """
 from __future__ import annotations
 
+import dataclasses
 import unittest
 import warnings
 from typing import Optional
 
-from matview import generate_materialized_view
+from matview import generate_materialized_view, parse_table_schema
 from matview.binding import BoundView, FunctionRef, RelationRef
 from matview.engines import Dialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
@@ -315,3 +316,22 @@ class SqlBigResultHint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CatalogDescribedTables(unittest.TestCase):
+    def test_star_leaves_out_invisible_columns_and_names_still_reach_them(self) -> None:
+        table = parse_table_schema("CREATE TABLE t (id INT PRIMARY KEY, k INT, secret INT);", dialect=Dialect.MYSQL)["t"]
+        columns = {n: (dataclasses.replace(c, invisible=True) if n == "secret" else c) for n, c in table.columns.items()}
+        schemas = {"t": dataclasses.replace(table, columns=columns)}
+        for select, expected in (
+            ("SELECT * FROM t", ["id", "k"]),
+            ("SELECT DISTINCT * FROM t", ["id", "k"]),
+            ("SELECT * FROM (SELECT * FROM t) d", ["id", "k"]),
+            ("SELECT id, secret FROM t", ["id", "secret"]),
+        ):
+            with self.subTest(select=select), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schemas, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+                )
+                self.assertEqual(list(plan.user_columns), expected)

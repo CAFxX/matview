@@ -2427,7 +2427,7 @@ class PlannerMixin(MixinHost):
         expanded: List[SelectItem] = []
         for it in v.select_items:
             if _is_base_star(it.raw_expr):
-                for c_def in self.primary_schema.columns.values():
+                for c_def in self.primary_schema.star_columns():
                     expanded.append(
                         SelectItem(
                             raw_expr=self._q(c_def.name),
@@ -2673,8 +2673,8 @@ class PlannerMixin(MixinHost):
             is_inner_star = star_in == "" or star_in in (inner_base_low, inner_alias_low)
             if is_inner_star:
                 ts = self._schemas_lower[inner_base_low]
-                for c_name in ts.columns:
-                    inner_expanded.append((c_name, quote_sql_identifier(c_name, self.dialect, allow_qualified=False)))
+                for c_def in ts.star_columns():
+                    inner_expanded.append((c_def.name, quote_sql_identifier(c_def.name, self.dialect, allow_qualified=False)))
             elif star_in is not None:
                 return v
             else:
@@ -4156,11 +4156,11 @@ class PlannerMixin(MixinHost):
             for j in self.view.joins or []:
                 t_schema = self._schemas_lower.get(j.table_name.lower())
                 if t_schema:
-                    for c_def in t_schema.columns.values():
+                    for c_def in t_schema.star_columns():
                         if c_def.name not in cols:
                             cols.append(c_def.name)
             if not cols and self.primary_schema:
-                for c_def in self.primary_schema.columns.values():
+                for c_def in self.primary_schema.star_columns():
                     cols.append(c_def.name)
             return cols
         return [item.alias for item in self.view.select_items]
