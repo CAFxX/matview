@@ -934,6 +934,32 @@ class PostgresDriftOfflineTests(unittest.TestCase):
         )
 
 
+    def test_transaction_control_statements_are_found_by_their_first_keywords(self) -> None:
+        control = manager_module._transaction_control_statement
+        for stmt, expected in {
+            "BEGIN": "BEGIN",
+            "begin transaction isolation level serializable": "BEGIN",
+            "START TRANSACTION": "START",
+            "COMMIT": "COMMIT",
+            "end": "END",
+            "ABORT": "ABORT",
+            "ROLLBACK TO SAVEPOINT sp": "ROLLBACK",
+            "SAVEPOINT sp": "SAVEPOINT",
+            "RELEASE sp": "RELEASE",
+            "PREPARE TRANSACTION 'x'": "PREPARE TRANSACTION",
+            "PREPARE p AS SELECT 1": None,  # a prepared statement
+            "COPY t FROM STDIN": None,
+            "CREATE TABLE begin_t (commit_id int)": None,
+            "ALTER TABLE t ALTER COLUMN v TYPE int USING v": None,
+            "SELECT 'COMMIT'": None,
+            "DO $$ BEGIN NULL; END $$": None,
+            "select 'unterminated": None,
+        }.items():
+            with self.subTest(stmt=stmt):
+                self.assertEqual(control([stmt]), expected)
+        self.assertEqual(control(["SELECT 1", "CREATE TABLE a (b int)", "COMMIT", "ROLLBACK"]), "COMMIT")
+
+
 @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
 class PostgresDriftEvidenceTests(unittest.TestCase):
     """Changes that alter what the live view returns while no trigger fires
@@ -1106,6 +1132,48 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 self.assertEqual(status, "ok")
                 self.assertEqual(self.drift(s), "ok")
                 s.assert_exact("registration")
+
+    def test_a_script_that_rewrites_a_table_and_controls_its_transaction_is_refused(self) -> None:
+        """The mark that makes the repair durable is written in the script's
+        transaction. A script that ends, rolls back or splits that transaction
+        itself would leave the rewrite without the mark (drift would say ok
+        over a stale view), so it is refused before anything runs, with the
+        remedy; scripts that rewrite nothing may keep their own BEGIN/COMMIT."""
+        rewrite = "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10"
+        scripts = {
+            "begin/commit": f"BEGIN; {rewrite}; COMMIT",
+            "start transaction/end": f"START TRANSACTION; {rewrite}; END",
+            "rollback first": f"ROLLBACK; {rewrite}",
+            "savepoint": f"SAVEPOINT sp; {rewrite}; ROLLBACK TO sp; RELEASE sp",
+            "prepare transaction": f"{rewrite}; PREPARE TRANSACTION 'm3'",
+            "opaque statement": f"BEGIN; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10, ENABLE TRIGGER ALL; COMMIT",
+        }
+        for name, script in scripts.items():
+            with self.subTest(script=name):
+                s = self.scenario(
+                    ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "INSERT INTO m3_t VALUES (1, 10), (2, 20)"],
+                    "SELECT id, v FROM m3_t",
+                )
+                s.register()
+                assert s.manager is not None
+                _run(s.conn, "DROP VIEW m3_live")
+                s.commit()
+                with self.assertRaises(manager_module.UnsafeReplacementError) as raised:
+                    s.manager.apply_schema_ddl(script)
+                self.assertIn("transaction", str(raised.exception))
+                self.assertIn("Nothing was executed", str(raised.exception))
+                s.conn.rollback()
+                self.assertEqual(_rows(s.conn, "SELECT * FROM m3_t"), ["(1, 10)", "(2, 20)"])
+                s.commit()
+        # No rewrite, no refusal: the script runs and the view stays as it was.
+        s = self.scenario(
+            ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "INSERT INTO m3_t VALUES (1, 10)"], "SELECT id, v FROM m3_t"
+        )
+        s.register()
+        assert s.manager is not None
+        s.manager.apply_schema_ddl("BEGIN; CREATE INDEX m3_t_v ON m3_t (v); COMMIT")
+        self.assertEqual(self.drift(s), "ok")
+        s.assert_exact("a script with its own transaction")
 
     def test_a_new_stored_generation_expression_is_drift(self) -> None:
         """ALTER COLUMN .. SET EXPRESSION (PostgreSQL 17+) recomputes a stored

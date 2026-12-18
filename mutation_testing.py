@@ -4668,6 +4668,27 @@ MUTANTS = (
         replacement="    except sqlglot.errors.SqlglotError:\n        return set()\n    words =",
         target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using",
     ),
+    Mutant(
+        name="pg-txn-control-first-keyword-ignored",
+        source_path="matview/manager.py",
+        original="        if words[0] in _TRANSACTION_CONTROL:\n",
+        replacement="        if False:\n",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_transaction_control_statements_are_found_by_their_first_keywords",
+    ),
+    Mutant(
+        name="pg-txn-control-prepare-transaction-ignored",
+        source_path="matview/manager.py",
+        original='        if words == ["PREPARE", "TRANSACTION"]:\n',
+        replacement="        if False:\n",
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_transaction_control_statements_are_found_by_their_first_keywords",
+    ),
+    Mutant(
+        name="pg-txn-control-keyword-set-drops-savepoint",
+        source_path="matview/manager.py",
+        original='"ROLLBACK", "SAVEPOINT", "RELEASE"})',
+        replacement='"ROLLBACK", "RELEASE"})',
+        target_test="test_engine_dependencies.PostgresDriftOfflineTests.test_transaction_control_statements_are_found_by_their_first_keywords",
+    ),
 )
 
 
