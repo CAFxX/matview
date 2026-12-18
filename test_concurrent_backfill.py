@@ -3523,6 +3523,11 @@ class NativeBackfillLockingTests(unittest.TestCase):
             def progress(batch: int, _rows: int) -> None:
                 if batch == 1:  # keys up to 100 are processed
                     long_tx.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 1")
+                    # Precondition, before any later chunk runs: the long transaction really holds an
+                    # uncommitted write on a processed row (open, with a transaction id).
+                    pre = monitor.cursor()
+                    pre.execute("SELECT state, backend_xid IS NOT NULL FROM pg_stat_activity WHERE pid = %s", (long_sid,))
+                    self.assertEqual(pre.fetchone(), ("idle in transaction", True))
                     brief.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 400")
                     controller.append(threading.Thread(target=release_brief, daemon=True))
                     controller[-1].start()
@@ -3535,10 +3540,8 @@ class NativeBackfillLockingTests(unittest.TestCase):
                     th.join(timeout=60)
             self.assertEqual(errors, [])
             self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
-            # The backfill finished while the long transaction is still open: it did not wait for it.
-            cur = monitor.cursor()
-            cur.execute("SELECT state FROM pg_stat_activity WHERE pid = %s", (long_sid,))
-            self.assertEqual(cur.fetchone(), ("idle in transaction",))
+            # The backfill returned while the long transaction was still open (it commits only now): it
+            # did not wait for it, and an unrelated writer was not queued behind it either.
             self.assertEqual(inserted, [1])
             long_tx.commit()
             self._assert_equal_live(fx)
