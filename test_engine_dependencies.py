@@ -922,7 +922,21 @@ class PostgresDriftOfflineTests(unittest.TestCase):
             "ALTER TABLE t ADD COLUMN z int": set(),
             "CREATE TABLE u (a int)": set(),
             "DO $$ BEGIN NULL; END $$": set(),
-            "ALTER TABLE USING": {"*"},  # a USING whose table cannot be named: every table
+            # A USING that belongs to something else than ALTER COLUMN .. TYPE: no rewrite.
+            "ALTER TABLE t ADD CONSTRAINT tpk PRIMARY KEY USING INDEX ti": set(),
+            "ALTER TABLE t ADD CONSTRAINT tu UNIQUE USING INDEX ui, ADD COLUMN d int": set(),
+            "ALTER TABLE t ADD CONSTRAINT tx EXCLUDE USING gist (c WITH &&)": set(),
+            "ALTER TABLE t ADD CONSTRAINT tx EXCLUDE USING gist (c WITH &&), OWNER TO bob": set(),
+            "ALTER TABLE t ADD COLUMN d text DEFAULT 'TYPE int USING x'": set(),
+            "ALTER TABLE t ALTER COLUMN c SET DEFAULT 'a' || 'USING', OWNER TO bob": set(),
+            'ALTER TABLE "using" OWNER TO bob': set(),
+            "ALTER TABLE t ALTER c SET DEFAULT (SELECT 1 FROM a JOIN b USING (k)), OWNER TO bob": set(),
+            "CREATE INDEX i ON t USING btree (c)": set(),
+            # ... next to one that does, in either order, whatever the type looks like.
+            "ALTER TABLE t ADD CONSTRAINT tpk PRIMARY KEY USING INDEX ti, ALTER c SET DATA TYPE bigint USING c::bigint": {"t"},
+            "ALTER TABLE t ALTER COLUMN c TYPE numeric(10, 2) USING c::numeric, ADD CONSTRAINT tpk PRIMARY KEY USING INDEX ti": {"t"},
+            'ALTER TABLE s."My T" ALTER COLUMN c TYPE text COLLATE "C" USING c::text, OWNER TO bob': {"my t"},
+            "ALTER TABLE t ALTER c TYPE int[] USING ARRAY[c, 1], OWNER TO bob": {"t"},
             "select 'unterminated": {"*"},  # cannot be read at all
         }
         for ddl, expected in cases.items():
@@ -1390,6 +1404,49 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                     self.assertEqual(show(conn), default if after == "default" else after)
                 finally:
                     cur.close()
+
+    def test_a_script_that_rewrites_nothing_a_registered_view_reads_is_not_refused(self) -> None:
+        """Only a rewrite of a table a registered view reads makes a script's own
+        transaction control a problem; a USING of another kind (USING INDEX) is
+        no rewrite at all."""
+        setup = [
+            "CREATE TABLE m3_t (id INT NOT NULL, v INT)",
+            "CREATE UNIQUE INDEX m3_ti ON m3_t (id)",
+            "CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)",
+            "INSERT INTO m3_t VALUES (1, 10), (2, 20)",
+            "INSERT INTO m3_u VALUES (1, 1)",
+        ]
+        cases = {
+            "USING INDEX, view reads the table": (True, "BEGIN; ALTER TABLE m3_t ADD CONSTRAINT m3_tpk PRIMARY KEY USING INDEX m3_ti; COMMIT"),
+            "USING INDEX, no view": (False, "BEGIN; ALTER TABLE m3_t ADD CONSTRAINT m3_tpk PRIMARY KEY USING INDEX m3_ti; COMMIT"),
+            "rewrite of a table no view reads": (True, "BEGIN; ALTER TABLE m3_u ALTER COLUMN x TYPE bigint USING x::bigint; COMMIT"),
+            "rewrite, no registered view": (False, "BEGIN; ALTER TABLE m3_u ALTER x TYPE bigint USING x::bigint; COMMIT"),
+            "opaque rewrite, no registered view": (False, "BEGIN; ALTER TABLE m3_u ALTER x TYPE bigint USING x::bigint, ENABLE TRIGGER ALL; COMMIT"),
+        }
+        for name, (registered, script) in cases.items():
+            with self.subTest(case=name):
+                s = self.scenario(setup, "SELECT id, v FROM m3_t")
+                if registered:
+                    s.register()
+                else:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        s.manager = MaterializedViewManager(s.conn)
+                assert s.manager is not None
+                s.manager.apply_schema_ddl(script)
+                s.commit()
+                if registered:
+                    self.assertEqual(self.drift(s), "ok")
+                    s.write("INSERT INTO m3_t VALUES (3, 30)", "UPDATE m3_t SET v = v + 1")
+                cur = s.conn.cursor()
+                cur.execute("SELECT 1 FROM pg_index WHERE indrelid = 'm3_t'::regclass AND indisprimary")
+                has_pk = cur.fetchone() is not None
+                cur.execute("SELECT format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid = 'm3_u'::regclass AND attname = 'x'")
+                x_type = cur.fetchone()[0]
+                cur.close()
+                s.commit()
+                self.assertEqual(has_pk, "m3_ti" in script)
+                self.assertEqual(x_type, "bigint" if "m3_u" in script else "integer")
 
     def test_a_new_stored_generation_expression_is_drift(self) -> None:
         """ALTER COLUMN .. SET EXPRESSION (PostgreSQL 17+) recomputes a stored

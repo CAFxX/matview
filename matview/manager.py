@@ -1354,18 +1354,18 @@ class MaterializedViewManager:
         # inheritance tree and the stored plans are those of the schema it rewrites) and marked in
         # the DDL's own transaction: the mark survives a failed or interrupted repair.
         rewritten = _tables_rewritten_in_place(statements) if self.dialect == Dialect.POSTGRES else set()
-        control = _transaction_control_statement(statements) if rewritten else None
+        rewritten_views = self._views_reading_tables(rewritten) if rewritten else set()
+        control = _transaction_control_statement(statements) if rewritten_views else None
         if control is not None:
             raise UnsafeReplacementError(
                 f"Refusing to apply schema DDL: it rewrites {', '.join(sorted(rewritten))} in place "
-                f"(ALTER COLUMN .. TYPE .. USING) and contains the transaction-control statement "
-                f"{control!r}. apply_schema_ddl runs the script in one transaction and marks the "
-                f"registered views of a rewritten table in it, so that they are repaired even if the "
+                f"(ALTER COLUMN .. TYPE .. USING), which the registered view(s) {', '.join(sorted(rewritten_views))} "
+                f"read, and contains the transaction-control statement {control!r}. apply_schema_ddl runs the "
+                f"script in one transaction and marks those views in it, so that they are repaired even if the "
                 f"repair fails; a script that commits, rolls back or splits that transaction would leave "
                 f"the rewrite unmarked. Nothing was executed. Remove the BEGIN/COMMIT/ROLLBACK/SAVEPOINT "
                 f"statements from the script (or apply the rewrite in a script of its own)."
             )
-        rewritten_views = self._views_reading_tables(rewritten) if rewritten else set()
         with self._cursor() as cur:
             caller_path = self._pg_caller_search_path
             if caller_path is not None:
@@ -6679,28 +6679,69 @@ _TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ABORT", "R
 
 
 def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
+    """The table of an ``ALTER TABLE`` that sqlglot reads as an opaque command and that has an
+    ``ALTER [COLUMN] c [SET DATA] TYPE .. USING ..`` action (the USING of that action only: not
+    ``ADD CONSTRAINT .. USING INDEX``, ``EXCLUDE USING gist`` or a USING inside a default)."""
     try:
         tokens = sqlglot.tokenize(stmt, read="postgres")
     except sqlglot.errors.SqlglotError:
         return {"*"}
-    words = [t.text.upper() for t in tokens[:2]]
-    if words != ["ALTER", "TABLE"]:
-        return set()
-    if not any(t.text.upper() == "USING" and t.token_type != SQLGlotTokenType.STRING for t in tokens):
+    if [t.token_type for t in tokens[:2]] != [SQLGlotTokenType.ALTER, SQLGlotTokenType.TABLE]:
         return set()
     index = 2
     while index < len(tokens) and tokens[index].text.upper() in ("IF", "EXISTS", "ONLY"):
         index += 1
-    if index >= len(tokens) or tokens[index].text.upper() == "USING":
-        return {"*"}
     name = ""
-    while index < len(tokens):
+    while index < len(tokens) and tokens[index].token_type in (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER):
         name = tokens[index].text
-        if index + 1 < len(tokens) and tokens[index + 1].token_type == SQLGlotTokenType.DOT:
-            index += 2
+        index += 1
+        if index < len(tokens) and tokens[index].token_type == SQLGlotTokenType.DOT:
+            index += 1
             continue
         break
-    return {name.lower()}
+    if not any(_is_type_change_with_using(action) for action in _table_actions(tokens[index:])):
+        return set()
+    return {name.lower()} if name else {"*"}
+
+
+_OPENING = (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET)
+_CLOSING = (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET)
+
+
+def _table_actions(tokens: Sequence[Any]) -> List[List[Any]]:
+    """The comma-separated actions of an ALTER TABLE (commas inside parentheses or brackets belong to
+    the action)."""
+    actions: List[List[Any]] = [[]]
+    depth = 0
+    for token in tokens:
+        if token.token_type in _OPENING:
+            depth += 1
+        elif token.token_type in _CLOSING:
+            depth -= 1
+        if token.token_type == SQLGlotTokenType.COMMA and depth == 0:
+            actions.append([])
+        else:
+            actions[-1].append(token)
+    return actions
+
+
+def _is_type_change_with_using(action: Sequence[Any]) -> bool:
+    """``ALTER [COLUMN] c [SET DATA] TYPE <type> [COLLATE x] USING <expr>``: the first top-level TYPE of
+    an ALTER action, followed by a top-level USING."""
+    if not action or action[0].token_type != SQLGlotTokenType.ALTER:
+        return False
+    depth = 0
+    seen_type = False
+    for token in action[1:]:
+        if token.token_type in _OPENING:
+            depth += 1
+        elif token.token_type in _CLOSING:
+            depth -= 1
+        elif depth == 0 and token.token_type == SQLGlotTokenType.TYPE:
+            seen_type = True
+        elif depth == 0 and seen_type and token.token_type == SQLGlotTokenType.USING:
+            return True
+    return False
 
 
 def _with_bound_view(
