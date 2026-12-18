@@ -496,6 +496,36 @@ The concurrency cases all matched the live view.
   - A writer whose `dbl` differs diverges silently: view `(3, 15)`, live view `(3, 10)` (tracked SEM-F12).
   - Expected: announce at registration that every writer connection must register the function with the same definition, and document it in GUIDE.md beside the `recursive_triggers` requirement.
 
+## Adversarial hunt 2026-12-18
+
+Crafted aggregates over joins, each reproduced at least twice on `master` e1c48fa and compared with a plain twin view of the same definition on the same native state. Engines: SQLite 3.53.1 (Python `sqlite3`), PostgreSQL 16.15, MariaDB 10.11.14; MySQL was not available. Inefficiency is SQLite VM instructions (`progress_handler` at 1) and `total_changes`, against a hand-written trigger.
+
+### P0
+
+- [ ] **H18-01 DIVERGENCE, PostgreSQL 16.15: `SUM` of an unconstrained `NUMERIC` over an inner join keeps a retracted display scale.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, g int, q numeric); CREATE TABLE u (id int PRIMARY KEY, k int)`, rows `t (1,1,1.5),(2,1,2.125)`, `u (1,1)`. Register `SELECT u.k, SUM(t.q) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k` (`algebraic_delta`), then `INSERT INTO t VALUES (5,1,1.23456)` and `DELETE FROM t WHERE id = 5`.
+  - Observed: the view shows `3.62500` and the live view `3.625`. Same without `GROUP BY`, grouped by `t.g`, and for `SUM(t.q * u.r)` with `r numeric(6,3)` (`2.50500000` against `2.5050`).
+  - The single-table `SELECT g, SUM(q) FROM t GROUP BY g` is exact (the variable-scale recompute GUIDE.md describes); the join path does not apply it.
+  - Expected: route variable-scale `NUMERIC` sums over joins to the same recompute.
+- [ ] **H18-02 DIVERGENCE, MariaDB 10.11.14: grouped `AVG` of a decimal division over an inner join diverges after one `INSERT`.**
+  - Repro: `CREATE TABLE t (id int PRIMARY KEY, g int, v int, p decimal(10,2)); CREATE TABLE u (id int PRIMARY KEY, k int)`, rows `t (1,1,10,1.25),(2,1,20,2.50)`, `u (1,1)`. Register `SELECT u.k, AVG(t.v/7) AS a FROM t JOIN u ON u.k = t.g GROUP BY u.k` (accepting only `MYSQL_NO_TRUNCATE_TRIGGER`; `algebraic_delta`), then `INSERT INTO t VALUES (3,1,3,0.01)`.
+  - Observed: the view shows `1.57142857` and the live view `1.57143333` (the live view averages the per-row quotients rounded to `div_precision_increment`). `AVG(t.p/3)`: `0.4177777773` against `0.4177776667`.
+  - Exact: the same join with `SUM(t.v/7)`, `AVG(t.v)`, `AVG(t.v*1.5)`, the ungrouped join, and the single-table `SELECT g, AVG(v/7) FROM t GROUP BY g` (with an index on `g`).
+  - Expected: maintain the per-row quotient as the live view rounds it, or fall back to the group recompute.
+
+### P2
+
+- [ ] **H18-03 INEFFICIENCY, SQLite 3.53.1: an ungrouped aggregate over a LEFT JOIN is fully refreshed, with a misleading reason.**
+  - View: `SELECT COUNT(*) AS n, COUNT(u.id) AS m, SUM(u.w) AS s FROM t LEFT JOIN u ON u.k = t.g` over STRICT `t(id, g, v)`, `u(id, k, w)`, indexes on `t.g` and `u.k`. It registers as `atomic_query_sync`, announced as "a global aggregate (no GROUP BY) whose aggregates cannot be folded algebraically (e.g. DISTINCT VAR/STDDEV/BIT_XOR on SQLite)", although every aggregate is `COUNT`/`SUM`; the cause is the LEFT JOIN. The grouped form is `group_scoped_delta`.
+
+    | Statement (t: N rows, u: N/10) | matview, N = 1,000 | matview, N = 10,000 | hand-written trigger, N = 10,000 |
+    |---|---|---|---|
+    | single-row `INSERT INTO t` | 21,651 | 1,025,223 | 321 |
+    | single-row `INSERT INTO u` | 21,750 | 1,026,132 | 1,038 |
+
+  - The hand-written trigger adjusts `n`, `m`, `s` by the matches of the changed row's key (`MAX(1, matches)` for `n`, plus the null-extension flip when `u` gains or loses the first match of a key).
+  - Expected: a key-scoped delta, and a reason that names the LEFT JOIN.
+
 ## Closed-PR triage 2026-12-16
 
 Remainders of PRs closed unmerged (branches kept). SQLite items were reproduced on master c8df11a9; the others say what was not rerun.
