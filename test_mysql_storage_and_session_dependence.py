@@ -1102,6 +1102,49 @@ def test_a_group_concat_cut_at_write_is_refused_with_the_remedy_and_the_remedy_w
 
 
 @pytest.mark.parametrize("target", MYSQL)
+def test_a_trigger_that_fails_gives_the_writers_settings_back(make_env, target: Target) -> None:
+    """A statement that fails inside a trigger (here a division by zero, an error in a strict statement) leaves the
+    writer's settings as they were: the handler of the trigger runs before the error reaches the writer."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)"])
+    env.views = [ViewDef("v_fail", "SELECT id, 1 / v AS q FROM t")]
+    env.register(env.views[0])
+    writer = env.connect()
+    writer.cursor().execute("SET SESSION div_precision_increment = 1")
+    with pytest.raises(Exception) as failed:
+        env.execute("INSERT INTO t VALUES (1, 0)", conn=writer)
+    env.rollback(conn=writer)
+    assert failed.value.args[0] in (1365, 1048), failed.value
+    assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=writer) == ((1,),)
+    env.execute("INSERT INTO t VALUES (2, 3)", conn=writer)
+    env.commit(conn=writer)
+    env.check("after the failed statement")
+
+
+@pytest.mark.xfail(strict=True, reason="the server runs no handler for a lock wait timeout inside a trigger (TODO.md)")
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_lock_wait_timeout_in_a_trigger_gives_the_writers_settings_back(make_env, target: Target) -> None:
+    """Known gap: error 1205 (and a deadlock) inside the trigger is not offered to its handlers, so the writer keeps
+    the registered settings in its session after the failed statement (the view itself is right: the statement
+    is undone). Same for the UTC time zone pin of TIMESTAMP views."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)"])
+    env.execute("INSERT INTO t VALUES (1, 1, 5)")
+    env.commit()
+    env.views = [ViewDef("v_lock", "SELECT g, SUM(v / 7) AS m, COUNT(*) AS n FROM t GROUP BY g")]
+    env.register(env.views[0])
+    holder = env.connect()
+    holder.cursor().execute("UPDATE t SET v = v + 1 WHERE id = 1")  # holds the group's row in the store
+    waiter = env.connect()
+    waiter.cursor().execute("SET SESSION div_precision_increment = 1")
+    waiter.cursor().execute("SET SESSION innodb_lock_wait_timeout = 1")
+    with pytest.raises(Exception) as failed:
+        env.execute("INSERT INTO t VALUES (30, 1, 3)", conn=waiter)
+    holder.rollback()
+    env.rollback(conn=waiter)
+    assert failed.value.args[0] == 1205, failed.value
+    assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=waiter) == ((1,),)
+
+
+@pytest.mark.parametrize("target", MYSQL)
 def test_a_cut_concatenation_under_a_non_strict_sql_mode_is_maintained_not_refused(make_env, target: Target) -> None:
     """Registered under ``sql_mode = ''`` the triggers cut the text with a warning (error 1260 only in a strict
     statement), as a read of the view in that mode does: the writers' statements go through and the stored text is
