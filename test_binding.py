@@ -2048,13 +2048,6 @@ class KnownModelDefects(unittest.TestCase):
     The USING/NATURAL and CTE-shadowing defects, fixed by M3, are regression
     tests in test_engine_dependencies.py."""
 
-    def test_sqlite_group_key_loses_the_live_views_affinity(self) -> None:
-        mv, live = _mv_vs_live(
-            HARNESSES[0], ("b",),
-            ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],
-            "SELECT a_id, COUNT(*) AS n FROM b GROUP BY a_id", [], probe="SELECT * FROM {v} WHERE a_id = '5'")
-        self.assertEqual((mv[1], live[1]), ([], [(5, 1)]))
-
     def test_unaliased_expression_columns_are_renamed(self) -> None:
         mv, live = _mv_vs_live(
             HARNESSES[0], ("b",), ["CREATE TABLE b (id INT PRIMARY KEY, a_id INT)", "INSERT INTO b VALUES (1, 5)"],

@@ -588,7 +588,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             # name they do not have ("no such column: col_1").
             for i, sql in enumerate((
                 "SELECT a, a + 1 FROM ibc ORDER BY a, 2 LIMIT 5",
-                "SELECT a, (SELECT MAX(a) FROM ibc) FROM ibc UNION ALL SELECT a, a FROM ibc",
+                "SELECT a, +(SELECT MAX(a) FROM ibc) FROM ibc UNION ALL SELECT a, +a FROM ibc",
             )):
                 mgr.register_view(f"CREATE VIEW ibx{i} AS {sql};", incremental_backfill=True, batch_size=2)
                 self.assertEqual(

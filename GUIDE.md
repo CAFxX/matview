@@ -1602,12 +1602,36 @@ Requirements and behaviour:
   within noise, at 2000 bytes). Such tables are named in the `diff`
   performance notes (`sqlite_table_shape`); opt out with
   `--no-sqlite-without-rowid` (every table then keeps its rowid).
+- **Column affinity and collation.** A comparison converts its operands by the
+  affinity of the *columns* in it and a collation decides which values are equal,
+  so `WHERE g = 5` selects other rows on a `TEXT` column than on a column without
+  affinity. Every column of the materialized view has the affinity and the
+  collation SQLite reports for the same column of the original view (registration
+  binds the view and checks the installed reader view against it; a difference
+  fails the registration): a column of the view that is a base column, a `CAST` or
+  a compound of them is stored in a column declared with its affinity (`INT`,
+  `TEXT`, `REAL`, `NUMERIC`, `BLOB`) and collation, which converts nothing because
+  the live view returns what that affinity makes of it already; a column of no
+  affinity (an aggregate, an expression) is stored as before and the reader view
+  reads it as `+column`, which keeps the value and drops the affinity (a table
+  column always has one; only such columns lose index use through the reader).
+  Two shapes cannot be stored under their affinity and are refused, with a
+  remedy, at registration and by `generate`: a compound `SELECT` whose arms
+  disagree on the affinity of a column (the live view then answers a filter arm
+  by arm, by each arm's own column; `CAST` the column in the arm that differs),
+  and a `REAL` or `NUMERIC` column that is not a column of a base table, such as
+  `CAST(x AS REAL)` (a table column of that affinity converts what is written:
+  `-0.0` becomes `0.0`, an integral REAL becomes an integer under `NUMERIC`;
+  `CAST` to `INTEGER` or `TEXT`, or `+CAST(...)`, are stored exactly).
 - **STRICT backing tables (opt-in).** `--sqlite-strict-backing` declares a table
   STRICT only when every column's value type is fixed by the plan: no-affinity
   `BLOB` columns become `ANY` (same semantics), maintained counters and `COUNT`
-  outputs `INTEGER`, `__mv_pk` `TEXT`. STRICT raises on a wrong-typed value and an
+  outputs `INTEGER`, `__mv_pk` `TEXT`, and an output column with an `INTEGER`,
+  `TEXT` or `REAL` affinity that way too when every table the view reads is STRICT
+  (such a column holds nothing but that type). STRICT raises on a wrong-typed value and an
   error in a maintenance trigger aborts the user's statement, so a table with a
-  column copied from a base table (whose plain column may hold any storage class)
+  column copied from a base table that is not STRICT (whose plain column may hold
+  any storage class)
   or with a `SUM`/`AVG`/`VAR` accumulator (a REAL or INTEGER source column may
   hold TEXT, which the aggregate folds in) stays non-STRICT, and the `diff`
   notes say so. Tested with ill-typed source data. The
