@@ -110,6 +110,73 @@ def test_non_transactional_base_table_is_refused_and_its_remedy_is_exact(make_en
     env.check("delete")
 
 
+# ---------------------------------------------------------------------------
+# Tables as the catalog describes them: VECTOR columns
+# ---------------------------------------------------------------------------
+
+
+def _vector_table(env: Env) -> None:
+    try:
+        env.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, vec VECTOR(3))")
+    except Exception as exc:  # the type exists from MySQL 9.0 only
+        env.rollback()
+        pytest.skip(f"VECTOR is not available on this server: {exc}")
+    env.commit()
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    "SELECT id, k FROM t",
+    "SELECT k, COUNT(*) AS n FROM t GROUP BY k",
+])
+def test_a_vector_column_is_described_by_the_catalog(make_env, target: Target, select: str) -> None:
+    """SQLAlchemy cannot reflect a table with a ``VECTOR(n)`` column (a raw ``TypeError``); a view that
+    reads it or not registers and equals the live view."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[])
+    _vector_table(env)
+    env.execute("INSERT INTO t VALUES (1, 1, STRING_TO_VECTOR('[1,2,3]')), (2, 1, STRING_TO_VECTOR('[4,5,6]'))")
+    env.commit()
+    vd = ViewDef("v_vec", select)
+    env.views = [vd]
+    env.register(vd)
+    env.check("registered")
+    assert env.manager.check_schema_drift() == {"v_vec": "ok"}
+    env.execute("INSERT INTO t VALUES (3, 2, STRING_TO_VECTOR('[7,8,9]'))")
+    env.commit()
+    env.check("insert")
+    env.execute("UPDATE t SET vec = STRING_TO_VECTOR('[0,0,1]'), k = 2 WHERE id = 1")
+    env.rollback()
+    env.check("rolled back update")
+    env.execute("UPDATE t SET vec = STRING_TO_VECTOR('[0,0,1]'), k = 2 WHERE id = 1")
+    env.commit()
+    env.check("update")
+    env.execute("DELETE FROM t WHERE id = 2")
+    env.commit()
+    env.check("delete")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_view_that_reads_a_vector_column_stores_its_exact_bytes(make_env, target: Target) -> None:
+    """The client cannot decode a VECTOR value as text, so the comparison goes through HEX()."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[])
+    _vector_table(env)
+    env.execute("INSERT INTO t VALUES (1, 1, STRING_TO_VECTOR('[1,2,3]'))")
+    env.commit()
+    env.register(ViewDef("v_vec_raw", "SELECT id, vec FROM t"))
+
+    def same(label: str) -> None:
+        stored = _rows(env, "SELECT id, HEX(vec) FROM v_vec_raw ORDER BY id")
+        live = _rows(env, "SELECT id, HEX(vec) FROM t ORDER BY id")
+        assert stored == live, (label, stored, live)
+
+    same("registered")
+    for stmt in ("INSERT INTO t VALUES (2, 1, STRING_TO_VECTOR('[4,5,6]'))",
+                 "UPDATE t SET vec = STRING_TO_VECTOR('[0,0,1]') WHERE id = 1", "DELETE FROM t WHERE id = 2"):
+        env.execute(stmt)
+        env.commit()
+        same(stmt)
+
+
 @pytest.mark.parametrize("target", MYSQL)
 def test_only_the_tables_a_view_reads_decide(make_env, target: Target) -> None:
     """A MyISAM table the view does not read is irrelevant; one read through a nested view, a join or a
