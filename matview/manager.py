@@ -61,6 +61,7 @@ from .engines import (
     with_probed_sqlite_statistics,
 )
 from .logical_ir import (
+    MYSQL_PINNED_SESSION_SETTINGS,
     ColumnDef,
     MaterializedViewPlan,
     TableSchema,
@@ -2283,6 +2284,16 @@ class MaterializedViewManager:
             code = exc.args[0]
         return code == 1020
 
+    def _is_group_concat_cut_error(self, exc: BaseException) -> bool:
+        """MySQL/MariaDB 1260: a GROUP_CONCAT result longer than ``group_concat_max_len`` stops a DML statement
+        in strict mode, where the live view's plain SELECT returns the cut text."""
+        if self.dialect != Dialect.MYSQL:
+            return False
+        code = getattr(exc, "errno", None)
+        if code is None and getattr(exc, "args", None):
+            code = exc.args[0]
+        return code == 1260
+
     def _is_concurrent_group_insert_error(self, exc: BaseException) -> bool:
         """PostgreSQL MERGE has no upsert semantics: when a writer's trigger
         concurrently creates the backing row of a group the chunk is about to
@@ -3559,6 +3570,15 @@ class MaterializedViewManager:
                             except Exception:
                                 pass
                         self._commit()
+                if self._is_group_concat_cut_error(exc):
+                    raise UnsupportedMaterializedViewError(
+                        f"View {plan.view_name!r}: a GROUP_CONCAT result is longer than the registering session's "
+                        f"group_concat_max_len, which the engine reports as error 1260 to the statements that "
+                        f"maintain the view (a plain SELECT would return the cut text, which a stored result "
+                        f"cannot reproduce). Nothing was registered. Remedy: raise it in the registering session "
+                        f"(SET SESSION group_concat_max_len = <the longest result>) and register the view again: "
+                        f"that value is pinned in the maintenance triggers."
+                    ) from exc
                 raise
         return plan
 
@@ -6447,6 +6467,14 @@ def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialec
             return target.sql(dialect=sg)
     raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
 
+def _pinned_session_settings(bound: binding.BoundView) -> Tuple[Tuple[str, int], ...]:
+    """The MYSQL_PINNED_SESSION_SETTINGS as the registering session had them when the view was bound."""
+    if bound.engine not in ("mysql", "mariadb"):
+        return ()
+    values = dict(bound.settings)
+    return tuple((name, int(values[name])) for name in MYSQL_PINNED_SESSION_SETTINGS)
+
+
 def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) -> None:
     """Refuse a MySQL/MariaDB view that reads a table outside the writer's transaction or calls a stored
     function that is not deterministic, as the engine reports them (``information_schema``).
@@ -6528,6 +6556,7 @@ def _with_bound_view(
         engine_tables=tuple(sorted((s, n, relations.get((s, n), "table")) for s, n in bound.base_tables)),
         engine_read_columns=None if read is None else tuple(sorted(read)),
         code_search_path=bound.code_search_path,
+        session_pins=_pinned_session_settings(bound),
     )
     if engine == EngineSubdialect.SQLITE:
         return spec  # typed by the Python model (TODO.md, M2 remainder)
@@ -6757,6 +6786,7 @@ def generate_materialized_view(
             engine_read_columns=view_sql_or_spec.engine_read_columns,
             dependency_mismatch=view_sql_or_spec.dependency_mismatch,
             code_search_path=view_sql_or_spec.code_search_path,
+            session_pins=view_sql_or_spec.session_pins,
         )
 
     live = bind_session is not None and (eff_dialect == Dialect.SQLITE) == (

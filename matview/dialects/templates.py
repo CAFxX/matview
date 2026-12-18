@@ -407,20 +407,39 @@ FOR EACH ROW
 BEGIN
     IF NOT (COALESCE(@__matview_skip_triggers, 0) <> 0
             AND IS_USED_LOCK(CONCAT('__matview_bypass:', CONNECTION_ID())) <=> CONNECTION_ID()) THEN
-{% if pin_zone %}
+{% if pins %}
     BEGIN
-        -- A TIMESTAMP copied through a zone with a DST fold would change instant: maintain in UTC.
-        DECLARE __mv_zone VARCHAR(64) DEFAULT @@SESSION.time_zone;
+        -- Session settings the statements below depend on are pinned for their duration and restored,
+        -- also when one of them fails.
+{% for pin in pins %}
+        DECLARE __mv_pin_{{ loop.index }} {{ pin.decl_type }} DEFAULT @@SESSION.{{ pin.name }};
+{% endfor %}
+{% if group_concat_cut_message %}
+        -- A cut GROUP_CONCAT is an error in a strict DML statement (a plain SELECT cuts silently).
+        DECLARE EXIT HANDLER FOR 1260
+        BEGIN
+{% for pin in pins %}
+            SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }};
+{% endfor %}
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{{ group_concat_cut_message }}';
+        END;
+{% endif %}
         DECLARE EXIT HANDLER FOR SQLEXCEPTION
         BEGIN
-            SET SESSION time_zone = __mv_zone;
+{% for pin in pins %}
+            SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }};
+{% endfor %}
             RESIGNAL;
         END;
-        SET SESSION time_zone = '+00:00';
+{% for pin in pins %}
+        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = {{ pin.value }}; END IF;
+{% endfor %}
         BEGIN
     {{ body }}
         END;
-        SET SESSION time_zone = __mv_zone;
+{% for pin in pins %}
+        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }}; END IF;
+{% endfor %}
     END;
 {% else %}
     {{ body }}

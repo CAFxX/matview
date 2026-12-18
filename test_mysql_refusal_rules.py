@@ -11,7 +11,7 @@ import unittest
 import warnings
 from typing import Optional
 
-from matview import MaterializedViewManager, generate_materialized_view, parse_table_schema
+from matview import MaterializedViewManager, generate_materialized_view, parse_table_schema, parse_view_definition
 from matview.binding import BoundView, FunctionRef, RelationRef
 from matview.engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
@@ -349,6 +349,62 @@ class SchemaSignature(unittest.TestCase):
         self.assertEqual(self._signature(with_collation("UTF8MB4_BIN")), signatures["UTF8MB4_BIN"])
 
 
+class PinnedSessionSettings(unittest.TestCase):
+    """The row triggers of a registered view run with the registering session's div_precision_increment and
+    group_concat_max_len and give the writer's back (native effect: test_mysql_storage_and_session_dependence)."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL);"
+    _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
+
+    def _triggers(self, select: str, pins=_PINS) -> dict:
+        spec = dataclasses.replace(
+            parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL), session_pins=pins
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                self._SCHEMA, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+            )
+        return {" ".join(ddl.split()[2:3]): ddl for ddl in plan.trigger_ddls}
+
+    def test_each_after_trigger_sets_the_registered_values_and_restores_the_writers(self) -> None:
+        triggers = self._triggers("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g")
+        self.assertEqual(len(triggers), 3)
+        for name, ddl in triggers.items():
+            with self.subTest(trigger=name):
+                self.assertIn("DECLARE __mv_pin_1 INT DEFAULT @@SESSION.div_precision_increment;", ddl)
+                self.assertIn("DECLARE __mv_pin_2 BIGINT UNSIGNED DEFAULT @@SESSION.group_concat_max_len;", ddl)
+                for variable, index, value in (("div_precision_increment", 1, 2), ("group_concat_max_len", 2, 300)):
+                    self.assertIn(
+                        f"IF NOT (__mv_pin_{index} <=> {value}) THEN SET SESSION {variable} = {value}; END IF;", ddl
+                    )
+                    # restored after the statements and by the handler of a failing statement
+                    self.assertEqual(ddl.count(f"SET SESSION {variable} = __mv_pin_{index};"), 3)
+                self.assertIn("DECLARE EXIT HANDLER FOR 1260", ddl)
+                self.assertIn("re-register the view with a larger one", ddl)
+                self.assertLess(ddl.index("IF NOT (__mv_pin_1"), ddl.rindex("IF NOT (__mv_pin_1"), "set, then restored")
+
+    def test_a_time_zone_pin_comes_with_the_session_pins(self) -> None:
+        for name, ddl in self._triggers("SELECT id, ts FROM t").items():
+            with self.subTest(trigger=name):
+                self.assertIn("DECLARE __mv_pin_1 VARCHAR(64) DEFAULT @@SESSION.time_zone;", ddl)
+                self.assertIn("SET SESSION time_zone = '+00:00';", ddl)
+                self.assertIn("DECLARE __mv_pin_2 INT DEFAULT @@SESSION.div_precision_increment;", ddl)
+
+    def test_nothing_is_pinned_without_a_registering_session(self) -> None:
+        for name, ddl in self._triggers("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g", pins=()).items():
+            with self.subTest(trigger=name):
+                self.assertNotIn("__mv_pin", ddl)
+                self.assertNotIn("1260", ddl)
+
+    def test_a_rewritten_view_keeps_the_pins(self) -> None:
+        # ``SELECT *`` is expanded, a derived table unwrapped: each rebuilds the view definition.
+        for select in ("SELECT * FROM t", "SELECT g, SUM(v / 3) AS s FROM (SELECT * FROM t) d GROUP BY g"):
+            for name, ddl in self._triggers(select).items():
+                with self.subTest(select=select, trigger=name):
+                    self.assertIn("SET SESSION div_precision_increment = 2;", ddl)
+
+
 class CatalogDescribedTables(unittest.TestCase):
     def test_star_leaves_out_invisible_columns_and_names_still_reach_them(self) -> None:
         table = parse_table_schema("CREATE TABLE t (id INT PRIMARY KEY, k INT, secret INT);", dialect=Dialect.MYSQL)["t"]
@@ -366,3 +422,11 @@ class CatalogDescribedTables(unittest.TestCase):
                     schemas, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
                 )
                 self.assertEqual(list(plan.user_columns), expected)
+
+    def test_a_cut_group_concat_is_told_from_other_errors(self) -> None:
+        manager = MaterializedViewManager.__new__(MaterializedViewManager)
+        manager.dialect = Dialect.MYSQL
+        self.assertTrue(manager._is_group_concat_cut_error(Exception(1260, "Row 3 was cut by GROUP_CONCAT()")))
+        self.assertFalse(manager._is_group_concat_cut_error(Exception(1406, "Data too long")))
+        manager.dialect = Dialect.POSTGRES
+        self.assertFalse(manager._is_group_concat_cut_error(Exception(1260, "")))

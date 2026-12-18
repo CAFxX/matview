@@ -21,6 +21,25 @@ from .engines import (
 )
 
 
+# MySQL/MariaDB session settings that decide what an expression of the maintained view computes (the scale of
+# ``/`` and ``AVG``, the length at which ``GROUP_CONCAT`` cuts) although the trigger runs in the writer's session:
+# each maps to the type of the trigger variable that saves the writer's value. The maintenance triggers run
+# with the registering session's value, which the stored column types were derived under.
+MYSQL_PINNED_SESSION_SETTINGS: Mapping[str, str] = {
+    "div_precision_increment": "INT",
+    "group_concat_max_len": "BIGINT UNSIGNED",
+}
+
+
+@dataclass(frozen=True)
+class SessionPin:
+    """A session variable a MySQL/MariaDB maintenance trigger sets for its statements (and restores)."""
+
+    name: str
+    value: str  # a SQL literal
+    decl_type: str  # type of the trigger variable that saves the writer's value
+
+
 @dataclass(frozen=True)
 class ColumnDef:
     name: str
@@ -353,6 +372,9 @@ class ViewSpec:
     # matview.binding, if any (raised after planner checks so stable/volatile
     # and whole-row refusals keep their established priority).
     bound_guc_output_error: Optional[str] = None
+    # MySQL/MariaDB: (name, value) of the MYSQL_PINNED_SESSION_SETTINGS in the registering session, set at
+    # registration on a live connection; empty offline, where nothing is known of the writer or the registrar.
+    session_pins: Tuple[Tuple[str, int], ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -361,7 +383,7 @@ class ViewSpec:
             "native_aggregates", "native_scalar_types", "native_result_types",
             "unclassified_functions", "sqlite_builtin_functions", "catalog_set_returning", "nondeterministic_calls",
             "application_functions", "engine_tables",
-            "engine_read_columns", "code_search_path",
+            "engine_read_columns", "code_search_path", "session_pins",
         ):
             object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 

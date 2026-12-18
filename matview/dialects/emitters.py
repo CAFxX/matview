@@ -20,7 +20,12 @@ from ..engines import (
     MaintenanceStrategy,
     _sqlglot_dialect,
 )
-from ..logical_ir import IncrementalBackfillSpec, MaterializedViewPlan, TableSchema
+from ..logical_ir import (
+    IncrementalBackfillSpec,
+    MaterializedViewPlan,
+    SessionPin,
+    TableSchema,
+)
 from ..nondeterminism import is_timestamp
 from ..sql_frontend import (
     _ast_table_expr,
@@ -1211,7 +1216,11 @@ class DialectEmitMixin(MixinHost):
             return guard_triggers + [trig_ins, trig_del, trig_upd], t_names, []
 
         elif self.dialect == Dialect.MYSQL:
-            pin_zone = self._mysql_utc_maintenance()
+            # A TIMESTAMP copied through a zone with a DST fold would change instant: maintain in UTC.
+            zone_pins = [SessionPin("time_zone", "'+00:00'", "VARCHAR(64)")] if self._mysql_utc_maintenance() else []
+            session_pins = self._mysql_trigger_session_pins()
+            row_pins = zone_pins + session_pins
+            cut_message = self._mysql_group_concat_cut_message()
             ins_block = "\n        ".join(ins_stmts)
             del_block = "\n        ".join(del_stmts)
             minus_block = "\n        ".join(upd_old_stmts)
@@ -1399,21 +1408,21 @@ class DialectEmitMixin(MixinHost):
                 )
 
             trig_ins = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone,
+                "mysql_row_trigger", pins=row_pins, group_concat_cut_message=cut_message,
                 trg_name=t_ai_name,
                 event="INSERT",
                 q_base_t=q_base_t,
                 body=_guarded_body(ins_section),
             )
             trig_del = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone,
+                "mysql_row_trigger", pins=row_pins, group_concat_cut_message=cut_message,
                 trg_name=t_ad_name,
                 event="DELETE",
                 q_base_t=q_base_t,
                 body=_guarded_body(del_section),
             )
             trig_upd = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone,
+                "mysql_row_trigger", pins=row_pins, group_concat_cut_message=cut_message,
                 trg_name=t_au_name,
                 event="UPDATE",
                 q_base_t=q_base_t,
@@ -1427,7 +1436,7 @@ class DialectEmitMixin(MixinHost):
             if not mysql_prelock:
                 assert bu_count_stmt is not None
                 trig_bu = render_procedural_sql(
-                    "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
+                    "mysql_row_trigger", pins=zone_pins, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
                     q_base_t=q_base_t, body=bu_count_stmt,
                 )
                 return [trig_bu, trig_ins, trig_del, trig_upd], [t_bu_name, *t_names], []
@@ -1455,15 +1464,15 @@ class DialectEmitMixin(MixinHost):
             t_bi_name = self._bounded_ident(f"{p}trg_", stem, "_bi")
             t_bd_name = self._bounded_ident(f"{p}trg_", stem, "_bd")
             trig_bi = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bi_name, timing="BEFORE", event="INSERT",
+                "mysql_row_trigger", pins=zone_pins, trg_name=t_bi_name, timing="BEFORE", event="INSERT",
                 q_base_t=q_base_t, body=g_new,
             )
             trig_bd = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bd_name, timing="BEFORE", event="DELETE",
+                "mysql_row_trigger", pins=zone_pins, trg_name=t_bd_name, timing="BEFORE", event="DELETE",
                 q_base_t=q_base_t, body=g_old,
             )
             trig_bu = render_procedural_sql(
-                "mysql_row_trigger", pin_zone=pin_zone, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
+                "mysql_row_trigger", pins=zone_pins, trg_name=t_bu_name, timing="BEFORE", event="UPDATE",
                 q_base_t=q_base_t, body=bu_full_body,
             )
             return (
