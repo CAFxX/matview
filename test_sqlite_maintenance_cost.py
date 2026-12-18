@@ -543,6 +543,38 @@ class SelfJoinGroupScopeTests(SqliteCostTestCase):
                     ],
                 )
 
+    def test_a_non_strict_integer_key_keeps_the_unscoped_refresh(self) -> None:
+        # A non-STRICT INTEGER column keeps the real INT64_MIN as a REAL (it has no
+        # lossless integer form there), so it can hold both that real and the equal
+        # integer: one group, two spellings (found by review: live shows the real,
+        # a scoped recompute the integer). Only a STRICT INTEGER column excludes it.
+        low = "-9223372036854775808"
+        cases = {
+            "int64_min_real_and_integer": (low, low, f"{low}.0"),
+            "int64_min_real_first": (f"{low}.0", low, low),
+            "signed_zero": ("0", "0.0", "-0.0"),
+            "two_pow_63_boundary": ("9223372036854775807", "9223372036854775808.0", "9223372036854775807"),
+        }
+        for name, values in cases.items():
+            with self.subTest(case=name):
+                conn = new_db("CREATE TABLE u(id INTEGER PRIMARY KEY, h TEXT, k INTEGER);")
+                for row_id, h, value in zip((1, 2, 6), "bab", values):
+                    conn.execute(f"INSERT INTO u VALUES ({row_id}, '{h}', {value})")
+                conn.commit()
+                select_sql = "SELECT b.k AS k, COUNT(*) AS n FROM u a JOIN u b ON b.h = a.h GROUP BY b.k"
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+                self.run_differential(
+                    conn,
+                    "mv",
+                    select_sql,
+                    [
+                        "UPDATE u SET k = 2 WHERE id = 1",
+                        "UPDATE u SET h = 'b' WHERE id = 2",
+                        "UPDATE u SET h = 'c' WHERE id = 6",
+                        "DELETE FROM u WHERE id = 1",
+                    ],
+                )
+
     def test_a_write_touches_only_the_groups_of_the_changed_row(self) -> None:
         # Baseline before the fix, with the recommended index on u(p): every
         # write deleted and re-inserted the whole store (2,001 / 20,001 changes
