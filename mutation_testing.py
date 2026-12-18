@@ -4351,6 +4351,13 @@ MUTANTS = (
         replacement='            pass\n',
         target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
     ),
+    Mutant(
+        name="distinct-collated-select-item-taken-for-the-group-key",
+        source_path="matview/planner.py",
+        original='    while isinstance(a, sqlglot_exp.Paren):\n        a = a.this\n    while isinstance(b, sqlglot_exp.Paren):\n        b = b.this\n',
+        replacement='    while isinstance(a, (sqlglot_exp.Paren, sqlglot_exp.Collate)):\n        a = a.this\n    while isinstance(b, (sqlglot_exp.Paren, sqlglot_exp.Collate)):\n        b = b.this\n',
+        target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_a_collated_select_item_is_not_the_group_key",
+    ),
 )
 
 

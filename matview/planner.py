@@ -307,9 +307,15 @@ def _unwrap_group_expr(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
 
 
 def _same_group_expr(a: sqlglot_exp.Expr, b: sqlglot_exp.Expr) -> bool:
-    """Whether two expressions are one GROUP BY expression; columns match by name,
-    and by qualifier too when both have one."""
-    a, b = _unwrap_group_expr(a), _unwrap_group_expr(b)
+    """Whether a select item IS a GROUP BY expression, as a DISTINCT over the
+    grouped rows sees it: columns match by name (and by qualifier when both have
+    one), parentheses do not matter, a collation does. ``s COLLATE NOCASE`` is
+    not the key ``s``: DISTINCT compares it under NOCASE while the groups differ
+    by case, so it can merge rows of different groups."""
+    while isinstance(a, sqlglot_exp.Paren):
+        a = a.this
+    while isinstance(b, sqlglot_exp.Paren):
+        b = b.this
     if isinstance(a, sqlglot_exp.Column) and isinstance(b, sqlglot_exp.Column):
         return a.name.lower() == b.name.lower() and (not a.table or not b.table or a.table.lower() == b.table.lower())
     return a == b
