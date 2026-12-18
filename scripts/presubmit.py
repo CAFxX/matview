@@ -363,6 +363,14 @@ def extract_required_jobs(workflow: Mapping[str, Any]) -> Tuple[List[str], List[
             raise PlanError(f"required job {jid!r} is not in CI success needs")
         if jid not in jobs:
             raise PlanError(f"required job {jid!r} does not exist")
+    # The converse: the aggregator ignores a job it needs but never requires, and a
+    # job outside `needs` is not gated at all. Both would pass CI with the job red.
+    for jid in needs:
+        if jid not in docs_req and jid not in full_req:
+            raise PlanError(f"job {jid!r} is in CI success needs but required on no path")
+    for jid in jobs:
+        if jid != agg[0] and jid not in needs:
+            raise PlanError(f"job {jid!r} is not in CI success needs: its failure would not block a merge")
     # A job gated by the classifier belongs to exactly its path. A job with no
     # `if` runs on every PR, so it must be required on both paths (it can break a
     # docs-only change too); required on one path only, its other-path result
