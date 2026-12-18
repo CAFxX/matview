@@ -4358,6 +4358,13 @@ MUTANTS = (
         replacement='    while isinstance(a, (sqlglot_exp.Paren, sqlglot_exp.Collate)):\n        a = a.this\n    while isinstance(b, (sqlglot_exp.Paren, sqlglot_exp.Collate)):\n        b = b.this\n',
         target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_a_collated_select_item_is_not_the_group_key",
     ),
+    Mutant(
+        name="group-expression-match-reads-the-qualifier-as-part-of-the-expression",
+        source_path="matview/planner.py",
+        original="    return bare_a == bare_b\n",
+        replacement="    return False\n",
+        target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
+    ),
 )
 
 

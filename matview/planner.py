@@ -306,6 +306,24 @@ def _unwrap_group_expr(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
     return node
 
 
+def _same_expr_modulo_qualifiers(a: sqlglot_exp.Expr, b: sqlglot_exp.Expr) -> bool:
+    """Whether ``a`` and ``b`` are the same expression, a column qualifier counting
+    only when both spellings of that column have one (``ik.s + ik.s`` is the group
+    expression ``s + s``: an unqualified column of a valid view is unambiguous)."""
+    if a == b:
+        return True
+    ca, cb = list(a.find_all(sqlglot_exp.Column)), list(b.find_all(sqlglot_exp.Column))
+    if len(ca) != len(cb) or not ca:
+        return False
+    if any(x.table and y.table and x.table.lower() != y.table.lower() for x, y in zip(ca, cb)):
+        return False
+    bare_a, bare_b = a.copy(), b.copy()
+    for tree in (bare_a, bare_b):
+        for col in tree.find_all(sqlglot_exp.Column):
+            col.set("table", None)
+    return bare_a == bare_b
+
+
 def _same_group_expr(a: sqlglot_exp.Expr, b: sqlglot_exp.Expr) -> bool:
     """Whether a select item IS a GROUP BY expression, as a DISTINCT over the
     grouped rows sees it: columns match by name (and by qualifier when both have
@@ -3381,7 +3399,7 @@ class PlannerMixin(MixinHost):
                     for n in chain
                 ):
                     continue  # inside an aggregate call
-                if any(n == g for n in chain for g in group_asts):
+                if any(_same_expr_modulo_qualifiers(n, g) for n in chain for g in group_asts):
                     continue  # inside a GROUP BY expression
                 if not any(
                     n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols
