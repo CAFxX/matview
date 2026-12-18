@@ -815,10 +815,11 @@ class Tier2Mixin(MixinHost):
             join_quals, unqual_col_to_join, schemas_by_idx
         ):
             return None
-        # Positive allow-list, from the catalog: the key is one bare column of
-        # INTEGER or TEXT affinity under the BINARY collation. Such a column holds
-        # no two values that are equal yet distinguishable (integer 2 and real
-        # 2.0, '1' and 1, -0.0 and 0.0 or a NOCASE spelling), so the group shows
+        # Positive allow-list, from the catalog: the key is one bare column under
+        # the BINARY collation that is TEXT affinity or INTEGER in a STRICT table.
+        # Such a column holds no two values that are equal yet distinguishable
+        # (integer 2 and real 2.0, '1' and 1, -0.0 and 0.0, a NOCASE spelling; a
+        # non-STRICT INTEGER column keeps the real -2^63 beside the integer), so the group shows
         # the same value whichever rows the recompute meets first; any other key
         # keeps the unscoped refresh, which is the live view's own evaluation.
         # The OLD key set has one arm per subset of occurrences, so it is bounded
@@ -833,9 +834,10 @@ class Tier2Mixin(MixinHost):
         if resolved is None:
             return None
         key_col = resolved[1]
-        if _sqlite_type_affinity(key_col.data_type) not in ("INTEGER", "TEXT") or (
-            (key_col.collation or "BINARY").upper() != "BINARY"
-        ):
+        key_table = schemas_by_idx[resolved[0]]
+        affinity = _sqlite_type_affinity(key_col.data_type)
+        single_spelling = affinity == "TEXT" or (affinity == "INTEGER" and key_table is not None and key_table.strict)
+        if not single_spelling or (key_col.collation or "BINARY").upper() != "BINARY":
             return None
         subsets: List[Tuple[int, ...]] = [(idx,) for idx in non_owners]
         if record_prefix == "OLD":
