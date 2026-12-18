@@ -1448,6 +1448,33 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 self.assertEqual(has_pk, "m3_ti" in script)
                 self.assertEqual(x_type, "bigint" if "m3_u" in script else "integer")
 
+    def test_a_restored_table_has_the_same_column_evidence(self) -> None:
+        """A dump and restore renumbers the columns without the dropped ones
+        (attnum 1, 3, 4 becomes 1, 2, 3): the same table must not look
+        changed, so the evidence ranks the live columns instead of reading
+        attnum. The restored table is a fresh one with the same live columns."""
+        s = self.scenario(
+            [
+                "CREATE TABLE m3_t (id INT PRIMARY KEY, junk INT, k INT, v INT, w TEXT GENERATED ALWAYS AS (k::text) STORED)",
+                "ALTER TABLE m3_t DROP COLUMN junk",
+                "CREATE TABLE m3_u (id INT PRIMARY KEY, k INT, v INT, w TEXT GENERATED ALWAYS AS (k::text) STORED)",
+            ],
+            "SELECT id, v FROM m3_t",
+        )
+
+        def evidence(table: str) -> List[str]:
+            lines = binding.result_evidence(s.conn, "postgres", [("public", table)], ())
+            s.commit()
+            return [line.replace(table, "m3_x") for line in lines]
+
+        cur = s.conn.cursor()
+        cur.execute("SELECT attname, attnum FROM pg_attribute WHERE attrelid = 'm3_t'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum")
+        attnums = [n for _, n in cur.fetchall()]
+        cur.close()
+        s.commit()
+        self.assertNotEqual(attnums, list(range(1, len(attnums) + 1)), "the table has no gap: the scenario proves nothing")
+        self.assertEqual(evidence("m3_t"), evidence("m3_u"))
+
     def test_a_new_stored_generation_expression_is_drift(self) -> None:
         """ALTER COLUMN .. SET EXPRESSION (PostgreSQL 17+) recomputes a stored
         generated column in place. Another schema holds a table of the same
