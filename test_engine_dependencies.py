@@ -900,107 +900,29 @@ class PostgresDependencyTests(unittest.TestCase):
         s.write("UPDATE m3s.m3_a SET g = 2", "UPDATE public.m3_a SET g = 200")
 
 
-class PostgresDriftOfflineTests(unittest.TestCase):
-    """The parts of the PostgreSQL drift handling that need no server."""
+class PostgresScriptEvidenceOfflineTests(unittest.TestCase):
+    """Which views ``apply_schema_ddl`` marks, given the fingerprints of the relations they read."""
 
-    def test_tables_rewritten_in_place_are_the_tables_of_alter_column_type_using(self) -> None:
-        rewritten = manager_module._tables_rewritten_in_place
-        cases = {
-            "ALTER TABLE t ALTER COLUMN v TYPE int USING v * 10": {"t"},
-            "alter table public.T alter v set data type bigint using v::bigint": {"t"},
-            'ALTER TABLE ONLY "Mixed" ALTER COLUMN v TYPE text USING upper(v)': {"mixed"},
-            "ALTER TABLE t ADD COLUMN z int, ALTER COLUMN v TYPE int USING v + 1": {"t"},
-            "ALTER TABLE t ALTER COLUMN a TYPE int USING a, ALTER COLUMN b TYPE int": {"t"},
-            # sqlglot reads these as an opaque command: read from the tokens.
-            "ALTER TABLE t ALTER COLUMN c TYPE int USING c + 1, ALTER COLUMN c SET STATISTICS 100": {"t"},
-            "ALTER TABLE IF EXISTS ONLY s.Tt ALTER COLUMN c TYPE int USING c + 1, ENABLE TRIGGER ALL": {"tt"},
-            'ALTER TABLE "My T" ALTER c TYPE int USING c, OWNER TO bob': {"my t"},
-            "ALTER TABLE t ALTER COLUMN c TYPE int, OWNER TO bob": set(),
-            "ALTER TABLE t OWNER TO bob, ADD COLUMN d text DEFAULT 'using'": set(),
-            "ALTER TABLE t ALTER COLUMN v TYPE int": set(),
-            "ALTER TABLE t ALTER COLUMN v SET DEFAULT 5": set(),
-            "ALTER TABLE t ADD COLUMN z int": set(),
-            # DROP COLUMN (a dropped and re-added column of the same name and type changes no signature).
-            "ALTER TABLE t DROP COLUMN v": {"t"},
-            "ALTER TABLE t DROP v": {"t"},
-            "alter table if exists only s.T drop column if exists v cascade": {"t"},
-            "ALTER TABLE t ADD COLUMN z int, DROP COLUMN v": {"t"},
-            "ALTER TABLE t OWNER TO bob, DROP COLUMN v, ALTER c SET STATISTICS 3": {"t"},
-            'ALTER TABLE "comment" DROP COLUMN v': {"comment"},
-            "ALTER TABLE comment DROP COLUMN v, ENABLE TRIGGER ALL": {"comment"},
-            "ALTER TABLE t DROP CONSTRAINT tpk": set(),
-            "ALTER TABLE t DROP CONSTRAINT IF EXISTS tpk CASCADE, OWNER TO bob": set(),
-            "ALTER TABLE t ALTER COLUMN c DROP DEFAULT": set(),
-            "ALTER TABLE t ALTER COLUMN c DROP NOT NULL, ALTER c DROP EXPRESSION": set(),
-            "ALTER TABLE t ADD COLUMN d text DEFAULT 'DROP COLUMN v'": set(),
-            "DROP TABLE t": set(),
-            "CREATE TABLE u (a int)": set(),
-            "DO $$ BEGIN NULL; END $$": set(),
-            # A USING that belongs to something else than ALTER COLUMN .. TYPE: no rewrite.
-            "ALTER TABLE t ADD CONSTRAINT tpk PRIMARY KEY USING INDEX ti": set(),
-            "ALTER TABLE t ADD CONSTRAINT tu UNIQUE USING INDEX ui, ADD COLUMN d int": set(),
-            "ALTER TABLE t ADD CONSTRAINT tx EXCLUDE USING gist (c WITH &&)": set(),
-            "ALTER TABLE t ADD CONSTRAINT tx EXCLUDE USING gist (c WITH &&), OWNER TO bob": set(),
-            "ALTER TABLE t ADD COLUMN d text DEFAULT 'TYPE int USING x'": set(),
-            "ALTER TABLE t ALTER COLUMN c SET DEFAULT 'a' || 'USING', OWNER TO bob": set(),
-            'ALTER TABLE "using" OWNER TO bob': set(),
-            "ALTER TABLE t ALTER c SET DEFAULT (SELECT 1 FROM a JOIN b USING (k)), OWNER TO bob": set(),
-            "CREATE INDEX i ON t USING btree (c)": set(),
-            # ... next to one that does, in either order, whatever the type looks like.
-            "ALTER TABLE t ADD CONSTRAINT tpk PRIMARY KEY USING INDEX ti, ALTER c SET DATA TYPE bigint USING c::bigint": {"t"},
-            "ALTER TABLE t ALTER COLUMN c TYPE numeric(10, 2) USING c::numeric, ADD CONSTRAINT tpk PRIMARY KEY USING INDEX ti": {"t"},
-            'ALTER TABLE s."My T" ALTER COLUMN c TYPE text COLLATE "C" USING c::text, OWNER TO bob': {"my t"},
-            "ALTER TABLE t ALTER c TYPE int[] USING ARRAY[c, 1], OWNER TO bob": {"t"},
-            "select 'unterminated": {"*"},  # cannot be read at all
-        }
-        for ddl, expected in cases.items():
-            with self.subTest(ddl=ddl):
-                self.assertEqual(rewritten([ddl]), expected)
-        self.assertEqual(
-            rewritten(["ALTER TABLE a ALTER COLUMN x TYPE int USING x", "SELECT 1", "ALTER TABLE b ALTER y TYPE int USING y"]),
-            {"a", "b"},
-        )
-        # A table named like a keyword (sqlglot gives such names their own token types), alone or qualified,
-        # in a single action or next to others.
-        for name in ("comment", "name", "format", "filter", "type", "date", "text", "json", "range", "index", "file", "sequence",
-                     "table", "column", "using", "only", "key", "set", "user", "data"):
-            reserved = name in ("table", "column", "using", "only", "user")  # not valid unquoted
-            for quoted in (f'"{name}"', f's."{name}"') if reserved else (name, f'"{name}"', f's."{name}"', f"s.{name}"):
-                for script in (
-                    f"ALTER TABLE {quoted} ALTER COLUMN v TYPE int USING v * 10",
-                    f"ALTER TABLE {quoted} ALTER COLUMN v TYPE int USING v * 10, ALTER COLUMN k SET STATISTICS 5",
-                    f"ALTER TABLE IF EXISTS ONLY {quoted} ALTER COLUMN k SET STATISTICS 5, ALTER v TYPE int USING v + 1",
-                ):
-                    with self.subTest(script=script):
-                        self.assertEqual(rewritten([script]), {name})
-                with self.subTest(script=f"{quoted}, no rewrite"):
-                    self.assertEqual(rewritten([f"ALTER TABLE {quoted} ALTER COLUMN k SET STATISTICS 5, OWNER TO bob"]), set())
+    VIEWS = {"a": ["public.t"], "b": ["public.u", "public.t"], "c": ["public.v"], "d": []}
 
+    def marked(self, before: dict, after: dict) -> List[str]:
+        return manager_module._views_over_changed_relations(self.VIEWS, before, after)
 
-    def test_transaction_control_statements_are_found_by_their_first_keywords(self) -> None:
-        control = manager_module._transaction_control_statement
-        for stmt, expected in {
-            "BEGIN": "BEGIN",
-            "begin transaction isolation level serializable": "BEGIN",
-            "START TRANSACTION": "START",
-            "COMMIT": "COMMIT",
-            "end": "END",
-            "ABORT": "ABORT",
-            "ROLLBACK TO SAVEPOINT sp": "ROLLBACK",
-            "SAVEPOINT sp": "SAVEPOINT",
-            "RELEASE sp": "RELEASE",
-            "PREPARE TRANSACTION 'x'": "PREPARE TRANSACTION",
-            "PREPARE p AS SELECT 1": None,  # a prepared statement
-            "COPY t FROM STDIN": None,
-            "CREATE TABLE begin_t (commit_id int)": None,
-            "ALTER TABLE t ALTER COLUMN v TYPE int USING v": None,
-            "SELECT 'COMMIT'": None,
-            "DO $$ BEGIN NULL; END $$": None,
-            "select 'unterminated": None,
-        }.items():
-            with self.subTest(stmt=stmt):
-                self.assertEqual(control([stmt]), expected)
-        self.assertEqual(control(["SELECT 1", "CREATE TABLE a (b int)", "COMMIT", "ROLLBACK"]), "COMMIT")
+    def test_a_view_is_marked_when_a_relation_it_reads_changed(self) -> None:
+        same = {"public.t": "1", "public.u": "2", "public.v": "3"}
+        self.assertEqual(self.marked(same, dict(same)), [])
+        self.assertEqual(self.marked(same, {**same, "public.t": "x"}), ["a", "b"])
+        self.assertEqual(self.marked(same, {**same, "public.u": "x"}), ["b"])
+        self.assertEqual(self.marked(same, {**same, "public.v": "x", "public.u": "y"}), ["b", "c"])
+
+    def test_a_relation_that_vanished_or_appeared_is_a_change(self) -> None:
+        self.assertEqual(self.marked({"public.t": "1", "public.v": "3"}, {"public.v": "3"}), ["a", "b"])
+        self.assertEqual(self.marked({"public.t": None, "public.v": "3"}, {"public.t": "9", "public.v": "3"}), ["a", "b"])
+        self.assertEqual(self.marked({"public.t": None}, {"public.t": None}), [])
+
+    def test_relations_nobody_watches_mark_nothing(self) -> None:
+        self.assertEqual(self.marked({"public.w": "1"}, {"public.w": "2"}), [])
+        self.assertEqual(manager_module._views_over_changed_relations({}, {}, {}), [])
 
 
 class _EvidenceCursor:
@@ -1129,6 +1051,7 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
         "DROP TABLE IF EXISTS m3_t CASCADE",
         "DROP TABLE IF EXISTS m3_u CASCADE",
         "DROP TABLE IF EXISTS public.m3_gt CASCADE",
+        "DROP TABLE IF EXISTS m3_p CASCADE",
         'DROP TABLE IF EXISTS comment, type, "Mixed Name", m3s.m3_q CASCADE',
     ]
     TEARDOWN = [
@@ -1204,10 +1127,11 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
     def test_apply_schema_ddl_repopulates_views_of_a_table_rewritten_in_place(self) -> None:
         """ALTER COLUMN .. TYPE <same type> USING <expr> replaces the values,
         fires no trigger and leaves every column definition as it was: no
-        signature can tell (the catalogs show only a new relfilenode, which
-        TRUNCATE and VACUUM FULL also produce). The script says which tables
-        are rewritten, so ``apply_schema_ddl`` repopulates the views reading
-        them."""
+        signature can tell. The catalog can, while the script runs: the table
+        has a new relfilenode (as after TRUNCATE, whatever the spelling of the
+        script, a DO block or a function it calls), so ``apply_schema_ddl``
+        marks and repopulates the views reading it, also when the script
+        controls its own transaction."""
         setup = [
             "CREATE TABLE m3_t (id INT PRIMARY KEY, k INT, v INT, w TEXT)",
             "CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)",
@@ -1221,7 +1145,17 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
             "group key": ("SELECT v, COUNT(*) AS n FROM m3_t GROUP BY v", "ALTER TABLE ONLY m3_t ALTER COLUMN v TYPE int USING v / 5"),
             "with another action": ("SELECT id, v FROM m3_t", "ALTER TABLE m3_t ALTER COLUMN v SET STATISTICS 10, ALTER COLUMN v TYPE int USING v * 3"),
             "join": ("SELECT t.id, t.v, u.x FROM m3_t t JOIN m3_u u ON u.id = t.id", "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v + 7"),
-            # Rewrites no reading of the script's text can see: only the catalog says they happened.
+            "TRUNCATE": ("SELECT id, v FROM m3_t", "TRUNCATE m3_t"),
+            # Scripts that end, restart or nest the transaction we run them in.
+            "BEGIN/COMMIT": ("SELECT id, v FROM m3_t", "BEGIN; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; COMMIT"),
+            "START TRANSACTION/END": ("SELECT id, v FROM m3_t", "START TRANSACTION; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; END"),
+            "ROLLBACK first": ("SELECT id, v FROM m3_t", "ROLLBACK; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10"),
+            "COMMIT in the middle": (
+                "SELECT id, v FROM m3_t",
+                "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; COMMIT; ALTER TABLE m3_u ALTER COLUMN x SET STATISTICS 3",
+            ),
+            "SAVEPOINT released": ("SELECT id, v FROM m3_t", "SAVEPOINT sp; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; RELEASE sp"),
+            # Rewrites no reading of the script's text can see.
             "DO block": ("SELECT id, v FROM m3_t", "DO $$ BEGIN ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; END $$"),
             "DO block, column dropped and added": (
                 "SELECT id, w FROM m3_t",
@@ -1254,9 +1188,9 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 s.write(*writes)
 
     def test_apply_schema_ddl_finds_a_rewritten_table_whatever_it_is_called(self) -> None:
-        """A table called like a keyword, quoted, mixed-case or in another schema:
-        the name comes from the script's tokens and is matched to the views'
-        tables, in a single action and next to others."""
+        """A table called like a keyword, quoted, mixed-case or in another schema,
+        in a single action and next to others: the catalog does not care how
+        the script spells it."""
         for table, read_as in (("comment", "comment"), ("type", "type"), ('"Mixed Name"', '"Mixed Name"'), ("m3s.m3_q", "m3_q")):
             for ddl in (
                 f"ALTER TABLE {table} ALTER COLUMN v TYPE int USING v * 10",
@@ -1319,18 +1253,53 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 self.assertEqual(self.drift(s), "ok")
                 s.write("INSERT INTO m3_t VALUES (3, 3, 30)", "UPDATE m3_t SET v = v + 1", "DELETE FROM m3_t WHERE id = 1")
 
-    def test_apply_schema_ddl_leaves_views_alone_unless_a_table_they_read_is_rewritten(self) -> None:
+    def test_apply_schema_ddl_sees_the_rewrite_of_a_partition(self) -> None:
+        """ALTER of a partitioned table rewrites its partitions, not the parent's
+        own (empty) storage, and leaves the parent's columns as they were."""
+        for name, parent, child in (
+            ("partitioned", "m3_p (id INT, g INT, v INT, PRIMARY KEY (id, g)) PARTITION BY LIST (g)", "m3_p1 PARTITION OF m3_p FOR VALUES IN (1)"),
+        ):
+            with self.subTest(case=name):
+                s = self.scenario([f"CREATE TABLE {parent}", f"CREATE TABLE {child}", "INSERT INTO m3_p1 VALUES (1, 1, 10), (2, 1, 20)"], "SELECT id, v FROM m3_p")
+                s.register()
+                assert s.manager is not None
+                before = _rows(s.conn, "SELECT * FROM m3_live")
+                _run(s.conn, "DROP VIEW m3_live")
+                s.commit()
+                store = self.store_oid(s)
+                s.manager.apply_schema_ddl("ALTER TABLE m3_p ALTER COLUMN v TYPE int USING v * 10")
+                self.assertNotEqual(self.store_oid(s), store, "the view was not rebuilt")
+                _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                s.commit()
+                self.assertNotEqual(before, _rows(s.conn, "SELECT * FROM m3_live"))
+                s.commit()
+                s.assert_exact("apply_schema_ddl")
+
+    def test_apply_schema_ddl_leaves_views_alone_unless_a_relation_they_read_changed(self) -> None:
+        """Nothing is marked, and nothing rebuilt, for a script that leaves the
+        relfilenode and the column slots of every table the view reads as they
+        were: constraints and indexes built from existing ones, statistics,
+        defaults, other tables, a rewrite that is rolled back."""
         setup = [
             "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
             "CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)",
+            "CREATE UNIQUE INDEX m3_ti ON m3_t (v)",
             "INSERT INTO m3_t VALUES (1, 10)",
         ]
         for ddl in (
+            "SELECT 1",
+            "CREATE TABLE m3_new (a int)",
             "ALTER TABLE m3_u ALTER COLUMN x TYPE int USING x * 2",  # another table
-            "ALTER TABLE m3_t ALTER COLUMN v SET DEFAULT 5",  # no rewrite
+            "ALTER TABLE m3_u DROP COLUMN x",
+            "ALTER TABLE m3_t ALTER COLUMN v SET DEFAULT 5",
             "ALTER TABLE m3_t ALTER COLUMN v TYPE int",  # same type, no USING: no rewrite
-            "ALTER TABLE m3_u DROP COLUMN x",  # another table
-            "ALTER TABLE m3_t DROP CONSTRAINT IF EXISTS m3_nothing",  # no column dropped
+            "ALTER TABLE m3_t ALTER COLUMN v SET STATISTICS 7",
+            "ALTER TABLE m3_t DROP CONSTRAINT IF EXISTS m3_nothing",
+            "ALTER TABLE m3_t ADD CONSTRAINT m3_uq UNIQUE USING INDEX m3_ti",
+            "ALTER TABLE m3_t ADD CONSTRAINT m3_ex EXCLUDE USING btree (v WITH =)",
+            "BEGIN; ALTER TABLE m3_t ADD CONSTRAINT m3_uq UNIQUE USING INDEX m3_ti; COMMIT",
+            "CREATE INDEX m3_t_v ON m3_t USING btree (v); ANALYZE m3_t",
+            "SAVEPOINT sp; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10; ROLLBACK TO sp; RELEASE sp",
         ):
             with self.subTest(ddl=ddl):
                 s = self.scenario(setup, "SELECT id, v FROM m3_t")
@@ -1345,6 +1314,15 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 s.commit()
                 self.assertEqual(self.drift(s), "ok")
                 s.assert_exact(ddl)
+
+    def test_apply_schema_ddl_without_a_registered_view_just_runs(self) -> None:
+        s = self.scenario(["CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)", "INSERT INTO m3_u VALUES (1, 1)"], "SELECT 1")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            s.manager = MaterializedViewManager(s.conn)
+        s.manager.apply_schema_ddl("BEGIN; ALTER TABLE m3_u ALTER x TYPE bigint USING x::bigint; COMMIT")
+        self.assertEqual(_rows(s.conn, "SELECT format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid = 'm3_u'::regclass AND attname = 'x'"), ["('bigint',)"])
+        s.commit()
 
     def test_the_signature_does_not_depend_on_the_callers_search_path(self) -> None:
         """Two sessions with different search_paths see the same view: neither
@@ -1383,48 +1361,6 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                 self.assertEqual(status, "ok")
                 self.assertEqual(self.drift(s), "ok")
                 s.assert_exact("registration")
-
-    def test_a_script_that_rewrites_a_table_and_controls_its_transaction_is_refused(self) -> None:
-        """The mark that makes the repair durable is written in the script's
-        transaction. A script that ends, rolls back or splits that transaction
-        itself would leave the rewrite without the mark (drift would say ok
-        over a stale view), so it is refused before anything runs, with the
-        remedy; scripts that rewrite nothing may keep their own BEGIN/COMMIT."""
-        rewrite = "ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10"
-        scripts = {
-            "begin/commit": f"BEGIN; {rewrite}; COMMIT",
-            "start transaction/end": f"START TRANSACTION; {rewrite}; END",
-            "rollback first": f"ROLLBACK; {rewrite}",
-            "savepoint": f"SAVEPOINT sp; {rewrite}; ROLLBACK TO sp; RELEASE sp",
-            "prepare transaction": f"{rewrite}; PREPARE TRANSACTION 'm3'",
-            "opaque statement": f"BEGIN; ALTER TABLE m3_t ALTER COLUMN v TYPE int USING v * 10, ENABLE TRIGGER ALL; COMMIT",
-        }
-        for name, script in scripts.items():
-            with self.subTest(script=name):
-                s = self.scenario(
-                    ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "INSERT INTO m3_t VALUES (1, 10), (2, 20)"],
-                    "SELECT id, v FROM m3_t",
-                )
-                s.register()
-                assert s.manager is not None
-                _run(s.conn, "DROP VIEW m3_live")
-                s.commit()
-                with self.assertRaises(manager_module.UnsafeReplacementError) as raised:
-                    s.manager.apply_schema_ddl(script)
-                self.assertIn("transaction", str(raised.exception))
-                self.assertIn("Nothing was executed", str(raised.exception))
-                s.conn.rollback()
-                self.assertEqual(_rows(s.conn, "SELECT * FROM m3_t"), ["(1, 10)", "(2, 20)"])
-                s.commit()
-        # No rewrite, no refusal: the script runs and the view stays as it was.
-        s = self.scenario(
-            ["CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)", "INSERT INTO m3_t VALUES (1, 10)"], "SELECT id, v FROM m3_t"
-        )
-        s.register()
-        assert s.manager is not None
-        s.manager.apply_schema_ddl("BEGIN; CREATE INDEX m3_t_v ON m3_t (v); COMMIT")
-        self.assertEqual(self.drift(s), "ok")
-        s.assert_exact("a script with its own transaction")
 
     def test_reading_the_evidence_leaves_the_callers_search_path_as_it_was(self) -> None:
         """Whatever way the caller set its path (SET LOCAL, SET, on an
@@ -1513,49 +1449,6 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                     self.assertEqual(show(conn), default if after == "default" else after)
                 finally:
                     cur.close()
-
-    def test_a_script_that_rewrites_nothing_a_registered_view_reads_is_not_refused(self) -> None:
-        """Only a rewrite of a table a registered view reads makes a script's own
-        transaction control a problem; a USING of another kind (USING INDEX) is
-        no rewrite at all."""
-        setup = [
-            "CREATE TABLE m3_t (id INT NOT NULL, v INT)",
-            "CREATE UNIQUE INDEX m3_ti ON m3_t (id)",
-            "CREATE TABLE m3_u (id INT PRIMARY KEY, x INT)",
-            "INSERT INTO m3_t VALUES (1, 10), (2, 20)",
-            "INSERT INTO m3_u VALUES (1, 1)",
-        ]
-        cases = {
-            "USING INDEX, view reads the table": (True, "BEGIN; ALTER TABLE m3_t ADD CONSTRAINT m3_tpk PRIMARY KEY USING INDEX m3_ti; COMMIT"),
-            "USING INDEX, no view": (False, "BEGIN; ALTER TABLE m3_t ADD CONSTRAINT m3_tpk PRIMARY KEY USING INDEX m3_ti; COMMIT"),
-            "rewrite of a table no view reads": (True, "BEGIN; ALTER TABLE m3_u ALTER COLUMN x TYPE bigint USING x::bigint; COMMIT"),
-            "rewrite, no registered view": (False, "BEGIN; ALTER TABLE m3_u ALTER x TYPE bigint USING x::bigint; COMMIT"),
-            "opaque rewrite, no registered view": (False, "BEGIN; ALTER TABLE m3_u ALTER x TYPE bigint USING x::bigint, ENABLE TRIGGER ALL; COMMIT"),
-        }
-        for name, (registered, script) in cases.items():
-            with self.subTest(case=name):
-                s = self.scenario(setup, "SELECT id, v FROM m3_t")
-                if registered:
-                    s.register()
-                else:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore")
-                        s.manager = MaterializedViewManager(s.conn)
-                assert s.manager is not None
-                s.manager.apply_schema_ddl(script)
-                s.commit()
-                if registered:
-                    self.assertEqual(self.drift(s), "ok")
-                    s.write("INSERT INTO m3_t VALUES (3, 30)", "UPDATE m3_t SET v = v + 1")
-                cur = s.conn.cursor()
-                cur.execute("SELECT 1 FROM pg_index WHERE indrelid = 'm3_t'::regclass AND indisprimary")
-                has_pk = cur.fetchone() is not None
-                cur.execute("SELECT format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid = 'm3_u'::regclass AND attname = 'x'")
-                x_type = cur.fetchone()[0]
-                cur.close()
-                s.commit()
-                self.assertEqual(has_pk, "m3_ti" in script)
-                self.assertEqual(x_type, "bigint" if "m3_u" in script else "integer")
 
     def test_a_restored_table_has_the_same_column_evidence(self) -> None:
         """A dump and restore renumbers the columns without the dropped ones

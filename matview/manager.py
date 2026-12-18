@@ -1350,22 +1350,10 @@ class MaterializedViewManager:
                     f"drop_view() each of these views, apply the DDL, then register_view() them "
                     f"again (readers see them disappear and fill)."
                 )
-        # Views reading a table the script rewrites in place are found before the DDL runs (the
-        # inheritance tree and the stored plans are those of the schema it rewrites) and marked in
-        # the DDL's own transaction: the mark survives a failed or interrupted repair.
-        rewritten = _tables_rewritten_in_place(statements) if self.dialect == Dialect.POSTGRES else set()
-        rewritten_views = self._views_reading_tables(rewritten) if rewritten else set()
-        control = _transaction_control_statement(statements) if rewritten_views else None
-        if control is not None:
-            raise UnsafeReplacementError(
-                f"Refusing to apply schema DDL: it rewrites or drops columns of {', '.join(sorted(rewritten))} "
-                f"(ALTER COLUMN .. TYPE .. USING, DROP COLUMN), which the registered view(s) {', '.join(sorted(rewritten_views))} "
-                f"read, and contains the transaction-control statement {control!r}. apply_schema_ddl runs the "
-                f"script in one transaction and marks those views in it, so that they are repaired even if the "
-                f"repair fails; a script that commits, rolls back or splits that transaction would leave "
-                f"the rewrite unmarked. Nothing was executed. Remove the BEGIN/COMMIT/ROLLBACK/SAVEPOINT "
-                f"statements from the script (or apply the rewrite in a script of its own)."
-            )
+        # What the script does to the tables the registered views read is asked of the catalog, in
+        # the script's own transaction (see _table_fingerprints); a view over a table the script
+        # rewrote, replaced a column of, or otherwise changed is marked there, so that the mark
+        # survives a failed or interrupted repair and sync_views rebuilds the view.
         tables_by_view = self._tables_by_view() if self.dialect == Dialect.POSTGRES else {}
         watched = sorted({spec for specs in tables_by_view.values() for spec in specs})
         with self._cursor() as cur:
@@ -1389,11 +1377,10 @@ class MaterializedViewManager:
                 # The script committed or rolled back our transaction: what follows runs in a new one.
                 self._rollback()
             after = self._table_fingerprints(cur, watched)
-            changed = {spec for spec in watched if before[spec] != after[spec]}
-            marked = rewritten_views | {view for view, specs in tables_by_view.items() if changed.intersection(specs)}
+            marked = _views_over_changed_relations(tables_by_view, before, after)
             if marked:
                 self._lock_catalog_for_change()
-                for view_name in sorted(marked):
+                for view_name in marked:
                     self._execute_param(
                         cur,
                         bound_sql(f"UPDATE {self.catalog_table} SET signature_hash = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT),
@@ -1426,11 +1413,11 @@ class MaterializedViewManager:
         return out
 
     def _table_fingerprints(self, cur: Any, specs: Sequence[str]) -> Dict[str, Optional[str]]:
-        """A digest per relation (a quoted, qualified name) of what the catalog says about it and its
-        inheritance and partition descendants: oid, name, kind, ``relfilenode`` (new after any rewrite of
+        """A digest per relation (a quoted, qualified name; the partitions of a partitioned table are
+        relations of their own) of what the catalog says about it: oid, name, kind, ``relfilenode`` (new after any rewrite of
         the table: ``ALTER COLUMN .. TYPE .. USING`` of the same type, VACUUM FULL, CLUSTER, TRUNCATE,
         whatever statement, function or DO block did it) and every column slot, dropped ones included
-        (a dropped and re-added column is a new slot). None when no such relation exists. Taken inside
+        (a dropped and re-added column is a new slot; types, nullability and the rest are in the signature). None when no such relation exists. Taken inside
         the transaction of a script, before and after it: the difference is what the script did."""
         if not specs:
             return {}
@@ -1442,27 +1429,6 @@ class MaterializedViewManager:
         """The id of the current top-level transaction (assigned if it had none)."""
         cur.execute("SELECT pg_catalog.txid_current()")
         return int(cur.fetchone()[0])
-
-    def _views_reading_tables(self, tables_lower: AbstractSet[str]) -> Set[str]:
-        """Registered views that read a table named in ``tables_lower`` (unqualified, lower case): an
-        over-approximation by name. A view over a partition or inheritance child is refused at
-        registration, so the parent's name is the one that matters. ``"*"`` stands for every view; a view
-        whose stored plan cannot be rebuilt counts (fail closed)."""
-        catalog = self.get_catalog()
-        if "*" in tables_lower:
-            return set(catalog)
-        schemas = self.fetch_schema()
-        plain_views, cur_schema = self._fetch_plain_views(exclude_views=list(catalog.keys()))
-        out: Set[str] = set()
-        for name, entry in catalog.items():
-            try:
-                plan = self._stored_plan(schemas, entry, plain_views=plain_views, current_schema=cur_schema)
-            except Exception:
-                out.add(name)
-                continue
-            if {n.lower() for n in _base_table_names(plan)} & tables_lower:
-                out.add(name)
-        return out
 
     def _synchronize_views_after_ddl(self) -> None:
         """Bring every registered view up to the schema the (already committed) DDL left, then repair what
@@ -6676,163 +6642,33 @@ def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) 
 
 
 _TABLE_FINGERPRINTS_SQL_HEAD = """
-WITH RECURSIVE root(spec, oid) AS (
-    SELECT x.spec, pg_catalog.to_regclass(x.spec)::pg_catalog.oid FROM unnest("""
+SELECT x.spec,
+       pg_catalog.md5(pg_catalog.concat_ws(',', c.oid, c.relname, c.relkind, c.relfilenode, columns.digest))
+FROM unnest("""
 _TABLE_FINGERPRINTS_SQL_TAIL = """::pg_catalog.text[]) AS x(spec)
-), tree(spec, oid) AS (
-    SELECT spec, oid FROM root WHERE oid IS NOT NULL
-  UNION
-    SELECT t.spec, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent = t.oid
-)
-SELECT t.spec,
-       pg_catalog.md5(pg_catalog.string_agg(pg_catalog.concat_ws(',', c.oid, c.relname, c.relkind, c.relfilenode, columns.digest),
-                                            ';' ORDER BY c.oid))
-FROM tree t
-JOIN pg_catalog.pg_class c ON c.oid = t.oid
+JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(x.spec)
 CROSS JOIN LATERAL (
     SELECT pg_catalog.md5(pg_catalog.string_agg(
-               pg_catalog.concat_ws(',', a.attnum, a.attname, a.atttypid, a.atttypmod, a.attisdropped, a.attnotnull,
-                                    a.attgenerated, a.attidentity, a.attcollation),
-               ';' ORDER BY a.attnum)) AS digest
+               pg_catalog.concat_ws(',', a.attnum, a.attname, a.attisdropped), ';' ORDER BY a.attnum)) AS digest
     FROM pg_catalog.pg_attribute a
     WHERE a.attrelid = c.oid AND a.attnum > 0
 ) AS columns
-GROUP BY t.spec
 """
 
-# The signature hash of a view whose source table a script rewrote in place: it matches no computed one.
+# The signature hash of a view over a relation a script changed (see _table_fingerprints): it matches no
+# computed one, so sync_views rebuilds the view.
 _REWRITTEN_IN_PLACE_SIGNATURE = "rewritten-in-place"
 
 
-def _tables_rewritten_in_place(statements: Sequence[str]) -> Set[str]:
-    """Lower-case names of the tables a PostgreSQL script rewrites in place with new values (``ALTER COLUMN ..
-    TYPE .. USING <expr>``) or of which it drops a column (dropped and added again under the same name and
-    type, a column is a new one). No trigger fires and, when the type stays the same, no column definition
-    changes, so only the script says which views must be rebuilt (a signature cannot: ``binding/_pg_evidence.py``).
-    Every statement is read from its tokens, whatever sqlglot would parse it to (it reads many multi-action
-    ALTER TABLE statements as an opaque command, and gives table names such as ``comment`` or ``type``
-    token types of their own). ``"*"`` (every table) stands for a statement that cannot be tokenized or an
-    ALTER TABLE with such an action whose table cannot be named. Dynamic DDL (``DO`` blocks, functions)
-    is not read."""
-    tables: Set[str] = set()
-    for stmt in statements:
-        tables.update(_tables_rewritten_by_tokens(stmt))
-    return tables
-
-
-def _transaction_control_statement(statements: Sequence[str]) -> Optional[str]:
-    """The first statement (its leading keywords) that begins, ends or splits a transaction, if any.
-    The keyword that opens a PostgreSQL statement says what it is, so only the first tokens are read
-    (sqlglot reads the text after PREPARE as one token)."""
-    for stmt in statements:
-        try:
-            tokens = sqlglot.tokenize(stmt, read="postgres")
-        except sqlglot.errors.SqlglotError:
-            continue
-        words = [word for t in tokens[:2] for word in t.text.upper().split()][:2]
-        if not words:
-            continue
-        if words[0] in _TRANSACTION_CONTROL:
-            return words[0]
-        if words == ["PREPARE", "TRANSACTION"]:
-            return "PREPARE TRANSACTION"
-    return None
-
-
-_TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ABORT", "ROLLBACK", "SAVEPOINT", "RELEASE"})
-
-
-def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
-    """The table of an ``ALTER TABLE`` that has an ``ALTER [COLUMN] c [SET DATA] TYPE .. USING ..`` action
-    (the USING of that action only: not ``ADD CONSTRAINT .. USING INDEX``, ``EXCLUDE USING gist`` or a USING
-    inside a default) or a ``DROP COLUMN`` action."""
-    try:
-        tokens = sqlglot.tokenize(stmt, read="postgres")
-    except sqlglot.errors.SqlglotError:
-        return {"*"}
-    if [t.token_type for t in tokens[:2]] != [SQLGlotTokenType.ALTER, SQLGlotTokenType.TABLE]:
-        return set()
-    index = 2
-    while (
-        index < len(tokens)
-        and tokens[index].token_type != SQLGlotTokenType.IDENTIFIER  # a quoted "only" is a name
-        and tokens[index].text.upper() in ("IF", "EXISTS", "ONLY")
-    ):
-        index += 1
-    # The name: any token that is not punctuation (a table may be called like a keyword), optionally
-    # schema-qualified.
-    name = ""
-    while index < len(tokens) and tokens[index].token_type not in _PUNCTUATION:
-        name = tokens[index].text
-        index += 1
-        if index < len(tokens) and tokens[index].token_type == SQLGlotTokenType.DOT:
-            index += 1
-            continue
-        break
-    if not any(_replaces_values(action) for action in _table_actions(tokens[index:])):
-        return set()
-    return {name.lower()} if name else {"*"}
-
-
-_PUNCTUATION = frozenset(
-    {
-        SQLGlotTokenType.DOT,
-        SQLGlotTokenType.COMMA,
-        SQLGlotTokenType.L_PAREN,
-        SQLGlotTokenType.R_PAREN,
-        SQLGlotTokenType.L_BRACKET,
-        SQLGlotTokenType.R_BRACKET,
-        SQLGlotTokenType.SEMICOLON,
-    }
-)
-_OPENING = (SQLGlotTokenType.L_PAREN, SQLGlotTokenType.L_BRACKET)
-_CLOSING = (SQLGlotTokenType.R_PAREN, SQLGlotTokenType.R_BRACKET)
-
-
-def _table_actions(tokens: Sequence[Any]) -> List[List[Any]]:
-    """The comma-separated actions of an ALTER TABLE (commas inside parentheses or brackets belong to
-    the action)."""
-    actions: List[List[Any]] = [[]]
-    depth = 0
-    for token in tokens:
-        if token.token_type in _OPENING:
-            depth += 1
-        elif token.token_type in _CLOSING:
-            depth -= 1
-        if token.token_type == SQLGlotTokenType.COMMA and depth == 0:
-            actions.append([])
-        else:
-            actions[-1].append(token)
-    return actions
-
-
-def _replaces_values(action: Sequence[Any]) -> bool:
-    """Whether an ALTER TABLE action replaces stored values (or the identity of a column) without a trigger
-    firing and, possibly, without changing any column's name, type or position: a type change with
-    USING, or a DROP COLUMN (``DROP [COLUMN] c``, not ``DROP CONSTRAINT``): dropped and added again
-    under the same name and type, a column is a new one."""
-    if action[:1] and action[0].token_type == SQLGlotTokenType.DROP:
-        return len(action) > 1 and action[1].token_type != SQLGlotTokenType.CONSTRAINT
-    return _is_type_change_with_using(action)
-
-
-def _is_type_change_with_using(action: Sequence[Any]) -> bool:
-    """``ALTER [COLUMN] c [SET DATA] TYPE <type> [COLLATE x] USING <expr>``: the first top-level TYPE of
-    an ALTER action, followed by a top-level USING."""
-    if not action or action[0].token_type != SQLGlotTokenType.ALTER:
-        return False
-    depth = 0
-    seen_type = False
-    for token in action[1:]:
-        if token.token_type in _OPENING:
-            depth += 1
-        elif token.token_type in _CLOSING:
-            depth -= 1
-        elif depth == 0 and token.token_type == SQLGlotTokenType.TYPE:
-            seen_type = True
-        elif depth == 0 and seen_type and token.token_type == SQLGlotTokenType.USING:
-            return True
-    return False
+def _views_over_changed_relations(
+    relations_by_view: Mapping[str, Sequence[str]],
+    before: Mapping[str, Optional[str]],
+    after: Mapping[str, Optional[str]],
+) -> List[str]:
+    """The views (sorted) reading a relation whose fingerprint differs between ``before`` and ``after``
+    (a relation that appeared or vanished differs)."""
+    changed = {relation for relation, digest in before.items() if after.get(relation) != digest}
+    return sorted(view for view, relations in relations_by_view.items() if changed.intersection(relations))
 
 
 def _with_bound_view(
