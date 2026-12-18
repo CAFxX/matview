@@ -111,9 +111,9 @@ name: CI — Multi-Engine Materialized View Tests
 # scripts/ci_parallel.py: each task gets its own database on the job's server
 # (created and dropped by the runner; the step DSN names only the server), its
 # own TMPDIR and its own fuzz manifest. test_matview_sync.py runs as shards
-# (--suites, Suite 12 split by --seed-shard) and the curated mutants as
-# mutation_testing.py --shard i/12 tasks in sqlite-mutation
-# (test_p2_ci_matrix_verification.py checks that both partitions are exact, and
+# (--suites, Suite 12 split by --seed-shard) and the curated mutants as one
+# mutation_testing.py --jobs 4 task in sqlite-mutation
+# (test_p2_ci_matrix_verification.py checks that both run everything once, and
 # pins the test programs of every gate job). On the live-engine jobs
 # --one-at-a-time keeps modules that read server-wide lock caches from
 # overlapping each other, and modules with deliberate timing (negative waits,
@@ -126,8 +126,8 @@ name: CI — Multi-Engine Materialized View Tests
 # (matrix `part`; MariaDB 10.11 and MySQL 9.7: one cell runs both) on separate runners: the test_matview_sync.py shards, and the
 # modules. Every pool prints the host's CPU use per phase (`Host, ...` lines):
 # read them to see whether --jobs saturates the 4 vCPUs (and `steal`, a runner
-# slowed by its neighbours: identical jobs of one run differ by up to 1.6x). The SQLite jobs' Suite 12 runs in the sqlite-mutation job of the same
-# Python. Dependencies are installed with a pinned uv. The
+# slowed by its neighbours: identical jobs of one run differ by up to 1.6x).
+# Dependencies are installed with a pinned uv. The
 # MySQL/MariaDB data directory is a tmpfs (measured 1-11% per module).
 # Measured and not adopted: a tmpfs TMPDIR for SQLite and fsync=off for
 # PostgreSQL (no gain beyond runner noise).
@@ -396,6 +396,8 @@ jobs:
             --task "python3 test_matview_sync.py --suites 10,13,unit" \
             --task "python3 test_matview_sync.py --suites 2-8" \
             --task "python3 test_matview_sync.py --suites 1" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
+            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
             --task "python3 test_sqlite_exact_float_aggregates.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
@@ -445,6 +447,8 @@ jobs:
             --task "python3 test_p0_pk_swap_and_collation.py" \
             --task "python3 test_p0_compiler_alias_aux_pk_safety.py" \
             --task "python3 test_sqlite_strict_integer_aggregates.py" \
+            --task "python3 test_sqlite_integer_provability.py" \
+            --task "python3 test_sqlite_from_shapes.py" \
             --task "python3 test_oracle_mutation_sensitivity.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_mysql_stored_function_dependencies.py" \
@@ -506,11 +510,13 @@ jobs:
 
   # Curated mutation sensitivity, per Python end like the `sqlite` job. A job of
   # its own because the two together do not fit one 4 vCPU runner within the
-  # 15-minute budget (both are CPU-bound).
+  # 15-minute budget (both are CPU-bound). Suite 12 (the differential fuzzer)
+  # runs in the `sqlite` pool: here its two shards left slots idle while one
+  # mutation shard ran (run 50140163926: pool 806 s for 2465 s of task time).
   sqlite-mutation:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.tree_verified != 'true'
-    name: SQLite 3 mutation sensitivity + differential fuzzer (Python ${{ matrix.python-version }})
+    name: SQLite 3 mutation sensitivity (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -542,32 +548,15 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
-      # Suite 12 (the differential fuzzer) is the sqlite job's, run here for runner
-      # time: that job alone took up to 12 minutes.
-      - name: Run Suite 12 and the curated mutation sensitivity shards in parallel (one TMPDIR per task)
-        env:
-          MATVIEW_FUZZ_TARGET: "SQLite / Python ${{ matrix.python-version }}"
+      # One process takes the mutants from one queue with four workers: fixed
+      # shards left one shard holding a slow target test's ten mutants (499 s of
+      # an 806 s pool in run 50140163926) while the other slots idled. The task
+      # timeout leaves room below the job timeout on a slow runner (3279 s of
+      # mutant runs on 4 vCPUs in that run's slowest cell).
+      - name: Run the curated mutation sensitivity check (one TMPDIR)
         run: |
-          if [ "${{ matrix.python-version }}" = '3.11' ]; then export MATVIEW_CENSUS_DIR="$RUNNER_TEMP/m4-census" PYTHONPATH="$GITHUB_WORKSPACE/scripts/census_site"; fi
-          python3 scripts/ci_parallel.py --jobs 4 --durations ci-durations.json \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \
-            --task "python3 test_matview_sync.py --suites 12 --seed-shard 1/2" \
-            --task "python3 mutation_testing.py --shard 0/12" \
-            --task "python3 mutation_testing.py --shard 1/12" \
-            --task "python3 mutation_testing.py --shard 2/12" \
-            --task "python3 mutation_testing.py --shard 3/12" \
-            --task "python3 mutation_testing.py --shard 4/12" \
-            --task "python3 mutation_testing.py --shard 5/12" \
-            --task "python3 mutation_testing.py --shard 6/12" \
-            --task "python3 mutation_testing.py --shard 7/12" \
-            --task "python3 mutation_testing.py --shard 8/12" \
-            --task "python3 mutation_testing.py --shard 9/12" \
-            --task "python3 mutation_testing.py --shard 10/12" \
-            --task "python3 mutation_testing.py --shard 11/12"
-
-      - name: Check the M4 census against its golden (SQLite, Suite 12)
-        if: matrix.python-version == '3.11'
-        run: python3 m4_census.py check --records "$RUNNER_TEMP/m4-census" --golden fixtures/m4_census/sqlite.json
+          python3 scripts/ci_parallel.py --jobs 1 --task-timeout 1380 --durations ci-durations.json \
+            --task "python3 mutation_testing.py --jobs 4"
 
       - name: Save recorded task durations
         if: always()
@@ -575,15 +564,6 @@ jobs:
         with:
           path: ci-durations.json
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Archive fuzz campaign manifest
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-campaign-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
-          path: fuzz-campaign*.json
-          if-no-files-found: ignore
-          retention-days: 30
 
   # One representative build per distinct SQLite-compatible implementation. The
   # job runs the drivers named by `engines` one after the other, each as one

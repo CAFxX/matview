@@ -19,6 +19,8 @@ Run with ``MYSQL_DSN`` (the product is read from the server).
 * Stored functions. One declared ``NOT DETERMINISTIC`` has no single result a later read could be
   compared with: refused, whichever account registers (also one that cannot read the server-wide
   function catalogs).
+* Registration shapes. Views whose text the generated code must carry (a ``SQL_BIG_RESULT`` hint, escaped
+  literals, ``VALUES(t.col)``, a ``NULL`` group key) register and stay equal to the live view through DML.
 """
 
 from __future__ import annotations
@@ -426,3 +428,294 @@ def test_division_scale_does_not_follow_the_writers_div_precision_increment(make
     env.execute("INSERT INTO t VALUES (10, 10)", conn=writer)
     env.commit(conn=writer)
     env.check("after the insert by a writer with another div_precision_increment")
+
+
+# ---------------------------------------------------------------------------
+# Registration shapes
+# ---------------------------------------------------------------------------
+
+_SHAPE_SCHEMA = [
+    "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, s VARCHAR(20), ts TIMESTAMP NULL) ENGINE=InnoDB",
+]
+_SHAPE_SEED = (
+    "INSERT INTO t VALUES (1, 1, 5, 'it''s', NULL), (2, 2, 6, 'a\\\\b', '2024-01-01 00:00:00'), "
+    "(3, 2, 7, NULL, NULL), (4, NULL, 8, 'q', NULL)"
+)
+_SHAPE_DML = (
+    "INSERT INTO t VALUES (5, 1, 9, 'it''s', '2024-06-01 12:00:00'), (6, NULL, NULL, NULL, NULL)",
+    "UPDATE t SET g = 3, s = 'z' WHERE id = 1",
+    "UPDATE t SET x = x + 1 WHERE g = 2",
+    "DELETE FROM t WHERE id IN (2, 5)",
+    "DELETE FROM t",
+)
+
+
+def _register_and_exercise(make_env, target: Target, select: str, *, seed: bool = True, product: str = "") -> Env:
+    """Register ``select`` (over rows that already exist when ``seed``), then compare it with the live view after
+    every statement of a script that inserts, updates (key and non-key columns), deletes, rolls back and empties.
+    ``product`` ("mysql" or "mariadb") skips the case on the other server."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SHAPE_SCHEMA)
+    if product and env.product != product:
+        pytest.skip(f"a {product} case, run on {env.product}")
+    if seed:
+        env.execute(_SHAPE_SEED)
+        env.commit()
+    vd = ViewDef("v_shape", select)
+    env.views = [vd]
+    env.register(vd)
+    env.check("registered")
+    for i, sql in enumerate(_SHAPE_DML):
+        env.execute(sql)
+        env.rollback()
+        env.check(f"rolled back: {sql}")
+        env.execute(sql)
+        env.commit()
+        env.check(f"step {i}: {sql}")
+    return env
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    "SELECT g, MAX(x) AS a, MIN(id) AS m FROM t GROUP BY g, id",
+    "select g, max(x) as a, min(id) as m from t group by g, id",
+    "SELECT g, MIN(x) AS m, ROW_NUMBER() OVER (ORDER BY g) AS r FROM t GROUP BY g",
+], ids=["max_min", "lowercase", "window"])
+def test_a_query_synced_group_by_over_a_timestamp_table_carries_a_valid_big_result_hint(make_env, target: Target, select: str) -> None:
+    """TODO.md (MySQL, seen while testing ``UNIX_TIMESTAMP(ts)``): the hint was spliced one character early
+    (``SELEC SQL_BIG_RESULTT``), so every statement of the view failed with error 1064."""
+    _register_and_exercise(make_env, target, select)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    r"SELECT id, 'a\'b' AS lit, 'x\\y' AS bs, s FROM t WHERE s <> 'it\'s' OR s IS NULL",
+    r"SELECT g, COUNT(*) AS n, MAX(CONCAT(s, '\'')) AS m FROM t WHERE s <> 'a\\b' OR s IS NULL GROUP BY g",
+    r"SELECT id, CASE WHEN s = 'it\'s' THEN 'q\'' ELSE 'a\\' END AS c FROM t",
+], ids=["projection", "aggregate", "case"])
+def test_a_backslash_escaped_literal_registers_and_is_maintained(make_env, target: Target, select: str) -> None:
+    """TODO.md (MySQL: a backslash-escaped quote in a literal): some path read the text without the engine's
+    escape rules (a raw sqlglot TokenError); fixed on master since 3d30451a, pinned here on both servers."""
+    _register_and_exercise(make_env, target, select)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select", [
+    "SELECT id, _utf8mb4'/* y */' AS c FROM t",
+    "SELECT id, _latin1'abc' AS c, _utf8mb4'-- q' AS d, _binary'ab' AS e, s FROM t",
+    "SELECT id, CONCAT(_utf8mb4'/*', s, _utf8mb4'*/') AS c FROM t",
+], ids=["comment_text", "mixed", "concat"])
+def test_a_character_set_introducer_literal_column_registers_and_is_maintained(make_env, target: Target, select: str) -> None:
+    """TODO.md (MySQL ``_utf8mb4'..'`` column): the stored column was too narrow for the text and the population
+    failed with DataError 1265; no longer reproduces on MySQL 8.4 and MariaDB 11.8, pinned here."""
+    _register_and_exercise(make_env, target, select)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select, product", [
+    ("SELECT g, COUNT(*) AS n FROM t GROUP BY g, NULL", ""),
+    ("SELECT COUNT(*) AS n, MAX(x) AS m FROM t GROUP BY NULL", ""),
+    ("SELECT g, COUNT(*) AS n, SUM(x) AS s FROM t GROUP BY g, TRUE", ""),
+    ("SELECT g, COUNT(*) AS n FROM t WHERE x > 5 GROUP BY g, NULL, g", ""),
+    # TRUE is a constant on MySQL (and FALSE a syntax-valid one); on MariaDB TRUE is select-list position 1 and
+    # FALSE (position 0) is an error.
+    ("SELECT g, COUNT(*) AS n FROM t GROUP BY FALSE, g", "mysql"),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY TRUE", "mysql"),
+    ("SELECT x, COUNT(*) AS n FROM t GROUP BY TRUE", "mariadb"),
+    ("SELECT x, g, COUNT(*) AS n FROM t GROUP BY g, TRUE", "mariadb"),
+], ids=["g_null", "only_null", "g_true", "dup", "false_g", "true_mysql", "true_mariadb", "g_true_mariadb"])
+def test_a_keyword_literal_group_key_is_not_read_as_a_column(make_env, target: Target, select: str, product: str) -> None:
+    """TODO.md (grouping by a NULL column): the key text of the group read ``NULL``/``TRUE`` as a column name and
+    quoted it, so the population failed with error 1054. A grouped query over no rows has no row, whatever the keys."""
+    _register_and_exercise(make_env, target, select, product=product)
+
+
+def _assert_equal_but_for_null_pseudo_type(env: Env, vd: ViewDef, null_columns: Sequence[str]) -> None:
+    """The view equals the live view in names, values, multiplicities and result types, except that a column the
+    live query declares as the literal NULL carries the server's NULL pseudo-type (6), which no stored column
+    (or view column) can: there the type is not compared, and every value on both sides must be NULL."""
+    cur = env.conn.cursor()
+    mv_cols, mv_rows = bulk._relation(cur, f"SELECT * FROM {vd.name}")
+    live_cols, live_rows = bulk._relation(cur, vd.select)
+    env.commit()
+    assert [n for n, _ in mv_cols] == [n for n, _ in live_cols]
+    for (name, mv_type), (_, live_type) in zip(mv_cols, live_cols):
+        assert name in null_columns or mv_type == live_type, (name, mv_type, live_type)
+    positions = [i for i, (n, _) in enumerate(live_cols) if n in null_columns]
+    for rows in (mv_rows, live_rows):
+        assert all(row[i] == bulk._exact(None) for row in rows for i in positions), rows
+    assert mv_rows == live_rows
+
+
+@pytest.mark.parametrize("target", MYSQL)
+@pytest.mark.parametrize("select, null_columns", [
+    ("SELECT NULL AS k, COUNT(*) AS n FROM t GROUP BY k", ("k",)),
+    ("SELECT g, NULL AS k, SUM(x) AS s FROM t GROUP BY g, k", ("k",)),
+    ("SELECT DISTINCT NULL AS k, g FROM t", ("k",)),
+], ids=["only_key", "beside_g", "distinct"])
+def test_a_null_group_key_registers_and_equals_the_live_view(make_env, target: Target, select: str, null_columns: Sequence[str]) -> None:
+    """TODO.md (grouping by a NULL column): the store column of a NULL literal is zero-width (VARBINARY(0)), which
+    the server cannot index, so the lookup index of the group key failed registration with error 1167."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=_SHAPE_SCHEMA)
+    env.execute(_SHAPE_SEED)
+    env.commit()
+    vd = ViewDef("v_null_key", select)
+    env.views = [vd]
+    env.register(vd)
+    _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
+    for sql in _SHAPE_DML:
+        env.execute(sql)
+        env.rollback()
+        _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
+        env.execute(sql)
+        env.commit()
+        _assert_equal_but_for_null_pseudo_type(env, vd, null_columns)
+
+
+# HAVING over a group key the view does not select: the store holds it in a hidden or aliased column, and the
+# reader (a view over the store) filters on that column. Every engine reads the same planner rewrite, so SQLite
+# runs it natively too; ``5`` is MySQL-invalid (it names a source column that is only inside the grouped
+# expression).
+_HAVING_SCHEMA = {
+    "mysql": "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, s VARCHAR(20)) ENGINE=InnoDB",
+    "sqlite": "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, x INTEGER, s TEXT)",
+}
+_HAVING_DML = (
+    "INSERT INTO t VALUES (1, 1, 5, 'a'), (2, 2, 6, 'b'), (3, 2, 7, NULL), (4, NULL, 8, 'c'), (5, 3, 9, 'a'), (6, 3, NULL, NULL)",
+    "INSERT INTO t VALUES (7, 1, 1, 'a'), (8, 4, 2, 'b')",
+    "UPDATE t SET g = 3 WHERE id = 1",
+    "UPDATE t SET g = NULL, x = 100 WHERE id IN (2, 5)",
+    "UPDATE t SET g = g + 1",
+    "DELETE FROM t WHERE id IN (3, 8)",
+    "DELETE FROM t",
+    "INSERT INTO t VALUES (9, 5, 1, 'z')",
+)
+_HAVING_VIEWS = [
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING t.g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING t.g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING g > 1",
+    "SELECT COUNT(*) AS c, MAX(x) AS m FROM t GROUP BY g, s HAVING g > 1 AND s IS NOT NULL",
+    "SELECT g AS key_g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1 AND SUM(x) > 5",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g IS NULL OR COUNT(*) > 1",
+    "SELECT s, COUNT(*) AS c FROM t GROUP BY s, g HAVING g <> 3",
+    # An aggregate whose alias is the name of a group key's source column: HAVING g is the key, COUNT(*) the count.
+    "SELECT g AS k, COUNT(*) AS g FROM t GROUP BY g HAVING COUNT(*) > 1 OR g > 2",
+    "SELECT g AS k, SUM(x) AS g FROM t GROUP BY g HAVING SUM(x) > 5",
+    # An aggregate over the key's source column keeps that column as its own argument: only the key reference is
+    # redirected to the store.
+    "SELECT g AS k, COUNT(*) AS n FROM t GROUP BY g HAVING g > 0 AND SUM(g) > 2",
+    # A reference differing from the key only in letter case is the key.
+    "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
+    "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
+]
+
+
+@pytest.mark.parametrize("target", _params(("mysql", "sqlite")))
+@pytest.mark.parametrize("select", _HAVING_VIEWS)
+def test_having_on_a_group_key_the_view_does_not_select(make_env, target: Target, select: str) -> None:
+    """TODO.md (HAVING on a column that is not selected): the reader filtered on the source column name, which the
+    store does not have (error 1054 / no such column), so every read of the view failed."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_HAVING_SCHEMA[target.family]])
+    vd = ViewDef("v_having", select)
+    env.views = [vd]
+    env.execute(_HAVING_DML[0])
+    env.commit()
+    env.register(vd)
+    env.check("registered")
+    for sql in _HAVING_DML[1:]:
+        env.execute(sql)
+        env.rollback()
+        env.check(f"rolled back: {sql}")
+        env.execute(sql)
+        env.commit()
+        env.check(sql)
+
+
+@pytest.mark.parametrize("target", _params(("sqlite",)))
+def test_having_on_an_expression_group_key_the_view_does_not_select(make_env, target: Target) -> None:
+    """The same for a grouped expression (MySQL does not accept ``g`` inside it, SQLite does)."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_HAVING_SCHEMA["sqlite"]])
+    vd = ViewDef("v_having_expr", "SELECT COUNT(*) AS c FROM t GROUP BY g + 1 HAVING g + 1 > 2")
+    env.views = [vd]
+    env.execute(_HAVING_DML[0])
+    env.commit()
+    env.register(vd)
+    env.check("registered")
+    for sql in _HAVING_DML[1:]:
+        env.execute(sql)
+        env.commit()
+        env.check(sql)
+
+
+# HAVING over a group key whose collation merges distinct values into one group. The group's stored key is one
+# spelling, but MariaDB evaluates a HAVING without aggregates on each row of a top-level SELECT (and on the
+# group's first row when the same query fills a table), so a predicate that tells the spellings apart cannot be
+# reproduced there and is refused with a remedy. MySQL evaluates it on the group in every context and keeps the
+# view. A predicate that only compares the key under its own collation gives one answer per group on both.
+_COLLATED_KEY_SCHEMA = (
+    "CREATE TABLE t (id INT PRIMARY KEY, cs VARCHAR(20) COLLATE utf8mb4_unicode_ci, "
+    "d DECIMAL(10,2), b VARBINARY(10), f DOUBLE, x INT) ENGINE=InnoDB"
+)
+_COLLATED_KEY_DML = (
+    "INSERT INTO t VALUES (1, 'a', 1.0, 'a', 0, 1), (2, 'A', 1.00, 'a ', -0e0, 2), (3, 'a ', 1.5, 'b', 1, 3), "
+    "(4, 'b', NULL, NULL, NULL, 4)",
+    "INSERT INTO t VALUES (5, 'B', 2.5, 'b', 1, 5), (6, 'a', 1.0, 'a', 0, 6)",
+    "UPDATE t SET cs = 'A ' WHERE id = 1",
+    "DELETE FROM t WHERE id IN (3, 5)",
+    "DELETE FROM t",
+    "INSERT INTO t VALUES (7, 'a ', 1, 'c', -0e0, 7)",
+)
+# (view, MariaDB refuses it)
+_COLLATED_KEY_VIEWS = [
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '", True),
+    ("SELECT cs, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING LENGTH(cs) > 1", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs LIKE 'a'", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a' COLLATE utf8mb4_bin", True),
+    ("SELECT COUNT(*) AS n, SUM(x) AS sx FROM t GROUP BY cs HAVING BINARY cs = 'a ' AND SUM(x) > 2", True),
+    # The HAVING names the key through its select alias, a group-by alias or position, or an alias of an expression.
+    ("SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '", True),
+    ("SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY c HAVING BINARY c = 'a '", True),
+    ("SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY 1 HAVING LENGTH(c) > 1", True),
+    ("SELECT cs AS C, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '", True),
+    ("SELECT LOWER(cs) AS lc, COUNT(*) AS n FROM t GROUP BY lc HAVING LENGTH(lc) > 1", True),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING n > 1 AND cs = 'a'", False),
+    # An alias is read before a base column of the same name in HAVING: this ``cs`` is the integer x.
+    ("SELECT x AS cs, COUNT(*) AS n FROM t GROUP BY x HAVING BINARY cs = 'a '", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a'", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs <> 'b' AND cs IS NOT NULL", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING 'a' = cs OR cs IN ('b', 'c') OR cs BETWEEN 'x' AND 'z'", False),
+    ("SELECT COUNT(*) AS n, SUM(x) AS sx FROM t GROUP BY cs HAVING cs = 'a' AND SUM(x) > 2", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING COUNT(*) > 1 AND MAX(LENGTH(cs)) > 1", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY b HAVING b = 'a '", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY b HAVING LENGTH(b) = 1", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY d HAVING CAST(d AS CHAR) = '1.00'", False),
+    ("SELECT COUNT(*) AS n FROM t GROUP BY f HAVING CAST(f AS CHAR) = '0'", False),
+]
+
+
+@pytest.mark.parametrize("target", _params(("mysql",)))
+@pytest.mark.parametrize("select, mariadb_refuses", _COLLATED_KEY_VIEWS)
+def test_having_on_a_collated_group_key_equals_the_live_view(
+    make_env, target: Target, select: str, mariadb_refuses: bool
+) -> None:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_COLLATED_KEY_SCHEMA])
+    vd = ViewDef("v_collated_having", select)
+    env.views = [vd]
+    env.execute(_COLLATED_KEY_DML[0])
+    env.commit()
+    if mariadb_refuses and env.product == "mariadb":
+        with pytest.raises(UnsupportedMaterializedViewError) as refused:
+            env.register(vd)
+        assert "utf8mb4_nopad_bin" in str(refused.value)  # the remedy
+        return
+    env.register(vd)
+    env.check("registered")
+    for sql in _COLLATED_KEY_DML[1:]:
+        env.execute(sql)
+        env.rollback()
+        env.check(f"rolled back: {sql}")
+        env.execute(sql)
+        env.commit()
+        env.check(sql)

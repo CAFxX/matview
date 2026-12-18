@@ -6,13 +6,13 @@ Manual invocation:
     python mutation_testing.py NAME [...]   # selected mutants by name
     python mutation_testing.py --list       # list mutants and their targets
     python mutation_testing.py --jobs 4     # same, four mutants at a time
-    python mutation_testing.py --shard 1/3  # the second of three disjoint shards
 
-CI runs this diagnostic in every PR-gate SQLite job (Python 3.11 and 3.15),
-as ``--shard i/n`` tasks of the job's parallel pool (scripts/ci_parallel.py).
+CI runs this diagnostic in the PR-gate ``sqlite-mutation`` jobs (Python 3.11
+and 3.15) as one ``--jobs 4`` task of the job's pool (scripts/ci_parallel.py).
 Mutants are independent (each runs in its own temporary copy of the tree), so
-``--jobs N`` runs N of them at once and ``--shard i/n`` selects every n-th
-mutant of the catalogue; every mutant belongs to exactly one shard.
+``--jobs N`` runs N of them at once, taken from one queue (``run_order``): a
+worker that finishes takes the next mutant, so one slow target test cannot
+hold back the others the way a fixed split into shards did.
 
 Production code lives in the modular ``matview`` package; ``matview_sync.py``
 is only a re-exporting facade. Each mutant therefore names the package module
@@ -51,6 +51,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_comparison_class.py",
     "test_query_ast_fuzzer.py",
     "scripts/ci_lookup.py",
+    "mixed_case_sweep.py",
 )
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
@@ -2623,7 +2624,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-ungrouped-primary-key-group-determines-no-column',
         source_path='matview/aggregate_semantics.py',
-        original='        if col.table in determined:\n            return maintained_through_join(col)\n',
+        original='        if col.table in determined:\n            return True\n',
         replacement='        if False:\n            return True\n',
         target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_supported_shapes_register_and_equal_the_live_view_through_dml',
     ),
@@ -2747,20 +2748,6 @@ MUTANTS = (
         target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
     ),
     Mutant(
-        name='sqlite-ungrouped-determined-bare-column-through-a-join-is-maintained',
-        source_path='matview/aggregate_semantics.py',
-        original='        return not aggregates\n',
-        replacement='        return True\n',
-        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_every_offered_remedy_of_a_refused_corpus_registers_and_equals_the_live_view',
-    ),
-    Mutant(
-        name='sqlite-ungrouped-determined-bare-column-through-a-join-is-maintained-in-tests',
-        source_path='matview/aggregate_semantics.py',
-        original='        return not aggregates\n',
-        replacement='        return True\n',
-        target_test='test_sqlite_ungrouped_columns.UngroupedColumnNativeTests.test_refusal_names_the_columns_the_reason_and_remedies_that_equal_the_live_view',
-    ),
-    Mutant(
         name='sqlite-ungrouped-without-rowid-unique-columns-are-not-null',
         source_path='matview/dialects/sqlite.py',
         original='(schema.without_rowid and c in pk)',
@@ -2852,6 +2839,118 @@ MUTANTS = (
         target_test="test_mysql_refusal_rules.GeneratedCode.test_a_low_precedence_group_key_is_parenthesized_before_is_null",
     ),
     Mutant(
+        name="mysql-big-result-hint-is-spliced-inside-the-select-keyword",
+        source_path="matview/dialects/base.py",
+        original="after_select = tok_sel.end + 1  # a token's ``end`` is its last character",
+        replacement="after_select = tok_sel.end",
+        target_test="test_mysql_refusal_rules.SqlBigResultHint.test_the_hint_is_spliced_after_the_whole_select_keyword",
+    ),
+    Mutant(
+        name="mysql-values-function-reads-only-a-bare-identifier",
+        source_path="matview/sql_frontend.py",
+        original='sqlglot_exp.Anonymous(this="VALUES", expressions=[self._parse_column()])',
+        replacement='sqlglot_exp.Anonymous(this="VALUES", expressions=[self._parse_id_var()])',
+        target_test="test_generated_code_environment.TestMysqlValuesFunctionFullRefresh.test_the_call_reads_one_column_qualified_or_not",
+    ),
+    Mutant(
+        name="mysql-group-key-index-covers-a-zero-width-column",
+        source_path="matview/planner.py",
+        original="auto_group_cols = [c for c in auto_group_cols if not self._mysql_zero_width_column(c)]",
+        replacement="auto_group_cols = list(auto_group_cols)",
+        target_test="test_mysql_refusal_rules.ZeroWidthGroupKey.test_a_zero_width_key_column_gets_no_index_and_a_wider_one_does",
+    ),
+    Mutant(
+        name="mysql-zero-width-key-test-misses-binary-types",
+        source_path="matview/planner.py",
+        original='_MYSQL_ZERO_WIDTH_TYPE_WORDS = frozenset({("CHAR",), ("VARCHAR",), ("BINARY",), ("VARBINARY",)})',
+        replacement='_MYSQL_ZERO_WIDTH_TYPE_WORDS = frozenset({("CHAR",), ("VARCHAR",)})',
+        target_test="test_mysql_refusal_rules.ZeroWidthGroupKey.test_a_zero_width_key_column_gets_no_index_and_a_wider_one_does",
+    ),
+    Mutant(
+        name="group-key-quotes-a-keyword-value-as-a-column",
+        source_path="matview/dialects/base.py",
+        original="not isinstance(node, (sqlglot_exp.Null, sqlglot_exp.Boolean, sqlglot_exp.Func)):",
+        replacement="not isinstance(node, sqlglot_exp.Func):",
+        target_test="test_p1_engine_codegen.TestKeywordValueGroupKeys.test_no_generated_statement_quotes_a_keyword_value_as_an_identifier",
+    ),
+    Mutant(
+        name="mariadb-group-by-true-is-taken-as-a-constant",
+        source_path="matview/planner.py",
+        original="if toks[0].token_type == SQLGlotTokenType.TRUE and subdialect == EngineSubdialect.MARIADB:",
+        replacement="if toks[0].token_type == SQLGlotTokenType.TRUE and subdialect == EngineSubdialect.MARIADB and False:",
+        target_test="test_mysql_refusal_rules.GroupByTrue.test_mariadb_groups_by_the_first_select_item",
+    ),
+    Mutant(
+        name="mariadb-having-refusal-reads-select-aliases-as-base-columns",
+        source_path="matview/planner.py",
+        original="        return root.transform(resolve)\n",
+        replacement="        return root\n",
+        target_test="test_mysql_refusal_rules.HavingOnSpellingVariantKey.test_mariadb_refuses_a_predicate_that_tells_spellings_apart_and_names_the_remedy",
+    ),
+    Mutant(
+        name="having-key-reference-is-looked-up-inside-aggregates",
+        source_path="matview/planner.py",
+        original="if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:\n                return None",
+        replacement="if node.find_ancestor(sqlglot_exp.Window, sqlglot_exp.Query) is not None:\n                return None",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
+    ),
+    Mutant(
+        name="having-key-reference-is-matched-case-sensitively",
+        source_path="matview/planner.py",
+        original="col.set(\"this\", sqlglot_exp.Identifier(this=col.name.lower(), quoted=False))",
+        replacement="col.set(\"this\", sqlglot_exp.Identifier(this=col.name, quoted=False))",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
+    ),
+    Mutant(
+        name="mariadb-having-on-spelling-variant-key-is-not-refused",
+        source_path="matview/planner.py",
+        original="if self.subdialect != EngineSubdialect.MARIADB or not self.view.having_clause:",
+        replacement="if True:",
+        target_test="test_mysql_refusal_rules.HavingOnSpellingVariantKey.test_mariadb_refuses_a_predicate_that_tells_spellings_apart_and_names_the_remedy",
+    ),
+    Mutant(
+        name="mariadb-having-refusal-covers-keys-spelled-alike",
+        source_path="matview/planner.py",
+        original="            if spelling_variant:\n                raise UnsupportedMaterializedViewError(\n                    f\"View '{self.logical_view_name}' reads the group key",
+        replacement="            if True:\n                raise UnsupportedMaterializedViewError(\n                    f\"View '{self.logical_view_name}' reads the group key",
+        target_test="test_mysql_refusal_rules.HavingOnSpellingVariantKey.test_mariadb_keeps_a_predicate_every_spelling_answers_alike",
+    ),
+    Mutant(
+        name="mariadb-having-refusal-covers-collation-invariant-comparisons",
+        source_path="matview/planner.py",
+        original="            if _is_collation_invariant_key_use(node):\n                continue\n",
+        replacement="",
+        target_test="test_mysql_refusal_rules.HavingOnSpellingVariantKey.test_mariadb_keeps_a_predicate_every_spelling_answers_alike",
+    ),
+    Mutant(
+        name="having-key-compared-with-any-operand-is-collation-invariant",
+        source_path="matview/planner.py",
+        original="        return isinstance(other, sqlglot_exp.Null) or (isinstance(other, sqlglot_exp.Literal) and other.is_string)",
+        replacement="        return True",
+        target_test="test_mysql_refusal_rules.HavingOnSpellingVariantKey.test_mariadb_refuses_a_predicate_that_tells_spellings_apart_and_names_the_remedy",
+    ),
+    Mutant(
+        name="having-reads-a-group-key-from-its-source-column-name",
+        source_path="matview/planner.py",
+        original="else _extract_agg_calls_from_expr(self._having_over_stored_group_keys(v.having_clause))",
+        replacement="else _extract_agg_calls_from_expr(v.having_clause)",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
+    ),
+    Mutant(
+        name="having-reads-group-keys-after-the-aggregates-became-store-columns",
+        source_path="matview/planner.py",
+        original="else _extract_agg_calls_from_expr(self._having_over_stored_group_keys(v.having_clause))",
+        replacement="else (lambda r: (self._having_over_stored_group_keys(r[0]), r[1]))(_extract_agg_calls_from_expr(v.having_clause))",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_an_aggregate_named_like_a_key_column_is_not_a_key_reference",
+    ),
+    Mutant(
+        name="having-key-match-keeps-the-table-qualifier",
+        source_path="matview/planner.py",
+        original="                    if single_source:\n                        col.set(\"table\", None)\n",
+        replacement="",
+        target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',
@@ -2940,8 +3039,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-determinism-generate-materialized-view-unchecked",
         source_path="matview/manager.py",
-        original='        view_spec = with_sqlite_function_classes(schema_sql_or_dict, view_spec)\n',
-        replacement='        pass\n',
+        original='        view_spec = with_sqlite_builtin_functions(\n            schema_sql_or_dict, with_sqlite_function_classes(schema_sql_or_dict, view_spec)\n        )\n',
+        replacement='        view_spec = with_sqlite_builtin_functions(schema_sql_or_dict, view_spec)\n',
         target_test=(
             "test_native_function_classification.SqliteApplicationFunctionDeterminismTests.test_generate_materialized_view_with_a_connection_refuses_too"
         ),
@@ -3795,6 +3894,477 @@ MUTANTS = (
         replacement="    if derived_source and False:\n",
         target_test="test_matview_sync.TestGeneratorAndManagerCodePaths.test_04_engine_limitations_warnings_and_errors",
     ),
+    Mutant(
+        name='sqlite-integer-argument-case-branches-not-checked',
+        source_path='matview/planner.py',
+        original='            return all(\n                r is None or isinstance(r, sqlglot_exp.Null) or self._sqlite_provably_integer(r, root, seen)\n                for r in results\n            )\n',
+        replacement='            return True\n',
+        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-rowid-alias-not-recognized',
+        source_path='matview/planner.py',
+        original='            if declared.is_rowid_alias:\n                return True\n',
+        replacement='            if declared.is_rowid_alias and False:\n                return True\n',
+        target_test='test_sqlite_integer_provability.TestProvablyIntegerArgumentsRegister.test_provably_integer_arguments_register_and_equal_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-any-primary-key-read-as-rowid-alias',
+        source_path='matview/planner.py',
+        original='            if declared.is_rowid_alias:\n                return True\n',
+        replacement='            if declared.is_rowid_alias or declared.primary_key:\n                return True\n',
+        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-unlocated-derived-column-accepted',
+        source_path='matview/planner.py',
+        original='        return outputs is not None and all(\n',
+        replacement='        return outputs is None or all(\n',
+        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-arithmetic-accepted',
+        source_path='matview/planner.py',
+        original='        if isinstance(arg, self._SQLITE_INTEGER_OPERATORS):\n',
+        replacement='        if isinstance(arg, (sqlglot_exp.Binary, *self._SQLITE_INTEGER_OPERATORS)):\n',
+        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-main-qualifier-read-as-another-schema',
+        source_path='matview/planner.py',
+        original='                elif db is None or ascii_fold(db.name) == "main":\n',
+        replacement='                elif db is None:\n',
+        target_test='test_sqlite_integer_provability.TestProvablyIntegerArgumentsRegister.test_strict_table_with_schema_qualifier_keeps_its_integer_typing',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-generated-expression-not-checked',
+        source_path='matview/planner.py',
+        original='                return id(declared) not in seen and self._sqlite_generated_is_integer(source, declared, seen)\n',
+        replacement='                return True\n',
+        target_test='test_sqlite_integer_provability.TestGeneratedColumns.test_generated_column_with_an_unprovable_expression_or_another_affinity_is_refused',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-generated-affinity-not-checked',
+        source_path='matview/planner.py',
+        original='            if norm_type(declared.data_type) not in ("INT", "INTEGER"):\n                return False  # another affinity converts an integer (REAL, TEXT) or none is applied\n',
+        replacement='',
+        target_test='test_sqlite_integer_provability.TestGeneratedColumns.test_generated_column_with_an_unprovable_expression_or_another_affinity_is_refused',
+    ),
+    Mutant(
+        name='sqlite-integer-argument-non-strict-column-accepted',
+        source_path='matview/planner.py',
+        original='            return source.strict\n',
+        replacement='            return True\n',
+        target_test='test_sqlite_integer_provability.TestUnprovableArgumentsStayRefused.test_unprovable_arguments_are_still_refused_as_float',
+    ),
+    Mutant(
+        name='sqlite-float-refusal-message-claims-floats-are-accumulated',
+        source_path='matview/planner.py',
+        original='            "accumulate(s) floating-point values" if self.dialect != Dialect.SQLITE else\n',
+        replacement='            "accumulate(s) floating-point values" if True else\n',
+        target_test='test_sqlite_integer_provability.TestRefusalWording.test_refusal_message_names_the_missing_proof_and_leads_with_strict',
+    ),
+    Mutant(
+        name='sqlite-float-remedy-schema-change-printed-when-it-covers-only-some-calls',
+        source_path='matview/planner.py',
+        original='            if ts is None or not self._sqlite_sum_call(fn):\n                return out\n',
+        replacement='            if ts is None or not self._sqlite_sum_call(fn):\n                continue\n',
+        target_test='test_sqlite_integer_provability.TestPrintedRemediesRegister.test_every_printed_remedy_registers_and_equals_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-float-remedies-not-ordered-by-fidelity',
+        source_path='matview/planner.py',
+        original='            return [r for r in own if r["kind"] == "schema_change"] + [\n                r for r in own if r["kind"] != "schema_change"\n            ] + remedies\n',
+        replacement='            return remedies + own\n',
+        target_test='test_sqlite_integer_provability.TestPrintedRemediesRegister.test_every_printed_remedy_registers_and_equals_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-writer-refusal-names-the-internal-api',
+        source_path='matview/dialects/emitters.py',
+        original='_SQLITE_WRITER_REFUSAL = "matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)"\n',
+        replacement='_SQLITE_WRITER_REFUSAL = "matview: write refused: run configure_sqlite_connection() (REPLACE conflicts)"\n',
+        target_test='test_sqlite_writer_connections.WriterInitializerTests.test_uninitialized_writer_is_refused_on_every_conflict_path',
+    ),
+    Mutant(
+        name='sqlite-cte-name-shadows-a-schema-qualified-table',
+        source_path='matview/sql_frontend.py',
+        original='scope_ctes=frozenset() if node.args.get("db") else scope_ctes)',
+        replacement='scope_ctes=scope_ctes)',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_schema_qualified_table_inside_a_cte_of_the_same_name_is_the_table',
+    ),
+    Mutant(
+        name='sqlite-parenthesized-plain-view-keeps-its-parentheses',
+        source_path='matview/sql_frontend.py',
+        original='if isinstance(wrapper, sqlglot_exp.Subquery) and wrapper.this is node and not wrapper.args.get("alias"):',
+        replacement='if False:',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_parenthesized_plain_view_is_inlined_like_a_bare_one',
+    ),
+    Mutant(
+        name='sqlite-qualified-star-over-a-join-not-refused',
+        source_path='matview/dialects/sqlite.py',
+        original='        if any(isinstance(s, sqlglot_exp.Column) for s in stars):\n',
+        replacement='        if False:\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_that_cannot_be_stored_is_refused_and_the_listed_columns_register',
+    ),
+    Mutant(
+        name='sqlite-star-over-a-non-table-source-not-refused',
+        source_path='matview/dialects/sqlite.py',
+        original='        elif any(ts is None for ts in schemas):\n',
+        replacement='        elif False:\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_that_cannot_be_stored_is_refused_and_the_listed_columns_register',
+    ),
+    Mutant(
+        name='sqlite-star-over-tables-sharing-a-column-name-not-refused',
+        source_path='matview/dialects/sqlite.py',
+        original='            shared = sorted(n for n, k in counts.items() if k > 1)\n',
+        replacement='            shared = []\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_that_cannot_be_stored_is_refused_and_the_listed_columns_register',
+    ),
+    Mutant(
+        name='sqlite-cte-name-visible-outside-the-scope-that-declares-it',
+        source_path='matview/planner.py',
+        original='                    return (None,) if unusable else (found[0].this,)\n            node = node.parent\n        return None\n',
+        replacement='                    return (None,) if unusable else (found[0].this,)\n            node = node.parent\n        for c in table.root().find_all(sqlglot_exp.CTE):\n            if (c.alias or "").lower() == name:\n                return (c.this,)\n        return None\n',
+        target_test='test_sqlite_integer_provability.TestLexicalCteScope.test_cte_declared_in_a_nested_scope_does_not_hide_the_table_outside_it',
+    ),
+    Mutant(
+        name='sqlite-qualified-star-in-a-derived-body-not-recognised',
+        source_path='matview/planner.py',
+        original='            or (isinstance(p.unalias(), sqlglot_exp.Column) and isinstance(p.unalias().this, sqlglot_exp.Star))\n',
+        replacement='            or False\n',
+        target_test='test_sqlite_integer_provability.TestLexicalCteScope.test_star_projecting_set_operation_body_does_not_hide_a_real_column',
+    ),
+    Mutant(
+        name='sqlite-star-using-column-counted-as-shared',
+        source_path='matview/dialects/sqlite.py',
+        original='                        collapsed = {ascii_fold(u.name) for u in join.args["using"]}\n',
+        replacement='                        collapsed = set()\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_over_a_join_collapses_the_using_and_natural_columns_and_registers',
+    ),
+    Mutant(
+        name='sqlite-star-natural-column-counted-as-shared',
+        source_path='matview/dialects/sqlite.py',
+        original='                        collapsed = set(counts)\n',
+        replacement='                        collapsed = set()\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_over_a_join_collapses_the_using_and_natural_columns_and_registers',
+    ),
+    Mutant(
+        name='sqlite-star-collapses-every-shared-name',
+        source_path='matview/dialects/sqlite.py',
+        original='                    elif str(join.args.get("method") or "").upper() == "NATURAL":\n',
+        replacement='                    else:\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_star_over_a_join_still_refuses_the_shared_names_that_using_does_not_collapse',
+    ),
+    Mutant(
+        name='sqlite-builtin-trusted-without-a-function-catalog',
+        source_path='matview/planner.py',
+        original='        if not builtins or self._sqlite_user_source(node) is None:\n            return False\n',
+        replacement='        if not builtins or self._sqlite_user_source(node) is None:\n            builtins = tuple(self._SQLITE_BUILTIN_CALLS)\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_offline_generation_assumes_no_built_in_to_be_the_one_that_runs',
+    ),
+    Mutant(
+        name='sqlite-like-operator-trusted-despite-a-replacement',
+        source_path='matview/planner.py',
+        original='        if type(arg) in self._SQLITE_OPERATOR_FUNCTIONS:\n            return self._sqlite_builtin_runs(arg)\n',
+        replacement='        if type(arg) in self._SQLITE_OPERATOR_FUNCTIONS:\n            return True\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
+    ),
+    Mutant(
+        name='sqlite-built-in-call-trusted-despite-a-replacement',
+        source_path='matview/planner.py',
+        original='        if not isinstance(arg, sqlglot_exp.Func) or not self._sqlite_builtin_runs(arg):\n',
+        replacement='        if not isinstance(arg, sqlglot_exp.Func):\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
+    ),
+    Mutant(
+        name='sqlite-built-in-call-blocked-by-an-unrelated-replacement',
+        source_path='matview/native_functions.py',
+        original='    return tuple(sorted(builtin - application))\n',
+        replacement='    return tuple(sorted(builtin)) if not application else ()\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_functions_that_replace_other_built_ins_do_not_block_the_view',
+    ),
+    Mutant(
+        name='sqlite-true-false-always-literals',
+        source_path='matview/planner.py',
+        original='            return self._sqlite_boolean_is_literal(root)\n',
+        replacement='            return True\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_true_and_false_are_literals_only_where_no_column_has_that_name',
+    ),
+    Mutant(
+        name='sqlite-true-false-never-literals',
+        source_path='matview/planner.py',
+        original='        return not keywords & set(named)\n',
+        replacement='        return False\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_true_and_false_stay_literals_when_a_column_is_named_otherwise',
+    ),
+    Mutant(
+        name='sqlite-alias-named-true-ignored',
+        source_path='matview/planner.py',
+        original='        return not keywords & set(named)\n',
+        replacement='        return True\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_true_and_false_are_columns_where_an_alias_or_a_column_list_names_them',
+    ),
+    Mutant(
+        name='sqlite-cte-name-folded-beyond-ascii',
+        source_path='matview/planner.py',
+        original='ascii_fold(c.alias or "") == name]',
+        replacement='(c.alias or "").lower() == name]',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_a_cte_named_like_a_table_up_to_non_ascii_case_is_not_the_table',
+    ),
+    Mutant(
+        name='sqlite-cte-column-list-ignored',
+        source_path='matview/planner.py',
+        original='                    unusable = len(found) > 1 or found[0].args["alias"].columns or with_node.args.get("recursive")\n',
+        replacement='                    unusable = len(found) > 1 or with_node.args.get("recursive")\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_a_column_list_renames_the_columns_of_a_cte_by_position',
+    ),
+    Mutant(
+        name='sqlite-call-name-taken-from-the-sqlglot-class',
+        source_path='matview/planner.py',
+        original='        if written is None or written not in builtins:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
+        replacement='        written = node.sql_name().upper()\n        if written not in builtins:\n            return False\n        return True\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_an_application_function_under_any_such_name_never_diverges_from_the_live_view',
+    ),
+    Mutant(
+        name='sqlite-written-name-not-checked-against-the-catalog',
+        source_path='matview/planner.py',
+        original='        if written is None or written not in builtins:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
+        replacement='        if written is None:\n            return False\n        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())\n',
+        target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
+    ),
+    Mutant(
+        name='sqlite-text-of-an-inlined-plain-view-trusted',
+        source_path='matview/planner.py',
+        original='        if self.raw_view.referenced_plain_views:\n            return False\n',
+        replacement='        if False:\n            return False\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted',
+    ),
+    Mutant(
+        name='sqlite-rewritten-text-trusted-whatever-its-calls',
+        source_path='matview/planner.py',
+        original='        return self._sqlite_trusted_call_tokens(self.view.raw_select_sql) == self._sqlite_trusted_call_tokens(user_sql)\n',
+        replacement='        return True\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_text_that_matview_rewrote_names_the_users_calls_only_while_every_trusted_name_keeps_its_count',
+    ),
+    Mutant(
+        name='sqlite-generated-column-text-trusted-by-name',
+        source_path='matview/planner.py',
+        original="        # (the stored expression is rendered by sqlglot, not the user's text: no call is trusted by name in it)\n",
+        replacement='        expr.meta["source_sql"] = column.generation_expr\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_call_inside_a_generated_column_is_not_trusted_by_name',
+    ),
+    Mutant(
+        name='sqlite-cast-type-of-regenerated-text-trusted',
+        source_path='matview/planner.py',
+        original='        if root is None or self._sqlite_user_source(root) is None:\n',
+        replacement='        if root is None:\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted',
+    ),
+    Mutant(
+        name='sqlite-view-without-a-base-table-not-refused',
+        source_path='matview/planner.py',
+        original='        if not v.referenced_tables:\n            raise UnsupportedMaterializedViewError(\n',
+        replacement='        if False:\n            raise UnsupportedMaterializedViewError(\n',
+        target_test='test_sqlite_from_shapes.SqliteFromShapeTests.test_view_that_reads_no_base_table_is_refused_with_a_remedy_that_registers',
+    ),
+    # PostgreSQL identifier case (fold what the user wrote once, quote the catalog spelling).
+    Mutant(
+        name="pg-fold-also-rewrites-quoted-identifiers",
+        source_path="matview/sql_frontend.py",
+        original='if ident.args.get("quoted") or start is None or end is None or not _has_ascii_upper(name):\n            continue\n        if sql[start : end + 1] == name:\n',
+        replacement='if start is None or end is None or not _has_ascii_upper(name):\n            continue\n        if True:\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_unquoted_identifiers_fold_and_everything_else_is_kept",
+    ),
+    Mutant(
+        name="pg-upper-case-name-emitted-unquoted",
+        source_path="matview/sql_frontend.py",
+        original='        or (dialect == Dialect.POSTGRES and _has_ascii_upper(raw))\n',
+        replacement='        or False\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_names_with_upper_case_are_quoted_and_other_dialects_are_unchanged",
+    ),
+    Mutant(
+        name="pg-generated-object-names-keep-upper-case",
+        source_path="matview/dialects/base.py",
+        original='            or (self.dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in stem))\n',
+        replacement='            or False\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_view_and_column_case_reach_the_generated_code_exactly",
+    ),
+    Mutant(
+        name="pg-schema-text-not-folded",
+        source_path="matview/sql_frontend.py",
+        original='        if eff_dialect == Dialect.POSTGRES:\n            raw_stmt_s = fold_postgres_unquoted_identifiers(raw_stmt_s)\n',
+        replacement='        if False:\n            raw_stmt_s = fold_postgres_unquoted_identifiers(raw_stmt_s)\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_view_and_column_case_reach_the_generated_code_exactly",
+    ),
+    Mutant(
+        name="pg-view-text-not-folded",
+        source_path="matview/sql_frontend.py",
+        original='        clean = fold_postgres_unquoted_identifiers(clean)\n',
+        replacement='        clean = clean\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_view_and_column_case_reach_the_generated_code_exactly",
+    ),
+    Mutant(
+        name="pg-columns-differing-only-in-case-not-refused",
+        source_path="matview/planner.py",
+        original='            self._refuse_read_columns_differing_only_in_case()\n',
+        replacement='            pass\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
+    ),
+    # GROUP BY the primary key with items over non-key columns (algebraic delta carries only functions of the key).
+    Mutant(
+        name="single-table-algebraic-ignores-items-over-non-key-columns",
+        source_path="matview/planner.py",
+        original='        if not self._non_aggregate_items_follow_group_columns():\n            return False\n\n        allowed_aggs = {',
+        replacement='        allowed_aggs = {',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="join-algebraic-ignores-items-over-non-key-columns",
+        source_path="matview/planner.py",
+        original='        if not self._non_aggregate_items_follow_group_columns():\n            return False\n\n        # Only INNER JOIN',
+        replacement='        # Only INNER JOIN',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="group-column-comparison-accepts-any-column",
+        source_path="matview/planner.py",
+        original='                if not any(\n                    n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols\n                ):\n',
+        replacement='                if not any(\n                    True and (not col.table or not q or q == col.table.lower()) for q, n in group_cols\n                ):\n',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="group-column-comparison-ignores-the-qualifier",
+        source_path="matview/planner.py",
+        original='                if not any(\n                    n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols\n                ):\n',
+        replacement='                if not any(\n                    n == col.name.lower() for q, n in group_cols\n                ):\n',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="primary-key-group-still-refuses-ungrouped-column",
+        source_path="matview/planner.py",
+        original='                            and not key_determines_row\n',
+        replacement='',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="group-columns-taken-from-non-injective-group-expressions",
+        source_path="matview/planner.py",
+        original='            if isinstance(node, sqlglot_exp.Column):\n                group_cols.update(_column_refs(node))\n',
+        replacement='            group_cols.update(_column_refs(node))\n',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="items-checked-before-aggregates-are-split-out",
+        source_path="matview/planner.py",
+        original='for it in (*self.view.select_items, *self._working_select_items):',
+        replacement='for it in self._working_select_items:',
+        target_test="test_p1_engine_codegen.TestGroupByKeyDeterminingNonKeyColumns.test_routing_follows_the_key_columns",
+    ),
+    Mutant(
+        name="pg-user-index-columns-not-folded",
+        source_path="matview/sql_frontend.py",
+        original='    if dialect != Dialect.POSTGRES or not fragment:\n        return fragment\n',
+        replacement='    return fragment\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_user_index_specs_fold_unquoted_names_like_the_view_text",
+    ),
+    Mutant(
+        name="pg-case-collision-refuses-views-that-read-neither-spelling",
+        source_path="matview/planner.py",
+        original='if len(spellings) > 1 and (rel.lower() in stars or fold in reads.get(rel.lower(), ())):',
+        replacement='if len(spellings) > 1:',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_no_twin_column_is_not_refused",
+    ),
+    Mutant(
+        name="generated-helper-names-keep-the-alias-case",
+        source_path="matview/sql_frontend.py",
+        original='    return ascii_fold(cleaned.strip("_")) or "col"\n',
+        replacement='    return cleaned.strip("_") or "col"\n',
+        target_test="test_p1_quote_identifiers.TestMixedCaseAliasesAcrossStrategies.test_generated_postgres_names_are_lower_case_and_spelled_one_way",
+    ),
+    Mutant(
+        name="distinct-over-a-grouped-query-recomputed-per-group",
+        source_path="matview/planner.py",
+        original='            # Per-group recompute does not de-duplicate rows of different groups.\n            and (not v.has_top_level_distinct or self._distinct_keeps_group_key())\n',
+        replacement='',
+        target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_routing",
+    ),
+    Mutant(
+        name="distinct-group-key-check-accepts-any-select-list",
+        source_path="matview/planner.py",
+        original='            if not any(_same_group_expr(group, item) for item in items):\n                return False\n',
+        replacement='',
+        target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_routing",
+    ),
+    Mutant(
+        name="group-expression-parentheses-not-unwrapped",
+        source_path="matview/planner.py",
+        original='    while isinstance(node, (sqlglot_exp.Collate, sqlglot_exp.Paren)):\n        node = node.this\n    return node\n',
+        replacement='    while isinstance(node, sqlglot_exp.Collate):\n        node = node.this\n    return node\n',
+        target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
+    ),
+    Mutant(
+        name="pg-user-view-name-not-folded",
+        source_path="matview/manager.py",
+        original='        folded = self._resolve_catalog_name(ascii_fold(name), catalog)\n        return folded if folded in catalog else self._resolve_catalog_name(name, catalog)\n',
+        replacement='        return self._resolve_catalog_name(name, catalog)\n',
+        target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_postgres_names_resolve_like_the_server_reads_them",
+    ),
+    Mutant(
+        name="pg-quoted-user-view-name-not-exact",
+        source_path="matview/manager.py",
+        original='        if len(name) >= 2 and name[0] == name[-1] == \'"\':\n            return self._resolve_catalog_name(name[1:-1].replace(\'""\', \'"\'), catalog)\n',
+        replacement='',
+        target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_postgres_names_resolve_like_the_server_reads_them",
+    ),
+    Mutant(
+        name="pg-view-reference-not-quoted",
+        source_path="matview/manager.py",
+        original='        return \'"\' + catalog_name.replace(\'"\', \'""\') + \'"\'\n',
+        replacement='        return catalog_name\n',
+        target_test="test_p1_quote_identifiers.TestUserViewNameResolution.test_view_reference_names_exactly_the_registered_view",
+    ),
+    Mutant(
+        name="twin-refusal-counts-count-star-as-a-read",
+        source_path="matview/planner.py",
+        original='        elif isinstance(parent, sqlglot_exp.Select):  # SELECT *\n            stars |= set(aliases.get(id(parent), {}).values())\n',
+        replacement='        else:\n            stars |= {t for named in scopes(star) for t in named.values()}\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_no_twin_column_is_not_refused",
+    ),
+    Mutant(
+        name="twin-refusal-attributes-a-qualified-column-to-every-table",
+        source_path="matview/planner.py",
+        original='                if qualifier in named:\n                    return {named[qualifier]}\n',
+        replacement='                if qualifier in named:\n                    return set(named.values())\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_no_twin_column_is_not_refused",
+    ),
+    Mutant(
+        name="twin-refusal-ignores-unqualified-columns",
+        source_path="matview/planner.py",
+        original='                if found:\n                    return found\n',
+        replacement='                if found:\n                    pass\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
+    ),
+    Mutant(
+        name="twin-refusal-ignores-an-alias-star",
+        source_path="matview/planner.py",
+        original='            stars |= owners_of(parent.table.lower(), None, star)\n',
+        replacement='            pass\n',
+        target_test="test_p1_quote_identifiers.TestPostgresIdentifierCase.test_a_view_reading_a_twin_column_is_refused_with_a_remedy",
+    ),
+    Mutant(
+        name="distinct-collated-select-item-taken-for-the-group-key",
+        source_path="matview/planner.py",
+        original='    while isinstance(a, sqlglot_exp.Paren):\n        a = a.this\n    while isinstance(b, sqlglot_exp.Paren):\n        b = b.this\n',
+        replacement='    while isinstance(a, (sqlglot_exp.Paren, sqlglot_exp.Collate)):\n        a = a.this\n    while isinstance(b, (sqlglot_exp.Paren, sqlglot_exp.Collate)):\n        b = b.this\n',
+        target_test="test_p1_engine_codegen.TestDistinctOverGroupedQueries.test_a_collated_select_item_is_not_the_group_key",
+    ),
+    Mutant(
+        name="group-expression-match-reads-the-qualifier-as-part-of-the-expression",
+        source_path="matview/planner.py",
+        original="    return bare_a == bare_b\n",
+        replacement="    return False\n",
+        target_test="test_p1_engine_codegen.TestGroupExpressionSpelling.test_parenthesised_and_collated_group_expressions_stay_algebraic",
+    ),
 )
 
 
@@ -4068,36 +4638,24 @@ def _select(names: Iterable[str]) -> List[Mutant]:
     return [by_name[n] for n in wanted]
 
 
-def _parse_shard(text: str) -> Tuple[int, int]:
-    try:
-        index_s, count_s = text.split("/")
-        index, count = int(index_s), int(count_s)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"expected INDEX/COUNT, got {text!r}") from None
-    if count < 1 or not 0 <= index < count:
-        raise argparse.ArgumentTypeError(f"shard {text!r}: need 0 <= INDEX < COUNT")
-    return index, count
+def run_order(mutants: Sequence[Mutant]) -> List[Mutant]:
+    """The order the workers take ``mutants`` in: round-robin over the target tests,
+    the targets with the most mutants first (ties by name).
 
-
-def shard_of(mutants: Sequence[Mutant], index: int, count: int) -> List[Mutant]:
-    """The ``index``-th of ``count`` disjoint shards of ``mutants``.
-
-    Mutants that share a target test stay together, so each target's pristine
-    baseline runs in exactly one shard. Target groups are dealt greedily (the
-    heaviest first, one baseline plus one run per mutant) to the least loaded
-    shard, which keeps the shards balanced. The partition depends only on the
-    catalogue, so every mutant belongs to exactly one shard.
+    The first round holds one mutant of every target, which runs that target's
+    baseline (``_Baselines``), so the workers seldom wait for a baseline another
+    worker is still running; a target's later mutants are spread over the run
+    rather than queued back to back at its end. Costs are not known in advance:
+    the round-robin bounds the tail to about one target-test run. The result is
+    a permutation of ``mutants`` that keeps each target's mutants in catalogue
+    order.
     """
     groups: dict[str, List[Mutant]] = {}
     for mutant in mutants:
         groups.setdefault(mutant.target_test, []).append(mutant)
-    load = [0] * count
-    owner: dict[str, int] = {}
-    for target, members in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        shard = min(range(count), key=lambda i: (load[i], i))
-        owner[target] = shard
-        load[shard] += 1 + len(members)
-    return [m for m in mutants if owner[m.target_test] == index]
+    ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    rounds = max((len(members) for members in groups.values()), default=0)
+    return [members[r] for r in range(rounds) for _, members in ordered if r < len(members)]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -4105,8 +4663,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("names", nargs="*", metavar="NAME", help="run only these mutants (default: all)")
     ap.add_argument("--list", action="store_true", help="list mutants and their target tests")
     ap.add_argument("--jobs", type=int, default=1, help="mutants run at the same time (default 1)")
-    ap.add_argument("--shard", type=_parse_shard, metavar="I/N", default=None,
-                    help="run only the I-th of N disjoint shards of the selected mutants (0-based)")
     args = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.jobs < 1:
         ap.error("--jobs must be >= 1")
@@ -4116,12 +4672,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     try:
         validate_catalog(MUTANTS)
-        selected = _select(args.names)
+        selected = run_order(_select(args.names))
     except RuntimeError as exc:
         print(f"MUTATION TESTING FAILED: {exc}", file=sys.stderr)
         return 1
-    if args.shard is not None:
-        selected = shard_of(selected, *args.shard)
 
     failures: List[str] = []
     baselines = _Baselines()

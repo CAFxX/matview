@@ -628,7 +628,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
+            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
         )
     WHERE
         NEW.probe_key = 0

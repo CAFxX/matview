@@ -121,6 +121,68 @@ class SQLiteDialectMixin(MixinHost):
             lambda call: f"{str(call.name).upper()}/{len(call.expressions)}" in scalars,
         )
 
+    def _refuse_sqlite_unnamed_star_columns(self) -> None:
+        """Refuse a ``*`` over a join whose stored columns cannot be named.
+
+        The stored table takes the column names of the base tables a ``*`` reads. A qualified ``a.*`` next to
+        other sources, a source that is not a base table (a subquery, a CTE, a function), or two tables that
+        share a column name (SQLite names the second ``id:1``) leave the stored table with fewer columns than
+        the query returns, and the first write fails with a raw ``N values for M columns``."""
+        if self.dialect != Dialect.SQLITE:
+            return
+        try:
+            root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return
+        if not isinstance(root, sqlglot_exp.Select) or not root.args.get("joins") or root.args.get("from_") is None:
+            return  # one source keeps its expansion (a set operation takes the names of its first arm)
+        stars = [
+            p for p in root.expressions
+            if isinstance(p, sqlglot_exp.Star) or (isinstance(p, sqlglot_exp.Column) and isinstance(p.this, sqlglot_exp.Star))
+        ]
+        if not stars:
+            return
+        # SQLite folds ASCII case only. A CTE of the name anywhere in the statement makes the source count as a
+        # CTE: only ever a refusal, never a registration.
+        ctes = {ascii_fold(c.alias) for c in root.find_all(sqlglot_exp.CTE) if c.alias}
+        by_name = {ascii_fold(k): ts for k, ts in self.schemas.items()}
+        sources = [root.args["from_"].this, *(j.this for j in root.args["joins"])]
+        schemas = [
+            by_name.get(ascii_fold(s.name))
+            if isinstance(s, sqlglot_exp.Table) and ascii_fold(s.name) not in ctes
+            and (not s.args.get("db") or ascii_fold(s.args["db"].name) == "main") else None
+            for s in sources
+        ]
+        why: Optional[str] = None
+        if any(isinstance(s, sqlglot_exp.Column) for s in stars):
+            why = f"{stars[0].sql(dialect='sqlite')} is read next to other sources"
+        elif any(ts is None for ts in schemas):
+            why = "a source it reads is not a base table (a subquery, CTE or function)"
+        else:
+            counts: Dict[str, int] = {}
+            for position, ts in enumerate(schemas):
+                assert ts is not None
+                # `*` lists a column named by USING (or shared by a NATURAL join) once: it is not a collision.
+                collapsed: Set[str] = set()
+                if position:
+                    join = root.args["joins"][position - 1]
+                    if join.args.get("using"):
+                        collapsed = {ascii_fold(u.name) for u in join.args["using"]}
+                    elif str(join.args.get("method") or "").upper() == "NATURAL":
+                        collapsed = set(counts)
+                for name in {ascii_fold(c) for c in ts.columns} - collapsed:
+                    counts[name] = counts.get(name, 0) + 1
+            shared = sorted(n for n, k in counts.items() if k > 1)
+            if shared:
+                why = f"the tables it joins share the column name(s) {', '.join(shared)}"
+        if why is None:
+            return
+        raise UnsupportedMaterializedViewError(
+            f"View '{self.logical_view_name}': `SELECT *` over a join cannot be stored, because {why}, so the "
+            f"stored columns cannot be named like the query's. Remedy: list the output columns, each with a "
+            f"distinct name (for example `SELECT a.id AS a_id, b.id AS b_id, ...`)."
+        )
+
     def _refuse_sqlite_ungrouped_columns(self) -> None:
         """Refuse a grouped SELECT that reads a column outside every aggregate and every GROUP BY key.
 

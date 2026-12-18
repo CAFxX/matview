@@ -873,6 +873,23 @@ def with_sqlite_function_classes(conn: Any, spec: ViewSpec) -> ViewSpec:
     return replace(spec, nondeterministic_calls=nondeterministic, application_functions=application)
 
 
+def sqlite_builtin_functions(conn: Any) -> Optional[Tuple[str, ...]]:
+    """UPPER names of the SQLite built-in functions of ``conn`` that no application-defined function of any kind
+    replaces, from ``PRAGMA function_list`` (``builtin`` 1 and 0). None when the catalog cannot be read."""
+    try:
+        rows = _rows(conn, "PRAGMA function_list")
+    except Exception:
+        return None
+    builtin = {str(r[0]).upper() for r in rows if int(r[1]) == 1}
+    application = {str(r[0]).upper() for r in rows if int(r[1]) == 0}
+    return tuple(sorted(builtin - application))
+
+
+def with_sqlite_builtin_functions(conn: Any, spec: ViewSpec) -> ViewSpec:
+    """``spec`` with ``sqlite_builtin_functions`` recorded from ``conn``."""
+    return replace(spec, sqlite_builtin_functions=sqlite_builtin_functions(conn))
+
+
 def overridden_modelled_functions(conn: Any, spec: ViewSpec, dialect: Dialect) -> List[Tuple[str, str]]:
     """Built-in functions that sqlglot models (min, max, abs, lower, md5, ...)
     for which the engine also has a user-defined function of the same name

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import warnings
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -45,6 +45,7 @@ from .scope_resolver import (
 )
 from .engines import (
     AggFunc,
+    ascii_fold,
     Dialect,
     EngineLimitationError,
     EngineLimitationWarning,
@@ -63,6 +64,7 @@ from .logical_ir import (
     MaterializedViewPlan,
     PlanDiagnostics,
     SelectItem,
+    TableSchema,
     ViewSpec,
 )
 from .sql_type_text import parse_type_text, type_head_word
@@ -72,6 +74,7 @@ from .sql_frontend import (
     _FN_TO_AGG_ENUM,
     _STATISTICAL_ALIAS_NAMES,
     _contains_aggregate_call,
+    _is_aggregate_call_node,
     _extract_cte_names_and_strip_with,
     _extract_set_op_branches_from_ast,
     _extract_verbatim_cte_or_subquery_sql,
@@ -162,6 +165,39 @@ def _projects_subquery(sql_text: str, dialect: Dialect) -> bool:
     return any(sub is not node for sub in node.find_all(sqlglot_exp.Subquery, sqlglot_exp.Select))
 
 
+_COLLATION_INVARIANT_COMPARISONS = (
+    sqlglot_exp.EQ,
+    sqlglot_exp.NEQ,
+    sqlglot_exp.LT,
+    sqlglot_exp.LTE,
+    sqlglot_exp.GT,
+    sqlglot_exp.GTE,
+    sqlglot_exp.NullSafeEQ,
+    sqlglot_exp.NullSafeNEQ,
+)
+
+
+def _is_collation_invariant_key_use(node: sqlglot_exp.Expr) -> bool:
+    """True when ``node`` (a reference to a group key) is only compared with string literals or NULL, or tested for
+    NULL: the key's own collation decides the comparison, so every spelling the collation merges (case, trailing
+    spaces) gives the same answer. Anything else (``BINARY k``, ``LENGTH(k)``, ``k LIKE ...``, a comparison with
+    another column or with an explicit ``COLLATE``) can tell the spellings apart."""
+    parent = node.parent
+    if isinstance(parent, sqlglot_exp.Is):
+        return parent.this is node and isinstance(parent.expression, sqlglot_exp.Null)
+
+    def constant(other: Optional[sqlglot_exp.Expr]) -> bool:
+        return isinstance(other, sqlglot_exp.Null) or (isinstance(other, sqlglot_exp.Literal) and other.is_string)
+
+    if isinstance(parent, _COLLATION_INVARIANT_COMPARISONS):
+        return constant(parent.expression if parent.this is node else parent.this)
+    if isinstance(parent, sqlglot_exp.In):
+        return parent.this is node and not parent.args.get("query") and all(constant(e) for e in parent.expressions)
+    if isinstance(parent, sqlglot_exp.Between):
+        return parent.this is node and constant(parent.args.get("low")) and constant(parent.args.get("high"))
+    return False
+
+
 def _has_subquery_aggregate(sql_text: str, dialect: Dialect) -> bool:
     """Whether an aggregate appears inside a (scalar) subquery of `sql_text`:
     it belongs to that subquery, not to the view's groups."""
@@ -206,6 +242,106 @@ def _is_exact_numeric_type(data_type: str, sg_dialect: str) -> bool:
     return dt is not None and dt.this in (
         sqlglot_exp.DataType.Type.DECIMAL, sqlglot_exp.DataType.Type.UDECIMAL, sqlglot_exp.DataType.Type.BIGDECIMAL,
     )
+
+
+def _columns_read_per_table(
+    tree: sqlglot_exp.Expr, columns_of: Mapping[str, Set[str]]
+) -> Tuple[Dict[str, Set[str]], Set[str]]:
+    """What a view reads of each base table it names: ``({table: {lower-cased
+    column names}}, {tables read through * or alias.*})``, tables lower-cased.
+    ``columns_of`` maps a table to its lower-cased column names.
+
+    Names resolve like SQL does, innermost SELECT first: a qualified column
+    belongs to the table its qualifier names in the nearest SELECT that names
+    it; an unqualified one to the tables of the nearest SELECT that have a
+    column of that name. A qualifier that names a derived table or a CTE owns no
+    base table (what it reads is read by the columns inside it), and
+    ``COUNT(*)`` reads no column."""
+    aliases: Dict[int, Dict[str, str]] = {}  # SELECT -> {alias or name: table}
+    for node in tree.find_all(sqlglot_exp.Table):
+        scope = node.find_ancestor(sqlglot_exp.Select)
+        if scope is None:
+            continue
+        named = aliases.setdefault(id(scope), {})
+        named[node.name.lower()] = node.name.lower()
+        named[(node.alias_or_name or "").lower()] = node.name.lower()
+
+    def scopes(node: sqlglot_exp.Expr) -> Iterator[Dict[str, str]]:
+        select = node.find_ancestor(sqlglot_exp.Select)
+        while select is not None:
+            yield aliases.get(id(select), {})
+            select = select.find_ancestor(sqlglot_exp.Select)
+
+    def owners_of(qualifier: str, column: Optional[str], node: sqlglot_exp.Expr) -> Set[str]:
+        for named in scopes(node):
+            if qualifier:
+                if qualifier in named:
+                    return {named[qualifier]}
+            else:
+                found = {t for t in named.values() if column in columns_of.get(t, ())}
+                if found:
+                    return found
+        return set()
+
+    reads: Dict[str, Set[str]] = {}
+    stars: Set[str] = set()
+    for star in tree.find_all(sqlglot_exp.Star):
+        parent = star.parent
+        if isinstance(parent, sqlglot_exp.Column):  # alias.*
+            stars |= owners_of(parent.table.lower(), None, star)
+        elif isinstance(parent, sqlglot_exp.Select):  # SELECT *
+            stars |= set(aliases.get(id(parent), {}).values())
+    for col in tree.find_all(sqlglot_exp.Column):
+        if isinstance(col.this, sqlglot_exp.Star):
+            continue
+        for owner in owners_of(col.table.lower(), col.name.lower(), col):
+            reads.setdefault(owner, set()).add(col.name.lower())
+    return reads, stars
+
+
+def _unwrap_group_expr(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+    """``(g + w)`` and ``g + w COLLATE NOCASE`` group by what ``g + w`` groups by."""
+    while isinstance(node, (sqlglot_exp.Collate, sqlglot_exp.Paren)):
+        node = node.this
+    return node
+
+
+def _same_expr_modulo_qualifiers(a: sqlglot_exp.Expr, b: sqlglot_exp.Expr) -> bool:
+    """Whether ``a`` and ``b`` are the same expression, a column qualifier counting
+    only when both spellings of that column have one (``ik.s + ik.s`` is the group
+    expression ``s + s``: an unqualified column of a valid view is unambiguous)."""
+    if a == b:
+        return True
+    ca, cb = list(a.find_all(sqlglot_exp.Column)), list(b.find_all(sqlglot_exp.Column))
+    if len(ca) != len(cb) or not ca:
+        return False
+    if any(x.table and y.table and x.table.lower() != y.table.lower() for x, y in zip(ca, cb)):
+        return False
+    bare_a, bare_b = a.copy(), b.copy()
+    for tree in (bare_a, bare_b):
+        for col in tree.find_all(sqlglot_exp.Column):
+            col.set("table", None)
+    return bare_a == bare_b
+
+
+def _same_group_expr(a: sqlglot_exp.Expr, b: sqlglot_exp.Expr) -> bool:
+    """Whether a select item IS a GROUP BY expression, as a DISTINCT over the
+    grouped rows sees it: columns match by name (and by qualifier when both have
+    one), parentheses do not matter, a collation does. ``s COLLATE NOCASE`` is
+    not the key ``s``: DISTINCT compares it under NOCASE while the groups differ
+    by case, so it can merge rows of different groups."""
+    while isinstance(a, sqlglot_exp.Paren):
+        a = a.this
+    while isinstance(b, sqlglot_exp.Paren):
+        b = b.this
+    if isinstance(a, sqlglot_exp.Column) and isinstance(b, sqlglot_exp.Column):
+        return a.name.lower() == b.name.lower() and (not a.table or not b.table or a.table.lower() == b.table.lower())
+    return a == b
+
+
+def _column_refs(node: sqlglot_exp.Expr) -> Set[Tuple[str, str]]:
+    """The ``(qualifier, name)`` pairs, lower-cased, of every column ``node`` reads."""
+    return {(c.table.lower(), c.name.lower()) for c in node.find_all(sqlglot_exp.Column)}
 
 class PlannerMixin(MixinHost):
     """Planner methods for view unwrapping, decomposition, validation, strategy selection, and indexing."""
@@ -824,14 +960,134 @@ class PlannerMixin(MixinHost):
         "STATS_VAR", "STATS_VAR_POP", "STATS_VAR_SAMP", "STATS_STDDEV", "STATS_STDDEV_POP", "STATS_STDDEV_SAMP",
     })
 
-    def _sqlite_provably_integer(self, arg: Any, root: Any) -> bool:
-        """SQLite: whether every value of ``arg`` is an INTEGER (never REAL):
-        an integer literal, ``CAST(... AS INTEGER)`` (always an integer:
-        fractions truncated, TEXT converted), or a bare non-generated column of
-        a STRICT table declared INT/INTEGER. Any arithmetic is unprovable (an int64
-        overflow yields REAL), and so is a column of a non-STRICT table (any
-        declared type stores 1.5 as REAL) or of a derived table / CTE."""
-        while isinstance(arg, sqlglot_exp.Paren):
+    _SQLITE_ROWID_NAMES = frozenset({"rowid", "_rowid_", "oid"})
+    # Operators whose SQLite value is an INTEGER (or NULL) whatever their operands: comparisons and boolean operators
+    # yield 0/1. Nothing can replace them.
+    _SQLITE_INTEGER_OPERATORS = (
+        sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
+        sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ, sqlglot_exp.Is, sqlglot_exp.In, sqlglot_exp.Between,
+        sqlglot_exp.Not, sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Exists,
+    )
+    # Operators SQLite implements by calling a function of that name, which an application may replace:
+    # ``x LIKE y`` is like(y, x), ``x GLOB y`` is glob(y, x).
+    _SQLITE_OPERATOR_FUNCTIONS = {sqlglot_exp.Like: "LIKE", sqlglot_exp.Glob: "GLOB"}
+    # The built-in calls whose value is an INTEGER (or NULL) whatever their operands (LENGTH counts characters, INSTR
+    # is a position, UNICODE a code point, COUNT and the ranking window functions count rows), or that return one of
+    # their operands (integer when every operand is): the name SQLite is called with -> the sqlglot classes it may
+    # be read into. The name is the one written in the SQL (see _sqlite_written_name), never a class's own.
+    _SQLITE_INTEGER_FUNCTIONS = (
+        sqlglot_exp.Length, sqlglot_exp.StrPosition, sqlglot_exp.Unicode, sqlglot_exp.Count,
+        sqlglot_exp.RowNumber, sqlglot_exp.Rank, sqlglot_exp.DenseRank, sqlglot_exp.Ntile,
+    )
+    _SQLITE_BUILTIN_CALLS: Dict[str, Tuple[type, ...]] = {
+        "LENGTH": (sqlglot_exp.Length,), "INSTR": (sqlglot_exp.StrPosition,), "UNICODE": (sqlglot_exp.Unicode,),
+        "COUNT": (sqlglot_exp.Count,), "ROW_NUMBER": (sqlglot_exp.RowNumber,), "RANK": (sqlglot_exp.Rank,),
+        "DENSE_RANK": (sqlglot_exp.DenseRank,), "NTILE": (sqlglot_exp.Ntile,),
+        "COALESCE": (sqlglot_exp.Coalesce,), "IFNULL": (sqlglot_exp.Coalesce,), "IIF": (sqlglot_exp.If,),
+        "NULLIF": (sqlglot_exp.Nullif,), "MIN": (sqlglot_exp.Min, sqlglot_exp.Least),
+        "MAX": (sqlglot_exp.Max, sqlglot_exp.Greatest),
+    }
+
+    @classmethod
+    def _sqlite_trusted_call_tokens(cls, sql: str) -> Dict[str, int]:
+        """How many times each name of ``_SQLITE_BUILTIN_CALLS`` is written as a call (a plain word before a
+        parenthesis) in ``sql``; {} when it cannot be tokenized."""
+        try:
+            tokens = sqlglot.tokens.Tokenizer().tokenize(sql)
+        except sqlglot.errors.SqlglotError:
+            return {}
+        counts: Dict[str, int] = {}
+        for token, following in zip(tokens, tokens[1:]):
+            name = token.text.upper()
+            if (
+                following.token_type == SQLGlotTokenType.L_PAREN
+                and token.token_type not in (SQLGlotTokenType.STRING, SQLGlotTokenType.IDENTIFIER)
+                and name in cls._SQLITE_BUILTIN_CALLS
+            ):
+                counts[name] = counts.get(name, 0) + 1
+        return counts
+
+    def _sqlite_text_names_the_users_calls(self) -> bool:
+        """Whether the text the view is maintained from still names its calls as the user wrote them. matview
+        rewrites that text (a plain view inlined, a CTE or derived table inlined) and sqlglot renames functions when
+        it renders (``char_length`` -> ``LENGTH``, ``nvl`` -> ``COALESCE``), which would make an application function
+        look like the built-in. Never when a plain view was inlined; otherwise only when every trusted name is
+        written as often as in the user's own text (a rename moves a call from one name to another, a duplicated or
+        dropped call changes a count), whichever way the text was rewritten."""
+        if self.raw_view.referenced_plain_views:
+            return False
+        user_sql = self.raw_view.original_select_sql or self.raw_view.raw_select_sql
+        return self._sqlite_trusted_call_tokens(self.view.raw_select_sql) == self._sqlite_trusted_call_tokens(user_sql)
+
+    @staticmethod
+    def _sqlite_user_source(node: Any) -> Optional[str]:
+        """The SQL text, as the user wrote it, that ``node`` was parsed from; None when the text is not the user's
+        own (matview regenerated it: a plain view inlined, a generated column's expression rendered by sqlglot),
+        since sqlglot renames functions (``char_length`` -> ``LENGTH``, ``nvl`` -> ``COALESCE``) and CAST types when it
+        renders. Only the trees parsed from the user's own text carry a ``source_sql``."""
+        while node is not None:
+            if "source_sql" in node.meta:
+                return node.meta["source_sql"]
+            node = node.parent
+        return None
+
+    @classmethod
+    def _sqlite_written_name(cls, node: Any) -> Optional[str]:
+        """UPPER name a call is written with in the SQL, read back from the source text at the position sqlglot
+        recorded for the call (its ``start`` / ``end`` meta), or None when that cannot be recovered: the call came
+        from other syntax, or the position or text is not that of a plain unquoted name. sqlglot reads many names
+        into one class (``CHAR_LENGTH``, ``LEN`` into Length, ``NVL`` into Coalesce, ``GREATEST`` into Greatest);
+        what SQLite calls is what is written."""
+        start, end = node.meta.get("start"), node.meta.get("end")
+        source = cls._sqlite_user_source(node)
+        if start is None or end is None or source is None:
+            return None
+        text = source[start:end + 1]
+        return text.upper() if text.isascii() and text.isidentifier() else None
+
+    def _sqlite_builtin_runs(self, node: Any) -> bool:
+        """Whether the call or operator ``node`` runs SQLite's own implementation: the name it is written with is a
+        built-in of the connection that no application function replaces, and sqlglot read it into a class that name
+        can be (``_SQLITE_BUILTIN_CALLS``). A call whose written name cannot be recovered is not trusted, nor is any
+        call when the connection's function catalog was not read or is empty. This is the single decision point for
+        trusting a built-in by name."""
+        builtins = self.view.sqlite_builtin_functions
+        if not builtins or self._sqlite_user_source(node) is None:
+            return False
+        written = self._sqlite_written_name(node)  # None unless the text is the user's own
+        if type(node) in self._SQLITE_OPERATOR_FUNCTIONS:
+            # ``x LIKE y`` has no position of its own; ``LIKE(y, x)`` is written as the function.
+            operator = self._SQLITE_OPERATOR_FUNCTIONS[type(node)]
+            return (node.meta.get("start") is None or written == operator) and operator in builtins
+        if written is None or written not in builtins:
+            return False
+        return type(node) in self._SQLITE_BUILTIN_CALLS.get(written, ())
+
+    def _sqlite_boolean_is_literal(self, root: Any) -> bool:
+        """Whether a bare TRUE / FALSE is the literal: SQLite reads a column of that name instead, wherever one is
+        visible, so the literal is trusted only when no column of any table, alias, CTE or derived table of the
+        view is named TRUE or FALSE (ASCII case folded)."""
+        keywords = {"true", "false"}
+        if any(ascii_fold(c) in keywords for ts in self.schemas.values() for c in ts.columns):
+            return False
+        named = [ascii_fold(a.alias) for a in root.find_all(sqlglot_exp.Alias)]
+        named += [ascii_fold(c.name) for ta in root.find_all(sqlglot_exp.TableAlias) for c in ta.columns]
+        return not keywords & set(named)
+
+    def _sqlite_provably_integer(self, arg: Any, root: Any, seen: FrozenSet[int] = frozenset()) -> bool:
+        """SQLite: whether every value of ``arg`` is an INTEGER or NULL (never REAL, TEXT or BLOB), so that a SUM
+        over it is exact whatever the row order. Provable BY CONSTRUCTION: only the forms listed here are, and
+        anything else is not. An integer literal (TRUE / FALSE where no column has that name), ``CAST(... AS
+        INTEGER)`` (fractions truncated, TEXT converted), a comparison or boolean operator (LIKE and GLOB while no
+        application function replaces them), LENGTH, INSTR, UNICODE, COUNT and the ranking window functions,
+        COALESCE / NULLIF / IIF / MIN / MAX of provable operands (each only while its built-in runs: see
+        _sqlite_builtin_runs), a CASE whose every result is provable, an INTEGER PRIMARY KEY rowid alias or the
+        implicit rowid, a bare non-generated INT/INTEGER column of a STRICT table, and a column of a subquery or CTE
+        whose defining expression is provable. Arithmetic is unprovable (an int64 overflow yields REAL), and so are
+        ABS and SUM (they raise "integer overflow" in the trigger that evaluates them rather than on a read of the
+        live view), and any other column (a non-STRICT column stores 1.5 as REAL whatever its declared type).
+        ``seen`` guards a recursive CTE."""
+        while isinstance(arg, (sqlglot_exp.Paren, sqlglot_exp.Alias)):
             arg = arg.this
         limit = 2 ** 63 - 1
         if isinstance(arg, sqlglot_exp.Neg) and isinstance(arg.this, sqlglot_exp.Literal):
@@ -840,25 +1096,116 @@ class PlannerMixin(MixinHost):
             text = str(arg.this)
             # SQLite reads a literal outside int64 as REAL.
             return not arg.args.get("is_string") and is_unsigned_int_literal(text) and int(text) <= limit
+        if isinstance(arg, sqlglot_exp.Boolean):
+            return self._sqlite_boolean_is_literal(root)
+        if isinstance(arg, self._SQLITE_INTEGER_OPERATORS):
+            return True
+        if type(arg) in self._SQLITE_OPERATOR_FUNCTIONS:
+            return self._sqlite_builtin_runs(arg)
         if isinstance(arg, sqlglot_exp.Cast):
             # CAST applies the affinity of the type name AS WRITTEN (sqlglot
             # normalizes LONG to BIGINT, but SQLite gives LONG NUMERIC affinity):
             # INTEGER affinity, the only one that always yields an integer, is a
             # type name containing "INT".
             return "INT" in self._sqlite_cast_type_texts().get(id(arg), "").upper()
-        if isinstance(arg, (sqlglot_exp.Least, sqlglot_exp.Greatest)) and arg.this is not None:
-            return self._sqlite_provably_integer(arg.this, root) and all(
-                self._sqlite_provably_integer(x, root) for x in arg.expressions
+        if isinstance(arg, sqlglot_exp.Column):
+            return self._sqlite_column_is_integer(arg, root, seen)
+        if isinstance(arg, sqlglot_exp.Case):
+            results = [i.args.get("true") for i in arg.args.get("ifs") or []] + [arg.args.get("default")]
+            # A missing ELSE and a literal NULL result are NULL: no value of another storage class.
+            return all(
+                r is None or isinstance(r, sqlglot_exp.Null) or self._sqlite_provably_integer(r, root, seen)
+                for r in results
             )
-        if not isinstance(arg, sqlglot_exp.Column) or not arg.name:
+        if isinstance(arg, (sqlglot_exp.Window, sqlglot_exp.Filter)):
+            return self._sqlite_provably_integer(arg.this, root, seen)
+        if not isinstance(arg, sqlglot_exp.Func) or not self._sqlite_builtin_runs(arg):
             return False
-        ts = self._sqlite_column_table(arg, root)
-        if ts is None or not ts.strict:
+        if isinstance(arg, self._SQLITE_INTEGER_FUNCTIONS):
+            return True
+        operands: List[Any]
+        if isinstance(arg, (sqlglot_exp.Least, sqlglot_exp.Greatest, sqlglot_exp.Coalesce)):
+            operands = [arg.this, *arg.expressions]
+        elif isinstance(arg, sqlglot_exp.If):
+            operands = [arg.args.get("true"), arg.args.get("false")]
+        elif isinstance(arg, (sqlglot_exp.Nullif, sqlglot_exp.Min, sqlglot_exp.Max)):
+            operands = [arg.this]
+        else:
             return False
-        col = {c.lower(): d for c, d in ts.columns.items()}.get(arg.name.lower())
-        # STRICT does not type-check generated columns (SQLite 3.46 and older
-        # store REAL in a GENERATED INTEGER column).
-        return col is not None and not col.generated and norm_type(col.data_type) in ("INT", "INTEGER")
+        return all(
+            o is None or self._sqlite_provably_integer(o.expressions[0] if isinstance(o, sqlglot_exp.Distinct) else o, root, seen)
+            for o in operands
+        )
+
+    def _sqlite_column_is_integer(self, col: Any, root: Any, seen: FrozenSet[int]) -> bool:
+        """Whether every value of a column reference is an INTEGER or NULL (see _sqlite_provably_integer)."""
+        source = self._sqlite_column_source(col, root)
+        if isinstance(source, TableSchema):
+            declared = {ascii_fold(c): d for c, d in source.columns.items()}.get(ascii_fold(col.name))
+            if declared is None:
+                # No declared column of that name: the implicit rowid of a table that has one.
+                return ascii_fold(col.name) in self._SQLITE_ROWID_NAMES and not source.without_rowid
+            # An INTEGER PRIMARY KEY is the rowid itself: always an integer, STRICT or not.
+            if declared.is_rowid_alias:
+                return True
+            if norm_type(declared.data_type) not in ("INT", "INTEGER"):
+                return False  # another affinity converts an integer (REAL, TEXT) or none is applied
+            if declared.generated:
+                # STRICT does not type-check generated columns (SQLite 3.46 and older store REAL in a GENERATED
+                # INTEGER column): it is an integer when its expression is, in STRICT and plain tables alike.
+                return id(declared) not in seen and self._sqlite_generated_is_integer(source, declared, seen)
+            return source.strict
+        if source is None or id(source) in seen:
+            return False
+        outputs = self._sqlite_derived_outputs(source, col.name)
+        return outputs is not None and all(
+            self._sqlite_provably_integer(o, root, seen | {id(source)}) for o in outputs
+        )
+
+    def _sqlite_generated_is_integer(self, table: TableSchema, column: ColumnDef, seen: FrozenSet[int]) -> bool:
+        """Whether the expression of a generated column of ``table`` is provably an integer (see
+        _sqlite_provably_integer), judged over the table it belongs to."""
+        if not column.generation_expr:
+            return False
+        try:
+            expr = parse_sql_ast(column.generation_expr, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return False
+        # (the stored expression is rendered by sqlglot, not the user's text: no call is trusted by name in it)
+        scope = sqlglot_exp.select(expr).from_(sqlglot_exp.Table(this=sqlglot_exp.to_identifier(table.name, quoted=True)))
+        return self._sqlite_provably_integer(scope.expressions[0], scope, seen | {id(column)})
+
+    @staticmethod
+    def _sqlite_derived_outputs(body: Any, name: str) -> Optional[List[Any]]:
+        """The expression(s) a subquery or CTE body (a SELECT, or a set operation of SELECTs) produces for its
+        output column ``name``, one per branch; None when the column cannot be located (a ``*``, a repeated name)."""
+        branches: List[Any] = []
+        stack = [body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, sqlglot_exp.Subquery):
+                node = node.this
+            if isinstance(node, sqlglot_exp.SetOperation):
+                stack += [node.expression, node.this]
+            elif isinstance(node, sqlglot_exp.Select):
+                branches.append(node)
+            else:
+                return None
+        first = branches[0]  # the left-most branch names the columns
+        if any(
+            isinstance(p.unalias(), sqlglot_exp.Star)
+            or (isinstance(p.unalias(), sqlglot_exp.Column) and isinstance(p.unalias().this, sqlglot_exp.Star))
+            for b in branches
+            for p in b.expressions
+        ):  # `*` or `alias.*` (not COUNT(*)) hides the names
+            return None
+        names = [ascii_fold(p.alias_or_name) for p in first.expressions]
+        if names.count(ascii_fold(name)) != 1:
+            return None
+        at = names.index(ascii_fold(name))
+        if any(len(b.expressions) != len(names) for b in branches):
+            return None
+        return [b.expressions[at] for b in branches]
 
     def _sqlite_cast_type_texts(self) -> Dict[int, str]:
         """id(Cast node of the classification tree) -> the CAST's type name as
@@ -870,8 +1217,8 @@ class PlannerMixin(MixinHost):
         out: Dict[int, str] = {}
         self._sqlite_cast_texts = out
         root = getattr(self, "_sqlite_float_root", None)
-        if root is None:
-            return out
+        if root is None or self._sqlite_user_source(root) is None:
+            return out  # a CAST type of regenerated text is not what the user wrote
         try:
             tokens = sqlglot.tokens.Tokenizer().tokenize(self.view.raw_select_sql)
         except sqlglot.errors.SqlglotError:
@@ -904,23 +1251,65 @@ class PlannerMixin(MixinHost):
     def _sqlite_column_table(self, col: Any, root: Any) -> Any:
         """The base TableSchema a column of ``root`` reads, or None (derived
         table, CTE, ambiguous or unknown)."""
+        source = self._sqlite_column_source(col, root)
+        return source if isinstance(source, TableSchema) else None
+
+    @staticmethod
+    def _sqlite_visible_cte(table: Any) -> Optional[Tuple[Any]]:
+        """``(body,)`` of the CTE an unqualified table reference names, resolved by lexical scope: SQLite makes
+        every CTE of a WITH visible to the statement that owns it, to that statement's nested scopes and to the
+        other CTEs of the same WITH (before or after), and to nothing outside. The innermost declaration wins.
+        ``(None,)`` when the name cannot be told apart by name (declared twice in one WITH, given a column list,
+        or recursive); None when it names no CTE at all, so the name is a base table."""
+        name = ascii_fold(table.name)
+        node = table.parent
+        while node is not None:
+            with_node = node.args.get("with_") or node.args.get("with")
+            if isinstance(with_node, sqlglot_exp.With):
+                found = [c for c in with_node.expressions if isinstance(c, sqlglot_exp.CTE) and ascii_fold(c.alias or "") == name]
+                if found:
+                    unusable = len(found) > 1 or found[0].args["alias"].columns or with_node.args.get("recursive")
+                    return (None,) if unusable else (found[0].this,)
+            node = node.parent
+        return None
+
+    def _sqlite_column_source(self, col: Any, root: Any) -> Any:
+        """What a column of ``root`` reads: the base TableSchema (a table of the
+        main schema), the body (SELECT or set operation) of the derived table
+        or CTE it comes from, or None (ambiguous, another schema, unknown)."""
         sel = col.find_ancestor(sqlglot_exp.Select)
         if sel is None:
             return None
-        ctes = {c.alias.lower() for c in root.find_all(sqlglot_exp.CTE) if c.alias}
+        schemas = {ascii_fold(k): ts for k, ts in self.schemas.items()}  # SQLite folds ASCII case only
         sources: Dict[str, Any] = {}
         from_ = sel.args.get("from_") or sel.args.get("from")
         nodes = ([from_.this] if from_ is not None else []) + [j.this for j in sel.args.get("joins") or []]
         for n in nodes:
+            src: Any = None
             if isinstance(n, sqlglot_exp.Table):
-                name = n.name.lower()
-                ts = None if name in ctes or n.args.get("db") else self._schemas_lower.get(name)
-                sources[(n.alias_or_name or "").lower()] = ts
-            else:
-                sources[(getattr(n, "alias_or_name", "") or "").lower()] = None
+                db = n.args.get("db")
+                visible = self._sqlite_visible_cte(n) if not db else None
+                if visible is not None:
+                    src = visible[0]
+                elif db is None or ascii_fold(db.name) == "main":
+                    src = schemas.get(ascii_fold(n.name))
+            elif isinstance(n, sqlglot_exp.Subquery):
+                alias = n.args.get("alias")
+                # A column list renames the body's columns by position: not resolvable by name.
+                src = None if alias is not None and alias.columns else n.this
+            sources[ascii_fold(getattr(n, "alias_or_name", "") or "")] = src
         if col.table:
-            return sources.get(col.table.lower())
-        hits = [ts for ts in sources.values() if ts is None or col.name.lower() in {c.lower() for c in ts.columns}]
+            return sources.get(ascii_fold(col.table))
+        name = ascii_fold(col.name)
+
+        def has(src: Any) -> bool:
+            if isinstance(src, TableSchema):
+                return name in {ascii_fold(c) for c in src.columns} or (
+                    name in self._SQLITE_ROWID_NAMES and not src.without_rowid
+                )
+            return True  # a derived body may expose the name (a `*` hides it): an unresolved candidate
+
+        hits = [src for src in sources.values() if src is None or has(src)]
         return hits[0] if len(hits) == 1 else None
 
     def _is_sqlite_float_accumulator(self, upper_name: str) -> bool:
@@ -946,6 +1335,8 @@ class PlannerMixin(MixinHost):
             root = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return out
+        if self._sqlite_text_names_the_users_calls():
+            root.meta["source_sql"] = self.view.raw_select_sql  # the text the calls' positions refer to
         self._sqlite_float_root = root
         for fn in root.find_all(sqlglot_exp.Func):
             name = (fn.name if isinstance(fn, sqlglot_exp.Anonymous) else fn.sql_name()).upper()
@@ -1484,7 +1875,12 @@ class PlannerMixin(MixinHost):
             },
         ]
         if self.dialect == Dialect.SQLITE:
-            return remedies + self._sqlite_float_remedies()
+            # Ordered by fidelity: the schema change leaves the view as written, a CAST rewrite changes the
+            # definition (maintained exactly), the opt-ins relax the guarantee.
+            own = self._sqlite_float_remedies()
+            return [r for r in own if r["kind"] == "schema_change"] + [
+                r for r in own if r["kind"] != "schema_change"
+            ] + remedies
         sg = _sqlglot_dialect(self.dialect)
         if not self._remedy_text_is_the_definition():
             return remedies  # the definition was rewritten (inlined views, flattened derived tables)
@@ -1652,19 +2048,34 @@ class PlannerMixin(MixinHost):
             self._attach_view_sql(batch, sql, left_out)
             out += batch
         root = getattr(self, "_sqlite_float_root", None)
-        for sql, fn in nodes:
+        # One remedy for the whole view: a schema change that leaves any flagged call unproven would be refused
+        # in turn, so it is printed only when it covers every call (a bare column of a base table each).
+        declare: Dict[str, List[str]] = {}
+        for _, fn in nodes:
             arg = fn.expressions[0] if isinstance(fn, sqlglot_exp.Anonymous) and fn.expressions else fn.this
             if isinstance(arg, sqlglot_exp.Distinct):
                 arg = arg.expressions[0] if arg.expressions else None
             ts = self._sqlite_column_table(arg, root) if isinstance(arg, sqlglot_exp.Column) and root is not None else None
-            if ts is not None:
-                out.append({
-                    "kind": "schema_change", "target": sql,
-                    "replacement": f"declare table {ts.name} STRICT with column {arg.name} INTEGER",
-                    "note": "a schema change you choose: STRICT INTEGER rejects non-integer values, "
-                            "and the aggregate is then exact under the default",
-                })
+            if ts is None or not self._sqlite_sum_call(fn):
+                return out
+            columns = declare.setdefault(ts.name, [])
+            if arg.name not in columns:
+                columns.append(arg.name)
+        out.append({
+            "kind": "schema_change", "target": ", ".join(dict.fromkeys(sql for sql, _ in nodes)),
+            "replacement": "; ".join(
+                f"declare table {t} STRICT with column{'s' if len(c) > 1 else ''} {', '.join(c)} INTEGER"
+                for t, c in declare.items()
+            ),
+            "note": "a schema change you choose: STRICT INTEGER rejects non-integer values, "
+                    "and the aggregate is then exact under the default",
+        })
         return out
+
+    def _sqlite_sum_call(self, fn: Any) -> bool:
+        """Whether ``fn`` is a SUM/AVG/TOTAL call (not a floating-point variance or deviation)."""
+        name = (fn.name if isinstance(fn, sqlglot_exp.Anonymous) else fn.sql_name()).upper()
+        return name in self._SQLITE_SUM_FN_NAMES
 
     def _refuse_plan_dependent_float_by_default(self) -> None:
         """Default: an order-sensitive floating-point aggregate is refused. Its
@@ -1684,8 +2095,14 @@ class PlannerMixin(MixinHost):
             else "SQLite" if self.dialect == Dialect.SQLITE
             else ("MariaDB" if self.subdialect == EngineSubdialect.MARIADB else "MySQL")
         )
+        accumulated = (
+            "accumulate(s) floating-point values" if self.dialect != Dialect.SQLITE else
+            "may accumulate floating-point values (SQLite cannot prove the argument is always an integer: a column "
+            "of a table that is not STRICT is not type-enforced, and arithmetic or REAL values are not exact; "
+            "declaring the table STRICT with an INTEGER column is the first remedy)"
+        )
         message = (
-            f"View '{self.logical_view_name}' refused: {', '.join(exprs)} accumulate(s) floating-point values, "
+            f"View '{self.logical_view_name}' refused: {', '.join(exprs)} {accumulated}, "
             f"and the live view's result depends on the order its plan reads the rows (floating-point addition "
             f"is not associative: 1e16 + 1.5 - 1e16 is 2.0 or 1.5). On {engine} that plan can change with no "
             f"write (ANALYZE or auto-analyze statistics, planner settings, a parallel read), changing the live "
@@ -2066,6 +2483,7 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
+            sqlite_builtin_functions=v.sqlite_builtin_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
@@ -2408,6 +2826,7 @@ class PlannerMixin(MixinHost):
             native_result_types=v.native_result_types,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
+            sqlite_builtin_functions=v.sqlite_builtin_functions,
             engine_tables=v.engine_tables,
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
@@ -2598,10 +3017,12 @@ class PlannerMixin(MixinHost):
 
         rewritten_having: Optional[str] = None
         if v.having_clause:
+            # The group keys are read before the aggregates become store columns: a store column of an aggregate
+            # may carry the name of a group key's source column.
             rh, ok_h = (
                 (v.having_clause, False)
                 if v.having_clause in subquery_agg_texts
-                else _extract_agg_calls_from_expr(v.having_clause)
+                else _extract_agg_calls_from_expr(self._having_over_stored_group_keys(v.having_clause))
             )
             if ok_h:
                 # Also strip table qualifiers on group columns in HAVING if they match group aliases
@@ -2651,6 +3072,121 @@ class PlannerMixin(MixinHost):
 
         return work_items, reader_exprs, extra_having_items, rewritten_having, all_ok
 
+    def _having_group_key_lookup(self) -> Callable[[sqlglot_exp.Expr], Optional[Tuple[str, str]]]:
+        """``lookup(node)``: ``(group expression, store column)`` when ``node`` is a group key of the view that a
+        HAVING reads outside aggregates, windows and subqueries (matched on the key's spelling, whatever the
+        letter case of its identifiers and, for a single source, its table qualifier), else None."""
+        sg_d = _sqlglot_dialect(self.dialect)
+        single_source = len(self.view.joins) <= 1
+
+        def key_of(node: sqlglot_exp.Expr) -> str:
+            node = node.copy()
+            for col in [node, *node.find_all(sqlglot_exp.Column)]:
+                if isinstance(col, sqlglot_exp.Column):
+                    if single_source:
+                        col.set("table", None)
+                    col.set("this", sqlglot_exp.Identifier(this=col.name.lower(), quoted=False))
+            return node.sql(sg_d)
+
+        keys: Dict[str, Tuple[str, str]] = {}
+        for group_expr in self._resolve_effective_group_by_exprs():
+            try:
+                keys[key_of(parse_sql_ast(group_expr, dialect=self.dialect))] = (group_expr, self._group_col_alias(group_expr))
+            except sqlglot.errors.SqlglotError:
+                continue
+
+        def lookup(node: sqlglot_exp.Expr) -> Optional[Tuple[str, str]]:
+            if isinstance(node, (sqlglot_exp.Literal, sqlglot_exp.Boolean, sqlglot_exp.Null, sqlglot_exp.Identifier)):
+                return None
+            if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:
+                return None
+            return keys.get(key_of(node))
+
+        return lookup
+
+    def _having_over_stored_group_keys(self, having: str) -> str:
+        """``having`` with each reference to a group key (outside aggregates and subqueries) replaced by the store
+        column that holds the key: the reader filters the store, whose key column carries the select alias or,
+        when the key is not selected, the hidden ``__mv_grp_*`` name, never the source column's."""
+        lookup = self._having_group_key_lookup()
+        try:
+            root = parse_sql_ast(having, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return having
+        changed = False
+
+        def to_stored(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            nonlocal changed
+            found = lookup(node)
+            if found is None or (isinstance(node, sqlglot_exp.Column) and not node.table and node.name == found[1]):
+                return node
+            changed = True
+            return parse_sql_ast(self._q(found[1]), dialect=self.dialect)
+
+        rewritten = root.transform(to_stored)
+        return rewritten.sql(_sqlglot_dialect(self.dialect)) if changed else having
+
+    def _having_with_select_aliases_resolved(self, root: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``root`` (a HAVING) with each unqualified name that is a SELECT alias replaced by the aliased expression.
+
+        MySQL and MariaDB resolve a name in HAVING to a select alias before a base column (measured on MySQL 8.4 and
+        MariaDB 11.8: ``SELECT o AS cs ... HAVING cs = 10`` reads ``o``), so a reference means the expression its
+        alias stands for, however it is spelled. An alias of an aggregate is left alone, and so is any name inside an
+        aggregate, a window or a subquery, where it reads base columns."""
+        aliased = {it.alias.lower(): it for it in self.view.select_items}
+        if len(aliased) != len(self.view.select_items):
+            return root  # an alias named twice is ambiguous: the server refuses it, nothing is resolved here
+
+        def resolve(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            if not isinstance(node, sqlglot_exp.Column) or node.table:
+                return node
+            item = aliased.get(node.name.lower())
+            if item is None or item.is_aggregate:
+                return node
+            if node.find_ancestor(sqlglot_exp.AggFunc, sqlglot_exp.Window, sqlglot_exp.Query) is not None:
+                return node
+            return parse_sql_ast(item.raw_expr, dialect=self.dialect)
+
+        return root.transform(resolve)
+
+    def _refuse_having_on_spelling_variant_key(self) -> None:
+        """MariaDB: refuse a HAVING that reads a group key whose rows can differ in spelling.
+
+        MariaDB moves the part of a top-level SELECT's HAVING that holds no aggregate in front of the grouping and
+        evaluates it on each row; the same query as an INSERT..SELECT, a derived table or a CREATE TABLE ... AS
+        evaluates it on the group's first row (measured on MariaDB 11.8: ``GROUP BY cs HAVING BINARY cs = 'a '``
+        over 'a', 'A', 'a ' under utf8mb4_unicode_ci returns one group of one row for the SELECT and none for the
+        others). That is the same thing while every row of a group has the key's value; it is not under a
+        collation that merges spellings. A view read as a SELECT cannot then be refreshed from its own query nor
+        recomputed per group, and the store holds one spelling per group: no strategy is exact, so it is refused.
+        MySQL evaluates the HAVING on the group in every context and keeps the view supported."""
+        if self.subdialect != EngineSubdialect.MARIADB or not self.view.having_clause:
+            return
+        lookup = self._having_group_key_lookup()
+        try:
+            root = self._having_with_select_aliases_resolved(parse_sql_ast(self.view.having_clause, dialect=self.dialect))
+        except sqlglot.errors.SqlglotError:
+            return
+        for node in root.walk():
+            found = lookup(node)
+            if found is None:
+                continue
+            if _is_collation_invariant_key_use(node):
+                continue
+            try:
+                spelling_variant = self._key_spelling_sensitive(self._key_class_for_key(found[0]))
+            except UnsupportedMaterializedViewError:
+                spelling_variant = True  # a key whose collation cannot be derived is not known to be spelled alike
+            if spelling_variant:
+                raise UnsupportedMaterializedViewError(
+                    f"View '{self.logical_view_name}' reads the group key {found[0].strip()} in HAVING, and rows of "
+                    "one group can differ in its spelling (case, trailing spaces) under its collation: MariaDB "
+                    "evaluates a HAVING without aggregates on each row of a SELECT, but on the first row of a "
+                    "group when the same query fills a table, so no maintenance strategy can reproduce the "
+                    "SELECT. Filter on the key when reading the view instead of in HAVING, or give the key a "
+                    "binary NO PAD collation (utf8mb4_nopad_bin), under which every row of a group is spelled alike."
+                )
+
     def _resolve_effective_group_by_exprs(self) -> Tuple[str, ...]:
         if not self.view.group_by_cols:
             return ()
@@ -2669,8 +3205,9 @@ class PlannerMixin(MixinHost):
         sg_dialect = _sqlglot_dialect(self.dialect)
         for g in self.view.group_by_cols:
             gs = g.strip()
-            if _is_positional_ref(gs, self.dialect):
-                pos = int(gs) - 1
+            position = _group_by_position(gs, self.dialect, self.subdialect)
+            if position is not None:
+                pos = position - 1
                 if 0 <= pos < len(self.view.select_items):
                     resolved.append(self.view.select_items[pos].raw_expr.strip())
                     continue
@@ -2755,6 +3292,8 @@ class PlannerMixin(MixinHost):
             return False
         if v.where_clause and _has_subquery_ast(v.where_clause, dialect=self.dialect):
             return False
+        if not self._non_aggregate_items_follow_group_columns():
+            return False
 
         allowed_aggs = {
             AggFunc.COUNT_STAR,
@@ -2809,6 +3348,65 @@ class PlannerMixin(MixinHost):
                     return True
         return False
 
+    def _non_aggregate_items_follow_group_columns(self) -> bool:
+        """Whether every column a select item reads outside its aggregate calls
+        is a GROUP BY column, or sits inside a subexpression that is itself a
+        GROUP BY expression.
+
+        The algebraic delta keeps such an item next to the group key and merges
+        delta rows per key, which is exact only when the item is a function of
+        the key (``upper(s)`` grouped by ``s``). An item over other columns is
+        legal when the key determines them (PostgreSQL and MySQL accept
+        ``concat(s, v)`` grouped by the primary key): its value changes with the
+        row while the key stays, so the delta rows of one key disagree
+        (``ON CONFLICT DO UPDATE command cannot affect row a second time``) and
+        the stored value would go stale. A column read only inside a
+        non-injective group expression (``s`` under ``GROUP BY id, lower(s)``)
+        is not determined by the key either. Such views are recomputed per
+        group. Columns are compared by name, and by qualifier too when both
+        sides have one (an unqualified column of a valid view is unambiguous)."""
+        native_aggregate_names = frozenset(n for n, _ in self.view.native_aggregates)
+        group_asts = []
+        group_cols: Set[Tuple[str, str]] = set()
+        for g in self._effective_group_by_exprs:
+            try:
+                node = parse_sql_ast(g, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            # A collated or parenthesised expression is the same expression: the
+            # key's equal spellings (COLLATE NOCASE, NUMERIC scale) are handled
+            # where the delta is merged, not by the item's dependence on the key.
+            node = _unwrap_group_expr(node)
+            group_asts.append(node)
+            if isinstance(node, sqlglot_exp.Column):
+                group_cols.update(_column_refs(node))
+        for it in (*self.view.select_items, *self._working_select_items):
+            try:
+                item = parse_sql_ast(it.raw_expr, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            for col in item.find_all(sqlglot_exp.Column):
+                if not isinstance(col.this, sqlglot_exp.Identifier):
+                    continue  # a schema-qualified call sqlglot wraps as a column, or a star
+                chain: List[sqlglot_exp.Expr] = []
+                node: Optional[sqlglot_exp.Expr] = col
+                while node is not None:
+                    chain.append(node)
+                    node = node.parent
+                if any(
+                    isinstance(n, sqlglot_exp.Filter)
+                    or _is_aggregate_call_node(n, self.dialect, native_aggregate_names)
+                    for n in chain
+                ):
+                    continue  # inside an aggregate call
+                if any(_same_expr_modulo_qualifiers(n, g) for n in chain for g in group_asts):
+                    continue  # inside a GROUP BY expression
+                if not any(
+                    n == col.name.lower() and (not col.table or not q or q == col.table.lower()) for q, n in group_cols
+                ):
+                    return False
+        return True
+
     def _can_use_join_algebraic(self) -> bool:
         v = self.view
         has_any_agg = any(it.is_aggregate for it in v.select_items)
@@ -2830,6 +3428,8 @@ class PlannerMixin(MixinHost):
         if any(f and _has_subquery_ast(f, dialect=self.dialect) for f in filters):
             return False  # writes to the subquery's tables would go unseen
         if self._having_subquery_could_capture_group_column():
+            return False
+        if not self._non_aggregate_items_follow_group_columns():
             return False
 
         # Only INNER JOIN and CROSS JOIN are algebraically linear
@@ -3367,6 +3967,28 @@ class PlannerMixin(MixinHost):
         coupling = self._sqlite_fk_cascade_coupling(self.strategy, self._alg_mode)
         return {t.lower(): evs for t, evs in coupling[2]} if coupling is not None else {}
 
+    def _distinct_keeps_group_key(self) -> bool:
+        """Whether every GROUP BY expression is also a plain select item, so the
+        one row each group yields differs from every other group's row and
+        ``SELECT DISTINCT`` removes nothing. Otherwise rows of different groups
+        can collide and only a full evaluation de-duplicates them."""
+        items = []
+        for it in self.view.select_items:
+            if it.is_aggregate:
+                continue
+            try:
+                items.append(parse_sql_ast(it.raw_expr, dialect=self.dialect))
+            except sqlglot.errors.SqlglotError:
+                return False
+        for g in self._effective_group_by_exprs:
+            try:
+                group = parse_sql_ast(g, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return False
+            if not any(_same_group_expr(group, item) for item in items):
+                return False
+        return True
+
     def _natural_strategy_and_mode(self) -> Tuple[MaintenanceStrategy, str]:
         if self.view.has_distinct_on:
             return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
@@ -3380,6 +4002,7 @@ class PlannerMixin(MixinHost):
                 and not v.has_cte
                 and not v.has_window_func
                 and not v.has_compound_set_op
+                and (not v.has_top_level_distinct or self._distinct_keeps_group_key())
                 and not v.has_limit_or_order
                 and not v.has_subquery_in_from
             ):
@@ -3408,6 +4031,8 @@ class PlannerMixin(MixinHost):
             and not v.has_cte
             and not v.has_window_func
             and not v.has_compound_set_op
+            # Per-group recompute does not de-duplicate rows of different groups.
+            and (not v.has_top_level_distinct or self._distinct_keeps_group_key())
             and not v.has_limit_or_order
             and not v.has_subquery_in_from
         ):
@@ -3417,12 +4042,54 @@ class PlannerMixin(MixinHost):
 
         return MaintenanceStrategy.ATOMIC_QUERY_SYNC, "single"
 
+    def _refuse_read_columns_differing_only_in_case(self) -> None:
+        """A PostgreSQL table can hold columns that differ only in case (`"G"`
+        and `g`). Names are emitted with their catalog spelling, but maintenance
+        resolves a column of a source case-insensitively, so a view that reads
+        either one of that table (by name, or through ``*``/``t.*``) could be
+        maintained from the other one: refused, never maintained from the wrong
+        column. A view that reads neither is unaffected, and so is one that reads
+        a same-named column of ANOTHER table or only counts rows (``COUNT(*)``
+        reads no column). (MySQL/MariaDB and SQLite columns are
+        case-insensitive: the catalog itself rejects such a table.)"""
+        if self.dialect != Dialect.POSTGRES or not self.view.raw_select_sql:
+            return
+        reads, stars = _columns_read_per_table(
+            parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect),
+            {name: {c.name.lower() for c in ts.columns.values()} for name, ts in self._schemas_lower.items()},
+        )
+        for rel in view_relations(self.view.raw_select_sql, self.dialect):
+            ts = self._schemas_lower.get(rel.lower())
+            if ts is None:
+                continue
+            by_fold: Dict[str, Set[str]] = {}
+            for col in ts.columns.values():
+                by_fold.setdefault(col.name.lower(), set()).add(col.name)
+            for fold, spellings in by_fold.items():
+                if len(spellings) > 1 and (rel.lower() in stars or fold in reads.get(rel.lower(), ())):
+                    shown = ", ".join('"' + n.replace('"', '""') + '"' for n in sorted(spellings))
+                    first = sorted(spellings)[0]
+                    raise UnsupportedMaterializedViewError(
+                        f"View '{self.logical_view_name}' reads \"{ts.name}\", whose columns {shown} differ only in "
+                        f"case: matview identifies columns case-insensitively, so it could maintain the view from "
+                        f"the wrong one. Rename all but one of them (ALTER TABLE \"{ts.name}\" RENAME COLUMN "
+                        f"\"{first}\" TO \"{first.lower()}_{len(spellings)}\", or another name differing in more "
+                        f"than case)."
+                    )
+
     def _validate_schema_and_view(self) -> None:
         v = self.view
         self._refuse_sqlite_ungrouped_columns()  # first: it supersedes the simple-column check below on SQLite
         self._refuse_sqlite_double_quoted_strings()  # before the checks below read the word as a column
+        self._refuse_sqlite_unnamed_star_columns()
+        self._refuse_having_on_spelling_variant_key()
         if not v.referenced_tables:
-            raise ValueError(f"View '{self.logical_view_name}' does not reference any known base tables.")
+            raise UnsupportedMaterializedViewError(
+                f"View '{self.logical_view_name}' does not reference any known base tables: its FROM clause has no "
+                f"table, or only table-valued functions of constants or materialized views, so there is nothing to "
+                f"maintain. Remedy: keep it a plain VIEW, or read at least one base table (for example join the "
+                f"function to a table)."
+            )
         for t_name in v.referenced_tables:
             if t_name.lower() not in self._schemas_lower:
                 raise ValueError(
@@ -3432,6 +4099,7 @@ class PlannerMixin(MixinHost):
         if self.dialect == Dialect.POSTGRES:
             self._enforce_pg_no_whole_row_or_system_columns()
             self._enforce_pg_no_stable_or_session_dependent_exprs()
+            self._refuse_read_columns_differing_only_in_case()
 
         if (
             len(v.joins) == 1
@@ -3452,6 +4120,10 @@ class PlannerMixin(MixinHost):
             grp_exprs_lower = {g.strip().lower() for g in self._effective_group_by_exprs}
             grp_cols_lower = {_unquote_ident(g, dialect=self.dialect).lower() for g in self._effective_group_by_exprs}
             has_any_agg = any(it.is_aggregate for it in self._working_select_items)
+            # A column outside the GROUP BY is well defined when the grouped
+            # columns include the table's whole primary key: one row per group.
+            pk_cols = {c.lower() for c in self.primary_schema.effective_pk_columns()}
+            key_determines_row = bool(pk_cols) and pk_cols <= grp_cols_lower
             for item in self._working_select_items:
                 if not item.is_aggregate:
                     if item.source_col is not None and _is_simple_column_expr(item.raw_expr.strip(), dialect=self.dialect):
@@ -3461,6 +4133,7 @@ class PlannerMixin(MixinHost):
                             )
                         if (
                             has_any_agg
+                            and not key_determines_row
                             and not self._view_has_grouping_sets()
                             and item.source_col.lower() not in grp_cols_lower
                             and item.raw_expr.strip().lower() not in grp_exprs_lower
@@ -3470,7 +4143,7 @@ class PlannerMixin(MixinHost):
                             )
                 elif item.arg_expr and _is_simple_column_expr(item.arg_expr.strip(), dialect=self.dialect):
                     col_ident = _unquote_ident(item.arg_expr, dialect=self.dialect)
-                    if col_ident.lower() not in col_map:
+                    if col_ident.lower() not in col_map and not self._is_implicit_sqlite_rowid(col_ident):
                         raise ValueError(
                             f"Aggregate argument column {col_ident!r} does not exist on table {self.primary_schema.name!r}"
                         )
@@ -3590,6 +4263,18 @@ class PlannerMixin(MixinHost):
         if head not in ("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", *_MYSQL_PREFIX_ONLY_TYPES):
             return None
         return f"{self._q(column)}({self._MYSQL_KEY_PREFIX_CHARS})"
+
+    def _mysql_zero_width_column(self, column: str) -> bool:
+        """True for a MySQL/MariaDB output column of a zero-length string type (``VARBINARY(0)``, what the
+        server reports for the literal NULL): it cannot be indexed (error 1167)."""
+        if self.dialect != Dialect.MYSQL:
+            return False
+        bound = self._bound_output_type(column)
+        tt = parse_type_text(bound, Dialect.MYSQL) if bound else None
+        return (
+            tt is not None and tt.params is not None and len(tt.params) == 1 and tt.params_are_ints
+            and tt.head_words in _MYSQL_ZERO_WIDTH_TYPE_WORDS and tt.param_int(0) == 0
+        )
 
     def _indexed_column_names_lower(self, auto_group_cols: Sequence[str] = ()) -> Set[str]:
         out: Set[str] = {c.lower() for c in auto_group_cols}
@@ -3781,6 +4466,8 @@ class PlannerMixin(MixinHost):
         p = self.object_prefix if self.object_prefix else "__matview_"
         log_vname = self.logical_view_name
         covered_leading_low: Set[str] = set()
+        # A group key the engine reports as the literal NULL is stored zero-width: it holds no value to look up.
+        auto_group_cols = [c for c in auto_group_cols if not self._mysql_zero_width_column(c)]
         if auto_group_cols and has_pk_on_group_cols:
             covered_leading_low.add(auto_group_cols[0].lower())
         elif auto_group_cols:
@@ -5440,16 +6127,21 @@ def _star_qualifier(select_expr: str, dialect: Dialect) -> Optional[str]:
     return None
 
 
-def _is_positional_ref(expr: str, dialect: Dialect) -> bool:
-    """True when a GROUP BY term is a select-list position (an unsigned integer literal)."""
+def _group_by_position(expr: str, dialect: Dialect, subdialect: EngineSubdialect) -> Optional[int]:
+    """The 1-based select-list position a GROUP BY term names (an unsigned integer literal; on MariaDB also
+    ``TRUE``, which it reads as position 1 where MySQL reads a constant), else None."""
     try:
         toks = _tokenize_sql(expr, read=_sqlglot_dialect(dialect), commands=False)
     except sqlglot.errors.SqlglotError:
-        return False
-    if len(toks) != 1 or toks[0].token_type != SQLGlotTokenType.NUMBER:
-        return False
+        return None
+    if len(toks) != 1:
+        return None
+    if toks[0].token_type == SQLGlotTokenType.TRUE and subdialect == EngineSubdialect.MARIADB:
+        return 1
     lexeme = toks[0].text
-    return lexeme.isascii() and lexeme.isdigit()
+    if toks[0].token_type != SQLGlotTokenType.NUMBER or not (lexeme.isascii() and lexeme.isdigit()):
+        return None
+    return int(lexeme)
 
 
 def _strip_key_ordering_and_collation(key_spec: str, dialect: Dialect) -> str:
@@ -5564,6 +6256,7 @@ _MYSQL_COLLATED_TYPES = frozenset({
     "ENUM", "SET", "JSON",
 })
 _MYSQL_PREFIX_ONLY_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "GEOMETRY", "POINT"})
+_MYSQL_ZERO_WIDTH_TYPE_WORDS = frozenset({("CHAR",), ("VARCHAR",), ("BINARY",), ("VARBINARY",)})
 
 
 def _mysql_key_bytes(data_type: str) -> Optional[int]:

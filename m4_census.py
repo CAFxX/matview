@@ -809,7 +809,7 @@ def golden_content(
 # The CI jobs whose pool steps record, per engine product (the golden is
 # fixtures/m4_census/<product>.json).
 ENGINE_JOBS = {
-    "sqlite": ("sqlite", "sqlite-mutation"),
+    "sqlite": ("sqlite",),
     "postgres": ("postgres",),
     "mysql": ("mysql",),
     "mariadb": ("mysql-compat",),

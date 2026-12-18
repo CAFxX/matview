@@ -102,6 +102,12 @@ def _has_multi_source_scope(node: sqlglot_exp.Expr, ctes: Dict[str, sqlglot_exp.
     return total > 1
 
 
+# The error of a write from a connection with recursive_triggers OFF (SQLite's REPLACE conflict resolution then
+# deletes rows without firing the DELETE triggers). A trigger's RAISE takes a literal that the formatted SQL cannot
+# break, so it stays within the 100-column layout (the view and its tables cannot be named: the probe is per view).
+_SQLITE_WRITER_REFUSAL = "matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)"
+
+
 class DialectEmitMixin(MixinHost):
     @property
     def _mysql_reader_reads_derived_store(self) -> bool:
@@ -786,7 +792,7 @@ class DialectEmitMixin(MixinHost):
             "trigger_sqlite_recursion_probe",
             trg_name=trigger,
             q_probe_t=self._q(table),
-            message_literal="'matview: configure every SQLite writer connection with configure_sqlite_connection()'",
+            message_literal=sqlglot_exp.Literal.string(_SQLITE_WRITER_REFUSAL).sql(dialect="sqlite"),
         )
         return table, table_ddl, trigger, trigger_ddl
 

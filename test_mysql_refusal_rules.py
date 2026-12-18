@@ -127,5 +127,191 @@ class GeneratedCode(unittest.TestCase):
             self.assertIn("ENGINE=InnoDB", ddl)
 
 
+class GroupByTrue(unittest.TestCase):
+    """``GROUP BY TRUE`` is select-list position 1 on MariaDB (measured on 11.8) and a constant on MySQL."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT);"
+
+    def _store_columns(self, dialect: str, select: str) -> list:
+        import sqlglot
+        from sqlglot import exp
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                plan = generate_materialized_view(
+                    self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                )
+            except ValueError as exc:  # the compiler's own check that a selected column is grouped
+                self.fail(f"{select!r} did not compile: {exc}")
+        return [c.name.lower() for c in sqlglot.parse_one(plan.backing_table_ddl, read="mysql").find_all(exp.ColumnDef)]
+
+    def test_mariadb_groups_by_the_first_select_item(self) -> None:
+        columns = self._store_columns("mariadb:11.8", "SELECT x, COUNT(*) AS n FROM t GROUP BY TRUE")
+        self.assertIn("x", columns)
+        self.assertFalse([c for c in columns if c.startswith("__mv_grp_")], columns)
+
+    def test_mysql_groups_by_a_constant(self) -> None:
+        columns = self._store_columns("mysql:8.4", "SELECT g, COUNT(*) AS n FROM t GROUP BY g, TRUE")
+        self.assertTrue([c for c in columns if c.startswith("__mv_grp_")], columns)
+
+
+class HavingOnSpellingVariantKey(unittest.TestCase):
+    """MariaDB evaluates a HAVING without aggregates on each row of a SELECT but on the first row of a group when
+    the query fills a table (measured on 11.8), so a predicate telling the spellings of a collation-merged key
+    apart cannot be reproduced; MySQL keeps such views. Native counterpart: test_mysql_storage_and_session_dependence."""
+
+    _SCHEMA = (
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, cs VARCHAR(20) COLLATE utf8mb4_unicode_ci, "
+        "cs2 VARCHAR(20) COLLATE utf8mb4_unicode_ci, nb VARCHAR(20) COLLATE utf8mb4_nopad_bin, b VARBINARY(10), "
+        "u_id INT); CREATE TABLE u (id INT PRIMARY KEY, w INT);"
+    )
+    _TELLING_APART = (
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '",
+        "SELECT cs, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY cs = 'a '",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING LENGTH(cs) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs LIKE 'a'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a' COLLATE utf8mb4_bin",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs, cs2 HAVING cs = cs2",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = CONCAT('a', '')",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs IN (SELECT 'a')",
+        "SELECT COUNT(*) AS n FROM t GROUP BY t.cs HAVING BINARY t.cs = 'a '",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING (BINARY cs = 'a ' OR g > 1) AND COUNT(*) > 0",
+        "SELECT COUNT(*) AS n FROM t GROUP BY LOWER(cs) HAVING LENGTH(LOWER(cs)) > 1",
+        # The key named through its select alias, a group-by alias or position, an alias of an expression, an
+        # alias of another key; over a derived table or a join.
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '",
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY c HAVING BINARY c = 'a '",
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY 1 HAVING LENGTH(c) > 1",
+        "SELECT cs AS C, COUNT(*) AS n FROM t GROUP BY cs HAVING BINARY c = 'a '",
+        "SELECT LOWER(cs) AS lc, COUNT(*) AS n FROM t GROUP BY lc HAVING LENGTH(lc) > 1",
+        "SELECT cs, cs2 AS q, COUNT(*) AS n FROM t GROUP BY cs, cs2 HAVING LENGTH(q) > 1",
+        "SELECT cs AS q, cs2 AS cs, COUNT(*) AS n FROM t GROUP BY q, cs2 HAVING BINARY cs = 'a '",
+        "SELECT d.cs, COUNT(*) AS n FROM (SELECT cs FROM t) d GROUP BY d.cs HAVING BINARY d.cs = 'a '",
+        "SELECT t.cs, COUNT(*) AS n FROM t JOIN u ON u.id = t.u_id GROUP BY t.cs HAVING BINARY t.cs = 'a '",
+        "SELECT t.cs AS c, COUNT(*) AS n FROM t JOIN u ON u.id = t.u_id GROUP BY t.cs HAVING BINARY c = 'a '",
+    )
+    _SAME_FOR_EVERY_SPELLING = (
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs = 'a'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING 'a' < cs AND cs IS NOT NULL AND cs <> 'b'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING cs IN ('a', 'b') OR cs BETWEEN 'x' AND 'z'",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs HAVING COUNT(*) > 1 AND MAX(LENGTH(cs)) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY cs",
+        "SELECT COUNT(*) AS n FROM t GROUP BY LOWER(cs) HAVING LOWER(cs) = 'a '",
+        "SELECT cs AS c, COUNT(*) AS n FROM t GROUP BY cs HAVING c = 'a' AND n > 1",
+        # An alias is read before a base column of the same name: this ``cs`` is the integer g, ``q`` the NO PAD nb.
+        "SELECT g AS cs, COUNT(*) AS n FROM t GROUP BY g HAVING BINARY cs = 'a '",
+        "SELECT nb AS q, cs AS nb, COUNT(*) AS n FROM t GROUP BY q, cs HAVING BINARY q = 'a '",
+        # Every row of a group is spelled alike: NO PAD binary collation, byte strings, numbers.
+        "SELECT COUNT(*) AS n FROM t GROUP BY nb HAVING BINARY nb = 'a ' AND LENGTH(nb) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY b HAVING b = 'a ' AND LENGTH(b) = 2",
+        "SELECT COUNT(*) AS n FROM t GROUP BY g HAVING g + 0 > 1 AND CAST(g AS CHAR) = '2'",
+    )
+
+    def _compile(self, dialect: str, select: str) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            generate_materialized_view(self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True)
+
+    def _assert_registers(self, dialect: str, select: str) -> None:
+        try:
+            self._compile(dialect, select)
+        except UnsupportedMaterializedViewError as refused:
+            self.fail(f"{select!r} was refused on {dialect}: {refused}")
+
+    def test_mariadb_refuses_a_predicate_that_tells_spellings_apart_and_names_the_remedy(self) -> None:
+        for select in self._TELLING_APART:
+            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as refused:
+                self._compile("mariadb:11.8", select)
+            self.assertIn("utf8mb4_nopad_bin", str(refused.exception))
+            self.assertIn("reading the view instead of in HAVING", str(refused.exception))
+
+    def test_mariadb_keeps_a_predicate_every_spelling_answers_alike(self) -> None:
+        for select in self._SAME_FOR_EVERY_SPELLING:
+            with self.subTest(select=select):
+                self._assert_registers("mariadb:11.8", select)
+
+    def test_mysql_keeps_every_one_of_them(self) -> None:
+        for select in self._TELLING_APART + self._SAME_FOR_EVERY_SPELLING:
+            with self.subTest(select=select):
+                self._assert_registers("mysql:8.4", select)
+
+
+class ZeroWidthGroupKey(unittest.TestCase):
+    """The server reports the literal NULL as VARBINARY(0); no index can hold a zero-width column (error 1167)."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT);"
+
+    def _indexed_columns(self, key_type: str) -> list:
+        from dataclasses import replace
+
+        from matview import parse_table_schema, parse_view_definition
+
+        schemas = parse_table_schema(self._SCHEMA, dialect=Dialect.MYSQL)
+        spec = parse_view_definition(
+            "CREATE VIEW mv AS SELECT g, NULL AS k, COUNT(*) AS n FROM t GROUP BY g, k",
+            dialect=Dialect.MYSQL, known_tables={"t"},
+        )
+        spec = replace(spec, native_result_types=(("g", "int"), ("k", key_type), ("n", "bigint")))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(schemas, spec, dialect="mysql:8.4", ignore_limitations=True)
+        return [ddl for ddl in plan.index_ddls if ddl.startswith("CREATE INDEX")]
+
+    def test_a_zero_width_key_column_gets_no_index_and_a_wider_one_does(self) -> None:
+        for zero in ("varbinary(0)", "VARBINARY(0)", "binary(0)", "char(0)", "varchar(0)"):
+            with self.subTest(type=zero):
+                indexes = self._indexed_columns(zero)
+                self.assertTrue(indexes, "the other group column is still indexed")
+                self.assertFalse([ddl for ddl in indexes if "k" in ddl.split("(", 1)[1]], indexes)
+        for wide in ("varbinary(1)", "char(10)", "int"):
+            with self.subTest(type=wide):
+                self.assertTrue([ddl for ddl in self._indexed_columns(wide) if "k" in ddl.split("(", 1)[1]])
+
+
+class SqlBigResultHint(unittest.TestCase):
+    """``SELECT SQL_BIG_RESULT`` (the sort-based GROUP BY that avoids MySQL's broken TempTable path for MIN/MAX over
+    a TIMESTAMP) is spliced into the view's own text: it must land right after the ``SELECT`` keyword."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, ts TIMESTAMP NULL);"
+
+    @staticmethod
+    def _statements(select: str):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                SqlBigResultHint._SCHEMA, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", ignore_limitations=True
+            )
+        for field, value in vars(plan).items():
+            for item in value if isinstance(value, (list, tuple)) else [value]:
+                if isinstance(item, str):
+                    yield field, item
+
+    def _assert_hint_follows_select(self, select: str) -> int:
+        from sqlglot import TokenType, tokenize
+
+        hints = 0
+        for field, sql in self._statements(select):
+            tokens = tokenize(sql, read="mysql")
+            for before, token in zip(tokens, tokens[1:]):
+                if token.text.upper() == "SQL_BIG_RESULT":
+                    hints += 1
+                    self.assertEqual(before.token_type, TokenType.SELECT, (field, sql))
+                    self.assertEqual(before.text.upper(), "SELECT", (field, sql))
+        return hints
+
+    def test_the_hint_is_spliced_after_the_whole_select_keyword(self) -> None:
+        # The table has a TIMESTAMP column, so every MIN/MAX under GROUP BY of a query-synced view is hinted.
+        for select in (
+            "SELECT g, ANY_VALUE(x) AS a, MIN(id) AS m FROM t GROUP BY g, id",
+            "SELECT g, MAX(x) AS m, MAX(ts) AS mt FROM t GROUP BY g",
+            "select g, any_value(x) as a, min(id) as m from t group by g, id",
+            "SELECT g, MIN(x) AS m, ROW_NUMBER() OVER (ORDER BY g) AS r FROM t GROUP BY g",
+            "SELECT g, MIN(x) AS m FROM t GROUP BY g ORDER BY m LIMIT 3",
+        ):
+            with self.subTest(select=select):
+                self.assertGreater(self._assert_hint_follows_select(select), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

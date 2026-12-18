@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import string
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -14,6 +15,7 @@ from sqlglot.tokenizer_core import TokenizerCore
 
 from .engines import (
     AggFunc,
+    ascii_fold,
     DEFAULT_OBJECT_PREFIX,
     Dialect,
     EngineSubdialect,
@@ -77,6 +79,15 @@ try:
         class Tokenizer(_SQLGlotMySQL.Tokenizer):
             IDENTIFIERS = ["`", '"']
             QUOTES = ["'"]
+
+        class Parser(_SQLGlotMySQL.Parser):
+            FUNCTION_PARSERS = {
+                **_SQLGlotMySQL.Parser.FUNCTION_PARSERS,
+                # ``VALUES(col)`` reads one column, qualified or not (sqlglot's reads one bare identifier).
+                "VALUES": lambda self: self.expression(
+                    sqlglot_exp.Anonymous(this="VALUES", expressions=[self._parse_column()])
+                ),
+            }
 
     _SQLGlotDialectBase.classes["mysql"] = _MySQLDialect
     _SQLGlotDialectBase.classes["mariadb"] = _MySQLDialect
@@ -460,7 +471,6 @@ class SQLToken:
 class SQLSelectAST:
     raw_sql: str
     cte_names: Tuple[str, ...]
-    main_select_sql: str
     has_cte: bool
     has_distinct: bool
     select_items: Tuple[SelectItem, ...]
@@ -523,6 +533,39 @@ def parse_sql_ast(
                 f"Rewrite the statement or expression into standard SQL syntax."
             )
     return ast
+
+
+def _has_ascii_upper(name: str) -> bool:
+    return ascii_fold(name) != name
+
+
+def fold_postgres_unquoted_identifiers(sql: str) -> str:
+    """Returns PostgreSQL `sql` with every unquoted identifier folded to lower case.
+
+    PostgreSQL folds unquoted identifiers to lower case and keeps quoted ones
+    exactly, so after this fold an identifier spelled with an upper-case letter
+    is always a quoted one, and every name matview derives from the text is the
+    catalog spelling. That makes the one emission rule sound: a PostgreSQL name
+    that is not already lower case is quoted (``quote_sql_identifier``), never
+    folded. Only identifier spans are rewritten (keywords, function names,
+    literals and comments are untouched); text that does not parse is returned
+    unchanged (its error is reported where the statement is compiled).
+    """
+    try:
+        tree = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.POSTGRES))
+    except sqlglot.errors.SqlglotError:
+        return sql
+    spans = []
+    for ident in tree.find_all(sqlglot_exp.Identifier):
+        start, end = ident.meta.get("start"), ident.meta.get("end")
+        name = ident.name
+        if ident.args.get("quoted") or start is None or end is None or not _has_ascii_upper(name):
+            continue
+        if sql[start : end + 1] == name:
+            spans.append((start, end + 1))
+    for start, end in sorted(set(spans), reverse=True):
+        sql = sql[:start] + ascii_fold(sql[start:end]) + sql[end:]
+    return sql
 
 
 def tokenize_sql(
@@ -619,12 +662,7 @@ def quote_sql_identifier(
     if not s:
         return s
     raw = _unquote_ident(s, dialect=dialect) if allow_qualified else _strip_outer_ident_quotes(s)
-    needs_q = (
-        force
-        or raw.upper() in _SQL_RESERVED_KEYWORDS
-        or not _is_plain_ascii_identifier(raw)
-    )
-    if not needs_q:
+    if not (force or _identifier_needs_quotes(raw, dialect)):
         return raw
     sg_id = sqlglot_exp.to_identifier(raw, quoted=True)
     return sg_id.sql(dialect=_sqlglot_dialect(dialect))
@@ -657,12 +695,27 @@ def format_sql(
     return sql.strip()
 
 
-def _ast_needs_quotes(raw_ident: str, original_ident: str) -> bool:
+def _identifier_needs_quotes(raw: str, dialect: Dialect) -> bool:
+    """True when the identifier `raw` (its exact catalog spelling) must be quoted.
+
+    A reserved word or a name outside the plain ASCII lexeme class always is.
+    PostgreSQL also folds an unquoted name to lower case, so a name with an
+    upper-case letter is only itself when quoted (see
+    `fold_postgres_unquoted_identifiers`).
+    """
+    return (
+        raw.upper() in _SQL_RESERVED_KEYWORDS
+        or not _is_plain_ascii_identifier(raw)
+        or (dialect == Dialect.POSTGRES and _has_ascii_upper(raw))
+    )
+
+
+def _ast_needs_quotes(raw_ident: str, original_ident: str, dialect: Dialect = Dialect.SQLITE) -> bool:
     """Returns True if an identifier was already quoted or requires dialect quoting."""
     orig = original_ident.strip()
     if (orig.startswith('"') and orig.endswith('"')) or (orig.startswith("`") and orig.endswith("`")):
         return True
-    return raw_ident.upper() in _SQL_RESERVED_KEYWORDS or not _is_plain_ascii_identifier(raw_ident)
+    return _identifier_needs_quotes(raw_ident, dialect)
 
 
 def _ast_ident_expr(
@@ -674,7 +727,7 @@ def _ast_ident_expr(
     """Builds a `sqlglot.exp.Identifier` preserving dialect quoting requirements."""
     s = ident.strip()
     raw = _unquote_ident(s, dialect=dialect) if allow_qualified else _strip_outer_ident_quotes(s)
-    return sqlglot_exp.to_identifier(raw, quoted=_ast_needs_quotes(raw, s))
+    return sqlglot_exp.to_identifier(raw, quoted=_ast_needs_quotes(raw, s, dialect))
 
 
 def _ast_table_expr(
@@ -1463,8 +1516,15 @@ def pg_offline_nondet_collations(schema_sql: str) -> Tuple[FrozenSet[str], Froze
 
 
 def _sanitize_ident(raw: str) -> str:
+    """A fragment of a GENERATED object or helper-column name (``__mv_cnt_<this>_1``).
+
+    Generated names are created and referenced unquoted in most places and
+    PostgreSQL folds those to lower case, while the emitters quote every name
+    that contains an ASCII capital. A capital in a generated name would
+    therefore be created as one column and referenced as another, so the
+    fragment is lower-cased here and no generated name ever contains one."""
     cleaned = "".join(c if (c.isalnum() or c == "_") else "_" for c in raw.strip())
-    return cleaned.strip("_") or "col"
+    return ascii_fold(cleaned.strip("_")) or "col"
 
 
 def _split_top_level(
@@ -2157,6 +2217,8 @@ def parse_table_schema(
         raw_stmt_s = raw_stmt.strip()
         if not raw_stmt_s:
             continue
+        if eff_dialect == Dialect.POSTGRES:
+            raw_stmt_s = fold_postgres_unquoted_identifiers(raw_stmt_s)
         _refuse_unreadable_unicode_identifiers(raw_stmt_s, eff_dialect)
         parsed_idx = parse_table_index_def(raw_stmt_s, dialect=eff_dialect)
         if parsed_idx is not None:
@@ -3075,6 +3137,52 @@ def _parse_single_agg_expr(
     )
 
 
+def _is_non_pg_catalog_qualified_fn(node: sqlglot_exp.Expr, dialect: Dialect) -> bool:
+    """Whether ``node`` is a call qualified with a schema other than pg_catalog
+    (a user function that merely shares a built-in's name)."""
+    parent = node.parent
+    if isinstance(parent, sqlglot_exp.Filter) and parent.this is node:
+        gp = parent.parent
+        if isinstance(gp, sqlglot_exp.Column) and gp.this is parent and gp.args.get("table") is not None:
+            if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(gp.args.get("table")):
+                return True
+            return _is_quoted_non_lowercase_call(node)
+        parent = gp
+    if isinstance(parent, sqlglot_exp.Dot) and parent.expression is node:
+        if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(parent.this):
+            return True
+        return _is_quoted_non_lowercase_call(node)
+    return False
+
+
+def _is_aggregate_call_node(
+    node: sqlglot_exp.Expr,
+    dialect: Dialect = Dialect.SQLITE,
+    extra_names: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether ``node`` itself is a call of a built-in (or catalog-classified)
+    aggregate. Window and subquery context is the caller's concern."""
+    if isinstance(node, sqlglot_exp.AggFunc):
+        return not is_sqlite_scalar_minmax_node(node, _sqlglot_dialect(dialect)) and not _is_non_pg_catalog_qualified_fn(
+            node, dialect
+        )
+    if not isinstance(node, sqlglot_exp.Anonymous):
+        return False
+    name_up = node.name.upper()
+    if name_up in extra_names:
+        return True  # catalog-classified aggregate, qualified or not
+    if _is_non_pg_catalog_qualified_fn(node, dialect):
+        return False
+    if dialect == Dialect.SQLITE and name_up in ("MIN", "MAX") and len(node.expressions) >= 2:
+        return False
+    return (
+        name_up in _FN_TO_AGG_ENUM
+        or name_up in _STATISTICAL_ALIAS_NAMES
+        or name_up == "COUNT"
+        or name_up in known_aggregate_names(_sqlglot_dialect(dialect))
+    )
+
+
 def _contains_aggregate_call(
     expr: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -3087,44 +3195,10 @@ def _contains_aggregate_call(
         return False
     if ast_node.find(sqlglot_exp.Window) or ast_node.find(sqlglot_exp.Subquery, sqlglot_exp.Select):
         return False
-    def _is_non_pg_catalog_qualified_fn(node: sqlglot_exp.Expr) -> bool:
-        parent = node.parent
-        if isinstance(parent, sqlglot_exp.Filter) and parent.this is node:
-            gp = parent.parent
-            if isinstance(gp, sqlglot_exp.Column) and gp.this is parent and gp.args.get("table") is not None:
-                if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(gp.args.get("table")):
-                    return True
-                return _is_quoted_non_lowercase_call(node)
-            parent = gp
-        if isinstance(parent, sqlglot_exp.Dot) and parent.expression is node:
-            if Dialect(dialect) != Dialect.POSTGRES or not _is_pg_catalog_ast_ident(parent.this):
-                return True
-            return _is_quoted_non_lowercase_call(node)
-        return False
-
-    sg_d_name = _sqlglot_dialect(dialect)
-    for agg_n in ast_node.find_all(sqlglot_exp.AggFunc):
-        if is_sqlite_scalar_minmax_node(agg_n, sg_d_name):
-            continue
-        if not _is_non_pg_catalog_qualified_fn(agg_n):
-            return True
-    for anon_node in ast_node.find_all(sqlglot_exp.Anonymous):
-        if anon_node.name.upper() in extra_names:
-            return True  # catalog-classified aggregate, qualified or not
-        if _is_non_pg_catalog_qualified_fn(anon_node):
-            continue
-        name_up = anon_node.name.upper()
-        if dialect == Dialect.SQLITE and name_up in ("MIN", "MAX") and len(anon_node.expressions) >= 2:
-            continue
-        if (
-            name_up in _FN_TO_AGG_ENUM
-            or name_up in _STATISTICAL_ALIAS_NAMES
-            or name_up == "COUNT"
-            or name_up in known_aggregate_names(_sqlglot_dialect(dialect))
-            or name_up in extra_names
-        ):
-            return True
-    return False
+    return any(
+        _is_aggregate_call_node(n, dialect, extra_names)
+        for n in ast_node.find_all(sqlglot_exp.AggFunc, sqlglot_exp.Anonymous)
+    )
 
 
 _PG_NON_FN_HEADS = frozenset({
@@ -3567,7 +3641,8 @@ def _extract_all_referenced_tables(
             if isinstance(node, sqlglot_exp.Table):
                 id_node = node.this
                 was_q = isinstance(id_node, sqlglot_exp.Identifier) and id_node.quoted
-                _add_candidate(node.name, was_quoted=was_q, scope_ctes=scope_ctes)
+                # A schema-qualified name is never a CTE reference: `main.u` is the table even inside `WITH U AS (...)`.
+                _add_candidate(node.name, was_quoted=was_q, scope_ctes=frozenset() if node.args.get("db") else scope_ctes)
                 return
             for val in node.args.values():
                 if isinstance(val, sqlglot_exp.Expr):
@@ -3597,6 +3672,16 @@ def _extract_all_referenced_tables(
     return found
 
 
+def _fold_postgres_fragment(fragment: str, dialect: Dialect, *, condition: bool = False) -> str:
+    """`fold_postgres_unquoted_identifiers` for a select-list or WHERE fragment
+    (a user index column, expression or predicate); other dialects unchanged."""
+    if dialect != Dialect.POSTGRES or not fragment:
+        return fragment
+    head = "SELECT 1 WHERE " if condition else "SELECT "
+    folded = fold_postgres_unquoted_identifiers(head + fragment)
+    return folded[len(head) :] if folded.startswith(head) else fragment
+
+
 def parse_view_index_spec(
     spec: ViewIndexSpec | str | Sequence[str] | Dict[str, Any],
     default_view_name: Optional[str] = None,
@@ -3623,19 +3708,21 @@ def parse_view_index_spec(
             cols = tuple(str(c).strip() for c in cols_raw if str(c).strip())
         else:
             raise ValueError(f"Index dict specification requires 'columns': {spec!r}")
+        cols = tuple(_fold_postgres_fragment(c, dialect) for c in cols)
+        where_raw = spec.get("where") or spec.get("where_clause")
         if not cols:
             raise ValueError(f"Index specification must contain at least one column: {spec!r}")
         return ViewIndexSpec(
             columns=cols,
             name=spec.get("name"),
             unique=bool(spec.get("unique", False)),
-            where_clause=spec.get("where") or spec.get("where_clause"),
+            where_clause=_fold_postgres_fragment(where_raw, dialect, condition=True) if where_raw else where_raw,
             using_method=spec.get("using") or spec.get("using_method"),
             target_view=spec.get("target_view") or spec.get("view") or default_view_name,
         )
 
     if isinstance(spec, (tuple, list)):
-        cols = tuple(str(c).strip() for c in spec if str(c).strip())
+        cols = tuple(_fold_postgres_fragment(str(c).strip(), dialect) for c in spec if str(c).strip())
         if not cols:
             raise ValueError(f"Index column list cannot be empty: {spec!r}")
         return ViewIndexSpec(columns=cols, target_view=default_view_name)
@@ -3652,6 +3739,8 @@ def parse_view_index_spec(
     sg_d = _sqlglot_dialect(dialect)
     toks = _tokenize_sql(s, read=sg_d)
     if toks and toks[0].token_type == SQLGlotTokenType.CREATE:
+        if dialect == Dialect.POSTGRES:
+            s = fold_postgres_unquoted_identifiers(s)
         idx_create = parse_sql_ast(s, dialect=dialect)
         if isinstance(idx_create, sqlglot_exp.Create) and (idx_create.kind or "").upper() == "INDEX":
             idx_node = idx_create.this
@@ -3698,13 +3787,13 @@ def parse_view_index_spec(
 
     s = _unwrap_outer_parens(s)
 
-    cols_sh = tuple(c.strip() for c in _split_top_level(s, ",", dialect=dialect) if c.strip())
+    cols_sh = tuple(_fold_postgres_fragment(c.strip(), dialect) for c in _split_top_level(s, ",", dialect=dialect) if c.strip())
     if not cols_sh:
         raise ValueError(f"Invalid index specification: {spec!r}")
     return ViewIndexSpec(
         columns=cols_sh,
         unique=is_unique_sh,
-        where_clause=where_sh,
+        where_clause=_fold_postgres_fragment(where_sh, dialect, condition=True) if where_sh else where_sh,
         target_view=default_view_name,
     )
 
@@ -3729,11 +3818,10 @@ def parse_view_ast(
         vs = _parse_single_create_view_stmt(clean, known_tables=known_tables, dialect=dialect)
     else:
         vs = _parse_single_create_view_stmt(f"CREATE VIEW __mv_ast_tmp AS {clean}", known_tables=known_tables, dialect=dialect)
-    cte_names, main_sel, has_cte = _extract_cte_names_and_strip_with(vs.raw_select_sql, dialect=dialect)
+    cte_names, _, has_cte = _extract_cte_names_and_strip_with(vs.raw_select_sql, dialect=dialect)
     return SQLSelectAST(
         raw_sql=vs.raw_select_sql,
         cte_names=tuple(sorted(cte_names)),
-        main_select_sql=main_sel,
         has_cte=has_cte,
         has_distinct=vs.has_top_level_distinct,
         select_items=vs.select_items,
@@ -3928,7 +4016,7 @@ def inline_plain_views(
     def _needs_ident_quote(name: str) -> bool:
         # `name` is a raw (unquoted) identifier: anything but a bare ASCII word,
         # including dots and quote characters, is part of the name.
-        return (not _is_plain_ascii_identifier(name)) or (name.upper() in _SQL_RESERVED_KEYWORDS)
+        return _identifier_needs_quotes(name, dialect)
 
     def _strip_current_schema_qualifiers(expr: sqlglot_exp.Expr) -> None:
         if not cur_schema_low:
@@ -4202,6 +4290,13 @@ def inline_plain_views(
                 subq = sqlglot_exp.Subquery(this=body, alias=sub_alias)
                 if isinstance(node_joins, list) and node_joins:
                     subq.set("joins", node_joins)
+                    node.replace(subq)
+                    return
+                # `JOIN (pv)`: the parentheses around a lone table name are redundant, and SQLite does not resolve
+                # the alias of a derived table nested in them (`JOIN ((SELECT ..) AS pv) ON pv.id = ..`).
+                wrapper = node.parent
+                if isinstance(wrapper, sqlglot_exp.Subquery) and wrapper.this is node and not wrapper.args.get("alias"):
+                    node = wrapper
                 node.replace(subq)
                 return
 
@@ -4233,6 +4328,8 @@ def _parse_single_create_view_stmt(
     if dialect == Dialect.MYSQL:
         _refuse_mysql_executable_comments(stmt_sql)
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
+    if dialect == Dialect.POSTGRES:
+        clean = fold_postgres_unquoted_identifiers(clean)
     _refuse_pg_join_using_alias(clean, dialect)
     _refuse_pg_numeric_underscores(clean, dialect)
     try:

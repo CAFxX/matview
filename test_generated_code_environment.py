@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 import sqlglot.errors
+from sqlglot import exp as sqlglot_exp
 
 from matview import MaterializedViewManager, UnsupportedMaterializedViewError, generate_materialized_view
 from matview.engines import Dialect, EngineSubdialect, EngineVersion, MaintenanceStrategy
@@ -2994,6 +2995,9 @@ _VALUES_VIEWS = {
     "window": "SELECT id, {f}(v) AS x, SUM(v) OVER (PARTITION BY g) AS w FROM t",
     "distinct": "SELECT DISTINCT {f}(g) AS x FROM t",
     "subquery": "SELECT id FROM t WHERE g IN (SELECT {f}(g) FROM t)",
+    # A qualified or quoted column: sqlglot's MySQL reading of VALUES( takes one bare identifier.
+    "qualified": "SELECT id, {f}(t.g) AS x FROM t",
+    "quoted": "SELECT t.id, {f}(`t`.`s`) AS x, COUNT({f}(`t`.`v`)) OVER () AS c FROM t",
 }
 # Writes, including the statements where VALUES() has its other meaning.
 _VALUES_DML = [
@@ -3013,6 +3017,21 @@ _VALUES_CODE = "VALUES_FUNCTION_FULL_REFRESH"
 
 class TestMysqlValuesFunctionFullRefresh(unittest.TestCase):
     """MySQL VALUES(col) / MariaDB VALUE(col) in a view: kept by the full refresh."""
+
+    def test_the_call_reads_one_column_qualified_or_not(self) -> None:
+        from matview.sql_frontend import parse_sql_ast
+
+        for call, shown in (
+            ("VALUES(g)", "VALUES(g)"), ("values(t.g)", "VALUES(t.g)"), ("VALUES(`t`.`g`)", "VALUES(`t`.`g`)"),
+            ("VALUES(db.t.g)", "VALUES(db.t.g)"), ("VALUES(`values`)", "VALUES(`values`)"),
+        ):
+            with self.subTest(call=call):
+                try:
+                    root = parse_sql_ast(f"SELECT id, {call} AS x FROM t", Dialect.MYSQL)
+                except sqlglot.errors.ParseError as exc:
+                    self.fail(f"{call} did not parse: {exc}")
+                calls = [n for n in root.find_all(sqlglot_exp.Anonymous) if str(n.name).upper() == "VALUES"]
+                self.assertEqual([n.sql(dialect="mysql") for n in calls], [shown])
 
     def test_offline_announces_full_refresh_only_for_the_function_call(self) -> None:
         schema = parse_table_schema(_VALUES_SCHEMA + ";", dialect=Dialect.MYSQL)
