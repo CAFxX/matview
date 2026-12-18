@@ -1358,8 +1358,8 @@ class MaterializedViewManager:
         control = _transaction_control_statement(statements) if rewritten_views else None
         if control is not None:
             raise UnsafeReplacementError(
-                f"Refusing to apply schema DDL: it rewrites {', '.join(sorted(rewritten))} in place "
-                f"(ALTER COLUMN .. TYPE .. USING), which the registered view(s) {', '.join(sorted(rewritten_views))} "
+                f"Refusing to apply schema DDL: it rewrites or drops columns of {', '.join(sorted(rewritten))} "
+                f"(ALTER COLUMN .. TYPE .. USING, DROP COLUMN), which the registered view(s) {', '.join(sorted(rewritten_views))} "
                 f"read, and contains the transaction-control statement {control!r}. apply_schema_ddl runs the "
                 f"script in one transaction and marks those views in it, so that they are repaired even if the "
                 f"repair fails; a script that commits, rolls back or splits that transaction would leave "
@@ -6630,9 +6630,10 @@ _REWRITTEN_IN_PLACE_SIGNATURE = "rewritten-in-place"
 
 
 def _tables_rewritten_in_place(statements: Sequence[str]) -> Set[str]:
-    """Lower-case names of the tables a PostgreSQL script rewrites in place with new values: ``ALTER COLUMN ..
-    TYPE .. USING <expr>``. No trigger fires and, when the type stays the same, no column definition changes,
-    so only the script says which views must be rebuilt (a signature cannot: ``binding/_pg_evidence.py``).
+    """Lower-case names of the tables a PostgreSQL script rewrites in place with new values (``ALTER COLUMN ..
+    TYPE .. USING <expr>``) or of which it drops a column (dropped and added again under the same name and
+    type, a column is a new one). No trigger fires and, when the type stays the same, no column definition
+    changes, so only the script says which views must be rebuilt (a signature cannot: ``binding/_pg_evidence.py``).
     Every statement is read from its tokens, whatever sqlglot would parse it to (it reads many multi-action
     ALTER TABLE statements as an opaque command, and gives table names such as ``comment`` or ``type``
     token types of their own). ``"*"`` (every table) stands for a statement that cannot be tokenized or an
@@ -6667,9 +6668,9 @@ _TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ABORT", "R
 
 
 def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
-    """The table of an ``ALTER TABLE`` that sqlglot reads as an opaque command and that has an
-    ``ALTER [COLUMN] c [SET DATA] TYPE .. USING ..`` action (the USING of that action only: not
-    ``ADD CONSTRAINT .. USING INDEX``, ``EXCLUDE USING gist`` or a USING inside a default)."""
+    """The table of an ``ALTER TABLE`` that has an ``ALTER [COLUMN] c [SET DATA] TYPE .. USING ..`` action
+    (the USING of that action only: not ``ADD CONSTRAINT .. USING INDEX``, ``EXCLUDE USING gist`` or a USING
+    inside a default) or a ``DROP COLUMN`` action."""
     try:
         tokens = sqlglot.tokenize(stmt, read="postgres")
     except sqlglot.errors.SqlglotError:
@@ -6693,7 +6694,7 @@ def _tables_rewritten_by_tokens(stmt: str) -> Set[str]:
             index += 1
             continue
         break
-    if not any(_is_type_change_with_using(action) for action in _table_actions(tokens[index:])):
+    if not any(_replaces_values(action) for action in _table_actions(tokens[index:])):
         return set()
     return {name.lower()} if name else {"*"}
 
@@ -6728,6 +6729,16 @@ def _table_actions(tokens: Sequence[Any]) -> List[List[Any]]:
         else:
             actions[-1].append(token)
     return actions
+
+
+def _replaces_values(action: Sequence[Any]) -> bool:
+    """Whether an ALTER TABLE action replaces stored values (or the identity of a column) without a trigger
+    firing and, possibly, without changing any column's name, type or position: a type change with
+    USING, or a DROP COLUMN (``DROP [COLUMN] c``, not ``DROP CONSTRAINT``): dropped and added again
+    under the same name and type, a column is a new one."""
+    if action[:1] and action[0].token_type == SQLGlotTokenType.DROP:
+        return len(action) > 1 and action[1].token_type != SQLGlotTokenType.CONSTRAINT
+    return _is_type_change_with_using(action)
 
 
 def _is_type_change_with_using(action: Sequence[Any]) -> bool:

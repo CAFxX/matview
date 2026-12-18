@@ -920,6 +920,20 @@ class PostgresDriftOfflineTests(unittest.TestCase):
             "ALTER TABLE t ALTER COLUMN v TYPE int": set(),
             "ALTER TABLE t ALTER COLUMN v SET DEFAULT 5": set(),
             "ALTER TABLE t ADD COLUMN z int": set(),
+            # DROP COLUMN (a dropped and re-added column of the same name and type changes no signature).
+            "ALTER TABLE t DROP COLUMN v": {"t"},
+            "ALTER TABLE t DROP v": {"t"},
+            "alter table if exists only s.T drop column if exists v cascade": {"t"},
+            "ALTER TABLE t ADD COLUMN z int, DROP COLUMN v": {"t"},
+            "ALTER TABLE t OWNER TO bob, DROP COLUMN v, ALTER c SET STATISTICS 3": {"t"},
+            'ALTER TABLE "comment" DROP COLUMN v': {"comment"},
+            "ALTER TABLE comment DROP COLUMN v, ENABLE TRIGGER ALL": {"comment"},
+            "ALTER TABLE t DROP CONSTRAINT tpk": set(),
+            "ALTER TABLE t DROP CONSTRAINT IF EXISTS tpk CASCADE, OWNER TO bob": set(),
+            "ALTER TABLE t ALTER COLUMN c DROP DEFAULT": set(),
+            "ALTER TABLE t ALTER COLUMN c DROP NOT NULL, ALTER c DROP EXPRESSION": set(),
+            "ALTER TABLE t ADD COLUMN d text DEFAULT 'DROP COLUMN v'": set(),
+            "DROP TABLE t": set(),
             "CREATE TABLE u (a int)": set(),
             "DO $$ BEGIN NULL; END $$": set(),
             # A USING that belongs to something else than ALTER COLUMN .. TYPE: no rewrite.
@@ -1258,6 +1272,42 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
                     self.assertEqual(self.drift(s), "ok")
                     s.write(f"INSERT INTO {table} VALUES (3, 1, 3)", f"UPDATE {table} SET v = v + 1")
 
+    def test_apply_schema_ddl_rebuilds_views_of_a_column_dropped_and_added_again(self) -> None:
+        """A column dropped and re-added with the same name and type leaves the
+        signature as it was (live columns by name, type and rank) and replaces
+        every value: a script that drops a column of a table marks the views
+        reading the table, whether or not they read that column (a view that
+        does not read it is rebuilt without need: one rebuild, not a wrong
+        result)."""
+        setup = [
+            "CREATE TABLE m3_t (id INT PRIMARY KEY, z INT, v INT)",
+            "INSERT INTO m3_t VALUES (1, 1, 10), (2, 2, 20)",
+        ]
+        for name, select, ddl in (
+            ("last column, same name and type", "SELECT id, v FROM m3_t", "ALTER TABLE m3_t DROP COLUMN v; ALTER TABLE m3_t ADD COLUMN v int DEFAULT 7"),
+            ("in one statement", "SELECT id, v FROM m3_t", "ALTER TABLE m3_t DROP COLUMN v, ADD COLUMN v int DEFAULT 7"),
+            ("aggregated", "SELECT z, SUM(v) AS s FROM m3_t GROUP BY z", "ALTER TABLE m3_t DROP v; ALTER TABLE m3_t ADD v int DEFAULT 7"),
+            ("a column the view does not read", "SELECT id, v FROM m3_t", "ALTER TABLE m3_t DROP COLUMN z; ALTER TABLE m3_t ADD COLUMN z int DEFAULT 5"),
+        ):
+            with self.subTest(case=name):
+                s = self.scenario(setup, select)
+                s.register()
+                assert s.manager is not None
+                before = _rows(s.conn, "SELECT * FROM m3_live")
+                _run(s.conn, "DROP VIEW m3_live")  # it depends on the column the DDL drops
+                s.commit()
+                store = self.store_oid(s)
+                s.manager.apply_schema_ddl(ddl)
+                self.assertNotEqual(self.store_oid(s), store, "the view was not rebuilt")
+                _run(s.conn, f"CREATE VIEW m3_live AS {s.select}")
+                s.commit()
+                if "z" not in ddl:
+                    self.assertNotEqual(before, _rows(s.conn, "SELECT * FROM m3_live"), f"{ddl!r} left the live view as it was")
+                s.commit()
+                s.assert_exact("apply_schema_ddl")
+                self.assertEqual(self.drift(s), "ok")
+                s.write("INSERT INTO m3_t VALUES (3, 3, 30)", "UPDATE m3_t SET v = v + 1", "DELETE FROM m3_t WHERE id = 1")
+
     def test_apply_schema_ddl_leaves_views_alone_unless_a_table_they_read_is_rewritten(self) -> None:
         setup = [
             "CREATE TABLE m3_t (id INT PRIMARY KEY, v INT)",
@@ -1268,6 +1318,8 @@ class PostgresDriftEvidenceTests(unittest.TestCase):
             "ALTER TABLE m3_u ALTER COLUMN x TYPE int USING x * 2",  # another table
             "ALTER TABLE m3_t ALTER COLUMN v SET DEFAULT 5",  # no rewrite
             "ALTER TABLE m3_t ALTER COLUMN v TYPE int",  # same type, no USING: no rewrite
+            "ALTER TABLE m3_u DROP COLUMN x",  # another table
+            "ALTER TABLE m3_t DROP CONSTRAINT IF EXISTS m3_nothing",  # no column dropped
         ):
             with self.subTest(ddl=ddl):
                 s = self.scenario(setup, "SELECT id, v FROM m3_t")
