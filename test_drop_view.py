@@ -423,8 +423,9 @@ class _TTY(io.StringIO):
         return True
 
 
-class _RaceContract:
-    """Two independent connections: a drop and a drop + re-registration of the same name serialize."""
+class _PostgresNames:
+    """PostgreSQL reads a name a user types: an unquoted one folds to lower case, a quoted one is exact (the
+    other engines keep the spelling as typed, so the defaults of ``_DropContract`` apply to them)."""
 
     def _case_variant(self, name: str) -> str:
         return self._quote(name.upper())  # an unquoted V_DIST is v_dist
@@ -467,6 +468,10 @@ class _RaceContract:
         self.assertNotIn("mixedview", mgr.get_catalog())
         self.assertTrue(mgr.drop_view("ONLY"))
         self.assertFalse(mgr.drop_view("MixedView"))
+
+
+class _RaceContract:
+    """Two independent connections: a drop and a drop + re-registration of the same name serialize."""
 
     def _session_id(self, conn: Any) -> int:
         raise NotImplementedError
@@ -653,7 +658,7 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
         self.assertFalse(os.path.exists(missing))
 
 
-class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
+class PostgresDropTest(_PostgresNames, _RaceContract, _DropContract, unittest.TestCase):
     dialect = Dialect.POSTGRES
 
     def _create_scratch(self) -> None:
