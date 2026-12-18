@@ -33,9 +33,12 @@ from test_matview_sync import (
     _ORDER_SENSITIVE_OPT_IN_VIEWS,
     _verify_external_db_mv,
     _order_sensitive_projection_indices,
-    _numeric_values_equal,
     _values_equal,
+    PERMITTED_BRIDGES,
+    _permitted_bridges,
     _rows_equal,
+    _sqlite_affinity_mismatches,
+    _sqlite_column_affinity,
     _statement_keeps_table_definitions,
 )
 
@@ -973,35 +976,38 @@ class HighOffsetsAndSpecialValuesTests(unittest.TestCase):
         self.assertFalse(_rows_equal([(1e12,)], [(1e12 + 0.5,)]))
         self.assertFalse(_rows_equal([(1e14,)], [(1e14 + 1.0,)]))
 
-    def test_02_signed_zero_representation_and_bipartite_matching(self) -> None:
-        neg_zero = -0.0
-        pos_zero = 0.0
-
-        # Bit patterns differ, but value comparison equates them:
+    def test_02_signed_zero_is_a_result(self) -> None:
+        neg_zero, pos_zero = -0.0, 0.0
         self.assertNotEqual(struct.pack(">d", neg_zero), struct.pack(">d", pos_zero))
-        self.assertTrue(_numeric_values_equal(neg_zero, pos_zero))
-        self.assertTrue(_values_equal(neg_zero, pos_zero))
-        self.assertTrue(_rows_equal([(neg_zero,)], [(pos_zero,)]))
+        self.assertFalse(_values_equal(neg_zero, pos_zero))
+        self.assertFalse(_rows_equal([(neg_zero,)], [(pos_zero,)]))
+        self.assertTrue(_rows_equal([(neg_zero,)], [(-0.0,)]))
 
-        # Duplicate multisets with mixed signed zero:
-        left = [(neg_zero,), (pos_zero,)]
-        right = [(pos_zero,), (neg_zero,)]
-        self.assertTrue(_rows_equal(left, right))
-        self.assertTrue(_rows_equal([(neg_zero,), (neg_zero,)], [(pos_zero,), (pos_zero,)]))
+        # Each sign keeps its multiplicity, in any order:
+        self.assertTrue(_rows_equal([(neg_zero,), (pos_zero,)], [(pos_zero,), (neg_zero,)]))
+        self.assertFalse(_rows_equal([(neg_zero,), (neg_zero,)], [(pos_zero,), (pos_zero,)]))
+        self.assertFalse(_rows_equal([(neg_zero,), (pos_zero,)], [(pos_zero,), (pos_zero,)]))
 
-        # Decimal signed zero:
-        d_neg_zero = Decimal("-0.0")
-        d_pos_zero = Decimal("0.0")
-        self.assertTrue(_rows_equal([(d_neg_zero,)], [(d_pos_zero,)]))
-        self.assertTrue(_rows_equal([(Decimal("-0"),)], [(Decimal("0"),)]))
+        # Decimal signed zero and trailing zeros are results too:
+        d_neg_zero, d_pos_zero = Decimal("-0.0"), Decimal("0.0")
+        self.assertFalse(_rows_equal([(d_neg_zero,)], [(d_pos_zero,)]))
+        self.assertFalse(_rows_equal([(Decimal("-0"),)], [(Decimal("0"),)]))
+        self.assertFalse(_rows_equal([(d_pos_zero,)], [(Decimal("0"),)]))
+        self.assertTrue(_rows_equal([(d_neg_zero,)], [(Decimal("-0.0"),)]))
 
-        # Cross-type signed zero:
-        self.assertTrue(_values_equal(d_neg_zero, pos_zero))
-        self.assertTrue(_values_equal(d_pos_zero, neg_zero))
-        self.assertTrue(_rows_equal([(d_neg_zero,)], [(pos_zero,)]))
-        self.assertTrue(_rows_equal([(neg_zero,)], [(d_pos_zero,)]))
+        # Never across types, native: a float zero is not a Decimal zero and not an integer zero.
+        for a, b in ((d_neg_zero, pos_zero), (d_pos_zero, neg_zero), (0, pos_zero), (0, neg_zero), (0, d_pos_zero)):
+            self.assertFalse(_values_equal(a, b))
+            self.assertFalse(_values_equal(b, a))
 
-        # SQLite execution with signed zero:
+        # The emulated bridge (PERMITTED_BRIDGES) equates exact numbers by value but keeps the zero's sign:
+        self.assertTrue(_rows_equal([(0,)], [(Decimal("0.00"),)], bridges={"numeric"}))
+        self.assertTrue(_rows_equal([(0,)], [(0.0,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(0,)], [(-0.0,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(neg_zero,)], [(pos_zero,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(Decimal("-0"),)], [(0,)], bridges={"numeric"}))
+
+        # SQLite round trip of both signs through a maintained view:
         conn = sqlite3.connect(":memory:")
         try:
             conn.execute("CREATE TABLE sz_table (id INT PRIMARY KEY, val REAL);")
@@ -1009,6 +1015,11 @@ class HighOffsetsAndSpecialValuesTests(unittest.TestCase):
             conn.commit()
             view_sql = "CREATE VIEW sz_mv AS SELECT id, val FROM sz_table;"
             install_materialized_view_sqlite(conn, view_sql)
+            mv_rows = conn.execute("SELECT id, val FROM sz_mv ORDER BY id;").fetchall()
+            live_rows = conn.execute("SELECT id, val FROM sz_table ORDER BY id;").fetchall()
+            self.assertTrue(_rows_equal(mv_rows, live_rows))
+            conn.execute("UPDATE sz_table SET val = -0.0 WHERE id = 2")
+            conn.commit()
             mv_rows = conn.execute("SELECT id, val FROM sz_mv ORDER BY id;").fetchall()
             live_rows = conn.execute("SELECT id, val FROM sz_table ORDER BY id;").fetchall()
             self.assertTrue(_rows_equal(mv_rows, live_rows))
@@ -1023,11 +1034,21 @@ class HighOffsetsAndSpecialValuesTests(unittest.TestCase):
         inf_dec_pos = Decimal("Infinity")
         inf_dec_neg = Decimal("-Infinity")
 
-        # NaN equality across representations:
+        # NaN equals NaN of the same type, bit for bit:
         self.assertTrue(_values_equal(nan_float, nan_float))
         self.assertTrue(_values_equal(nan_dec, nan_dec))
-        self.assertTrue(_values_equal(nan_float, nan_dec))
-        self.assertTrue(_values_equal(nan_dec, nan_float))
+        self.assertFalse(_values_equal(nan_float, nan_dec))
+        self.assertFalse(_values_equal(nan_dec, nan_float))
+        negative_nan = -float("nan")
+        payload_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+        signalling_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
+        for other in (negative_nan, payload_nan, signalling_nan):
+            self.assertTrue(math.isnan(other))
+            self.assertFalse(_values_equal(nan_float, other))
+            self.assertTrue(_values_equal(other, other))
+        self.assertFalse(_values_equal(nan_dec, Decimal("NaN7")))
+        self.assertFalse(_values_equal(nan_dec, Decimal("sNaN")))
+        self.assertFalse(_values_equal(nan_dec, Decimal("-NaN")))
 
         # NaN is never equal to finite numbers or NULL:
         self.assertFalse(_values_equal(nan_float, 0.0))
@@ -1035,13 +1056,14 @@ class HighOffsetsAndSpecialValuesTests(unittest.TestCase):
         self.assertFalse(_values_equal(nan_dec, Decimal("0")))
         self.assertFalse(_values_equal(nan_float, inf_pos))
 
-        # Infinities:
+        # Infinities, per type:
         self.assertTrue(_values_equal(inf_pos, inf_pos))
         self.assertTrue(_values_equal(inf_neg, inf_neg))
         self.assertFalse(_values_equal(inf_pos, inf_neg))
-        self.assertTrue(_values_equal(inf_pos, inf_dec_pos))
-        self.assertTrue(_values_equal(inf_neg, inf_dec_neg))
-        self.assertFalse(_values_equal(inf_pos, inf_dec_neg))
+        self.assertTrue(_values_equal(inf_dec_pos, Decimal("Infinity")))
+        self.assertFalse(_values_equal(inf_dec_pos, inf_dec_neg))
+        self.assertFalse(_values_equal(inf_pos, inf_dec_pos))
+        self.assertFalse(_values_equal(inf_neg, inf_dec_neg))
 
         # Infinity is NEVER collapsed into the finite maximum float:
         self.assertFalse(_values_equal(inf_pos, sys.float_info.max))
@@ -1059,11 +1081,12 @@ class HighOffsetsAndSpecialValuesTests(unittest.TestCase):
         # Normal to subnormal transition:
         self.assertFalse(_rows_equal([(min_f,)], [(math.nextafter(min_f, 0.0),)]))
 
-        # Underflow to zero is a difference; underflow to a signed zero is not:
+        # Underflow to zero is a difference, and so is the sign of the zero it underflows to:
         self.assertFalse(_rows_equal([(subnormal_smallest,)], [(0.0,)]))
-        self.assertTrue(_rows_equal([(subnormal_smallest / 2.0,)], [(-subnormal_smallest / 2.0,)]))
+        self.assertTrue(_rows_equal([(subnormal_smallest / 2.0,)], [(0.0,)]))
+        self.assertFalse(_rows_equal([(subnormal_smallest / 2.0,)], [(-subnormal_smallest / 2.0,)]))
 
-    def test_05_null_and_boolean_cross_dialect_oracle_contracts(self) -> None:
+    def test_05_null_and_boolean_type_classes(self) -> None:
         # NULL semantics: NULL equals NULL, but never equals 0, empty string, or NaN:
         self.assertTrue(_rows_equal([(None,)], [(None,)]))
         self.assertFalse(_rows_equal([(None,)], [(0,)]))
@@ -1077,18 +1100,23 @@ class HighOffsetsAndSpecialValuesTests(unittest.TestCase):
             _rows_equal([(1, None, 1.25), (2, "x", None)], [(2, "x", None), (1, None, 1.25)])
         )
 
-        # Boolean bridge: PostgreSQL returns bool True/False, SQLite returns 1/0:
-        self.assertTrue(_rows_equal([(True,)], [(1,)]))
-        self.assertTrue(_rows_equal([(False,)], [(0,)]))
-        self.assertTrue(_rows_equal([(True,)], [(Decimal("1"),)]))
-        self.assertTrue(_rows_equal([(False,)], [(Decimal("0"),)]))
+        # A boolean is its own type class: PostgreSQL's True is not MySQL's/SQLite's 1, and no engine
+        # returns one for the other (same engine, same type), so a bool never equals an integer.
+        self.assertTrue(_rows_equal([(True,)], [(True,)]))
+        self.assertFalse(_rows_equal([(True,)], [(1,)]))
+        self.assertFalse(_rows_equal([(False,)], [(0,)]))
+        self.assertFalse(_rows_equal([(True,)], [(Decimal("1"),)]))
         self.assertFalse(_rows_equal([(True,)], [(False,)]))
-        self.assertFalse(_rows_equal([(True,)], [(2,)]))
-        self.assertFalse(_rows_equal([(False,)], [(2,)]))
-
-        # Boolean must NOT be equated with floating point 1.0 or 0.0:
         self.assertFalse(_rows_equal([(True,)], [(1.0,)]))
         self.assertFalse(_rows_equal([(False,)], [(0.0,)]))
+
+        # Only an emulated target (PERMITTED_BRIDGES) reads a boolean as the integer it is stored as:
+        self.assertTrue(_rows_equal([(True,)], [(1,)], bridges={"numeric"}))
+        self.assertTrue(_rows_equal([(False,)], [(Decimal("0"),)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(True,)], [(2,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(True,)], [(False,)], bridges={"numeric"}))
+        self.assertTrue(_rows_equal([(True,)], [(1.0,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(True,)], [(0.0,)], bridges={"numeric"}))
 
 
 class SubnormalAndTinyMagnitudeTests(unittest.TestCase):
@@ -1227,18 +1255,121 @@ class LargeAggregatesAndCrossDialectPrecisionTests(unittest.TestCase):
         self.assertIn("avg_real REAL", sqlite_indexed.backing_table_ddl)
 
     def test_05_negative_large_aggregates_and_64bit_overflow_boundaries(self) -> None:
-        # Large negative sums: -10^15, exact for ints and Decimals, a float only when exactly equal.
+        # Large negative sums: -10^15 is the same result only as the same type class: an int is not a
+        # Decimal natively, and a float is neither (an emulated target bridges them by exact value).
         neg_1e15 = -1000 * (10**12)
         d_neg_1e15 = Decimal("-1000000000000000")
-        self.assertTrue(_rows_equal([(neg_1e15,)], [(d_neg_1e15,)]))
-        self.assertFalse(_rows_equal([(neg_1e15 - 1,)], [(d_neg_1e15,)]))
-        self.assertTrue(_rows_equal([(-1e15,)], [(d_neg_1e15,)]))
-        self.assertFalse(_rows_equal([(-1e15 - 1.125,)], [(d_neg_1e15,)]))
+        self.assertTrue(_rows_equal([(neg_1e15,)], [(-1000 * (10**12),)]))
+        self.assertTrue(_rows_equal([(d_neg_1e15,)], [(Decimal("-1000000000000000"),)]))
+        self.assertFalse(_rows_equal([(neg_1e15,)], [(d_neg_1e15,)]))
+        self.assertTrue(_rows_equal([(neg_1e15,)], [(d_neg_1e15,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(neg_1e15 - 1,)], [(d_neg_1e15,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(-1e15,)], [(d_neg_1e15,)]))
+        self.assertTrue(_rows_equal([(-1e15,)], [(d_neg_1e15,)], bridges={"numeric"}))
+        self.assertTrue(_rows_equal([(-1e15,)], [(neg_1e15,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(-1e15 - 1.125,)], [(d_neg_1e15,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(-1e15 - 1.125,)], [(-1e15,)]))
 
         # 64-bit integer overflow boundary: SQLite overflows an integer SUM beyond 2^63 - 1 to REAL, PostgreSQL
         # and MySQL produce an exact NUMERIC/DECIMAL; the float is not the exact value.
         overflowed_sum_dec = Decimal(2**63 - 1) + Decimal(100)
         self.assertFalse(_rows_equal([(float(overflowed_sum_dec),)], [(overflowed_sum_dec,)]))
+
+
+class PermittedBridgesTests(unittest.TestCase):
+    """The only accepted cross-type equivalence is the emulated target's; every native engine compares exactly."""
+
+    def test_only_the_emulated_numeric_bridge_exists(self) -> None:
+        self.assertEqual(set(PERMITTED_BRIDGES), {("emulated", "numeric")})
+
+    def test_native_cursors_never_bridge_and_the_transpiled_adapter_bridges_numbers(self) -> None:
+        def cursor_of(module: str, name: str = "Cursor") -> object:
+            return type(name, (), {"__module__": module})()
+
+        for module in ("psycopg2.extensions", "psycopg", "pymysql.cursors", "MySQLdb.cursors", "mariadb", "sqlite3", "apsw"):
+            with self.subTest(module=module):
+                self.assertEqual(_permitted_bridges(cursor_of(module)), frozenset())
+        self.assertEqual(_permitted_bridges(cursor_of("test_matview_sync", "TranspiledCursorAdapter")), {"numeric"})
+        # The bridge is a property of the oracle call, not of the values: without it nothing is bridged.
+        self.assertFalse(_rows_equal([(1,)], [(1.0,)]))
+        self.assertTrue(_rows_equal([(1,)], [(1.0,)], bridges=_permitted_bridges(cursor_of("x", "TranspiledCursorAdapter"))))
+
+
+class SqliteResultAffinityTests(unittest.TestCase):
+    """The DB-API cursor of SQLite reports no result type, so the oracle compares what SQLite does
+    expose: the affinity of each result column (it decides how ``WHERE col = '1'`` converts operands).
+    The helper is tested here; the divergences it finds in the product are the strict xfails below
+    (TODO: SQLite result column affinity), so the corpus stays green and nothing is allow-listed."""
+
+    def test_affinity_follows_the_documented_declared_type_rules(self) -> None:
+        for declared, affinity in (
+            ("INT", "INTEGER"), ("BIGINT", "INTEGER"), ("UNSIGNED BIG INT", "INTEGER"), ("POINT", "INTEGER"),
+            ("CHARACTER(20)", "TEXT"), ("VARCHAR(255)", "TEXT"), ("NCHAR(55)", "TEXT"), ("CLOB", "TEXT"), ("TEXT", "TEXT"),
+            ("BLOB", "BLOB"), ("", "BLOB"),
+            ("REAL", "REAL"), ("DOUBLE", "REAL"), ("DOUBLE PRECISION", "REAL"), ("FLOAT", "REAL"),
+            ("NUMERIC", "NUMERIC"), ("DECIMAL(10,5)", "NUMERIC"), ("BOOLEAN", "NUMERIC"), ("DATE", "NUMERIC"),
+            ("STRING", "NUMERIC"),
+        ):
+            with self.subTest(declared=declared):
+                self.assertEqual(_sqlite_column_affinity(declared), affinity)
+
+    def test_mismatches_are_found_per_column_and_leave_no_probe_behind(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                "CREATE TABLE a (x INTEGER, y TEXT); CREATE TABLE b (x TEXT, y TEXT); CREATE TABLE c (x INT);"
+            )
+            cur = conn.cursor()
+            self.assertEqual(_sqlite_affinity_mismatches(cur, "a", "SELECT x, y FROM a"), [])
+            self.assertEqual(_sqlite_affinity_mismatches(cur, "c", "SELECT x FROM a"), [])  # INT and INTEGER: one affinity
+            self.assertEqual(
+                _sqlite_affinity_mismatches(cur, "b", "SELECT x, y FROM a"),
+                ["column 0 affinity differs (materialized=TEXT, live=INTEGER)"],
+            )
+            # An expression has no affinity: a column that has one is a difference.
+            self.assertEqual(
+                _sqlite_affinity_mismatches(cur, "a", "SELECT x + 0, y FROM a"),
+                ["column 0 affinity differs (materialized=INTEGER, live=BLOB)"],
+            )
+            self.assertTrue(_sqlite_affinity_mismatches(cur, "a", "SELECT x FROM a"))  # column count
+            self.assertEqual(conn.execute("SELECT count(*) FROM sqlite_temp_master").fetchone(), (0,))
+        finally:
+            conn.close()
+
+    def _mismatches(self, ddl: str, select: str) -> list[str]:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(ddl)
+            install_materialized_view_sqlite(
+                conn, f"CREATE VIEW mv AS {select}", accept_limitations=SQLITE_FLOAT_ACCEPT
+            )
+            return _sqlite_affinity_mismatches(conn.cursor(), "mv", select)
+        finally:
+            conn.close()
+
+    def test_plain_projection_keeps_the_affinity_of_its_columns(self) -> None:
+        ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, k INTEGER, x REAL, n NUMERIC, b BLOB);"
+        self.assertEqual(self._mismatches(ddl, "SELECT id, g, k, x, n, b FROM t"), [])
+
+    @unittest.expectedFailure
+    def test_grouping_key_keeps_the_affinity_of_its_column(self) -> None:
+        # Product divergence: the group-key column of the materialized view has BLOB affinity, the live
+        # view's has that of t.g (TEXT), so `WHERE g = 5` converts 5 to '5' on the live view only.
+        ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER);"
+        self.assertEqual(self._mismatches(ddl, "SELECT g, MAX(v) AS m FROM t GROUP BY g"), [])
+
+    @unittest.expectedFailure
+    def test_count_has_no_affinity(self) -> None:
+        # Product divergence: COUNT(*) is stored in an INTEGER column (INTEGER affinity), the live view's
+        # expression has none: `WHERE c = '3'` is true on the materialized view and false on the live view.
+        ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
+        self.assertEqual(self._mismatches(ddl, "SELECT COUNT(*) AS c FROM t"), [])
+
+    @unittest.expectedFailure
+    def test_total_has_no_affinity(self) -> None:
+        # Product divergence: TOTAL(x) is stored in a REAL column (REAL affinity), the live expression has none.
+        ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL);"
+        self.assertEqual(self._mismatches(ddl, "SELECT TOTAL(x) AS s FROM t"), [])
 
 
 class ExactComparisonRejectionTests(unittest.TestCase):
@@ -1306,18 +1437,22 @@ class RowMultisetMatchingTests(unittest.TestCase):
         self.assertFalse(_rows_equal([(1.0, "x"), (2.0, "y")], [(1.5, "y"), (2.5, "y")], not_compared={0}))
         self.assertFalse(_rows_equal([(1.0, "x"), (2.0, "y")], [(2.5, "x"), (1.5, "z")], not_compared={0}))
 
-    def test_a_bool_int_float_triangle_is_matched_not_ordered(self) -> None:
-        self.assertTrue(_rows_equal([(True,), (1.0,)], [(1.0,), (1,)]))
-        self.assertTrue(_rows_equal([(1.0,), (True,)], [(1,), (1.0,)]))
-        self.assertFalse(_rows_equal([(True,), (True,)], [(1.0,), (1,)]))  # True != 1.0, and one True is left over
-        self.assertFalse(_rows_equal([(True,), (1.0,)], [(1.0,), (2,)]))
+    def test_a_bool_int_float_triangle_is_never_bridged_natively_and_matched_when_bridged(self) -> None:
+        self.assertFalse(_rows_equal([(True,), (1.0,)], [(1.0,), (1,)]))
+        self.assertFalse(_rows_equal([(1.0,), (True,)], [(1,), (1.0,)]))
+        self.assertTrue(_rows_equal([(True,), (1.0,)], [(1.0,), (True,)]))
+        # Emulated: bool, int, float and Decimal are one class by value.
+        self.assertTrue(_rows_equal([(True,), (1.0,)], [(1.0,), (1,)], bridges={"numeric"}))
+        self.assertTrue(_rows_equal([(1.0,), (True,)], [(Decimal("1"),), (1.0,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(True,), (True,)], [(1.0,), (2,)], bridges={"numeric"}))
+        self.assertFalse(_rows_equal([(True,), (1.0,)], [(1.0,), (2,)], bridges={"numeric"}))
 
     def test_random_permuted_multisets_of_equal_rows_are_equal_and_one_changed_value_is_not(self) -> None:
         equal_forms = [  # (value, forms equal to it): the oracle's contract, not derived from the code
-            (True, (True, 1, Decimal("1"))), (1, (1, True, 1.0, Decimal("1.0"))), (1.0, (1.0, 1, Decimal("1"))),
-            (0, (0, False, 0.0, -0.0)), (2.5, (2.5, Decimal("2.50"))), (Decimal("7"), (Decimal("7"), 7, 7.0)),
+            (True, (True,)), (1, (1,)), (1.0, (1.0,)), (0, (0,)), (-0.0, (-0.0,)), (0.0, (0.0,)),
+            (2.5, (2.5,)), (Decimal("7"), (Decimal("7"),)), (Decimal("7.0"), (Decimal("7.0"),)),
             ("a", ("a",)), ("A", ("A",)), (b"a", (b"a", bytearray(b"a"))), (None, (None,)),
-            (float("nan"), (float("nan"),)), (float("inf"), (float("inf"), Decimal("Infinity"))),
+            (float("nan"), (float("nan"),)), (float("inf"), (float("inf"),)), (b"", (b"", bytearray())),
         ]
         rng = random.Random(20261218)
         for trial in range(300):
