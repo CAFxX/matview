@@ -40,7 +40,9 @@ from typing import Any, List, Sequence, Set, Tuple
 # and the functions of the operators used (all recorded in pg_depend). The
 # definition is ``pg_get_functiondef``, which renders a bound body as text
 # (the stored node tree carries OIDs and a version-specific format); an
-# aggregate has none, its support functions are rows of their own.
+# aggregate has none: its pg_aggregate row (initial states, support functions,
+# kind, sort operator) is part of the line, and its support functions are rows
+# of their own.
 _FUNCTIONS_SQL = """
 WITH RECURSIVE fn(oid) AS (
     SELECT p.oid
@@ -65,10 +67,17 @@ SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid
        pg_catalog.pg_get_function_result(p.oid), p.prokind::text, p.provolatile::text, p.proparallel::text,
        p.proisstrict, p.prosecdef, p.proleakproof, p.proretset, l.lanname::text, p.proconfig::text,
        CASE WHEN p.prokind IN ('f', 'p') THEN pg_catalog.pg_get_functiondef(p.oid) END,
+       ag.agginitval, ag.aggminitval, ag.aggkind::text, ag.aggnumdirectargs, ag.aggfinalmodify::text,
+       ag.aggmfinalmodify::text, ag.aggfinalextra, ag.aggmfinalextra,
+       pg_catalog.format_type(ag.aggtranstype, NULL), pg_catalog.format_type(ag.aggmtranstype, NULL),
+       ag.aggtransfn::text, ag.aggfinalfn::text, ag.aggcombinefn::text, ag.aggserialfn::text,
+       ag.aggdeserialfn::text, ag.aggmtransfn::text, ag.aggminvtransfn::text, ag.aggmfinalfn::text,
+       ag.aggsortop::pg_catalog.regoperator::text,
        p.prorettype::pg_catalog.oid,
        COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[])
 FROM (SELECT oid FROM fn) u
 JOIN pg_catalog.pg_proc p ON p.oid = u.oid
+LEFT JOIN pg_catalog.pg_aggregate ag ON ag.aggfnoid = p.oid
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 JOIN pg_catalog.pg_language l ON l.oid = p.prolang
 WHERE n.nspname <> 'pg_catalog'
