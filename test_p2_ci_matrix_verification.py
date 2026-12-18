@@ -1576,6 +1576,17 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
     if CI_DEFERRED_WEEKLY_CRON not in agg:
         errors.append("ci-deferred.yml deferred-success must recognise the weekly schedule")
 
+    # The offline SQLite modules must see a SQLite newer than the runner's system library on some row,
+    # and the system library on another (a test written against one broke on 3.53/3.54 unnoticed).
+    pyd = jobs.get("python-deferred") or {}
+    pyd_versions = [str(v) for v in ((pyd.get("strategy") or {}).get("matrix") or {}).get("python-version") or []]
+    bundled = [st for st in pyd.get("steps") or [] if "uv venv" in str(st.get("run", ""))]
+    if "3.13" not in pyd_versions or len(pyd_versions) < 2:
+        errors.append(f"ci-deferred.yml python-deferred must keep CPython 3.13 and a second row, got {pyd_versions}")
+    elif len(bundled) != 1 or "'3.13'" not in str(bundled[0].get("if", "")):
+        errors.append("ci-deferred.yml python-deferred: the 3.13 rows must run on a uv-managed CPython (bundled "
+                      "SQLite) and the others on the runner's: one 'uv venv' step conditioned on '3.13'")
+
     # Scale-3 fuzz: failing-seed report with replay env, artifacts like ci-extended.yml.
     steps = fuzz.get("steps") or []
     runs = [str(s.get("run", "")) for s in steps]
