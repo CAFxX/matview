@@ -68,6 +68,8 @@ generation or `--apply` run prints it on stderr as a Python
 <full refresh of the original query | group-scoped recompute>. Why: ... Cost:
 <per engine> To change it: ...`, with the codes
 `UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE`, `DISTINCT_AGGREGATE_GROUP_RECOMPUTE`,
+`QUOTIENT_AGGREGATE_GROUP_RECOMPUTE` (MySQL/MariaDB: `SUM`, `AVG`, `MIN`, `MAX` or
+`COUNT(DISTINCT)` of an argument with a division, recomputed per group by the engine itself),
 `UNRECOGNIZED_AGGREGATE_FULL_REFRESH`, `ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH`,
 `OPAQUE_AGGREGATE_FULL_REFRESH` and `GROUPING_SETS_FULL_REFRESH` (the other
 fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`,

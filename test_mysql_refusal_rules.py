@@ -363,7 +363,7 @@ class PinnedSessionSettings(unittest.TestCase):
     """The row triggers of a registered view run with the registering session's div_precision_increment and
     group_concat_max_len and give the writer's back (native effect: test_mysql_storage_and_session_dependence)."""
 
-    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL);"
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL, KEY (g));"
     _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
 
     def _plan(self, select: str, pins=_PINS, strict_dml: bool = True):
@@ -478,21 +478,46 @@ class PinnedSessionSettings(unittest.TestCase):
         # ``SELECT *`` is expanded, a derived table unwrapped: each rebuilds the view definition.
         for select in ("SELECT *, v / 3 AS q FROM t", "SELECT g, SUM(v / 3) AS s FROM (SELECT * FROM t) d GROUP BY g"):
             for name, ddl in self._triggers(select).items():
+                if "\nAFTER " not in ddl:  # the BEFORE triggers only lock the group row: nothing divides there
+                    continue
                 with self.subTest(select=select, trigger=name):
                     self.assertIn("SET SESSION div_precision_increment = 2;", ddl)
 
-    def test_a_sum_over_a_division_stores_the_retraction_and_the_addition_in_two_steps(self) -> None:
-        """Both terms of the same-group update are rounded as the live aggregate rounds them (each stored in its
-        turn); a sum without a division keeps its single assignment."""
-        for select, assignments in (
-            ("SELECT g, SUM(v / 3) AS q FROM t GROUP BY g", 2),
-            ("SELECT g, SUM(CAST(v AS DECIMAL(10, 2)) / 3 + 1) AS q FROM t GROUP BY g", 2),
-            ("SELECT g, SUM(v * 3) AS q FROM t GROUP BY g", 1),
-        ):
+    def test_the_aggregates_of_a_quotient_are_recomputed_by_the_engine_and_announced(self) -> None:
+        """Only an aggregate that reads the digits of a quotient leaves the algebraic delta (a stored, rounded
+        term cannot reproduce them on MySQL 8.4 and MariaDB 11.8): SUM, AVG, MIN, MAX and COUNT(DISTINCT) of
+        an argument with a division. The announcement is the fixed lead phrase with the code, reason and cost."""
+        recomputed = (
+            "SELECT g, SUM(v / 3) AS q FROM t GROUP BY g",
+            "SELECT g, AVG(v / 3) AS q FROM t GROUP BY g",
+            "SELECT g, MIN(v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, MAX(v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, COUNT(DISTINCT v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS q, COUNT(*) AS n FROM t GROUP BY g",
+            "SELECT SUM(v / 3) AS q FROM t",
+        )
+        algebraic = (
+            "SELECT g, SUM(v * 3) AS q FROM t GROUP BY g",
+            "SELECT g, SUM(v) / 3 AS q FROM t GROUP BY g",
+            "SELECT g, COUNT(v / 3) AS q, COUNT(*) AS n FROM t GROUP BY g",
+            "SELECT g, MAX(v) AS q FROM t GROUP BY g",
+            "SELECT g, v / 3 AS q FROM t",
+        )
+        for select in recomputed:
             with self.subTest(select=select):
-                ddl = next(d for d in self._plan(select).trigger_ddls if "AFTER UPDATE" in d)
-                same_group = ddl[ddl.index("UPDATE __matview_store_mv"):].split("WHERE", 1)[0]
-                self.assertEqual(same_group.count(" q = "), assignments)
+                plan = self._plan(select)
+                diag = [d for d in plan.strategy_diagnostics if d.code == "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"]
+                self.assertEqual(len(diag), 1, plan.strategy_diagnostics)
+                self.assertTrue(
+                    diag[0].message.startswith("exact result required: falling back to strategy group-scoped recompute."),
+                    diag[0].message,
+                )
+                self.assertIn("Cost:", diag[0].message)
+                self.assertIn("To change it:", diag[0].message)
+        for select in algebraic:
+            with self.subTest(select=select):
+                codes = [d.code for d in self._plan(select).strategy_diagnostics]
+                self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", codes)
 
     def test_the_recompile_of_an_installed_view_binds_under_its_stored_settings(self) -> None:
         """A drift check, repair or sync from a session with another ``div_precision_increment`` types a quotient

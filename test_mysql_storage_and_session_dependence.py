@@ -652,39 +652,6 @@ def test_a_reached_call_is_accepted_only_by_naming_the_limitation(make_env, targ
     assert "NONDETERMINISTIC_EXPR" in {lim.code for lim in plan.limitations}
 
 
-@pytest.mark.xfail(strict=True, reason="TODO.md: the writer's DML fails (1260/1406) when its group_concat_max_len differs from the registering session's")
-@pytest.mark.parametrize("target", MYSQL)
-def test_group_concat_writer_with_another_max_len_is_not_refused_by_the_server(make_env, target: Target) -> None:
-    """The failure is loud (the writer's statement errors, nothing diverges); the rewrite would pin the setting in the trigger."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"])
-    env.execute("INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b')")
-    env.commit()
-    env.execute("SET SESSION group_concat_max_len = 300")
-    vd = ViewDef("v_gc", "SELECT g, GROUP_CONCAT(tx ORDER BY id) AS k FROM t GROUP BY g")
-    env.views = [vd]
-    env.register(vd)
-    writer = env.connect()
-    writer.cursor().execute("SET SESSION group_concat_max_len = 1000000")
-    for i in range(10, 22):
-        env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 100))", conn=writer)
-    env.commit(conn=writer)
-    env.check("after the long inserts")
-
-
-@pytest.mark.xfail(strict=True, reason="TODO.md SEM-F7: the writer's div_precision_increment decides the scale of a stored quotient")
-@pytest.mark.parametrize("target", MYSQL)
-def test_division_scale_does_not_follow_the_writers_div_precision_increment(make_env, target: Target) -> None:
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)"])
-    vd = ViewDef("v_div", "SELECT id, v / 3 AS a FROM t")
-    env.views = [vd]
-    env.register(vd)
-    writer = env.connect()
-    writer.cursor().execute("SET SESSION div_precision_increment = 0")
-    env.execute("INSERT INTO t VALUES (10, 10)", conn=writer)
-    env.commit(conn=writer)
-    env.check("after the insert by a writer with another div_precision_increment")
-
-
 # ---------------------------------------------------------------------------
 # Registration shapes
 # ---------------------------------------------------------------------------
@@ -998,7 +965,7 @@ _DIVISION_VIEWS = (
 @pytest.mark.parametrize("target", MYSQL)
 def test_division_scale_does_not_follow_the_writers_div_precision_increment(make_env, target: Target) -> None:
     """Writers with a smaller and a larger ``div_precision_increment`` than the registering session's (4)."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)"])
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, KEY (g))"])
     env.execute("INSERT INTO t VALUES (1, 1, 5), (2, 2, 7)")
     env.commit()
     env.views = [ViewDef(f"v_div{i}", select) for i, select in enumerate(_DIVISION_VIEWS)]
@@ -1026,51 +993,111 @@ def test_division_scale_does_not_follow_the_writers_div_precision_increment(make
         assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=writer) == ((scale,),)
 
 
+_QUOTIENT_VIEWS = (
+    ViewDef("v_qsum", "SELECT g, SUM(v / 3) AS s, COUNT(*) AS n FROM t GROUP BY g"),
+    ViewDef("v_qext", "SELECT g, MIN(v / 7) AS lo, MAX(v / 7) AS hi, COUNT(DISTINCT v / 7) AS dc FROM t GROUP BY g"),
+    ViewDef("v_qcase", "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS c FROM t GROUP BY g"),
+    ViewDef("v_qtie", "SELECT g, SUM(v / d) AS t, AVG(v / d) AS a FROM t GROUP BY g"),
+    ViewDef("v_qrow", "SELECT g, SUM(v / 3) AS s FROM t GROUP BY g"),
+    # DIV and MOD give values of their operands' scale: no digit beyond it, so they stay folded (and must be exact).
+    ViewDef("v_qint", "SELECT g, SUM(v DIV 3) AS s, SUM(MOD(v, 3.7)) AS m, MAX(MOD(v, d)) AS x FROM t GROUP BY g"),
+)
+_QUOTIENT_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT, d INT NOT NULL, KEY (g))"
+# 1 / 20000 is exactly 0.00005: a tie when rounded to the scale of 4.
+_QUOTIENT_STEPS = (
+    ("three single-row inserts of 1", ("INSERT INTO t VALUES (10, 3, 1, 3)", "INSERT INTO t VALUES (11, 3, 1, 3)", "INSERT INTO t VALUES (12, 3, 1, 3)")),
+    ("a tie quotient in a new group", ("INSERT INTO t VALUES (20, 4, 1, 20000)", "INSERT INTO t VALUES (21, 4, 1, 20000)")),
+    ("an update within the group", ("UPDATE t SET v = 11 WHERE id = 1",)),
+    ("a multi-row update within the groups", ("UPDATE t SET v = v + 1 WHERE g IN (1, 2)",)),
+    ("an update between groups", ("UPDATE t SET g = 3 - g WHERE id IN (1, 3)",)),
+    ("an update to and from NULL", ("UPDATE t SET v = CASE WHEN v IS NULL THEN 7 ELSE NULL END WHERE g = 2",)),
+    ("a tie quotient moved", ("UPDATE t SET d = 20000, v = 1 WHERE id IN (2, 3)",)),
+    ("a delete", ("DELETE FROM t WHERE id IN (10, 20)",)),
+    ("a delete of the extremes", ("DELETE FROM t WHERE v = (SELECT m FROM (SELECT MAX(v) AS m FROM t) x)",)),
+    ("a multi-row insert", ("INSERT INTO t VALUES (30, 1, 5, 3), (31, 1, 5, 3), (32, 2, 1, 20000), (33, 2, NULL, 3)",)),
+)
+
+
 @pytest.mark.parametrize("target", MYSQL)
-def test_a_sum_of_quotients_follows_an_update_within_its_group(make_env, target: Target) -> None:
-    """The digits of a quotient beyond its scale survive inside an arithmetic expression (3.3333 - 10/3 + 11/3 is
-    3.66663334, stored as 3.6666) but not in the aggregate of the live view, which adds the quotients rounded
-    (3.6667): the retraction and the addition are two stored steps. Per row and per statement of several rows, from
-    writers with another ``div_precision_increment``."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT)"])
-    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, NULL), (4, 2, 5)")
+def test_aggregates_of_quotients_equal_the_live_view_after_every_kind_of_write(make_env, target: Target) -> None:
+    """The engine keeps the digits of a quotient beyond its scale inside an expression, and (MySQL 8.4, MariaDB
+    11.8; not 9.7) inside the aggregate, so no fold, extreme or distinct counter of rounded terms reproduces
+    SUM, MIN, MAX, COUNT(DISTINCT) or AVG of a quotient: three rows of 1 / 3 sum to 1.0000 in the live view and to
+    0.9999 as three rounded additions; 3.3333 - 10/3 + 11/3 is stored as 3.6666 where the live view says 3.6667.
+    Every write kind, from writers whose ``div_precision_increment`` is 0, 4 and 12, rolled back and committed."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_QUOTIENT_TABLE])
+    env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
     env.commit()
-    env.views = [ViewDef("v_quot", "SELECT g, SUM(v / 3) AS q, COUNT(v / 3) AS n FROM t GROUP BY g")]
-    env.register(env.views[0])
+    env.views = list(_QUOTIENT_VIEWS)
+    for vd in env.views:
+        env.register(vd)
     env.check("registered")
     for scale in (0, 4, 12):
+        env.execute("DELETE FROM t")
+        env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
+        env.commit()
+        env.check(f"reset, before the writer of scale {scale}")
         writer = env.connect()
         writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
-        for label, stmt in (
-            ("one row", "UPDATE t SET v = 11 WHERE id = 1"),
-            ("several rows of a group", "UPDATE t SET v = v + 1 WHERE g = 1"),
-            ("to and from NULL", "UPDATE t SET v = CASE WHEN v IS NULL THEN 7 ELSE NULL END WHERE g = 2"),
-            ("all rows", "UPDATE t SET v = COALESCE(v, 1) * 3 + 1"),
-            ("back", "UPDATE t SET v = COALESCE(v, 1) - 1"),
-        ):
-            env.execute(stmt, conn=writer)
+        for label, stmts in _QUOTIENT_STEPS:
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.rollback(conn=writer)
+            env.check(f"{label} rolled back, writer scale {scale}")
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
             env.commit(conn=writer)
             env.check(f"{label}, writer scale {scale}")
 
 
 @pytest.mark.parametrize("target", MYSQL)
+def test_a_view_registered_under_simultaneous_assignment_is_maintained(make_env, target: Target) -> None:
+    """MariaDB's SIMULTANEOUS_ASSIGNMENT forbids assigning a column twice in one UPDATE (error 4140), and the
+    triggers run under the registering session's sql_mode: no maintenance statement may assign a column twice,
+    for the aggregates of a quotient and the others alike."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_QUOTIENT_TABLE])
+    if env.product != "mariadb":
+        pytest.skip("SIMULTANEOUS_ASSIGNMENT is a MariaDB sql_mode")
+    env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 4, 3)")
+    env.commit()
+    env.execute("SET SESSION sql_mode = CONCAT(@@sql_mode, ',SIMULTANEOUS_ASSIGNMENT')")
+    env.views = [_QUOTIENT_VIEWS[0], ViewDef("v_sa", "SELECT g, SUM(v) AS s, MIN(v) AS lo, AVG(v) AS a FROM t GROUP BY g")]
+    for vd in env.views:
+        env.register(vd)
+    writer = env.connect()
+    for stmt in ("UPDATE t SET v = 11 WHERE id = 1", "UPDATE t SET v = v + 1", "UPDATE t SET g = 2 WHERE id = 2", "DELETE FROM t WHERE id = 1"):
+        env.execute(stmt, conn=writer)
+        env.commit(conn=writer)
+        env.check(stmt)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_quotient_aggregate_is_announced_as_the_exact_group_recompute(make_env, target: Target) -> None:
+    """The fallback is announced with the fixed lead phrase, its reason, cost and how to change it, per view
+    shape; a view of other aggregates keeps the algebraic delta without the announcement."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_QUOTIENT_TABLE])
+    quotient = env.register(_QUOTIENT_VIEWS[0])
+    messages = [d.message for d in quotient.strategy_diagnostics]
+    assert any(m.startswith("exact result required: falling back to strategy group-scoped recompute") for m in messages), messages
+    plain = env.register(ViewDef("v_plain", "SELECT g, SUM(v * 3) AS s, COUNT(DISTINCT v) AS c FROM t GROUP BY g"))
+    assert not [d for d in plain.strategy_diagnostics if "quotient" in d.message], plain.strategy_diagnostics
+    # The remedy the message names: the quotient of the aggregate, not the aggregate of the quotient.
+    remedy = env.register(ViewDef("v_remedy", "SELECT g, SUM(v) / 3 AS q FROM t GROUP BY g"))
+    assert not [d for d in remedy.strategy_diagnostics if "quotient" in d.message], remedy.strategy_diagnostics
+
+
+@pytest.mark.parametrize("target", MYSQL)
 def test_the_maximum_of_a_quotient_follows_an_update_of_its_row(make_env, target: Target) -> None:
-    """Not about the pins (the writer has the registering session's settings): lowering the row that holds
-    MAX(v / 7) must lower the stored maximum. It does not on MySQL 8.4.13 (the stored 1.4286 stays; MAX(v) and
-    MySQL 9.7 and MariaDB 11.8 are right): recorded in TODO.md, so the divergence is reported, not hidden."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)"])
+    """Lowering the row that holds MAX(v / 7) lowers the stored maximum (it did not on MySQL 8.4.13 while the
+    extreme was kept by a fold: the stored 1.4286 stayed)."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, KEY (g))"])
     env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 3)")
     env.commit()
     env.views = [ViewDef("v_max_div", "SELECT g, MAX(v / 7) AS m FROM t GROUP BY g")]
     env.register(env.views[0])
     env.execute("UPDATE t SET v = 8 WHERE id = 1")
     env.commit()
-    try:
-        env.check("after lowering the row of the maximum")
-    except bulk.ViewMismatch:
-        if env.product == "mysql" and env.version[:2] == (8, 4):
-            pytest.xfail("MAX of a quotient is not lowered by an UPDATE on MySQL 8.4 (TODO.md)")
-        raise
+    env.check("after lowering the row of the maximum")
 
 
 _GC_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"
@@ -1152,24 +1179,43 @@ def test_a_trigger_that_fails_gives_the_writers_settings_back(make_env, target: 
     env.check("after the failed statement")
 
 
-@pytest.mark.xfail(strict=True, reason="the server runs no handler for a lock wait timeout inside a trigger (TODO.md)")
 @pytest.mark.parametrize("target", MYSQL)
-def test_a_lock_wait_timeout_in_a_trigger_gives_the_writers_settings_back(make_env, target: Target) -> None:
-    """Known gap: error 1205 (and a deadlock) inside the trigger is not offered to its handlers, so the writer keeps
-    the registered settings in its session after the failed statement (the view itself is right: the statement
-    is undone). Same for the UTC time zone pin of TIMESTAMP views."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)"])
+@pytest.mark.parametrize(
+    "select, holder_sql, waiter_sql",
+    [
+        # The aggregate of a quotient is recomputed after the group row is locked by the BEFORE trigger, which sets
+        # no pin: the lock wait happens while the writer's settings are still in place.
+        pytest.param(
+            "SELECT g, SUM(v / 7) AS m, COUNT(*) AS n FROM t GROUP BY g",
+            "UPDATE t SET v = v + 1 WHERE id = 1", "INSERT INTO t VALUES (30, 1, 3)", id="locked-before-the-pins",
+        ),
+        # A quotient group key is folded in the AFTER trigger, which sets the pin first and then waits for the row.
+        pytest.param(
+            "SELECT g, v / 7 AS q, COUNT(*) AS n FROM t GROUP BY g, v / 7",
+            "UPDATE t SET v = 6 WHERE id = 1", "INSERT INTO t VALUES (30, 1, 6)",
+            id="locked-after-the-pins",
+            marks=pytest.mark.xfail(strict=True, reason="the server runs no handler for a lock wait timeout inside a trigger (TODO.md)"),
+        ),
+    ],
+)
+def test_a_lock_wait_timeout_in_a_trigger_gives_the_writers_settings_back(
+    make_env, target: Target, select: str, holder_sql: str, waiter_sql: str
+) -> None:
+    """Known gap: error 1205 (and a deadlock) inside the trigger is not offered to its handlers, so a writer whose
+    trigger waits after setting the pins keeps the registered settings in its session after the failed statement
+    (the view itself is right: the statement is undone). Same for the UTC time zone pin of TIMESTAMP views."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, KEY (g))"])
     env.execute("INSERT INTO t VALUES (1, 1, 5)")
     env.commit()
-    env.views = [ViewDef("v_lock", "SELECT g, SUM(v / 7) AS m, COUNT(*) AS n FROM t GROUP BY g")]
+    env.views = [ViewDef("v_lock", select)]
     env.register(env.views[0])
     holder = env.connect()
-    holder.cursor().execute("UPDATE t SET v = v + 1 WHERE id = 1")  # holds the group's row in the store
+    holder.cursor().execute(holder_sql)  # holds the row of the group in the store
     waiter = env.connect()
     waiter.cursor().execute("SET SESSION div_precision_increment = 1")
     waiter.cursor().execute("SET SESSION innodb_lock_wait_timeout = 1")
     with pytest.raises(Exception) as failed:
-        env.execute("INSERT INTO t VALUES (30, 1, 3)", conn=waiter)
+        env.execute(waiter_sql, conn=waiter)
     holder.rollback()
     env.rollback(conn=waiter)
     assert failed.value.args[0] == 1205, failed.value
@@ -1245,7 +1291,7 @@ def test_a_session_with_other_settings_finds_the_views_registered_under_theirs_u
     """The drift check (and the repair, which recompiles the same way) types a quotient or a concatenation under
     the settings the view was registered with, not under the caller's: a caller with another
     ``div_precision_increment`` sees no drift, and a repair does not refuse or rebuild."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, tx VARCHAR(200))"])
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, tx VARCHAR(200), KEY (g))"])
     env.execute("INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b')")
     env.commit()
     env.views = [
