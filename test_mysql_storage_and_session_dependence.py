@@ -927,6 +927,60 @@ def test_having_on_a_collated_group_key_equals_the_live_view(
 # writer's, also when a statement fails. The oracle is the original query in the registering session.
 
 
+_DIVISION_VIEWS = (
+    "SELECT id, v / 3 AS a FROM t",
+    "SELECT g, AVG(v) AS a, COUNT(*) AS n FROM t GROUP BY g",
+    "SELECT g, SUM(v / 7) AS s FROM t GROUP BY g",
+)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_division_scale_does_not_follow_the_writers_div_precision_increment(make_env, target: Target) -> None:
+    """Writers with a smaller and a larger ``div_precision_increment`` than the registering session's (4)."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)"])
+    env.execute("INSERT INTO t VALUES (1, 1, 5), (2, 2, 7)")
+    env.commit()
+    env.views = [ViewDef(f"v_div{i}", select) for i, select in enumerate(_DIVISION_VIEWS)]
+    for vd in env.views:
+        env.register(vd)
+    env.check("registered")
+    for scale, first_id in ((0, 10), (12, 20)):
+        writer = env.connect()
+        writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
+        a, b = first_id, first_id + 1
+        for label, stmt, commit in (
+            ("insert", f"INSERT INTO t VALUES ({a}, 1, 10), ({b}, 2, 1)", True),
+            ("rolled back update", f"UPDATE t SET v = v + 1, g = 3 - g WHERE id IN (1, {a})", False),
+            ("update", f"UPDATE t SET v = v + 1, g = 3 - g WHERE id IN (1, {a})", True),
+            ("delete", f"DELETE FROM t WHERE id = {b}", True),
+        ):
+            env.execute(stmt, conn=writer)
+            env.commit(conn=writer) if commit else env.rollback(conn=writer)
+            env.check(f"{label} by a writer with div_precision_increment = {scale}")
+        # The trigger gave the writer's value back.
+        assert _rows(env, "SELECT @@SESSION.div_precision_increment", conn=writer) == ((scale,),)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_the_maximum_of_a_quotient_follows_an_update_of_its_row(make_env, target: Target) -> None:
+    """Not about the pins (the writer has the registering session's settings): lowering the row that holds
+    MAX(v / 7) must lower the stored maximum. It does not on MySQL 8.4.13 (the stored 1.4286 stays; MAX(v) and
+    MySQL 9.7 and MariaDB 11.8 are right): recorded in TODO.md, so the divergence is reported, not hidden."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=["CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)"])
+    env.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 3)")
+    env.commit()
+    env.views = [ViewDef("v_max_div", "SELECT g, MAX(v / 7) AS m FROM t GROUP BY g")]
+    env.register(env.views[0])
+    env.execute("UPDATE t SET v = 8 WHERE id = 1")
+    env.commit()
+    try:
+        env.check("after lowering the row of the maximum")
+    except bulk.ViewMismatch:
+        if env.product == "mysql" and env.version[:2] == (8, 4):
+            pytest.xfail("MAX of a quotient is not lowered by an UPDATE on MySQL 8.4 (TODO.md)")
+        raise
+
+
 _GC_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"
 _GC_VIEW = ViewDef("v_gc", "SELECT g, GROUP_CONCAT(tx ORDER BY id) AS k FROM t GROUP BY g")
 
