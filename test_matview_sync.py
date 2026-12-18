@@ -234,12 +234,18 @@ def _numeric_sort_key(value: Any) -> Tuple[Any, ...]:
     return (1, Decimal(value))
 
 
-def _row_sort_key(row: Sequence[Any]) -> Tuple[Any, ...]:
-    """Sort rows without rounding or converting exact numeric values to float."""
+def _row_sort_key(row: Sequence[Any], not_compared: AbstractSet[int] = frozenset()) -> Tuple[Any, ...]:
+    """Key rows without rounding or converting exact numeric values to float.
+
+    Rows that ``_rows_equal`` deems equal have equal keys (the converse need not hold: True == 1 and
+    1 == 1.0 but True != 1.0, so rows with equal keys are matched pairwise). A float in a
+    ``not_compared`` column is keyed by its class only, since its value is not compared."""
     keys = []
-    for value in row:
+    for index, value in enumerate(row):
         if value is None:
             keys.append((0,))
+        elif index in not_compared and isinstance(value, float):
+            keys.append((2, 3, _float_class(value)))
         elif isinstance(value, (bool, int, float, Decimal)):
             # Boolean results from PostgreSQL may be compared with SQLite's
             # integer 0/1 representation, so keep equivalent values adjacent.
@@ -554,22 +560,46 @@ def _rows_equal(
 
     Integers, Decimals and floats are compared by exact value (never rounded
     through binary64); text, bytes and every other type by type and value.
-    Exact equality is an equivalence relation and ``_row_sort_key`` puts
-    equal rows next to each other, so one sorted pass decides it. The columns
-    in ``not_compared`` follow ``VALUE_NOT_COMPARED``.
+    The columns in ``not_compared`` follow ``VALUE_NOT_COMPARED`` (a column
+    holds one type on each side: result types are compared separately).
+
+    Value equality is not transitive (True == 1 and 1 == 1.0, but True != 1.0),
+    so rows are first bucketed by ``_row_sort_key``, which equal rows share, and
+    each bucket is then matched pairwise: in order when that works (the usual
+    case), by augmenting paths otherwise.
     """
     if len(rows_a) != len(rows_b):
         return False
 
-    def policy(index: int) -> Optional[ValueNotCompared]:
-        return VALUE_NOT_COMPARED if index in not_compared else None
+    def row_equal(row_a: Sequence[Any], row_b: Sequence[Any]) -> bool:
+        return len(row_a) == len(row_b) and all(
+            _values_equal(a, b, VALUE_NOT_COMPARED if i in not_compared else None)
+            for i, (a, b) in enumerate(zip(row_a, row_b))
+        )
 
-    sorted_a = sorted((tuple(row) for row in rows_a), key=_row_sort_key)
-    sorted_b = sorted((tuple(row) for row in rows_b), key=_row_sort_key)
-    return all(
-        len(row_a) == len(row_b) and all(_values_equal(a, b, policy(i)) for i, (a, b) in enumerate(zip(row_a, row_b)))
-        for row_a, row_b in zip(sorted_a, sorted_b)
-    )
+    buckets: Dict[Tuple[Any, ...], Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]] = {}
+    for side, rows in enumerate((rows_a, rows_b)):
+        for row in rows:
+            buckets.setdefault(_row_sort_key(row, not_compared), ([], []))[side].append(tuple(row))
+    for bucket_a, bucket_b in buckets.values():
+        if len(bucket_a) != len(bucket_b):
+            return False
+        if all(row_equal(a, b) for a, b in zip(bucket_a, bucket_b)):
+            continue
+        matched_to: Dict[int, int] = {}  # index in bucket_b -> index in bucket_a
+
+        def augment(i: int, seen: Set[int]) -> bool:
+            for j, row_b in enumerate(bucket_b):
+                if j not in seen and row_equal(bucket_a[i], row_b):
+                    seen.add(j)
+                    if j not in matched_to or augment(matched_to[j], seen):
+                        matched_to[j] = i
+                        return True
+            return False
+
+        if not all(augment(i, set()) for i in range(len(bucket_a))):
+            return False
+    return True
 
 
 def _rewrite_pg_any_array_subqueries(sql: str) -> str:

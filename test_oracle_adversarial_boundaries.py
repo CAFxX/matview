@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import math
+import random
 import sqlite3
 import struct
 import sys
@@ -1293,6 +1294,59 @@ class ExactComparisonRejectionTests(unittest.TestCase):
         self.assertFalse(_rows_equal([(1, 2)], [(1,)]))
         self.assertFalse(_rows_equal([(1, 2)], [(1, 2, 3)]))
         self.assertFalse(_rows_equal([(1,)], [(1, 2)]))
+
+
+class RowMultisetMatchingTests(unittest.TestCase):
+    """``_rows_equal`` decides multiset equality of rows whose values are equal by a relation that is not
+    transitive (True == 1 and 1 == 1.0, but True != 1.0) and whose not-compared columns ignore a float's value."""
+
+    def test_rows_that_differ_only_in_not_compared_floats_match_in_any_order(self) -> None:
+        # Drift reorders the rows by float value; the drifted column is not compared, so the pairing must not follow it.
+        self.assertTrue(_rows_equal([(1.0, "x"), (2.0, "y")], [(2.5, "x"), (1.5, "y")], not_compared={0}))
+        self.assertFalse(_rows_equal([(1.0, "x"), (2.0, "y")], [(1.5, "y"), (2.5, "y")], not_compared={0}))
+        self.assertFalse(_rows_equal([(1.0, "x"), (2.0, "y")], [(2.5, "x"), (1.5, "z")], not_compared={0}))
+
+    def test_a_bool_int_float_triangle_is_matched_not_ordered(self) -> None:
+        self.assertTrue(_rows_equal([(True,), (1.0,)], [(1.0,), (1,)]))
+        self.assertTrue(_rows_equal([(1.0,), (True,)], [(1,), (1.0,)]))
+        self.assertFalse(_rows_equal([(True,), (True,)], [(1.0,), (1,)]))  # True != 1.0, and one True is left over
+        self.assertFalse(_rows_equal([(True,), (1.0,)], [(1.0,), (2,)]))
+
+    def test_random_permuted_multisets_of_equal_rows_are_equal_and_one_changed_value_is_not(self) -> None:
+        equal_forms = [  # (value, forms equal to it): the oracle's contract, not derived from the code
+            (True, (True, 1, Decimal("1"))), (1, (1, True, 1.0, Decimal("1.0"))), (1.0, (1.0, 1, Decimal("1"))),
+            (0, (0, False, 0.0, -0.0)), (2.5, (2.5, Decimal("2.50"))), (Decimal("7"), (Decimal("7"), 7, 7.0)),
+            ("a", ("a",)), ("A", ("A",)), (b"a", (b"a", bytearray(b"a"))), (None, (None,)),
+            (float("nan"), (float("nan"),)), (float("inf"), (float("inf"), Decimal("Infinity"))),
+        ]
+        rng = random.Random(20261218)
+        for trial in range(300):
+            width = rng.randint(1, 3)
+            rows_forms = [[rng.choice(equal_forms) for _ in range(width)] for _ in range(rng.randint(1, 8))]
+            rows = [tuple(v for v, _ in r) for r in rows_forms]
+            other = [tuple(rng.choice(forms) for _, forms in r) for r in rows_forms]
+            rng.shuffle(other)
+            with self.subTest(trial=trial, rows=rows, other=other):
+                self.assertTrue(_rows_equal(rows, other))
+                self.assertTrue(_rows_equal(other, rows))
+                row, column = rng.randrange(len(other)), rng.randrange(width)
+                changed = [list(r) for r in other]
+                changed[row][column] = Decimal("424242")  # in no column of any row
+                self.assertFalse(_rows_equal(rows, [tuple(r) for r in changed]))
+
+    def test_random_drift_in_not_compared_columns_is_ignored_but_its_class_and_other_columns_are_not(self) -> None:
+        rng = random.Random(7)
+        for trial in range(200):
+            rows = [(rng.uniform(-1e6, 1e6), rng.choice("abc"), rng.choice((1, 2, None))) for _ in range(rng.randint(1, 8))]
+            drifted = [(v * (1 + rng.uniform(-1e-9, 1e-9)) + rng.uniform(-1, 1), k, n) for v, k, n in rows]
+            rng.shuffle(drifted)
+            with self.subTest(trial=trial):
+                self.assertTrue(_rows_equal(rows, drifted, not_compared={0}))
+                self.assertFalse(_rows_equal(rows, drifted))
+                i = rng.randrange(len(drifted))
+                v, k, n = drifted[i]
+                for broken in ((float("inf"), k, n), (None, k, n), (v, k + "!", n), (v, k, 3)):
+                    self.assertFalse(_rows_equal(rows, drifted[:i] + [broken] + drifted[i + 1:], not_compared={0}))
 
 
 if __name__ == "__main__":
