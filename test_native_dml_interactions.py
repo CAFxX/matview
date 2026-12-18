@@ -643,7 +643,7 @@ def _sqlite_unique_index_added_later(ctx: Ctx) -> None:
     views = [ViewDef(f"v_u{n}", f"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM u{n} GROUP BY g") for n in (1, 2)]
     env = ctx.fresh({"sqlite": [f"CREATE TABLE u1 {table}", f"CREATE TABLE u2 {table}"]}, views,
                     [f"INSERT INTO u{n} VALUES " + _values([(i, i % 2, i, i) for i in range(1, 6)]) for n in (1, 2)])
-    refused = "configure_sqlite_connection"
+    refused = "recursive_triggers = ON is required"
     # Out-of-band index: the limitation (stale view, reported as drifted) and its repair.
     env.execute("CREATE UNIQUE INDEX uw1 ON u1(w)")
     env.commit()

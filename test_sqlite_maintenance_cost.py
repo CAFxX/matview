@@ -239,7 +239,7 @@ class ReplaceGuardTests(unittest.TestCase):
             with self.subTest(conflict=label):
                 error, view_rows, live_rows = self._write(statement, configured=False)
                 self.assertIsNotNone(error, "an unconfigured connection must not delete a row silently")
-                self.assertIn("configure_sqlite_connection", str(error))
+                self.assertIn("recursive_triggers = ON is required", str(error))
                 self.assertEqual(view_rows, live_rows)
 
     def test_configured_writer_maintains_every_conflict_path(self) -> None:
