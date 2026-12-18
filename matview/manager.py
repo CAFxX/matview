@@ -23,6 +23,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlalchemy.engine import Engine as _SAEngine
 
 from .compiler import IncrementalViewCompiler
+from .sqlite_affinity import compound_problems, sqlite_result_affinity, unstorable_columns
 from .native_functions import (
     apply_catalog_classification,
     catalog_set_returning_functions,
@@ -54,6 +55,7 @@ from .engines import (
     EngineSubdialect,
     EngineVersion,
     PER_CODE_OPT_IN_LIMITATIONS,
+    EngineLimitationWarning,
     UnsupportedMaterializedViewError,
     _sqlglot_dialect,
     parse_engine_version,
@@ -3326,6 +3328,9 @@ class MaterializedViewManager:
         values than the live view returns."""
         engine = self.subdialect.value
         for p in (plan, *plan.sub_plans):
+            if self.dialect == Dialect.SQLITE:
+                self._check_stored_sqlite_columns(p)
+                continue
             expected = [t for _, t in p.view_spec.native_result_types]
             if not expected:
                 continue
@@ -3351,6 +3356,46 @@ class MaterializedViewManager:
                     f"View {p.view_name!r}: matview would store other column types than the view returns ({diff}); "
                     f"nothing was registered. This is a matview defect: please report it."
                 )
+
+    def _check_stored_sqlite_columns(self, p: MaterializedViewPlan) -> None:
+        """SQLite part of ``_check_stored_types``: the engine binds ``SELECT *`` of the installed reader view and
+        reports for each column the affinity (``sqlite_result_affinity``) and the collation of the original
+        view's column. These decide what ``WHERE``, ``ORDER BY``, ``GROUP BY``, ``DISTINCT`` and a join select."""
+        expected = p.view_spec.sqlite_result_columns
+        if not expected or not p.reader_view_ddl:
+            return
+        session = binding.capture_session(self.conn, owned_transaction=True, engine="sqlite")
+        relation = '"' + (p.db_view_name or p.view_name).replace('"', '""') + '"'
+        bound = (
+            session
+            if isinstance(session, binding.CannotBind)
+            else binding.bind_view(session, f"SELECT * FROM {relation}", self._bind_connect)
+        )
+        if isinstance(bound, binding.CannotBind):
+            raise UnsupportedMaterializedViewError(f"View {p.view_name!r}: the installed view {bound}")
+        refusal = _sqlite_result_refusal(
+            p.view_name,
+            p.view_spec.raw_select_sql,
+            [declared for _, declared, _ in expected],
+            lambda sql: _sqlite_arm_columns(session, sql, self._bind_connect),
+        )
+        if refusal:
+            raise UnsupportedMaterializedViewError(refusal)
+        stored = [(sqlite_result_affinity(o.native_type), (o.collation or "BINARY").upper()) for o in bound.outputs]
+        wanted = [(sqlite_result_affinity(declared), collation.upper()) for _, declared, collation in expected]
+        if stored != wanted:
+            names = [n for n, _, _ in expected]
+            diff = "; ".join(
+                f"{names[i] if i < len(names) else '?'}: stored {stored[i] if i < len(stored) else 'nothing'}, "
+                f"original {wanted[i] if i < len(wanted) else 'nothing'}"
+                for i in range(max(len(stored), len(wanted)))
+                if stored[i:i + 1] != wanted[i:i + 1]
+            )
+            raise UnsupportedMaterializedViewError(
+                f"View {p.view_name!r}: matview would give its columns another affinity or collation than the view "
+                f"has ({diff}); a comparison would select other rows. Nothing was registered. This is a matview "
+                f"defect: please report it."
+            )
 
     def _stored_plan(
         self,
@@ -6560,6 +6605,100 @@ def _resolve_dialect_and_engine_version(
 
 
 
+def _sqlite_arm_columns(session: Any, sql: str, connect: Any) -> Sequence[str] | str:
+    """The declared types the engine reports for the columns of ``sql`` (one arm of a compound SELECT), or why it
+    cannot report them."""
+    arm = session if isinstance(session, binding.CannotBind) else binding.bind_view(session, sql, connect)
+    return f"{arm}" if isinstance(arm, binding.CannotBind) else [o.native_type for o in arm.outputs]
+
+
+def _sqlite_result_refusal(
+    view_name: str, select_sql: str, declared: Sequence[str], arm_columns: Callable[[str], Sequence[str] | str]
+) -> Optional[str]:
+    """Why a table column cannot hold what the view returns under the view's affinity (the text of the refusal), or
+    None. ``declared`` are the declared types the engine reports for the view's columns."""
+    problems = compound_problems(select_sql, declared, arm_columns)
+    if problems:
+        return (
+            f"View {view_name!r}: the arms of a compound SELECT do not return the same affinity for a column "
+            f"({'; '.join(problems)}). A filter on the view is pushed into each arm and compares by the affinity of "
+            f"the arm's own column, so the live view answers by how SQLite plans the read and no stored column can "
+            f"equal it. Remedy: make the arms return the same affinity, for example "
+            f"CAST(<expression> AS INTEGER|TEXT|REAL|NUMERIC) around the expression of the arm that differs."
+        )
+    unstorable = unstorable_columns(select_sql, declared, arm_columns)
+    if unstorable:
+        return (
+            f"View {view_name!r}: a table column of REAL or NUMERIC affinity converts what is written to it "
+            f"(an integral REAL under NUMERIC, -0.0 under REAL), but the view returns the value of these columns "
+            f"unchanged ({'; '.join(unstorable)}), so no stored column can equal it. Remedy: read a column of a "
+            f"base table, CAST an INTEGER or REAL column to REAL or an INTEGER, REAL or TEXT column to NUMERIC, "
+            f"CAST to INTEGER or TEXT, or drop the affinity with a unary plus, for example +CAST(<expression> AS REAL)."
+        )
+    return None
+
+
+def _load_sqlite_script(conn: sqlite3.Connection, script: str) -> int:
+    """Runs the statements of ``script`` on ``conn`` one by one and returns how many SQLite rejected (syntax of another
+    engine, a function it does not have): the rest is loaded all the same."""
+    rejected, pending = 0, ""
+    for line in script.splitlines(keepends=True):
+        pending += line
+        if not sqlite3.complete_statement(pending):
+            continue
+        try:
+            conn.execute(pending)
+        except sqlite3.Error:
+            rejected += 1
+        pending = ""
+    if pending.strip():
+        rejected += 1
+    return rejected
+
+
+def _with_offline_sqlite_result_columns(schema_sql: str, spec: ViewSpec) -> ViewSpec:
+    """``spec`` with the affinity and the collation of its columns, read from SQLite after loading ``schema_sql`` into
+    a private in-memory database: what a registration on a connection reads, so the plan stores the same columns, and
+    the problems a registration refuses are refused here too (``_sqlite_result_refusal``). A schema text SQLite cannot
+    load far enough to bind the view gives a plan with the types of the Python model and a warning: such a plan can
+    differ from the live view in the rows a filter selects."""
+    private = sqlite3.connect(":memory:")
+    try:
+        rejected = _load_sqlite_script(private, schema_sql)
+        private.commit()
+        session = binding.capture_session(private, owned_transaction=True, engine="sqlite")
+        if not isinstance(session, binding.CannotBind):
+            try:
+                bound = _with_bound_view(spec, session, binding.owned_connector(private), EngineSubdialect.SQLITE)
+            except UnsupportedMaterializedViewError as exc:
+                if not rejected:
+                    raise
+                reason = str(exc)
+            else:
+                refusal = _sqlite_result_refusal(
+                    spec.view_name,
+                    spec.raw_select_sql,
+                    [declared for _, declared, _ in bound.sqlite_result_columns],
+                    lambda sql: _sqlite_arm_columns(session, sql, binding.owned_connector(private)),
+                )
+                if refusal:
+                    raise UnsupportedMaterializedViewError(refusal)
+                return bound
+        else:
+            reason = str(session)
+        warnings.warn(
+            f"View {spec.view_name!r}: SQLite could not read the schema text ({rejected} statement(s) rejected; "
+            f"{reason}), so the affinity and the collation of the view's columns are those of the Python model. A "
+            f"filter on the materialized view (WHERE, JOIN, ORDER BY) can then select other rows than the same filter "
+            f"on the view. Remedy: pass a connection to the database, or a schema text SQLite can run.",
+            EngineLimitationWarning,
+            stacklevel=3,
+        )
+        return spec
+    finally:
+        private.close()
+
+
 def _registration_bind_session(conn: Any) -> binding.RegistrationSession | binding.CannotBind:
     """The binding session of a registration on ``conn``. On PostgreSQL
     matview resolves the view's names with pg_temp searched last (pinned
@@ -6750,7 +6889,12 @@ def _with_bound_view(
         strict_dml=_strict_dml(bound),
     )
     if engine == EngineSubdialect.SQLITE:
-        return spec  # typed by the Python model (TODO.md, M2 remainder)
+        # SQLite derives the types of the stored columns from the Python model; what the engine reports here is the
+        # affinity and the collation the columns a user reads must have (see MaterializedViewManager._check_stored_types).
+        return replace(
+            spec,
+            sqlite_result_columns=tuple((o.name.lower(), o.native_type, o.collation or "BINARY") for o in bound.outputs),
+        )
     # Keyed by matview's column names, matched by position; a definition with
     # a * (expanded by matview later) by the engine's own names, which the
     # expanded columns take. Either way registration checks every stored type.
@@ -6965,6 +7109,7 @@ def generate_materialized_view(
             native_aggregates=view_sql_or_spec.native_aggregates,
             native_scalar_types=view_sql_or_spec.native_scalar_types,
             native_result_types=view_sql_or_spec.native_result_types,
+            sqlite_result_columns=view_sql_or_spec.sqlite_result_columns,
             unclassified_functions=view_sql_or_spec.unclassified_functions,
             functions_classified=view_sql_or_spec.functions_classified,
             sqlite_builtin_functions=view_sql_or_spec.sqlite_builtin_functions,
@@ -7002,6 +7147,9 @@ def generate_materialized_view(
             binding.owned_connector(schema_sql_or_dict),
             resolved_ev.subdialect,
         )
+
+    if eff_dialect == Dialect.SQLITE and isinstance(schema_sql_or_dict, str):
+        view_spec = _with_offline_sqlite_result_columns(schema_sql_or_dict, view_spec)
 
     def compile_spec(spec: ViewSpec) -> MaterializedViewPlan:
         return IncrementalViewCompiler(

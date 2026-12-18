@@ -565,10 +565,12 @@ class DialectBaseMixin(MixinHost):
         semantics); maintained counters and COUNT outputs -> INTEGER; `__mv_pk` -> TEXT. Accumulators
         (`__mv_sum_*`, `__mv_m2_*`, ...) are NOT provable: SQLite lets a REAL or INTEGER source column
         hold TEXT, which a SUM/AVG then folds into the accumulator, so a STRICT REAL/INTEGER accumulator
-        would reject the user's legal write. Such a table stays non-STRICT (announced). A column copied from a base table keeps its
-        declared affinity type (a plain base column may hold any storage class), so a table with
-        one is not STRICT."""
+        would reject the user's legal write. Such a table stays non-STRICT (announced). A column that has the
+        affinity of a column of the view (declared by ``_sqlite_declare_result_columns``) is STRICT only over STRICT sources
+        (``_sqlite_strict_result_types``: the base column holds nothing but that type); over any other table a STRICT ANY would
+        lose the affinity a filter on the view needs and a STRICT TEXT would reject a legal write, so that table is not STRICT."""
         provable_ints = {n.lower() for n in getattr(self, "_sqlite_provable_int_cols", ())}
+        strict_results = self._sqlite_strict_result_types
         by_name = {c[0]: c for c in cols}
         out: List[str] = []
         reasons: List[str] = []
@@ -603,6 +605,8 @@ class DialectBaseMixin(MixinHost):
                 new_t = "INTEGER"
             elif base == "TEXT" and low == "__mv_pk":
                 new_t = "TEXT"
+            elif low in strict_results and base in ("INT", "INTEGER", "TEXT", "REAL"):
+                new_t = strict_results[low]
             if new_t is None:
                 reasons.append(f"{name} {base}")
                 out.append(line)
@@ -628,6 +632,8 @@ class DialectBaseMixin(MixinHost):
             # writer's triggers wrote.
             table_options.append("ENGINE=InnoDB")
         elif self.dialect == Dialect.SQLITE:
+            if is_backing_store:
+                col_defs_sql = self._sqlite_declare_result_columns(col_defs_sql)
             cols, pks, autoinc = self._sqlite_parse_col_defs(col_defs_sql)
             rowid_reason = self._sqlite_rowid_reason(cols, pks, autoinc, pk_cols)
             if not self.sqlite_without_rowid and not rowid_reason:
@@ -657,8 +663,9 @@ class DialectBaseMixin(MixinHost):
                     if strict_cols is None:
                         notes[table_name + "#strict"] = (
                             f"{table_name} is not STRICT although strict backing tables were requested: the value "
-                            f"type of column(s) {', '.join(reasons)} is not fixed by the plan (a column copied from a "
-                            f"base table keeps that table's affinity, which can hold any storage class; an accumulator "
+                            f"type of column(s) {', '.join(reasons)} is not fixed by the plan (a column with the affinity of a "
+                            f"column of a base table that is not STRICT can hold any storage class, and STRICT ANY "
+                            f"would drop that affinity from every filter on the view; an accumulator "
                             f"can fold TEXT stored in a numeric source column)."
                         )
                 if strict_cols is not None:
@@ -666,6 +673,7 @@ class DialectBaseMixin(MixinHost):
                     table_options.append("STRICT")
             self._sqlite_table_shape_notes = notes
             self._sqlite_provable_int_cols = frozenset()
+            self._sqlite_strict_result_types = {}
 
         if self.dialect == Dialect.MYSQL:
             pk_cols_lower = {

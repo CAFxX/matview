@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""SQLite: every column of a materialized view has the affinity, the collation and the storage classes of the
+same column of the original view, so ANY read of it selects the same rows as the same read of the live view.
+
+The affinity of a column decides how a comparison converts its operand (``WHERE g = 5`` on a TEXT column
+compares '5'; on a column without affinity it compares the integer 5 with the text '5' and is false), and the
+collation decides which values are equal and how they order. Both are properties of the column of the view,
+not of the values in it, so a stored column that was declared for the convenience of the maintenance
+(``BLOB``, ``BIGINT``, ``REAL``) turns the same predicate into another result.
+
+The oracle is the live SELECT, read through a TEMP view on the same connection as the materialized view
+(never the generated SQL, never the backing table): the rows with their ``typeof``, and every predicate of a
+battery (comparisons with text, integer and real constants and with bound parameters of every storage class,
+IN, BETWEEN, ORDER BY, DISTINCT, GROUP BY, comparisons between two columns, joins against columns of every
+affinity) on each column. Every value is compared exactly; a float by its bits.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import struct
+import unittest
+from unittest import mock
+import warnings
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from hypothesis import HealthCheck, given, settings, strategies as st
+
+from matview import Dialect, MaterializedViewManager
+from matview.diagnostics import DiagnosedRefusal
+from matview.dialects.sqlite import SQLiteDialectMixin
+from matview.engines import EngineLimitationError, UnsupportedMaterializedViewError
+
+ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
+REFUSALS = (UnsupportedMaterializedViewError, DiagnosedRefusal, EngineLimitationError)
+
+# Constants of every storage class and spelling: they select different rows under different affinities. The
+# case-insensitive column never holds two spellings of one letter: which spelling a group of them shows is the
+# plan-dependent choice of the live view (TODO: SQLite spelled group keys), not what is compared here.
+CONSTANTS: Tuple[Any, ...] = ("5", "05", 5, 5.0, "a", "A", "c", "abc", "1e3", 1000, 2.5, b"5", "")
+
+SCHEMA_LOOSE = """
+CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gn NUMERIC, gb BLOB, ga,
+                gc TEXT COLLATE NOCASE, gv VARCHAR(10), v INTEGER, x REAL);
+CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, w TEXT, n NUMERIC);
+"""
+SCHEMA_STRICT = """
+CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gb BLOB, ga ANY,
+                gc TEXT COLLATE NOCASE, v INTEGER, x REAL) STRICT;
+CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, w TEXT) STRICT;
+"""
+LOOSE_VALUES: Dict[str, Tuple[Any, ...]] = {
+    "gi": (5, "05", "5", 0, -3, 1000, 5.5, "abc", None),
+    "gt": ("5", "05", "a", "A", "abc", "1e3", 5, 5.5, b"5", None),
+    "gr": (5.0, 5, "05", "x", 2.5, -0.0, None),
+    "gn": ("5", "05", 5, "1e3", 5.5, "abc", None),
+    "gb": (b"5", "5", 5, 5.5, "a", None),
+    "ga": (5, "5", "05", 5.5, "a", b"5", None),
+    "gc": ("a", "b", "C", "5", "a ", None),
+    "gv": ("a", "A", "5", None),
+    "v": (1, 2, 3, 5, 0, "7", None),
+    "x": (1.5, 2.5, 5.0, 0.5, -0.0, 3, None),
+}
+STRICT_VALUES: Dict[str, Tuple[Any, ...]] = {
+    "gi": (5, 0, -3, 1000, None),
+    "gt": ("5", "05", "a", "A", "abc", "1e3", None),
+    "gr": (5.0, 2.5, -0.0, None),
+    "gb": (b"5", b"a", None),
+    "ga": (5, "5", "05", 5.5, "a", b"5", None),
+    "gc": ("a", "b", "C", "5", "a ", None),
+    "v": (1, 2, 3, 5, 0, None),
+    "x": (1.5, 2.5, 5.0, 0.5, -0.0, None),
+}
+
+
+def _norm(value: Any) -> Tuple[str, Any]:
+    if isinstance(value, float):
+        return ("float", struct.pack("<d", value))
+    return (type(value).__name__, value)
+
+
+def _q(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _rows(cur: sqlite3.Cursor, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Tuple[str, Any], ...]]:
+    return sorted((tuple(_norm(v) for v in r) for r in cur.execute(sql, tuple(params)).fetchall()), key=repr)
+
+
+def _sequence(cur: sqlite3.Cursor, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Tuple[str, Any], ...]]:
+    return [tuple(_norm(v) for v in r) for r in cur.execute(sql, tuple(params)).fetchall()]
+
+
+def read_differences(cur: sqlite3.Cursor, mv: str, live: str) -> List[str]:
+    """Every observable difference between the relation ``mv`` and the live view ``live`` (empty when none).
+
+    Each read runs on both relations; a read that fails on exactly one of them is a difference too."""
+    names = [r[1] for r in cur.execute(f"PRAGMA table_info({_q(live)})").fetchall()]
+    if len(names) != len(cur.execute(f"PRAGMA table_info({_q(mv)})").fetchall()):
+        return [f"column count: live {len(names)}"]
+    shown = ", ".join(f"typeof({_q(c)}), {_q(c)}" for c in names)
+    cur.execute("DROP TABLE IF EXISTS temp.__probe")
+    cur.execute("CREATE TEMP TABLE __probe (a INTEGER, t TEXT, r REAL, n NUMERIC, b BLOB, x)")
+    for constant in CONSTANTS:
+        cur.execute("INSERT INTO temp.__probe VALUES (?, ?, ?, ?, ?, ?)", (constant,) * 6)
+    found: List[str] = []
+
+    def compare(label: str, template: str, params: Sequence[Any] = (), ordered: bool = False) -> None:
+        read = _sequence if ordered else _rows
+        answers = []
+        for relation in (mv, live):
+            try:
+                answers.append(read(cur, template.format(R=_q(relation)), params))
+            except sqlite3.Error as exc:
+                answers.append([f"error: {exc}"])
+        if answers[0] != answers[1]:
+            found.append(f"{label} {tuple(params)!r}: materialized {answers[0][:3]} live {answers[1][:3]}")
+
+    compare("rows", f"SELECT {shown} FROM {{R}}")
+    for i, name in enumerate(names):
+        col = _q(name)
+        for op in ("=", "<", ">=", "<>", "IS"):
+            for constant in CONSTANTS:
+                compare(f"{name} {op}", f"SELECT {shown} FROM {{R}} WHERE {col} {op} ?", (constant,))
+        compare(f"{name} IN", f"SELECT {shown} FROM {{R}} WHERE {col} IN (?, ?, ?)", ("5", 5, "a"))
+        compare(f"{name} BETWEEN text", f"SELECT {shown} FROM {{R}} WHERE {col} BETWEEN ? AND ?", ("1", 9))
+        compare(f"{name} BETWEEN int", f"SELECT {shown} FROM {{R}} WHERE {col} BETWEEN ? AND ?", (1, "9"))
+        compare(
+            f"{name} ORDER BY",
+            f"SELECT typeof({col}), {col} FROM {{R}} ORDER BY {col}, typeof({col}), {col} COLLATE BINARY",
+            ordered=True,
+        )
+        compare(f"{name} DISTINCT", f"SELECT DISTINCT typeof({col}), {col} FROM {{R}}")
+        compare(f"{name} GROUP BY", f"SELECT typeof({col}), {col}, COUNT(*) FROM {{R}} GROUP BY {col}")
+        for probe in ("a", "t", "r", "n", "b", "x"):
+            compare(f"{name} JOIN {probe}", f"SELECT {shown} FROM {{R}} JOIN temp.__probe ON {{R}}.{col} = __probe.{probe}")
+        for other in names[i + 1:]:
+            compare(f"{name} = {other}", f"SELECT {shown} FROM {{R}} WHERE {col} = {_q(other)}")
+    return found
+
+
+def column_affinities(cur: sqlite3.Cursor, relation: str) -> List[str]:
+    """The affinity SQLite derives for each column of ``relation`` (documented rules, datatype3 section 3.1)."""
+    out = []
+    for row in cur.execute(f"PRAGMA table_xinfo({_q(relation)})").fetchall():
+        declared = str(row[2] or "").upper()
+        if not declared:
+            out.append("NONE")  # an expression: unlike a BLOB column it takes the affinity of a column it is compared with
+        elif "INT" in declared:
+            out.append("INTEGER")
+        elif any(w in declared for w in ("CHAR", "CLOB", "TEXT")):
+            out.append("TEXT")
+        elif "BLOB" in declared or declared == "ANY":
+            out.append("BLOB")
+        elif any(w in declared for w in ("REAL", "FLOA", "DOUB")):
+            out.append("REAL")
+        else:
+            out.append("NUMERIC")
+    return out
+
+
+class Fixture:
+    """One database: the schema and its rows, the materialized view ``mv`` and the live view ``lv`` of ``select``."""
+
+    def __init__(self, select: str, *, strict_schema: bool = False, strict_backing: bool = False,
+                 rows: Optional[Sequence[Tuple[int, Dict[str, Any]]]] = None,
+                 schema: Optional[str] = None) -> None:
+        self.strict_schema = strict_schema
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.create_collation("REVERSE", lambda a, b: (a < b) - (a > b))
+        self.conn.executescript(schema or (SCHEMA_STRICT if strict_schema else SCHEMA_LOOSE))
+        pool = STRICT_VALUES if strict_schema else LOOSE_VALUES
+        for key, row in rows if rows is not None else self.default_rows(pool):
+            self.insert_t(key, row)
+        for i, (k, w) in enumerate([(5, "5"), (1000, "a"), (None, "abc"), (0, None)] if schema is None else [], 1):
+            self.conn.execute("INSERT INTO u (id, k, w) VALUES (?, ?, ?)", (i, k, w))
+        self.conn.commit()
+        self.select = select
+        self.manager = MaterializedViewManager(
+            self.conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT, sqlite_strict_backing=strict_backing
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.plan = self.manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        self.conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        self.cur = self.conn.cursor()
+
+    @staticmethod
+    def default_rows(pool: Dict[str, Tuple[Any, ...]]) -> List[Tuple[int, Dict[str, Any]]]:
+        rows = []
+        for key in range(1, 9):
+            rows.append((key, {c: values[(key * 3 + i) % len(values)] for i, (c, values) in enumerate(pool.items())}))
+        return rows
+
+    def insert_t(self, key: int, row: Dict[str, Any]) -> None:
+        names = ["id", *row]
+        self.conn.execute(
+            f"INSERT INTO t ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})", (key, *row.values())
+        )
+
+    def differences(self) -> List[str]:
+        found = read_differences(self.cur, "mv", "lv")
+        mv_aff, live_aff = column_affinities(self.cur, "mv"), column_affinities(self.cur, "lv")
+        if mv_aff != live_aff:
+            found.append(f"affinity: materialized {mv_aff} live {live_aff}")
+        return found
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+def check_transitions(test: unittest.TestCase, fixture: Fixture, label: str, dml: Sequence[Callable[[Fixture], None]]) -> None:
+    """The view equals the live view after population and after each transition (a rollback included)."""
+    for stage in ["population", *(f"step {i}" for i in range(len(dml)))]:
+        if stage != "population":
+            dml[int(stage.split()[1])](fixture)
+        found = fixture.differences()
+        if found:
+            test.fail(f"{label}: after {stage}: {len(found)} differences, first {found[:2]}")
+
+
+def transitions(strict_schema: bool) -> List[Callable[[Fixture], None]]:
+    pool = STRICT_VALUES if strict_schema else LOOSE_VALUES
+
+    def insert(f: Fixture) -> None:
+        f.insert_t(20, {c: values[0] for c, values in pool.items()})
+        f.conn.commit()
+
+    def insert_other(f: Fixture) -> None:
+        f.insert_t(21, {c: values[1] for c, values in pool.items()})
+        f.conn.commit()
+
+    def update_keys(f: Fixture) -> None:
+        for column, values in pool.items():
+            f.conn.execute(f"UPDATE t SET {column} = ? WHERE id = 3", (values[2],))
+        f.conn.commit()
+
+    def update_back(f: Fixture) -> None:
+        for column, values in pool.items():
+            f.conn.execute(f"UPDATE t SET {column} = ? WHERE id <= 4", (values[1],))
+        f.conn.commit()
+
+    def delete(f: Fixture) -> None:
+        f.conn.execute("DELETE FROM t WHERE id IN (2, 20)")
+        f.conn.commit()
+
+    def rollback(f: Fixture) -> None:
+        f.insert_t(30, {c: values[0] for c, values in pool.items()})
+        f.conn.execute("UPDATE t SET gi = NULL")
+        f.conn.rollback()
+
+    def bulk(f: Fixture) -> None:
+        f.conn.execute("DELETE FROM t")
+        f.conn.commit()
+
+    return [insert, insert_other, update_keys, update_back, delete, rollback, bulk, insert]
+
+
+# Views over SCHEMA_LOOSE: the shapes of the reports (a grouping key, COUNT, TOTAL) and the other output kinds.
+LOOSE_SHAPES = {
+    "text key": "SELECT gt AS g, MAX(v) AS m FROM t GROUP BY gt",
+    "integer key with every aggregate": (
+        "SELECT gi AS k, COUNT(*) AS c, SUM(v) AS s, TOTAL(x) AS tt, MAX(v) AS mx, MIN(gt) AS mn FROM t GROUP BY gi"
+    ),
+    "nocase key": "SELECT gc AS k, COUNT(*) AS c FROM t GROUP BY gc",
+    "every key affinity": "SELECT gi, gt, gr, gn, gb, ga, COUNT(*) AS c FROM t GROUP BY gi, gt, gr, gn, gb, ga",
+    "expression key": "SELECT gi + 0 AS k, COUNT(*) AS c FROM t GROUP BY gi + 0",
+    "cast key": "SELECT CAST(gt AS INTEGER) AS k, COUNT(*) AS c FROM t GROUP BY CAST(gt AS INTEGER)",
+    "ungrouped aggregates": "SELECT COUNT(*) AS c, TOTAL(x) AS tt, SUM(v) AS s, MAX(gt) AS m FROM t",
+    "plain projection": "SELECT id, gi, gt, gr, gn, gb, ga, gc, gv, v, x FROM t",
+    "expressions": "SELECT id, gi + 1 AS e, CAST(gt AS TEXT) AS ct, gc COLLATE RTRIM AS cr, +gi AS pu FROM t",
+    "distinct": "SELECT DISTINCT gi, gt, gc FROM t",
+    "join": "SELECT t.gi, t.gt, u.w, u.n FROM t JOIN u ON u.k = t.gi",
+    "join aggregate": "SELECT t.gt AS g, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN u ON u.k = t.gi GROUP BY t.gt",
+    "union all": "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
+    "window": "SELECT id, gi, gt, ROW_NUMBER() OVER (ORDER BY id) AS rn, SUM(v) OVER () AS sv FROM t",
+}
+STRICT_SHAPES = {
+    "text key": "SELECT gt AS g, MAX(v) AS m FROM t GROUP BY gt",
+    "integer key with counters": "SELECT gi AS k, COUNT(*) AS c, SUM(v) AS s, TOTAL(x) AS tt FROM t GROUP BY gi",
+    "every key type": "SELECT gi, gt, gr, gb, ga, gc, COUNT(*) AS c FROM t GROUP BY gi, gt, gr, gb, ga, gc",
+    "plain projection": "SELECT id, gi, gt, gr, gb, ga, gc, v, x FROM t",
+    "distinct": "SELECT DISTINCT gi, gt, gc FROM t",
+    "join": "SELECT t.gi, t.gt, u.w FROM t JOIN u ON u.k = t.gi",
+}
+
+
+# ---- Generated views: schema-aware, over every declared type of the schema -------------------------------------
+
+LOOSE_COLUMNS = ("gi", "gt", "gr", "gn", "gb", "ga", "gc", "gv")
+STRICT_COLUMNS = ("gi", "gt", "gr", "gb", "ga", "gc")
+CAST_TYPES = ("INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB")
+# Columns of a same affinity, so that the arms of a generated compound select agree (and one that does not is refused).
+AFFINITY_GROUPS_LOOSE = (("gi", "v"), ("gt", "gc", "gv"), ("gr", "x"), ("gn",), ("gb", "ga"))
+
+
+@st.composite
+def _output_items(draw: Any, columns: Sequence[str], grouped: bool, extra: Sequence[str] = ()) -> List[str]:
+    """Output expressions: a column, an expression, a CAST, an explicit collation (never as a grouping key: which
+    spelling of two equal values a group shows is plan-dependent) or unary plus."""
+    pool = list(columns) + list(extra)
+    items: List[str] = []
+    for _ in range(draw(st.integers(1, 3))):
+        column = draw(st.sampled_from(pool))
+        form = draw(st.sampled_from(
+            ["col", "col", "col", "plus0", "cast", "coalesce", "uplus"] + ([] if grouped else ["collate"])
+        ))
+        if form == "col":
+            items.append(column)
+        elif form == "plus0":
+            items.append(f"{column} + 0")
+        elif form == "cast":
+            items.append(f"CAST({column} AS {draw(st.sampled_from(CAST_TYPES))})")
+        elif form == "coalesce":
+            items.append(f"COALESCE({column}, {draw(st.sampled_from(pool))})")
+        elif form == "uplus":
+            items.append(f"+{column}")
+        else:
+            items.append(f"{column} COLLATE {draw(st.sampled_from(['NOCASE', 'RTRIM', 'BINARY']))}")
+    return list(dict.fromkeys(items))
+
+
+@st.composite
+def generated_view(draw: Any, strict: bool) -> str:
+    columns = STRICT_COLUMNS if strict else LOOSE_COLUMNS
+    kind = draw(st.sampled_from(["plain", "grouped", "ungrouped", "distinct", "join", "union"]))
+    if kind == "plain":
+        keys = draw(_output_items(columns, grouped=False))
+        return "SELECT id, " + ", ".join(f"{e} AS c{i}" for i, e in enumerate(keys)) + " FROM t"
+    if kind == "distinct":
+        keys = draw(_output_items(columns, grouped=True))
+        return "SELECT DISTINCT " + ", ".join(f"{e} AS c{i}" for i, e in enumerate(keys)) + " FROM t"
+    aggregates = draw(st.lists(st.sampled_from(["COUNT(*)", "COUNT(gt)", "SUM(v)", "TOTAL(x)", "MIN(gt)", "MAX(gi)", "MAX(v)"]), min_size=1, max_size=3, unique=True))
+    if kind == "ungrouped":
+        return "SELECT " + ", ".join(f"{e} AS a{i}" for i, e in enumerate(aggregates)) + " FROM t"
+    if kind == "grouped":
+        keys = draw(_output_items(columns, grouped=True))
+        return (
+            "SELECT " + ", ".join(f"{e} AS k{i}" for i, e in enumerate(keys))
+            + ", " + ", ".join(f"{e} AS a{i}" for i, e in enumerate(aggregates))
+            + " FROM t GROUP BY " + ", ".join(keys)
+        )
+    if kind == "join":
+        items = draw(_output_items(["t." + c for c in columns], grouped=False, extra=["u.w", "u.k"]))
+        return "SELECT " + ", ".join(f"{e} AS c{i}" for i, e in enumerate(items)) + " FROM t JOIN u ON u.k = t.gi"
+    # union: one column per arm, from the same affinity group in both unless the draw says otherwise
+    left = draw(st.sampled_from(columns if strict else [c for g in AFFINITY_GROUPS_LOOSE for c in g]))
+    right = draw(st.sampled_from(("k", "w", "n") if not strict else ("k", "w")))
+    return f"SELECT {left} AS a FROM t UNION ALL SELECT {right} FROM u"
+
+
+class GeneratedViewTests(unittest.TestCase):
+    """Property: any view the generator writes either is refused (with a typed refusal) or equals the live view
+    on every read of the battery after population and after every transition."""
+
+    def run_generated(self, select: str, strict_schema: bool) -> None:
+        try:
+            fixture = Fixture(select, strict_schema=strict_schema)
+        except REFUSALS:
+            return
+        try:
+            check_transitions(self, fixture, select, transitions(strict_schema))
+        finally:
+            fixture.close()
+
+    @settings(max_examples=60, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
+    @given(generated_view(strict=False))
+    def test_views_over_loosely_typed_tables(self, select: str) -> None:
+        self.run_generated(select, strict_schema=False)
+
+    @settings(max_examples=30, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
+    @given(generated_view(strict=True))
+    def test_views_over_strict_tables(self, select: str) -> None:
+        self.run_generated(select, strict_schema=True)
+
+
+RANDOM_WRITE_VIEWS = (
+    "SELECT gi, gt, gr, gn, gb, ga, gc, COUNT(*) AS c, SUM(v) AS s, MAX(gt) AS m, TOTAL(x) AS tt "
+    "FROM t GROUP BY gi, gt, gr, gn, gb, ga, gc",
+    "SELECT gt AS k, MIN(gi) AS lo FROM t GROUP BY gt",
+    "SELECT DISTINCT gi, gt, gn FROM t",
+    "SELECT id, gi, gt, gr, gn, gb, ga, gc, gv FROM t",
+)
+
+
+@st.composite
+def write_sequences(draw: Any) -> Tuple[int, List[Tuple[Any, ...]]]:
+    """Writes of values of every storage class to the columns the view keys on (the maintenance compares stored
+    keys with the written ones): inserts, updates of one column of a row, deletes, rolled-back writes."""
+    view = draw(st.integers(0, len(RANDOM_WRITE_VIEWS) - 1))
+    columns = list(LOOSE_VALUES)
+    ops: List[Tuple[Any, ...]] = []
+    for _ in range(draw(st.integers(3, 6))):
+        kind = draw(st.sampled_from(["insert", "update", "update", "delete", "rollback"]))
+        key = draw(st.integers(1, 12))
+        if kind == "insert":
+            ops.append((kind, 0, {c: draw(st.sampled_from(LOOSE_VALUES[c])) for c in columns}))
+        elif kind == "update":
+            column = draw(st.sampled_from(columns))
+            ops.append((kind, key, column, draw(st.sampled_from(LOOSE_VALUES[column]))))
+        else:
+            ops.append((kind, key))
+    return view, ops
+
+
+class RandomWriteTests(unittest.TestCase):
+    @settings(max_examples=25, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
+    @given(write_sequences())
+    def test_the_maintenance_keeps_the_view_equal_to_the_live_view(self, sequence: Tuple[int, List[Tuple[Any, ...]]]) -> None:
+        view, ops = sequence
+        fixture = Fixture(RANDOM_WRITE_VIEWS[view])
+        try:
+            for i, op in enumerate(ops):
+                if op[0] == "insert":
+                    fixture.insert_t(100 + i, op[2])
+                    fixture.conn.commit()
+                elif op[0] == "update":
+                    fixture.conn.execute(f"UPDATE t SET {op[2]} = ? WHERE id = ?", (op[3], op[1]))
+                    fixture.conn.commit()
+                elif op[0] == "delete":
+                    fixture.conn.execute("DELETE FROM t WHERE id = ?", (op[1],))
+                    fixture.conn.commit()
+                else:
+                    fixture.conn.execute("UPDATE t SET gt = gi, gi = gt WHERE id <= ?", (op[1],))
+                    fixture.conn.rollback()
+                found = fixture.differences()
+                if found:
+                    self.fail(f"{RANDOM_WRITE_VIEWS[view]}: after {ops[:i + 1]}: {len(found)} differences, first {found[:2]}")
+        finally:
+            fixture.close()
+
+
+class ResultColumnTests(unittest.TestCase):
+    def check(self, select: str, *, strict_schema: bool = False, strict_backing: bool = False) -> None:
+        fixture = Fixture(select, strict_schema=strict_schema, strict_backing=strict_backing)
+        try:
+            check_transitions(self, fixture, select, transitions(strict_schema))
+        finally:
+            fixture.close()
+
+    def test_reports_group_key_keeps_the_affinity_of_its_column(self) -> None:
+        # t(g TEXT) holds '5' and '05'; `WHERE g = 5` converts 5 to '5' on a TEXT column.
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER);"
+            "INSERT INTO t VALUES (1, '5', 1), (2, '05', 2);"
+        )
+        conn.commit()
+        select = "SELECT g, MAX(v) AS m FROM t GROUP BY g"
+        MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        for sql in ("SELECT * FROM {} WHERE g = 5", "SELECT * FROM {} WHERE g > 4", "SELECT * FROM {} WHERE g = '5'"):
+            self.assertEqual(
+                sorted(conn.execute(sql.format("mv")).fetchall()), sorted(conn.execute(sql.format("lv")).fetchall()), sql
+            )
+        self.assertEqual(conn.execute("SELECT * FROM mv WHERE g = 5").fetchall(), [("5", 1)])
+
+    def test_counts_and_totals_have_no_affinity(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL);"
+            "INSERT INTO t VALUES (1, 1.0), (2, 2.0), (3, 0.0);"
+        )
+        conn.commit()
+        select = "SELECT COUNT(*) AS c, TOTAL(x) AS s FROM t"
+        MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
+            view_sql=f"CREATE VIEW mv AS {select}"
+        )
+        # COUNT(*) is 3 and TOTAL(x) is 3.0; neither has an affinity, so the text '3' equals neither.
+        self.assertEqual(conn.execute("SELECT * FROM mv WHERE c = '3'").fetchall(), [])
+        self.assertEqual(conn.execute("SELECT * FROM mv WHERE s = '3'").fetchall(), [])
+        self.assertEqual(conn.execute("SELECT * FROM mv WHERE c = 3 AND s = 3").fetchall(), [(3, 3.0)])
+
+    def test_shapes_over_loosely_typed_tables(self) -> None:
+        for label, select in LOOSE_SHAPES.items():
+            with self.subTest(shape=label):
+                self.check(select)
+
+    def test_shapes_over_strict_tables(self) -> None:
+        for label, select in STRICT_SHAPES.items():
+            with self.subTest(shape=label):
+                self.check(select, strict_schema=True)
+
+    def test_shapes_with_strict_backing_tables(self) -> None:
+        for label, select in STRICT_SHAPES.items():
+            with self.subTest(shape=label):
+                self.check(select, strict_schema=True, strict_backing=True)
+
+    def stored_sql(self, fixture: Fixture, name: str) -> str:
+        return " ".join(fixture.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0].split())
+
+    def test_strict_backing_tables_stay_strict_over_strict_sources_only(self) -> None:
+        select = "SELECT gt AS g, gi AS k, COUNT(*) AS c FROM t GROUP BY gt, gi"
+        strict = Fixture(select, strict_schema=True, strict_backing=True)
+        loose = Fixture(select, strict_backing=True)
+        try:
+            # Over STRICT tables a TEXT column holds nothing but text, so the stored column is STRICT TEXT.
+            self.assertTrue(self.stored_sql(strict, "__matview_store_mv").endswith("STRICT"), self.stored_sql(strict, "__matview_store_mv"))
+            # Over loosely typed tables a TEXT column may hold a BLOB, which a STRICT TEXT column would reject
+            # inside the user's write: that table stays an ordinary one with the affinity of the live column.
+            sql = self.stored_sql(loose, "__matview_store_mv")
+            self.assertNotIn("STRICT", sql)
+            self.assertIn(" g TEXT", sql)
+            # A key of no affinity (declared BLOB) and a counter are fixed by the plan wherever they come from.
+            blob = Fixture("SELECT gb, COUNT(*) AS c FROM t GROUP BY gb", strict_backing=True)
+            try:
+                self.assertTrue(self.stored_sql(blob, "__matview_store_mv").endswith("STRICT"))
+            finally:
+                blob.close()
+        finally:
+            strict.close()
+            loose.close()
+
+    def test_reader_strips_the_affinity_of_expressions_only(self) -> None:
+        fixture = Fixture("SELECT gt AS k, gi + 0 AS e, COUNT(*) AS c, MAX(v) AS m FROM t GROUP BY gt, gi + 0")
+        try:
+            reader = self.stored_sql(fixture, "mv")
+            # The key column is a column of the live view too: its index stays usable through the reader.
+            self.assertEqual(reader, "CREATE VIEW mv AS SELECT k, +e AS e, +c AS c, +m AS m FROM __matview_store_mv")
+        finally:
+            fixture.close()
+
+    def leftovers(self, select: str) -> List[str]:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA_LOOSE)
+        conn.commit()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(f"CREATE VIEW mv AS {select};")
+        except UnsupportedMaterializedViewError:
+            pass
+        names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name NOT IN ('t', 'u') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__matview_catalog%'")]
+        conn.close()
+        return names
+
+    def test_compound_arms_that_disagree_on_affinity_are_refused_with_a_remedy(self) -> None:
+        for select in (
+            "SELECT gi AS a FROM t UNION ALL SELECT gr FROM t",
+            "SELECT gi AS a FROM t UNION ALL SELECT 0",
+            "SELECT gt AS a FROM t UNION ALL SELECT gi + 0 FROM t",
+            "SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gt FROM t)",
+            "SELECT t.id, d.c FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
+        ):
+            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                Fixture(select).close()
+            self.assertIn("Remedy: make the arms return the same affinity", str(caught.exception))
+            self.assertEqual(self.leftovers(select), [], "a refused registration must leave nothing behind")
+
+    def test_converting_affinities_are_stored_only_for_columns_of_base_tables(self) -> None:
+        """A REAL or NUMERIC table column converts what is written (CAST(x AS NUMERIC) of 5.0 is the REAL 5.0, a
+        NUMERIC column stores the integer 5; CAST('-0.0' AS REAL) is -0.0, a REAL column stores 0.0): refused, unless
+        the value comes from a column of a base table, which converted it already."""
+        for select in (
+            "SELECT id, CAST(gr AS NUMERIC) AS k FROM t",
+            "SELECT id, CAST(gt AS REAL) AS r FROM t",
+            "SELECT CAST(gr AS DECIMAL(10, 2)) AS k, COUNT(*) AS c FROM t GROUP BY CAST(gr AS DECIMAL(10, 2))",
+            "SELECT CAST(gb AS NUMERIC) AS k FROM t",  # a BLOB column holds REALs and BLOBs
+            "SELECT id, CAST(gt || '' AS REAL) AS r FROM t",
+            "SELECT gt, CAST(SUM(v) AS NUMERIC) AS s FROM t GROUP BY gt",  # a REAL sum can be integral
+            "SELECT d.r FROM (SELECT CAST(gt AS REAL) AS r FROM t) AS d",
+            "WITH c AS (SELECT CAST(gt AS REAL) AS r FROM t) SELECT r FROM c",
+        ):
+            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                Fixture(select).close()
+            self.assertIn("not a column of a base table", str(caught.exception))
+            self.assertIn("Remedy:", str(caught.exception))
+        for select in (
+            "SELECT gr, gn, gv, id FROM t",
+            "SELECT * FROM t",
+            "SELECT t.gr AS a, u.w FROM t JOIN u ON u.k = t.gi",
+            "SELECT gn, COUNT(*) AS c FROM t GROUP BY gn",
+            "SELECT DISTINCT gr FROM t",
+            "SELECT +CAST(gt AS REAL) AS r, CAST(gt AS INTEGER) AS i, CAST(gi AS TEXT) AS s FROM t",  # the remedies
+            "SELECT CAST(gt AS NUMERIC) AS a, CAST(gi AS NUMERIC) AS b, CAST(gn AS DECIMAL(5, 2)) AS c FROM t",  # stored as is
+            "SELECT CAST(gi AS REAL) AS a, CAST(gr AS DOUBLE) AS b, CAST(gr AS FLOAT) AS c FROM t",
+            "SELECT gt, CAST(SUM(v) AS REAL) AS a, CAST(TOTAL(x) AS REAL) AS b, CAST(AVG(v) AS REAL) AS c FROM t GROUP BY gt",  # never -0.0
+            "SELECT CAST(gt AS NUMERIC) AS k, COUNT(*) AS c FROM t GROUP BY CAST(gt AS NUMERIC)",
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
+    def test_compounds_inside_plain_views_and_with_stars_are_refused(self) -> None:
+        for select, setup in (
+            ("SELECT x FROM pu", "CREATE VIEW pu AS SELECT gi AS x FROM t UNION ALL SELECT gr FROM t"),
+            ("SELECT d.g AS z FROM (SELECT * FROM one UNION ALL SELECT gi FROM t) AS d", "CREATE TABLE one (g TEXT)"),
+        ):
+            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                Fixture(select, schema=SCHEMA_LOOSE + setup + ";").close()
+            self.assertIn("arms of a compound SELECT", str(caught.exception))
+
+    def test_a_compound_in_a_cte_that_is_only_read_by_a_predicate_is_not_refused(self) -> None:
+        self.check("WITH c AS (SELECT gi AS x FROM t UNION SELECT gt FROM t) SELECT id FROM t WHERE gt IN (SELECT x FROM c)")
+
+    def test_an_offline_plan_has_the_columns_a_registration_has(self) -> None:
+        from matview import generate_materialized_view
+
+        view = "CREATE VIEW mv AS SELECT gt, COUNT(*) AS c FROM t GROUP BY gt"
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA_LOOSE)
+        conn.commit()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            live = generate_materialized_view(conn, view)
+            offline = generate_materialized_view(SCHEMA_LOOSE, view, dialect=Dialect.SQLITE)
+            self.assertEqual(offline.backing_table_ddl, live.backing_table_ddl)
+            self.assertEqual(offline.reader_view_ddl, live.reader_view_ddl)
+            self.assertIn("+c AS", offline.reader_view_ddl)
+            # and refuses what a registration refuses
+            with self.assertRaises(UnsupportedMaterializedViewError):
+                generate_materialized_view(SCHEMA_LOOSE, "CREATE VIEW mv AS SELECT gi AS a FROM t UNION ALL SELECT gr FROM t", dialect=Dialect.SQLITE)
+            # a schema text SQLite cannot load: the plan has the model's types, announced
+            with self.assertWarnsRegex(Warning, "SQLite could not read the schema text"):
+                generate_materialized_view("CREATE TABLE t (id INTEGER PRIMARY KEY, gt TEXT, n INT GENERATED BY DEFAULT AS IDENTITY);", view, dialect=Dialect.SQLITE)
+        conn.close()
+
+    def test_compound_arms_that_agree_are_maintained(self) -> None:
+        for select in (
+            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
+            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT NULL, NULL",  # NULL has no affinity and matches nothing
+            "SELECT gi AS a FROM t UNION ALL SELECT CAST(0 AS INTEGER)",  # the remedy of the refusal above
+            "SELECT 1 AS a, gt AS b FROM t UNION ALL SELECT 2, w FROM u",
+            "SELECT id FROM t WHERE gi IN (SELECT gi FROM t UNION ALL SELECT gt FROM t)",  # a predicate, not an output
+            # a derived table that reaches the output only inside an expression: no comparison sees its affinity
+            "SELECT t.id, d.c || 'x' AS e FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
+    def test_a_custom_collation_is_declared_on_the_stored_column(self) -> None:
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT COLLATE REVERSE, v INTEGER); CREATE TABLE u (id INTEGER PRIMARY KEY);"
+        rows = [(i, {"c": c, "v": i}) for i, c in enumerate(["a", "b", "c", "B"], 1)]
+        for select in ("SELECT id, c FROM t", "SELECT c, COUNT(*) AS n FROM t GROUP BY c"):
+            with self.subTest(select=select):
+                fixture = Fixture(select, schema=schema, rows=rows)
+                try:
+                    self.assertIn("COLLATE REVERSE", self.stored_sql(fixture, "__matview_store_mv"))
+                    # a < b < c under BINARY; the reverse collation orders the stored column the other way.
+                    self.assertEqual(
+                        [r[0] for r in fixture.conn.execute("SELECT c FROM mv ORDER BY c")],
+                        [r[0] for r in fixture.conn.execute("SELECT c FROM lv ORDER BY c")],
+                    )
+                    self.assertEqual(fixture.differences(), [])
+                finally:
+                    fixture.close()
+
+    def test_stored_columns_check_fires_when_the_declaration_is_broken(self) -> None:
+        """The proof that registration succeeded only if the installed reader has the view's affinities: it must
+        refuse (and install nothing) when the declaration step does not do its work."""
+        with mock.patch.object(SQLiteDialectMixin, "_sqlite_declare_result_columns", lambda self, col_defs: col_defs):
+            with self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                Fixture("SELECT gt AS k, COUNT(*) AS c FROM t GROUP BY gt").close()
+        self.assertIn("another affinity or collation", str(caught.exception))
+
+    def test_oracle_detects_an_affinity_difference(self) -> None:
+        # The oracle is not tautological: two relations with the same values and another affinity differ.
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE a (g TEXT); CREATE TABLE b (g BLOB); INSERT INTO a VALUES ('5'); INSERT INTO b VALUES ('5');"
+            "CREATE TABLE c (g TEXT COLLATE NOCASE); INSERT INTO c VALUES ('a');"
+            "CREATE TABLE d (g TEXT); INSERT INTO d VALUES ('a');"
+        )
+        cur = conn.cursor()
+        self.assertTrue(any("g =" in d for d in read_differences(cur, "a", "b")))
+        self.assertEqual(read_differences(cur, "a", "a"), [])
+        self.assertTrue(any("g =" in d for d in read_differences(cur, "c", "d")))  # same affinity, other collation
+        self.assertEqual(column_affinities(cur, "a"), ["TEXT"])
+        self.assertEqual(column_affinities(cur, "b"), ["BLOB"])
+
+
+if __name__ == "__main__":
+    unittest.main()

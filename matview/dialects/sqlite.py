@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import warnings
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -21,8 +21,10 @@ from ..engines import (
     ascii_fold,
 )
 from ..logical_ir import SelectItem
+from ..sqlite_affinity import sqlite_result_affinity
 from ..sql_frontend import (
     _fresh_internal_prefix,
+    _sqlite_type_affinity,
     _tokenize_sql,
     parse_sql_ast,
 )
@@ -47,7 +49,112 @@ def _scratch_table_ddl(table: Any) -> str:
     )
 
 
+# The declared type that gives a column each affinity. INT, not INTEGER: a single-column PRIMARY KEY declared exactly
+# INTEGER becomes the rowid alias, which holds nothing but integers and turns a NULL into a fresh rowid.
+_AFFINITY_DECLARED_TYPE = {"INTEGER": "INT", "TEXT": "TEXT", "REAL": "REAL", "NUMERIC": "NUMERIC", "BLOB": "BLOB"}
+# The STRICT type of a stored column whose affinity is the key (see _sqlite_sources_are_strict).
+_STRICT_RESULT_TYPES = {"INTEGER": "INTEGER", "TEXT": "TEXT", "REAL": "REAL"}
+# The first word of a column definition is its name; a table constraint starts with a keyword.
+_NAME_TOKENS = frozenset({SQLGlotTokenType.IDENTIFIER, SQLGlotTokenType.VAR})
+# Tokens that end the declared type in a column definition.
+_TYPE_ENDING_TOKENS = frozenset({
+    SQLGlotTokenType.NOT, SQLGlotTokenType.NULL, SQLGlotTokenType.DEFAULT, SQLGlotTokenType.PRIMARY_KEY,
+    SQLGlotTokenType.COLLATE, SQLGlotTokenType.REFERENCES, SQLGlotTokenType.UNIQUE,
+    SQLGlotTokenType.CONSTRAINT, SQLGlotTokenType.ALIAS,
+})
+
+
+def _ends_declared_type(token: Any) -> bool:
+    return token.token_type in _TYPE_ENDING_TOKENS or (
+        token.token_type == SQLGlotTokenType.VAR and token.text.upper() in ("GENERATED", "CHECK")
+    )
+
+
+def _quote_collation(name: str) -> str:
+    return name if name.isidentifier() else _quote_identifier(name)
+
+
 class SQLiteDialectMixin(MixinHost):
+    def _sqlite_result_columns_by_name(self) -> Dict[str, Tuple[str, str]]:
+        """``{lower-case output column: (affinity, collation)}`` of the original view's columns as the engine
+        bound them (empty offline). A column of the materialized view that a user reads must have exactly these:
+        the affinity decides how a comparison converts its operand and the collation which values are equal."""
+        bound = self.view.sqlite_result_columns
+        aliases = [item.alias.lower() for item in self.view.select_items]
+        # The i-th select item is the i-th column of the view, whatever the engine calls an unaliased expression; a
+        # definition with a ``*`` is keyed by the engine's names, which the expanded columns take.
+        names = aliases if len(aliases) == len(bound) else [name for name, _, _ in bound]
+        out: Dict[str, Tuple[str, str]] = {}
+        for name, (_, declared, collation) in zip(names, bound):
+            out.setdefault(name, (sqlite_result_affinity(declared), collation.upper()))
+        return out
+
+    def _sqlite_declare_result_columns(self, col_defs_sql: List[str]) -> List[str]:
+        """``col_defs_sql`` of the backing table with every stored output column declared with the affinity and the
+        collation of the same column of the original view.
+
+        A value that the original view returns from a column that has an affinity already is what that affinity
+        makes of it (a stored copy converts nothing), so declaring the affinity stores it unchanged (compound
+        selects whose arms disagree, the one exception, are refused when the view is bound). A column
+        of no affinity at all (an expression, an aggregate: ``NONE``, which no table column can be declared with)
+        keeps the declaration it has: the reader view strips the affinity of what it reads
+        (``_sqlite_strip_reader_affinity``)."""
+        wanted = self._sqlite_result_columns_by_name()
+        strict_sources = self._sqlite_sources_are_strict()
+        strict_types: Dict[str, str] = {}
+        out: List[str] = []
+        for line in col_defs_sql:
+            tokens = _tokenize_sql(line, read="sqlite", commands=False)
+            name = tokens[0].text.lower() if tokens and tokens[0].token_type in _NAME_TOKENS else None
+            if name not in wanted:
+                out.append(line)
+                continue
+            affinity, collation = wanted[name]
+            end = next((i for i, t in enumerate(tokens[1:], 1) if _ends_declared_type(t)), len(tokens))
+            type_tokens = tokens[1:end]
+            declared = [t.text.upper() for t in type_tokens]
+            # ANY is a type of STRICT tables (no affinity); this table is not one, where the word is a NUMERIC type.
+            current = "NUMERIC" if declared == ["ANY"] else _sqlite_type_affinity(" ".join(declared))
+            head = line[: type_tokens[0].start] if type_tokens else line.rstrip() + " "
+            tail = line[type_tokens[-1].end + 1 :] if type_tokens else ""
+            declaration = line[type_tokens[0].start : type_tokens[-1].end + 1] if type_tokens else ""
+            if affinity != "NONE" and current != affinity:
+                declaration, current = _AFFINITY_DECLARED_TYPE[affinity], affinity
+            if strict_sources and current in _STRICT_RESULT_TYPES:
+                # the canonical declaration (VARCHAR, DOUBLE, BIGINT have these affinities too) is what STRICT maps
+                if affinity != "NONE":
+                    declaration = _AFFINITY_DECLARED_TYPE[current]
+                strict_types[name] = _STRICT_RESULT_TYPES[current]
+            if collation != "BINARY" and not any(t.token_type == SQLGlotTokenType.COLLATE for t in tokens):
+                declaration += f" COLLATE {_quote_collation(collation)}"
+            out.append(f"{head}{declaration}{tail}")
+        self._sqlite_strict_result_types = strict_types
+        return out
+
+    def _sqlite_sources_are_strict(self) -> bool:
+        """Whether every table the view reads is STRICT, so that a column of the view with an INTEGER, TEXT or REAL
+        affinity holds nothing but that type and NULL (a column, a CAST or a compound of them), which a STRICT
+        stored column of that type accepts: a write that is legal on the base tables never fails in a trigger.
+        Over any other table a column of that affinity can hold any storage class (a TEXT value in an INTEGER
+        column) and the stored table is not STRICT."""
+        if self.view.referenced_plain_views or not self.view.referenced_tables:
+            return False
+        schemas = (self._schemas_lower.get(name.lower()) for name in self.view.referenced_tables)
+        return all(schema is not None and schema.strict for schema in schemas)
+
+    def _sqlite_strip_reader_affinity(self, user_columns: Sequence[str], projection: List[str], stored_as: Callable[[str], str]) -> List[str]:
+        """``projection`` of the reader view with ``+`` in front of each stored output column whose original column
+        has no affinity at all (``COUNT(*)``, ``TOTAL(x)``, an expression): a table column always has one, and unary
+        plus returns the value unchanged without it (and keeps the collation). ``stored_as(name)`` is how the
+        projection spells the stored column ``name``."""
+        wanted = self._sqlite_result_columns_by_name()
+        out = list(projection)
+        for i, name in enumerate(user_columns):
+            expected = wanted.get(name.lower())
+            if expected is not None and expected[0] == "NONE" and i < len(out) and out[i] == stored_as(name):
+                out[i] = f"+{out[i]} AS {self._q(name)}"
+        return out
+
     def _refuse_sqlite_double_quoted_strings(self) -> None:
         """SQLite reads a double-quoted word that names no column as a string literal (`WHERE g = "a"`); the
         parser reads a column, so the maintenance SQL would fail on every write with "no such column". A
