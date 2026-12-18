@@ -1586,6 +1586,18 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
     elif len(bundled) != 1 or "'3.13'" not in str(bundled[0].get("if", "")):
         errors.append("ci-deferred.yml python-deferred: the 3.13 rows must run on a uv-managed CPython (bundled "
                       "SQLite) and the others on the runner's: one 'uv venv' step conditioned on '3.13'")
+    else:
+        # The build is fixed by the pinned uv and a full CPython patch release, so the bundled SQLite does not
+        # drift unseen; a step after the install fails the row when that SQLite is older than the tested minimum.
+        pinned = str((bundled[0].get("env") or {}).get("BUNDLED_PYTHON", "")).split(".")
+        if len(pinned) != 3 or pinned[:2] != ["3", "13"] or not pinned[2].isdigit() \
+                or "$BUNDLED_PYTHON" not in str(bundled[0].get("run", "")):
+            errors.append("ci-deferred.yml python-deferred: the uv step must install the CPython patch release "
+                          f"named by its BUNDLED_PYTHON env (3.13.N), got {pinned}")
+        guard = [st for st in pyd.get("steps") or [] if "sqlite_version_info" in str(st.get("run", ""))]
+        if len(guard) != 1 or not str((guard[0].get("env") or {}).get("MIN_BUNDLED_SQLITE", "")).startswith("3.5"):
+            errors.append("ci-deferred.yml python-deferred: one step must fail the 3.13 rows when sqlite3's version "
+                          "is below MIN_BUNDLED_SQLITE (the oldest newer-than-system library tested, 3.5x)")
 
     # Scale-3 fuzz: failing-seed report with replay env, artifacts like ci-extended.yml.
     steps = fuzz.get("steps") or []
