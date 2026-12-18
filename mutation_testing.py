@@ -3071,6 +3071,13 @@ MUTANTS = (
         target_test="test_p1_engine_codegen.TestHavingOverStoredGroupKeys.test_the_reader_filter_names_only_columns_of_the_store",
     ),
     Mutant(
+        name='mysql-signature-ignores-a-columns-visibility',
+        source_path='matview/manager.py',
+        original='                    coll_sig += ":invisible" if c_def.invisible else ""\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.SchemaSignature.test_a_columns_visibility_is_part_of_it',
+    ),
+    Mutant(
         name='mysql-star-expands-invisible-columns',
         source_path='matview/logical_ir.py',
         original='return tuple(c for c in self.columns.values() if not c.invisible)',

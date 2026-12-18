@@ -348,6 +348,16 @@ class SchemaSignature(unittest.TestCase):
         self.assertEqual(len(set(signatures.values())), len(signatures))
         self.assertEqual(self._signature(with_collation("UTF8MB4_BIN")), signatures["UTF8MB4_BIN"])
 
+    def test_a_columns_visibility_is_part_of_it(self) -> None:
+        # ``SELECT *`` returns the visible columns: making one visible (or invisible) changes the view.
+        table = parse_table_schema(self._SCHEMA, dialect=Dialect.MYSQL)["t"]
+
+        def with_invisible(invisible: bool):
+            columns = {n: (dataclasses.replace(c, invisible=invisible) if n == "g" else c) for n, c in table.columns.items()}
+            return {"t": dataclasses.replace(table, columns=columns)}
+
+        self.assertNotEqual(self._signature(with_invisible(True)), self._signature(with_invisible(False)))
+
 
 class PinnedSessionSettings(unittest.TestCase):
     """The row triggers of a registered view run with the registering session's div_precision_increment and
