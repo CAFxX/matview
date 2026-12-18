@@ -16,6 +16,7 @@ from .native_functions import set_returning_functions
 from .nondeterminism import (
     Kind, NondeterministicUse, copies_timestamps_only, first_nondeterministic_use,
     session_settings_a_view_may_read,
+    view_concatenates_rows,
     first_zone_dependent_timestamp_use,
 )
 from .name_binding import guard_mysql_temporary_tables, qualify_pg_query, relation_name, view_relations
@@ -515,14 +516,19 @@ class PlannerMixin(MixinHost):
         ]
 
     def _mysql_group_concat_cut_message(self) -> Optional[str]:
-        """MySQL/MariaDB: what a writer reads when a GROUP_CONCAT in the maintenance of this view exceeds the
-        length it was registered under (at most 128 characters: MySQL's MESSAGE_TEXT limit); None when the
-        registered ``group_concat_max_len`` is not pinned."""
-        if not any(pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()):
+        """MySQL/MariaDB: what a writer reads when a concatenation (GROUP_CONCAT, JSON_ARRAYAGG) in the maintenance
+        of this view exceeds the length it was registered under (at most 128 characters: MySQL's MESSAGE_TEXT
+        limit). None unless the view has one and its triggers run under a strict ``sql_mode``: under another the
+        cut is a warning, which stores the cut text a read of the view in that mode returns as well."""
+        if not self.view.strict_dml or not any(
+            pin.name == "group_concat_max_len" for pin in self._mysql_trigger_session_pins()
+        ):
+            return None
+        if not view_concatenates_rows(self.view.raw_select_sql):
             return None
         return (
-            "matview: a GROUP_CONCAT result exceeds the group_concat_max_len of the registration; "
-            "re-register the view with a larger one"
+            "matview: a GROUP_CONCAT or JSON_ARRAYAGG result exceeds the registered group_concat_max_len; "
+            "re-register with a larger one"
         )
 
     def _order_sensitive_aggregate_limitations(
@@ -2517,6 +2523,7 @@ class PlannerMixin(MixinHost):
             dependency_mismatch=v.dependency_mismatch,
             code_search_path=v.code_search_path,
             session_pins=v.session_pins,
+            strict_dml=v.strict_dml,
         )
 
     def _try_unwrap_simple_cte_or_derived_view(self, v: ViewSpec, _depth: int = 0) -> ViewSpec:
@@ -2861,6 +2868,7 @@ class PlannerMixin(MixinHost):
             dependency_mismatch=v.dependency_mismatch,
             code_search_path=v.code_search_path,
             session_pins=v.session_pins,
+            strict_dml=v.strict_dml,
         )
 
     def _decompose_compound_aggregates_and_having(

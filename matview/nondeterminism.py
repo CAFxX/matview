@@ -738,7 +738,8 @@ def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
 
 
 # The nodes of a query that read neither ``div_precision_increment`` nor ``group_concat_max_len``: they copy, compare,
-# order, add, subtract or multiply values, or count, sum, take the least or the greatest of them.
+# order, add, subtract or multiply values, or count, sum, take the least or the greatest of them, or are one of the
+# string and numeric functions that do not compute a quotient or a concatenation of rows.
 _SETTING_BLIND_NODES = frozenset(
     {
         sqlglot_exp.Select, sqlglot_exp.From, sqlglot_exp.Table, sqlglot_exp.TableAlias, sqlglot_exp.Identifier,
@@ -749,6 +750,9 @@ _SETTING_BLIND_NODES = frozenset(
         sqlglot_exp.LT, sqlglot_exp.LTE, sqlglot_exp.Is, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Add,
         sqlglot_exp.Sub, sqlglot_exp.Mul, sqlglot_exp.Neg, sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Coalesce,
         sqlglot_exp.Sum, sqlglot_exp.Count, sqlglot_exp.Min, sqlglot_exp.Max,
+        sqlglot_exp.Like, sqlglot_exp.Upper, sqlglot_exp.Lower, sqlglot_exp.Length, sqlglot_exp.Substring,
+        sqlglot_exp.Concat, sqlglot_exp.Trim, sqlglot_exp.Abs, sqlglot_exp.Round, sqlglot_exp.Floor,
+        sqlglot_exp.Ceil, sqlglot_exp.Cast, sqlglot_exp.DataType, sqlglot_exp.DataTypeParam,
     }
 )
 _PINNABLE_SETTINGS = ("div_precision_increment", "group_concat_max_len")
@@ -758,6 +762,24 @@ _SETTING_READING_NODES = {
     sqlglot_exp.Avg: "div_precision_increment",
     sqlglot_exp.GroupConcat: "group_concat_max_len",
 }
+# The aggregates that concatenate rows into one value (a result longer than ``group_concat_max_len`` is an error
+# in a strict INSERT or UPDATE): sqlglot knows GROUP_CONCAT; the JSON ones are calls, told by their name.
+_CONCATENATING_CALLS = ("JSON_ARRAYAGG", "JSON_OBJECTAGG")
+
+
+def _is_concatenation(node: sqlglot_exp.Expr) -> bool:
+    if isinstance(node, sqlglot_exp.GroupConcat):
+        return True
+    if isinstance(node, sqlglot_exp.JSONObjectAgg):
+        return True
+    return isinstance(node, sqlglot_exp.Anonymous) and str(node.name).upper() in _CONCATENATING_CALLS
+
+
+def view_concatenates_rows(sql: str) -> bool:
+    """Whether ``sql`` (MySQL dialect) has a GROUP_CONCAT, JSON_ARRAYAGG or JSON_OBJECTAGG (see
+    ``_is_concatenation``): the aggregates whose result ``group_concat_max_len`` can cut."""
+    root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
+    return any(_is_concatenation(node) for node in root.walk())
 
 
 def session_settings_a_view_may_read(sql: str, schemas: Mapping[str, Any]) -> FrozenSet[str]:
@@ -773,6 +795,8 @@ def session_settings_a_view_may_read(sql: str, schemas: Mapping[str, Any]) -> Fr
         if type(node) in _SETTING_BLIND_NODES:
             continue
         named = _SETTING_READING_NODES.get(type(node))
+        if _is_concatenation(node):
+            named = "group_concat_max_len"
         if named is None:
             unknown = True
         else:

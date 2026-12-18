@@ -380,6 +380,9 @@ class ViewSpec:
     # MySQL/MariaDB: (name, value) of the MYSQL_PINNED_SESSION_SETTINGS in the registering session, set at
     # registration on a live connection; empty offline, where nothing is known of the writer or the registrar.
     session_pins: Tuple[Tuple[str, int], ...] = ()
+    # MySQL/MariaDB: the registering session's sql_mode makes a cut GROUP_CONCAT an error in an INSERT/UPDATE (the
+    # triggers run under that mode), not a warning.
+    strict_dml: bool = False
 
     def __post_init__(self) -> None:
         for name in (
