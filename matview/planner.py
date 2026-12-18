@@ -59,8 +59,10 @@ from .engines import (
     SQLITE_DATA_DEPENDENT_CLOCK,
 )
 from .logical_ir import (
+    MYSQL_PINNED_SESSION_SETTINGS,
     ColumnDef,
     JoinSpec,
+    SessionPin,
     MaterializedViewPlan,
     PlanDiagnostics,
     SelectItem,
@@ -495,6 +497,25 @@ class PlannerMixin(MixinHost):
             and not any(lim.code == "NONDETERMINISTIC_EXPR" for lim in self.limitations)
             and self._mysql_handles_timestamps()
             and copies_timestamps_only(self.view.raw_select_sql, self._schemas_lower)
+        )
+
+    def _mysql_trigger_session_pins(self) -> List[SessionPin]:
+        """MySQL/MariaDB: the session variables the row triggers' statements run under, set from the
+        registering session (see ``MYSQL_PINNED_SESSION_SETTINGS``); empty offline."""
+        return [
+            SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])
+            for name, value in self.view.session_pins
+        ]
+
+    def _mysql_group_concat_cut_message(self) -> Optional[str]:
+        """MySQL/MariaDB: what a writer reads when a GROUP_CONCAT in the maintenance of this view exceeds the
+        length it was registered under (at most 128 characters: MySQL's MESSAGE_TEXT limit); None when the
+        registered ``group_concat_max_len`` is not pinned."""
+        if not any(name == "group_concat_max_len" for name, _ in self.view.session_pins):
+            return None
+        return (
+            "matview: a GROUP_CONCAT result exceeds the group_concat_max_len of the registration; "
+            "re-register the view with a larger one"
         )
 
     def _order_sensitive_aggregate_limitations(
@@ -2488,6 +2509,7 @@ class PlannerMixin(MixinHost):
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
             code_search_path=v.code_search_path,
+            session_pins=v.session_pins,
         )
 
     def _try_unwrap_simple_cte_or_derived_view(self, v: ViewSpec, _depth: int = 0) -> ViewSpec:
@@ -2831,6 +2853,7 @@ class PlannerMixin(MixinHost):
             engine_read_columns=v.engine_read_columns,
             dependency_mismatch=v.dependency_mismatch,
             code_search_path=v.code_search_path,
+            session_pins=v.session_pins,
         )
 
     def _decompose_compound_aggregates_and_having(

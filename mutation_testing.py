@@ -3085,6 +3085,55 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.SchemaSignature.test_a_columns_declared_collation_is_part_of_it',
     ),
     Mutant(
+        name='mysql-triggers-do-not-pin-the-registering-sessions-settings',
+        source_path='matview/planner.py',
+        original='        return [\n            SessionPin(name, str(value), MYSQL_PINNED_SESSION_SETTINGS[name])\n            for name, value in self.view.session_pins\n        ]',
+        replacement='        return []',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-pinned-settings-are-not-given-back-after-the-statements',
+        source_path='matview/dialects/templates.py',
+        original='        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }}; END IF;',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-pinned-settings-are-not-set-before-the-statements',
+        source_path='matview/dialects/templates.py',
+        original='        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = {{ pin.value }}; END IF;',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-cut-group-concat-reaches-the-writer-as-a-raw-error',
+        source_path='matview/planner.py',
+        original='        if not any(name == "group_concat_max_len" for name, _ in self.view.session_pins):\n            return None\n        return (',
+        replacement='        return None\n        return (',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_each_after_trigger_sets_the_registered_values_and_restores_the_writers',
+    ),
+    Mutant(
+        name='mysql-star-expansion-drops-the-session-pins',
+        source_path='matview/planner.py',
+        original='            session_pins=v.session_pins,\n        )\n\n    def _try_unwrap_simple_cte_or_derived_view',
+        replacement='        )\n\n    def _try_unwrap_simple_cte_or_derived_view',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_rewritten_view_keeps_the_pins',
+    ),
+    Mutant(
+        name='mysql-derived-table-unwrap-drops-the-session-pins',
+        source_path='matview/planner.py',
+        original='            session_pins=v.session_pins,\n        )\n\n    def _decompose_compound_aggregates_and_having',
+        replacement='        )\n\n    def _decompose_compound_aggregates_and_having',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_rewritten_view_keeps_the_pins',
+    ),
+    Mutant(
+        name='mysql-cut-group-concat-is-not-told-from-other-errors',
+        source_path='matview/manager.py',
+        original='        return code == 1260',
+        replacement='        return code == 1261',
+        target_test='test_mysql_refusal_rules.CatalogDescribedTables.test_a_cut_group_concat_is_told_from_other_errors',
+    ),
+    Mutant(
         name="mysql-maintenance-tables-take-the-default-storage-engine",
         source_path="matview/dialects/base.py",
         original='table_options.append("ENGINE=InnoDB")',
@@ -3766,9 +3815,9 @@ MUTANTS = (
     ),
     Mutant(
         name="mysql-timestamp-trigger-not-pinned",
-        source_path="matview/dialects/templates.py",
-        original="        SET SESSION time_zone = '+00:00';\n",
-        replacement="",
+        source_path="matview/dialects/emitters.py",
+        original='[SessionPin("time_zone", "\'+00:00\'", "VARCHAR(64)")] if self._mysql_utc_maintenance() else []',
+        replacement="[]",
         target_test=(
             "test_native_function_classification.OfflineTests.test_the_planner_reports_a_zone_dependent_timestamp"
         ),

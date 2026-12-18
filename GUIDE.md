@@ -1125,11 +1125,17 @@ drivers](docs/internal-api.md#transactions-and-drivers).
   fold or gap can differ.
 - **Settings frozen by the triggers** (the creating session's `sql_mode`,
   character set and collation, and the scale of `AVG`) cannot make a view
-  differ from the original, whichever session writes. `lc_time_names` and
-  `default_week_format` are not frozen: a view whose result they can change
-  (see `NONDETERMINISTIC_EXPR`) is refused with a locale-free rewrite. The
-  scale of a stored quotient (`v / 3`) follows the writer's
-  `div_precision_increment`, which is not yet handled (TODO.md, SEM-F7).
+  differ from the original, whichever session writes. So are the registering
+  session's `div_precision_increment` (the scale of a stored quotient,
+  `v / 3`) and `group_concat_max_len`: each trigger sets them for its
+  statements and gives the writer's values back, also when a statement fails.
+  A `GROUP_CONCAT` that grows beyond the registered length cannot be stored
+  cut (the engine stops a strict statement that would): registration is
+  refused, and a later write fails with a message, until the view is
+  registered again under a larger `SET SESSION group_concat_max_len`.
+  `lc_time_names` and `default_week_format` are not frozen: a view whose
+  result they can change (see `NONDETERMINISTIC_EXPR`) is refused with a
+  locale-free rewrite.
 - **Stored functions** must be `DETERMINISTIC`: a `NOT DETERMINISTIC` function
   (even `NO SQL`) is refused, naming it. `ALTER FUNCTION` cannot change
   determinism: drop and recreate the function.

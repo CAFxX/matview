@@ -916,3 +916,94 @@ def test_having_on_a_collated_group_key_equals_the_live_view(
         env.check(sql)
 
 
+
+
+# ---------------------------------------------------------------------------
+# Session settings the maintenance triggers pin: div_precision_increment, group_concat_max_len
+# ---------------------------------------------------------------------------
+#
+# The triggers run in the writer's session. Both settings are frozen at registration (the stored column types
+# derive from them), so each trigger sets the registering session's value for its statements and restores the
+# writer's, also when a statement fails. The oracle is the original query in the registering session.
+
+
+_GC_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"
+_GC_VIEW = ViewDef("v_gc", "SELECT g, GROUP_CONCAT(tx ORDER BY id) AS k FROM t GROUP BY g")
+
+
+def _gc_env(make_env: Any, target: Target, max_len: int) -> Env:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_GC_TABLE])
+    env.execute("INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b')")
+    env.commit()
+    env.execute(f"SET SESSION group_concat_max_len = {max_len}")
+    env.views = [_GC_VIEW]
+    env.register(_GC_VIEW)
+    return env
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_group_concat_writer_with_another_max_len_is_maintained_exactly(make_env, target: Target) -> None:
+    """A writer whose ``group_concat_max_len`` is shorter would cut the text in the trigger (error 1260 in a
+    strict statement); a longer one would store more than the column holds (1406). Neither happens."""
+    env = _gc_env(make_env, target, 300)
+    for writer_max_len, first_id in ((50, 10), (1_000_000, 30)):
+        writer = env.connect()
+        writer.cursor().execute(f"SET SESSION group_concat_max_len = {writer_max_len}")
+        for i in range(first_id, first_id + 3):  # the group grows by about 60 characters, within the registered 300
+            env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 20))", conn=writer)
+        env.commit(conn=writer)
+        env.check(f"inserts by a writer with group_concat_max_len = {writer_max_len}")
+        env.execute(f"UPDATE t SET tx = REPEAT('y', 30) WHERE id IN ({first_id}, {first_id + 1})", conn=writer)
+        env.rollback(conn=writer)
+        env.check("rolled back update")
+        env.execute(f"DELETE FROM t WHERE id = {first_id + 2}", conn=writer)
+        env.commit(conn=writer)
+        env.check("delete")
+        assert _rows(env, "SELECT @@SESSION.group_concat_max_len", conn=writer) == ((writer_max_len,),)
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_group_concat_cut_at_write_is_refused_with_the_remedy_and_the_remedy_works(make_env, target: Target) -> None:
+    """The engine stops a strict DML statement that would store a cut GROUP_CONCAT (a plain SELECT returns the
+    cut text, which a stored result cannot reproduce): the writer gets the matview message, the view is
+    unchanged and the writer's setting is back. Registering again under a larger setting is the remedy."""
+    env = _gc_env(make_env, target, 300)
+    writer = env.connect()
+    writer.cursor().execute("SET SESSION group_concat_max_len = 1000000")
+    with pytest.raises(Exception) as refused:
+        for i in range(10, 22):  # about 1200 characters
+            env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 100))", conn=writer)
+    env.rollback(conn=writer)
+    assert refused.value.args[0] == 1644 and "re-register the view with a larger one" in str(refused.value), refused.value
+    env.check("after the refused insert")
+    assert _rows(env, "SELECT @@SESSION.group_concat_max_len", conn=writer) == ((1_000_000,),)
+    env.manager.drop_view("v_gc")
+    env.commit()
+    env.execute("SET SESSION group_concat_max_len = 500")
+    env.register(_GC_VIEW)
+    for i in range(10, 22):  # about 480 characters
+        env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 39))", conn=writer)
+    env.commit(conn=writer)
+    env.check("after the remedy")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_registering_a_view_whose_group_concat_is_cut_is_refused_with_the_remedy(make_env, target: Target) -> None:
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_GC_TABLE])
+    for i in range(1, 31):  # the group is 330 characters long
+        env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 10))")
+    env.commit()
+    env.execute("SET SESSION group_concat_max_len = 100")
+    env.views = [_GC_VIEW]
+    with pytest.raises(UnsupportedMaterializedViewError) as refused:
+        env.register(_GC_VIEW)
+    env.rollback()
+    assert "SET SESSION group_concat_max_len" in str(refused.value), str(refused.value)
+    assert _rows(env, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+                      "AND TABLE_NAME LIKE '\\_\\_matview\\_store%'") == ((0,),)
+    env.execute("SET SESSION group_concat_max_len = 400")
+    env.register(_GC_VIEW)
+    env.check("registered under the remedy")
+    env.execute("INSERT INTO t VALUES (100, 1, REPEAT('z', 10))")
+    env.commit()
+    env.check("insert")
