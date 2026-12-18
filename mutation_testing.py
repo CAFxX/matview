@@ -3372,7 +3372,7 @@ MUTANTS = (
     Mutant(
         name="sqlite-implicit-rowid-not-bound-to-the-row-written",
         source_path="matview/dialects/base.py",
-        original=" or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):",
+        original=" or self._is_implicit_sqlite_rowid(w_low):",
         replacement=":",
         target_test="test_sqlite_implicit_rowid.SqliteImplicitRowidTests.test_views_naming_the_rowid_match_the_live_view",
     ),
