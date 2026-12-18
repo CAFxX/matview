@@ -32,6 +32,7 @@ from ..sql_frontend import (
     pg_type_ref,
     _find_top_level_token,
     _has_subquery_ast,
+    _sqlite_type_affinity,
     _split_top_level,
     _unquote_ident,
     parse_sql_ast,
@@ -814,22 +815,28 @@ class Tier2Mixin(MixinHost):
             join_quals, unqual_col_to_join, schemas_by_idx
         ):
             return None
-        # Positive allow-list: the key reads only columns resolved to a BINARY
-        # collation (a collation-folded key shows an arbitrary member's
-        # spelling, which the scoped recompute must not be the first to decide),
-        # and the OLD key set has one arm per subset of occurrences, so it is
-        # bounded (7 arms) rather than exponential.
+        # Positive allow-list, from the catalog: the key is one bare column of
+        # INTEGER or TEXT affinity under the BINARY collation. Such a column holds
+        # no two values that are equal yet distinguishable (integer 2 and real
+        # 2.0, '1' and 1, -0.0 and 0.0 or a NOCASE spelling), so the group shows
+        # the same value whichever rows the recompute meets first; any other key
+        # keeps the unscoped refresh, which is the live view's own evaluation.
+        # The OLD key set has one arm per subset of occurrences, so it is bounded
+        # (7 arms) rather than exponential.
         try:
             g_ast = parse_sql_ast(group_mv_cols[0][0], dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
             return None
-        g_cols = list(g_ast.find_all(sqlglot_exp.Column))
-        if not g_cols or g_ast.find(sqlglot_exp.Collate) is not None or len(non_owners) > 3:
+        if not isinstance(g_ast, sqlglot_exp.Column) or len(non_owners) > 3:
             return None
-        for g_col in g_cols:
-            resolved = self._tier2_resolve_col(g_col, join_quals, unqual_col_to_join, schemas_by_idx)
-            if resolved is None or (resolved[1].collation or "BINARY").upper() != "BINARY":
-                return None
+        resolved = self._tier2_resolve_col(g_ast, join_quals, unqual_col_to_join, schemas_by_idx)
+        if resolved is None:
+            return None
+        key_col = resolved[1]
+        if _sqlite_type_affinity(key_col.data_type) not in ("INTEGER", "TEXT") or (
+            (key_col.collation or "BINARY").upper() != "BINARY"
+        ):
+            return None
         subsets: List[Tuple[int, ...]] = [(idx,) for idx in non_owners]
         if record_prefix == "OLD":
             subsets = [

@@ -498,6 +498,40 @@ class SelfJoinGroupScopeTests(SqliteCostTestCase):
             ]
         )
 
+    def test_a_key_with_several_storage_classes_keeps_the_unscoped_refresh(self) -> None:
+        # Equal values of different storage classes (integer 2, real 2.0, the
+        # text '2.0' under `+ 0`) are one group but show one spelling: the first
+        # joined row the engine meets. A recompute restricted to some groups' rows
+        # meets another one first (found by review: live (2, 4), view (2.0, 4)).
+        # Only keys that are a bare INTEGER- or TEXT-affinity column can not hold
+        # two spellings of one value, so every other key refreshes the whole store.
+        cases = {
+            "mixed_storage_expression": ("k", "b.k + 0", [(1, "a", "2.0"), (2, "b", 2)]),
+            "mixed_storage_bare_untyped": ("k", "b.k", [(1, "a", 1), (2, "b", 2)]),
+            "real_column_signed_zero": ("k REAL", "b.k", [(1, "a", 0.0), (2, "b", -0.0)]),
+            "text_vs_integer": ("k", "b.k", [(1, "a", "1"), (2, "b", 1)]),
+            "real_affinity_expression": ("k REAL", "b.k + 0", [(1, "a", 2.0), (2, "b", 2.0)]),
+        }
+        for name, (column, key, rows) in cases.items():
+            with self.subTest(case=name):
+                conn = new_db(f"CREATE TABLE u(id INTEGER PRIMARY KEY, h TEXT, {column});")
+                conn.executemany("INSERT INTO u VALUES (?, ?, ?)", rows)
+                conn.commit()
+                select_sql = f"SELECT {key} AS k, COUNT(*) AS n FROM u a JOIN u b ON b.h = a.h GROUP BY {key}"
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {select_sql};")
+                self.run_differential(
+                    conn,
+                    "mv",
+                    select_sql,
+                    [
+                        "INSERT INTO u SELECT MAX(id) + 1, 'a', 2.0 FROM u",
+                        "UPDATE u SET h = 'b' WHERE id = 1",
+                        "UPDATE u SET h = 'c' WHERE id = 2",
+                        "UPDATE u SET h = 'c' WHERE id = 1",
+                        "DELETE FROM u WHERE id = 2",
+                    ],
+                )
+
     def test_a_write_touches_only_the_groups_of_the_changed_row(self) -> None:
         # Baseline before the fix, with the recommended index on u(p): every
         # write deleted and re-inserted the whole store (2,001 / 20,001 changes
