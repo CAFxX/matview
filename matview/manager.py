@@ -844,7 +844,8 @@ class MaterializedViewManager:
             if not self._is_group_concat_cut_error(exc):
                 raise
             raise UnsupportedMaterializedViewError(
-                f"View {plan.view_name!r}: a GROUP_CONCAT result is longer than the group_concat_max_len the view "
+                f"View {plan.view_name!r}: a GROUP_CONCAT (or JSON_ARRAYAGG) result is longer than the "
+                f"group_concat_max_len the view "
                 f"was registered under, which the engine reports as error 1260 to the statements that fill or "
                 f"maintain the view (a plain SELECT would return the cut text, which a stored result cannot "
                 f"reproduce). Remedy: raise it in the registering session "
@@ -1612,7 +1613,7 @@ class MaterializedViewManager:
             out[row[0]]["accepted_limitations"] = codes
             out[row[0]]["accepted_definition"] = rec.get("definition") if isinstance(rec, dict) else None
             out[row[0]]["accepted_limitations_mismatch"] = mismatch
-            out[row[0]]["session_pins"] = _parse_session_pins(row[14])
+            out[row[0]]["session_pins"], out[row[0]]["strict_dml"] = _parse_session_pins(row[14])
             out[row[0]]["partitions"] = partitions_by_view.get(row[0])
             out[row[0]]["partitions_malformed"] = partitions_malformed_by_view.get(row[0], False)
         return out
@@ -3019,10 +3020,11 @@ class MaterializedViewManager:
         plain_views: Optional[Mapping[str, str]] = None,
         current_schema: Optional[str] = None,
         session_pins: Optional[Tuple[Tuple[str, int], ...]] = None,
+        strict_dml: bool = False,
     ) -> MaterializedViewPlan:
         view = self._classify_native_functions(schemas, view, plain_views=plain_views, current_schema=current_schema)
         if session_pins is not None and isinstance(view, ViewSpec):
-            view = _with_session_pins(view, session_pins)
+            view = _with_session_pins(view, session_pins, strict_dml)
         if self.dialect == Dialect.POSTGRES:
             schemas = self._pg_with_source_schemas(schemas)
         eff_ev = (
@@ -3297,6 +3299,7 @@ class MaterializedViewManager:
             plain_views=plain_views,
             current_schema=current_schema,
             session_pins=entry.get("session_pins"),
+            strict_dml=entry.get("strict_dml", False),
         )
 
     def _stored_accept(self, entry: Dict[str, Any]) -> Tuple[str, ...]:
@@ -3476,7 +3479,7 @@ class MaterializedViewManager:
                         init_active,
                         accepted_lim_json,
                         parts_json,
-                        json.dumps(plan.view_spec.session_pins),
+                        json.dumps({"pins": plan.view_spec.session_pins, "strict_dml": plan.view_spec.strict_dml}),
                     )
 
                 if existing and atomic_replacement:
@@ -6488,18 +6491,20 @@ def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialec
             return target.sql(dialect=sg)
     raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
 
-def _parse_session_pins(raw: Optional[str]) -> Tuple[Tuple[str, int], ...]:
-    """The session settings a view was registered under (``ViewSpec.session_pins``) as stored in the catalog."""
+def _parse_session_pins(raw: Optional[str]) -> Tuple[Tuple[Tuple[str, int], ...], bool]:
+    """The session settings a view was registered under (``ViewSpec.session_pins``, ``strict_dml``) as stored in
+    the catalog."""
     if not raw:
-        return ()
-    return tuple((str(name), int(value)) for name, value in json.loads(raw))
+        return (), False
+    stored = json.loads(raw)
+    return tuple((str(name), int(value)) for name, value in stored["pins"]), bool(stored["strict_dml"])
 
 
-def _with_session_pins(spec: ViewSpec, pins: Tuple[Tuple[str, int], ...]) -> ViewSpec:
+def _with_session_pins(spec: ViewSpec, pins: Tuple[Tuple[str, int], ...], strict_dml: bool) -> ViewSpec:
     """``spec`` (and its additional views) under the session settings of the registration, not those of the
     session that now compiles it (a bulk change, a check or a repair runs in whichever session the caller has)."""
-    additional = tuple(_with_session_pins(a, pins) for a in spec.additional_views)
-    return replace(spec, session_pins=pins, additional_views=additional)
+    additional = tuple(_with_session_pins(a, pins, strict_dml) for a in spec.additional_views)
+    return replace(spec, session_pins=pins, strict_dml=strict_dml, additional_views=additional)
 
 
 def _pinned_session_settings(bound: binding.BoundView) -> Tuple[Tuple[str, int], ...]:
@@ -6508,6 +6513,16 @@ def _pinned_session_settings(bound: binding.BoundView) -> Tuple[Tuple[str, int],
         return ()
     values = dict(bound.settings)
     return tuple((name, int(values[name])) for name in MYSQL_PINNED_SESSION_SETTINGS)
+
+
+def _strict_dml(bound: binding.BoundView) -> bool:
+    """Whether the registering session's ``sql_mode`` makes a truncation an error in INSERT and UPDATE (the
+    triggers of the view run under that mode): STRICT_TRANS_TABLES or STRICT_ALL_TABLES, whose scope covers
+    the transactional InnoDB tables the maintenance writes."""
+    if bound.engine not in ("mysql", "mariadb"):
+        return False
+    modes = {mode.strip().upper() for mode in dict(bound.settings).get("sql_mode", "").split(",")}
+    return bool(modes & {"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"})
 
 
 def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) -> None:
@@ -6592,6 +6607,7 @@ def _with_bound_view(
         engine_read_columns=None if read is None else tuple(sorted(read)),
         code_search_path=bound.code_search_path,
         session_pins=_pinned_session_settings(bound),
+        strict_dml=_strict_dml(bound),
     )
     if engine == EngineSubdialect.SQLITE:
         return spec  # typed by the Python model (TODO.md, M2 remainder)
@@ -6822,6 +6838,7 @@ def generate_materialized_view(
             dependency_mismatch=view_sql_or_spec.dependency_mismatch,
             code_search_path=view_sql_or_spec.code_search_path,
             session_pins=view_sql_or_spec.session_pins,
+            strict_dml=view_sql_or_spec.strict_dml,
         )
 
     live = bind_session is not None and (eff_dialect == Dialect.SQLITE) == (

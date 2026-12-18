@@ -366,9 +366,11 @@ class PinnedSessionSettings(unittest.TestCase):
     _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL);"
     _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
 
-    def _plan(self, select: str, pins=_PINS):
+    def _plan(self, select: str, pins=_PINS, strict_dml: bool = True):
         spec = dataclasses.replace(
-            parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL), session_pins=pins
+            parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL),
+            session_pins=pins,
+            strict_dml=strict_dml,
         )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -376,8 +378,8 @@ class PinnedSessionSettings(unittest.TestCase):
                 self._SCHEMA, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
             )
 
-    def _triggers(self, select: str, pins=_PINS) -> dict:
-        return {" ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins).trigger_ddls}
+    def _triggers(self, select: str, pins=_PINS, strict_dml: bool = True) -> dict:
+        return {" ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins, strict_dml).trigger_ddls}
 
     def test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under(self) -> None:
         # a bulk change or a population runs in the caller's session: it takes these, as the triggers do
@@ -401,7 +403,7 @@ class PinnedSessionSettings(unittest.TestCase):
                     # restored after the statements and by the handler of a failing statement
                     self.assertEqual(ddl.count(f"SET SESSION {variable} = __mv_pin_{index};"), 3)
                 self.assertIn("DECLARE EXIT HANDLER FOR 1260", ddl)
-                self.assertIn("re-register the view with a larger one", ddl)
+                self.assertIn("re-register with a larger one", ddl)
                 self.assertLess(ddl.index("IF NOT (__mv_pin_1"), ddl.rindex("IF NOT (__mv_pin_1"), "set, then restored")
 
     def test_a_time_zone_pin_comes_with_the_session_pins(self) -> None:
@@ -418,28 +420,44 @@ class PinnedSessionSettings(unittest.TestCase):
                 self.assertNotIn("1260", ddl)
 
     def test_only_the_settings_a_view_may_read_are_pinned(self) -> None:
-        """A pin doubles a simple trigger, which the server keeps in memory for every table it opens: a view of
-        copies, comparisons, sums, products, counts and extremes has none; a quotient or AVG reads the division
-        scale, GROUP_CONCAT the concatenation length; any other node (a call, a window, a subquery) may read both."""
+        """A pin more than doubles a simple trigger, which the server keeps in memory for every table it opens: a
+        view of copies, comparisons, sums, products, counts, extremes and the plain string and numeric functions
+        has none; a quotient or AVG reads the division scale, GROUP_CONCAT (and JSON_ARRAYAGG) the concatenation
+        length; any other node (a call, a window, a subquery) may read both. Only a view with a concatenation
+        has the handler that turns a cut result into the matview message."""
         division, concat = "div_precision_increment", "group_concat_max_len"
         cases = (
-            ("SELECT * FROM t", ()),
-            ("SELECT g, SUM(v * 2) AS s, COUNT(*) AS n, MIN(v) AS lo, MAX(v + 1) AS hi FROM t WHERE v > 1 AND g IN (1, 2) GROUP BY g", ()),
-            ("SELECT id, CASE WHEN v > 1 THEN -v ELSE COALESCE(g, 0) END AS c FROM t", ()),
-            ("SELECT g, AVG(v) AS a FROM t GROUP BY g", (division,)),
-            ("SELECT g, SUM(v) / COUNT(*) AS a FROM t GROUP BY g", (division,)),
-            ("SELECT g, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g", (concat,)),
-            ("SELECT g, SUM(v DIV 2) AS a FROM t GROUP BY g", (division, concat)),
-            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat)),
-            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (division, concat)),
-            ("SELECT id, ABS(v) AS a FROM t", (division, concat)),
+            ("SELECT * FROM t", (), False),
+            ("SELECT g, SUM(v * 2) AS s, COUNT(*) AS n, MIN(v) AS lo, MAX(v + 1) AS hi FROM t WHERE v > 1 AND g IN (1, 2) GROUP BY g", (), False),
+            ("SELECT id, CASE WHEN v > 1 THEN -v ELSE COALESCE(g, 0) END AS c FROM t", (), False),
+            ("SELECT id, ABS(v) AS a, UPPER(CAST(g AS CHAR)) AS u, LENGTH(CAST(v AS CHAR)) AS n FROM t WHERE CAST(g AS CHAR) LIKE '1%'", (), False),
+            ("SELECT g, AVG(v) AS a FROM t GROUP BY g", (division,), False),
+            ("SELECT g, SUM(v) / COUNT(*) AS a FROM t GROUP BY g", (division,), False),
+            ("SELECT g, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g", (concat,), True),
+            ("SELECT g, JSON_ARRAYAGG(v) AS c FROM t GROUP BY g", (concat,), True),
+            ("SELECT g, SUM(v DIV 2) AS a FROM t GROUP BY g", (division, concat), False),
+            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat), False),
+            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (division, concat), False),
+            ("SELECT id, BIT_COUNT(v) AS a FROM t", (division, concat), False),
         )
-        for select, pinned in cases:
+        for select, pinned, handled in cases:
             for name, ddl in self._triggers(select).items():
                 with self.subTest(select=select, trigger=name):
                     for setting in (division, concat):
                         self.assertEqual(f"DEFAULT @@SESSION.{setting};" in ddl, setting in pinned, setting)
-                    self.assertEqual("DECLARE EXIT HANDLER FOR 1260" in ddl, concat in pinned)
+                    self.assertEqual("DECLARE EXIT HANDLER FOR 1260" in ddl, handled)
+
+    def test_a_cut_concatenation_is_refused_with_the_message_only_under_a_strict_sql_mode(self) -> None:
+        # In a strict INSERT or UPDATE the cut is error 1260; otherwise a warning, which a handler for the code
+        # would also catch: the view stores the cut text, as a read of the view in that mode returns it.
+        select = "SELECT g, GROUP_CONCAT(v ORDER BY v) AS c FROM t GROUP BY g"
+        for name, ddl in self._triggers(select, strict_dml=True).items():
+            with self.subTest(trigger=name, strict=True):
+                self.assertIn("DECLARE EXIT HANDLER FOR 1260", ddl)
+        for name, ddl in self._triggers(select, strict_dml=False).items():
+            with self.subTest(trigger=name, strict=False):
+                self.assertNotIn("1260", ddl)
+                self.assertIn("DEFAULT @@SESSION.group_concat_max_len;", ddl)
 
     def test_a_view_over_a_virtual_generated_column_is_pinned(self) -> None:
         schema = "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, q DECIMAL(10, 4) AS (v / 3) VIRTUAL);"

@@ -1088,7 +1088,7 @@ def test_a_group_concat_cut_at_write_is_refused_with_the_remedy_and_the_remedy_w
         for i in range(10, 22):  # about 1200 characters
             env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 100))", conn=writer)
     env.rollback(conn=writer)
-    assert refused.value.args[0] == 1644 and "re-register the view with a larger one" in str(refused.value), refused.value
+    assert refused.value.args[0] == 1644 and "re-register with a larger one" in str(refused.value), refused.value
     env.check("after the refused insert")
     assert _rows(env, "SELECT @@SESSION.group_concat_max_len", conn=writer) == ((1_000_000,),)
     env.manager.drop_view("v_gc")
@@ -1099,6 +1099,47 @@ def test_a_group_concat_cut_at_write_is_refused_with_the_remedy_and_the_remedy_w
         env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 39))", conn=writer)
     env.commit(conn=writer)
     env.check("after the remedy")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_cut_concatenation_under_a_non_strict_sql_mode_is_maintained_not_refused(make_env, target: Target) -> None:
+    """Registered under ``sql_mode = ''`` the triggers cut the text with a warning (error 1260 only in a strict
+    statement), as a read of the view in that mode does: the writers' statements go through and the stored text is
+    the cut one, equal to the live view. A handler for the code would turn the warning into a refusal."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_GC_TABLE])
+    env.execute("SET SESSION sql_mode = ''")
+    env.execute("SET SESSION group_concat_max_len = 20")
+    env.views = [_GC_VIEW]
+    env.register(_GC_VIEW)
+    writer = env.connect()
+    writer.cursor().execute("SET SESSION sql_mode = ''")
+    for i, text in enumerate(("aaaa", "bbbb", "cccccc", "ccc"), start=1):
+        env.execute(f"INSERT INTO t VALUES ({i}, 1, '{text}')", conn=writer)
+    env.commit(conn=writer)
+    env.check("a group longer than the registered length")
+    env.execute("UPDATE t SET tx = REPEAT('z', 30) WHERE id = 2", conn=writer)
+    env.commit(conn=writer)
+    env.check("an update of a row of the cut group")
+
+
+@pytest.mark.parametrize("target", MYSQL)
+def test_a_cut_json_arrayagg_is_refused_in_its_own_words(make_env, target: Target) -> None:
+    """MariaDB cuts JSON_ARRAYAGG at ``group_concat_max_len`` as well: the refusal names it, not only GROUP_CONCAT."""
+    env: Env = make_env(target, views=[], seed=False, schema_sql=[_GC_TABLE])
+    if env.product != "mariadb":
+        pytest.skip("JSON_ARRAYAGG is not limited by group_concat_max_len on MySQL")
+    env.execute("INSERT INTO t VALUES (1, 1, 'a')")
+    env.commit()
+    env.execute("SET SESSION group_concat_max_len = 60")
+    env.views = [ViewDef("v_json", "SELECT g, JSON_ARRAYAGG(tx) AS k FROM t GROUP BY g")]
+    env.register(env.views[0])
+    env.check("registered")
+    with pytest.raises(Exception) as refused:
+        for i in range(2, 20):
+            env.execute(f"INSERT INTO t VALUES ({i}, 1, REPEAT('x', 10))")
+    env.rollback()
+    assert refused.value.args[0] == 1644 and "JSON_ARRAYAGG" in str(refused.value), refused.value
+    env.check("after the refused insert")
 
 
 @pytest.mark.parametrize("target", MYSQL)
