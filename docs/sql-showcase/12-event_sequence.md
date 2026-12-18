@@ -83,8 +83,8 @@ CREATE TABLE __matview_wp_event_sequence (
 
 ```sql
 CREATE TABLE __matview_store_event_sequence (
-    id BLOB,
-    happened_at BLOB,
+    id INT,
+    happened_at TEXT,
     position BLOB
 );
 ```
@@ -96,7 +96,7 @@ CREATE TABLE __matview_store_event_sequence (
 
 ```sql
 CREATE VIEW event_sequence AS
-SELECT id, happened_at, position
+SELECT id, happened_at, +position AS position
 FROM __matview_store_event_sequence;
 ```
 

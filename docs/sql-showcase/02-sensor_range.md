@@ -81,7 +81,7 @@ CREATE TABLE __matview_wp_sensor_range (
 
 ```sql
 CREATE TABLE __matview_store_sensor_range (
-    sensor BLOB NOT NULL,
+    sensor TEXT NOT NULL,
     readings BIGINT NOT NULL DEFAULT 0,
     valued BIGINT NOT NULL DEFAULT 0,
     lowest BLOB,
@@ -97,7 +97,12 @@ CREATE TABLE __matview_store_sensor_range (
 
 ```sql
 CREATE VIEW sensor_range AS
-SELECT sensor, readings, valued, lowest, highest
+SELECT
+    sensor,
+    +readings AS readings,
+    +valued AS valued,
+    +lowest AS lowest,
+    +highest AS highest
 FROM __matview_store_sensor_range;
 ```
 
@@ -170,11 +175,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_bu</code> BEFORE UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_bu</code> BEFORE UPDATE OF sensor, value, id, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_sensor_range__readings_bu
-BEFORE UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings
+BEFORE UPDATE OF sensor, value, id, rowid, _rowid_, oid ON readings
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_sensor_range (probe_key)
@@ -265,20 +270,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF sensor, value ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_sensor_range__readings_au
-AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings
+AFTER UPDATE OF sensor, value ON readings
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.sensor = NEW.sensor COLLATE BINARY
             AND typeof(OLD.sensor) = typeof(NEW.sensor)
             AND NOT (typeof(OLD.sensor) = 'real' AND OLD.sensor = 0.0)
@@ -534,20 +534,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF sensor, value, id, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_sensor_range__readings_au
-AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings
+AFTER UPDATE OF sensor, value, id, rowid, _rowid_, oid ON readings
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.sensor = NEW.sensor COLLATE BINARY
             AND typeof(OLD.sensor) = typeof(NEW.sensor)
             AND NOT (typeof(OLD.sensor) = 'real' AND OLD.sensor = 0.0)
@@ -556,6 +551,11 @@ WHEN
             OLD.value IS NEW.value COLLATE BINARY
             AND typeof(OLD.value) = typeof(NEW.value)
             AND NOT (typeof(OLD.value) = 'real' AND OLD.value = 0.0)
+        )
+        AND (
+            OLD.id = NEW.id COLLATE BINARY
+            AND typeof(OLD.id) = typeof(NEW.id)
+            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
         )
     )
 BEGIN
