@@ -2875,7 +2875,7 @@ class PlannerMixin(MixinHost):
 
     def _decompose_compound_aggregates_and_having(
         self,
-    ) -> Tuple[List[SelectItem], Dict[str, str], List[SelectItem], Optional[str], bool]:
+    ) -> Tuple[List[SelectItem], Dict[str, str], Optional[str], bool]:
         """
         Decomposes compound aggregate expressions in SELECT (e.g. `COALESCE(SUM(a), 0) - COALESCE(SUM(b), 0) AS net`)
         and aggregate calls in `HAVING` into elementary `SelectItem`s stored in the backing table,
@@ -2884,7 +2884,6 @@ class PlannerMixin(MixinHost):
         v = self.view
         work_items: List[SelectItem] = []
         reader_exprs: Dict[str, str] = {}
-        extra_having_items: List[SelectItem] = []
         elem_counter = 0
 
         # Map canonical aggregate call string -> backing column alias
@@ -2972,7 +2971,6 @@ class PlannerMixin(MixinHost):
                                 return expr_str, False
                             agg_call_to_alias[norm_key] = col_al
                             work_items.append(parsed_el)
-                            extra_having_items.append(parsed_el)
                         if call_start > cursor:
                             out_parts.append(expr_str[cursor:call_start])
                         out_parts.append(self._q(col_al))
@@ -3110,7 +3108,7 @@ class PlannerMixin(MixinHost):
                 all_ok = False
                 rewritten_having = v.having_clause
 
-        return work_items, reader_exprs, extra_having_items, rewritten_having, all_ok
+        return work_items, reader_exprs, rewritten_having, all_ok
 
     def _having_group_key_lookup(self) -> Callable[[sqlglot_exp.Expr], Optional[Tuple[str, str]]]:
         """``lookup(node)``: ``(group expression, store column)`` when ``node`` is a group key of the view that a
