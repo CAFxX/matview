@@ -1298,3 +1298,16 @@ Found while bringing CI up to PostgreSQL 19, MySQL 26.10 and MariaDB 13.1 (nativ
   - MySQL < 8.4 and unparseable server version strings (`connectivity.py` defaults them to 8.0.0) are not measured for the INT-vs-BIGINT group-key rule of `_mysql_group_key_narrow_integer_type` (`matview/dialects/base.py`, gate `_MYSQL_GROUP_KEY_TYPE_FROM`): they silently keep the plain-projection typing. 8.0 is EOL and not in the CI matrix. Measure the rule there, or refuse the shape with a narrow explicit refusal, as `_mysql_widened_minmax_type` does for unmeasured series.
 - [ ] **Check the Server Product of PostgreSQL CI Rows**:
   - `verify_engine_matrix.py` verifies the PostgreSQL major only; a Percona image would pass as upstream PostgreSQL of the same major (the MySQL family checks the product).
+
+
+## Test quality and speed (2026-12-19)
+
+Found by the weekly fault-injection and speed audit (`periodic-reports/test-quality-2026-12-19.md`; offline, no native servers).
+
+- [ ] **P2: the README/GUIDE example runner's `sqlite3` stand-in cannot run a multi-statement trigger**:
+  - Repro: on a host without the `sqlite3` CLI, `pytest test_readme_examples.py::DocBlocks::test_shell_examples` fails at `GUIDE.md:1503` (`sqlite3.OperationalError: incomplete input`): the stand-in in `test_readme_examples.py` splits the script at every `;`, which cuts `CREATE TRIGGER ... BEGIN ...; END`.
+  - Expected: the stand-in executes the script as the CLI would (split with `sqlite3.complete_statement`), so the offline gate is green without the CLI.
+- [ ] **P2: four CI jobs exceed the 15-minute target (master run 50437944746)**:
+  - `SQLite 3 mutation sensitivity (Python 3.15)` 19.2 min, `... (Python 3.11)` 16.8, `SQLite 3 (Python 3.11)` 16.0, `SQLite drivers (APSW, SQLCipher 4, Turso libSQL)` 15.1; all under the 25-minute timeout. The full 524-mutant list takes about 6 minutes locally at `--jobs 4`: find why the CI job is three times slower (runner width, startup, `--jobs`), then shard or widen.
+- [ ] **P2: wall-clock waits in concurrency tests**:
+  - `test_concurrent_backfill.py:3571` (`Timer(2.5)` then `sleep(3)`), `:3587` (`Timer(1.0)` then `sleep(1.2)`) and `test_p0_bulk_changes_isolation.py:294-310` (`sleep(0.02)` to let a reader run) assert after a fixed delay. Replace each with a wait on the condition (an event set by the writer commit, or a poll of the catalog row with a deadline).
