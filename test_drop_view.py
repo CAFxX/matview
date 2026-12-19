@@ -204,7 +204,7 @@ class _DropContract:
         self.assertEqual(rc, 1, err)
         self.assertIn("not a registered materialized view", err)
         mgr = MaterializedViewManager(self.conn, dialect=self.dialect)
-        for name in ("uv", "nope", "V_DIST", self._qualified("v_dist")):
+        for name in ("uv", "nope", self._case_variant("v_dist"), self._qualified("v_dist")):
             self.assertFalse(mgr.drop_view(name), name)
             self.assertIsNone(mgr.planned_drop(name), name)
         self.assertEqual(sorted(self.rows("SELECT * FROM uv")), sorted(self.rows("SELECT id, amt FROM o WHERE amt > 0")))
@@ -334,6 +334,14 @@ class _DropContract:
     def _quote(self, name: str) -> str:
         return '"' + name.replace('"', '""') + '"'
 
+    def _case_variant(self, name: str) -> str:
+        """The name a user would type for a view that differs from ``name`` only in case (never registered)."""
+        return name.upper()
+
+    def _user_name(self, name: str) -> str:
+        """How a user names the view registered under exactly ``name``."""
+        return name
+
     def _read_name(self, name: str) -> str:
         return name
 
@@ -359,7 +367,7 @@ class _DropContract:
         remaining = list(names)
         for i, victim in enumerate(names[:3]):
             before = self.snapshot()
-            self.assertTrue(mgr.drop_view(victim), victim)
+            self.assertTrue(mgr.drop_view(self._user_name(victim)), victim)
             remaining.remove(victim)
             self.assertNotIn(victim, mgr.get_catalog())
             self.assertLess(self.snapshot()[0], before[0], f"dropping {victim!r} removed nothing")
@@ -413,6 +421,53 @@ class _DropContract:
 class _TTY(io.StringIO):
     def isatty(self) -> bool:
         return True
+
+
+class _PostgresNames:
+    """PostgreSQL reads a name a user types: an unquoted one folds to lower case, a quoted one is exact (the
+    other engines keep the spelling as typed, so the defaults of ``_DropContract`` apply to them)."""
+
+    def _case_variant(self, name: str) -> str:
+        return self._quote(name.upper())  # an unquoted V_DIST is v_dist
+
+    def _user_name(self, name: str) -> str:
+        return self._quote(name)  # an unquoted name folds to lower case
+
+    @staticmethod
+    def _planned_entry(mgr: MaterializedViewManager, name: str) -> Optional[str]:
+        plan = mgr.planned_drop(name)
+        return None if plan is None else next(o.name for o in plan if o.kind == "catalog entry")
+
+    def test_unquoted_names_fold_and_quoted_names_are_exact(self) -> None:
+        select = "SELECT cid, SUM(amt) AS s FROM o GROUP BY cid"
+        mgr = MaterializedViewManager(self.conn, dialect=self.dialect, accept_limitations=self.accepted)
+        mgr.register_view(f"CREATE VIEW MixedView AS {select}")  # PostgreSQL folds it to mixedview
+        mgr.register_view(f'CREATE VIEW "MixedView" AS {select}')  # a different view
+        mgr.register_view(f'CREATE VIEW "ONLY" AS {select}')
+        self.assertEqual({"mixedview", "MixedView", "ONLY"} <= set(mgr.get_catalog()), True)
+        # The CLI resolves like the API.
+        rc, out, err = self.cli("--view", "MIXEDVIEW", "--dry-run")
+        self.assertEqual((rc, "'mixedview'" in out), (0, True), err)
+        rc, out, err = self.cli("--view", '"MixedView"', "--dry-run")
+        self.assertEqual((rc, "'MixedView'" in out), (0, True), err)
+        # The confirmed CLI drop removes exactly the view it previewed, whatever its spelling.
+        rc, out, err = self.cli("--view", '"MixedView"', "--yes")
+        self.assertEqual((rc, "Dropped materialized view 'MixedView'." in out), (0, True), err)
+        self.assertEqual({"mixedview", "ONLY"} <= set(mgr.get_catalog()) and "MixedView" not in mgr.get_catalog(), True)
+        mgr.register_view(f'CREATE VIEW "MixedView" AS {select}')
+        self.assertEqual(self._planned_entry(mgr, "MixedView"), "mixedview")
+        self.assertEqual(self._planned_entry(mgr, '"MixedView"'), "MixedView")
+        self.assertIsNone(mgr.planned_drop('"mixedVIEW"'))
+        self.assertEqual(self._planned_entry(mgr, "ONLY"), "ONLY")  # the catalog spelling, folded name absent
+        self.assertIsNone(mgr.planned_drop('"ONLY2"'))
+        # Quoted drops exactly its twin; the unquoted name drops the other one.
+        self.assertTrue(mgr.drop_view('"MixedView"'))
+        self.assertEqual({"mixedview", "ONLY"} <= set(mgr.get_catalog()) and "MixedView" not in mgr.get_catalog(), True)
+        mgr.repair_view("MixedView")
+        self.assertTrue(mgr.drop_view("MixedView"))
+        self.assertNotIn("mixedview", mgr.get_catalog())
+        self.assertTrue(mgr.drop_view("ONLY"))
+        self.assertFalse(mgr.drop_view("MixedView"))
 
 
 class _RaceContract:
@@ -603,7 +658,7 @@ class SQLiteDropTest(_DropContract, unittest.TestCase):
         self.assertFalse(os.path.exists(missing))
 
 
-class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
+class PostgresDropTest(_PostgresNames, _RaceContract, _DropContract, unittest.TestCase):
     dialect = Dialect.POSTGRES
 
     def _create_scratch(self) -> None:
@@ -652,11 +707,8 @@ class PostgresDropTest(_RaceContract, _DropContract, unittest.TestCase):
         )
 
     def _special_names(self) -> List[str]:
-        # "SalesSummary" is a simple identifier: the generated objects are unquoted, so PostgreSQL folds them.
+        # Quoted names keep their case ("SalesSummary" is not salessummary), so every one is a distinct view.
         return ["sales summary", "Sales Summary", "sales_summary", "SalesSummary", "sales-summary", 'sales"summary']
-
-    def _read_name(self, name: str) -> str:
-        return name.lower() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else name
 
     def _session_id(self, conn: Any) -> int:
         with conn.cursor() as cur:

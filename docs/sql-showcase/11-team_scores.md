@@ -178,11 +178,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_bu</code> BEFORE UPDATE ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_bu</code> BEFORE UPDATE OF id, team, score, rowid, _rowid_, oid ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_team_scores__scores_bu
-BEFORE UPDATE ON scores
+BEFORE UPDATE OF id, team, score, rowid, _rowid_, oid ON scores
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_team_scores (probe_key)
@@ -247,11 +247,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_au</code> AFTER UPDATE OF id, team, score ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_team_scores__scores_au</code> AFTER UPDATE OF id, team, score, rowid, _rowid_, oid ON scores FOR EACH ROW (maintains <code>team_scores</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_team_scores__scores_au
-AFTER UPDATE OF id, team, score ON scores
+AFTER UPDATE OF id, team, score, rowid, _rowid_, oid ON scores
 FOR EACH ROW
 WHEN
     NOT (
@@ -308,7 +308,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
+            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
         )
     WHERE
         NEW.probe_key = 0
@@ -1654,10 +1654,9 @@ CREATE INDEX __matview_idx_team_scores__grp ON __matview_store_team_scores (team
 <summary>reader view: CREATE VIEW <code>team_scores</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW team_scores AS
+CREATE VIEW team_scores AS
 SELECT id, team, score, position, running_total
-FROM __matview_store_team_scores
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_team_scores) AS __matview_store_team_scores;
 ```
 
 </details>

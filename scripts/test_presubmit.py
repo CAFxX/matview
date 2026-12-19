@@ -287,10 +287,12 @@ class DriftTests(unittest.TestCase):
                                capture_output=True)
             return p.returncode
 
+        # Only `success` satisfies a required job: a skipped or cancelled one must fail too.
         for docs_only, req in ((False, full_req), (True, docs_req)):
             for n in needs:
-                rc = agg(docs_only, {n: "failure"})
-                self.assertEqual(rc != 0, n in req, f"docs_only={docs_only} job={n}")
+                for result in ("failure", "skipped", "cancelled"):
+                    rc = agg(docs_only, {n: result})
+                    self.assertEqual(rc != 0, n in req, f"docs_only={docs_only} job={n} result={result}")
 
     def test_unsupported_constructs_fail_loudly(self) -> None:
         def mutated(fn) -> Dict[str, Any]:
@@ -383,6 +385,29 @@ class DriftTests(unittest.TestCase):
         wf["jobs"]["postgres"]["if"] = "always()"
         with self.assertRaises(ps.PlanError):
             ps.extract_required_jobs(wf)
+
+    def test_every_gate_job_is_both_needed_and_required(self) -> None:
+        """Dropping a job from `required_jobs` (it stays in `needs`), from `needs`, or
+        adding a job to neither must be refused: each would let CI success pass red."""
+        def mutate(fn: Any) -> Dict[str, Any]:
+            wf = yaml.safe_load(CI_YML.read_text())
+            fn(wf)
+            return wf
+
+        def drop_from_lists(wf: Dict[str, Any]) -> None:
+            step = wf["jobs"]["ci-success"]["steps"][0]
+            self.assertEqual(step["run"].count('"mysql", '), 1)
+            step["run"] = step["run"].replace('"mysql", ', "")
+
+        cases = {
+            "needed but not required": drop_from_lists,
+            "required but not needed": lambda wf: wf["jobs"]["ci-success"]["needs"].remove("mysql"),
+            "job outside needs": lambda wf: wf["jobs"].__setitem__(
+                "extra", {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}),
+        }
+        for label, fn in cases.items():
+            with self.subTest(label), self.assertRaises(ps.PlanError):
+                ps.extract_required_jobs(mutate(fn))
 
     def test_job_without_if_must_be_required_on_both_paths(self) -> None:
         """An unconditional job runs on docs-only PRs and verified trees too: it is
@@ -1009,7 +1034,7 @@ class FastTierTests(TmpCase):
         run = (
             "python3 scripts/ci_parallel.py --jobs 4 \\\n"
             '  --task "python3 test_matview_sync.py --suites 12 --seed-shard 0/2" \\\n'
-            '  --task "python3 mutation_testing.py --shard 0/2" \\\n'
+            '  --task "python3 mutation_testing.py --jobs 4" \\\n'
             '  --task "pytest -v -rxXs test_native_bulk_statements.py" \\\n'
             '  --serial "python3 test_concurrent_backfill.py"\n'
         )
@@ -1020,14 +1045,14 @@ class FastTierTests(TmpCase):
         self.assertEqual(ps.step_test_files(plain), ["test_cli_diff.py"])
         self.assertEqual(ps.step_test_files(ps.Step(5, "none", "run", "success", run="pyright")), [])
         # Narrowing keeps the runner's own options, drops unaffected tasks, and
-        # keeps tasks that are not test modules (here the mutation shard).
+        # keeps tasks that are not test modules (here the mutation run).
         narrowed = ps.filter_ci_parallel(
             run, lambda cmd: (m := ps._TEST_FILE_RE.search(cmd)) is None or m.group(1) == "test_concurrent_backfill.py")
         assert narrowed is not None
         words = shlex.split(narrowed)
         self.assertEqual(words[:4], ["python3", "scripts/ci_parallel.py", "--jobs", "4"])
         self.assertEqual([w for w in words if w.startswith(("python3 ", "pytest "))],
-                         ["python3 mutation_testing.py --shard 0/2", "python3 test_concurrent_backfill.py"])
+                         ["python3 mutation_testing.py --jobs 4", "python3 test_concurrent_backfill.py"])
         self.assertIn("--serial", words)
         self.assertIsNone(ps.filter_ci_parallel(run, lambda cmd: False))
         self.assertIsNone(ps.parse_ci_parallel("python3 test_cli_diff.py"))
@@ -1047,7 +1072,7 @@ class FastTierTests(TmpCase):
         run_fake(repo, runner, self.tmp, tier="fast")
         pools = [s for s, _ in runner.scripts() if "scripts/ci_parallel.py" in s]
         self.assertTrue(pools, "the sqlite job's parallel pool was not run in the fast tier")
-        self.assertEqual(sum("mutation_testing.py --shard 0/" in s for s in pools), 1,
+        self.assertEqual(sum("mutation_testing.py --jobs " in s for s in pools), 1,
                          "the fast tier runs the mutation job's pool once")
         for script in pools:
             tasks = set(re.findall(r"(test_\w+\.py)", script))

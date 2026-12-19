@@ -470,7 +470,14 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   executing anything) DDL that touches a source table of a registered view;
   there, `drop_view()` each named view, apply the DDL, and register again. Any
   change to a referenced table currently counts, even to a column the view
-  does not use.
+  does not use. After the DDL has run (and is committed), a registered view
+  that is still drifted, one the DDL did not touch included, is repaired when
+  its definition is unchanged (every one is attempted); `DriftAfterDdlError`
+  then says the DDL was applied (do not run it again) and names each view that
+  stays drifted with its remedy: a failed repair (`repair_view()` after the
+  cause is fixed), a view with an unfinished backfill (left as registered:
+  `repair_view()`), and on MySQL/MariaDB a complete view (`drop_view()` then
+  `register_view()`).
 - `check_schema_drift()` (`--check-drift`) compares each registered view with
   the live schema: `ok`, `drifted`, `invalid`, `backfill_incomplete`, or
   `triggers_missing`, `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE
@@ -483,7 +490,11 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   preceded or on a detached partition, or `partitions_changed` when a
   PostgreSQL source table's partition tree changed out of band (e.g. `DROP` of
   a partition, `DETACH` followed by `DROP`, or partition rename/bound change;
-  `repair_view()` rebuilds them).
+  `repair_view()` rebuilds them). SQLite reports `unique_index_added` when a
+  unique index was added to a source table after registration: the view is
+  drifted and its UPDATE writer guard does not cover the new unique columns
+  until `repair_view()` (or `apply_schema_ddl()`, which creates the index and
+  repairs in one step).
   MySQL/MariaDB also report `triggers_out_of_order` for a multi-source view
   when a user trigger on one source, placed before the maintenance trigger
   with `PRECEDES`, writes another source. There `repair_view()` only

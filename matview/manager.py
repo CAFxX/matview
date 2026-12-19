@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 import warnings
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -29,9 +29,10 @@ from .native_functions import (
     classify as classify_native_functions,
     enforce_pg_function_volatility,
     overridden_modelled_functions,
-    with_sqlite_nondeterministic_calls,
     set_returning_functions,
     unclassified_calls,
+    with_sqlite_builtin_functions,
+    with_sqlite_function_classes,
 )
 from .bound_sql import BoundSQL, Slot, bound_sql
 from .connectivity import (
@@ -48,7 +49,7 @@ from .name_binding import mysql_creates_temporary_table, pg_pinned_search_path
 from .engines import (
     DEFAULT_OBJECT_PREFIX,
     normalize_object_prefix,
-    pg_ascii_fold,
+    ascii_fold,
     Dialect,
     EngineSubdialect,
     EngineVersion,
@@ -60,6 +61,8 @@ from .engines import (
     with_probed_sqlite_statistics,
 )
 from .logical_ir import (
+    MYSQL_PINNED_SESSION_SETTINGS,
+    union_session_pins,
     ColumnDef,
     MaterializedViewPlan,
     TableSchema,
@@ -466,6 +469,15 @@ class UnsafeReplacementError(RuntimeError):
     """
 
 
+class DriftAfterDdlError(RuntimeError):
+    """``apply_schema_ddl()`` applied (and committed) the DDL, but registered views are still drifted.
+
+    Unlike ``UnsafeReplacementError`` raised before the DDL runs, nothing here is undone: retrying the
+    DDL fails (the objects exist). The message names every view that is still drifted, why it was not
+    repaired, and the statement that does repair it.
+    """
+
+
 class BulkChangesConnectionError(RuntimeError):
     """``bulk_changes()`` could not restore its connection's state.
 
@@ -810,21 +822,40 @@ class MaterializedViewManager:
                         layer.autocommit = True
 
     @contextmanager
-    def _maintenance_time_zone(self, plan: MaterializedViewPlan) -> Iterator[None]:
-        """Fill the backing table of a ``utc_maintenance`` view in UTC, as its triggers maintain it, then restore
-        the session's zone."""
-        if not plan.utc_maintenance:
+    def _maintenance_session(self, plan: MaterializedViewPlan) -> Iterator[None]:
+        """Fill the backing table as its triggers maintain it: in UTC for a ``utc_maintenance`` view, and under
+        the session settings the view was registered with (``plan.session_pins``: a quotient or a GROUP_CONCAT
+        follows the session that evaluates it), then give the session's own back."""
+        settings: List[Tuple[str, Any]] = [("time_zone", "+00:00")] if plan.utc_maintenance else []
+        settings += list(plan.session_pins)
+        if not settings:
             yield
             return
         with self._cursor() as cur:
-            cur.execute("SELECT @@SESSION.time_zone")
-            zone = cur.fetchone()[0]
-            cur.execute("SET SESSION time_zone = '+00:00'")
+            previous = []
+            for name, _ in settings:
+                cur.execute(f"SELECT @@SESSION.{name}")
+                previous.append((name, cur.fetchone()[0]))
+            for name, value in settings:
+                cur.execute(f"SET SESSION {name} = %s", (value,))
         try:
             yield
+        except Exception as exc:
+            if not self._is_group_concat_cut_error(exc):
+                raise
+            raise UnsupportedMaterializedViewError(
+                f"View {plan.view_name!r}: a GROUP_CONCAT (or JSON_ARRAYAGG) result is longer than the "
+                f"group_concat_max_len the view "
+                f"was registered under, which the engine reports as error 1260 to the statements that fill or "
+                f"maintain the view (a plain SELECT would return the cut text, which a stored result cannot "
+                f"reproduce). Remedy: raise it in the registering session "
+                f"(SET SESSION group_concat_max_len = <the longest result>) and register the view again: that "
+                f"value is pinned in the maintenance triggers."
+            ) from exc
         finally:
             with self._cursor() as cur:
-                cur.execute("SET SESSION time_zone = %s", (zone,))
+                for name, value in reversed(previous):
+                    cur.execute(f"SET SESSION {name} = %s", (value,))
 
     def _pg_pin_search_path(self) -> Optional[str]:
         """PostgreSQL: run a lifecycle operation, and record in every function it
@@ -1105,7 +1136,8 @@ class MaterializedViewManager:
                         backfill_active INTEGER NOT NULL DEFAULT 0,
                         backfill_owner VARCHAR(64) DEFAULT NULL,
                         accepted_limitations_json TEXT DEFAULT NULL,
-                        partitions_json TEXT DEFAULT NULL
+                        partitions_json TEXT DEFAULT NULL,
+                        session_pins_json TEXT DEFAULT NULL
                     ){" ENGINE=InnoDB" if self.dialect == Dialect.MYSQL else ""};
                     """
                 )
@@ -1129,6 +1161,7 @@ class MaterializedViewManager:
         "view_name", "view_sql", "strategy", "signature_hash", "backing_table", "aux_tables_json",
         "trigger_names_json", "function_names_json", "trigger_ddls_json", "backfill_cursor_pk",
         "backfill_max_pk", "backfill_active", "backfill_owner", "accepted_limitations_json", "partitions_json",
+        "session_pins_json",
     )
 
     def _commit(self) -> None:
@@ -1199,6 +1232,28 @@ class MaterializedViewManager:
                 pass
             self._owned_sa_engine = None
 
+    def view_reference(self, catalog_name: str) -> str:
+        """The user-facing name that resolves to exactly the view registered as
+        ``catalog_name`` (PostgreSQL: quoted, because an unquoted name folds)."""
+        if self.dialect != Dialect.POSTGRES:
+            return catalog_name
+        return '"' + catalog_name.replace('"', '""') + '"'
+
+    def _resolve_user_view_name(self, name: str, catalog: Dict[str, Dict[str, Any]]) -> str:
+        """Catalog name of a view the USER names (drop, repair, diagnostics, CLI).
+
+        PostgreSQL reads a name the way the server does: ``"MixedView"`` (quoted)
+        is exactly that spelling, while an unquoted ``MixedView`` is
+        ``mixedview``. An unquoted name no view is registered under by its folded
+        spelling still matches a view registered with exactly that spelling (the
+        catalog spelling a listing shows). Other engines: exact."""
+        if self.dialect != Dialect.POSTGRES:
+            return self._resolve_catalog_name(name, catalog)
+        if len(name) >= 2 and name[0] == name[-1] == '"':
+            return self._resolve_catalog_name(name[1:-1].replace('""', '"'), catalog)
+        folded = self._resolve_catalog_name(ascii_fold(name), catalog)
+        return folded if folded in catalog else self._resolve_catalog_name(name, catalog)
+
     def _resolve_catalog_name(self, name: str, catalog: Dict[str, Dict[str, Any]]) -> str:
         if name in catalog:
             return name
@@ -1264,12 +1319,20 @@ class MaterializedViewManager:
         automatically refreshes any registered materialized views whose underlying
         base table schema changed.
 
-        On MySQL/MariaDB the affected views cannot be replaced atomically (see
-        UnsafeReplacementError), so with ``auto_sync_views=True`` the DDL is
-        refused before any statement runs when it touches a base table of a
-        registered, complete view; the error names the views. Supported
-        recipe: ``drop_view()`` each named view, apply the DDL, then
-        ``register_view()`` them again.
+        Refused before anything runs (``UnsafeReplacementError``, nothing executed): on
+        MySQL/MariaDB, with ``auto_sync_views=True``, DDL that touches a base table of a
+        registered, complete view (such a view cannot be replaced atomically; the error
+        names the views). Supported recipe: ``drop_view()`` each named view, apply the
+        DDL, then ``register_view()`` them again.
+
+        Reported after the DDL ran (``DriftAfterDdlError``; the DDL is committed and is
+        not undone, so do not run it again): registered views that are still drifted
+        once the DDL is applied, including views the DDL did not touch. Every drifted
+        view whose definition is unchanged is repaired (``repair_view()``) and every one
+        is attempted, so a failing repair does not stop the others. The error names each
+        view that stays drifted and the statement that repairs it: a failed repair, a
+        view with an unfinished backfill (left as registered) and, on MySQL/MariaDB, a
+        complete view (``drop_view()`` then ``register_view()``).
         """
         statements = [
             stmt
@@ -1287,26 +1350,157 @@ class MaterializedViewManager:
                     f"drop_view() each of these views, apply the DDL, then register_view() them "
                     f"again (readers see them disappear and fill)."
                 )
+        # What the script does to the tables the registered views read is asked of the catalog, in
+        # the script's own transaction (see _table_fingerprints); a view over a table the script
+        # rewrote, replaced a column of, or otherwise changed is marked there, so that the mark
+        # survives a failed or interrupted repair and sync_views rebuilds the view.
+        tables_by_view = self._tables_by_view() if self.dialect == Dialect.POSTGRES else {}
+        watched = sorted({spec for specs in tables_by_view.values() for spec in specs})
         with self._cursor() as cur:
+            before = self._table_fingerprints(cur, watched)
+            first_transaction = self._transaction_id(cur) if watched else None
             caller_path = self._pg_caller_search_path
-            if caller_path is not None:
-                # The caller's DDL resolves and creates objects under the
-                # caller's own search_path (a schema it creates first included);
-                # only generated code runs with the pinned one.
-                self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", true)"), (caller_path,))
-            for stmt in statements:
-                cur.execute(stmt)
-            if caller_path is not None:
-                # Whatever the script set (SET search_path, set_config, RESET),
-                # views are synchronized under the pinned path again.
-                self._execute_param(
-                    cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
-                )
-            self._commit()
+            try:
+                if caller_path is not None:
+                    # The caller's DDL resolves and creates objects under the
+                    # caller's own search_path (a schema it creates first included);
+                    # only generated code runs with the pinned one.
+                    self._execute_param(cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", true)"), (caller_path,))
+                for stmt in statements:
+                    cur.execute(stmt)
+                if caller_path is not None:
+                    # Whatever the script set (SET search_path, set_config, RESET),
+                    # views are synchronized under the pinned path again.
+                    self._execute_param(
+                        cur, bound_sql("SELECT pg_catalog.set_config('search_path', ", Slot.NEXT, ", false)"), (self._pg_pinned_search_path,)
+                    )
+                if watched and self._transaction_id(cur) != first_transaction:
+                    # The script ended our transaction (COMMIT, ROLLBACK, COMMIT AND CHAIN, ..) and may have
+                    # left another one open: what it left is its own work, committed like the rest.
+                    self._commit()
+            except Exception:
+                # What a script committed before it failed stays committed: the views over it are marked
+                # (in a new transaction) before the error is raised. Nothing changed if it committed nothing.
+                if watched:
+                    self._rollback()
+                    self._mark_views_over_changed_relations(cur, tables_by_view, watched, before)
+                raise
+            self._mark_views_over_changed_relations(cur, tables_by_view, watched, before)
         if auto_sync_views:
-            catalog = self.get_catalog()
-            if catalog:
-                self.sync_views([entry["view_sql"] for entry in catalog.values()])
+            self._synchronize_views_after_ddl()
+
+    def _mark_views_over_changed_relations(
+        self, cur: Any, tables_by_view: Mapping[str, Sequence[str]], watched: Sequence[str], before: Mapping[str, Optional[str]]
+    ) -> None:
+        """Mark the views reading a relation that no longer looks as it did in ``before`` (a script ran in
+        between) with the sentinel signature, and commit."""
+        marked = _views_over_changed_relations(tables_by_view, before, self._table_fingerprints(cur, watched))
+        if marked:
+            self._lock_catalog_for_change()
+            for view_name in marked:
+                self._execute_param(
+                    cur,
+                    bound_sql(f"UPDATE {self.catalog_table} SET signature_hash = ", Slot.NEXT, " WHERE view_name = ", Slot.NEXT),
+                    (_REWRITTEN_IN_PLACE_SIGNATURE, view_name),
+                )
+        self._commit()
+
+    def _tables_by_view(self) -> Dict[str, List[str]]:
+        """PostgreSQL: for every registered view, the source tables recorded when it was installed (the
+        keys of its partition snapshot: quoted, qualified names; their partitions are found by the
+        fingerprint). A view without a usable snapshot reads none: the drift check reports it."""
+        return {
+            name: sorted(entry["partitions"])
+            for name, entry in self.get_catalog().items()
+            if entry.get("partitions")
+        }
+
+    def _table_fingerprints(self, cur: Any, specs: Sequence[str]) -> Dict[str, Optional[str]]:
+        """A digest per relation (a quoted, qualified name) of what the catalog says about it and its
+        partitions and inheritance children: oid, name, kind, ``relfilenode`` (new after any rewrite of
+        the table: ``ALTER COLUMN .. TYPE .. USING`` of the same type, VACUUM FULL, CLUSTER, TRUNCATE,
+        whatever statement, function or DO block did it) and every column slot, dropped ones included
+        (a dropped and re-added column is a new slot; types, nullability and the rest are in the
+        signature). None when no such relation exists. One query for all relations. Taken before and
+        after a script: the difference is what the script did."""
+        if not specs:
+            return {}
+        self._execute_param(cur, bound_sql(_TABLE_FINGERPRINTS_SQL_HEAD, Slot.NEXT, _TABLE_FINGERPRINTS_SQL_TAIL), (list(specs),))
+        found = {str(spec): str(digest) for spec, digest in cur.fetchall()}
+        return {spec: found.get(spec) for spec in specs}
+
+    def _transaction_id(self, cur: Any) -> int:
+        """The id of the current top-level transaction (assigned if it had none)."""
+        cur.execute("SELECT pg_catalog.txid_current()")
+        return int(cur.fetchone()[0])
+
+    def _synchronize_views_after_ddl(self) -> None:
+        """Bring every registered view up to the schema the (already committed) DDL left, then repair what
+        the DDL broke without changing a definition, or say precisely what remains.
+
+        ``sync_views`` leaves a view whose definition is unchanged but whose maintenance is broken (a table
+        dropped and recreated or swapped by renames: its triggers are gone or on the old table) reported;
+        each such view is repaired on its own, every one is attempted, and the ones that stay drifted are
+        reported together in one ``DriftAfterDdlError``. Not repaired, and reported: a view with an
+        unfinished backfill (it is left as the caller registered it, e.g. with ``populate=False``) and, on
+        MySQL/MariaDB, a complete view (its replacement cannot be atomic: ``UnsafeReplacementError``).
+        """
+        catalog = self.get_catalog()
+        if not catalog:
+            return
+        try:
+            status = self.sync_views([entry["view_sql"] for entry in catalog.values()])
+        except UnsafeReplacementError as exc:
+            # MySQL/MariaDB: a view the DDL did not touch is drifted by an earlier out-of-band change.
+            raise DriftAfterDdlError(
+                f"The schema DDL was applied and committed, but a registered view could not be brought up to "
+                f"date: {exc} Do not run the DDL again."
+            ) from exc
+        # Close what sync_views left open: a failed repair is rolled back alone.
+        self._commit()
+        remaining: Dict[str, str] = {}
+        first_failure: Optional[Exception] = None
+        for view_name, view_status in status.items():
+            if view_status in self._SYNC_OUTCOMES:
+                continue
+            refusal = self._ddl_repair_refusal(catalog[view_name])
+            if refusal is not None:
+                remaining[view_name] = f"{view_status}; {refusal}"
+                continue
+            try:
+                self._lock_catalog_for_change()
+                self.repair_view(view_name)
+                self._commit()
+            except Exception as exc:  # every other view is still repaired; all are reported below
+                self._rollback()
+                first_failure = first_failure or exc
+                remaining[view_name] = (
+                    f"{view_status}; its repair failed ({type(exc).__name__}: {exc}); fix the cause, then "
+                    f"call repair_view({view_name!r})"
+                )
+        if remaining:
+            raise DriftAfterDdlError(
+                f"The schema DDL was applied and committed (do not run it again), but "
+                f"{len(remaining)} registered view(s) are still drifted, so writes to their source tables "
+                f"are not maintained exactly: "
+                + "; ".join(f"{name!r}: {why}" for name, why in remaining.items())
+                + "."
+            ) from first_failure
+
+    def _ddl_repair_refusal(self, entry: Dict[str, Any]) -> Optional[str]:
+        """Why ``apply_schema_ddl`` does not repair the drifted view ``entry`` (and what does), or None."""
+        name = entry["view_name"]
+        if self._is_backfill_incomplete(entry):
+            return (
+                f"its backfill is unfinished and is left as registered; run repair_view({name!r}) to "
+                f"populate and rebuild it"
+            )
+        if self.dialect == Dialect.MYSQL:
+            return (
+                f"MySQL/MariaDB cannot rebuild a complete view in place (UnsafeReplacementError); run "
+                f"drop_view({name!r}) and then register_view() with its definition"
+            )
+        return None
 
     def _views_affected_by_ddl(self, statements: Sequence[str]) -> List[str]:
         """Registered complete views a DDL script could force to be replaced.
@@ -1402,7 +1596,7 @@ class MaterializedViewManager:
                 f"SELECT view_name, view_sql, strategy, signature_hash, backing_table, "
                 f"aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json, "
                 f"backfill_cursor_pk, backfill_max_pk, backfill_active, "
-                f"accepted_limitations_json, partitions_json "
+                f"accepted_limitations_json, partitions_json, session_pins_json "
                 f"FROM {self.catalog_table}{lock_clause}",
             )
             if rows is None:
@@ -1484,6 +1678,7 @@ class MaterializedViewManager:
             out[row[0]]["accepted_limitations"] = codes
             out[row[0]]["accepted_definition"] = rec.get("definition") if isinstance(rec, dict) else None
             out[row[0]]["accepted_limitations_mismatch"] = mismatch
+            out[row[0]]["session_pins"], out[row[0]]["strict_dml"] = _parse_session_pins(row[14])
             out[row[0]]["partitions"] = partitions_by_view.get(row[0])
             out[row[0]]["partitions_malformed"] = partitions_malformed_by_view.get(row[0], False)
         return out
@@ -1508,6 +1703,12 @@ class MaterializedViewManager:
         for schema, name, kind in plan.view_spec.engine_tables:
             if kind != "partition":
                 h.update(f"dep:{schema}.{name}:{kind}".encode("utf-8"))
+        if self.dialect == Dialect.POSTGRES:
+            # Catalog state a view's result depends on that changes without a
+            # trigger firing: enum labels, called functions, stored generation expressions.
+            tables = [(s, n) for s, n, kind in plan.view_spec.engine_tables if kind != "partition"]
+            for line in binding.result_evidence(self.conn, "postgres", tables, plan.view_spec.engine_functions):
+                h.update(f"ev:{line}".encode("utf-8"))
         h.update(f"prefix:{plan.object_prefix}".encode("utf-8"))
         for idx_ddl in plan.index_ddls:
             h.update(f"idx:{idx_ddl}".encode("utf-8"))
@@ -1518,8 +1719,14 @@ class MaterializedViewManager:
                 for c_name, c_def in sorted(ts.columns.items()):
                     vgen_sig = f":vgen:{c_def.generation_expr or ''}" if c_def.generated_virtual else ""
                     nd_sig = ":nondet:1" if c_def.nondeterministic_collation else ""
+                    # A declared collation is part of what the maintenance triggers compare with (a column
+                    # converted to another collation raises 1267 in them); some introspection paths carry it
+                    # only here, not inside ``data_type``.
+                    coll_sig = f":coll:{c_def.collation}" if c_def.collation else ""
+                    # ``SELECT *`` gains or loses a column when one is made visible or invisible.
+                    coll_sig += ":invisible" if c_def.invisible else ""
                     h.update(
-                        f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}{nd_sig}".encode("utf-8")
+                        f"{ts.name}.{c_name}:{c_def.data_type}:{c_def.not_null}:{c_def.primary_key}{vgen_sig}{nd_sig}{coll_sig}".encode("utf-8")
                     )
                 if ts.fk_cascade_actions:
                     h.update(
@@ -1544,6 +1751,16 @@ class MaterializedViewManager:
                     )
                     if uq_sigs:
                         h.update(f"{ts.name}:mariadb_uqs:{';'.join(uq_sigs)}".encode("utf-8"))
+                if self.dialect == Dialect.SQLITE:
+                    # The SQLite writer-probe guard fires only for the columns
+                    # that can make UPDATE OR REPLACE delete another row
+                    # (`_sqlite_unique_key_columns`): a new or dropped unique
+                    # index changes which columns those are.
+                    uq_sigs = sorted(
+                        f"{','.join(idx.columns)}/{idx.where_clause or ''}" for idx in ts.indexes if idx.unique
+                    )
+                    if uq_sigs:
+                        h.update(f"{ts.name}:sqlite_uqs:{';'.join(uq_sigs)}".encode("utf-8"))
                 if ts.without_rowid:
                     h.update(f"{ts.name}:without_rowid".encode("utf-8"))
                 if ts.strict:
@@ -1621,7 +1838,7 @@ class MaterializedViewManager:
         read and UnsafeDropError when ``drop_view()`` would refuse.
         """
         catalog = self._read_catalog(required=True)
-        resolved_name = self._resolve_catalog_name(view_name, catalog)
+        resolved_name = self._resolve_user_view_name(view_name, catalog)
         entry = catalog.get(resolved_name)
         if entry is None:
             return None
@@ -1671,7 +1888,7 @@ class MaterializedViewManager:
             locked = self._acquire_drop_lock(cur)
             try:
                 catalog = self._read_catalog(required=True)
-                resolved_name = self._resolve_catalog_name(view_name, catalog)
+                resolved_name = self._resolve_user_view_name(view_name, catalog)
                 entry = catalog.get(resolved_name)
                 if entry is None:
                     return False
@@ -2023,7 +2240,7 @@ class MaterializedViewManager:
                     (plan.view_name,),
                 )
 
-            with self._maintenance_time_zone(plan):
+            with self._maintenance_session(plan):
                 return self._backfill_incrementally_with_cursor(
                     plan, batch_size, on_progress, snapshot_isolation, cur
                 )
@@ -2162,6 +2379,16 @@ class MaterializedViewManager:
         if code is None and getattr(exc, "args", None):
             code = exc.args[0]
         return code == 1020
+
+    def _is_group_concat_cut_error(self, exc: BaseException) -> bool:
+        """MySQL/MariaDB 1260: a GROUP_CONCAT result longer than ``group_concat_max_len`` stops a DML statement
+        in strict mode, where the live view's plain SELECT returns the cut text."""
+        if self.dialect != Dialect.MYSQL:
+            return False
+        code = getattr(exc, "errno", None)
+        if code is None and getattr(exc, "args", None):
+            code = exc.args[0]
+        return code == 1260
 
     def _is_concurrent_group_insert_error(self, exc: BaseException) -> bool:
         """PostgreSQL MERGE has no upsert semantics: when a writer's trigger
@@ -2863,8 +3090,12 @@ class MaterializedViewManager:
         watermark_catalog_table: Optional[str] = None,
         plain_views: Optional[Mapping[str, str]] = None,
         current_schema: Optional[str] = None,
+        session_pins: Optional[Tuple[Tuple[str, int], ...]] = None,
+        strict_dml: bool = False,
     ) -> MaterializedViewPlan:
         view = self._classify_native_functions(schemas, view, plain_views=plain_views, current_schema=current_schema)
+        if session_pins is not None and isinstance(view, ViewSpec):
+            view = _with_session_pins(view, session_pins, strict_dml)
         if self.dialect == Dialect.POSTGRES:
             schemas = self._pg_with_source_schemas(schemas)
         eff_ev = (
@@ -2980,7 +3211,7 @@ class MaterializedViewManager:
             enforce_pg_function_volatility(self.conn, spec)
             spec = self._with_catalog_set_returning(spec)
         if self.dialect == Dialect.SQLITE:
-            spec = with_sqlite_nondeterministic_calls(self.conn, spec)
+            spec = with_sqlite_builtin_functions(self.conn, with_sqlite_function_classes(self.conn, spec))
         if self.dialect != Dialect.MYSQL:
             overridden = overridden_modelled_functions(self.conn, spec, self.dialect)
             if overridden:
@@ -3057,6 +3288,17 @@ class MaterializedViewManager:
                 return "triggers_orphaned"
         return None
 
+    def _trigger_drift_of(
+        self, view_name: str, plan: MaterializedViewPlan, trigger_drift: Mapping[str, str]
+    ) -> Optional[str]:
+        """Why the maintenance triggers of the installed view ``view_name`` (``plan`` recompiled under
+        the current schemas) are not where and how they must be, or None. The one definition of trigger
+        drift that ``check_schema_drift``, ``sync_views`` and ``repair_view`` share: ``trigger_drift`` (from
+        ``_views_trigger_drift``: a recorded trigger or function is absent or altered) first, then a trigger
+        carried by a table the engine does not report as a dependency of the view (a renamed table keeps
+        its triggers under their names)."""
+        return trigger_drift.get(view_name) or self._trigger_relation_mismatch(plan)
+
     def _check_trigger_relations(self, plan: MaterializedViewPlan) -> None:
         """Postcondition of installing ``plan``: its maintenance triggers are
         on exactly the tables the engine reports the view depends on. A
@@ -3120,14 +3362,28 @@ class MaterializedViewManager:
         if plain_views is None:
             excl = list(exclude_views) if exclude_views else [entry["view_name"]]
             plain_views, current_schema = self._fetch_plain_views(exclude_views=excl)
-        return self._compile_view(
-            schemas,
-            entry["view_sql"],
-            accept=self._stored_accept(entry),
-            ignore=self.ignore_limitations,
-            plain_views=plain_views,
-            current_schema=current_schema,
-        )
+        # The column types of a quotient or a concatenation are those of the session that registered the view:
+        # the recompile (drift check, repair, sync) binds under the stored settings, not the caller's.
+        pins = entry.get("session_pins")
+        session = self._bind_session
+        if pins and isinstance(session, binding.RegistrationSession):
+            stored = {name: str(value) for name, value in pins}
+            self._bind_session = replace(
+                session, settings=tuple((name, stored.get(name, value)) for name, value in session.settings)
+            )
+        try:
+            return self._compile_view(
+                schemas,
+                entry["view_sql"],
+                accept=self._stored_accept(entry),
+                ignore=self.ignore_limitations,
+                plain_views=plain_views,
+                current_schema=current_schema,
+                session_pins=pins,
+                strict_dml=entry.get("strict_dml", False),
+            )
+        finally:
+            self._bind_session = session
 
     def _stored_accept(self, entry: Dict[str, Any]) -> Tuple[str, ...]:
         # The per-code result contract (weaker result guarantees such as
@@ -3151,7 +3407,7 @@ class MaterializedViewManager:
 
         schemas = self.fetch_schema()
         catalog = self.get_catalog()
-        names = [self._resolve_catalog_name(view_name, catalog)] if view_name else list(catalog)
+        names = [self._resolve_user_view_name(view_name, catalog)] if view_name else list(catalog)
         out: Dict[str, List[Any]] = {}
         for name in names:
             entry = catalog.get(name)
@@ -3279,7 +3535,7 @@ class MaterializedViewManager:
                         view_name, view_sql, strategy, signature_hash, backing_table,
                         aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json,
                         backfill_cursor_pk, backfill_max_pk, backfill_active,
-                        accepted_limitations_json, partitions_json
+                        accepted_limitations_json, partitions_json, session_pins_json
                     ) VALUES (""", Slot.EVERY, """)
                     """)
                 accepted_lim_json = json.dumps({
@@ -3306,6 +3562,7 @@ class MaterializedViewManager:
                         init_active,
                         accepted_lim_json,
                         parts_json,
+                        json.dumps({"pins": plan.view_spec.session_pins, "strict_dml": plan.view_spec.strict_dml}),
                     )
 
                 if existing and atomic_replacement:
@@ -3368,7 +3625,7 @@ class MaterializedViewManager:
                                 snapshot_isolation=use_snap,
                             )
                     else:
-                        with self._maintenance_time_zone(plan):
+                        with self._maintenance_session(plan):
                             for stmt in plan.get_populate_statements(incremental_backfill=False):
                                 cur.execute(stmt)
                         self._commit()
@@ -3555,7 +3812,12 @@ class MaterializedViewManager:
             strategy_diagnostics=[d for sp in sub_plans for d in sp.strategy_diagnostics],
             trigger_temporary_tables=[t for sp in sub_plans for t in sp.trigger_temporary_tables],
             utc_maintenance=all(sp.utc_maintenance for sp in sub_plans),
+            session_pins=union_session_pins(sub_plans),
         )
+
+    # ``sync_views`` statuses that are not drift: the view was brought to the definition, or is unchanged and
+    # maintained (an unfinished backfill is running elsewhere, not broken by DDL).
+    _SYNC_OUTCOMES = frozenset({"created", "updated", "unchanged", "dropped", "backfill_incomplete"})
 
     @_manager_owned_operation("sync_views")
     def sync_views(
@@ -3675,12 +3937,12 @@ class MaterializedViewManager:
                     compiled_plan=plan,
                 )
                 status[v_name] = "updated"
-            elif v_name in trigger_drift:
+            elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:
                 # Same definition, but maintenance triggers are gone (e.g. a
-                # failed bulk_changes() recovery) or misplaced (PostgreSQL
-                # partitions attached/detached later): writes are not
-                # maintained exactly.
-                status[v_name] = trigger_drift[v_name]
+                # failed bulk_changes() recovery), misplaced (PostgreSQL
+                # partitions attached/detached later) or on a table renamed
+                # away from the source: writes are not maintained exactly.
+                status[v_name] = drift
             elif self._is_backfill_incomplete(catalog[v_name]):
                 # Same definition, but a pk-range backfill is running elsewhere
                 # or was interrupted: not "unchanged" (not complete).
@@ -3702,15 +3964,6 @@ class MaterializedViewManager:
         Dialect.POSTGRES: "SELECT tgname FROM pg_catalog.pg_trigger WHERE NOT tgisinternal",
         Dialect.MYSQL: "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE()",
     }
-
-    def _views_missing_triggers(
-        self,
-        catalog: Dict[str, Dict[str, Any]],
-        extra_ddls_by_view: Optional[Mapping[str, Sequence[str]]] = None,
-    ) -> Set[str]:
-        """Registered views whose maintenance triggers or functions are not
-        exactly where and how they must be (see ``_views_trigger_drift``)."""
-        return set(self._views_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view))
 
     def _pg_subscription_targets(self, tables: Iterable[str]) -> List[str]:
         """The given source tables that are logical-replication subscription
@@ -3802,7 +4055,7 @@ class MaterializedViewManager:
         s = ident.strip()
         if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
             return s[1:-1].replace('""', '"')
-        return pg_ascii_fold(s)
+        return ascii_fold(s)
 
     @classmethod
     def _pg_parse_expected_functions(
@@ -4619,6 +4872,63 @@ class MaterializedViewManager:
                     out[name] = status
         return out
 
+    @staticmethod
+    def _sqlite_guard_header(trigger_sql: str) -> Optional[Tuple[str, str, Optional[Set[str]]]]:
+        """``(name, table, OF columns or None)`` of a SQLite ``BEFORE UPDATE`` trigger (None: any column),
+        read from its tokens; None for any other trigger."""
+        words = [(t.text, t.text.upper()) for t in sqlglot.Dialect.get_or_raise("sqlite").tokenize(trigger_sql)]
+        upper = [w[1] for w in words]
+        for i in range(1, len(upper) - 1):
+            if upper[i] != "BEFORE" or upper[i + 1] != "UPDATE":
+                continue
+            j = i + 2
+            columns: Optional[Set[str]] = None
+            if j < len(upper) and upper[j] == "OF":
+                columns = set()
+                j += 1
+                while j < len(upper) and upper[j] != "ON":
+                    if upper[j] != ",":
+                        columns.add(words[j][0].lower())
+                    j += 1
+            if j + 1 >= len(upper) or upper[j] != "ON":
+                return None
+            return words[i - 1][0], words[j + 1][0], columns
+        return None
+
+    def _sqlite_unique_index_added(self, plan: MaterializedViewPlan, schemas: Dict[str, TableSchema]) -> List[str]:
+        """Source tables of the SQLite view whose installed ``BEFORE UPDATE`` writer guard does not name a column
+        of a unique index that the table has now: the index was added after registration, so an
+        ``UPDATE OR REPLACE`` of that column from an unconfigured connection is not rejected until the view is
+        repaired (``repair_view()``, or ``apply_schema_ddl()`` which creates the index and repairs in one step)."""
+        from .dialects.emitters import DialectEmitMixin
+
+        if self.dialect != Dialect.SQLITE:
+            return []
+        with self._cursor() as cur:
+            rows = self._catalog_select(cur, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+        live = {str(name).lower(): str(sql) for name, sql in rows or [] if sql}
+        tables: List[str] = []
+        for ddl in plan.trigger_ddls:
+            expected = self._sqlite_guard_header(ddl)
+            if expected is None:
+                continue
+            name, table, _ = expected
+            installed_sql = live.get(name.lower())
+            installed = self._sqlite_guard_header(installed_sql) if installed_sql else None
+            ts = schemas.get(table) or schemas.get(table.lower())
+            if installed is None or installed[2] is None or ts is None:
+                continue  # no installed guard, or it fires on every UPDATE
+            unique_columns = {
+                column.lower()
+                for index in ts.indexes
+                if index.unique
+                for entry in index.columns
+                for column in DialectEmitMixin._sqlite_index_entry_columns(entry, ts)
+            }
+            if unique_columns - installed[2]:
+                tables.append(table)
+        return tables
+
     @_manager_read_operation
     def check_schema_drift(self) -> Dict[str, str]:
         """
@@ -4626,7 +4936,11 @@ class MaterializedViewManager:
         table schemas and returns `{view_name: "ok" | "drifted" | "invalid" |
         "backfill_incomplete" | "triggers_missing" | "triggers_disabled" |
         "triggers_modified" | "triggers_out_of_order" | "triggers_orphaned" |
-        "partitions_changed"}`;
+        "partitions_changed" | "unique_index_added"}`;
+        "unique_index_added" (SQLite) means a unique index was added to a source table after
+        registration: the view is drifted and, until `repair_view()` (or `apply_schema_ddl()`, which
+        creates the index and repairs in one step), its UPDATE writer guard does not cover the new
+        unique columns, so `UPDATE OR REPLACE` from an unconfigured connection is not rejected;
         "backfill_incomplete" (definition current, but a pk-range backfill is
         running elsewhere or was interrupted) is never "ok"; "triggers_missing"
         means maintenance triggers or helper functions recorded for the view do
@@ -4686,12 +5000,9 @@ class MaterializedViewManager:
             try:
                 sig = self._compute_signature(plan, schemas)
                 if sig != entry["signature_hash"]:
-                    report[v_name] = "drifted"
-                elif v_name in trigger_drift:
-                    report[v_name] = trigger_drift[v_name]
-                elif (relation_drift := self._trigger_relation_mismatch(plan)) is not None:
-                    # The installed triggers are not on the engine's dependencies.
-                    report[v_name] = relation_drift
+                    report[v_name] = "unique_index_added" if self._sqlite_unique_index_added(plan, schemas) else "drifted"
+                elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:
+                    report[v_name] = drift
                 elif self._is_backfill_incomplete(entry):
                     report[v_name] = "backfill_incomplete"
                 else:
@@ -4762,7 +5073,7 @@ class MaterializedViewManager:
         """
         catalog = self.get_catalog()
         if view_name:
-            resolved = self._resolve_catalog_name(view_name, catalog)
+            resolved = self._resolve_user_view_name(view_name, catalog)
             if resolved not in catalog:
                 raise KeyError(f"View {view_name!r} is not registered in {self.catalog_table}")
             target_names = [resolved]
@@ -4798,9 +5109,11 @@ class MaterializedViewManager:
             drift_catalog = (
                 {target_name: entry} if self.dialect == Dialect.POSTGRES else catalog
             )
-            has_trigger_drift = target_name in self._views_missing_triggers(
-                drift_catalog, extra_ddls_by_view=extra_ddls
-            )
+            has_trigger_drift = self._trigger_drift_of(
+                target_name,
+                plan,
+                self._views_trigger_drift(drift_catalog, extra_ddls_by_view=extra_ddls),
+            ) is not None
             if rebuild_on_schema_drift and (sig != entry["signature_hash"] or has_trigger_drift):
                 # Rebuilt under exactly the acceptance stored with the view
                 # (never a blanket override of per-code limitations).
@@ -4993,7 +5306,7 @@ class MaterializedViewManager:
                         )
                     self._run_lock_probes(cur, mysql_lock_stmts)
                     self._clear_view_contents(cur, plan)
-                    with self._maintenance_time_zone(plan):
+                    with self._maintenance_session(plan):
                         for stmt in plan.get_populate_statements(incremental_backfill=False):
                             cur.execute(stmt)
                     self._commit()
@@ -5262,7 +5575,7 @@ class MaterializedViewManager:
                 # the commit (as in repair_view), so no change commits between
                 # what the repopulation reads and what triggers apply.
                 self._run_lock_probes(cur, self._mysql_lock_probe_stmts(plan, schemas, end_read=False))
-            with self._maintenance_time_zone(plan):
+            with self._maintenance_session(plan):
                 if use_shadow_swap:
                     self._bulk_shadow_swap(cur, plan, entry)
                 else:
@@ -5465,7 +5778,7 @@ class MaterializedViewManager:
                 # nothing, so it needs no catalog lock.
                 catalog = self._read_catalog(catalog_lock, required=True)
                 if view_names:
-                    resolved = [self._resolve_catalog_name(n, catalog) for n in view_names]
+                    resolved = [self._resolve_user_view_name(n, catalog) for n in view_names]
                     unknown = [n for n, r in zip(view_names, resolved) if r not in catalog]
                     if unknown:
                         raise KeyError(f"bulk_changes(): views not registered in {self.catalog_table}: {unknown}")
@@ -5977,6 +6290,12 @@ class MaterializedViewManager:
                             summary = f"View '{v_name}' has {pg_drift_reason}; pending REPLACE."
                         else:
                             summary = f"View '{v_name}' query, schema, or strategy changed; pending REPLACE."
+                            if self._sqlite_unique_index_added(plan, schemas):
+                                summary += (
+                                    " A unique index was added to a source table after registration: the view "
+                                    "stays unguarded for its columns until it is repaired (repair_view(); "
+                                    "apply_schema_ddl() creates the index and repairs in one step)."
+                                )
                     else:
                         trig_patterns = [
                             re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", re.IGNORECASE)
@@ -6255,6 +6574,40 @@ def _created_relation_sql(plan: MaterializedViewPlan, name: str, dialect: Dialec
             return target.sql(dialect=sg)
     raise AssertionError(f"plan {plan.view_name!r} has no CREATE statement for {name!r}")
 
+def _parse_session_pins(raw: Optional[str]) -> Tuple[Tuple[Tuple[str, int], ...], bool]:
+    """The session settings a view was registered under (``ViewSpec.session_pins``, ``strict_dml``) as stored in
+    the catalog."""
+    if not raw:
+        return (), False
+    stored = json.loads(raw)
+    return tuple((str(name), int(value)) for name, value in stored["pins"]), bool(stored["strict_dml"])
+
+
+def _with_session_pins(spec: ViewSpec, pins: Tuple[Tuple[str, int], ...], strict_dml: bool) -> ViewSpec:
+    """``spec`` (and its additional views) under the session settings of the registration, not those of the
+    session that now compiles it (a bulk change, a check or a repair runs in whichever session the caller has)."""
+    additional = tuple(_with_session_pins(a, pins, strict_dml) for a in spec.additional_views)
+    return replace(spec, session_pins=pins, strict_dml=strict_dml, additional_views=additional)
+
+
+def _pinned_session_settings(bound: binding.BoundView) -> Tuple[Tuple[str, int], ...]:
+    """The MYSQL_PINNED_SESSION_SETTINGS as the registering session had them when the view was bound."""
+    if bound.engine not in ("mysql", "mariadb"):
+        return ()
+    values = dict(bound.settings)
+    return tuple((name, int(values[name])) for name in MYSQL_PINNED_SESSION_SETTINGS)
+
+
+def _strict_dml(bound: binding.BoundView) -> bool:
+    """Whether the registering session's ``sql_mode`` makes a truncation an error in INSERT and UPDATE (the
+    triggers of the view run under that mode): STRICT_TRANS_TABLES or STRICT_ALL_TABLES, whose scope covers
+    the transactional InnoDB tables the maintenance writes."""
+    if bound.engine not in ("mysql", "mariadb"):
+        return False
+    modes = {mode.strip().upper() for mode in dict(bound.settings).get("sql_mode", "").split(",")}
+    return bool(modes & {"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"})
+
+
 def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) -> None:
     """Refuse a MySQL/MariaDB view that reads a table outside the writer's transaction or calls a stored
     function that is not deterministic, as the engine reports them (``information_schema``).
@@ -6290,6 +6643,43 @@ def _refuse_unsafe_mysql_dependencies(view_name: str, bound: binding.BoundView) 
             f"(ALTER FUNCTION cannot change it: DROP FUNCTION, then CREATE FUNCTION ... DETERMINISTIC); otherwise let "
             f"the writer store the value in a column of the base table and select that column."
         )
+
+
+_TABLE_FINGERPRINTS_SQL_HEAD = """
+WITH RECURSIVE tree(spec, oid) AS (
+    SELECT x.spec, pg_catalog.to_regclass(x.spec)::pg_catalog.oid FROM unnest("""
+_TABLE_FINGERPRINTS_SQL_TAIL = """::pg_catalog.text[]) AS x(spec)
+    UNION
+    SELECT t.spec, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent = t.oid
+)
+SELECT t.spec,
+       pg_catalog.md5(pg_catalog.string_agg(
+           pg_catalog.concat_ws(',', c.oid, c.relname, c.relkind, c.relfilenode, columns.digest), ';' ORDER BY c.oid))
+FROM tree t
+JOIN pg_catalog.pg_class c ON c.oid = t.oid
+CROSS JOIN LATERAL (
+    SELECT pg_catalog.md5(pg_catalog.string_agg(
+               pg_catalog.concat_ws(',', a.attnum, a.attname, a.attisdropped), ';' ORDER BY a.attnum)) AS digest
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = c.oid AND a.attnum > 0
+) AS columns
+GROUP BY t.spec
+"""
+
+# The signature hash of a view over a relation a script changed (see _table_fingerprints): it matches no
+# computed one, so sync_views rebuilds the view.
+_REWRITTEN_IN_PLACE_SIGNATURE = "rewritten-in-place"
+
+
+def _views_over_changed_relations(
+    relations_by_view: Mapping[str, Sequence[str]],
+    before: Mapping[str, Optional[str]],
+    after: Mapping[str, Optional[str]],
+) -> List[str]:
+    """The views (sorted) reading a relation whose fingerprint differs between ``before`` and ``after``
+    (a relation that appeared or vanished differs)."""
+    changed = {relation for relation, digest in before.items() if after.get(relation) != digest}
+    return sorted(view for view, relations in relations_by_view.items() if changed.intersection(relations))
 
 
 def _with_bound_view(
@@ -6335,7 +6725,14 @@ def _with_bound_view(
         spec,
         engine_tables=tuple(sorted((s, n, relations.get((s, n), "table")) for s, n in bound.base_tables)),
         engine_read_columns=None if read is None else tuple(sorted(read)),
+        engine_functions=(
+            tuple(sorted({(f.schema, f.name) for f in bound.functions if f.schema not in (None, "pg_catalog")}))
+            if engine == EngineSubdialect.POSTGRES
+            else ()
+        ),
         code_search_path=bound.code_search_path,
+        session_pins=_pinned_session_settings(bound),
+        strict_dml=_strict_dml(bound),
     )
     if engine == EngineSubdialect.SQLITE:
         return spec  # typed by the Python model (TODO.md, M2 remainder)
@@ -6348,8 +6745,8 @@ def _with_bound_view(
     if len(set(names)) != len(names):
         raise UnsupportedMaterializedViewError(
             f"View {spec.view_name!r}: its output columns ({', '.join(o.name for o in bound.outputs)}) do not have "
-            f"distinct names, so the stored columns cannot be typed. Remedy: give every output column a distinct "
-            f"alias."
+            f"distinct names (compared case-insensitively), so the stored columns cannot be typed. Remedy: give "
+            f"every output column a distinct alias, one that differs in more than case."
         )
     return replace(
         spec,
@@ -6551,7 +6948,9 @@ def generate_materialized_view(
             native_result_types=view_sql_or_spec.native_result_types,
             unclassified_functions=view_sql_or_spec.unclassified_functions,
             functions_classified=view_sql_or_spec.functions_classified,
+            sqlite_builtin_functions=view_sql_or_spec.sqlite_builtin_functions,
             nondeterministic_calls=view_sql_or_spec.nondeterministic_calls,
+            application_functions=view_sql_or_spec.application_functions,
         )
     else:
         view_spec = view_sql_or_spec
@@ -6561,8 +6960,11 @@ def generate_materialized_view(
             view_spec,
             engine_tables=view_sql_or_spec.engine_tables,
             engine_read_columns=view_sql_or_spec.engine_read_columns,
+            engine_functions=view_sql_or_spec.engine_functions,
             dependency_mismatch=view_sql_or_spec.dependency_mismatch,
             code_search_path=view_sql_or_spec.code_search_path,
+            session_pins=view_sql_or_spec.session_pins,
+            strict_dml=view_sql_or_spec.strict_dml,
         )
 
     live = bind_session is not None and (eff_dialect == Dialect.SQLITE) == (
@@ -6570,7 +6972,9 @@ def generate_materialized_view(
     )
     if live and eff_dialect == Dialect.SQLITE:
         # Registration and a caller's own connection alike: the engine says which calls are deterministic.
-        view_spec = with_sqlite_nondeterministic_calls(schema_sql_or_dict, view_spec)
+        view_spec = with_sqlite_builtin_functions(
+            schema_sql_or_dict, with_sqlite_function_classes(schema_sql_or_dict, view_spec)
+        )
     if live and not view_spec.engine_tables:
         assert bind_session is not None
         view_spec = _with_bound_view(

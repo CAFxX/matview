@@ -677,6 +677,10 @@ def _cron_hour_gaps(cron: str) -> List[int]:
     return [(b - a) for a, b in zip(hours, hours[1:])] + [hours[0] + 24 - hours[-1]]
 
 
+# Without it the reporter files every passing shard's report too (66 of them in the deferred sweep).
+_JOB_STATUS_ARG = '--job-status "${{ job.status }}"'
+
+
 def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> List[str]:
     """Structural contract of the non-required random-seed fuzz workflow."""
     from test_readme_examples import render_matrix_rows
@@ -739,8 +743,11 @@ def extended_workflow_errors(extended: Dict[str, Any], gate: Dict[str, Any]) -> 
                 if "EXPECTED_PG_MAJOR" not in venv and "EXPECTED_MYSQL_VERSION" not in venv:
                     errors.append(f"ci-extended.yml {jid}: verify step needs explicit version expectations")
         after = steps[fuzz_idx + 1:]
-        if not any("fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()" for s in after):
+        reports = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
+        if not reports:
             errors.append(f"ci-extended.yml {jid}: missing always() failing-seed report step after the fuzzer")
+        elif _JOB_STATUS_ARG not in str(reports[0].get("run", "")):
+            errors.append(f"ci-extended.yml {jid}: the failing-seed report must pass {_JOB_STATUS_ARG}")
         uploads = [s for s in after if "upload-artifact" in str(s.get("uses", "")) and s.get("if") == "always()"]
         if not uploads or not all("fuzz-campaign.json" in str((u.get("with") or {}).get("path", ""))
                                   and "fuzz-report" in str((u.get("with") or {}).get("path", "")) for u in uploads):
@@ -958,6 +965,59 @@ class TestFuzzFailureReport(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((Path(tmp) / "out2" / "failing-seeds.txt").read_text(), "")
 
+
+    def test_only_shards_that_need_attention_leave_a_report_for_the_issue(self) -> None:
+        import json
+        import tempfile
+
+        failing = self._manifest([{"suite": "s", "seed": 333, "scenario": 1, "status": "failed",
+                                   "error_type": "E", "error": "e"}])
+        clean = self._manifest([{"seed": 1337, "scenario": 1, "status": "passed"}])
+        for manifest, status, written in (
+            (failing, "failure", True),
+            (failing, "success", True),     # a failed batch is reported whatever the job status says
+            (clean, "failure", True),       # the job failed outside Suite 12 (e.g. the Suite 13 corpus)
+            (clean, "cancelled", True),
+            (clean, "unknown", True),       # an unknown status is not proof of success
+            (None, "success", True),        # no manifest: Suite 12 never started
+            (clean, "success", False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                mpath = Path(tmp) / "m.json"
+                if manifest is not None:
+                    mpath.write_text(json.dumps(manifest))
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.ffr.main(["--manifest", str(mpath), "--out-dir", str(Path(tmp) / "o"), "--job-status", status])
+                self.assertEqual((Path(tmp) / "o" / "fuzz-failures.md").exists(), written, (manifest is None, status))
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required to execute scripts/ci_failure_issue.js")
+    def test_issue_body_keeps_only_the_failing_shard_among_66(self) -> None:
+        """The 66 scale-3 shard reports (6 targets x 11 seed shards): 65 passing, 1 failing."""
+        import json
+        import subprocess
+        import tempfile
+
+        failing = self._manifest([{"suite": "s", "seed": 333, "scenario": 1, "status": "failed",
+                                   "error_type": "E", "error": "e"}])
+        clean = self._manifest([{"seed": 1337, "scenario": 1, "status": "passed"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(66):
+                shard = Path(tmp) / f"fuzz-deferred-fuzz-stress-{i}-1"
+                mpath = Path(tmp) / f"m{i}.json"
+                bad = i == 41
+                mpath.write_text(json.dumps(failing if bad else clean))
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.ffr.main(["--manifest", str(mpath), "--target", f"shard {i}", "--out-dir", str(shard / "fuzz-report"),
+                                   "--job-status", "failure" if bad else "success"])
+            out = subprocess.run(
+                ["node", "-e", "const r=require(process.argv[1]); console.log(JSON.stringify("
+                 "r.collectReports(process.argv[2], 'fuzz-failures.md')))",
+                 str(CI_FAILURE_ISSUE_JS), tmp], capture_output=True, text=True, check=True)
+        reports = json.loads(out.stdout)
+        self.assertEqual(len(reports), 1)
+        self.assertIn("shard 41", reports[0])
+        self.assertIn("MATVIEW_FUZZ_SEEDS=333", reports[0])
+        self.assertNotIn("No Suite 12 batch failed", reports[0])
 
 
 # ==============================================================================
@@ -1232,7 +1292,7 @@ _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_avg_concurrent_maintenance test_bound_sql test_bulk_changes_safety test_comparison_class test_concurrent_backfill test_drop_view
     test_float_refresh_fail_closed test_generated_code_environment test_group_key_collation test_mariadb_correlated_subquery_cache test_mariadb_fresh_refresh
     test_mariadb_lob_trigger_rows
-    test_mysql_storage_and_session_dependence test_matview_sync test_minmax_group_arg_index test_native_bulk_statements test_native_dml_interactions test_native_function_classification
+    test_mysql_reader_view_guard test_mysql_storage_and_session_dependence test_matview_sync test_minmax_group_arg_index test_native_bulk_statements test_native_dml_interactions test_native_function_classification
     test_mysql_stored_function_dependencies
     test_binding test_engine_dependencies test_m4_census test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
     test_p1_sqlalchemy_integration test_p2_index_intelligence test_p2_window_partition_scoping
@@ -1240,7 +1300,7 @@ _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
 """.split())
 GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
-    "sqlite-mutation": frozenset({"mutation_testing", "test_matview_sync"}),
+    "sqlite-mutation": frozenset({"mutation_testing"}),
     "sqlite-compat": frozenset(
         "test_matview_sync test_p1_manager_safety test_registration_lifecycle "
         "test_sqlite_distinct_filtered_aggregates".split()),
@@ -1516,6 +1576,29 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
     if CI_DEFERRED_WEEKLY_CRON not in agg:
         errors.append("ci-deferred.yml deferred-success must recognise the weekly schedule")
 
+    # The offline SQLite modules must see a SQLite newer than the runner's system library on some row,
+    # and the system library on another (a test written against one broke on 3.53/3.54 unnoticed).
+    pyd = jobs.get("python-deferred") or {}
+    pyd_versions = [str(v) for v in ((pyd.get("strategy") or {}).get("matrix") or {}).get("python-version") or []]
+    bundled = [st for st in pyd.get("steps") or [] if "uv venv" in str(st.get("run", ""))]
+    if "3.13" not in pyd_versions or len(pyd_versions) < 2:
+        errors.append(f"ci-deferred.yml python-deferred must keep CPython 3.13 and a second row, got {pyd_versions}")
+    elif len(bundled) != 1 or "'3.13'" not in str(bundled[0].get("if", "")):
+        errors.append("ci-deferred.yml python-deferred: the 3.13 rows must run on a uv-managed CPython (bundled "
+                      "SQLite) and the others on the runner's: one 'uv venv' step conditioned on '3.13'")
+    else:
+        # The build is fixed by the pinned uv and a full CPython patch release, so the bundled SQLite does not
+        # drift unseen; a step after the install fails the row when that SQLite is older than the tested minimum.
+        pinned = str((bundled[0].get("env") or {}).get("BUNDLED_PYTHON", "")).split(".")
+        if len(pinned) != 3 or pinned[:2] != ["3", "13"] or not pinned[2].isdigit() \
+                or "$BUNDLED_PYTHON" not in str(bundled[0].get("run", "")):
+            errors.append("ci-deferred.yml python-deferred: the uv step must install the CPython patch release "
+                          f"named by its BUNDLED_PYTHON env (3.13.N), got {pinned}")
+        guard = [st for st in pyd.get("steps") or [] if "sqlite_version_info" in str(st.get("run", ""))]
+        if len(guard) != 1 or not str((guard[0].get("env") or {}).get("MIN_BUNDLED_SQLITE", "")).startswith("3.5"):
+            errors.append("ci-deferred.yml python-deferred: one step must fail the 3.13 rows when sqlite3's version "
+                          "is below MIN_BUNDLED_SQLITE (the oldest newer-than-system library tested, 3.5x)")
+
     # Scale-3 fuzz: failing-seed report with replay env, artifacts like ci-extended.yml.
     steps = fuzz.get("steps") or []
     runs = [str(s.get("run", "")) for s in steps]
@@ -1528,6 +1611,8 @@ def deferred_workflow_errors(deferred: Dict[str, Any], requirements: str) -> Lis
         report = [s for s in after if "fuzz_failure_report.py" in str(s.get("run", "")) and s.get("if") == "always()"]
         if not report or "--engine-env" not in str(report[0].get("run", "")):
             errors.append("ci-deferred.yml fuzz-stress: missing always() failing-seed report with --engine-env")
+        elif _JOB_STATUS_ARG not in str(report[0].get("run", "")):
+            errors.append(f"ci-deferred.yml fuzz-stress: the failing-seed report must pass {_JOB_STATUS_ARG}")
         uploads = [s for s in after if "upload-artifact" in str(s.get("uses", "")) and s.get("if") == "always()"]
         if not uploads or not all(
                 "fuzz-campaign.json" in str((u.get("with") or {}).get("path", ""))
@@ -2202,14 +2287,8 @@ class TestEmulatedBackendSkip(unittest.TestCase):
 _SUITE_KEYS = [str(i) for i in range(1, 14)] + ["unit"]
 
 
-# Jobs that run part of another job's suites for runner time: same matrix, so
-# each cell of the two together is one engine cell of the gate.
-_SUITE_COMPANIONS = {"sqlite-mutation": "sqlite"}
-
-
 def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
-    """Every gate job that runs test_matview_sync.py must run every suite exactly once
-    (a job in _SUITE_COMPANIONS counts together with the job it relieves).
+    """Every gate job that runs test_matview_sync.py must run every suite exactly once.
 
     A job either runs it unsharded (no ``--suites``) or as ``--suites`` shards that
     partition suites 1-13 + unit; Suite 12 may be split further by ``--seed-shard i/n``
@@ -2222,11 +2301,8 @@ def matview_sync_partition_errors(workflow: Dict[str, Any]) -> List[str]:
     jobs = workflow.get("jobs") or {}
     cell_calls: Dict[str, List[str]] = {}
     for jid, job in jobs.items():
-        owner = _SUITE_COMPANIONS.get(jid, jid)
-        if owner != jid and (job.get("strategy") or {}).get("matrix") != (jobs[owner].get("strategy") or {}).get("matrix"):
-            errors.append(f"{jid}: runs suites of {owner} but its matrix differs")
         for step in job.get("steps") or []:
-            cell_calls.setdefault(owner, []).extend(re.findall(
+            cell_calls.setdefault(jid, []).extend(re.findall(
                 r"test_matview_sync\.py((?: --[\w-]+(?: [^\s\"\\]+)?)*)", str(step.get("run") or "")))
     for jid, calls in cell_calls.items():
         calls = [c for c in calls if "--fuzz" not in c]
@@ -2303,16 +2379,14 @@ class TestMatviewSyncSharding(unittest.TestCase):
     def test_ci_shards_partition_every_suite(self) -> None:
         self.assertEqual(matview_sync_partition_errors(_all_workflows()["ci.yml"]), [])
 
-    def test_companion_job_suites_count_with_the_job_they_relieve(self) -> None:
+    def test_a_doubled_seed_shard_is_reported(self) -> None:
         import copy
 
         wf = copy.deepcopy(_all_workflows()["ci.yml"])
-        wf["jobs"]["sqlite-mutation"]["strategy"]["matrix"]["python-version"] = ["3.11"]
-        pool = next(s for s in wf["jobs"]["sqlite-mutation"]["steps"] if "ci_parallel.py" in str(s.get("run")))
+        pool = next(s for s in wf["jobs"]["sqlite"]["steps"] if "ci_parallel.py" in str(s.get("run")))
         pool["run"] = pool["run"].replace("--seed-shard 1/2", "--seed-shard 0/2")
         errors = matview_sync_partition_errors(wf)
-        self.assertTrue(any("matrix differs" in e for e in errors), errors)
-        self.assertTrue(any("sqlite: Suite 12 seed shards" in e for e in errors), errors)
+        self.assertTrue(any("sqlite: Suite 12 seed shards of /2 are [0, 0]" in e for e in errors), errors)
 
     def test_deferred_sweep_parts_partition_every_suite(self) -> None:
         PART_COUNT, part_tasks = _suite_parts().PART_COUNT, _suite_parts().part_tasks
@@ -2358,13 +2432,10 @@ class TestMatviewSyncSharding(unittest.TestCase):
                 parse_suite_selection(bad)
 
 
-def mutation_shard_errors(workflow: Dict[str, Any]) -> List[str]:
-    """Every job that runs mutation_testing.py runs the whole catalogue exactly once.
-
-    Either one unsharded call (optionally ``--jobs N``) or ``--shard i/n`` calls
-    for one n that cover i = 0..n-1 exactly once; ``NAME`` selections, ``--list``
-    and mixing sharded with unsharded calls are errors in the gate.
-    """
+def mutation_run_errors(workflow: Dict[str, Any]) -> List[str]:
+    """Every job that runs mutation_testing.py runs the whole catalogue exactly once:
+    one call, optionally with ``--jobs N``; ``NAME`` selections, ``--list`` or any
+    other argument is an error in the gate."""
     errors: List[str] = []
     for jid, job in (workflow.get("jobs") or {}).items():
         calls: List[str] = []
@@ -2372,64 +2443,37 @@ def mutation_shard_errors(workflow: Dict[str, Any]) -> List[str]:
             calls += re.findall(r"mutation_testing\.py((?: [^\s\"\\]+)*)", str(step.get("run") or ""))
         if not calls:
             continue
-        shards: List[tuple] = []
-        plain = 0
+        if len(calls) != 1:
+            errors.append(f"{jid}: mutation_testing.py runs {len(calls)} times (must be exactly once)")
         for call in calls:
-            m = re.search(r"--shard (\d+)/(\d+)", call)
-            if m:
-                shards.append((int(m.group(1)), int(m.group(2))))
-                rest = call.replace(m.group(0), "")
-            else:
-                plain += 1
-                rest = call
-            if re.sub(r"--jobs \d+", "", rest).strip():
+            if re.sub(r"--jobs \d+", "", call).strip():
                 errors.append(f"{jid}: unexpected mutation_testing.py arguments {call!r}")
-        if shards and plain:
-            errors.append(f"{jid}: mutation_testing.py runs both sharded and unsharded")
-        if not shards and plain != 1:
-            errors.append(f"{jid}: unsharded mutation_testing.py runs {plain} times (must be exactly once)")
-        if shards:
-            counts = {n for _, n in shards}
-            if len(counts) != 1:
-                errors.append(f"{jid}: mutation shards with several shard counts {sorted(counts)}")
-            else:
-                n = counts.pop()
-                if sorted(i for i, _ in shards) != list(range(n)):
-                    errors.append(f"{jid}: mutation shards of /{n} are {sorted(i for i, _ in shards)}, not 0..{n - 1}")
     return errors
 
 
-class TestMutationSharding(unittest.TestCase):
-    """CI runs the curated mutants as parallel shards: no mutant lost or doubled."""
+class TestMutationRun(unittest.TestCase):
+    """CI runs the curated mutants as one queue: no mutant lost or doubled."""
 
     def test_ci_runs_every_mutant_exactly_once(self) -> None:
         wf = _all_workflows()["ci.yml"]
-        self.assertEqual(mutation_shard_errors(wf), [])
+        self.assertEqual(mutation_run_errors(wf), [])
         job = wf["jobs"]["sqlite-mutation"]
         runs = [str(st.get("run") or "") for st in job["steps"]]
         self.assertTrue(any("mutation_testing.py" in r for r in runs), "sqlite-mutation must run mutation_testing.py")
         self.assertEqual(job["strategy"]["matrix"], wf["jobs"]["sqlite"]["strategy"]["matrix"],
                          "mutation sensitivity must run on every sqlite Python cell")
 
-    def test_shard_check_detects_missing_doubled_and_mixed_shards(self) -> None:
+    def test_run_check_detects_doubled_partial_and_unknown_runs(self) -> None:
         def wf(*runs: str) -> Dict[str, Any]:
             return {"jobs": {"j": {"steps": [{"run": r} for r in runs]}}}
 
-        ok = wf('x --task "python3 mutation_testing.py --shard 0/2" --task "python3 mutation_testing.py --shard 1/2"')
-        self.assertEqual(mutation_shard_errors(ok), [])
-        self.assertEqual(mutation_shard_errors(wf("python3 mutation_testing.py --jobs 4")), [])
-        self.assertTrue(any("not 0..1" in e for e in mutation_shard_errors(
-            wf('x --task "python3 mutation_testing.py --shard 0/2"'))))
-        self.assertTrue(any("not 0..1" in e for e in mutation_shard_errors(
-            wf('x --task "python3 mutation_testing.py --shard 0/2" --task "python3 mutation_testing.py --shard 0/2"'))))
-        self.assertTrue(any("several shard counts" in e for e in mutation_shard_errors(
-            wf('x --task "python3 mutation_testing.py --shard 0/2" --task "python3 mutation_testing.py --shard 1/3"'))))
-        self.assertTrue(any("both sharded and unsharded" in e for e in mutation_shard_errors(
-            wf("python3 mutation_testing.py", "python3 mutation_testing.py --shard 0/1"))))
-        self.assertTrue(any("must be exactly once" in e for e in mutation_shard_errors(
-            wf("python3 mutation_testing.py", "python3 mutation_testing.py"))))
-        self.assertTrue(any("unexpected" in e for e in mutation_shard_errors(
-            wf("python3 mutation_testing.py some-mutant-name"))))
+        self.assertEqual(mutation_run_errors(wf('x --task "python3 mutation_testing.py --jobs 4"')), [])
+        self.assertEqual(mutation_run_errors(wf("python3 mutation_testing.py")), [])
+        self.assertTrue(any("must be exactly once" in e for e in mutation_run_errors(
+            wf("python3 mutation_testing.py", "python3 mutation_testing.py --jobs 2"))))
+        for partial in ("some-mutant-name", "--shard 0/2", "--list"):
+            self.assertTrue(any("unexpected" in e for e in mutation_run_errors(
+                wf(f"python3 mutation_testing.py --jobs 4 {partial}"))), partial)
 
     def test_every_curated_mutant_matches_its_source_exactly_once(self) -> None:
         """A refactor that moves or rewrites the mutated text must fail here, in
@@ -2492,23 +2536,21 @@ class TestMutationSharding(unittest.TestCase):
             os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
             self.assertEqual(imported(), "3")
 
-    def test_shards_partition_the_catalogue_and_keep_targets_together(self) -> None:
+    def test_run_order_is_a_permutation_that_starts_every_target_first(self) -> None:
         import mutation_testing as mt
 
-        names = sorted(m.name for m in mt.MUTANTS)
-        for n in (1, 2, 4, 5, 8):
-            shards = [mt.shard_of(mt.MUTANTS, i, n) for i in range(n)]
-            self.assertEqual(sorted(m.name for sh in shards for m in sh), names, f"{n} shards")
-            owner = {}
-            for i, sh in enumerate(shards):
-                for m in sh:
-                    self.assertEqual(owner.setdefault(m.target_test, i), i, "a target's mutants split across shards")
-            sizes = [len(sh) for sh in shards]
-            self.assertLessEqual(max(sizes) - min(sizes), 12, f"{n} shards are unbalanced: {sizes}")
-        for bad in ("2/2", "1", "a/b", "-1/2", "0/0"):
-            with self.assertRaises(Exception):
-                mt._parse_shard(bad)
-        self.assertEqual(mt._parse_shard("1/3"), (1, 3))
+        order = mt.run_order(mt.MUTANTS)
+        self.assertEqual(sorted(m.name for m in order), sorted(m.name for m in mt.MUTANTS))
+        targets = {m.target_test for m in mt.MUTANTS}
+        # the first round runs every target's baseline before any target's second mutant
+        self.assertEqual({m.target_test for m in order[:len(targets)]}, targets)
+        sizes = {t: sum(m.target_test == t for m in mt.MUTANTS) for t in targets}
+        firsts = [m.target_test for m in order[:len(targets)]]
+        self.assertEqual([sizes[t] for t in firsts], sorted(sizes.values(), reverse=True))
+        for target in targets:
+            self.assertEqual([m.name for m in order if m.target_test == target],
+                             [m.name for m in mt.MUTANTS if m.target_test == target])
+        self.assertEqual(mt.run_order([]), [])
 
 
 class TestCiParallelRunner(unittest.TestCase):

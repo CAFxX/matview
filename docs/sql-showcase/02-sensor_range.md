@@ -170,11 +170,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_bu</code> BEFORE UPDATE ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_bu</code> BEFORE UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_sensor_range__readings_bu
-BEFORE UPDATE ON readings
+BEFORE UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_sensor_range (probe_key)
@@ -265,11 +265,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF id, sensor, value ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_sensor_range__readings_au
-AFTER UPDATE OF id, sensor, value ON readings
+AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings
 FOR EACH ROW
 WHEN
     NOT (
@@ -364,7 +364,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
+            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
         )
     WHERE
         NEW.probe_key = 0
@@ -534,11 +534,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF id, sensor, value ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_sensor_range__readings_au</code> AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings FOR EACH ROW (maintains <code>sensor_range</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_sensor_range__readings_au
-AFTER UPDATE OF id, sensor, value ON readings
+AFTER UPDATE OF id, sensor, value, rowid, _rowid_, oid ON readings
 FOR EACH ROW
 WHEN
     NOT (
@@ -2182,10 +2182,9 @@ CREATE TABLE __matview_store_sensor_range (
 <summary>reader view: CREATE VIEW <code>sensor_range</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW sensor_range AS
+CREATE VIEW sensor_range AS
 SELECT sensor, readings, valued, lowest, highest
-FROM __matview_store_sensor_range
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_sensor_range) AS __matview_store_sensor_range;
 ```
 
 </details>

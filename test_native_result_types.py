@@ -37,8 +37,13 @@ from matview_sync import (
     UnsupportedMaterializedViewError,
     generate_materialized_view,
 )
+from mixed_case_sweep import (
+    SWEEP_DML as SWEEP_PG_DML,
+    SWEEP_NAMINGS,
+    SWEEP_VIEWS as SWEEP_PG_VIEWS,
+)
 from matview.diagnostics import FLOAT_PLAN_DEPENDENT_REFUSED, FLOAT_RELAXED_REFRESH, DiagnosedRefusal
-from test_matview_sync import FLOAT_OPT_IN
+from test_matview_sync import FLOAT_OPT_IN, engine_independent
 
 REFRESH_OPT_IN = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED"]
 from test_native_statistical_aggregates import (
@@ -189,6 +194,7 @@ def _views(engine: Dialect, t: str) -> List[Tuple[str, str]]:
     return views
 
 
+@engine_independent
 class PostgresPlannedResultTypeTests(unittest.TestCase):
     """Offline: planned PostgreSQL storage types follow the native rules."""
 
@@ -382,6 +388,7 @@ class PostgresPlannedResultTypeTests(unittest.TestCase):
                 )
 
 
+@engine_independent
 class MySQLPlannedResultTypeTests(unittest.TestCase):
     """Offline guards for MySQL's GROUP BY expression result metadata."""
 
@@ -1581,6 +1588,7 @@ class ScalarSubqueryAggregateFallbackTests(unittest.TestCase):
     touched groups).
     """
 
+    @engine_independent
     def test_not_decomposed_offline(self) -> None:
         schema = _TABLE.format(t="t", dp=" PRECISION") + ";"
         for engine in ("sqlite", "postgres:18", "mysql:8.4", "mariadb:10.11"):
@@ -1756,6 +1764,7 @@ class MinMaxContextTypingTests(unittest.TestCase):
     exact in rows and wire type codes through DML.
     """
 
+    @engine_independent
     def test_offline_decisions(self) -> None:
         schema = _MINMAX_CONTEXT_TABLE.format(t="t") + ";"
         for engine in ("mysql:8.4.13", "mysql:9.7.4", "mariadb:10.11"):
@@ -2003,6 +2012,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
     3. PostgreSQL NAME result types in COALESCE/CASE/NULLIF.
     """
 
+    @engine_independent
     def test_setop_and_union_all_agg_common_types_offline(self) -> None:
 
         pg_schema = (
@@ -2146,6 +2156,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         self.assertRegex(pm_uagg_int.backing_table_ddl, r"\bmnx INT\b")
         self.assertRegex(pm_uagg_int.backing_table_ddl, r"\bmxx INT\b")
 
+    @engine_independent
     def test_pg_catalog_aggregates_and_name_coalesce_offline(self) -> None:
         from matview import MaintenanceStrategy, UnsupportedMaterializedViewError, parse_view_definition
 
@@ -2256,6 +2267,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         self.assertRegex(p_mm_name.backing_table_ddl, r"\bmnn TEXT\b")
         self.assertRegex(p_mm_name.backing_table_ddl, r"\bmxn TEXT\b")
 
+    @engine_independent
     def test_postgres_cross_branch_union_array_scalar_and_collation_widening_offline(self) -> None:
         pg_schema = (
             "CREATE TABLE a ("
@@ -2543,6 +2555,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
             with self.assertRaises(UnsupportedMaterializedViewError):
                 generate_materialized_view(pg_schema, bad_sql, dialect="postgres:18")
 
+    @engine_independent
     def test_postgres_set_operation_quantifiers_nested_collation_and_arm_chain_offline(self) -> None:
         schema = (
             'CREATE TABLE a (id INT PRIMARY KEY, s TEXT, i INT, r REAL, d DOUBLE PRECISION, n BIGINT);'
@@ -3009,6 +3022,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         "WITH u AS (SELECT d AS i2 FROM a) SELECT i2 AS w FROM u UNION ALL SELECT i4 FROM a",
     ]
 
+    @engine_independent
     def test_postgres_set_operation_pairwise_tree_type_resolution_offline(self) -> None:
         """PostgreSQL resolves set-operation column types pairwise over the parse tree; only a
         lossy REAL intermediate (INTEGER/BIGINT/NUMERIC -> REAL -> DOUBLE PRECISION) is refused."""
@@ -3040,6 +3054,7 @@ class SetopCommonTypesPgCatalogAndNameTests(unittest.TestCase):
         )
         self.assertRegex(plan.backing_table_ddl, r"\bv DOUBLE PRECISION\b")
 
+    @engine_independent
     def test_postgres_array_scalar_inference_collation_and_unmodelled_arms_offline(self) -> None:
         schema = self._TREE_SCHEMA
         # Array-valued functions and ARRAY[] over an extension-typed column are arrays, so they
@@ -3821,6 +3836,7 @@ class ExactWindowExpressionTypesTests(unittest.TestCase):
         finally:
             conn.close()
 
+    @engine_independent
     def test_exact_window_expression_types_and_fail_closed_offline(self) -> None:
         import re
 
@@ -4011,6 +4027,7 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
     ``record[]`` from ``ROW(v, g)`` or ``(v, g)``) in tables and views; matview
     must refuse them explicitly instead of silently storing a ``TEXT`` column."""
 
+    @engine_independent
     def test_postgres_row_and_pseudotype_outputs_refused_offline(self) -> None:
         from matview.sql_frontend import _unwrap_outer_parens
 
@@ -4093,7 +4110,7 @@ class PostgresPseudotypeOutputRefusalTests(unittest.TestCase):
         allowed = (
             ("SELECT id, ROW(v, g)::my_pair AS r FROM t", "r my_pair"),
             ("SELECT id, (v, g)::my_pair AS r FROM t", "r my_pair"),
-            ("SELECT id, CASE WHEN g > 0 THEN v::my_pair ELSE v::MY_PAIR END AS r FROM t", "r MY_PAIR"),
+            ("SELECT id, CASE WHEN g > 0 THEN v::my_pair ELSE v::MY_PAIR END AS r FROM t", "r my_pair"),
             ("SELECT id, ROW(v, g)::text AS r FROM t", "r TEXT"),
             ("SELECT id, (ROW(v, g) = ROW('a', 1)) AS r FROM t", "r BOOLEAN"),
             ("SELECT id, ((v, g) IN (('a', 1), ('b', 2))) AS r FROM t", "r BOOLEAN"),
@@ -4246,6 +4263,7 @@ class PostgresWholeRowAndSystemColumnRefusalTests(unittest.TestCase):
     """PostgreSQL whole-row references and system columns must be refused
     explicitly at compilation/registration across all query clauses."""
 
+    @engine_independent
     def test_postgres_whole_row_and_system_columns_refused_offline(self) -> None:
         schema = (
             'CREATE TABLE t (id INT PRIMARY KEY, g INT, junk INT, "CTID" INT, "Ctid" INT, "T" INT);'
@@ -4370,6 +4388,7 @@ class PostgresWholeRowAndSystemColumnRefusalTests(unittest.TestCase):
 class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
     """Offline coverage for PostgreSQL STABLE / session-dependent expression refusal."""
 
+    @engine_independent
     def test_postgres_stable_and_session_dependent_exprs_refused_offline(self) -> None:
         schema = (
             "CREATE TABLE t ("
@@ -4690,6 +4709,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
         self.assertRegex(ddl_tt, r"\bext_d NUMERIC\b")
         self.assertRegex(ddl_tt, r"\bdp_d DOUBLE PRECISION\b")
 
+    @engine_independent
     def test_pg_guc_output_server_classifier_and_fail_closed_offline(self) -> None:
         """Offline unit test for matview.binding._pg_guc_output: recursive pg_type
         classification (including container targets text[], composites, regtype, timetz,
@@ -4840,6 +4860,7 @@ class PostgresStableAndSessionDependentExprRefusalTests(unittest.TestCase):
             )
         )
 
+    @engine_independent
     def test_pg_guc_probe_keeps_group_by_referents_offline(self) -> None:
         """Every GROUP BY ordinal or output alias in a grouped probe names the
         same select-list item as in the view, so the server can type the probe."""
@@ -5573,6 +5594,348 @@ class NativeExpressionResultTypesTest(unittest.TestCase):
         self.assertEqual(failures, [], f"{len(failures)} divergences from the live view:\n" + "\n".join(failures))
 
 
+
+
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+class PostgresNativeNamesAndStoredTypesTests(unittest.TestCase):
+    """PostgreSQL: names keep their catalog spelling, stored types come from the server.
+
+    Oracle: the original SELECT executed on the same connection, compared with
+    the materialized view by result column names, type OIDs and exact rows
+    (Python type and value) after population and after each DML statement and a
+    rolled-back statement.
+
+    * Identifiers (TODO "CREATE VIEW "UP" creates relation up", "quoted column
+      "G" next to g", "columns with upper-case or case-differing names"):
+      PostgreSQL folds an unquoted name to lower case and keeps a quoted one,
+      so the view, its columns and the generated code use the catalog spelling
+      and quote every name that is not lower case. Columns that differ only in
+      case cannot be told apart by matview's case-insensitive lookups: a view
+      over such a table is refused with a remedy, never maintained from the
+      wrong column.
+    * Stored types: a function item in FROM and operator results (``^``, ``@``,
+      hex literals) take the type the server reports.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.conn = _connect(Dialect.POSTGRES, os.environ["POSTGRES_DSN"])
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.conn.close()
+
+    def setUp(self) -> None:
+        self.schema = f"nt_{uuid.uuid4().hex[:10]}"
+        cur = self.conn.cursor()
+        cur.execute(f'CREATE SCHEMA "{self.schema}"')
+        cur.execute(f'SET search_path TO "{self.schema}"')
+        self.conn.commit()
+        self.manager = MaterializedViewManager(self.conn, dialect=Dialect.POSTGRES)
+
+    def tearDown(self) -> None:
+        self.conn.rollback()
+        cur = self.conn.cursor()
+        cur.execute("RESET search_path")
+        cur.execute(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE')
+        self.conn.commit()
+
+    def _register(self, view_sql: str) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = self.manager.register_view(view_sql)
+        self.conn.commit()
+        return plan
+
+    def _snapshot(self, sql: str) -> Tuple[Any, Any]:
+        cur = self.conn.cursor()
+        cur.execute(sql)
+        shape = [(c[0], c[1]) for c in cur.description]
+        rows = sorted((tuple(_exact(x) for x in r) for r in cur.fetchall()), key=repr)
+        return shape, rows
+
+    def _assert_equal(self, relation: str, select: str, label: str) -> None:
+        got, want = self._snapshot(f"SELECT * FROM {relation}"), self._snapshot(select)
+        self.assertEqual(got[0], want[0], f"{label}: result columns of {relation} for {select}")
+        self.assertEqual(got[1], want[1], f"{label}: rows of {relation} for {select}")
+
+    def _differential(
+        self, ddls: Sequence[str], create_view: str, relation: str, select: str, dml: Sequence[str],
+        rolled_back: str = "",
+    ) -> None:
+        cur = self.conn.cursor()
+        for ddl in ddls:
+            cur.execute(ddl)
+        self.conn.commit()
+        self._register(create_view)
+        self._assert_equal(relation, select, "after registration")
+        for stmt in dml:
+            cur.execute(stmt)
+            self.conn.commit()
+            self._assert_equal(relation, select, stmt)
+        if rolled_back:
+            cur.execute(rolled_back)
+            self.conn.rollback()
+            self._assert_equal(relation, select, "after a rolled-back " + rolled_back)
+
+    # -- identifiers --------------------------------------------------------
+    CASED = (
+        'CREATE TABLE tab (id INTEGER PRIMARY KEY, "G" INTEGER, "Name" TEXT, v INTEGER)',
+        "INSERT INTO tab VALUES (1, 1, 'a', 10), (2, 1, 'b', 20), (3, 2, 'a', 30)",
+    )
+    CASED_DML = (
+        "INSERT INTO tab VALUES (4, 2, 'c', 40), (5, 3, 'a', NULL)",
+        "UPDATE tab SET \"Name\" = 'z' WHERE id = 1",
+        'UPDATE tab SET "G" = "G" + 1, v = v + 1 WHERE id % 2 = 1',
+        "UPDATE tab SET id = id + 10 WHERE id = 3",
+        "DELETE FROM tab WHERE id = 2",
+    )
+
+    def test_quoted_mixed_case_columns_are_exact(self) -> None:
+        for select in (
+            'SELECT id, "G", "Name" FROM tab',
+            'SELECT id, "Name" AS "Out", "G" + v AS s FROM tab',
+            'SELECT "G", SUM(v) AS s, COUNT(*) AS c FROM tab GROUP BY "G"',
+            'SELECT "Name", MIN(v) AS lo, MAX(v) AS hi FROM tab GROUP BY "Name"',
+            'SELECT id, SUM(v) OVER (PARTITION BY "G") AS w FROM tab',
+            'SELECT id, "G" AS x FROM tab UNION ALL SELECT id, v FROM tab',
+            'SELECT DISTINCT "Name" FROM tab',
+            'SELECT a.id, b."Name" FROM tab a JOIN tab b ON a."G" = b."G" AND a.id < b.id',
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(
+                    self.CASED, f"CREATE VIEW mv AS {select}", "mv", select, self.CASED_DML,
+                    'UPDATE tab SET v = v + 1000, "Name" = \'rb\'',
+                )
+
+    def test_unquoted_upper_case_names_fold_to_lower_case(self) -> None:
+        ddls = (
+            "CREATE TABLE lc (id INTEGER PRIMARY KEY, name TEXT, v INTEGER)",
+            "INSERT INTO lc VALUES (1, 'a', 1), (2, 'b', 2)",
+        )
+        dml = ("INSERT INTO lc VALUES (3, 'c', 3)", "UPDATE lc SET name = 'z', v = v * 2 WHERE id = 1", "DELETE FROM lc WHERE id = 2")
+        select = "SELECT ID, NAME AS Nm, SUM(V) OVER (PARTITION BY NAME) AS W FROM LC"
+        self._differential(ddls, f"CREATE VIEW Mv AS {select}", "mv", select, dml, "UPDATE lc SET name = 'rb'")
+        self.assertEqual([c[0] for c in self._snapshot("SELECT * FROM mv")[0]], ["id", "nm", "w"])
+
+    def test_quoted_view_name_keeps_its_case(self) -> None:
+        ddls = ("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", "INSERT INTO t VALUES (1, 1)")
+        dml = ("INSERT INTO t VALUES (2, 2)", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1")
+        select = "SELECT id, v FROM t"
+        self._differential(ddls, f'CREATE VIEW "UP" AS {select}', '"UP"', select, dml, "UPDATE t SET v = 99")
+        cur = self.conn.cursor()
+        cur.execute("SELECT relname FROM pg_class WHERE relnamespace = %s::regnamespace AND relkind = 'v'", (self.schema,))
+        self.assertEqual([r[0] for r in cur.fetchall()], ["UP"])
+
+    def test_views_named_apart_only_by_case_coexist(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+        cur.execute("INSERT INTO t VALUES (1, 1)")
+        self.conn.commit()
+        self._register('CREATE VIEW "UP" AS SELECT id, v FROM t')
+        self._register("CREATE VIEW up AS SELECT id, v * 2 AS v FROM t")
+        self._register("CREATE VIEW Mixed AS SELECT id FROM t")
+        for stmt in ("INSERT INTO t VALUES (2, 5)", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1"):
+            cur.execute(stmt)
+            self.conn.commit()
+            self._assert_equal('"UP"', "SELECT id, v FROM t", stmt)
+            self._assert_equal("up", "SELECT id, v * 2 AS v FROM t", stmt)
+            self._assert_equal("mixed", "SELECT id FROM t", stmt)
+        self.conn.commit()
+        for name in ("UP", "up", "Mixed"):
+            self.manager.drop_view(name)
+
+    def test_columns_differing_only_in_case_are_refused_with_a_remedy(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute('CREATE TABLE tw (id INTEGER PRIMARY KEY, "G" INTEGER, g INTEGER, "Val" INTEGER, val INTEGER)')
+        cur.execute("CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER)")
+        cur.execute("INSERT INTO tw VALUES (1, 10, 20, 30, 40)")
+        self.conn.commit()
+        for select in (
+            'SELECT id, "G" AS a, g AS b FROM tw',
+            "SELECT * FROM tw",
+            'SELECT id, "val", "Val" AS v2 FROM tw',
+            'SELECT "G", SUM(val) AS s FROM tw GROUP BY "G"',
+        ):
+            with self.subTest(select=select):
+                with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                    self._register(f"CREATE VIEW mv AS {select}")
+                self.conn.rollback()
+                message = str(ctx.exception)
+                self.assertIn("case", message)
+                self.assertTrue("Rename" in message or "Remedy" in message, message)
+        # A view that reads neither spelling is unaffected, whatever happens to them.
+        self._differential(
+            (), "CREATE VIEW mt AS SELECT id FROM tw", "mt", "SELECT id FROM tw",
+            ('UPDATE tw SET "G" = 1, g = 2', "INSERT INTO tw VALUES (2, 1, 2, 3, 4)", 'UPDATE tw SET "Val" = 9, val = 8'),
+            'UPDATE tw SET "G" = 100',
+        )
+        # A view that does not read the table is unaffected.
+        self._differential((), "CREATE VIEW mo AS SELECT id, v FROM other", "mo", "SELECT id, v FROM other", ("INSERT INTO other VALUES (1, 1)",))
+
+    def test_plain_view_with_quoted_mixed_case_names_is_inlined_exactly(self) -> None:
+        ddls = (
+            'CREATE TABLE "Foo" ("Id" INTEGER PRIMARY KEY, "Val" INTEGER)',
+            "INSERT INTO \"Foo\" VALUES (1, 10), (2, 20)",
+            'CREATE VIEW "Pv"("K", "V") AS SELECT "Id", "Val" FROM "Foo" ORDER BY "Val"',
+        )
+        select = 'SELECT "K", "V" FROM "Pv"'
+        dml = ('INSERT INTO "Foo" VALUES (3, 30)', 'UPDATE "Foo" SET "Val" = "Val" + 1', 'DELETE FROM "Foo" WHERE "Id" = 1')
+        self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, 'UPDATE "Foo" SET "Val" = 0')
+
+    def test_user_index_on_an_unquoted_upper_case_column(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE foo (id INTEGER PRIMARY KEY, n INTEGER)")
+        cur.execute("INSERT INTO foo VALUES (1, 1), (2, 2)")
+        self.conn.commit()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.manager.register_view("CREATE VIEW Mv AS SELECT Id, SUM(N) AS Tot FROM Foo GROUP BY Id", indexes=["Tot"])
+        self.conn.commit()
+        for stmt in ("INSERT INTO foo VALUES (3, 3)", "UPDATE foo SET n = n + 1"):
+            cur.execute(stmt)
+            self.conn.commit()
+            self._assert_equal("mv", "SELECT id, SUM(n) AS tot FROM foo GROUP BY id", stmt)
+        self.conn.commit()
+        self.manager.drop_view("mv")  # `CREATE VIEW Mv` registered the folded name
+        cur.execute("SELECT to_regclass('mv')")
+        self.assertIsNone(cur.fetchone()[0])
+
+    # -- stored types ---------------------------------------------------------
+    TYPED = (
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, g INTEGER, s TEXT, d DATE)",
+        "INSERT INTO t VALUES (1, 3, 3, 'abc', '2020-01-01'), (2, -4, 4, 'xbx', '2021-12-31')",
+    )
+    TYPED_DML = (
+        "INSERT INTO t VALUES (3, 0, 9, 'b', '2022-02-03')",
+        "UPDATE t SET x = -x - 1, g = g + 1, s = s || 'b', d = d + 1 WHERE id <> 3",
+        "DELETE FROM t WHERE id = 1",
+    )
+
+    def test_views_not_reading_a_twin_column_stay_exact_under_dml_on_it(self) -> None:
+        ddls = (
+            'CREATE TABLE tab (id INT PRIMARY KEY, "G" INT, g INT, v INT, s TEXT)',
+            "CREATE TABLE o (id INT PRIMARY KEY, g INT)",
+            "INSERT INTO tab VALUES (1, 1, 2, 10, 'a'), (2, 1, 3, 20, 'a'), (3, 2, 2, 30, 'b')",
+            "INSERT INTO o VALUES (1, 5), (2, 5), (3, 6)",
+        )
+        dml = (
+            'UPDATE tab SET "G" = "G" + 10, g = g + 1',
+            "INSERT INTO tab VALUES (4, 7, 7, 40, 'b'), (5, 7, 7, NULL, NULL)",
+            "INSERT INTO o VALUES (4, 6), (5, 7)",
+            "UPDATE tab SET v = v + 1 WHERE id IN (1, 4)",
+            "UPDATE o SET g = g + 1",
+            "DELETE FROM tab WHERE id = 2",
+            'UPDATE tab SET s = \'z\', "G" = 0 WHERE id = 3',
+        )
+        for select in (
+            "SELECT s, SUM(v) AS sv, COUNT(*) AS n FROM tab GROUP BY s",
+            "SELECT tab.id, o.g AS og FROM tab JOIN o ON o.id = tab.id",
+            "SELECT o.g AS og, SUM(tab.v) AS sv FROM tab JOIN o ON o.id = tab.id GROUP BY o.g",
+            "SELECT d.g FROM (SELECT g FROM o) d JOIN tab ON tab.id = d.g",
+            "SELECT COUNT(*) AS n FROM tab",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, "UPDATE tab SET v = v + 1")
+
+    # -- mixed-case names x every maintenance strategy ------------------------
+    NAMINGS = SWEEP_NAMINGS
+    SWEEP_VIEWS = SWEEP_PG_VIEWS
+    SWEEP_DML = SWEEP_PG_DML
+
+    def test_mixed_case_aliases_and_names_are_maintained_by_every_strategy(self) -> None:
+        for naming, (t, i, g, v, w, b, s) in self.NAMINGS.items():
+            names = {"T": t, "ID": i, "G": g, "V": v, "W": w, "B": b, "S": s}
+            for view in self.SWEEP_VIEWS:
+                select = view.format(**names)
+                with self.subTest(naming=naming, select=select):
+                    self.tearDown()
+                    self.setUp()
+                    ddls = (
+                        f"CREATE TABLE {t} ({i} INTEGER PRIMARY KEY, {g} INTEGER, {v} INTEGER, {w} BIGINT, {b} BOOLEAN, {s} TEXT)",
+                        f"INSERT INTO {t} VALUES (1, 1, 10, 100, TRUE, 'a'), (2, 1, 20, 200, FALSE, 'b'), "
+                        "(3, 2, 30, 300, TRUE, NULL), (4, 2, NULL, NULL, NULL, 'd'), (5, 3, 50, 500, FALSE, 'e')",
+                    )
+                    self._differential(
+                        ddls, f'CREATE VIEW "MvName" AS {select}', '"MvName"', select,
+                        [d.format(**names) for d in self.SWEEP_DML],
+                        "UPDATE {T} SET {V} = {V} + 1, {G} = {G} + 1".format(**names),
+                    )
+
+    def test_distinct_over_a_grouped_query_equals_the_live_view(self) -> None:
+        ddls = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER)",
+            "INSERT INTO t VALUES (1, 1, 1, 1), (2, 1, 1, 2), (3, 2, 1, 3), (4, 2, 2, 4), (5, NULL, NULL, NULL)",
+        )
+        dml = (
+            "INSERT INTO t VALUES (10, 1, 1, 5), (11, 3, 7, 5), (12, 3, 7, NULL)",
+            "UPDATE t SET v = 2 WHERE id IN (1, 11)",
+            "UPDATE t SET g = g + 1 WHERE id % 2 = 0",
+            "DELETE FROM t WHERE id IN (2, 12)",
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (1, 1, 1, 1), (2, 1, 1, 1), (3, 2, 2, 1)",
+        )
+        for select in (
+            "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id",
+            "SELECT DISTINCT COUNT(*) AS c FROM t GROUP BY id",
+            "SELECT DISTINCT g, COUNT(*) AS c FROM t GROUP BY id, g",
+            "SELECT DISTINCT SUM(v) AS c FROM t GROUP BY g",
+            "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c LIMIT 2",
+            "SELECT DISTINCT ON (g) g, COUNT(*) AS c FROM t GROUP BY g, id ORDER BY g, c",
+            "SELECT DISTINCT g, SUM(v) AS c FROM t GROUP BY g",
+            "SELECT DISTINCT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(ddls, f"CREATE VIEW mv AS {select}", "mv", select, dml, "UPDATE t SET v = v + 1")
+
+    def test_function_items_in_from_are_typed_by_the_server(self) -> None:
+        for select in (
+            "SELECT t.id, generate_series FROM t, generate_series(1, 2)",
+            "SELECT t.id, unnest FROM t, unnest(ARRAY[1, 2])",
+            "SELECT t.id, generate_series FROM {sch}.t, generate_series(1, 2)",
+            "SELECT t.id, ceil FROM t, ceil(t.g / 2.0)",
+            "SELECT t.id, floor FROM t, floor(t.g / 2.0)",
+            "SELECT t.id, f.f FROM t, ceil(t.g / 2.0) AS f",
+            "SELECT t.id, p.p FROM t, position('b' IN t.s) AS p",
+            "SELECT t.id, position FROM t, position('b' IN t.s)",
+            "SELECT t.id, extract FROM t, extract(year FROM t.d)",
+            "SELECT t.id, e.e FROM t, extract(year FROM t.d) AS e",
+            "SELECT t.id, date_part FROM t, date_part('year', t.d)",
+        ):
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                select = select.replace("{sch}", f'"{self.schema}"')
+                self._differential(
+                    self.TYPED, f"CREATE VIEW mv AS {select}", "mv", select, self.TYPED_DML, "UPDATE t SET x = x + 1000, g = g + 1",
+                )
+
+    def test_operator_results_are_typed_by_the_server(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute("SHOW server_version_num")
+        pg_ver = int(cur.fetchone()[0])
+        self.conn.commit()
+        selects = [
+            "SELECT id, x ^ 2 AS p FROM t",
+            "SELECT id, 2 ^ x AS p FROM t",
+            "SELECT id, @ x AS a FROM t",
+            "SELECT id, x ^ 2 + @ x AS m FROM t",
+        ]
+        if pg_ver >= 160000:  # hexadecimal integer literals are PostgreSQL 16+
+            selects += ["SELECT id, 0x1F + id AS h FROM t", "SELECT id, 0x1F + x AS h FROM t"]
+        for select in selects:
+            with self.subTest(select=select):
+                self.tearDown()
+                self.setUp()
+                self._differential(
+                    self.TYPED, f"CREATE VIEW mv AS {select}", "mv", select, self.TYPED_DML, "UPDATE t SET x = x + 1000, g = g + 1",
+                )
 
 
 if __name__ == "__main__":

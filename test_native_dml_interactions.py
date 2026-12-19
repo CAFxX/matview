@@ -599,7 +599,7 @@ def _sqlite_replace_unconfigured(ctx: Ctx) -> None:
         "UPDATE t SET v = v + 1 WHERE id = 1",
     )
     for stmt in statements:
-        ctx.fails(stmt, conn=w, match="configure_sqlite_connection")
+        ctx.fails(stmt, conn=w, match="PRAGMA recursive_triggers = ON")
         ctx.check(f"rejected unconfigured write: {stmt}", conn=w)
         assert h._relation(w.cursor(), "SELECT * FROM t") == before
     # DELETE never uses the REPLACE conflict algorithm: it is not guarded and
@@ -628,6 +628,49 @@ def _sqlite_table_replace(ctx: Ctx) -> None:
     env.execute("INSERT INTO r (id, g, v, u) VALUES (100, 5, 9, 3), (101, 5, 8, 4)")
     env.execute("UPDATE r SET u = 7 WHERE id = 8")
     ctx.commit_check("table-level ON CONFLICT REPLACE", env)
+
+
+@cell("sqlite_unique_index_added_after_registration", AREA_A,
+      "CREATE UNIQUE INDEX on a column the view does not read, issued out of band after registration, then "
+      "UPDATE OR REPLACE of that column from an unconfigured writer",
+      "the writer guard of an UPDATE is limited to the columns that can matter, so until the drift is repaired such "
+      "a REPLACE deletes the conflicting row without maintenance and the view is stale; check_schema_drift() reports "
+      "unique_index_added (diff names the cause and the remedy), and repair_view() restores exactness and re-guards "
+      "the column; apply_schema_ddl() does both in one step",
+      sqlite=LIMITED)
+def _sqlite_unique_index_added_later(ctx: Ctx) -> None:
+    table = "(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER) STRICT"
+    views = [ViewDef(f"v_u{n}", f"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM u{n} GROUP BY g") for n in (1, 2)]
+    env = ctx.fresh({"sqlite": [f"CREATE TABLE u1 {table}", f"CREATE TABLE u2 {table}"]}, views,
+                    [f"INSERT INTO u{n} VALUES " + _values([(i, i % 2, i, i) for i in range(1, 6)]) for n in (1, 2)])
+    refused = "recursive_triggers = ON is required"
+    # Out-of-band index: the limitation (stale view, reported as drifted) and its repair.
+    env.execute("CREATE UNIQUE INDEX uw1 ON u1(w)")
+    env.commit()
+    w = env.raw_sqlite(configure=False)
+    w.execute("UPDATE OR REPLACE u1 SET w = 2 WHERE id = 1")
+    w.commit()
+    cur = w.cursor()
+    assert h._relation(cur, "SELECT * FROM v_u1") != h._relation(cur, views[0].select)
+    assert env.manager.check_schema_drift()["v_u1"] == "unique_index_added"
+    summary = env.manager.diff_views(f"CREATE VIEW v_u1 AS {views[0].select};")["v_u1"].summary
+    assert "unique index was added" in summary and "repair_view()" in summary, summary
+    env.commit()
+    env.manager.repair_view("v_u1")
+    env.commit()
+    env.check("repair_view() after the out-of-band unique index", views=["v_u1"])
+    ctx.fails("UPDATE OR REPLACE u1 SET w = 3 WHERE id = 3", conn=w, match=refused)
+    w.rollback()
+    env.check("the repaired view guards the unique column", views=["v_u1"])
+    # The supported path: the same DDL through apply_schema_ddl() leaves the view exact and guarded.
+    env.manager.apply_schema_ddl("CREATE UNIQUE INDEX uw2 ON u2(w)")
+    env.commit()
+    assert env.manager.check_schema_drift()["v_u2"] == "ok"
+    env.commit()
+    ctx.fails("UPDATE OR REPLACE u2 SET w = 2 WHERE id = 1", conn=w, match=refused)
+    w.rollback()
+    env.check("apply_schema_ddl() of a unique index", views=["v_u2"])
+    w.close()
 
 
 @cell("sqlite_or_ignore", AREA_A, "INSERT OR IGNORE / UPDATE OR IGNORE (PK, UNIQUE and CHECK conflicts)",
@@ -1205,11 +1248,12 @@ def _sqlite_recursion(ctx: Ctx) -> None:
                 "UPDATE t SET w = COALESCE(w, 0) + 1 WHERE id = NEW.id; END")
     ctx.cleanup("DROP TRIGGER IF EXISTS au_touch")
     env.commit()
-    ctx.fails("UPDATE t SET v = v + 1 WHERE id = 3", match="recursion")
+    # SQLite 3.54 words the depth-limit error "triggers nested too deep" (older: "too many levels of trigger recursion").
+    ctx.fails("UPDATE t SET v = v + 1 WHERE id = 3", match="recursion|nested too deep")
     ctx.check("recursion limit on the configured connection", end_tx=False)
     env.rollback()
     w = env.raw_sqlite(configure=False)
-    ctx.fails("UPDATE t SET v = v + 1 WHERE id IN (3, 4)", conn=w, match="configure_sqlite_connection")
+    ctx.fails("UPDATE t SET v = v + 1 WHERE id IN (3, 4)", conn=w, match="PRAGMA recursive_triggers = ON")
     ctx.check("same UPDATE on a connection with recursive_triggers OFF", conn=w, end_tx=False)
     w.commit()
     ctx.check("committed")

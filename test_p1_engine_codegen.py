@@ -721,6 +721,87 @@ class TestDerivedAliasContractValidation(unittest.TestCase):
         self.assertNotIn("VALUES(", pop_sql)
 
 
+class TestKeywordValueGroupKeys(unittest.TestCase):
+    """``GROUP BY g, NULL`` / ``GROUP BY TRUE``: a keyword value is a constant, never a column to quote."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT);"
+    _KEYWORD_VALUES = frozenset({"NULL", "TRUE", "FALSE"})
+
+    def test_no_generated_statement_quotes_a_keyword_value_as_an_identifier(self) -> None:
+        from sqlglot import TokenType, tokenize
+
+        for dialect, read in (("mysql:8.4", "mysql"), ("postgres:18", "postgres"), ("sqlite", "sqlite")):
+            for select in (
+                "SELECT g, COUNT(*) AS n FROM t GROUP BY g, NULL",
+                "SELECT g, COUNT(x) AS s FROM t GROUP BY TRUE, g",
+                "SELECT COUNT(*) AS n FROM t GROUP BY FALSE",
+            ):
+                with self.subTest(dialect=dialect, select=select), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    plan = generate_materialized_view(
+                        self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                    )
+                    statements = [
+                        item for value in vars(plan).values() for item in (value if isinstance(value, (list, tuple)) else [value])
+                        if isinstance(item, str)
+                    ]
+                    quoted = [
+                        token.text for sql in statements for token in tokenize(sql, read=read)
+                        if token.token_type == TokenType.IDENTIFIER and token.text.upper() in self._KEYWORD_VALUES
+                    ]
+                    self.assertEqual(quoted, [])
+
+
+class TestHavingOverStoredGroupKeys(unittest.TestCase):
+    """The reader view filters the store: a HAVING reference to a group key reads the store column that holds it."""
+
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT, s VARCHAR(10));"
+
+    def test_the_reader_filter_names_only_columns_of_the_store(self) -> None:
+        for dialect, read in (("mysql:8.4", "mysql"), ("postgres:18", "postgres"), ("sqlite", "sqlite")):
+            for select in (
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING t.g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING t.g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY t.g HAVING g > 1",
+                "SELECT COUNT(*) AS c, MAX(x) AS m FROM t GROUP BY g, s HAVING g > 1 AND s IS NOT NULL",
+                "SELECT g AS key_g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING g > 1 AND COUNT(*) > 2",
+                "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING g > 1",
+                # An aggregate over the key's source column keeps that column; a key spelled in another letter case.
+                "SELECT g AS k, COUNT(*) AS n FROM t GROUP BY g HAVING g > 0 AND MAX(g) > 2",
+                "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
+                "SELECT COUNT(*) AS c FROM t GROUP BY g HAVING G > 1",
+            ):
+                with self.subTest(dialect=dialect, select=select), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        plan = generate_materialized_view(
+                            self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect=dialect, ignore_limitations=True
+                        )
+                    except Exception as refused:  # a reader filtering on a missing column is refused when bound
+                        self.fail(f"the view was refused: {refused}")
+                    store = {c.name.lower() for c in sqlglot.parse_one(plan.backing_table_ddl, read=read).find_all(exp.ColumnDef)}
+                    reader = sqlglot.parse_one(plan.reader_view_ddl, read=read)
+                    where = reader.find(exp.Where)
+                    self.assertIsNotNone(where)
+                    self.assertEqual(
+                        sorted({c.name.lower() for c in where.find_all(exp.Column)} - store), []
+                    )
+
+    def test_an_aggregate_named_like_a_key_column_is_not_a_key_reference(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                self._SCHEMA, "CREATE VIEW mv AS SELECT g AS k, COUNT(*) AS g FROM t GROUP BY g HAVING COUNT(*) > 1",
+                dialect="sqlite", ignore_limitations=True,
+            )
+        where = sqlglot.parse_one(plan.reader_view_ddl, read="sqlite").find(exp.Where)
+        assert where is not None
+        self.assertEqual([c.name for c in where.find_all(exp.Column)], ["g"])
+        self.assertNotIn("k", [c.name for c in where.find_all(exp.Column)])
+
+
 class TestNativeEngineCodegenExecution(unittest.TestCase):
     """Live PostgreSQL & MySQL/MariaDB native codegen verification when DSN env vars are set."""
 
@@ -2582,6 +2663,7 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         mgr_sig = MaterializedViewManager.__new__(MaterializedViewManager)
         mgr_sig.dialect = Dialect.POSTGRES
         mgr_sig.subdialect = ext_ev_p.subdialect
+        mgr_sig.conn = None  # offline plans name no engine table: no catalog evidence is read
         p_sig = generate_materialized_view(
             ext_schema,
             "CREATE VIEW v_sig_lf AS SELECT lf, COUNT(*) AS n FROM t_ext GROUP BY lf;",
@@ -2811,16 +2893,17 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
         self.assertIn("ELSIF __mv_dirty THEN", bag_tr)
 
         # 4. COUNT(*) stages zero user columns (only metadata __mv_tx/__mv_seq/__mv_s);
-        #    mixed-case, case-differing ("val"/"Val"), and dotted ("a.b") columns are
-        #    preserved and properly quoted in staging DDL and staging INSERTs;
-        #    staging metadata column name collision fails closed.
+        #    mixed-case ("Val") and dotted ("a.b") columns are preserved and
+        #    properly quoted in staging DDL and staging INSERTs; columns that
+        #    differ only in case ("val"/"Val") are refused (matview matches
+        #    columns case-insensitively); staging metadata column name
+        #    collision fails closed.
         special_schema = """
         CREATE TABLE t_sp (
             id INT PRIMARY KEY,
             "Grp" INT,
             "Amount" INT,
             "a.b" INT,
-            "val" INT,
             "Val" INT,
             wide_blob TEXT
         );
@@ -2839,11 +2922,11 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
 
         p_sp = generate_materialized_view(
             special_schema,
-            'CREATE VIEW v_sp AS SELECT "Grp", SUM("Amount") AS sa, SUM("a.b") AS sab, SUM("val") AS sv1, SUM("Val") AS sv2 FROM t_sp GROUP BY "Grp";',
+            'CREATE VIEW v_sp AS SELECT "Grp", SUM("Amount") AS sa, SUM("a.b") AS sab, SUM("Val") AS sv2 FROM t_sp GROUP BY "Grp";',
             dialect=Dialect.POSTGRES,
         )
         stg_sp_ddl = next(d for d in p_sp.auxiliary_table_ddls if "__matview_stg_v_sp__t_sp" in d)
-        for col_q in ('"Grp"', '"Amount"', '"a.b"', '"val" INT', '"Val"'):
+        for col_q in ('"Grp"', '"Amount"', '"a.b"', '"Val"'):
             self.assertIn(col_q, stg_sp_ddl)
         self.assertNotIn("wide_blob", stg_sp_ddl)
         sp_tr = "\n".join(p_sp.trigger_ddls)
@@ -2855,6 +2938,13 @@ class TestNativeEngineCodegenExecution(unittest.TestCase):
 
         from matview.engines import UnsupportedMaterializedViewError
 
+        with self.assertRaises(UnsupportedMaterializedViewError) as case_ctx:
+            generate_materialized_view(
+                special_schema.replace('"Val" INT,', '"Val" INT, "val" INT,'),
+                'CREATE VIEW v_case AS SELECT "Grp", SUM("val") AS sv1, SUM("Val") AS sv2 FROM t_sp GROUP BY "Grp";',
+                dialect=Dialect.POSTGRES,
+            )
+        self.assertIn("differ only in case", str(case_ctx.exception))
         with self.assertRaises(UnsupportedMaterializedViewError):
             generate_materialized_view(
                 special_schema,
@@ -4243,7 +4333,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
                             sql.startswith("UPDATE") or sql == "DELETE FROM d WHERE g = 3"
                         )
                         if refused:
-                            with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, "PRAGMA recursive_triggers = ON"):
                                 conn.execute(sql)
                         else:
                             conn.execute(sql)
@@ -5370,11 +5460,15 @@ class TestSQLiteWriterConnectionGuards(unittest.TestCase):
         ]
         self.assertEqual(len(guards), 2)
         for event in ("INSERT", "UPDATE"):
-            matching = [ddl for ddl in guards if f"BEFORE {event} ON" in ddl.upper()]
+            matching = [ddl for ddl in guards if f"BEFORE {event} " in ddl.upper()]
             self.assertEqual(len(matching), 1, event)
+        # The UPDATE guard fires on the columns the view reads, the primary key
+        # (the rowid alias) and the rowid names; INSERT has no column list.
+        (update_guard,) = [ddl for ddl in guards if "BEFORE UPDATE " in ddl.upper()]
+        self.assertIn("BEFORE UPDATE OF id, g, v, rowid, _rowid_, oid ON t", update_guard)
         probes = [ddl for ddl in plan.trigger_ddls if "RAISE(ABORT" in ddl and "RAISE(IGNORE)" in ddl]
         self.assertEqual(len(probes), 1)
-        self.assertIn("configure_sqlite_connection", probes[0])
+        self.assertIn("PRAGMA recursive_triggers = ON", probes[0])
         # DELETE never takes the REPLACE path, so it is not refused.
         self.assertFalse(any("BEFORE DELETE ON" in ddl.upper() for ddl in plan.trigger_ddls))
         for suffix in ("_bi", "_bu", "_bp"):
@@ -5540,6 +5634,231 @@ class TestSqliteJoinGroupKeysDifferential(unittest.TestCase):
                         self._check(conn, query, text_tables, (stmt, params))
                 finally:
                     conn.close()
+
+
+class TestGroupByKeyDeterminingNonKeyColumns(unittest.TestCase):
+    """A select item over columns outside the GROUP BY (legal when the grouped
+    columns are the table's primary key, which determines them) is not a
+    function of the key's columns: the algebraic delta cannot carry it. Such
+    views are maintained per group instead; an item over the key's own columns
+    (``upper(s)`` grouped by ``s``) stays algebraic. SQLite runs natively (the
+    original view is the oracle); the PostgreSQL native run is in
+    test_pg_statement_maintenance.py."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, v TEXT, n INTEGER);"
+    JOIN_SCHEMA = SCHEMA + " CREATE TABLE d (g INTEGER PRIMARY KEY, name TEXT, s TEXT);"
+
+    def _strategy(self, dialect: str, select: str, schema: Optional[str] = None) -> str:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    schema or self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect,
+                    accept_limitations=SQLITE_FLOAT_OPT_IN if dialect == "sqlite" else None,
+                )
+        except ValueError as exc:  # a legal view refused by a validation, not maintained
+            self.fail(f"{select}: {exc}")
+        return plan.strategy.value
+
+    def test_routing_follows_the_key_columns(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            with self.subTest(dialect=dialect):
+                for select in (
+                    "SELECT t.id, COUNT(*) AS c, concat(s, v) AS d FROM t GROUP BY 1",
+                    "SELECT t.id, SUM(n) AS c, s AS d FROM t GROUP BY t.id",
+                    "SELECT t.id, SUM(n) AS c, s || v AS d FROM t GROUP BY t.id",
+                    "SELECT t.id, d.name, COUNT(*) AS c, t.s || d.name AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.name",
+                    # A column read only inside a non-injective group expression, or after an aggregate.
+                    "SELECT t.id, COUNT(*) AS c, s AS d FROM t GROUP BY t.id, lower(s)",
+                    "SELECT t.id, COUNT(*) + length(s) AS c FROM t GROUP BY t.id",
+                    # Same column name on both tables: the qualifier tells them apart.
+                    "SELECT t.id, d.s, COUNT(*) AS c, t.s AS x FROM t JOIN d ON t.n = d.g GROUP BY t.id, d.s",
+                ):
+                    schema = self.JOIN_SCHEMA if " JOIN " in select else None
+                    # SQLite refuses (SQLITE_UNGROUPED_COLUMN_REFUSED) a bare column of a
+                    # join outside the GROUP BY, and has no concat().
+                    if dialect == "sqlite" and ("concat" in select or "t.s AS x" in select):
+                        continue
+                    with self.subTest(select=select):
+                        self.assertNotEqual(self._strategy(dialect, select, schema), "algebraic_delta")
+                for select in (
+                    "SELECT s, COUNT(*) AS c, upper(s) AS d FROM t GROUP BY s",
+                    "SELECT t.id, SUM(n) AS c, t.id + 1 AS d FROM t GROUP BY t.id",
+                    "SELECT t.s, COUNT(*) AS c, length(t.s) AS d FROM t GROUP BY t.s",
+                    "SELECT t.id, COUNT(*) AS c, lower(t.s) AS d FROM t GROUP BY t.id, lower(t.s)",
+                    "SELECT t.s, SUM(n) FILTER (WHERE v = 'x') AS c FROM t GROUP BY t.s",
+                ):
+                    with self.subTest(select=select):
+                        self.assertEqual(self._strategy(dialect, select), "algebraic_delta")
+
+    def test_sqlite_primary_key_grouped_view_matches_the_original_view(self) -> None:
+        queries = (
+            "SELECT id, s, s || v AS sv, COUNT(*) AS c, SUM(n) AS sn FROM t GROUP BY id",
+            "SELECT t.id, MAX(n) AS m, upper(s) || coalesce(v, '-') AS d FROM t GROUP BY t.id",
+        )
+        dml = (
+            "UPDATE t SET s = s || 'x' WHERE id % 2 = 0",
+            "UPDATE t SET v = 'q', n = n + 1",
+            "UPDATE t SET id = id + 10 WHERE id = 3",
+            "INSERT INTO t VALUES (20, 'new', NULL, 5), (21, 'also', 'v', NULL)",
+            "DELETE FROM t WHERE id = 1",
+        )
+        for query in queries:
+            with self.subTest(query=query):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(self.SCHEMA)
+                    conn.executemany(
+                        "INSERT INTO t VALUES (?,?,?,?)", [(i, f"s{i}", None if i == 2 else f"v{i}", i) for i in range(1, 6)]
+                    )
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW v AS {query};")
+                    for tag, stmt in (("initial", None), *((d, d) for d in dml)):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        got = sorted(map(repr, conn.execute("SELECT * FROM v")))
+                        self.assertEqual(got, sorted(map(repr, conn.execute(query))), f"{tag}: {query}")
+                finally:
+                    conn.close()
+
+
+class TestDistinctOverGroupedQueries(unittest.TestCase):
+    """``SELECT DISTINCT`` over a GROUP BY de-duplicates the rows of different
+    groups. Per-group recompute cannot (a group's rows are replaced, never
+    compared with the other groups'), so such a view is evaluated in full,
+    unless the select list keeps the whole group key (then no two groups yield
+    equal rows and DISTINCT removes nothing). Oracle: the original view."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w INTEGER);"
+    # (select, whether DISTINCT can remove a row: i.e. a per-group recompute would diverge)
+    COLLIDING = (
+        "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id",
+        "SELECT DISTINCT COUNT(*) AS c FROM t GROUP BY id",
+        "SELECT DISTINCT g, COUNT(*) AS c FROM t GROUP BY id, g",
+        "SELECT DISTINCT SUM(v) AS c FROM t GROUP BY g",
+        "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c",
+        "SELECT DISTINCT v, COUNT(*) AS c FROM t GROUP BY id ORDER BY v, c LIMIT 2",
+    )
+    # A collated select item is not the group key: DISTINCT compares it under the collation, the groups differ by case.
+    COLLATED = (
+        ("SELECT DISTINCT s COLLATE NOCASE AS k, COUNT(*) AS n FROM c GROUP BY s", ["a", "A", "b", "B"]),
+        ("SELECT DISTINCT s COLLATE RTRIM AS k, COUNT(*) AS n FROM c GROUP BY s", ["a", "a ", "b"]),
+        ("SELECT DISTINCT s COLLATE NOCASE AS k FROM c GROUP BY s", ["a", "A", "b", "B"]),
+    )
+    KEY_KEPT = (
+        "SELECT DISTINCT g, SUM(v) AS c FROM t GROUP BY g",
+        "SELECT DISTINCT t.id, v, COUNT(*) AS c FROM t GROUP BY t.id, v",
+        "SELECT DISTINCT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+    )
+    DML = (
+        "INSERT INTO t VALUES (10, 1, 1, 5), (11, 3, 7, 5), (12, 3, 7, NULL)",
+        "UPDATE t SET v = 2 WHERE id IN (1, 11)",
+        "UPDATE t SET g = g + 1 WHERE id % 2 = 0",
+        "DELETE FROM t WHERE id IN (2, 12)",
+        "DELETE FROM t",
+        "INSERT INTO t VALUES (1, 1, 1, 1), (2, 1, 1, 1), (3, 2, 2, 1)",
+    )
+    ROWS = [(1, 1, 1, 1), (2, 1, 1, 2), (3, 2, 1, 3), (4, 2, 2, 4), (5, None, None, None)]
+
+    def _plan(self, dialect: str, select: str, schema: Optional[str] = None) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return generate_materialized_view(
+                schema or self.SCHEMA, f"CREATE VIEW mv AS {select};", dialect=dialect, accept_limitations=SQLITE_FLOAT_OPT_IN
+            )
+
+    def test_routing(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            for select in self.COLLIDING:
+                with self.subTest(dialect=dialect, select=select):
+                    self.assertEqual(self._plan(dialect, select).strategy, MaintenanceStrategy.ATOMIC_QUERY_SYNC)
+            for select in self.KEY_KEPT:
+                with self.subTest(dialect=dialect, select=select):
+                    self.assertEqual(self._plan(dialect, select).strategy, MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        # DISTINCT ON picks one row per key: evaluated in full as well.
+        self.assertEqual(
+            self._plan("postgres", "SELECT DISTINCT ON (g) g, COUNT(*) AS c FROM t GROUP BY g, id ORDER BY g, c").strategy,
+            MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+        )
+
+    def test_a_collated_select_item_is_not_the_group_key(self) -> None:
+        for select, values in self.COLLATED:
+            with self.subTest(select=select):
+                self.assertEqual(
+                    self._plan("sqlite", select, "CREATE TABLE c (id INTEGER PRIMARY KEY, s TEXT);").strategy,
+                    MaintenanceStrategy.ATOMIC_QUERY_SYNC,
+                )
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript("CREATE TABLE c (id INTEGER PRIMARY KEY, s TEXT);")
+                    conn.executemany("INSERT INTO c VALUES (?, ?)", list(enumerate(values, 1)))
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv AS {select};")
+                    for stmt in (None, "INSERT INTO c VALUES (20, 'B')", "UPDATE c SET s = upper(s) WHERE id = 1", "DELETE FROM c WHERE id = 2"):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        self.assertEqual(
+                            sorted(map(repr, conn.execute("SELECT * FROM mv"))), sorted(map(repr, conn.execute(select))), f"{stmt}: {select}"
+                        )
+                finally:
+                    conn.close()
+
+    def test_sqlite_views_equal_the_original_through_dml(self) -> None:
+        for select in (*self.COLLIDING, *self.KEY_KEPT):
+            with self.subTest(select=select):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.executescript(self.SCHEMA)
+                    conn.executemany("INSERT INTO t VALUES (?,?,?,?)", self.ROWS)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=SQLITE_FLOAT_OPT_IN)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv AS {select};")
+                    for tag, stmt in (("initial", None), *((d, d) for d in self.DML)):
+                        if stmt:
+                            conn.execute(stmt)
+                            conn.commit()
+                        got = sorted(map(repr, conn.execute("SELECT * FROM mv")))
+                        self.assertEqual(got, sorted(map(repr, conn.execute(select))), f"{tag}: {select}")
+                finally:
+                    conn.close()
+
+
+class TestGroupExpressionSpelling(unittest.TestCase):
+    """A select item equal to its GROUP BY expression is a function of the key
+    however the group expression is parenthesised or collated: the algebraic
+    delta keeps it (one UPDATE on 100k rows costs 0.03 s there, 0.21 s as a
+    per-group recompute)."""
+
+    def test_parenthesised_and_collated_group_expressions_stay_algebraic(self) -> None:
+        for dialect in ("sqlite", "postgres"):
+            for select in (
+                "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY (g + w)",
+                "SELECT (g + w) AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+                "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY ((g + w))",
+                "SELECT lower(s) AS k, COUNT(*) AS c FROM t GROUP BY (lower(s))",
+                # A qualified spelling of the same group expression is the same expression.
+                "SELECT t.g + t.w AS k, COUNT(*) AS c FROM t GROUP BY g + w",
+                "SELECT g + w AS k, COUNT(*) AS c FROM t GROUP BY t.g + t.w",
+                "SELECT lower(t.s) AS k, COUNT(*) AS c FROM t GROUP BY lower(s)",
+            ):
+                with self.subTest(dialect=dialect, select=select):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        plan = generate_materialized_view(
+                            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, w INTEGER, s TEXT);",
+                            f"CREATE VIEW mv AS {select};", dialect=dialect, accept_limitations=SQLITE_FLOAT_OPT_IN,
+                        )
+                    self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
 
 
 if __name__ == "__main__":

@@ -164,11 +164,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_bu</code> BEFORE UPDATE ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_bu</code> BEFORE UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_bu
-BEFORE UPDATE ON employees
+BEFORE UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_department_headcount (probe_key)
@@ -266,11 +266,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_au
-AFTER UPDATE OF id, department_id, salary, active ON employees
+AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 WHEN
     NOT (
@@ -380,7 +380,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
+            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
         )
     WHERE
         NEW.probe_key = 0
@@ -558,11 +558,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_au
-AFTER UPDATE OF id, department_id, salary, active ON employees
+AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 WHEN
     NOT (
@@ -2234,10 +2234,10 @@ CREATE TABLE __matview_store_department_headcount (
 <summary>reader view: CREATE VIEW <code>department_headcount</code></summary>
 
 ```sql
-CREATE ALGORITHM = TEMPTABLE VIEW department_headcount AS
+CREATE VIEW department_headcount AS
 SELECT department_id, paid_staff, top_salary
-FROM __matview_store_department_headcount
-WHERE EXISTS(SELECT 1);
+FROM (SELECT * FROM __matview_store_department_headcount)
+    AS __matview_store_department_headcount;
 ```
 
 </details>

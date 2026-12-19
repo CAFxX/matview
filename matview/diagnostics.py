@@ -39,7 +39,6 @@ class Strategy(str, Enum):
     """Human-readable maintenance strategy names (shared vocabulary)."""
 
     FULL_REFRESH = "full refresh of the original query"
-    SCOPED_REFRESH = "scoped refresh of the affected groups"
     ALGEBRAIC_DELTA = "algebraic delta (add/subtract)"
     GROUP_SCOPED_RECOMPUTE = "group-scoped recompute"
     # SQLite: algebraic join deltas, except that the AFTER UPDATE/DELETE
@@ -70,6 +69,8 @@ FLOAT_RELAXED_MAINTENANCE = "FLOAT_RELAXED_MAINTENANCE"
 # SQLite reads a column outside every aggregate and GROUP BY key of a grouped SELECT from an arbitrary row of the group.
 SQLITE_UNGROUPED_COLUMN_REFUSED = "SQLITE_UNGROUPED_COLUMN_REFUSED"
 SQLITE_STRICT_RECOMMENDED = "SQLITE_STRICT_RECOMMENDED"
+# SQLite: the view calls a function that is not built in; every connection that writes its source tables must define it.
+SQLITE_APPLICATION_FUNCTION = "SQLITE_APPLICATION_FUNCTION"
 MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT = "MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT"
 
 

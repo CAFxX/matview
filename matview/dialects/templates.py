@@ -157,7 +157,7 @@ BEGIN
     UNTIL __mv_rows <= 0 END REPEAT;
 END;""",
     "trigger_sqlite_before_guard": """CREATE TRIGGER {{ trg_name }}
-BEFORE {{ event }} ON {{ q_base_t }}
+BEFORE {{ event }}{{ of_clause }} ON {{ q_base_t }}
 FOR EACH ROW
 BEGIN
     INSERT INTO {{ q_probe_t }} (probe_key) VALUES (0);
@@ -407,20 +407,39 @@ FOR EACH ROW
 BEGIN
     IF NOT (COALESCE(@__matview_skip_triggers, 0) <> 0
             AND IS_USED_LOCK(CONCAT('__matview_bypass:', CONNECTION_ID())) <=> CONNECTION_ID()) THEN
-{% if pin_zone %}
+{% if pins %}
     BEGIN
-        -- A TIMESTAMP copied through a zone with a DST fold would change instant: maintain in UTC.
-        DECLARE __mv_zone VARCHAR(64) DEFAULT @@SESSION.time_zone;
+{# The settings the statements below depend on are pinned for their duration and restored, also when one
+   of them fails. No SQL comments here: the server keeps them in every stored trigger body. #}
+{% for pin in pins %}
+        DECLARE __mv_pin_{{ loop.index }} {{ pin.decl_type }} DEFAULT @@SESSION.{{ pin.name }};
+{% endfor %}
+{% if group_concat_cut_message %}
+{# A cut GROUP_CONCAT is an error in a strict DML statement (a plain SELECT cuts silently). #}
+        DECLARE EXIT HANDLER FOR 1260
+        BEGIN
+{% for pin in pins %}
+            SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }};
+{% endfor %}
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{{ group_concat_cut_message }}';
+        END;
+{% endif %}
         DECLARE EXIT HANDLER FOR SQLEXCEPTION
         BEGIN
-            SET SESSION time_zone = __mv_zone;
+{% for pin in pins %}
+            SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }};
+{% endfor %}
             RESIGNAL;
         END;
-        SET SESSION time_zone = '+00:00';
+{% for pin in pins %}
+        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = {{ pin.value }}; END IF;
+{% endfor %}
         BEGIN
     {{ body }}
         END;
-        SET SESSION time_zone = __mv_zone;
+{% for pin in pins %}
+        IF NOT (__mv_pin_{{ loop.index }} <=> {{ pin.value }}) THEN SET SESSION {{ pin.name }} = __mv_pin_{{ loop.index }}; END IF;
+{% endfor %}
     END;
 {% else %}
     {{ body }}
